@@ -638,7 +638,7 @@ The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap` and `mmap limits` pass. The last four need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap` and `mmap limits` pass. `mapfile` opens a file of its image, and so do `rosharedbus` and `mmap descriptors`: the ladder gives them one with the files that any Linux has. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 
@@ -1062,7 +1062,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. They are in `RUN_ALREADY`. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too. `advice data` comes with 3.5.
+*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too. `advice data` comes with 3.5.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1089,11 +1089,11 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 | It flushes as often as an `unmap`, and not at all if nobody has touched the pages | `a_forget_flushes_as_an_unmap_does` | none: the pieces are those of `unmap` |
 | A copy that doesn't get a mapping finds nothing old at its place, and holds on to no block that has nothing for it | `a_copy_has_what_goes_along` | `ACopyHasEveryMapping`, `ACopyHasEveryBlock` |
 | Which advice there is, and that only the low half of the number counts | `what_the_advice_of_madvise_says` | `AnyAdviceWillDo`, `AdviceHasTwoHalves` |
-| The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `cases_that_run_already` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
-| What is behind the last page of a program's addresses is a hole too | `cases_that_run_already` with `advice` | `NobodyHearsOfTheEnd` |
+| The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `programs_from_the_manuals` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
+| What is behind the last page of a program's addresses is a hole too | `programs_from_the_manuals` with `advice` | `NobodyHearsOfTheEnd` |
 | A kill between two mappings ends `madvise`, and those behind it stay as they were. It gives way after 64 of them. `Mappings::each_in` does both for whoever changes one mapping after another, and the test kills it in such a pause | `a_kill_in_a_pause_ends_a_long_change`, `a_long_change_gives_way_after_each_two_mib`, `a_kill_ends_a_long_change`, `a_long_change_gives_way` | `AWalkIsDeaf`, `AWalkKeepsItsCpu` |
 | A move gives way after 2 MiB, while it gets its lists, while the pages move, and while it gives up. A kill in the first of these leaves everything where it was, and in the second it goes on to its end | the same four, `a_kill_in_a_pause_doesnt_halve_a_move`, `a_long_move_that_gives_up_gives_way` | `AMoveGetsReadyInOneGo`, `AMoveKeepsItsCpu`, `GivingUpKeepsItsCpu` |
-| A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `cases_that_run_already` with `advice stays` | `AChildGetsWhatStays` |
+| A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `programs_from_the_manuals` with `advice stays` | `AChildGetsWhatStays` |
 | No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
 
 *On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.

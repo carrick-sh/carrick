@@ -4,7 +4,10 @@ pub const PROGRAM: Program = Program::manual(
     "prctl",
     &[
         Facts {
-            due: Due::With(Slice(3)),
+            lacks: Some(Missing {
+                place: Lacks::Everywhere,
+                why: "it gives its thread a name, and that comes with piece 3.6",
+            }),
             ..Facts::of(Case::plain("prctl"))
         },
         Facts::of(Case {

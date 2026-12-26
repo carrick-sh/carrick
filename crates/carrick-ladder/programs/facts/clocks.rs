@@ -12,7 +12,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::Later {
-                slice: Slice(3),
+                slice: Slice(4),
                 until: Until::Slice(4),
                 why: "it needs a count of what each thread has worked",
             },

@@ -297,6 +297,8 @@ fn programs_that_only_need_children() {
             "moves",
             "remaps",
             "remaps-limits",
+            "remaps-shared",
+            "forks_like_glibc-shared",
         ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
@@ -701,6 +703,43 @@ fn an_orphan_goes_a_long_way_up() {
             );
             assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
             stop(machine);
+        }
+    })
+}
+
+/// The old carrick's programs about files, memory and limits. Most look for files that every image has.
+#[test]
+fn old_programs_find_what_they_look_for() {
+    /// `rlimitasdata` forks with 48 MiB that it may write to, and a fork wants that much memory to be there. Of 64 MiB a kernel with
+    /// all the planted mistakes in it leaves less.
+    const ENOUGH: u64 = 72 << 20;
+    alone(|| {
+        for name in [
+            "accessx",
+            "closedstdio",
+            "devnullseek",
+            "etchostnamefile",
+            "execfatalstatus",
+            "execvenonutf8",
+            "forkserial",
+            "forkserial-dirty",
+            "hugepage",
+            "mapfixed",
+            "mapfixedfork",
+            "mmaptrimprotect",
+            "mmapv8align",
+            "mremap",
+            "mremapgrow",
+            "openempty",
+            "recursionguard",
+            "rlimitasdata",
+            "rlimitnofile",
+            "rosharedbus",
+            "selfhostnameresolve",
+        ] {
+            for cpus in [1, 2, 4] {
+                as_on_linux_with(cpus, ENOUGH, case(name));
+            }
         }
     })
 }

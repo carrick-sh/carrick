@@ -52,19 +52,19 @@ carrick_wire::mistakes! {
     ANewPlaceMeetsWhatIsCutOff => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];
     /// `madvise` goes over a hole, and the program doesn't hear of it.
-    AHoleTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    AHoleTakesAdvice => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `madvise` stops at a hole, and nothing behind it hears the advice.
-    AHoleStopsTheAdvice => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
+    AHoleStopsTheAdvice => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
     /// `madvise` goes past the end of a program's addresses, and says nothing.
-    NobodyHearsOfTheEnd => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    NobodyHearsOfTheEnd => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// A mapping refuses the advice, and a hole before that is what the program hears of.
-    ARefusalIsAHole => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    ARefusalIsAHole => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// `MADV_FREE` takes shared memory too. On Linux only private pages without a file may go.
-    AnythingMayBeFreed => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    AnythingMayBeFreed => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// The pages that nobody gets, right below the stack, take advice like any others.
-    WhatIsKeptFreeTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    WhatIsKeptFreeTakesAdvice => ["carrick-ladder programs_from_the_manuals" says "advice: not as on Linux"];
     /// A child gets what `MADV_DONTFORK` keeps from it.
-    AChildGetsWhatStays => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
+    AChildGetsWhatStays => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
     /// A mapping that no child gets is longer than all memory, and its program can't fork.
     WhatStaysIsPromisedToo => ["carrick-ladder a_promise_is_for_one_mapping"
         says "how a program that asks for much memory ended"];
@@ -79,7 +79,7 @@ carrick_wire::mistakes! {
     /// What `mremap` takes the place of leaves room for data, although nobody could write there. That is so for `mmap` only.
     AMoveMakesRoomAsMmapDoes => ["carrick-ladder mremap_is_as_on_linux_6_12" says "carrick's answers to"];
     /// Shared memory gets a second place, however many pages its program may have.
-    ASecondPlaceHasNoLimit => ["carrick-ladder cases_that_run_already" says "remaps-shared: not as on Linux"];
+    ASecondPlaceHasNoLimit => ["carrick-ladder programs_that_only_need_children" says "remaps-shared: not as on Linux"];
     /// Pages have left the first stack, and it counts as long as if they were its lowest ones.
     PagesThatHaveLeftAreTheStack => ["carrick-ladder programs_that_only_need_children"
         says "remaps-limits: not as on Linux"];
@@ -88,11 +88,11 @@ carrick_wire::mistakes! {
     /// There isn't enough memory for shared memory, and `mmap` says nothing.
     SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "too much, whatever its rights are",
-        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mmap: not as on Linux"];
     /// Shared memory at a fixed place is too much, and what was there stays. On Linux it's gone.
     SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "what was there is gone",
-        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mmap: not as on Linux"];
     /// The kernel has no memory to know of shared memory, and what was at its place stays.
     NoObjectTakesNothingAway => ["carrick-ladder shared_memory_without_its_object_is_refused" says "what is there after place 0"];
     /// Whoever asks for more large pages than the machine has memory hears of that, although the offset is what is wrong.
@@ -126,11 +126,11 @@ carrick_wire::mistakes! {
     AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// Memory that others see counts as data too.
     SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data",
-        "carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mmap-limits: not as on Linux"];
     /// `mmap` makes shared memory, and doesn't keep that it is. So the next call counts it as data.
-    NobodyKeepsThatItIsShared => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    NobodyKeepsThatItIsShared => ["carrick-ladder programs_from_the_manuals" says "mmap-limits: not as on Linux"];
     /// A limit refuses a mapping, and what was at that place is gone. On Linux it stays.
-    ALimitMakesRoomFirst => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    ALimitMakesRoomFirst => ["carrick-ladder programs_from_the_manuals" says "mmap-limits: not as on Linux"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.

@@ -33,7 +33,8 @@ where
     let (call, all) = cx.regs().call();
     let answer = match go(cx, me, call, &Passed::new(all)) {
         Ok(answer) => answer,
-        Err(Early::Refused(why)) => return refused(cx, why),
+        Err(Early::Refused(why)) => return refused(cx, why, why == Errno::ENOMEM),
+        Err(Early::NoMemory(why)) => return refused(cx, why, true),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
                 S::count(Count::UnknownCall)
@@ -285,11 +286,11 @@ fn who_and_where<S: Sys>(
     }
 }
 /// The program hears why. A test wants to know whether that was for want of memory.
-fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
+fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno, lacks_memory: bool)
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    if why == Errno::ENOMEM {
+    if lacks_memory {
         if wrong!(NoMemoryEndsWhoeverAsks) {
             return cx.process().end(&mut cx.at, Kill::OutOfMemory);
         }

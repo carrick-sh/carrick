@@ -27,7 +27,10 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(3)),
+            lacks: Some(Missing {
+                place: Lacks::Everywhere,
+                why: "it asks for memory that grows down (`MAP_GROWSDOWN`), and nobody has written that",
+            }),
             ..Facts::of(Case {
                 name: "prlimit64-memory-more",
                 args: &["memory-more"],

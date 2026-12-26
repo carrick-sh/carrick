@@ -4,7 +4,7 @@ use crate::{
     ask, crash,
     early::{self, Early},
     folder::Folder,
-    programs::{self, Case, Input, ProgramKind, REFUSES, START, Spec, TargetArch},
+    programs::{self, Case, Files, Form, Input, ProgramKind, REFUSES, START, Spec, TargetArch},
 };
 #[cfg(target_os = "linux")]
 use crate::{
@@ -696,25 +696,50 @@ pub struct Linux {
     image: String,
     /// What every container is made with.
     create: Vec<String>,
+    /// For the cases that have an [image](Files::Image).
+    with_files: Option<Box<Linux>>,
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        Linux::with(arch, runnable(), Vec::new(), plain_files)
+        let mut linux = Linux::with(arch, runnable(), Vec::new(), plain_files)?;
+        linux.with_files = Some(Box::new(Linux::with_files(arch, Form::First)?));
+        Ok(linux)
+    }
+    /// For the cases that must pass and have an image. As a child, each program's file is another one: [`Form::Child`].
+    fn with_files(arch: TargetArch, form: Form) -> io::Result<Linux> {
+        let cases = || programs::slice_2(arch).filter(|case| case.files == Files::Image);
+        let mut programs: Vec<_> = cases().map(Case::spec).collect();
+        programs.push(programs::named("runs_it"));
+        programs.dedup_by_key(|spec| spec.name);
+        Linux::in_an_image(arch, programs.into_iter(), |root| {
+            cases()
+                .try_for_each(|case| write(root, case.program, true, &case.as_a(form).file(arch)?))
+        })
     }
     /// The same, but in the files of slice 2's cases each program forks first, and runs in a child:
-    /// [`Form::Child`](programs::Form::Child). What such a program brings is as ever.
+    /// [`Form::Child`]. What such a program brings is as ever.
     pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
-        Linux::with(arch, runnable(), Vec::new(), |root| {
+        let mut linux = Linux::with(arch, runnable(), Vec::new(), |root| {
             for case in programs::slice_2(arch) {
                 let file = case.in_a_child().file(arch)?;
                 write(root, case.program, true, &file)?
             }
             plain_files(root)
-        })
+        })?;
+        linux.with_files = Some(Box::new(Linux::with_files(arch, Form::Child)?));
+        Ok(linux)
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
-        let ours = early.programs.iter().chain([&START, &REFUSES]);
+        Linux::in_an_image(arch, early.programs.iter(), |_| Ok(()))
+    }
+    /// These programs and nobody else's, with the files of [`early`], and then what `more` writes.
+    fn in_an_image<'a>(
+        arch: TargetArch,
+        programs: impl Iterator<Item = &'a Spec>,
+        more: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Linux> {
+        let ours = programs.chain([&START, &REFUSES]);
         Linux::with(arch, ours, early_options(), |root| {
             for folder in early::FOLDERS {
                 fs::create_dir(root.join(folder))?
@@ -725,7 +750,7 @@ impl Linux {
             for (path, program) in early::PROGRAMS {
                 put(root, path, programs::named(program), arch)?
             }
-            Ok(())
+            more(root)
         })
     }
     /// How an early record is taken now. It rests on this, and on its program.
@@ -777,6 +802,7 @@ impl Linux {
         Ok(Linux {
             image,
             create: options(&more),
+            with_files: None,
         })
     }
 
@@ -983,6 +1009,9 @@ impl Linux {
         input: Option<Vec<u8>>,
         most: Duration,
     ) -> io::Result<RunDigest> {
+        if let (Files::Image, Some(linux)) = (case.files, &self.with_files) {
+            return linux.run_in(name, more, first, case, input, most);
+        }
         let interactive = input.as_ref().map(|_| "--interactive");
         let mut create = Command::new("docker");
         create
@@ -1144,7 +1173,7 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
 ///
-/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended, and so does the program that starts
+/// The front of [`Form::Child`] says in the same way how its child ended, and so does the program that starts
 /// the one of [`Form::Execed`](programs::Form::Execed).
 pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
     match said {

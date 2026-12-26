@@ -1,14 +1,18 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
+    early,
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
+    programs::{Case, Files, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
-use carrick_linux::{Features, File, Program};
+use carrick_linux::{
+    About, Contents, Features, File, Gid, Image, Mode, PackError, Packer, Program, TreePath, Uid,
+    WallTime,
+};
 use carrick_linux_abi::Status;
 use carrick_wire::wrong;
-use std::ffi::CString;
+use std::{ffi::CString, sync::Arc};
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -48,10 +52,50 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
+    let program = started(case);
+    let image = match case.files {
+        Files::NotAsked => None,
+        Files::Image => {
+            let image = image(&program).expect("room for a few small files");
+            let file = image.file().try_clone();
+            Some(Arc::new(file.expect("a second handle to it")))
+        }
+    };
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..started(case).into()
+        image,
+        ..program.into()
     })
+}
+/// What `Linux::in_an_image` puts there for real Linux. Docker adds the names of the machine and the null device to that, and carrick
+/// does it by itself: [`Packer`].
+fn image(program: &Program) -> Result<Image, PackError> {
+    let about = |mode| About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(mode),
+        modified: WallTime(0),
+    };
+    let at = |path: &str| TreePath::new(format!("/{path}"));
+    let mut all = Packer::new();
+    for folder in early::FOLDERS {
+        all.folder(&at(folder)?, about(0o755))?
+    }
+    for (path, text) in early::TEXTS {
+        all.file(
+            &at(path)?,
+            about(0o755),
+            Contents::Here(text.as_bytes().to_vec()),
+        )?
+    }
+    let brings = program.brings.iter();
+    let ours = brings.map(|file| (&file.path, file.runs, &file.bytes));
+    for (path, runs, bytes) in ours.chain([(&program.path, true, &program.file)]) {
+        let mode = if runs { 0o755 } else { 0o644 };
+        let at = TreePath::new(path.to_bytes())?;
+        all.file(&at, about(mode), Contents::Here(bytes.clone()))?
+    }
+    Image::of(all)
 }
 /// What process 1 is then, and what lies beside it.
 fn started(case: &Case) -> Program {
@@ -70,12 +114,22 @@ fn started(case: &Case) -> Program {
         let path = text(format!("/{name}"));
         File { path, runs, bytes }
     });
+    // `execve` finds only what a launch brings.
+    let shells = match case.files {
+        Files::NotAsked => &[],
+        Files::Image => early::PROGRAMS,
+    };
+    let shells = shells.iter().map(|(path, name)| File {
+        path: text(format!("/{path}")),
+        runs: true,
+        bytes: file(named(name)),
+    });
     Program {
         path: args[0].clone(),
         file: runs.file(host()).expect("its files are committed"),
         env: env.collect(),
         features: Features::default(),
-        brings: brings.collect(),
+        brings: brings.chain(shells).collect(),
         args,
     }
 }
