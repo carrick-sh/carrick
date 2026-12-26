@@ -178,7 +178,7 @@ carrick_wire::mistakes! {
     /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
     ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9",
         "carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(95)",
-        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
     /// `MAP_SHARED_VALIDATE` lets pass on arm64 what is a flag on x86-64 alone.
     Arm64HasX86sMapFlags => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 6 and 0x0 on arm64"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
@@ -189,10 +189,10 @@ carrick_wire::mistakes! {
     ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
     /// Large pages without a file have the kinds that small ones have.
     LargePagesAreNoFile => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of large pages",
-        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
     /// A file can be mapped as `MAP_DROPPABLE`, and so can large pages.
     AFileCanBeDropped => ["carrick-linux-abi what_the_flags_of_mmap_say" says "what 0x8 is",
-        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+        "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
