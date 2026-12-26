@@ -96,4 +96,6 @@ carrick_wire::mistakes! {
     /// Each AVX instruction form leaks host memory instead of releasing it with its block (#5103).
     AvxFormsKeepMemory => ["carrick-soft-x86 many_forms_of_an_instruction_keep_no_memory"
         says "MiB more than before"] only_on "x86_64";
+    /// A row has seen all that it needs, and goes on for all of its rounds. On a busy machine it runs out of its time then (#5127).
+    ARowGoesOnForNothing => ["carrick-soft-x86 a_row_that_has_seen_enough_is_over" says "goes on for nothing"] only_on "x86_64";
 }
