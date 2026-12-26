@@ -65,7 +65,7 @@ carrick_wire::mistakes! {
     /// runs the first one's code.
     ///
     /// The CPU may forget such a page at any time. So now and then it's the first one that runs the second one's code.
-    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "one's code"] only_on "x86_64";
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "it runs another one's page"] only_on "x86_64";
     /// Something is mapped right below a thread's stack: a page that the kernel gives to somebody else. Whoever runs over the end of
     /// the stack writes there, and nobody hears of it before the next page.
     APageIsBelowTheStack => [

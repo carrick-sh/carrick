@@ -1024,7 +1024,12 @@ fn shutdown_joins_every_thread() {
             if round % 2 == 0 {
                 program.loaded().unwrap();
             }
+            assert!(
+                !process::guest_memory().is_empty(),
+                "nobody sees the machine's"
+            );
             drop(machine);
+            process::no_memory_is_left("after the last clone went");
             nothing_is_left("after the last clone went");
             assert!(matches!(program.wait(), Err(Error::Stopped)));
         }

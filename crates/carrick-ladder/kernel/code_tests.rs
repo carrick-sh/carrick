@@ -220,25 +220,35 @@ fn different_code_at_one_address(cx: &mut Cx) {
             space.leave()
         });
         let [(first, its), (second, its_other)] = [0, 1].map(|n| (&programs[n], pages[n]));
+        // Which of them finds another one's page, and when, is the CPU's business: it may forget a page at any time, or never.
+        let runs_its_own = |cx: &mut Cx, space, its, faults, when: &str| {
+            let (said, had) = runs(cx, space, at);
+            let is_its_own = said == its && had >= faults;
+            assert!(
+                is_its_own,
+                "it runs another one's page, {when}: page {said} after {had} faults, and not {its} after {faults}"
+            );
+            assert_eq!(had, faults, "{when}")
+        };
         if cx.cpu.0 == round % 2 {
-            assert_eq!(runs(cx, first, at), (its, 1), "a new page");
+            runs_its_own(cx, first, its, 1, "a new one");
             cx.meet();
             loop {
                 let both = BOTH_HAVE_IT.load(Acquire) == round;
-                assert_eq!(runs(cx, first, at), (its, 0), "another CPU gets this page");
+                runs_its_own(cx, first, its, 0, "as another CPU gets it");
                 if both {
                     break;
                 }
             }
         } else {
             cx.meet();
-            assert_eq!(runs(cx, first, at), (its, 1), "a page that runs elsewhere");
+            runs_its_own(cx, first, its, 1, "one that runs elsewhere");
             BOTH_HAVE_IT.store(round, Release);
         }
-        assert_eq!(runs(cx, second, at), (its_other, 1), "the first one's code");
+        runs_its_own(cx, second, its_other, 1, "a new one for the second");
         for _ in 0..2 {
-            assert_eq!(runs(cx, first, at), (its, 0), "the second one's code");
-            assert_eq!(runs(cx, second, at), (its_other, 0), "the first one's code");
+            runs_its_own(cx, first, its, 0, "the first one's again");
+            runs_its_own(cx, second, its_other, 0, "the second one's again");
         }
         drop(programs);
         cx.drain();
