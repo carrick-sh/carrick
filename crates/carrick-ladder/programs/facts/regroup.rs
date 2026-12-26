@@ -15,7 +15,6 @@ pub const PROGRAM: Program = Program::ours(
                 "whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so",
             ),
             may_never_end: Some("it waits until its child has a child of its own"),
-            may_miss: &[OPENAT],
             ..Facts::of(Case::plain("regroup"))
         },
         Facts {
@@ -30,7 +29,6 @@ pub const PROGRAM: Program = Program::ours(
                 "whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so",
             ),
             may_never_end: Some("it waits until its child has a child of its own"),
-            may_miss: &[OPENAT],
             ..Facts::of(Case {
                 name: "regroup-ignored",
                 args: &["ignored"],
