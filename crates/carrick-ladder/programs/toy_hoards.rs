@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Program that breaks up the free memory of the whole machine with `HOARD = 19`, and keeps it so until its input ends. A single byte
+//! Program that breaks up the free memory of the whole machine with `HOARD = 18`, and keeps it so until its input ends. A single byte
 //! on its output says that it's done. It `EXIT`s with the answer of that call.
 //!
 //! Flat position-independent code of at most 256 bytes. The calls are as in `toy_token.rs`.
@@ -17,7 +17,7 @@ fn panic(_: &PanicInfo) -> ! {
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
-    "mov eax, 19",
+    "mov eax, 18",
     "lea rdi, [rsp - 16]",
     "mov esi, 1",
     "syscall",
@@ -31,7 +31,7 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
-    "mov x8, #19",
+    "mov x8, #18",
     "sub x0, sp, #16",
     "mov x1, #1",
     "svc #0",

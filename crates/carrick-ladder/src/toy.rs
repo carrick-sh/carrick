@@ -74,11 +74,11 @@ pub const COPY_NOW: u64 = 16;
 /// Nobody refuses too much. The thread runs over the end of its stack then, as with a mistake in the kernel.
 pub const GO_DOWN: u64 = 17;
 /// Takes nothing. Sleeps until standard input has bytes or ends, and leaves them there. The answer is 1, or 0 at the end.
-pub const AWAIT: u64 = 18;
+pub const AWAIT: u64 = 19;
 /// From now on [`APART`] frames of the whole machine are free, and no two of them are side by side. Then it writes the range to standard
 /// output, and copies its input there. At the end of that, all the other frames are free again. The answer is [`WAS_APART`], or 0 if two
 /// were side by side all the same.
-pub const HOARD: u64 = 19;
+pub const HOARD: u64 = 18;
 pub const APART: usize = 4_000;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
