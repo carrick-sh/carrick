@@ -354,14 +354,24 @@ fn each_timed_program_runs() {
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
     })
 }
-/// The same for what it only measures, once. Those with several threads wait for slice 4, and real Linux runs them in `tests/native.rs`.
+/// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
+/// slice 4, and real Linux runs them in `tests/native.rs`.
 #[test]
 fn each_measured_program_runs() {
-    alone(|| {
+    let threads_wait = carrick_ladder::facts::programs()
+        .find(|program| program.spec.name == "touches_beside")
+        .expect("touches_beside")
+        .cases
+        .iter()
+        .find(|case| case.case.name == "touches_beside-threads")
+        .expect("touches_beside-threads")
+        .due
+        == carrick_ladder::facts::Due::With(carrick_ladder::facts::Slice(4));
+    alone(move || {
         let mut ran = 0;
         for timed in programs::MEASURED {
             let touches = timed.touches.expect("all of them touch pages");
-            if !touches.needs_no_thread() {
+            if threads_wait && !touches.needs_no_thread() {
                 continue;
             }
             let once = programs::Rounds(1);
@@ -383,7 +393,12 @@ fn each_measured_program_runs() {
             stop(machine);
             ran += 1
         }
-        assert_eq!(ran, 8, "one side, and 2, 4 and 8 processes, in both ways")
+        let want = if threads_wait {
+            8
+        } else {
+            programs::MEASURED.len()
+        };
+        assert_eq!(ran, want, "measured rows that ran")
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.

@@ -14,7 +14,7 @@
 | *(inferred)* | I concluded it, and nobody has tried it |
 | *(record)* | Nobody has asked yet, or only 7.0 was asked where it may matter. 4.0 asks |
 
-Everything traced or asked comes from **Linux 7.0.14 on x86-64**, with glibc 2.41, on a busy virtual machine with 8 CPUs. Carrick answers like 6.12, and I couldn't ask 6.12, nor any arm64 machine. What a C library does was seen from outside for glibc, and read in the source for musl 1.2.5 (MIT). **I built nothing, so no signature here has been compiled.** That is what 4.1 is for.
+Everything traced or asked in the initial draft comes from **Linux 7.0.14 on x86-64**, with glibc 2.41, on a busy virtual machine with 8 CPUs. Since then (2026-12-26), 6.12.115 on x86-64 and 7.0 on arm64 have been asked (see 4.0 and section 4, item 7). What a C library does was seen from outside for glibc, and read in the source for musl 1.2.5 (MIT). **The initial draft built nothing;** 4.1 compiles the shared signatures, and several items below (`vfork`, `Loan`, `OldSpace`, `narrow`, `commit_space`, and 4.11's first remedy) have since landed on `main`.
 
 ## 1. What will work
 
@@ -152,7 +152,7 @@ I read all of `carrick-kernel`, `carrick-mem` and `carrick-guest-linux` for this
 | **K12** | `thread.rs:445–447` | `Exiting::put` is a `todo!` | 4.6, in another form |
 | **K13** | `fork.rs:47–80` | There is only one way to make a thread: with a copy of the memory, in a new process | 4.3 (sibling), 4.9 (lent memory) |
 | **K14** | `process.rs:223–235`; F5's `Want::Sole` | `narrow` tells nobody, and is granted while others still run. They would go on in memory that is about to be thrown away | 4.9 |
-| **K15** | `process.rs:419–427` | A `Loan` names the lender's *process*. If two of its threads `vfork` at once, one's child would wake the other | 4.9 |
+| **K15** | `process.rs:419–427` | *(Mended on `main`)* A `Loan` now names the lender's thread rather than its process | landed |
 | **K16** | `thread.rs:363–369`, `sched.rs:621–635` | A thread gives its CPU away only when something interrupts it. One that spins until its sibling has done something waits for ever, if that one waits for the CPU | 4.7 |
 | **K17** | `sched.rs:286–290` | `Seat` may be shared because only the run queue and the thread's word hand it on. A time slice is a third way, so the reason has to be written again | 4.7 |
 | **K18** | `sched.rs:429–469` | `put` and `take` know no thread that may run only on some CPUs | 4.7 |
@@ -278,7 +278,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 | `contended`, `trees` | timed: a mutex that four threads want; four threads that allocate and free trees with musl's allocator, which has one lock | 4.14, 4.16 |
 | `crowd` | 1,000 threads that wait at one word, are woken by one call, and end at once | 4.3, 4.5 |
 
-**What Linux said.** All of it was *(asked)* on 7.0.14 first. By now the records of both CPUs say it, from 7.0. Linux 6.12.115 on x86-64 says the same as each of them (`cargo test -p carrick-ladder --test native`). Nobody has asked a 6.12 on arm64 yet. A star means that the manual page says something else.
+**What Linux said.** All of it was *(asked)* on 7.0.14 first. By now the records of both CPUs say it, from 7.0. On 2026-12-26, Linux 6.12.115 on x86-64 said the same as each of them (`cargo test -p carrick-ladder --test native`). Nobody has asked a 6.12 on arm64 yet. A star means that the manual page says something else.
 
 *Futexes:*
 
@@ -336,7 +336,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 
 *Files:* `carrick-kernel/src/{thread,process,fork,sched}.rs`; `carrick-mem/src/space.rs`; `carrick-wire/src/{record,cpus}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `regs.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,clone}.rs`; the ladder's `tests/interface/`.
 
-**Threads,** which 4.3 and 4.9 fill in:
+**Threads,** which 4.3 and 4.9 fill in *(note: `vfork`, `Loan`, `OldSpace`, `narrow` and `commit_space` have since landed on `main` with `Loan` naming the thread, so `Memory::Lent`, `Lent` and `waited_for` below are no longer needed)*:
 
 ```rust
 // carrick-kernel
@@ -1012,29 +1012,34 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 | | Question | How it's decided | Until then |
 |---|---|---|---|
-| **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. If one thread is too slow, 4.11's first remedy; if only four are, its second and third | none is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
+| **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. 4.11's first remedy is already on `main` (#4821); these numbers decide *whether* another remedy is built, and a trace of the same row decides *what* (see below) | none of the remaining remedies is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
 | **2** | Must a lock be split, and which? | 4.14 | one lock |
 | **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
 | **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
 | **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
-| **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took | `SLICE2.md`'s way, with the list held for all of it |
+| **6** | What does a fork cost the other threads of a large program? | `touches` with a sibling that forks: the longest time that one touch took *(program not written yet; `touches_beside` does not do it)* | `SLICE2.md`'s way, with the list held for all of it |
 | **7** | What does 6.12 say where only 7.0 was asked, and what does arm64 say? | 4.0. **Answered on 2026-12-26:** 6.12 on x86-64 says the same as every record, and arm64's 7.0 differs only where a program's facts say so | a 6.12 on arm64 hasn't been asked |
 | **8** | How deep is the stack of a farewell, whose word is in a page that has to be copied? | the idle check's marks | the limit of 12 KiB holds |
 
-**Item 1: which numbers are good enough.** Written down on 2026-12-26, before anybody had measured. This says when 4.11 builds something, and which of its remedies.
+**Item 1: which numbers are good enough.** Written down on 2026-12-26, before anybody had measured. These numbers decide *whether* 4.11 builds something; a trace of the same row decides *what* (`AGENTS.md`, 2026-12-26).
 
-`against-docker` has a row for each: `touches-1`, `-2`, `-4` and `-8` go through their memory in order, as most programs do. With `-apart` behind the name every write is a fault of its own, on both sides. With `-processes`, processes do it instead of threads, and carrick runs those today. Each row has 256 MiB in a round, all of it new, however many share it. The tool says how long one page took: the time that went by, divided by all pages.
+`against-docker` has a row for each: `touches-1`, `-2`, `-4` and `-8` go through their memory in order, as most programs do. With `-apart` behind the name every write is a fault of its own, on both sides. With `-processes`, processes do it instead of threads, and carrick runs those today. Each row has 256 MiB in a round, all of it new, however many share it. The tool says how long one page took (to take, touch and give back): the time that went by, divided by all pages.
 
 ```sh
-cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 touches-1 touches-4 touches-1-apart touches-4-apart
+cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 touches-1 touches-4 touches-4-processes touches-1-apart touches-4-apart touches-4-processes-apart
 ```
 
-| Rows | Good enough, and nothing is built | Not good enough | Then |
+| Rows | Good enough, and nothing is built | Not good enough | What to trace and compare |
 |---|---|---|---|
-| `touches-1` | a page takes at most 4 µs longer than in Docker | more than 10 µs longer | the third remedy: the way of one fault is too long, whoever else is there |
+| `touches-1` | a page takes at most 4 µs longer than in Docker | more than 10 µs longer | trace `touches-1`: the way of one fault is too long, whoever else is there (candidate: third remedy) |
 | `touches-1-apart` | at most 3 times as long as in Docker | more than 5 times | the same |
-| `touches-4`, `touches-4-apart`, with 4 CPUs | what the two lines above say, *and* no longer than one thread's page | longer than one thread's page | the second remedy, because they stand in line at the list. If `touches-4-processes` shows the same, the list isn't the reason but the kernel's lock or the frames, and then it's the third |
+| `touches-4`, with 4 CPUs | what `touches-1` says, *and* no longer than one thread's page | longer than one thread's page | compare with `touches-4-processes` and trace both: if `touches-4-processes` is fast, threads stand in line at the list (candidate: second remedy); if both are slow, the kernel's lock or the frames are contended (candidate: third remedy) |
+| `touches-4-apart`, with 4 CPUs | what `touches-1-apart` says, *and* no longer than one thread's page | longer than one thread's page | compare with `touches-4-processes-apart` and trace both, for the same reason |
 | `touches-2`, `touches-8` | | | nothing by themselves. They show how it goes on, and 4.14 wants them |
+
+**How each row is traced** (always bounded with a timeout, never inside a run compared with Docker):
+- **On Linux (KVM):** `sudo bpftrace` with `profile:hz:99` (CPU time), `tracepoint:sched:sched_switch` (time waiting), and `tracepoint:kvm:kvm_exit` (guest exits by `guest_rip`, resolved against the kernel symbols), plus the kernel's own lock-hold and wait counts for waits inside the guest (see #5146).
+- **On a Mac (HVF):** `sudo dtrace` with `profile-97` (`ustack()`) and `syscall:::`, plus the kernel's own lock-hold and wait counts inside the guest.
 
 *If it's between the two,* `sort` itself decides, and nothing is built before that.
 
