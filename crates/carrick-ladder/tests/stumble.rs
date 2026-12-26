@@ -40,7 +40,7 @@
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    facts::{self, ABORTS, Came, exits},
+    facts::{self, Came, OTHERS, WITH_A_LIBRARY},
     gets_on::{GetsOn, Limits, Work},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
@@ -437,10 +437,6 @@ fn without_memory(call: Call) -> &'static [Came] {
 /// ends were these.
 static AFTER: LazyLock<Vec<(&str, &[End])>> =
     LazyLock::new(|| facts::each(|facts| facts.after.map(|after| after.ends)));
-const OTHERS: &[End] = &[exits(1)];
-/// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
-/// there is no child. Otherwise they say what a call has answered, and go on.
-const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
