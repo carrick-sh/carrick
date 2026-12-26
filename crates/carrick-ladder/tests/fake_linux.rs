@@ -6308,3 +6308,18 @@ fn a_group_without_its_leader() {
         in_this_order(all, begins, &[SECOND, FIRST])
     })
 }
+/// A call that writes one word across an unmapped first page and an untouched second page returns EFAULT even when no
+/// memory is free, without allocating the second page or killing the process.
+#[test]
+fn a_whole_write_faults_on_its_first_page_without_memory() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.asks([TIME, FAR - 4, 0], Errno::EFAULT.into());
+    all.ends();
+    alone(
+        "a_whole_write_faults_on_its_first_page_without_memory",
+        || without_memory_from(SECOND, &program(&all.0, begins.0)),
+    )
+}
