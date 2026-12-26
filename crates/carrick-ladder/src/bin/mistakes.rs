@@ -98,16 +98,13 @@ fn main() -> ExitCode {
         }
     };
     let far = |why: &Option<Why>| why.as_ref().is_some_and(|why| !why.is_near());
-    let left_to_others = reached
-        .iter()
-        .flatten()
-        .filter(|why| near && far(why))
-        .count();
+    let mut for_others: BTreeSet<&str> = BTreeSet::new();
     let reached = reached.map(|mut reached| {
-        reached
-            .iter_mut()
-            .filter(|why| near && far(why))
-            .for_each(|why| *why = None);
+        let its = all.iter().zip(&mut reached);
+        for (mistake, why) in its.filter(|(_, why)| near && far(why)) {
+            for_others.insert(mistake.name);
+            *why = None
+        }
         reached
     });
     // Whatever a batch brings has had this in its own pull request.
@@ -196,11 +193,13 @@ fn main() -> ExitCode {
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
     let could = all.len();
+    let is_for_others = |mistake: &&Planted| !try_all && for_others.contains(mistake.name);
+    let left_to_others = all.iter().filter(is_for_others).count();
     all.retain(|mistake| try_all || !is_left_out(mistake.name));
     let mut only = Vec::new();
     if let Some(commit) = &since {
-        let left = could - all.len();
-        if left > 0 {
+        let left = could - all.len() - left_to_others;
+        if left + left_to_others > 0 {
             only.push(format!("change since {commit}"))
         }
         let of_all = |why: &&Why| matches!(why, Why::Everything(_));
@@ -212,6 +211,7 @@ fn main() -> ExitCode {
                 "All {could} mistakes are tried. A pull request would leave {} out.",
                 reached.values().filter(|why| why.is_none()).count()
             ),
+            _ if left == 0 && left_to_others > 0 => {}
             Some(_) | None => println!(
                 "{left} of {could} mistakes are left out, because we know each file that has changed, and none of them reaches these. \
                  `scripts/mistakes.sh list --since {commit}` names them, and says why the others are tried. A batch and the night try \
