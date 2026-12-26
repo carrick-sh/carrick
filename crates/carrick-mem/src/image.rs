@@ -1,4 +1,8 @@
 //! The packed images that the host has mapped.
+#![expect(
+    clippy::disallowed_types,
+    reason = "whoever publishes a page as code releases, and whoever finds its bit acquires"
+)]
 use crate::{NoMemory, Sys};
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, HeapL, Law, Level, Locked, MaySleep};
