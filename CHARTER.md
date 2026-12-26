@@ -98,6 +98,9 @@ all.
   than 12 of its 16 KiB.
 - **Nothing is left behind.** After 2,000 rounds of a workload, such as a fork,
   the kernel has exactly as much in use as after 1,000.
+- **Tracing shows where the time goes, not guessing.** Before anybody makes
+  something faster, a trace of the running program says where it spends its time
+  or waits: `bpftrace` on Linux, `dtrace` on a Mac. (Owner, 2026-12-26)
 - **Tools catch the bad habits that slip easily into Rust code:** numbers that
   wrap or lose bits, hidden panics, swallowed cases, ignored results, unsafe
   code without a reason. The tree has no findings, and a rule that mostly makes
