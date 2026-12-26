@@ -1,0 +1,37 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "084c51433d5b437148291a6798de9ca2ae33f7139804746dfbe683edd440f102",
+  "args": [
+    "crowd"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 266,
+  "stdout_sha256": "d90410b7c77dfbd7cf611fce25d0453f7a4bf78cfda0da3b42ecb4202170272e",
+  "stdout": "six threads wait for thirty children that end at once\n  children, in all rounds 1500\n  their codes together 21750\n  other answers 0\nthree threads each make children, and wait for any\n  nobody heard of none 1\n  children 600\n  other answers 0\n  then there is none -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c974976dceaab24bc08088b3b44392d9849510e0aeb854cb538ef3487598df25",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      56,
+      61,
+      202,
+      293
+    ],
+    "unnoticed": []
+  }
+}
