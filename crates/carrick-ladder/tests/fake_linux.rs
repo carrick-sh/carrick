@@ -5396,12 +5396,15 @@ fn a_launch_without_memory_is_refused() {
 /// There is no memory for the page where a parent wants its child's number. The child is there already, so its parent is killed.
 /// The child doesn't wait for it any more.
 ///
-/// The parent has borrowed the first process's memory, and as many frames as its fork needs, and no more. Nobody has to know that
-/// count: with fewer it hears ENOMEM, and with more nobody is killed.
+/// The parent has borrowed the first process's memory, and as many frames as its fork needs, and hardly more. Nobody has to know that
+/// count: with fewer it hears ENOMEM, and with many more nobody is killed. The number goes to a place far from all others. A page there
+/// also needs its list and its page tables, and a fork never leaves that much over.
 #[test]
 fn a_parent_without_memory_for_the_number_is_killed() {
-    /// More than a fork takes here.
+    /// More than a fork and that page take here.
     const MOST: u32 = 16;
+    /// Nothing else is in the same GiB.
+    const PLACE: u32 = 0x6000_0000;
     let lends = |frames: u32| {
         let mut all = Family::new();
         let child = all.here();
@@ -5410,7 +5413,7 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         // The first process comes here too if it couldn't lend.
         let parent = all.here();
         all.is_told(GETPID, 2);
-        all.forks_like_glibc(child, 3, [GIVES, 0]);
+        all.forks_like_glibc(child, 3, [PLACE, 0]);
         all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
         let begins = all.here();
         all.lends([VFORK[0], frames.into(), 0], parent, 2);
@@ -5419,12 +5422,30 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         all.waits(3, 3);
         all.waits_for_nobody();
         all.ends();
-        program(&all.0, begins.0)
+        let (code, len) = (code(&all.0), PAGE);
+        let writes = |at| Part {
+            at,
+            may: SegmentFlags::WRITE,
+            bytes: &[],
+            len,
+        };
+        let parts = [
+            Part {
+                at: AT,
+                may: SegmentFlags::EXECUTE,
+                bytes: &code,
+                len,
+            },
+            writes(OWN),
+            writes(PLACE.into()),
+        ];
+        linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN)
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        let mut job = 0;
         let mut ends_the_parent = |frames: &u32| {
-            let job = frames + 1;
+            job += 1;
             launch_linux(&mut host, job, [0; 3], &lends(*frames));
             slow.serve(&mut host, |_, _| ());
             match slow.news.last() {
@@ -5432,8 +5453,17 @@ fn a_parent_without_memory_for_the_number_is_killed() {
                 _ => panic!("with {frames} frames a child waits for ever"),
             }
         };
-        let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
-        assert_eq!(found.len(), 1, "with so many frames: {found:?}");
+        // Twice, because the heap keeps a page that it had to buy for the first.
+        for round in 0..2 {
+            let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
+            let is_one_run = found.windows(2).all(|two| two[0] + 1 == two[1]);
+            let is_inside =
+                !found.is_empty() && !found.contains(&0) && !found.contains(&(MOST - 1));
+            assert!(
+                is_one_run && is_inside,
+                "round {round}, with so many frames: {found:?}"
+            )
+        }
         stop(host)
     })
 }

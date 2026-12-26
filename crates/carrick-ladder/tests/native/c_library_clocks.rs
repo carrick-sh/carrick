@@ -80,10 +80,13 @@ impl Line {
 fn clocks_has_its_numbers_from_the_c_library() {
     for arch in TargetArch::ALL {
         let said = recorded(arch);
-        let mut all = SLICES.iter().flat_map(|early| early.cases(arch));
-        let case = all.find(|case| case.name == "clocks-cpu-time");
-        let now = Linux::taken(arch).expect("the runner's files are committed");
-        let record = early_record_of(case.expect("it is ours"), arch, &now);
+        let mut all = SLICES
+            .iter()
+            .flat_map(|early| early.cases(arch).map(move |case| (case, early.image)));
+        let case = all.find(|(case, _)| case.name == "clocks-cpu-time");
+        let (case, image) = case.expect("it is ours");
+        let now = Linux::taken(arch, image).expect("the runner's files are committed");
+        let record = early_record_of(case, arch, &now);
         let record = record.expect("its record").stdout.expect("a short one");
         for (title, all) in [
             (

@@ -591,6 +591,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
+        // None of them is a folder.
+        Call::Fchdir => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
@@ -669,8 +671,9 @@ fn no_random_call_silences_its_program() {
     }
 }
 
-/// Memory that nobody has used before comes when a program writes to it. That's one fault for each page, which our kernel
-/// answers by itself: no CPU leaves the guest for it.
+/// Memory that nobody has used before comes when a program writes to it. That's a fault, which our kernel answers by itself: no
+/// CPU leaves the guest for it. A program that goes through it in order takes few of them. In each 2 MiB they bring 1, 1, 2, 4, 8,
+/// 16 and 32 pages, and then 64 each.
 #[test]
 fn first_touch_makes_no_exit() {
     alone(|| {
@@ -684,10 +687,16 @@ fn first_touch_makes_no_exit() {
         let all = life(&["each"], b"25600 pages\n");
         let mut want = life(&["none"], b"00000 pages\n");
         const PAGES: u64 = 25_600;
+        // 14 for each whole 2 MiB. It begins a few pages after such a border, and elsewhere on each kind of CPU.
+        const FAULTS: u64 = if cfg!(target_arch = "x86_64") {
+            707
+        } else {
+            711
+        };
         // Each 2 MiB needs a page table and a block of the set, and the heap has two pieces for those.
         const AROUND: u64 = 2 * PAGES.div_ceil(512);
         for (what, more) in [
-            (Count::Fault, PAGES),
+            (Count::Fault, FAULTS),
             (Count::FrameOut, PAGES + AROUND),
             (Count::FrameBack, PAGES + AROUND),
             (Count::PieceOut, AROUND),

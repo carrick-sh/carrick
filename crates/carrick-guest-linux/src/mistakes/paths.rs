@@ -19,6 +19,9 @@ carrick_wire::mistakes! {
     AWalkNeverBreathes => [
         "carrick-guest-linux paths::tests::a_long_walk_breathes" says "names in 0 steps",
         "carrick-guest-linux paths::tests::a_long_walk_is_killed" says "it goes on and on"];
+    /// There is no memory for a path, and the program hears that there's no such file. A loader or a shell then looks elsewhere, and
+    /// nobody ever hears why.
+    NoMemoryIsNoFile => ["carrick-ladder a_program_from_an_image_stumbles" says "first_file on"];
     /// An empty path leads to where the program is.
     AnEmptyPathIsTheFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "an empty path"];
     /// A path that begins with a slash still wants a descriptor that is a folder.

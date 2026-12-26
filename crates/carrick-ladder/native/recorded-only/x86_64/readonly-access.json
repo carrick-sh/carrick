@@ -1,0 +1,33 @@
+{
+  "program": "readonly",
+  "arch": "x86_64",
+  "program_sha256": "363f717387db2fee3e9c200c27cf646063535fb8a6791ecdf44a603e98394562",
+  "args": [
+    "access"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "b14420db05d3a325b7ae512979feb2475af5f753704c52e6d6c46c32d676c270",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2327,
+  "stdout_sha256": "ac296327f62761d30c9e82ea581a6f303605d153f32c6f94028a85cc2727ac53",
+  "stdout": "a file\n  is it there? 0\n  may one read it? 0\n  write? -30\n  run? -13\n  read and write? -30\n  write and run? -13\n  all three? -13\n  a mode that there isn't -22\na file that nobody may read\n  is it there? 0\n  may one read it? 0\n  write? -30\n  run? -13\n  read and write? -30\n  write and run? -13\n  all three? -13\n  a mode that there isn't -22\na program\n  is it there? 0\n  may one read it? 0\n  write? -30\n  run? 0\n  read and write? -30\n  write and run? -30\n  all three? -30\n  a mode that there isn't -22\na folder\n  is it there? 0\n  may one read it? 0\n  write? -30\n  run? 0\n  read and write? -30\n  write and run? -30\n  all three? -30\n  a mode that there isn't -22\na link to a file\n  is it there? 0\n  may one read it? 0\n  write? -30\n  run? -13\n  read and write? -30\n  write and run? -13\n  all three? -13\n  a mode that there isn't -22\na link to nothing\n  is it there? -2\n  may one read it? -2\n  write? -2\n  run? -2\n  read and write? -2\n  write and run? -2\n  all three? -2\n  a mode that there isn't -22\na link to itself\n  is it there? -40\n  may one read it? -40\n  write? -40\n  run? -40\n  read and write? -40\n  write and run? -40\n  all three? -40\n  a mode that there isn't -22\nnothing\n  is it there? -2\n  may one read it? -2\n  write? -2\n  run? -2\n  read and write? -2\n  write and run? -2\n  all three? -2\n  a mode that there isn't -22\nnothing, and a slash\n  is it there? -2\n  may one read it? -2\n  write? -2\n  run? -2\n  read and write? -2\n  write and run? -2\n  all three? -2\n  a mode that there isn't -22\nnothing, in a folder that isn't there\n  is it there? -2\n  may one read it? -2\n  write? -2\n  run? -2\n  read and write? -2\n  write and run? -2\n  all three? -2\n  a mode that there isn't -22\nbehind a file\n  is it there? -20\n  may one read it? -20\n  write? -20\n  run? -20\n  read and write? -20\n  write and run? -20\n  all three? -20\n  a mode that there isn't -22\nwith flags\n  none -30\n  AT_EACCESS -30\n  a link itself: is it there? 0\n  may one write it? -30\n  run it? 0\n  an empty path -2\n  and AT_EMPTY_PATH 0\n  a flag that nobody knows -22\n  that flag, and no such file -22\n  that flag, and a wrong mode -22\n  a wrong mode, and no such file -22\n`faccessat` with an unknown flag, for which it has no place 0\nfrom a descriptor\n  a folder 0\n  not open -9\n  not open, and a path from the root 0\n  no text -14\n  no text, and a wrong mode -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5d1e167456ccfbcf31278ad60cbbc19d9484b3a962f5b239c6b32d3db0effb96",
+    "noticed": [
+      1,
+      257,
+      269,
+      439
+    ],
+    "unnoticed": []
+  }
+}

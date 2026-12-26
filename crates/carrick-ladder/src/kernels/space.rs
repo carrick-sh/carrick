@@ -1,4 +1,4 @@
-//! The rows of `kernel/space_tests.rs`.
+//! The rows of `kernel/space_tests.rs`, and then those of `kernel/new_pages_tests.rs`.
 use super::each_cpu;
 use carrick_bare::TestSpec;
 
@@ -32,5 +32,15 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_mapping_takes_anothers_place"),
     each_cpu("more_than_64_pages_go_in_turns"),
     each_cpu("ids_are_reused_safely"),
+    each_cpu("new_pages_in_order_come_together"),
+    each_cpu("new_pages_here_and_there_come_alone"),
+    each_cpu("new_pages_stay_in_their_place"),
+    each_cpu("new_code_comes_page_by_page"),
+    each_cpu("new_pages_go_back_one_by_one"),
+    each_cpu("a_block_goes_in_one"),
+    each_cpu("a_child_has_new_pages_of_its_own"),
+    each_cpu("whoever_needs_memory_gets_what_came_along"),
+    each_cpu("somebody_is_there_before_new_pages"),
+    each_cpu("somebody_writes_as_a_page_goes"),
     each_cpu("touches_in_time"),
 ];

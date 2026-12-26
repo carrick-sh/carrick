@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::old(
     "std-slice3",
     "accessx",
     &[Facts::of(Case {
-        files: Files::Image,
+        files: Files::Of(Image::Small),
         ..Case::plain("accessx")
     })],
 );

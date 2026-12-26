@@ -12,8 +12,8 @@ use carrick_ladder::{
         right, sorted, stop, took, write, writers, writers_to,
     },
     toy::{
-        AGAIN, HAS_ROOM, IS_BROKEN, LOOK, Refusal, START_BESIDE, TOY, WRITE_AGAIN, WRITE_ERROR,
-        WRITE_LINE, WRITE_NOW,
+        AGAIN, HAS_ROOM, IS_BROKEN, LOOK, MAX_CODE, Refusal, START_BESIDE, TOY, WRITE_AGAIN,
+        WRITE_ERROR, WRITE_LINE, WRITE_NOW,
     },
 };
 use carrick_wire::{
@@ -993,6 +993,127 @@ fn no_stream_left_is_no_memory() {
         }
         stop(host)
     })
+}
+/// Near the stream limit (room for only 2 streams left), a launch that fails closes and frees its streams before
+/// `NotStarted`, so an embedder launching again at once (even before answering `Report`) succeeds (#5043).
+#[test]
+fn an_embedder_launches_again_at_once_at_the_stream_limit() {
+    const STREAMS: usize = (carrick_wire::SLOTS - 2) / 3;
+    const EACH: usize = 2;
+    const HOLD_JOBS: usize = (STREAMS - 2) / EACH;
+    alone(
+        "an_embedder_launches_again_at_once_at_the_stream_limit",
+        || {
+            let ok_code = code(&[LEAVE]);
+            let bad_code = vec![0; MAX_CODE + 1];
+            let mut host = in_pieces::<{ 64 << 20 }, 1>(1);
+            let mut held_closes = Vec::with_capacity(STREAMS - 2);
+            // Fill STREAMS - 2 streams by holding Close replies of exited output-only jobs in large batches so the
+            // idle audit only runs between batches rather than after every job.
+            for batch in (0..HOLD_JOBS).collect::<Vec<_>>().chunks(50) {
+                for &idx in batch {
+                    launch(&mut host, (idx + 1) as u32, [0, 1, 2], &ok_code);
+                }
+                while let Some(asked) = host.next_request() {
+                    if matches!(asked.request, Request::Close { .. }) {
+                        held_closes.push(asked);
+                    } else {
+                        host.answer(asked, DONE);
+                    }
+                }
+            }
+            assert_eq!(held_closes.len(), STREAMS - 2, "only 2 streams left");
+
+            let mut next_job = (HOLD_JOBS + 1) as u32;
+            // Test: (1) load fails (BadProgram) with [in, out], (2) NoPersonality with [in, out],
+            // (3) partial open OOM (3 streams requested, only 2 fit -> NotStarted(NoMemory)).
+            for (case, who, stdio, payload, why) in [
+                (
+                    "bad_load",
+                    TOY,
+                    [1, 2, 0],
+                    bad_code.as_slice(),
+                    StartError::BadProgram,
+                ),
+                (
+                    "no_personality",
+                    NOBODY,
+                    [1, 2, 0],
+                    ok_code.as_slice(),
+                    StartError::NoPersonality,
+                ),
+                (
+                    "partial_open",
+                    TOY,
+                    [1, 2, 3],
+                    ok_code.as_slice(),
+                    StartError::NoMemory,
+                ),
+            ] {
+                let fail_job = next_job;
+                let retry_job = next_job + 1;
+                next_job += 2;
+
+                launch_as(&mut host, who, fail_job, stdio, payload);
+                let mut saw_close = 0usize;
+                let mut held_report = None;
+                while let Some(asked) = host.next_request() {
+                    match asked.request {
+                        Request::Open { .. } => host.answer(asked, DONE),
+                        Request::Close { .. } => {
+                            saw_close += 1;
+                            host.answer(asked, DONE);
+                        }
+                        Request::Report { job, news } if job == JobId(fail_job) => {
+                            assert_eq!(news, News::NotStarted(why), "{case}");
+                            assert_eq!(
+                                saw_close, 2,
+                                "{case}: both streams closed before NotStarted"
+                            );
+                            held_report = Some(asked);
+                            break;
+                        }
+                        other @ (Request::Recv { .. }
+                        | Request::Send { .. }
+                        | Request::NextCommand { .. }
+                        | Request::Report { .. }) => {
+                            panic!("{case}: unexpected {other:?}")
+                        }
+                    }
+                }
+                let held_report = held_report.expect("NotStarted arrived");
+
+                // Relaunch AT ONCE with 2 streams before answering the Report.
+                launch(&mut host, retry_job, [1, 2, 0], &ok_code);
+                host.answer(held_report, DONE);
+                let mut retry_news = Vec::new();
+                while let Some(asked) = host.next_request() {
+                    if let Request::Report { job, news } = asked.request
+                        && job == JobId(retry_job)
+                    {
+                        retry_news.push(news);
+                    }
+                    host.answer(asked, DONE);
+                }
+                assert_eq!(
+                    retry_news,
+                    [News::Loaded, EXITED],
+                    "{case}: immediate relaunch must find both streams free"
+                );
+            }
+
+            let mut wake = Vec::new();
+            for close in held_closes {
+                if let Some(late) = host.answer_ahead(close, DONE) {
+                    wake.push(late);
+                }
+            }
+            for late in wake {
+                host.interrupts(late);
+            }
+            stop(host);
+        },
+    )
 }
 
 const NOBODY: PersonalityName = PersonalityName::of(b"nobody");
