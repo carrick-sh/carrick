@@ -75,10 +75,12 @@ pub fn free_frames(cx: &mut Cx) -> usize {
     n
 }
 
-/// What `free_frames` finds if no frame is missing: every one, but for the two tables and that list.
+/// What `free_frames` finds if no frame is missing: every one, but for the three tables and that list.
 fn all_frames(cx: &Cx) -> usize {
     let stacks = Cpu::STACKS.div_ceil(8 * PAGE);
-    let given = (cx.free.end.0 - cx.free.start.0) as usize - stacks;
+    // A bit for each page of the first 2 GiB of images. Under Miri there is room for only 64 MiB.
+    let images = if cfg!(miri) { 1 } else { 16 };
+    let given = (cx.free.end.0 - cx.free.start.0) as usize - stacks - images;
     given - given.div_ceil(1 + PAGE / 4) - 64
 }
 

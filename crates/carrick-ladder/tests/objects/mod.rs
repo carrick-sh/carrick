@@ -847,24 +847,15 @@ fn an_images_code_runs() {
     })
 }
 
-/// Nobody can write to a page of an image. So one program publishes it as code, and all others of the machine find that done, also in
-/// another container of that image. Whoever may write to such a page has a copy, and that one is published each time.
+/// Nobody can write to a page of an image. So one program publishes it as code, and all others of the machine find that done. Whoever may write to such a page has a copy, and that one is published each time.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn an_images_code_is_published_once() {
     alone_with_files("objects::an_images_code_is_published_once", |cx| {
         let mut code = bytes_of(&Step::Call([1, 0, 0]).words()).to_vec();
         code.resize(PAGE, 0);
-        let mut files = Files::new(&[('a', code)]);
-        // The host maps an image once, so each launch of it names the same place.
-        let there = FakeCpu::map_image(files.image.file());
-        let launch = || {
-            // SAFETY: an image has been mapped there.
-            let image = unsafe { FakeCpu::image_at(there.start, there.end.0 - there.start.0) };
-            Node::root_of(image.expect("it's in its area")).expect("a good image")
-        };
-        files.root = launch();
-        let mut publishes = |files: &Files, rights: Rights, does: Access| {
+        let files = Files::new(&[('a', code)]);
+        let mut publishes = |rights: Rights, does: Access| {
             let before = FakeCpu::times_published();
             let space = Active::own(cx);
             files.map(cx, &space, ('a', 0), pages(0, 1), rights);
@@ -877,17 +868,57 @@ fn an_images_code_is_published_once() {
             cx.drain();
             FakeCpu::times_published() - before
         };
-        assert_eq!(publishes(&files, RUN, Access::Execute), 1, "the first");
+        assert_eq!(publishes(RUN, Access::Execute), 1, "the first");
         for _ in 0..2 {
-            let more = publishes(&files, RUN, Access::Execute);
-            assert_eq!(more, 0, "a page of an image is published again");
-            files.root = launch()
+            let more = publishes(RUN, Access::Execute);
+            assert_eq!(more, 0, "a page of an image is published again")
         }
         let all = Rights { write: true, ..RUN };
         for _ in 0..2 {
-            let own = publishes(&files, all, Access::Write);
+            let own = publishes(all, Access::Write);
             assert_eq!(own, 1, "a page that somebody can write to")
         }
+    })
+}
+
+/// Only the images' first 2 GiB have a bit for each page. A page behind them has none, so it's published for each program, whatever the
+/// page 2 GiB before it says.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn code_behind_the_bits_runs() {
+    const WITH_BITS: u64 = 2 << 30;
+    alone_with_files("objects::code_behind_the_bits_runs", |cx| {
+        let new = |n: u64| {
+            let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+            code.resize(PAGE, 0);
+            Files::new(&[('a', code)])
+        };
+        let first = new(1);
+        let its_len = first.bytes().len() as u64;
+        // The images follow each other. Nobody writes to this one, so it takes no room on the host.
+        let path = env::temp_dir().join(format!("carrick-nothing-{}", process::id()));
+        let mut how = File::options();
+        let between = how.read(true).write(true).create_new(true).open(&path);
+        fs::remove_file(&path).expect("nobody else needs its name");
+        let between = between.expect("a new file");
+        between.set_len(WITH_BITS - its_len).expect("nothing in it");
+        FakeCpu::map_image(&between);
+        let behind = new(2);
+        let mut runs = |files: &Files, its: u64| {
+            let before = FakeCpu::times_published();
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 1), RUN);
+            let touched = space.resolve(&mut cx.at, &cx.me, va(place(0)), Access::Execute);
+            touched.expect("it may be run");
+            let (trap, regs) = space_tests::run(va(place(0)));
+            let ran = matches!(trap, Trap::Syscall { .. }).then(|| regs.call[0]);
+            assert_eq!(ran, Some(its), "it runs other code: {trap:?}");
+            drop(space);
+            cx.drain();
+            FakeCpu::times_published() - before
+        };
+        assert_eq!([(); 2].map(|()| runs(&first, 1)), [1, 0], "with a bit");
+        assert_eq!([(); 2].map(|()| runs(&behind, 2)), [1, 1], "without one")
     })
 }
 

@@ -772,8 +772,8 @@ carrick_wire::mistakes! {
     EachProgramPublishesAgain => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
     /// An image's page counts as published before it is. Another CPU that comes to it just then runs what its cache had there.
     ItCountsAsPublishedTooEarly => ["carrick-ladder objects::two_publish_one_page_at_once" says "it runs other code beside whoever publishes it"];
-    /// Another container of an image that is there already gets bits of its own, and so all its code is published again.
-    EachLaunchForgetsWhatIsPublished => ["carrick-ladder objects::an_images_code_is_published_once" says "a page of an image is published again"];
+    /// There are only so many bits. A page behind them has the bit of another one, and counts as published once that is.
+    TheBitsBeginAgain => ["carrick-ladder objects::code_behind_the_bits_runs" says "it runs other code"];
     /// After a fork, whoever writes to shared memory gets a page of its own.
     ASharedPageIsCopied => ["carrick-ladder rows::both_find_the_same_new_page" says "a page of shared memory"];
     /// Two programs bring the same page of shared memory, and the second one doesn't look again.

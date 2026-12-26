@@ -188,8 +188,7 @@ pub fn moved_code_runs(cx: &mut Cx) {
 fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
     let images = start::record().images();
     // SAFETY: `tests/code.rs` starts the rows that come here, and its machine has an image of this length.
-    let image = unsafe { ImageBytes::new::<OneEach, _>(&mut cx.at, images.start, IMAGE) };
-    let image = image.expect("memory for its bits");
+    let image = unsafe { ImageBytes::new::<OneEach>(images.start, IMAGE) };
     let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
     let name = Name::new(name.as_bytes()).expect("a name");
     let file = root.lookup(&mut cx.at, &cx.me, name, Until::default());

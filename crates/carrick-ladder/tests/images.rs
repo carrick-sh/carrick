@@ -138,7 +138,7 @@ fn an_image_is_in_its_area() {
             let there = FakeCpu::map_image(image(b"some").file());
             let (at, len) = (there.start.0, there.end.0 - there.start.0);
             // SAFETY: there is one at `at`, and nobody looks into any other.
-            let is_one = |at, len| unsafe { FakeCpu::image_at(Gpa(at), len) }.is_some();
+            let is_one = |at, len| unsafe { ImageBytes::new::<Fake>(Gpa(at), len) }.is_some();
             assert!(is_one(at, len));
             let wrong = [
                 (at - BLOCK, BLOCK, "in RAM"),
@@ -161,7 +161,7 @@ fn mapped(image: Image) -> (Gpa, ImageBytes) {
     let there = FakeCpu::map_image(image.file());
     let len = there.end.0 - there.start.0;
     // SAFETY: it was mapped just now.
-    let bytes = unsafe { FakeCpu::image_at(there.start, len) };
+    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
     (there.start, bytes.expect("it's in its area"))
 }
 /// So a program can tell two files of two images apart, whatever the images call them.

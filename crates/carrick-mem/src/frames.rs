@@ -72,18 +72,20 @@ pub struct Memory<S: Sys> {
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
-    pub(crate) images: Images<S>,
+    pub(crate) images: Images,
 }
 impl<S: Sys> Memory<S> {
-    /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
-    /// each frame. `images` is what the boot record keeps for images.
+    /// Takes the start of `free` for three tables of its own: a bit for each place that a stack can have, one for each page of the
+    /// first images, and 4 bytes for each frame. `images` is what the boot record keeps for images.
     ///
     /// # Safety
     /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
     /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
     /// never moves again.
     pub unsafe fn new(free: Range<Gpa>, images: Range<Gpa>) -> Memory<S> {
-        let rest = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
+        let published = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
+        let Pages(its) = Images::table(&images);
+        let rest = Gpa(published.0 + (its * PAGE) as u64);
         check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
             // SAFETY: the caller's.
@@ -95,7 +97,8 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Links::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
-            images: Images::in_room(images),
+            // SAFETY: the caller's.
+            images: unsafe { Images::new::<S>(images, published) },
         }
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor
