@@ -852,7 +852,9 @@ carrick_wire::mistakes! {
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
     /// Shared memory has ended, and the next piece gets its address. Whoever still means the old one finds the new one.
-    AnObjectsAddressIsItsName => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects"];
+    AnObjectsAddressIsItsName => [
+        "carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects",
+        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects"];
     /// The same for a program's memory.
     ASpacesAddressIsItsNumber => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one number for two spaces"];
     /// Two programs have mapped other parts of the same memory, and whoever asks counts from where each mapping begins. So they don't
@@ -861,7 +863,9 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::whose_a_place_is" says "the same byte at another address",
         "carrick-ladder objects::whose_a_place_in_a_file_is" says "the same byte at another address"];
     /// All of a page counts as one place.
-    APageIsOnePlace => ["carrick-ladder rows::whose_a_place_is" says "the byte behind it"];
+    APageIsOnePlace => [
+        "carrick-ladder rows::whose_a_place_is" says "the byte behind it",
+        "carrick-ladder whose_a_place_is" says "the byte behind it"];
     /// A place in shared memory looks like one that only this program has.
     ASharedPlaceIsACopy => ["carrick-ladder rows::whose_a_place_is" says "everybody has it"];
     /// Somebody owns a place where nobody may do anything.
