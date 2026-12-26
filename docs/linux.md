@@ -505,7 +505,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A pipe that has nothing in it isn't readable.
 
 - **An answer whose end is in a bad address, on arm64.**
-  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl` and `FIONREAD` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
+  The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday` and `waitid`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.
   *Why:* Which ones is up to how its kernel copies, and nobody promises that. The program has the error, and no program is known that looks at the rest.
 
 - **A child gets both ends of a new pipe, or neither.**
