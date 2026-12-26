@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 
 mod support;
 
-const PC: u64 = 0x2d04_0000_1000;
-const VBAR: u64 = 0x2d04_0000_8000;
+const PC: u64 = 0x2d_0000_1000;
+const VBAR: u64 = 0x2d_0000_8000;
 
 /// One 4 KiB page of test memory.
 struct TestPage([u8; TEST_PAGE as usize]);
