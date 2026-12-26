@@ -5,6 +5,10 @@ carrick_wire::mistakes! {
     /// A program makes calls again and again, and a test waits for it for ever.
     ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
         says "it calls again and again"];
+    /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
+    AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// The runner names a case that the test doesn't have, and the test runs nothing and passes.
+    NobodyHasThisCase => ["carrick-ladder named::tests::a_case_that_nobody_has_is_no_pass" says "it would run nothing and pass"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];

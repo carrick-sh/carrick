@@ -1,0 +1,168 @@
+//! Which case has to notice a planted mistake. A test that goes through many cases stops at the first one that differs. So each new case
+//! could notice a mistake before the one that its list names, and the words were wrong. Now the runner says which case that is, and the
+//! test runs this one alone. Without a mistake it runs them all.
+use crate::programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished};
+use carrick_wire::{Planted, Witness, wrong};
+use std::env;
+
+/// So the runner tells it to the test.
+pub const CASE: &str = "CARRICK_CASE";
+/// What stands behind the name of a case that differs.
+const DIFFERS: &str = ": not as on Linux";
+
+/// A test that goes through cases, as our lists name it, and which cases it has on a CPU.
+struct ByCase {
+    test: &'static str,
+    cases: fn(TargetArch) -> Vec<&'static Case>,
+}
+const BY_CASE: [ByCase; 2] = [
+    ByCase {
+        test: "carrick-ladder programs_from_the_manuals",
+        cases: from_the_manuals,
+    },
+    ByCase {
+        test: "carrick-ladder programs_that_only_need_children",
+        cases: only_need_children,
+    },
+];
+/// Each case of a program from the manual pages that has to pass.
+pub fn from_the_manuals(arch: TargetArch) -> Vec<&'static Case> {
+    let unfinished: Vec<_> = unfinished(arch, Form::First).collect();
+    let ours = |case: &&Case| {
+        MANUALS.iter().any(|spec| spec.name == case.program) && !unfinished.contains(&case.name)
+    };
+    slice_2(arch).filter(ours).collect()
+}
+/// They need nothing that isn't there as soon as a program can have children.
+pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
+    const NAMES: [&str; 13] = [
+        "forks",
+        "forks-written",
+        "forks-written-beside",
+        "forks-read",
+        "kills-fault",
+        "subshell",
+        "inherits",
+        "mappings-child",
+        "moves",
+        "remaps",
+        "remaps-limits",
+        "remaps-shared",
+        "forks_like_glibc-shared",
+    ];
+    let case = |name| slice_2(arch).find(|case| case.name == name);
+    let its = NAMES.map(|name| case(name).expect("it is on the list"));
+    its.to_vec()
+}
+
+/// The case that has to notice this. `None` if the whole test does, or if the kernel itself says these words.
+pub fn case_of(witness: &Witness) -> Option<&'static str> {
+    let is_ours = BY_CASE.iter().any(|by| by.test == witness.test);
+    let (case, _) = witness.says.split_once(DIFFERS)?;
+    (is_ours && !wrong!(AnyCaseMayNotice)).then_some(case)
+}
+/// What this run of a test goes through: all of its cases, or the one that the runner wants.
+///
+/// # Panics
+/// If it has no such case. A test without a case would pass.
+pub fn asked(all: Vec<&'static Case>) -> Vec<&'static Case> {
+    match env::var(CASE) {
+        Ok(name) => only(all, &name).unwrap_or_else(|why| panic!("{why}")),
+        Err(_) => all,
+    }
+}
+fn only(all: Vec<&'static Case>, name: &str) -> Result<Vec<&'static Case>, String> {
+    let its: Vec<_> = all.into_iter().filter(|case| case.name == name).collect();
+    if its.is_empty() && !wrong!(NobodyHasThisCase) {
+        return Err(format!(
+            "{CASE} is {name:?}, and this test has no such case"
+        ));
+    }
+    Ok(its)
+}
+/// The entries whose case doesn't run where the mistake is planted. They could never be noticed there.
+pub fn never_run(all: &[Planted]) -> Vec<String> {
+    const X86_64: (TargetArch, &str) = (TargetArch::X86_64, "x86-64");
+    const ARM64: (TargetArch, &str) = (TargetArch::Aarch64, "arm64");
+    let mut wrong = Vec::new();
+    for mistake in all {
+        let cpus = match mistake.only_on {
+            Some("x86_64") => &[X86_64][..],
+            Some("aarch64" | "aarch64-linux") => &[ARM64],
+            Some(_) | None => &[X86_64, ARM64],
+        };
+        for witness in mistake.tests {
+            let by = BY_CASE.iter().find(|by| by.test == witness.test);
+            let Some((by, name)) = by.zip(case_of(witness)) else {
+                continue;
+            };
+            for (arch, cpu) in cpus {
+                if only((by.cases)(*arch), name).is_err() {
+                    let (mistake, test) = (mistake.name, by.test);
+                    wrong.push(format!(
+                        "{mistake}: `{test}` has no case `{name}` on {cpu}, so nobody would notice it there"
+                    ))
+                }
+            }
+        }
+    }
+    wrong
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn by(test: &'static str, says: &'static str) -> Witness {
+        Witness { test, says }
+    }
+    const MANUAL: &str = "carrick-ladder programs_from_the_manuals";
+
+    #[test]
+    fn a_list_names_the_case() {
+        let named = |test, says| case_of(&by(test, says));
+        let heirs = "heirs: not as on Linux";
+        assert_eq!(
+            named(MANUAL, heirs),
+            Some("heirs"),
+            "any case may notice it"
+        );
+        // The kernel says so, in whichever case.
+        assert_eq!(named(MANUAL, "two children have one turn"), None);
+        // This one doesn't go through cases by itself.
+        assert_eq!(named("carrick-ladder thousand", heirs), None);
+    }
+
+    #[test]
+    fn a_case_that_nobody_has_is_no_pass() {
+        let all = || from_the_manuals(TargetArch::X86_64);
+        let names = |cases: Vec<&Case>| cases.iter().map(|case| case.name).collect::<Vec<_>>();
+        assert_eq!(only(all(), "heirs").map(names), Ok(vec!["heirs"]));
+        let why = only(all(), "nobody").expect_err("it would run nothing and pass");
+        assert_eq!(
+            why,
+            "CARRICK_CASE is \"nobody\", and this test has no such case"
+        );
+        assert!(all().len() > 1)
+    }
+
+    #[test]
+    fn a_case_that_doesnt_run_there_is_an_error() {
+        const fn planted(tests: &'static [Witness], only_on: Option<&'static str>) -> Planted {
+            Planted {
+                name: "a::Mistake",
+                tests,
+                only_on,
+                only_waits: None,
+                list: "",
+            }
+        }
+        const GONE: &[Witness] = &[by(MANUAL, "nobody: not as on Linux")];
+        const HERE: &[Witness] = &[by(MANUAL, "heirs: not as on Linux")];
+        let said = never_run(&[planted(HERE, None), planted(GONE, Some("x86_64"))]);
+        let error = "a::Mistake: `carrick-ladder programs_from_the_manuals` has no case `nobody` on x86-64, so nobody would notice it \
+                     there";
+        assert_eq!(said, [error]);
+        assert_eq!(never_run(&[planted(GONE, None)]).len(), 2, "on both CPUs");
+    }
+}

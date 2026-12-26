@@ -39,6 +39,11 @@ mod stand_in {
 
     #[test]
     #[ignore = "a stand-in, for the tests below"]
+    fn wants_the_case_of_heirs() {
+        assert_eq!(std::env::var("CARRICK_CASE").as_deref(), Ok("heirs"))
+    }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
     fn fails_if_planted() {
         assert!(env::var_os("CARRICK_PLANTED").is_none(), "{SAYS}");
     }
@@ -712,7 +717,38 @@ fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
         LONG
     };
     let cargo = env!("CARGO");
-    run_built(binaries, test, plant, cargo, &["--include-ignored"], limit)
+    run_built(
+        binaries,
+        test,
+        plant,
+        None,
+        cargo,
+        &["--include-ignored"],
+        limit,
+    )
+}
+
+/// The test itself hears which case the list names, and hears of none when nothing is planted.
+#[test]
+fn a_test_hears_which_case_is_meant() {
+    let binaries = [ours()];
+    let its = "carrick-ladder stand_in::wants_the_case_of_heirs";
+    let run = |case| {
+        let args = &["--include-ignored"];
+        run_built(
+            &binaries,
+            its,
+            Some("m::Any"),
+            case,
+            env!("CARGO"),
+            args,
+            LONG,
+        )
+        .how
+    };
+    assert_eq!(run(Some("heirs")), How::Passed);
+    assert_eq!(run(Some("nested")), How::Failed);
+    assert_eq!(run(None), How::Failed);
 }
 
 #[test]
