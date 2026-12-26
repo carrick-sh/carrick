@@ -61,74 +61,89 @@ impl Cpu {
     pub fn run(&mut self, blocks: u64) -> (u64, Stop<HostError>) {
         /// Only for a planted mistake: the CPUs take turns.
         static TURN: Mutex<()> = Mutex::new(());
-        let Cpu {
-            state,
-            shared,
-            id,
-            monitor,
-            runner,
-            cache,
-            work,
-            window,
-        } = self;
-        let control = &shared.interrupts.door(*id).control;
-        let mut memory = Memory::new(shared, id.0 as usize);
-        let mut ran = 0;
-        let stop = loop {
-            let left = blocks - ran;
-            let turn = wrong!(CpusTakeTurns).then(|| TURN.lock());
-            memory.come_in();
-            let report = run(
+        if self.state.broken {
+            return (0, Stop::Broken);
+        }
+        crate::state::guard_panic(self, |this| {
+            let Cpu {
                 state,
+                shared,
+                id,
                 monitor,
-                &mut memory,
                 runner,
-                BlockLimits::default(),
-                // Each block of a window is counted, and so is each turn.
-                if window.is_some() || turn.is_some() {
-                    left.min(1)
-                } else {
-                    left
-                },
-                control,
                 cache,
-            );
-            memory.go_out();
-            drop(turn);
-            ran += report.blocks;
-            work.accumulate(report.work);
-            if let Some(blocks) = window {
-                *blocks = blocks.saturating_sub(report.blocks);
-                if *blocks == 0 || (report.blocks != 0 && !monitor.is_open()) {
-                    *window = None;
-                    if !wrong!(LoadsStayOpen) {
-                        monitor.clear();
+                work,
+                window,
+            } = this;
+            let control = &shared.interrupts.door(*id).control;
+            let mut memory = Memory::new(shared, id.0 as usize);
+            let mut ran = 0;
+            let stop = loop {
+                let left = blocks - ran;
+                let turn = wrong!(CpusTakeTurns).then(|| TURN.lock());
+                memory.come_in();
+                let report = run(
+                    state,
+                    monitor,
+                    &mut memory,
+                    runner,
+                    BlockLimits::default(),
+                    // Each block of a window is counted, and so is each turn.
+                    if window.is_some() || turn.is_some() {
+                        left.min(1)
+                    } else {
+                        left
+                    },
+                    control,
+                    cache,
+                );
+                memory.go_out();
+                drop(turn);
+                ran += report.blocks;
+                work.accumulate(report.work);
+                if let Some(blocks) = window {
+                    *blocks = blocks.saturating_sub(report.blocks);
+                    if *blocks == 0 || (report.blocks != 0 && !monitor.is_open()) {
+                        *window = None;
+                        if !wrong!(LoadsStayOpen) {
+                            monitor.clear();
+                        }
+                        memory.let_others_go();
                     }
-                    memory.let_others_go();
                 }
-            }
-            memory.pay();
-            match report.stop {
-                Stop::GoOut => {}
-                Stop::GiveWay => {
-                    work.gave_way += 1;
-                    std::thread::yield_now()
+                memory.pay();
+                match report.stop {
+                    Stop::GoOut => {}
+                    Stop::GiveWay => {
+                        work.gave_way += 1;
+                        std::thread::yield_now()
+                    }
+                    Stop::Event {
+                        event: Event::NotAlone,
+                        ..
+                    } => {
+                        memory.stop_others();
+                        *window = Some(WINDOW_BLOCKS);
+                    }
+                    Stop::Budget if ran < blocks => {}
+                    stop => break stop,
                 }
-                Stop::Event {
-                    event: Event::NotAlone,
-                    ..
-                } => {
-                    memory.stop_others();
-                    *window = Some(WINDOW_BLOCKS);
-                }
-                Stop::Budget if ran < blocks => {}
-                stop => break stop,
-            }
-        };
-        // Whoever called may take its time.
-        *window = None;
-        monitor.clear();
-        memory.let_others_go();
-        (ran, stop)
+            };
+            // Whoever called may take its time.
+            *window = None;
+            monitor.clear();
+            memory.let_others_go();
+            (ran, stop)
+        })
+    }
+}
+
+impl crate::state::GuardedCpu for Cpu {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        self.state.break_on_panic();
+        self.window = None;
+        self.monitor.clear();
     }
 }

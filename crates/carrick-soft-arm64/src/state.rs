@@ -153,6 +153,8 @@ pub struct CpuState {
     /// How many `ISB`s translated code has run since the CPU last gave its core away.
     pub(crate) spins: u64,
     pub(crate) undefined_el0_deliveries: u64,
+    /// A panic ended this CPU while it was running. Its instruction may be done by half, so it never runs again.
+    pub(crate) broken: bool,
     pub sp_el0: StackPointer,
     pub sp_el1: StackPointer,
     pub pc: ProgramCounter,
@@ -169,6 +171,48 @@ pub struct CpuState {
     pub sgi_writes: alloc::vec::Vec<u64>,
     /// The provider's live virtual count.
     pub counter: CounterSource,
+}
+
+/// Anything that owns a running arm64 [`CpuState`].
+pub(crate) trait GuardedCpu {
+    fn break_on_panic(&mut self);
+}
+
+impl GuardedCpu for CpuState {
+    #[cold]
+    #[inline(never)]
+    fn break_on_panic(&mut self) {
+        if !wrong!(PanicLeavesCpuWhole) {
+            self.broken = true;
+        }
+    }
+}
+
+/// Runs `work` on `target`. If `work` panics, the guard's drop marks its CPU
+/// broken before the panic goes on to the caller.
+///
+/// Normal returns disarm the guard at zero cost: the drop glue lives only on
+/// the unwind path.
+#[inline]
+pub(crate) fn guard_panic<T: GuardedCpu, R>(target: &mut T, work: impl FnOnce(&mut T) -> R) -> R {
+    struct PanicGuard<'a, T: GuardedCpu> {
+        target: &'a mut T,
+        armed: bool,
+    }
+    impl<T: GuardedCpu> Drop for PanicGuard<'_, T> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.target.break_on_panic();
+            }
+        }
+    }
+    let mut guard = PanicGuard {
+        target,
+        armed: true,
+    };
+    let result = work(guard.target);
+    guard.armed = false;
+    result
 }
 
 /// D11.1.2 The provider's system counter, read live at every guest access
