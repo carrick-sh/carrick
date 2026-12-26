@@ -1,0 +1,47 @@
+{
+  "program": "epoll_numbers",
+  "arch": "x86_64",
+  "program_sha256": "be3f84ab1cec9665901000bc2a43dc33f15f6ee4eee4b0a671b9a49289b3639f",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 996,
+  "stdout_sha256": "25acc348edbd3fa2462ab71d4588e06674563abdbab80d6baa15f3dad3e91a69",
+  "stdout": "a thread waits in read, and another one closes the number\n  close 0\n  it waits still 1\n  somebody writes 8\n  read says 8\n      the number 33\n  once more. Now nobody can read it -32\nanother file gets the number meanwhile\n  somebody writes to the new one. It waits still 1\n  read says 8\n      the number 1\na thread waits in poll, and another one closes the number\n  close 0\n  it waits still 1\n  somebody writes 8\n  poll says 1\n      events 32\na thread waits in epoll_pwait, and another one closes a number of its set\n  close 0\n  it waits still 1\n  somebody writes -32\n  it waits still 1\n  to the other pipe 8\n  epoll_pwait says 1\n      for 2\n        events 1\n    somebody takes that 34\nanother one closes the set\n  close 0\n  it waits still 1\n  somebody writes 8\n  epoll_pwait says 1\n      for 2\n        events 1\na thread waits for a stream, and another one shuts it down\n  shutdown 0\n  read says 0\n      the number 0\n  poll says 1\n      events 17\n  epoll_pwait says 1\n      for 1\n        events 17\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d2b5e43cbbdab2e7394914b4d1cc57eda6377e0a13c692959808aa3c786ff458",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      24,
+      39,
+      48,
+      53,
+      56,
+      202,
+      233,
+      257,
+      271,
+      281,
+      291,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}
