@@ -2936,6 +2936,12 @@ fn a_kill_ends_a_change_within_a_turn() {
             };
             let victim = KILLER.victim(ALL_KILLS * ALL.len() as u32);
             for (how, has_neighbours) in ALL {
+                // The very first one finds the heap as nobody else does, and that is up to three looks more or fewer. All that are killed
+                // come later. So does the one that says how long it takes.
+                let first = before(cx, has_neighbours);
+                change(cx, &first, how).expect("nobody kills it");
+                drop(first);
+                cx.drain();
                 let space = before(cx, has_neighbours);
                 let was: Vec<_> = (0..LEN).map(|page| is(cx, &space, page)).collect();
                 let mut pauses = vec![];
