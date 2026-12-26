@@ -32,7 +32,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(3)),
+            due: Due::Later {
+                slice: Slice(3),
+                until: Until::Slice(4),
+                why: "its data has to be a part of its file, and a launch brings the program as bytes. 3.6 maps it from an image",
+            },
             ..Facts::of(Case {
                 name: "advice-data",
                 args: &["data"],
