@@ -72,6 +72,7 @@ fn two_programs_mean_one_place() {
     })
 }
 /// Memory of its own has no other name than its address. And nothing is anybody's where the program may not do that.
+/// No mistake: checks the plain answers of Space::whose for private and unmapped memory and Space::number.
 #[test]
 fn what_is_ones_own_is_nobody_elses() {
     alone("whose::what_is_ones_own_is_nobody_elses", || {

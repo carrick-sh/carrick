@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
 
+/// No mistake: real-CPU witness for thread creation, register/TLS setup, and clean exit.
 #[test]
 fn a_new_thread_has_what_its_maker_gives_it() {
     machine::passes(&KERNEL, "a_new_thread_has_what_its_maker_gives_it", 200);
@@ -27,11 +28,13 @@ fn a_kill_comes_after_the_last_farewell() {
     let test = "a_kill_comes_after_the_last_farewell";
     machine::passes(&KERNEL, test, 200);
 }
+/// No mistake: real-CPU counterpart of model::threads::one::an_end_in_portions on 2 CPUs.
 #[test]
 fn each_thread_hears_of_an_end() {
     machine::passes(&KERNEL, "each_thread_hears_of_an_end", 60);
 }
 /// More CPUs than one end and one program need.
+/// No mistake: real-CPU counterpart of model::threads::one::an_end_in_portions on 4 CPUs.
 #[test]
 fn each_thread_hears_of_an_end_on_four_cpus() {
     machine::passes_with(&KERNEL, "each_thread_hears_of_an_end", 4, 60);
@@ -44,10 +47,12 @@ fn a_container_ends_in_small_holds() {
 fn a_thread_is_alone_and_makes_others_again() {
     machine::passes(&KERNEL, "a_thread_is_alone_and_makes_others_again", 60);
 }
+/// No mistake: checks that dropping an uncommitted SiblingReady leaves no frames, pieces, or stacks behind.
 #[test]
 fn an_abandoned_thread_leaves_nothing() {
     machine::passes(&KERNEL, "an_abandoned_thread_leaves_nothing", 200);
 }
+/// No mistake: checks that failing Cx::sibling at each of its 4 allocation points leaves nothing behind.
 #[test]
 fn a_thread_without_memory_leaves_nothing() {
     let end = machine::passes(&KERNEL, "a_thread_without_memory_leaves_nothing", 1);

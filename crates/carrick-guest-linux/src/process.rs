@@ -218,7 +218,9 @@ where
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
-            member.never_comes_a_thread(&mut cx.at, new);
+            if !wrong!(FailedThreadKeepsTheNumber) {
+                member.never_comes_a_thread(&mut cx.at, new);
+            }
             return Err(why);
         }
     };

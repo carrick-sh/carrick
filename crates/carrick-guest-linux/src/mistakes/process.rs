@@ -86,4 +86,7 @@ carrick_wire::mistakes! {
     /// `gettid` says the process's number to each of its threads.
     EveryThreadHasTheProcessesNumber => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
         says "how the first thread ended"];
+    /// A new thread has its number, and then the kernel has no memory for it. Nobody else gets that number again.
+    FailedThreadKeepsTheNumber => ["carrick-ladder threads::a_clone_without_memory_is_refused"
+        says "are out after a fork has failed"];
 }

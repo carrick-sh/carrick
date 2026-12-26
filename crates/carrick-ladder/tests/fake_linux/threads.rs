@@ -410,6 +410,7 @@ fn a_clone_without_memory_is_refused() {
 }
 /// Each is counted, and nobody dies of it: a sleep with a time, the other operations of futex(2), its two newer calls, a thread with folders
 /// of its own, and a program that wants to be another one, from a thread that isn't its first.
+/// No mistake: checks that each unwritten thread call and flag answers ENOSYS and is counted.
 #[test]
 fn what_isnt_written_is_counted() {
     const FOLDERS: u32 = 0x200;
