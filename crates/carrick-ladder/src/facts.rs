@@ -265,7 +265,7 @@ pub enum Came {
     EndedBefore,
     /// A call has said ENOMEM.
     Refused,
-    /// The call answers what it always does. It had asked for memory in case it needs some.
+    /// The call answers what it always does. It had asked for memory in case it needs some, or somebody gave some back for it.
     Nothing,
     /// The call did a part of it and said how much that is.
     Part,

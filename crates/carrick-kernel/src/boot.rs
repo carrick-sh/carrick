@@ -370,17 +370,26 @@ impl<A: Arch> Home<A> {
     /// # Safety
     /// Called once, before anybody else looks at `home`, which is in fresh RAM.
     unsafe fn lay_the_ground(home: *mut Self, record: &BootRecord) {
-        let behind = record.free_base + size_of::<Self>() as u64;
-        let end = record.ram_base + record.ram_len;
-        let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
         // SAFETY: the caller's. RAM that nobody has used is zero.
         unsafe {
-            (&raw mut (*home).memory).write(Memory::new(free, record.images()));
+            Self::lay_the_memory(home, record);
             (&raw mut (*home).lock).write(SpinLock::new());
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
             (&raw mut (*home).queue).write(Locked::new(RunQueue::new(record.cpus)));
         }
+    }
+    /// With a frame of its own, because each of these states is on the stack for a moment.
+    ///
+    /// # Safety
+    /// As in [`lay_the_ground`](Self::lay_the_ground).
+    #[inline(never)]
+    unsafe fn lay_the_memory(home: *mut Self, record: &BootRecord) {
+        let behind = record.free_base + size_of::<Self>() as u64;
+        let end = record.ram_base + record.ram_len;
+        let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
+        // SAFETY: the caller's. RAM that nobody has used is zero.
+        unsafe { (&raw mut (*home).memory).write(Memory::new(free, record.images())) }
     }
     /// This CPU's own record, with which it can allocate.
     ///
