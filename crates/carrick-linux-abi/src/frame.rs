@@ -108,7 +108,10 @@ impl From<UserVa> for RegVal {
     }
 }
 
-/// Which bytes of each of two pieces a part of both is, when the first is `cut` long. `None` if the part is longer than an address space.
+/// Which bytes of each of two pieces a part of both is. `None` if the part is longer than an address space.
+///
+/// Bare: `cut` is how many bytes the first piece has, `start` and `len` are byte offsets into both together, and so are the answers into
+/// each.
 fn of_each(cut: usize, start: usize, len: usize) -> Option<[Range<usize>; 2]> {
     let end = start.checked_add(len)?;
     let rest = if wrong!(TheRestBeginsAtTheStart) {
@@ -127,7 +130,9 @@ fn of_each(cut: usize, start: usize, len: usize) -> Option<[Range<usize>; 2]> {
 /// It lies in two pieces, because arm64's is longer than a page and nobody can count on two free frames side by side. No field lies in
 /// both of them.
 pub struct FrameBuf<'a> {
+    /// Bare: scratch bytes owned by the thread's frame buffer.
     first: &'a mut [u8],
+    /// Bare: the scratch bytes that go on behind `first`.
     rest: &'a mut [u8],
 }
 impl<'a> FrameBuf<'a> {
@@ -160,6 +165,8 @@ impl<'a> FrameBuf<'a> {
         self.rest.fill(0)
     }
     /// Writes from there on, up to the end of that piece.
+    ///
+    /// Bare: `at` is a byte offset into the frame buffer.
     fn starting(&mut self, at: usize) -> Option<Writer<'_>> {
         let [first, rest] = of_each(self.first.len(), at, 0)?;
         let piece = if at < self.first.len() {
@@ -174,7 +181,9 @@ impl<'a> FrameBuf<'a> {
 /// Read-only view of a single-copied signal frame in kernel memory, in two pieces as [`FrameBuf`] is.
 #[derive(Clone, Copy)]
 pub struct FrameView<'a> {
+    /// Bare: single-copied bytes from user memory.
     first: &'a [u8],
+    /// Bare: the single-copied bytes that go on behind `first`.
     rest: &'a [u8],
 }
 impl<'a> FrameView<'a> {
@@ -206,6 +215,8 @@ impl<'a> FrameView<'a> {
         ))
     }
     /// Reads from there on, up to the end of that piece.
+    ///
+    /// Bare: `at` is a byte offset into the copied frame buffer.
     fn starting(&self, at: usize) -> Option<Cursor<'a>> {
         let [first, rest] = of_each(self.first.len(), at, 0)?;
         if at < self.first.len() {

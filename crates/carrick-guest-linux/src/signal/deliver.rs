@@ -26,13 +26,15 @@ use carrick_wire::{Noted, Racy, check, must, wrong};
 
 /// Per-thread buffer holding one serialized signal frame. On arm64 that is longer than a page.
 pub(super) struct FrameRoom<S: Sys> {
-    /// A page of it, or all of it if it's shorter.
+    /// Bare: the bytes of a frame, a page of them or all if it's shorter.
     first: Array<u8, S>,
-    /// What goes on behind it. Often that's nothing.
+    /// Bare: the bytes that go on behind `first`. Often there are none.
     rest: Array<u8, S>,
 }
 impl<S: Sys> FrameRoom<S> {
-    /// Room for `len` bytes, all of them 0, or for nothing.
+    /// Room for a frame, all of it 0, or for nothing.
+    ///
+    /// Bare: `len` is a count of bytes.
     fn new(at: &mut At<'_, Top>, len: usize) -> Result<Self, NoMemory> {
         let (first, rest) = if wrong!(AFrameLiesInOnePiece) {
             (len.max(PAGE + 1), 0)
