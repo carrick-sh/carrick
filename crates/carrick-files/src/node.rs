@@ -83,6 +83,14 @@ pub struct Attr {
     /// What only the kind that wrote it understands.
     pub owner: OwnerBytes,
 }
+/// How much is in a whole tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSize {
+    /// Bare: how many bytes it takes where it is, all names and what goes with them included.
+    pub bytes: u64,
+    /// Bare: how many files, folders, links and devices there are.
+    pub files: u64,
+}
 /// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
 /// and which one, says nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,6 +226,16 @@ impl<S: Sys> Node<S> {
             runnable: facts.runnable || wrong!(AnythingRuns),
             owner: facts.owner,
         })
+    }
+
+    /// About the tree that it's in, and the same for all that is in there.
+    pub fn whole_tree<H: MayWaitForever>(
+        &self,
+        _at: &mut At<'_, H>,
+        _me: &Current<'_, S>,
+        _until: Until,
+    ) -> Result<TreeSize, FileEnd> {
+        Ok(self.reader()?.size())
     }
 
     /// What has this name in a folder. `None` if nothing has. It never follows a link.

@@ -31,6 +31,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod file_system;
 pub mod frame;
 mod gives;
 mod machine;
@@ -46,6 +47,7 @@ mod program;
 mod records;
 mod script;
 mod signal;
+mod socket;
 mod stack;
 mod status;
 
@@ -63,6 +65,7 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use file_system::{FileSystem, FileSystemKind, Statfs};
 pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
     FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, choose_stack,
@@ -90,6 +93,7 @@ pub use program::{
 pub use records::*;
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
+pub use socket::{NoFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 

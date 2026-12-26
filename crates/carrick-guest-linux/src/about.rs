@@ -379,6 +379,9 @@ const NEVER_USED: Limit = Limit(1 << 32);
 pub(crate) const EVERYBODY: Uid = Uid(0);
 /// The same for its group.
 pub(crate) const EVERYBODYS_GROUP: Gid = Gid(0);
+/// All groups that its rights come from. Docker adds those that the image's `/etc/group` has root in. Nothing here goes by a group, because
+/// root may do anything.
+pub(crate) const EVERYBODYS_GROUPS: [Gid; 1] = [EVERYBODYS_GROUP];
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
 fn nobody_holds_it(what: Resource, new: Rlimit) -> bool {
