@@ -15,7 +15,8 @@
 //!
 //! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
 //! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
-//! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
+//! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`]. A program that runs alone may miss more,
+//! and the test prints how many.
 //!
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
 //! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. If a signal has ended it just before, the
@@ -785,12 +786,22 @@ impl Together {
         let missed = u32::from(came == Came::Missed);
         let missed = self.missed.fetch_add(missed, Relaxed) + missed;
         let tried = self.tried.fetch_add(1, Relaxed) + 1;
-        if tried < Self::SOME || missed <= tried / Self::ONE_IN {
+        if tried < Self::SOME || !self.is_too_much(missed, tried) {
             return Ok(());
         }
         Err(format!(
             ", and {missed} of {tried} runs of all programs never got to their place"
         ))
+    }
+    /// One program alone has a single list of names. If its threads came in a rare order when it was made, most other runs don't get to
+    /// these places: with two CPUs, 26 of 100 runs of `no_new_privs` missed theirs, in 6 of 40 tests. So here it's too much only if none gets
+    /// there. That is how it is if the names are no good.
+    fn is_too_much(&self, missed: u32, tried: u32) -> bool {
+        if self.only.is_some() && !wrong!(OneAloneIsLikeAll) {
+            missed == tried
+        } else {
+            missed > tried / Self::ONE_IN
+        }
     }
 }
 /// One program, which stumbles at one place after another.
@@ -1185,6 +1196,33 @@ fn a_program_alone_stumbles_at_every_place() {
         assert!(all, "it has left some out");
         assert!(!some, "without time, it should have");
     })
+}
+/// Where a program misses its place depends on which of its threads was faster. That may say something about the names of all programs, and
+/// nothing about those of one.
+#[test]
+fn a_program_alone_may_miss_many_places() {
+    let says = |only: Option<&str>, missed| {
+        let together = Together {
+            only: only.map(str::to_owned),
+            ..Together::default()
+        };
+        let mut runs = (0..Together::SOME).map(|run| match run < missed {
+            true => Came::Missed,
+            false => Came::Queued,
+        });
+        runs.try_for_each(|came| together.has_tried(came))
+    };
+    const ALL: u32 = Together::SOME;
+    let most = ALL / Together::ONE_IN;
+    let alone = Some("no_new_privs");
+    assert_eq!(
+        says(alone, most + 1),
+        Ok(()),
+        "its threads came in a rare order"
+    );
+    says(alone, ALL).expect_err("none of its names is any good");
+    assert_eq!(says(None, most), Ok(()));
+    says(None, most + 1).expect_err("the names are no good");
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
 #[test]

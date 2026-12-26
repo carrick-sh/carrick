@@ -201,6 +201,8 @@ carrick_wire::mistakes! {
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// The runner says a test which case is alone, and the test still tries only some of it.
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
+    /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
+    OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.

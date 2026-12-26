@@ -71,6 +71,8 @@ fn is_ready() -> Result<bool, String> {
         "a test whose own lines are as before, though a helper of it has changed".to_owned(),
         "a program with more than 4,096 places: chance says at which of them it stumbles"
             .to_owned(),
+        "a place that a program didn't get to, because its threads came in another order this time"
+            .to_owned(),
     ];
     if base.starts_with("origin/")
         && let Err(why) = git(&root, &["fetch", "--quiet", "origin"])
