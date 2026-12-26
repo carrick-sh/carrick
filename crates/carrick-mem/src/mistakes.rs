@@ -417,7 +417,9 @@ carrick_wire::mistakes! {
     /// Somebody looks for memory, and a program has one child after the other. Each of them gets such pages too, before he has them.
     AForkSharesWhatSomebodyWants => ["carrick-ladder unused::a_look_ends_beside_a_loop_of_forks"
         says "it goes on looking as long as a program has children"];
-    /// The same, and each child comes behind all the others. So he never comes to the last one.
+    /// Nobody looks for memory, and a fork goes through its space first all the same.
+    EachForkGivesBackFirst => ["carrick-ladder unused::a_fork_leaves_unused_pages_alone" says "a fork gave pages back"];
+    /// Somebody looks for memory while a program has children, and each child comes behind all the others. So he never comes to the last one.
     ALookMeetsWhatCameLater => ["carrick-ladder unused::a_look_ends_beside_a_loop_of_forks"
         says "it goes on looking as long as a program has children"];
     /// A child gets such pages after somebody has looked through it, and its parent lets go of them. Nobody tells him.

@@ -1051,6 +1051,27 @@ fn nobody_looks_again_for_what_he_has_met_alone() {
         },
     )
 }
+/// Nobody looks for memory. So a fork shares what came along like all other pages, and takes as many steps as if the program had used them.
+#[test]
+fn a_fork_leaves_unused_pages_alone() {
+    alone("unused::a_fork_leaves_unused_pages_alone", || {
+        once(SMALL, |cx| {
+            let steps = [BEGUN, 16].map(|touched| {
+                let space = begun(cx, touched);
+                let (child, steps) = OneEach::steps_of(|| shared_tests::fork(cx, &space));
+                assert!(
+                    has(0..16).eq(0..16),
+                    "a fork gave pages back, and nobody wants them"
+                );
+                drop((child, space));
+                steps
+            });
+            let [with_unused, all_used] = steps;
+            assert_eq!(with_unused, all_used, "the steps of a fork");
+            nothing_is_out(cx, "two forks")
+        })
+    })
+}
 /// How a program goes on having children.
 #[derive(Clone, Copy, Debug)]
 enum HasChildren {

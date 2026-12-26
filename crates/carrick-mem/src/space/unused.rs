@@ -156,7 +156,8 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
     ) -> Result<(), Killed> {
-        if !S::memory().frames.somebody_looks(at) || wrong!(AForkSharesWhatSomebodyWants) {
+        let is_wanted = S::memory().frames.somebody_looks(at) || wrong!(EachForkGivesBackFirst);
+        if !is_wanted || wrong!(AForkSharesWhatSomebodyWants) {
             return Ok(());
         }
         let mut finds = Finds::nothing();
