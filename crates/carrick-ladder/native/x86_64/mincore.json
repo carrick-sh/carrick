@@ -1,0 +1,32 @@
+{
+  "program": "mincore",
+  "arch": "x86_64",
+  "program_sha256": "cc4f9b658575990cd854d1c0f9bf6b61661e048abcc160f52a725198ab6cd6ce",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1415,
+  "stdout_sha256": "b4c4e1b2242edbb9b5bee3daf7692dd0df07ab4aa3a080cbe2790a69f27be587",
+  "stdout": "what is wrong\n  an odd address -22\n  an odd address, and nothing there -22\n  an odd address, and no place -22\n  an odd address, and no page -22\n  no page 0\n  no page in a hole 0\n  no page, and no place 0\n  no page of the kernel -12\n  an address with a mark -12\n  a place with a mark -14\n  a hole -12\n  a hole, and no place -12\n  a hole, and a place of the kernel -14\n  no place -14\n  a place of the kernel -14\n  a place that one may only read -14\n  an address of the kernel -12\n  an address of the kernel, and no place there -12\n  the whole of what can be asked -12\n  from here to the end -12\n  up to the end of its half -12\n  has anybody written where one may only read 0\nnew memory\n  nobody has touched it 0000---- 0\n  the same again 0000---- 0\n  one byte of a page 0------- 0\n  one byte more than a page 00------ 0\n  what was touched 1------- 0\n  what was only read 1------- 0\n  where nobody may read any more 1------- 0\n  after it was given back 00000000 0\na hole\n  before 11111111 0\n  a hole in the middle 111----- -12\n  from the hole on -------- -12\n  behind it 1111---- 0\n  over two borders 1111---- 0\na child\n  shared memory that nobody has touched 00------ 0\n  what its parent has touched 1------- 0\n  shared memory that it has touched 1------- 0\n  shared memory that only the child has touched 1------- 0\na file\n  nobody has touched it here 1------- 0\n  it was read 1------- 0\n  it was written 1------- 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7930df6a5ce0c1455544c617cc40cca26d6b35f5a715c2970a5ddd7edcd07198",
+    "noticed": [
+      0,
+      1,
+      9,
+      10,
+      11,
+      27,
+      28,
+      56,
+      61,
+      257
+    ],
+    "unnoticed": []
+  }
+}
