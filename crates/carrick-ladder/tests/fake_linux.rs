@@ -4027,36 +4027,109 @@ fn a_program_reads_its_input() {
         stop(host)
     })
 }
-/// There is memory for the first page of its buffer, and none for the second. It gets the bytes that fit into the first one, and hears
-/// how many those are. Once there is memory again, the next read gets the rest.
-#[test]
-fn a_read_with_memory_for_one_page() {
+/// There is memory for the first page of a `read` or `readv` buffer, and none for the second. The reader ends as out of memory
+/// instead of going on with a partial count. The bytes it had copied into its first page do not come a second time to another reader
+/// of the same input, and the rest stay for that reader.
+fn read_with_memory_for_one_page(name: &str, use_readv: bool) {
     const PAGES: usize = 2 * PAGE + 10;
     const THIRD: u64 = SECOND + 8;
-    let mut all = Family::new();
-    let begins = all.here();
-    let passes_on = |all: &mut Family, len: usize| {
-        all.moves(READ, [0, PAGES as u32], FAR, bytes(len));
-        all.moves(WRITE, [1, len as u32], FAR, bytes(len))
+    let out_of_memory = News::Ended(End {
+        how: How::OutOfMemory,
+        code: 0,
+    });
+    let input: Vec<u8> = (0..=250).cycle().take(1 + PAGES).collect();
+    let prep_list = |all: &mut Family| {
+        if use_readv {
+            all.lists(
+                LIST,
+                &[(FAR, PAGE as u64), (FAR + PAGE as u64, (PAGE + 10) as u64)],
+            );
+        }
     };
-    // Its first page is there from now on.
-    all.moves(READ, [0, 1], FAR, bytes(1));
-    all.moves(WRITE, [1, 1], FAR, bytes(1));
-    all.comes_to(FIRST);
-    all.comes_to(SECOND);
-    passes_on(&mut all, PAGE);
-    all.comes_to(THIRD);
-    passes_on(&mut all, PAGE + 10);
-    all.moves(READ, [0, 1], FAR, bytes(0));
-    all.ends();
-    alone("a_read_with_memory_for_one_page", || {
-        let input: Vec<u8> = (0..=250).cycle().take(1 + PAGES).collect();
-        let (mut host, mut slow) = (with_a_thief(2), Slow::new(ROOM));
+    let read_two = |all: &mut Family| {
+        if use_readv {
+            all.0.push(Step::Call([READV, with_a_third(0, 2), LIST]));
+        } else {
+            all.0
+                .push(Step::Call([READ, with_a_third(0, PAGES as u32), FAR]));
+        }
+    };
+
+    // Process 1 alone: ends as out of memory.
+    let mut one = Family::new();
+    let begins_one = one.here();
+    one.moves(READ, [0, 1], FAR, bytes(1));
+    one.moves(WRITE, [1, 1], FAR, bytes(1));
+    prep_list(&mut one);
+    one.comes_to(FIRST);
+    one.comes_to(SECOND);
+    read_two(&mut one);
+    // It must never reach this step.
+    one.ends();
+
+    // Parent and child share stdin: the child dies on page 2, its copied page does not come twice, and the rest stay for the parent.
+    let mut pair = Family::new();
+    let child = pair.here();
+    pair.moves(READ, [0, 1], FAR, bytes(1));
+    pair.moves(WRITE, [1, 1], FAR, bytes(1));
+    prep_list(&mut pair);
+    pair.comes_to(FIRST);
+    pair.comes_to(SECOND);
+    read_two(&mut pair);
+    // If the call returned a partial count, end with code 3 instead of SIGKILL.
+    pair.0.push(Step::Call([EXIT_GROUP, 3, 0]));
+    let begins_pair = pair.here();
+    pair.forks(child, 2);
+    pair.waits_for_one_that(2, SIGKILL);
+    pair.comes_to(THIRD);
+    pair.moves(READ, [0, PAGES as u32], FAR, bytes(PAGE + 10));
+    pair.moves(WRITE, [1, (PAGE + 10) as u32], FAR, bytes(PAGE + 10));
+    pair.moves(READ, [0, 1], FAR, bytes(0));
+    pair.ends();
+
+    alone(name, || {
+        let mut host = with_a_thief(2);
+
+        // First: process 1 alone ends with OutOfMemory.
+        let mut slow = Slow::new(ROOM);
+        for at in [FIRST, SECOND, HERE, THERE] {
+            host.hold(at)
+        }
+        slow.input.push_back(input.clone());
+        launch_as(
+            &mut host,
+            LINUX,
+            1,
+            [1, 2, 0],
+            &program(&one.0, begins_one.0),
+        );
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        a_thief_comes(&mut host, &mut slow, SECOND);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            slow.news.contains(&(1, out_of_memory)) && slow.news.contains(&(2, EXITED)),
+            "how it ended: {:?}",
+            slow.news
+        );
+        assert_eq!(slow.closed.concat(), &input[..1], "other bytes came");
+
+        // Second: parent and child share stdin.
+        let mut slow = Slow::new(ROOM);
         for at in [FIRST, SECOND, THIRD, HERE, THERE] {
             host.hold(at)
         }
         slow.input.push_back(input.clone());
-        launch_as(&mut host, LINUX, 1, [1, 2, 0], &program(&all.0, begins.0));
+        launch_as(
+            &mut host,
+            LINUX,
+            3,
+            [3, 4, 0],
+            &program(&pair.0, begins_pair.0),
+        );
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         a_thief_comes(&mut host, &mut slow, SECOND);
@@ -4067,10 +4140,19 @@ fn a_read_with_memory_for_one_page() {
         host.let_go(THIRD);
         slow.serve(&mut host, |_, _| ());
         let ends = |job| slow.news.contains(&(job, EXITED));
-        assert!(ends(1) && ends(2), "how it ended: {:?}", slow.news);
-        assert!(slow.closed.concat() == input, "other bytes came");
+        assert!(ends(3) && ends(2), "how it ended: {:?}", slow.news);
+        let want = [&input[..1], &input[1 + PAGE..]].concat();
+        assert!(slow.closed.concat() == want, "other bytes came");
         stop(host)
     })
+}
+#[test]
+fn a_read_with_memory_for_one_page() {
+    read_with_memory_for_one_page("a_read_with_memory_for_one_page", false)
+}
+#[test]
+fn a_readv_with_memory_for_one_page() {
+    read_with_memory_for_one_page("a_readv_with_memory_for_one_page", true)
 }
 const IOCTL: u64 = 16;
 impl Family {
