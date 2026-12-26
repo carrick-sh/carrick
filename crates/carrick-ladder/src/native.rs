@@ -847,6 +847,22 @@ impl Linux {
     pub fn of_archive(arch: TargetArch, early: &Early, archive: &Path) -> io::Result<Linux> {
         Linux::beside(arch, early, vec![Layer::file(archive)?])
     }
+    /// For `against-docker`: these programs at the root of an official image, or alone.
+    pub fn to_time(
+        arch: TargetArch,
+        which: Option<Official>,
+        ours: &[&'static Spec],
+    ) -> io::Result<Linux> {
+        let ours = ours.iter().map(|spec| yardstick::program(spec, arch));
+        let ours = Layer::of(&ours.collect::<io::Result<Vec<_>>>()?)?;
+        let mut layers = which.map_or(Ok(Vec::new()), |which| Layer::official(arch, which))?;
+        layers.push(ours);
+        Linux::load(arch, layers, &[])
+    }
+    /// What Docker calls its image, for whoever runs a container of it in a way of their own.
+    pub fn image(&self) -> &str {
+        &self.image
+    }
     /// Somebody else's image, and one more layer with our programs.
     fn beside(arch: TargetArch, early: &Early, mut layers: Vec<Layer>) -> io::Result<Linux> {
         let mut entries = vec![yardstick::folder("carrick")];

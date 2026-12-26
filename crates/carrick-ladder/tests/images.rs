@@ -17,6 +17,17 @@ use carrick_wire::{
 };
 use std::ops::Range;
 
+#[cfg(all(
+    not(miri),
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+#[path = "images/closing.rs"]
+mod closing;
+
 /// An image with one file in its root folder.
 fn image(bytes: &[u8]) -> Image {
     let about = About {

@@ -10,7 +10,7 @@ use crate::{
     native::{Linux, sha256_hex},
     programs::TargetArch,
 };
-use carrick_oci::{Image, Limits, Platform, Reference, Step, Store};
+use carrick_oci::{Image, Limits, Platform, Reference, Step, Store, TreeLimits};
 use serde::Deserialize;
 use std::{
     env, fs, io,
@@ -49,6 +49,8 @@ pub fn store() -> io::Result<Store> {
     Store::open(&folder()).map_err(io::Error::other)
 }
 impl Official {
+    pub const ALL: [Official; 2] = [Official::Debian, Official::Alpine];
+
     /// Its name with the digest, so it's always the same image.
     pub fn name(self, arch: TargetArch) -> io::Result<Reference> {
         let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/images.json");
@@ -99,5 +101,13 @@ impl Official {
             let why = format!("{name} can't be had, so nobody has asked anything: {why}");
             io::Error::other(why)
         })
+    }
+    /// The image alone, as an embedder gets it: carrick puts its layers together, and Docker has no part in that. The store keeps what
+    /// somebody has packed once.
+    pub fn packed(self, arch: TargetArch) -> io::Result<carrick_linux::Image> {
+        let store = store()?;
+        let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+        let packed = (self.get(&store, arch)?).packed(&TreeLimits::default(), &mut go_on);
+        packed.map_err(io::Error::other)
     }
 }

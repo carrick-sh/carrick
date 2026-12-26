@@ -1,0 +1,65 @@
+{
+  "program": "bin/sh",
+  "arch": "x86_64",
+  "args": [
+    "-c",
+    "echo $(seq 3)\nfor i in 1 2 3; do seq $i | tail -1; done\n(exit 3); echo $?\nfalse | true; echo $?\ntrue | false; echo $?\nwhile read word; do echo \"<$word>\"; done <<END\none\ntwo\nEND\ncd /etc && head -1 passwd\nhead -1 < /etc/passwd\ntrap 'echo the end' EXIT\n(exit 3)"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "7614c8f2396fd498e2343de059ce441cbf24850be25b4b7bd0d97716bbe964af",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 3
+  },
+  "stdout_bytes": 98,
+  "stdout_sha256": "fe84fe3d1d4ca168061890d793d6f00f8804f61f9d84f8ba2bd6395318165def",
+  "stdout": "1 2 3\n1\n2\n3\n3\n0\n1\n<one>\n<two>\nroot:x:0:0:root:/root:/bin/sh\nroot:x:0:0:root:/root:/bin/sh\nthe end\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c79b540d99217c24eb0aa162c51db867c4ec60c8ab7dbbd8f25c7357a14219a3",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      9,
+      20,
+      22,
+      33,
+      57,
+      58,
+      59,
+      61,
+      72,
+      80,
+      158,
+      271
+    ],
+    "unnoticed": [
+      5,
+      8,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      39,
+      79,
+      102,
+      110,
+      218
+    ]
+  }
+}
