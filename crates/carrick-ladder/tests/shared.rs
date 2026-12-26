@@ -185,6 +185,14 @@ fn shared_memory_goes_elsewhere() {
     passes("shared_memory_goes_elsewhere", 1_000);
 }
 #[test]
+fn whose_a_place_is() {
+    passes("whose_a_place_is", 1_000);
+}
+#[test]
+fn nobody_gets_a_number_twice() {
+    passes("nobody_gets_a_number_twice", 1_000);
+}
+#[test]
 fn two_bring_one_page_at_once() {
     passes("two_bring_one_page_at_once", 5_000);
 }

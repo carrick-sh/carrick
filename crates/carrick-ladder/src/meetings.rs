@@ -32,6 +32,10 @@ impl Met {
             .copied()
             .unwrap_or_default()
     }
+    /// Nobody has met at all.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn add(&mut self, more: Met) {
         for (pair, times) in more.0 {
             *self.0.entry(pair).or_default() += times

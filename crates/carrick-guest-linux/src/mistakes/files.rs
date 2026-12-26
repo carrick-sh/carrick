@@ -33,6 +33,19 @@ carrick_wire::mistakes! {
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];
+    /// A `poll` with a time limit sleeps as if it had none.
+    ATimeLimitIsForEver => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
+    /// Nobody wants an input's bytes, and its end can't show before they are read. A `poll` waits for that end all the same.
+    AnyPollOfAnInputWaits => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
+    /// The end of a pipe has `O_NONBLOCK`, and a `poll` of it doesn't wait. A program that waits with `poll` and then reads would run in
+    /// circles.
+    APollMindsItsFlag => ["carrick-ladder polls::a_poll_sleeps_until_something_comes" says "and its reads don't wait"];
+    /// `ppoll` sleeps, and holds back what the program does. So a shell that reads a line hears no SIGTERM.
+    APollForgetsItsMask => ["carrick-ladder polls::a_poll_lets_a_signal_through" says "a signal comes before the sleep"];
+    /// A handler with `SA_RESTART` ends a `poll`, and that is made again. No kernel of Linux does so.
+    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    /// A handler ends a `poll`, and the list still says what the program had there before.
+    ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// `FIONREAD` says that nothing of an input is there, however much is.
     AnInputIsNeverCounted => ["carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
     /// `ioctl` with `FIONBIO` sets `O_NONBLOCK`, and clears what else `F_SETFL` has set.

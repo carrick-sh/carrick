@@ -7,7 +7,7 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::SLICES,
+    early::{Early, SLICES},
     meetings::{Meetings, Met, Place},
     named,
     native::{
@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
-    toy::InUse,
+    toy::{InUse, WAS_APART},
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
@@ -101,7 +101,18 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 }
 /// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
-fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
+fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], meanwhile: impl FnMut()) {
+    does_as(&record(case), machine, case, places, meanwhile)
+}
+
+/// The same, for a case whose record is told.
+fn does_as(
+    linux: &NativeRecord,
+    machine: &Machine,
+    case: &Case,
+    places: &[Place],
+    mut meanwhile: impl FnMut(),
+) {
     let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
@@ -122,9 +133,8 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
     };
     waits.join().expect("it has told us").expect("we listen");
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
-    let linux = record(case);
     let here = RunDigest::of(status(output.end), out, err);
-    if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
+    if let Err(why) = compare_run(linux, &linux.kernel, &here) {
         panic!(
             "{}: not as on Linux: {why:?}\n{}{}",
             case.name,
@@ -137,6 +147,18 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
     record_of(case, host()).expect("its record")
+}
+
+/// A case of a slice that isn't done, and what Linux says to it.
+fn early(name: &str) -> (&'static Early, &'static Case, NativeRecord) {
+    let its = |early: &'static Early| {
+        let mut cases = early.run(host());
+        Some((early, cases.find(|case| case.name == name)?))
+    };
+    let (early, case) = SLICES.iter().find_map(its).expect("it runs already");
+    let now = Linux::taken(host(), early.image).expect("the runner's files are committed");
+    let linux = early_record_of(case, host(), &now).expect("its record");
+    (early, case, linux)
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -330,6 +352,38 @@ fn each_timed_program_runs() {
             stop(machine);
         }
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
+    })
+}
+/// The same for what it only measures, once. Those with several threads wait for slice 4, and real Linux runs them in `tests/native.rs`.
+#[test]
+fn each_measured_program_runs() {
+    alone(|| {
+        let mut ran = 0;
+        for timed in programs::MEASURED {
+            let touches = timed.touches.expect("all of them touch pages");
+            if !touches.needs_no_thread() {
+                continue;
+            }
+            let once = programs::Rounds(1);
+            // An eighth of its pages, because our own arm64 CPU has to get through them too.
+            let touches = programs::Touches { mib: 32, ..touches };
+            let few = programs::Timed {
+                rounds: Some(once),
+                touches: Some(touches),
+                ..*timed
+            };
+            let machine = machine(4, MEMORY);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let end = status(output.end);
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(end, RecordStatus::Exited(0), "{}: {says}", few.name);
+            assert_eq!(says, touches.says(once), "{}", few.name);
+            stop(machine);
+            ran += 1
+        }
+        assert_eq!(ran, 8, "one side, and 2, 4 and 8 processes, in both ways")
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
@@ -569,17 +623,39 @@ const HAVE_TO_MEET: [([&str; 2], u64); 12] = [
 ];
 /// Far more rounds than that takes.
 const MOST_ROUNDS: u32 = 100;
+/// After so many, somebody has met on any checked kernel, also if others keep the host busy. The one that ships notes nothing, so there
+/// `storm` would only go on until its last round.
+const FIRST_ROUNDS: u32 = 3;
 /// More than the host may have. If others keep the host busy, it seldom runs two of our CPUs at the same moment, and then only two that
 /// run can meet. Of 8 there are such two far more often than of 4 (#4954).
 const STORM_CPUS: u32 = 8;
-/// 2,000 children, and each comes to its end in one of five ways: `programs/storm.rs` has them. Each says something, and every end is
-/// heard, as on Linux.
+/// The storms: 2,000 children in each, and each child comes to its end in one of five ways. `programs/storm.rs` has them. Each says
+/// something, and every end is heard, as on Linux.
 ///
+/// The second one has only children that end by themselves. In the whole one so many become other programs that the rest seldom meet
+/// each other.
+const STORMS: [&str; 2] = ["storm", "storm-exit-orphan"];
+fn for_a_storm(cpus: u32) -> (Machine, Vec<Place>) {
+    let machine = machine(cpus, 128 << 20);
+    let places = places(&machine, "storm");
+    (machine, places)
+}
+/// One CPU goes from one to the next at any instruction, and many are at it side by side. The kernel that ships does this too. How
+/// much happened at the same moment only a checked one can say: that is `storm`.
+#[test]
+fn a_storm_on_one_cpu_and_on_many() {
+    alone(|| {
+        for cpus in [1, STORM_CPUS] {
+            let (machine, places) = for_a_storm(cpus);
+            for case in STORMS.map(case) {
+                does_as_on_linux(&machine, case, &places, || ())
+            }
+            has_all_its_calls(&stop(machine))
+        }
+    })
+}
 /// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
 /// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
-///
-/// Each second storm has only children that end by themselves. In the whole one so many become other programs that the rest seldom
-/// meet each other.
 ///
 /// A `fork` meets a `kill` because the program aims: process 1 kills when a child has said that it forks now. On KVM (x86-64) with 8
 /// CPUs this takes 3 rounds, and with 32 busy processes beside it 8 to 16.
@@ -591,25 +667,14 @@ fn storm() {
         "this host has one CPU for us, and on that no two calls can meet"
     );
     alone(|| {
-        let storms = ["storm", "storm-exit-orphan"].map(case);
-        let begin = |cpus| {
-            let machine = machine(cpus, 128 << 20);
-            let places = places(&machine, "storm");
-            (machine, places)
-        };
-        let (single, its) = begin(1);
-        for case in storms {
-            does_as_on_linux(&single, case, &its, || ())
-        }
-        has_all_its_calls(&stop(single));
-        let (machine, places) = begin(STORM_CPUS);
+        let (machine, places) = for_a_storm(STORM_CPUS);
         let mut met = Met::default();
         let short = |met: &Met| {
             let mut all = HAVE_TO_MEET.iter();
             all.any(|(pair, so_often)| met.times(*pair) < *so_often)
         };
         for round in 1.. {
-            for case in storms {
+            for case in STORMS.map(case) {
                 let mut meetings = Meetings::from_now_on(&machine);
                 does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
                 met.add(meetings.met(&places));
@@ -619,6 +684,11 @@ fn storm() {
             if !short(&met) {
                 break;
             }
+            // `ships` knows these words. No round says them, so they only come if all went well until here.
+            assert!(
+                round < FIRST_ROUNDS || !met.is_empty(),
+                "nobody has met in {round} rounds, so this kernel notes nothing"
+            );
             assert!(
                 round < MOST_ROUNDS,
                 "too few have met after {round} rounds: {met:?}"
@@ -740,6 +810,34 @@ fn old_programs_find_what_they_look_for() {
         }
     })
 }
+/// A program's first handler needs room for a signal's frame, and arm64's is longer than a page. The handler runs, and goes back to
+/// where its program was, though no two free frames of the machine are side by side.
+#[test]
+fn a_handler_needs_no_neighbours() {
+    alone(|| {
+        let (_, case, linux) = early("first_handler");
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let mut hoard = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    stdout: Stdio::Piped,
+                    ..launch(programs::named("toy_hoards"), &[])
+                })
+                .expect("a launch");
+            let mut out = hoard.take_stdout().expect("a pipe");
+            out.read_exact(&mut [0]).expect("it says so");
+            does_as(&linux, &machine, case, &[], || ());
+            drop(hoard.take_stdin());
+            let end = hoard.wait().expect("it ends");
+            let were_apart = (How::Exited, WAS_APART);
+            let had = (end.how, end.code);
+            assert_eq!(had, were_apart, "two frames were side by side");
+            stop(machine);
+        }
+    })
+}
+
 /// This case, with another input than its own.
 fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {
@@ -989,19 +1087,8 @@ fn an_input_comes_through_a_named_pipe() {
         // 4. `hears_letters` over a named pipe: guest `O_NONBLOCK` (`EAGAIN`), `FIONREAD`, children sharing the same
         //    input, killed waiters, 200,000 bytes, and EOF match real Linux.
         {
-            let arch = host();
-            let (early, case) = SLICES
-                .iter()
-                .find_map(|early| {
-                    early
-                        .run(arch)
-                        .find(|case| case.name == "hears_letters")
-                        .map(|case| (early, case))
-                })
-                .expect("hears_letters case");
-            let image = ForCarrick::new(early, arch).expect("its image");
-            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
-            let linux = early_record_of(case, arch, &now).expect("its record");
+            let (early, case, linux) = early("hears_letters");
+            let image = ForCarrick::new(early, host()).expect("its image");
             for cpus in [1, 2] {
                 let fifo = TempFifo::new("hears-letters");
                 let (reader, writer) = open_fifo_pair(&fifo, false);

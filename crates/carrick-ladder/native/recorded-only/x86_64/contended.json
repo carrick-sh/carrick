@@ -1,0 +1,34 @@
+{
+  "program": "contended",
+  "arch": "x86_64",
+  "program_sha256": "f670ce2abb2b9636ed16fd34e86510b0b3b7b56fb88910c158b58a200a0ee65c",
+  "args": [
+    "1000 4 short"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 88,
+  "stdout_sha256": "9229c160f4b5a0f6e481af3e949dacb4b3b422f2a953b08316971f3025282d5b",
+  "stdout": "so often each has had the lock: 1000\nthe sum is right: 1\nso often two had it at once: 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "47ed5781881ac1f1688d23c83ed1eb66fda1dfa23f22016d47f08c33fc7e9080",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

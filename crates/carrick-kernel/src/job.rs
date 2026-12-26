@@ -255,7 +255,7 @@ impl<S: Sys> Observer<Flow<S>> for Job<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: FlowGot) {
         match got {
             FlowGot::Out(OutGot::Taken) | FlowGot::LetGo => Job::empty_the_next(this, at),
-            FlowGot::Out(_) | FlowGot::ToAsk(_) | FlowGot::In(_) => {
+            FlowGot::Out(_) | FlowGot::ToAsk(_) | FlowGot::In(_) | FlowGot::Seen(_) => {
                 stop("a job only waits until its bytes are gone")
             }
         }

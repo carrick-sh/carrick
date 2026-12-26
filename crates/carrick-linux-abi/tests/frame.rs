@@ -1,7 +1,7 @@
 //! Unit and adversarial tests for x86-64 and arm64 signal frame construction and `rt_sigreturn` validation.
 //!
 //! Pure bytes and numbers, so every test runs for BOTH CPUs on any host and under Miri.
-use carrick_arch::UserVa;
+use carrick_arch::{PAGE, UserVa};
 use carrick_linux_abi::{
     Aarch64, AltstackBounds, BadFrame, ChosenStack, Cpu, FrameBuf, FrameView, HandlerEntry, Pid,
     RegVal, SigCode, SigInfo, SigStack, SigStackFlag, SigStackFlags, Signal, SignalSet,
@@ -387,6 +387,76 @@ fn arm64_frame_round_trip_and_esr() {
     write_u32_at(&mut uc, esr_off + 16, 0);
     write_u32_at(&mut uc, esr_off + 20, 0);
     assert!(frame::aarch64::validate_ucontext(FrameView::new(&uc)).is_ok());
+}
+
+/// The kernel has room for a frame in two pieces, and the first one is a page. What is written there, and what is read from there, is
+/// the same as in one piece.
+#[test]
+fn arm64_frame_lies_in_two_pieces() {
+    let regs = sample_arm64_regs();
+    let vecs = sample_arm64_vectors();
+    let data = frame::aarch64::FrameData {
+        regs: &regs,
+        stack: SigStack::NONE,
+        mask: SignalSet::from(Signal::SIGUSR2),
+        info: &SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Pid::FIRST, Uid(0)),
+        vectors: &vecs,
+        fpcr: RegVal::new(0x00c0_0000),
+        fpsr: RegVal::new(0x0000_001f),
+    };
+    // What was there before counts for nothing.
+    let mut whole = vec![0xaa; frame::aarch64::FRAME_LEN];
+    assert!(frame::aarch64::write_frame(
+        FrameBuf::new(&mut whole),
+        &data
+    ));
+    let mut first = vec![0xbb; PAGE];
+    let mut rest = vec![0xcc; frame::aarch64::FRAME_LEN - PAGE];
+    assert!(
+        frame::aarch64::write_frame(FrameBuf::in_two(&mut first, &mut rest), &data),
+        "there is room for it in two pieces"
+    );
+    assert!(
+        [&first[..], &rest[..]].concat() == whole,
+        "it's another frame"
+    );
+
+    // Any part of it, before the cut, over it and behind it.
+    for (start, len) in [
+        (0, whole.len()),
+        (1, PAGE - 1),
+        (1, PAGE),
+        (PAGE - 1, 1),
+        (PAGE - 1, 2),
+        (PAGE, 8),
+        (PAGE + 1, 0),
+        (whole.len(), 0),
+    ] {
+        let both = FrameBuf::in_two(&mut first, &mut rest);
+        let part = both.part(start, len).expect("it's a part");
+        assert!(
+            part.concat() == whole[start..start + len],
+            "{len} from {start}"
+        );
+    }
+    let past = FrameBuf::in_two(&mut first, &mut rest);
+    assert!(
+        past.part(PAGE, whole.len() - PAGE + 1).is_none(),
+        "past its end"
+    );
+
+    let uc_len = frame::aarch64::UCONTEXT_LEN;
+    let context = FrameView::in_two(&first, &rest).slice(frame::aarch64::SIGINFO_LEN, uc_len);
+    let context = context.expect("a context");
+    assert_eq!(context.len(), uc_len);
+    let fpsimd = frame::aarch64::validate_ucontext(context).expect("it's right");
+    let mut general = [0u64; 31];
+    let meta = frame::aarch64::read_ucontext_into(context, &mut general).expect("registers");
+    assert_eq!(general.map(RegVal::new), regs.general);
+    assert_eq!((meta.sp, meta.pc, meta.mask), (regs.sp, regs.pc, data.mask));
+    let mut got = [0u128; 32];
+    let said = frame::aarch64::read_fpsimd(context, fpsimd, &mut got);
+    assert_eq!((said, got), (Some((data.fpcr, data.fpsr)), vecs));
 }
 
 #[test]
