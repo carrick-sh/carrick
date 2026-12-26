@@ -102,6 +102,9 @@ impl LinuxRegs for FakeRegs {
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
     }
+    fn thread_pointer(_: &mut FakeExtra, _: Arg) -> Result<(), Errno> {
+        unreachable!("no program here makes a thread")
+    }
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }

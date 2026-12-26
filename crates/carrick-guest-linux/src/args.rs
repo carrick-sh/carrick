@@ -20,8 +20,8 @@ use crate::{CpuOf, LinuxRegs, linux::Early};
 use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
+    ByteCount, ChildNews, ChildTid, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg,
+    FutexNumber, Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
     WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
@@ -838,9 +838,7 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 
 /// Where a record goes in the memory of the process that `clone` makes, and not in the caller's. After a `clone` without
 /// `CLONE_VM` the same address is another place there. So it goes to the child, which writes there itself: its number
-/// (`CLONE_CHILD_SETTID`).
-///
-/// Slice 4: it also keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
+/// (`CLONE_CHILD_SETTID`). It can also keep the place until it ends (`CLONE_CHILD_CLEARTID`).
 pub struct PlaceInTheChild<T> {
     place: Place<T>,
 }
@@ -852,6 +850,12 @@ impl<T: Gives> PlaceInTheChild<T> {
         record: T,
     ) -> Result<(), NotCopied> {
         self.place.put(cx, record)
+    }
+}
+impl PlaceInTheChild<ChildTid> {
+    /// The same place, for a thread that puts a 0 there when it ends. `None` if there can be nothing.
+    pub(crate) fn to_clear(&self) -> Option<UserVa> {
+        self.place.at.filter(|at| at.get() != 0)
     }
 }
 impl<T: Record> Argument<1> for PlaceInTheChild<T> {

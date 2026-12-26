@@ -7,8 +7,8 @@ use super::{
     platform::{Loom, Seat, cpu, join, top},
 };
 use crate::{
-    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, time::Times,
-    trace::count,
+    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId, drain_here,
+    time::Times, trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Ref, Sys};
@@ -88,6 +88,8 @@ std::thread_local! {
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
+    /// The thread that this CPU runs.
+    static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
     /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
@@ -176,6 +178,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
+            runs_here: || RUNS.with(Cell::get),
             // The idle check doesn't run here. If it did, it would stop for want of these.
             checks: None,
         }
@@ -275,7 +278,9 @@ fn run<const ONE: bool>(thread: NonNull<()>) {
     let thread: Ref<Thread<Loom<ONE>>> = unsafe { Ref::from_raw(thread.cast()) };
     let queued = thread.seat().queued.swap(false, SeqCst);
     assert!(queued, "a thread could run, and nobody has queued it");
+    let before = RUNS.with(|runs| runs.replace(Some(thread.id())));
     Thread::live(&thread);
+    RUNS.with(|runs| runs.set(before));
     let stack = unused_stack(thread.seat()).expect("it had one");
     let stacks = &home::<Loom<ONE>>().memory.stacks;
     stacks.give(&mut top().lend(), stack);

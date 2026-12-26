@@ -9,7 +9,10 @@ use crate::{
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare},
+    sched::{
+        CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare,
+        runs_here,
+    },
     time::Times,
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
@@ -157,6 +160,8 @@ pub(crate) struct Scheduler<S: Sys> {
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
+    /// The thread that this CPU runs just now.
+    pub(crate) runs_here: fn() -> Option<ThreadId>,
     /// Only in a checked build. So the kernel that ships has none of it.
     pub(crate) checks: Option<Checks<S>>,
 }
@@ -193,6 +198,7 @@ impl<A: Arch> Real<A> {
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
+        runs_here: runs_here::<A>,
         checks: if cfg!(debug_assertions) {
             Some(Checks {
                 has_stack: Seat::has_stack,

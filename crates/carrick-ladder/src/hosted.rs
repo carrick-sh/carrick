@@ -116,6 +116,11 @@ impl LinuxRegs for FakeRegs {
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
     }
+    /// All that it has beside its registers is one number, so that is a thread pointer too.
+    fn thread_pointer(extra: &mut FakeExtra, to: Arg) -> Result<(), Errno> {
+        extra.0 = to.address().ok_or(Errno::EPERM)?.get();
+        Ok(())
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
@@ -246,7 +251,14 @@ pub const fn with_a_fifth(number: u64, fifth: u32) -> u64 {
 const FAR_TWO: u64 = 1 << 31;
 /// Bit 30 of `call[0]`: bits 32..62 of `call[0]` hold the upper 30 bits of the third argument (`rdx`), and `r8` is 0.
 const FAR_THIRD: u64 = 1 << 30;
+/// Both bits set: 32-bit `first`..`fourth`, `r8 = 0`, and `r9 = u32::MAX` (for `FUTEX_WAIT_BITSET` with all bits).
+const ALL_SIXTH: u64 = FAR_TWO | FAR_THIRD;
 const CALL_NUMBER: u64 = (1 << 30) - 1;
+/// A call with `r9 = u32::MAX` and `r8 = 0`, and 32-bit first four arguments.
+pub const fn with_all_sixth(number: u64) -> u64 {
+    assert!(number <= CALL_NUMBER, "it has no room");
+    ALL_SIXTH | number
+}
 /// A call with full 64-bit first and second arguments (such as `gettimeofday` or `clock_getres` near `UserVa::END`).
 pub const fn with_far_args(number: u64, first: u64, second: u64) -> [u64; 3] {
     assert!(number <= CALL_NUMBER, "it has no room");
@@ -270,6 +282,17 @@ pub const fn with_a_far_third(
 fn as_on_x86(regs: &FakeRegs) -> Regs {
     let [number, first, second] = regs.call;
     let low = u64::from(u32::MAX);
+    if number & ALL_SIXTH == ALL_SIXTH {
+        return Regs {
+            rax: number & CALL_NUMBER,
+            rdi: first & low,
+            rsi: second & low,
+            rdx: first >> 32,
+            r10: second >> 32,
+            r9: low,
+            ..Regs::default()
+        };
+    }
     if number & FAR_TWO != 0 {
         return Regs {
             rax: number & CALL_NUMBER,

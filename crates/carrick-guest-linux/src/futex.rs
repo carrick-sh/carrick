@@ -12,7 +12,7 @@ use crate::{
     linux::{Early, LinuxThread},
     signal::{self, Cut, NotYet, waits},
 };
-use carrick_arch::{Access, Arch, Refused, UserOp, UserVa};
+use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
 use carrick_kernel::{Cx, Kinds, Moment};
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
@@ -63,6 +63,16 @@ impl Key {
         let Some((whose, rights)) = space.whose(cpu, me, at) else {
             return wrong!(NobodyLooksForTheNumber).then_some(own);
         };
+        Key::from_whose(nr, at, whose, rights)
+    }
+    /// Without `FUTEX_PRIVATE_FLAG`, for whoever already asked [`Space::whose`].
+    pub(crate) fn from_whose(
+        space: SpaceNr,
+        at: UserVa,
+        whose: Whose,
+        rights: Rights,
+    ) -> Option<Key> {
+        let own = Key::Own { space, at };
         Some(match whose {
             Whose::Shared(_) if wrong!(SharedMemoryIsOnesOwn) => own,
             Whose::Shared(place) => Key::Shared(place),
@@ -303,17 +313,28 @@ fn wait<S: Sys>(
         deadline,
         ..signal::until_a_signal()
     };
+    let mut was_woken = false;
     waits(cx, me, cut, |cx| {
+        let is_again = core::mem::take(&mut was_woken) && !wrong!(ASignalReadsTheNumberAgain);
         loop {
             let key = Key::new(&cx.space, &mut cx.at, &cx.me, at, among);
             let key = key.ok_or(Errno::EFAULT)?;
             let futex = me.futexes().of(&key);
-            let look = || S::A::user_u32(at, UserOp::Load).map(FutexNumber);
+            let look = || {
+                if is_again {
+                    Ok(expected)
+                } else {
+                    S::A::user_u32(at, UserOp::Load).map(FutexNumber)
+                }
+            };
             let whom = Sleeps { key, bits };
             match table::sleep(futex, &mut cx.at, &cx.me, whom, until, expected, look) {
                 Ok(Ok(())) => return Ok(()),
                 Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
-                Ok(Err(why)) => return Err(NotYet::Ended(why)),
+                Ok(Err(why)) => {
+                    was_woken = !is_again && matches!(why, Ended::Attention(_));
+                    return Err(NotYet::Ended(why));
+                }
                 Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
                 Err(Awake::Refused) => repair(cx, at, Access::Read)?,
             }

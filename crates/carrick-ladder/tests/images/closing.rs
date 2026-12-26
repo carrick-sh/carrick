@@ -759,3 +759,47 @@ fn what_a_start_costs() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"))
     })
 }
+/// Debian's `sort` spawns threads once its file inputs exceed 131,072 lines on 2+ CPUs, and glibc's `pthread_join` and condition
+/// variables then ask for `FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME`. Compare the threaded sort against `--parallel=1` on the same files.
+/// No mistake: exercises Debian's threaded `sort` on 2 CPUs from the official image; `FUTEX_WAIT_BITSET` is covered by `WaitBitsetIsUnwritten` and `RealtimeBitsetIsUnwritten`.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_sort_with_threads() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        let machine = machine(2);
+        // `/usr/share/common-licenses/GPL-3` is 674 lines in Debian, so 250 copies is ~168,500 lines (>131,072).
+        let single =
+            "sort --parallel=1 $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        let parallel = "sort $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        let one = does(&machine, sh(&debian, single));
+        assert_eq!(status(one.end), RecordStatus::Exited(0), "single: {one:?}");
+        let two = does(&machine, sh(&debian, parallel));
+        assert_eq!(
+            status(two.end),
+            RecordStatus::Exited(0),
+            "parallel: {two:?}"
+        );
+        assert_eq!(
+            two.stdout.bytes, one.stdout.bytes,
+            "threaded sort output matches --parallel=1"
+        );
+        assert!(
+            two.stderr.bytes.is_empty(),
+            "parallel stderr: {:?}",
+            two.stderr.bytes
+        );
+        let counts = machine
+            .shutdown_counted(Duration::ZERO)
+            .expect("every CPU halts");
+        let count = |what: Count| counts.kernel[what as usize];
+        // glibc 2.41 tries `clone3` (not written yet) before falling back to `clone`.
+        assert_eq!(
+            count(Count::UnknownCall),
+            1,
+            "only glibc's clone3 probe is unwritten"
+        );
+        assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
+        assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
+    })
+}

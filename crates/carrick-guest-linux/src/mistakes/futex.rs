@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
     WhoCantWriteCanSleep => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
     /// A signal's handler has run, and a sleep with a time begins again. Linux says EINTR.
     ATimeBeginsAnew => ["carrick-ladder futexes::a_sleep_with_a_time_doesnt_begin_again" says "nobody has come to place 1"];
+    /// A signal wakes a sleeper, and before answering EINTR the kernel reads the number again and says EAGAIN.
+    ASignalReadsTheNumberAgain => ["carrick-ladder threads::a_signal_ends_a_sleep" says "what a sleeper hears of a signal"];
     /// `FUTEX_WAKE_OP` changes a number just as somebody else does, and one of the two changes is lost.
     ALostChangeCounts => ["carrick-guest-linux futex::tests::no_change_is_lost" says "somebody else was faster"];
     /// The number's page isn't in memory yet, and the program hears EFAULT.
