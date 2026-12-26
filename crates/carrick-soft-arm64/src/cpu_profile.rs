@@ -62,10 +62,19 @@ mod tests {
         assert_eq!(lacks(needed, read), None);
         assert_eq!(read(0xc030), 0x21_1120, "ID_AA64ISAR0_EL1");
         assert_eq!(read(0xc020), 0x11, "all ones would say that it has no FP");
+        let pa_range_bits = match read(0xc038) & 0xf {
+            0b0000 => 32,
+            0b0001 => 36,
+            0b0010 => 40,
+            0b0011 => 42,
+            0b0100 => 44,
+            0b0101 => 48,
+            0b0110 => 52,
+            other => panic!("unknown ID_AA64MMFR0_EL1.PARange encoding {other:#b}"),
+        };
         assert_eq!(
-            read(0xc038) & 0xf,
-            0b0010,
-            "ID_AA64MMFR0_EL1.PARange must match PA_BITS ({PA_BITS})"
+            pa_range_bits, PA_BITS,
+            "ID_AA64MMFR0_EL1.PARange must match PA_BITS"
         );
     }
 }

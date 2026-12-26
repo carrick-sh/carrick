@@ -906,6 +906,125 @@ fn el1_at_enforces_40_bit_pa_range_with_mmu_off_and_on() {
 }
 
 #[test]
+fn mmu_off_loads_stores_and_fetches_above_40_bits_fault_address_size() {
+    // Arm ARM D5.2.9 (AArch64.S1DisabledOutput): with SCTLR_EL1.M == 0, ordinary
+    // loads, stores, atomics, and instruction fetches above ID_AA64MMFR0_EL1.PARange
+    // (40 bits) must end in a level-0 address size fault (FSC = 0x00).
+    const PA_LIMIT: u64 = 1 << 40;
+    const TOP_VALID: u64 = PA_LIMIT - PAGE;
+    const LDXR_X1_X0: u32 = 0xc85f_7c01;
+    const LDP_X1_X2_X0: u32 = 0xa940_0801;
+    const NOP: u32 = 0xd503_201f;
+
+    // 1. Loads, stores, and exclusive loads at EL1 and EL0 with MMU off.
+    for (is_el0, vector, read_esr, write_esr) in [
+        (false, 0x200u64, 0x9600_0000u64, 0x9600_0040u64),
+        (true, 0x400, 0x9200_0000, 0x9200_0040),
+    ] {
+        for va in [PA_LIMIT, (1 << 47) | 0x1000] {
+            // Load above 40 bits.
+            let mut r = if is_el0 { Rig::el0() } else { Rig::el1() };
+            r.cpu.el1.sctlr.0 &= !1;
+            r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+            r.memory.back(va);
+            r.memory.put(va, 0x1122_3344_5566_7788);
+            r.set(0, va);
+            assert_eq!(
+                r.run(LDR_X1_X0),
+                Outcome::Fault,
+                "MMU-off load at {va:#x} (el0={is_el0}) must fault"
+            );
+            r.assert_abort(vector, read_esr, va);
+
+            // Store above 40 bits must fault without mutating memory.
+            let mut r = if is_el0 { Rig::el0() } else { Rig::el1() };
+            r.cpu.el1.sctlr.0 &= !1;
+            r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+            r.memory.back(va);
+            r.memory.put(va, 0xdead_beef);
+            r.set(0, va);
+            r.set(1, 0x1234_5678);
+            assert_eq!(
+                r.run(STR_X1_X0),
+                Outcome::Fault,
+                "MMU-off store at {va:#x} (el0={is_el0}) must fault"
+            );
+            r.assert_abort(vector, write_esr, va);
+            assert_eq!(r.memory.get(va), 0xdead_beef);
+
+            // Aligned exclusive load (translate_aligned path) above 40 bits.
+            let mut r = if is_el0 { Rig::el0() } else { Rig::el1() };
+            r.cpu.el1.sctlr.0 &= !1;
+            r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+            r.memory.back(va);
+            r.set(0, va);
+            assert_eq!(
+                r.run(LDXR_X1_X0),
+                Outcome::Fault,
+                "MMU-off LDXR at {va:#x} (el0={is_el0}) must fault"
+            );
+            r.assert_abort(vector, read_esr, va);
+        }
+
+        // Cross-boundary LDP starting at (1 << 40) - 8 faults on the second page at 1 << 40.
+        let mut r = if is_el0 { Rig::el0() } else { Rig::el1() };
+        r.cpu.el1.sctlr.0 &= !1;
+        r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+        r.memory.back(TOP_VALID);
+        r.memory.back(PA_LIMIT);
+        r.set(0, PA_LIMIT - 8);
+        assert_eq!(r.run(LDP_X1_X2_X0), Outcome::Fault);
+        r.assert_abort(vector, read_esr, PA_LIMIT);
+    }
+
+    // 2. Highest valid 40-bit address still succeeds for loads and stores with MMU off.
+    let mut r = Rig::el1();
+    r.cpu.el1.sctlr.0 &= !1;
+    r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+    r.memory.back(TOP_VALID);
+    r.set(0, TOP_VALID + 0x10);
+    r.set(1, 0xfeed_face);
+    assert_eq!(r.run(STR_X1_X0), Outcome::Continue);
+    assert_eq!(r.memory.get(TOP_VALID + 0x10), 0xfeed_face);
+    r.cpu.pc = ProgramCounter(CODE);
+    r.set(1, 0);
+    assert_eq!(r.run(LDR_X1_X0), Outcome::Continue);
+    assert_eq!(r.get(1), 0xfeed_face);
+
+    // 3. Instruction fetches above 40 bits with MMU off take an L0 instruction abort.
+    for (is_el0, vector, esr) in [
+        (false, 0x200u64, 0x8600_0000u64),
+        (true, 0x400, 0x8200_0000),
+    ] {
+        for pc in [PA_LIMIT, (1 << 47) | 0x1000] {
+            let mut r = if is_el0 { Rig::el0() } else { Rig::el1() };
+            r.cpu.el1.sctlr.0 &= !1;
+            r.cpu.el1.tcr.0 &= !((1 << 37) | (1 << 38));
+            r.memory.back(pc);
+            write_guest_words(&mut r.memory, pc, &[NOP]);
+            r.cpu.pc = ProgramCounter(pc);
+            let report = run_afresh(
+                &mut r.cpu,
+                &mut r.monitor,
+                &mut r.memory,
+                &mut NoBlocks,
+                BlockLimits::default(),
+                1,
+            );
+            assert_eq!(report.stop, Stop::Budget);
+            assert_eq!(report.blocks, 1);
+            assert_eq!(report.work.executed_blocks, 0);
+            assert_eq!(r.cpu.pc.0, VBAR + vector);
+            assert_eq!(r.cpu.el1.esr, Syndrome(esr));
+            assert_eq!(
+                (r.cpu.el1.far, r.cpu.el1.elr),
+                (VirtualAddress(pc), ProgramCounter(pc))
+            );
+        }
+    }
+}
+
+#[test]
 fn el0_structure_crossing_a_second_page_fault_preserves_state() {
     let address = HOLE - 8;
     // LD2/ST2 {V0.16B,V1.16B}, [X0], #32.

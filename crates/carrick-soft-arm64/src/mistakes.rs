@@ -125,10 +125,12 @@ carrick_wire::mistakes! {
     NobodyAsksTheKernel => [
         "carrick-soft-arm64 a_program_that_reads_an_id_register_asks_the_kernel" says "mrs x3, ID_AA64ISAR0_EL1"]
         only_on "aarch64-linux";
-    /// `AT` with the MMU off allows 48-bit addresses although `ID_AA64MMFR0_EL1.PARange` is 40 bits (#5052).
+    /// Flat translation (`AT` and ordinary MMU-off accesses) allows 48-bit addresses although `ID_AA64MMFR0_EL1.PARange` is 40 bits (#5052).
     AtFlatAllows48Bits => [
         "carrick-soft-arm64 el1_at_enforces_40_bit_pa_range_with_mmu_off_and_on"
-        says "AT with MMU off allowed an address above 40 bits"] only_on "x86_64";
+        says "AT with MMU off allowed an address above 40 bits",
+        "carrick-soft-arm64 mmu_off_loads_stores_and_fetches_above_40_bits_fault_address_size"
+        says "MMU-off load at 0x10000000000 (el0=false) must fault"] only_on "x86_64";
     /// Stage-1 walks let `TCR_EL1.IPS` exceed the 40-bit `ID_AA64MMFR0_EL1.PARange` (#5052).
     WalkAllowsIpsAbovePaRange => [
         "carrick-soft-arm64 el1_at_enforces_40_bit_pa_range_with_mmu_off_and_on"

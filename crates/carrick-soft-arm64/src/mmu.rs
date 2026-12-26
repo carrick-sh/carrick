@@ -213,6 +213,32 @@ impl<M: GuestMemory> LiveDescriptorWords for PhysicalWords<'_, M> {
     }
 }
 
+/// Arm ARM D5.1.1 / D5.2.9 (`AArch64.S1DisabledOutput`): with stage 1 disabled
+/// (`SCTLR_EL1.M == 0`), strip an ignored top byte under `TBI0`/`TBI1` and fault
+/// with level-0 address size above `ID_AA64MMFR0_EL1.PARange` (`PA_BITS = 40`).
+fn flat_translate(cpu: &CpuState, va: u64, access: LeafAccess) -> Result<u64, Aarch64Fault> {
+    let tbi_bit = if (va >> 55) & 1 == 0 { 37 } else { 38 };
+    let effective = if (cpu.el1.tcr.0 >> tbi_bit) & 1 != 0 {
+        va & 0x00ff_ffff_ffff_ffff
+    } else {
+        va
+    };
+    let pa_bits = if wrong!(AtFlatAllows48Bits) {
+        48
+    } else {
+        PA_BITS
+    };
+    if effective >> pa_bits != 0 {
+        return Err(Aarch64Fault {
+            kind: Aarch64FaultKind::AddressSize,
+            level: Aarch64Level::L0,
+            va: GuestVa::new(va),
+            access,
+        });
+    }
+    Ok(effective)
+}
+
 /// Translate one access at `va` (which must not cross a 4 KiB page) for the
 /// current EL, PSTATE.PAN/UAO and `class`. Returns the physical address and
 /// its stage-1 memory type (`Device` when `SCTLR_EL1.M == 0`, D5.2.9).
@@ -224,7 +250,8 @@ pub fn translate_with_type(
     class: AccessClass,
 ) -> Result<(u64, Stage1MemoryType), Stage1Error> {
     if !enabled(cpu) {
-        return Ok((va, Stage1MemoryType::Device));
+        let pa = flat_translate(cpu, va, access).map_err(Stage1Error::Abort)?;
+        return Ok((pa, Stage1MemoryType::Device));
     }
     memory
         .translate_stage1_with_type(cpu, GuestVa::new(va), access, class)
@@ -277,23 +304,10 @@ pub(crate) fn address_translate(
         // an ignored top byte under TBI0/TBI1, faults as L0 address-size above
         // ID_AA64MMFR0_EL1.PARange (PA_BITS = 40), and otherwise yields
         // Device-nGnRnE (ATTR=0x00) and Outer Shareable (0b10).
-        let tbi_bit = if (va >> 55) & 1 == 0 { 37 } else { 38 };
-        let effective = if (cpu.el1.tcr.0 >> tbi_bit) & 1 != 0 {
-            va & 0x00ff_ffff_ffff_ffff
-        } else {
-            va
-        };
-        let pa_bits = if wrong!(AtFlatAllows48Bits) {
-            48
-        } else {
-            PA_BITS
-        };
-        if effective >> pa_bits != 0 {
-            return Some(Ok(PAR_RES1 | 1));
-        }
-        return Some(Ok((effective & PAR_PA_MASK)
-            | PAR_RES1
-            | (PAR_SH_OUTER << PAR_SH_SHIFT)));
+        return Some(Ok(match flat_translate(cpu, va, access) {
+            Ok(effective) => (effective & PAR_PA_MASK) | PAR_RES1 | (PAR_SH_OUTER << PAR_SH_SHIFT),
+            Err(fault) => PAR_RES1 | (u64::from(fault.status_code()) << 1) | 1,
+        }));
     }
     let regime = match regime(cpu) {
         Ok(regime) => regime,
