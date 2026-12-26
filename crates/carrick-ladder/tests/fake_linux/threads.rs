@@ -560,8 +560,7 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
     }
     let begins = all.here();
     all.0.push(Step::Store(WORD.into(), 0));
-    let mut id = 2u32;
-    for ((wait_op, wake_op), start) in cases.into_iter().zip(workers) {
+    for (id, ((wait_op, wake_op), start)) in (2u32..).zip(cases.into_iter().zip(workers)) {
         all.adds(start, id, NUMBER);
         all.does([SCHED_YIELD, 0, 0]);
         all.asks(futex(WORD, wake_op, 1), so_many(1));
@@ -570,7 +569,6 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
         // Zero bits is EINVAL, and a time of 0 is already over.
         all.asks(wait_all(WORD, wait_op, 0, TAKES), Errno::ETIMEDOUT.into());
         all.asks(futex(WORD, wait_op, 0), Errno::EINVAL.into());
-        id += 1;
     }
     all.ends();
     alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
