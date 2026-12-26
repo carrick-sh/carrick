@@ -10,8 +10,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod shared_caught;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_caught::*;
 use shared_signals::*;
 
 const DUP3: u64 = number(292, 24);

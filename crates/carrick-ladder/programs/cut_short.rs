@@ -12,8 +12,11 @@
 //! `clock_nanosleep`.
 
 mod shared;
+mod shared_caught;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_caught::*;
 use shared_signals::*;
 
 const READV: u64 = number(19, 65);

@@ -14,8 +14,12 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod shared_caught;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_caught::*;
+use shared_proc::*;
 use shared_signals::*;
 
 const SA_RESTART: u64 = 0x1000_0000;

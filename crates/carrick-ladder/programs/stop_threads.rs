@@ -11,8 +11,12 @@
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 mod shared;
+mod shared_caught;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_caught::*;
+use shared_proc::*;
 use shared_signals::*;
 
 const WUNTRACED: u64 = 2;
