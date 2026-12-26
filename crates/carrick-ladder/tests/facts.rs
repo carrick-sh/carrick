@@ -119,7 +119,7 @@ fn every_case_is_on_a_list() {
     assert_eq!(
         on_no_list([&runs_already].into_iter()),
         [""; 0],
-        "nobody runs a case that runs already, of a slice that isn't done"
+        "nobody runs these: a case that runs already, of a slice that isn't done"
     );
 }
 
