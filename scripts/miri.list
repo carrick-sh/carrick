@@ -58,7 +58,9 @@ carrick-ladder fake_memory rows::a_writer_of_shared_memory_goes_on
 carrick-ladder fake_memory rows::two_bring_one_page_at_once
 
 # Packed images, damaged ones too, through the pointers that lead into them.
-# `each_word_changed` isn't here: it asks more than a thousand images, and each takes seconds.
+# `each_word_changed` isn't here: it asks more than a thousand images, and each takes seconds. Neither are three tests of `images`:
+# `each_program_reads_its_own_image` takes minutes, and Miri can't start the process that a kernel stops in the two others,
+# `a_launch_with_an_image_in_ram_stops_the_kernel` and `a_kill_with_an_image_stops_the_kernel`.
 [files] -Zmiri-ignore-leaks -Zmiri-disable-isolation
 carrick-ladder files a_folder_says_the_way_to_it
 carrick-ladder files a_lookup_never_leaves_its_folder
@@ -133,8 +135,12 @@ carrick-ladder inputs a_close_overtakes_a_recv
 carrick-ladder inputs a_million_bytes_in_few_requests
 carrick-ladder inputs a_reader_is_killed_and_the_next_gets_its_bytes
 carrick-ladder inputs every_byte_once
+
+# This part took 17 minutes on GitHub, more than any other: both of its programs write more than their streams hold before they end.
+# It's one test, so only fewer orders or less to write would make it shorter.
 [jobs-1] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 carrick-ladder jobs two_programs_that_end_at_once_are_both_reported
+
 [jobs-2] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 carrick-ladder jobs a_command_comes_as_a_wait_ends
 carrick-ladder jobs stop_ends_everything_and_halts
@@ -157,7 +163,8 @@ carrick-ladder jobs an_answer_without_an_interrupt
 #   chain::tests  a_new_program_has_a_name_of_its_own, a_relative_interpreter_is_where_the_caller_is,
 #                 a_script_is_run_by_another_file, a_scripts_strings_count_too
 #   load::tests   a_long_program_costs_what_a_short_one_does
-# `chain::tests::a_container_begins_where_it_says` had no end after 400 seconds, with one order. Nobody has tried
+# `chain::tests::an_interpreter_counts_for_the_limits` had no end after 15 minutes on a busy machine, and
+# `chain::tests::a_container_begins_where_it_says` none after 400 seconds, with one order. Nobody has tried
 # `chain::tests::an_interpreter_may_start_where_it_has_no_code` yet.
 [execve-1] -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 carrick-guest-linux lib calls::a_name_ends_at_its_zero
