@@ -1,5 +1,9 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
-use crate::{Counted, PageRef, Sys, frames::bury_list};
+use crate::{
+    Counted, PageRef, Sys,
+    frames::{Marked, bury_list},
+    space::Settled,
+};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{check, laid_out, must, wrong};
 use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
@@ -54,14 +58,29 @@ impl<S: Sys> List<S> {
         // SAFETY: as above, and nobody else has a count on it. So nobody gets one either, but from this one.
         Some(unsafe { S::A::window(self.frame).cast().as_mut() })
     }
-    /// The same list for one more space. From now on nobody may write to any of its pages but those that are everybody's, so
+    /// The same list for one more space, which is why nobody may still have to look at any of its pages. From now on nobody may write to any of its pages but those that are everybody's, so
     /// every CPU has to forget that it could before the other space is used (PAGE).
-    pub(crate) fn share(&self) -> List<S> {
-        S::memory().frames.share(self.frame);
+    pub(crate) fn share(list: &Settled<'_, S>) -> List<S> {
+        let frame = list.list().frame;
+        S::memory().frames.share(frame);
         List {
-            frame: self.frame,
+            frame,
             from: PhantomData,
         }
+    }
+    /// The same list for one more space, only if another space still has it too (preserving any mark).
+    /// Returns `None` if this space is now the sole owner, so the caller can settle left-behind pages first.
+    pub(crate) fn share_if_shared(list: &Settled<'_, S>) -> Option<List<S>> {
+        let frame = list.list().frame;
+        S::memory().frames.share_if_shared(frame).then_some(List {
+            frame,
+            from: PhantomData,
+        })
+    }
+    /// Notes on this list's frame word that a space left unmapped pages behind in it (#5045).
+    /// Returns [`Marked::Alone`] if no other space has it any more, or [`Marked::Shared`] once marked while shared.
+    pub(crate) fn mark(&self) -> Marked {
+        S::memory().frames.mark_list(self.frame)
     }
     /// For a mistake: one space less has it, though that goes on reading.
     #[cfg(carrick_planted)]
@@ -76,8 +95,8 @@ impl<S: Sys> List<S> {
     /// space has it.
     ///
     /// Bare: places in a list, as a range for a slice.
-    pub(crate) fn names(&mut self, old: &List<S>, places: Range<usize>) {
-        let theirs = old.slots().get(places.clone());
+    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) {
+        let theirs = old.list().slots().get(places.clone());
         let ours = self.slots_mut().and_then(|ours| ours.get_mut(places));
         let both = must(ours.zip(theirs), "PAGE: a new list is its space's own");
         for (ours, theirs) in both.0.iter_mut().zip(both.1) {
@@ -256,7 +275,7 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
     /// forgotten that it could (PAGE): it did when this list was shared.
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    fn share(&self) -> PageSlot<S> {
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
         {

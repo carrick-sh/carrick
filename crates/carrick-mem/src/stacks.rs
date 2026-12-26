@@ -5,7 +5,7 @@ use crate::{
     free_list::FreeList,
 };
 use carrick_arch::{Arch, Flush, Frame, Gpa, KernelStack, PAGE, StackUse};
-use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MaySleep};
+use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MayAllocate};
 use carrick_wire::{Count, check, must, wrong};
 use core::{array, ptr::NonNull, slice};
 
@@ -170,7 +170,7 @@ impl<S: Sys> Stacks<S> {
         })
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
-    pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
         may_run_out::<S>()?;
         let spare = self.free.with(at, |free, _| {
             let spare = free.spare.pop()?;
@@ -189,7 +189,7 @@ impl<S: Sys> Stacks<S> {
         S::count(Count::StackOut);
         Ok(stack)
     }
-    fn map<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    fn map<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
         let frames = &S::memory().frames;
         // All of it before the place is taken, so that only a stack has one.
         let pages: [Run<S>; KernelStack::PAGES] = [

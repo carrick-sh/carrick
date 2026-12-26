@@ -10,8 +10,7 @@ use crate::{
     lock,
     question::{Ended, Question},
     reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
-    stdio::{Desk, Lenders, OwnOutput, are_one, own_input},
-    tap::Loan,
+    stdio::{Desk, InputPlace, Lenders, OutputPlace, OwnOutput, own_input},
     threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
@@ -191,7 +190,7 @@ impl Way {
     pub fn close(self, reply: ReplyTo) {
         match self {
             Way::Pipe(reactor, to) => reactor.close(to, reply),
-            Way::Lent(desk, _) => desk.close(reply),
+            Way::Lent(desk, to) => desk.close(to, reply),
         }
     }
 }
@@ -231,7 +230,7 @@ impl Fresh {
         Ok(match all {
             // One stream, so that what goes to either keeps its order.
             [Fresh::Lent(lent, out), Fresh::Lent(_, err)]
-                if are_one(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
+                if OutputPlace::same(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
             {
                 [Fresh::Lent(lent, out), Fresh::Same]
             }
@@ -244,7 +243,7 @@ enum FreshInput {
     Nowhere,
     Bytes(Vec<u8>),
     Pipe(Feed, PipeWriter),
-    Lent(File),
+    Lent(File, InputPlace),
 }
 impl FreshInput {
     fn new(stdin: Stdin) -> io::Result<FreshInput> {
@@ -255,7 +254,11 @@ impl FreshInput {
                 let (ours, theirs) = Feed::new()?;
                 FreshInput::Pipe(ours, theirs)
             }
-            Stdin::Inherit => FreshInput::Lent(own_input()?),
+            Stdin::Inherit => {
+                let file = own_input()?;
+                let place = InputPlace::of(&file)?;
+                FreshInput::Lent(file, place)
+            }
         })
     }
 }
@@ -630,9 +633,10 @@ impl Now {
                 let from = Source::Pipe(self.reactor(alarm)?, Arc::new(feed));
                 (Some(from), Some(writer))
             }
-            FreshInput::Lent(file) => {
+            FreshInput::Lent(file, place) => {
                 let tap = self.lenders.tap(alarm).map_err(Error::Host)?;
-                (Some(Source::Lent(tap, Loan::of(file))), None)
+                let loan = tap.lend_placed(file, place).map_err(Error::Host)?;
+                (Some(Source::Lent(tap, loan)), None)
             }
         };
         let mut reads = Offer::NONE;
@@ -1750,7 +1754,7 @@ mod tests {
         let (reader, writer) = io::pipe().unwrap();
         let ours = File::from(OwnedFd::from(reader));
         let tap = board.now().lenders.tap(&board.alarm).unwrap();
-        let theirs = Loan::of(ours.try_clone().unwrap());
+        let theirs = tap.lend(ours.try_clone().unwrap()).unwrap();
         reads_from(board, Source::Lent(tap, theirs), 1);
         (ours, writer)
     }

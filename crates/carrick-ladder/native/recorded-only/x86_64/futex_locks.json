@@ -1,0 +1,31 @@
+{
+  "program": "futex_locks",
+  "arch": "x86_64",
+  "program_sha256": "a5151d324a33e6180e27cfc693b9642cb75fe697b951f1605f38d66e86b6da8a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 357,
+  "stdout_sha256": "6da8b0290071592416c4032cf4e6ba5c6246d701af8638a04cd505ba13d61169",
+  "stdout": "six add to one number, and have a lock for it\n  the sum is right 1\n  so often two had the lock 0\nthree put something into a store with four places, and three take it out\n  all of it has been taken 1\n  so much is left 0\n  so often it had too much or too little 0\nsix wait for each other, 1000 times\n  so often one was in another round 0\n  so many are left 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dbe41ec6cf833a4b29a10d3c331aae93597729b28d87b765eda6907af00afe6e",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

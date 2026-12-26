@@ -1,0 +1,36 @@
+{
+  "program": "rseq",
+  "arch": "x86_64",
+  "program_sha256": "8671310b48aa539d80d5d4ab479a7ae61d996785ef23d55ef457b7fcb1e45d0c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1092,
+  "stdout_sha256": "889cbbbf80162be72cef85edb8e7001735e89a4305aa1b3f0a2adff9daa169a3",
+  "stdout": "what can't be registered\n  nowhere -14\n  at 0 -14\n  8 bytes further -22\n  with 0 bytes -22\n  with 31 -22\n  with a flag that nobody has -22\n  nothing is registered, and it goes -22\nregistered\n  it says 0\n  on the first CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n    node_id is what getcpu says 1\n    mm_cid is below the number of CPUs 1\n  on the second one\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  back on the first one\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\nonce more\n  the same -16\n  another place -22\n  another signature -1\nit goes\n  with another signature -1\n  from another place -22\n  with another size -22\nwho has it\n  a child, after a fork: the same once more says -16\n  the child is on the second CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  a new thread. It registers another place 0\n    and it goes 0\n  the first thread still has it -16\nit goes at last\n  it says 0\n    cpu_id -1\n    cpu_id_start 0\n  once more -22\n  another place can come now 0\na program registers a place, and runs another program 0\n  that one can register a place 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5d8ce5e720159017b4e1d843050400a3568ab4ab923b95cacd5bd2020aba8011",
+    "noticed": [
+      1,
+      9,
+      56,
+      59,
+      61,
+      202,
+      203,
+      204,
+      309,
+      334
+    ],
+    "unnoticed": []
+  }
+}

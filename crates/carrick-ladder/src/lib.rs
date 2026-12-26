@@ -18,6 +18,8 @@ pub mod facts;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
+pub mod first;
+#[cfg(not(target_os = "none"))]
 pub mod folder;
 #[cfg(not(target_os = "none"))]
 pub mod forms;
@@ -28,9 +30,13 @@ pub mod gets_on;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
+#[cfg(not(target_os = "none"))]
+pub mod images;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(not(target_os = "none"))]
+pub mod layers;
 #[cfg(target_os = "linux")]
 pub mod listen;
 #[cfg(not(target_os = "none"))]
@@ -42,6 +48,8 @@ pub mod named;
 #[cfg(not(target_os = "none"))]
 pub mod native;
 pub mod one_each;
+#[cfg(not(target_os = "none"))]
+pub mod packed;
 #[cfg(not(target_os = "none"))]
 pub mod part;
 #[cfg(not(target_os = "none"))]
@@ -65,6 +73,8 @@ pub mod times;
 pub mod toy;
 #[cfg(not(target_os = "none"))]
 pub mod under_miri;
+#[cfg(not(target_os = "none"))]
+pub mod yardstick;
 
 /// The least that a pool can hold, for tests.
 pub struct Thing;
@@ -155,6 +165,28 @@ pub mod must_not_compile {
     /// let _: fn(&_, &'static _, &mut At<Top>) = f;
     /// ```
     pub mod allocate_under_a_spinlock {}
+
+    /// Whoever finds no memory looks through the lists of all spaces for pages that nobody has used. With one of them, nobody could.
+    /// ```compile_fail,E0277
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Frames;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, frames: &Frames<Fake>, at: &mut At<ChangeL>, me: &Current<Fake>) {
+    ///     layout.write(at, me, |_, at| frames.take(at).is_ok());
+    /// }
+    /// ```
+    /// Before it:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::Frames;
+    /// use carrick_sync::*;
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, frames: &Frames<Fake>, at: &mut At<ChangeL>, me: &Current<Fake>) {
+    ///     let new = frames.take(at);
+    ///     layout.write(at, me, |_, _| new.is_ok());
+    /// }
+    /// let _: fn(&_, &_, &mut At<ChangeL>, &Current<Fake>) = f;
+    /// ```
+    pub mod allocate_under_the_layout_lock {}
 
     /// ```compile_fail,E0061
     /// use carrick_ladder::fake_cpu::Fake;

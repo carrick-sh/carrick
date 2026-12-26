@@ -271,19 +271,46 @@ p t only_miri_runs_it
         )
     }
 
-    /// The script itself, with a list of ours and somebody who stands in for Cargo.
-    #[test]
+    /// The script itself, with a list of ours and somebody who stands in for Cargo. What it says, whether all is well, and which tests
+    /// Cargo has run.
     #[cfg(unix)]
-    fn the_last_line_needs_no_end() {
+    fn script(list: &str, asked: &[&str]) -> (String, bool, String) {
         use std::{env, process::Command};
         const SCRIPT: &str = include_str!("../../../scripts/miri.sh");
-        const CARGO: &str =
-            "#!/bin/sh\necho running 1 test\nfor test; do :; done\necho \"$test\" >>ran\n";
+        /// It has a test for each way to end.
+        const CARGO: &str = "\
+#!/bin/sh
+for test; do :; done
+case $test in
+--list)
+    all='first last passes breaks stops ignored lacks lacks-and-breaks lacks-and-fails'
+    printf '%s: test\\n' $all
+    # Each order says them all, and none waits for another.
+    case $MIRIFLAGS in *many-seeds*) printf '%s: test\\n' last $all ;; esac
+    exit
+    ;;
+esac
+echo \"$test\" >>ran
+echo running 1 test
+case $test in
+*breaks) echo 'error: Undefined Behavior: a read of what has gone' ;;
+*fails) echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored' ;;
+stops) echo \"Miri can't start a process, and this one stops\"; exit 1 ;;
+ignored) echo 'test result: ok. 0 passed; 0 failed; 1 ignored' ;;
+esac
+case $test in
+lacks*) echo \"test $test ... error: unsupported operation: no such call here\"; exit 1 ;;
+*breaks) exit 1 ;;
+esac
+";
+        /// A Mac has none of its own. No test here runs into its time.
+        const TIMEOUT: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
         let root = Folder::new("miri-sh").expect("a folder");
         for (name, text) in [
             ("scripts/miri.sh", SCRIPT),
-            ("scripts/miri.list", "[one] -Zflag\np t first\np t last"),
+            ("scripts/miri.list", list),
             ("bin/cargo", CARGO),
+            ("bin/timeout", TIMEOUT),
         ] {
             let path = root.join(name);
             fs::create_dir_all(path.parent().expect("a folder")).expect("a folder in it");
@@ -293,14 +320,81 @@ p t only_miri_runs_it
             let path = env::var("PATH").expect("where programs are");
             let path = format!("{}:{path}", root.join("bin").display());
             let mut sh = Command::new("sh");
-            sh.current_dir(&root).env("PATH", path).args(what);
+            sh.current_dir(&root).env("PATH", path);
+            sh.env("TMPDIR", root.join("tmp")).args(what);
             sh.output().expect("sh")
         };
-        assert!(run(&["-c", "chmod +x bin/cargo"]).status.success());
-        let out = run(&["scripts/miri.sh", "one"]);
-        assert!(out.status.success(), "{out:?}");
-        let ran = fs::read_to_string(root.join("ran")).expect("what ran");
-        assert_eq!(ran, "first\nlast\n", "it says that all is well: {out:?}")
+        assert!(
+            run(&["-c", "chmod +x bin/cargo bin/timeout && mkdir tmp"])
+                .status
+                .success()
+        );
+        let out = run(&[&["scripts/miri.sh"], asked].concat());
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).expect("text");
+        assert!(
+            run(&["-c", "rmdir tmp"]).status.success(),
+            "it leaves files behind: {asked:?}"
+        );
+        let ran = fs::read_to_string(root.join("ran")).unwrap_or_default();
+        (said, out.status.success(), ran)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_last_line_needs_no_end() {
+        let (said, good, ran) = script("[one] -Zflag\np t first\np t last", &["one"]);
+        assert!(good, "{said}");
+        assert_eq!(ran, "first\nlast\n", "it says that all is well: {said}")
+    }
+
+    /// Whoever wants to know how long the others take gets a line for each, also behind one that is red.
+    #[test]
+    #[cfg(unix)]
+    fn a_test_in_no_part_has_a_time() {
+        let list = "[one] -Zmiri-many-seeds=0..4\np t first\np t last\nq whole *\n[mistakes]\n";
+        let (said, good, ran) = script(list, &["times", "1/1"]);
+        let results = |said: &str| -> Vec<String> {
+            let lines = said.lines().filter_map(|line| line.strip_prefix("time "));
+            // Without the seconds.
+            let lines = lines.filter_map(|line| line.split_once(' '));
+            lines.map(|(_, result)| result.to_owned()).collect()
+        };
+        let all = [
+            "passed p t passes",
+            "red p t breaks",
+            "process p t stops",
+            "ignored p t ignored",
+            "unsupported p t lacks",
+            // In another order it shows what is wrong.
+            "red p t lacks-and-breaks",
+            "red p t lacks-and-fails",
+        ];
+        assert_eq!(results(&said), all, "each of them once: {said}");
+        assert_eq!(ran.lines().count(), all.len());
+        assert!(
+            !good && said.contains("a read of what has gone"),
+            "nobody hears of it: {said}"
+        );
+        assert!(said.contains("Miri lacks: no such call here"), "{said}");
+        // Four machines share them, and each of them says how its own ended.
+        for share in 1..=4 {
+            let (said, good, _) = script(list, &["times", &format!("{share}/4")]);
+            let its: Vec<_> = (all.iter().skip(share - 1).step_by(4).copied()).collect();
+            assert_eq!(results(&said), its, "{said}");
+            let is_red = its.iter().any(|result| result.starts_with("red"));
+            assert_eq!(good, !is_red, "{said}");
+            // Whoever's time is up before the last one can see that some are missing.
+            let count = format!("{} tests in share {share}/4", its.len());
+            assert!(said.contains(&count), "{said}")
+        }
+        // Nobody has these. A machine that is asked for one would be green and have done nothing.
+        for share in ["8/12", "12/12", "0/4", "5/4", "4", "one/4", ""] {
+            let (said, good, ran) = script(list, &["times", share]);
+            assert!(
+                !good && ran.is_empty(),
+                "nobody has share {share:?}: {said}"
+            )
+        }
     }
 
     #[test]

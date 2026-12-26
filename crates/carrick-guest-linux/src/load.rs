@@ -1,13 +1,15 @@
 //! How a program gets into its space.
 use crate::{
-    LinuxRegs,
+    CpuOf, LinuxRegs,
     memory::{Counted, Kept, Promise, begin_heap},
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileOffset, FileRange};
 use carrick_files::{FileEnd, Node};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BadProgram, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word};
+use carrick_linux_abi::{
+    BadProgram, Cpu, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word,
+};
 use carrick_mem::{
     AccessError, Allowed, Array, MapError, Mapped, MemObject, NewMapping, PageNr, Ref, Source,
     Space, Sys, Transfer, UserRange,
@@ -123,7 +125,8 @@ where
     if wrong!(TheCpuCanDoNothing) {
         can.first = can.first.and(Some(Word::ZERO));
     }
-    let stack = FirstStack::new(told, path, program, platform, can, random);
+    let min_sig_stack = Word::from(CpuOf::<S>::LONGEST_FRAME as u64);
+    let stack = FirstStack::new(told, path, program, platform, can, min_sig_stack, random);
     stack.ok_or(StartError::NoMemory)
 }
 /// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet. `file` is where the parts are.

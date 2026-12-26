@@ -418,10 +418,25 @@ pub enum Stdin {
     /// Once [`Running::wait`] has returned, nothing more is taken for this program. That goes for anybody who goes on after its end
     /// with the same input too: they still get what had come by then, and after that an error.
     ///
-    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is for the next
-    /// program of this machine that inherits the same input. Without one, it's lost. It's also lost if your standard input is another file
-    /// by then, and the same happens there. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't
-    /// hear of that.
+    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is kept for
+    /// the next program of this machine that inherits the same input (each input keeps its own leftover bytes). While any program of
+    /// this machine still holds that input, those leftover bytes stay without a fixed limit across inputs. Once no program holds an
+    /// input any more, at most 16 such idle inputs keep leftover bytes at once, and ones that a stopped program had already begun to
+    /// read are the last to lose theirs; if more than 16 idle inputs accumulate leftover bytes before a later program inherits the
+    /// oldest one, the oldest idle bytes are dropped and that later program doesn't see them. Without a next program, leftover bytes
+    /// are lost. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't hear of that.
+    ///
+    /// Two borrowed inputs count as the same only if carrick can tell for certain:
+    ///
+    /// - **On Linux:** the same pipe or FIFO, the same named terminal device, or descriptors the host confirms share one open file
+    ///   description (such as duplicates of an open regular file, socket, or pseudoterminal master).
+    /// - **On a Mac:** the same pipe or FIFO, the same pseudoterminal master, or the same named terminal device when its device name
+    ///   identifies one terminal. Regular files, Unix sockets, and other descriptors are not matched on a Mac, so if a program is
+    ///   stopped during a read of a regular file or a Unix socket, its leftover bytes are lost (as on real Linux).
+    ///
+    /// On both Linux and a Mac, `/dev/tty` and the same terminal opened by its own device name count as two inputs. Whenever
+    /// carrick can't tell for certain, the two descriptors are treated as separate inputs: each waits in its own line, and leftover
+    /// bytes read for one are never handed to the other.
     ///
     /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
     Inherit,
@@ -447,7 +462,8 @@ pub enum Stdio {
     /// else waits for that ([`Machine`]).
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
-    /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
+    /// same place (including `> log 2>&1` and `>> log 2>> log`, a pipe, a terminal, or a Unix socket), what the program writes
+    /// to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
     /// two. So while a write hangs in what was your standard output once, nothing goes to the new one.
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of

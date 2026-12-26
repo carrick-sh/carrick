@@ -4,14 +4,16 @@ use crate::{
     memory_tests::out,
     shared_tests::{alone, dares, fork, glances, read, write},
     space_tests::{
-        ALL, Active, READ, Space, WRITE, from_the_first, get, map, put, range, unmap, va,
+        ALL, Active, READ, Space, WRITE, forget, from_the_first, get, map, protect, put, range,
+        relocate, unmap, va,
     },
 };
 use carrick_arch::{PAGE, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
-use carrick_mem::{Sys, TouchError};
+use carrick_mem::{Array, Counted, Leaves, MapError, Ref, Sys, TouchError};
 use carrick_wire::Count;
+use core::mem;
 
 /// False if `test` isn't in this file.
 pub fn row(cx: &mut Cx, test: &str) -> bool {
@@ -29,8 +31,10 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "pages_unmapped_without_memory_come_back" => {
             alone(cx, pages_unmapped_without_memory_come_back)
         }
+        "a_change_gets_what_came_along" => alone(cx, a_change_gets_what_came_along),
         "somebody_is_there_before_new_pages" => somebody_is_there_before_new_pages(cx),
         "somebody_writes_as_a_page_goes" => somebody_writes_as_a_page_goes(cx),
+        "somebody_writes_as_a_fork_settles" => somebody_writes_as_a_fork_settles(cx),
         _ => return false,
     }
     true
@@ -505,6 +509,131 @@ pub fn pages_unmapped_without_memory_come_back(cx: &mut Cx) {
     assert_eq!(after, before, "frames are out after left-behind reclaim")
 }
 
+/// What a program changes, a page each time. Each of these takes a little memory: for a place in the list of what is mapped, or for a
+/// list of pages that a child has too.
+#[derive(Clone, Copy, Debug)]
+enum Changes {
+    Maps,
+    Unmaps,
+    Protects,
+    Moves,
+    Forgets,
+}
+impl Changes {
+    const ALL: [Changes; 5] = [
+        Changes::Maps,
+        Changes::Unmaps,
+        Changes::Protects,
+        Changes::Moves,
+        Changes::Forgets,
+    ];
+    /// Where that is.
+    const FIRST: usize = 100 * BLOCK;
+    /// There is only memory for fewer.
+    const MOST: usize = 8 * BLOCK;
+    /// The `n`th page to change. Each has another one behind it, which stays as it is.
+    fn nth(self, n: usize) -> usize {
+        Changes::FIRST
+            + if let Changes::Forgets = self {
+                n * BLOCK
+            } else {
+                2 * n
+            }
+    }
+    /// A space where all that can be done, and a child that has the same pages, if it takes one.
+    fn begins(self, cx: &mut Cx) -> (Ref<Space>, Option<Ref<Space>>) {
+        let space = Active::own(cx);
+        let first = Some(place(Changes::FIRST));
+        match self {
+            Changes::Maps => {}
+            Changes::Unmaps | Changes::Protects | Changes::Moves => {
+                map(cx, &space, first, 2 * Changes::MOST, WRITE).expect("room");
+            }
+            Changes::Forgets => {
+                /// Each block takes a frame, and that's more of them than there are unused pages.
+                const BLOCKS: usize = 2 * UNUSED;
+                map(cx, &space, first, BLOCKS * BLOCK, WRITE).expect("room");
+                for block in 0..BLOCKS {
+                    let page = self.nth(block);
+                    touch_all(cx, &space, [page, page + 1])
+                }
+                let child = fork(cx, &space);
+                return (space.leave(), Some(child));
+            }
+        }
+        (space.leave(), None)
+    }
+    fn does(self, cx: &mut Cx, space: &Space, n: usize) -> Result<(), MapError> {
+        let page = |page| range(place(page), 1);
+        let this = page(self.nth(n));
+        match self {
+            Changes::Maps => map(cx, space, Some(this.start), 1, WRITE).map(|_| ()),
+            Changes::Unmaps => unmap(cx, space, this),
+            Changes::Protects => protect(cx, space, this, Some(READ)),
+            Changes::Moves => {
+                let to = page(self.nth(n) + 3 * Changes::MOST);
+                relocate(cx, space, this, to, Leaves::Nothing)
+            }
+            Changes::Forgets => forget(cx, space, this),
+        }
+    }
+}
+/// So many pages come along with others in 4 blocks, and nobody uses them.
+const UNUSED: usize = 4 * 7;
+/// There is no memory but what came along with others. A program changes what is mapped, page by page, and is refused only once nobody has
+/// such a page any more. Those pages may well be its own.
+pub fn a_change_gets_what_came_along(cx: &mut Cx) {
+    for changes in Changes::ALL {
+        let (space, child) = changes.begins(cx);
+        let space = Active::new(space);
+        let came = || (0..4).flat_map(|block| (9..16).map(move |page| block * BLOCK + page));
+        for block in 0..4 {
+            map(cx, &space, Some(place(block * BLOCK)), 32, WRITE).expect("room");
+            touch_all(cx, &space, (0..9).map(|page| block * BLOCK + page))
+        }
+        assert_eq!(there(came()).count(), UNUSED, "they came along");
+        let others = all_that_is_free(cx);
+        let mut did = 0;
+        let refused = loop {
+            match changes.does(cx, &space, did) {
+                Ok(()) => did += 1,
+                Err(why) => break why,
+            }
+            assert!(
+                did < Changes::MOST,
+                "there is memory for so many: {changes:?}"
+            );
+            cx.drain()
+        };
+        assert_eq!(refused, MapError::NoMemory, "{changes:?}");
+        let left = there(came()).count();
+        assert_eq!(
+            left, 0,
+            "a change was refused after {did}, and nobody used these pages: {changes:?}"
+        );
+        assert!(
+            did >= UNUSED,
+            "{changes:?}: {did} changes, and {UNUSED} pages came back"
+        );
+        drop((others, space, child));
+        cx.drain()
+    }
+}
+/// It leaves alone what came along with other pages.
+fn all_that_is_free(cx: &mut Cx) -> Array<Counted<OneEach>, OneEach> {
+    cx.drain();
+    let frames = &OneEach::memory().frames;
+    let mut all = Array::new();
+    let free = |cx: &mut Cx| frames.free(&mut cx.at.lend()).0;
+    let many = free(cx);
+    all.reserve(&mut cx.at, many).expect("room");
+    while free(cx) > 0 {
+        let one = frames.take(&mut cx.at).expect("it's free");
+        assert!(all.push(one).is_ok(), "there is room")
+    }
+    all
+}
+
 /// What another thread does in the middle of a touch that brings 8 pages, from page 8 on.
 #[derive(Clone, Copy, Debug)]
 enum Does {
@@ -688,6 +817,73 @@ pub fn somebody_writes_as_a_page_goes(cx: &mut Cx) {
             cx.drain();
             cx.meet()
         }
+        cx.round_done()
+    }
+}
+/// A program has two threads, and 7 pages that came along with an 8th. One thread forks, and that gives back what nobody has used. The
+/// entries of all 7 are gone, and no CPU has flushed yet, when the other thread writes to one of them, as its CPU remembers. That was
+/// before the fork is over. So the page stays, both the program and its child have it, and what was written is there.
+pub fn somebody_writes_as_a_fork_settles(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("somebody writes to an unused page as a fork looks at it");
+    let turns = cx.rounds();
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(turns));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(turns));
+    let at = place(12);
+    for _ in 0..cx.rounds() {
+        let space = (cx.cpu.0 == 0).then(|| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(place(0)), 32, WRITE).expect("room");
+            touch_all(cx, &space, 0..9);
+            space.leave()
+        });
+        let space = Active::new(from_the_first(cx, space));
+        if cx.cpu.0 == 1 {
+            for page in 9..16 {
+                assert_eq!(glances(place(page)), Some(0), "page {page} came along")
+            }
+        }
+        cx.meet();
+        let mut child = None;
+        let mut has_written = true;
+        if let Some(both) = &mut stays {
+            let mut is_first = true;
+            let stay = || {
+                if mem::take(&mut is_first) {
+                    both.stay()
+                }
+            };
+            let forks = || fork(cx, &space);
+            child = Some(OneEach::during(Place::Counts(Count::Flush), stay, forks))
+        } else if let Some(both) = &mut comes {
+            both.wait();
+            // The fake CPU surely remembers the old entry. A real one may have forgotten it.
+            has_written = dares(at, 77);
+            assert!(
+                has_written || cfg!(target_os = "none"),
+                "the entry has gone for good"
+            );
+            both.come()
+        }
+        cx.meet();
+        let child = from_the_first(cx, child);
+        if cx.cpu.0 == 1 {
+            let want = if has_written { 77 } else { 0 };
+            let others = (9..16).filter(|page| *page != 12);
+            assert_eq!(there(others).count(), 0, "a page is still there");
+            let (byte, _) = read(cx, &space, at).expect("it may be read");
+            assert_eq!(byte, want, "a write got lost beside a fork");
+            Active::with(cx, &child, |cx, child| {
+                let (byte, _) = read(cx, child, at).expect("it may be read");
+                assert_eq!(
+                    byte, want,
+                    "a child misses a write from before its fork was over"
+                )
+            })
+        }
+        cx.meet();
+        drop((space, child));
+        cx.drain();
+        cx.meet();
         cx.round_done()
     }
 }

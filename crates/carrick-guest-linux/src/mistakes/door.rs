@@ -5,9 +5,17 @@ carrick_wire::mistakes! {
         says "unknown calls were counted"];
     /// A call finds no memory, and the program is ended for it. Only one that needs a page of its own can't go on.
     NoMemoryEndsWhoeverAsks => ["carrick-ladder memory_may_run_out_anywhere"
-        says "a process was ended, and no page of it was missing"];
+        says "again from Clone on: a process was ended, and no page of it was missing"];
     /// A call that somebody has written is gone again. It's counted, but who looks?
     ACallGetsLost => ["carrick-ladder every_form_of_every_program::as_process_1" says "unwritten calls, and not on `UNFINISHED`"];
+    /// A handler cuts a call short, and the program goes on behind it. It takes the call's own number for its answer.
+    ACallIsntMadeAgain => [
+        "carrick-ladder a_handler_cuts_a_wait_short" says "how the parent ended",
+        "carrick-ladder a_handler_cuts_a_read_of_the_input_short" says "how the parent ended",
+        "carrick-ladder a_handler_comes_before_a_fork" says "process 1 has heard of its child"];
+    /// A restarted call writes an answer over the syscall register before backing up over the call instruction.
+    ACallIsMadeAgainAfterItsAnswer => [
+        "carrick-ladder handlers::a_restarted_call_keeps_its_register" says "restarted rax"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [

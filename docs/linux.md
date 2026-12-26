@@ -100,6 +100,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`chdir`:** All of it.
 
+- **`fchdir`:** All of it.
+
 - **`getcwd`:** All of it.
 
 - **`readlink`, only on x86-64:** All of it.
@@ -138,7 +140,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`faccessat2`:** The same.
 
-- **`getdents64`:** All of it.
+- **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
 - **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
@@ -160,17 +162,23 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
-- **`getrandom`:** All of it.
+- **`getrandom`:** All of it. All the bytes always come at once. Linux may stop in the middle of a long one when a signal comes, and answers how many there are *(asked by hand, Linux 7.0 on x86-64: some 7.6 MB of 512 MiB after 20 ms, with `SA_RESTART` and without)*. Here the handler runs behind the whole call.
 
 - **`arch_prctl`, only on x86-64:** Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL.
 
 - **`prctl`:** What a process says about itself, and what it asks: the operations in the table below. EINVAL for every other one. Those that Linux knows are counted, and so is every number below 1000, because a later Linux may know it.
 
-- **`rt_sigaction`:** It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
+- **`rt_sigaction`:** Remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. Sent signals run their handlers (`SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND` and `SA_RESTART` work); see "Different for now" for what still isn't there. If an action has no `SA_RESTORER`, its handler goes back to a page of the kernel's on arm64, and on x86-64 the program gets SIGSEGV, as on Linux. With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for.
 
 - **`rt_sigprocmask`:** All of it.
 
+- **`rt_sigsuspend`:** All of it. Only a handler ends it, and then it answers EINTR, with `SA_RESTART` too. The mask from before is back behind the handler.
+
+- **`pause`, only on x86-64:** The same, without a mask.
+
 - **`rt_sigpending`:** All of it for a whole set of 8 bytes. ENOSYS for less.
+
+- **`rt_sigreturn`:** Copies the signal frame once, checks every field before changing anything, and restores registers, vector state, alternate stack and mask. A bad or unreadable frame sends SIGSEGV.
 
 - **`kill`:** To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root.
 
@@ -178,7 +186,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`tgkill`:** The same.
 
-- **`sigaltstack`:** It remembers the stack, and gives it back. No handler runs on it yet.
+- **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
 - **`futex`:** Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS.
 
@@ -277,12 +285,33 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 | `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
 | `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 it does if the time isn't one of the three, such as 3 or 2^32: that is EINVAL, and a thread that has said neither "early" nor "late" hears "late" from then on |
 
+### What a handler does to a call that waits
+
+A handler that runs ends the wait, and its action says what the program hears:
+
+| Call | With `SA_RESTART` | Without |
+|---|---|---|
+| `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
+| `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
+| `wait4`, `waitid` | It's made once more | EINTR |
+| `rt_sigsuspend`, `pause` | EINTR | EINTR |
+
+- If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
+- What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
+- If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
+- A signal without a handler that does nothing ends no wait.
+- `fork`, `vfork` and `clone` never answer EINTR. If a signal has come to a whole group meanwhile, its handler runs first, and then the call is made once more. A parent that sleeps in `vfork` hears only what ends it.
+- Every other call goes on until it's done, however long it takes, and only a signal that ends the process cuts it short. The handler runs behind it.
+
+Real Linux has answered all of that: `cuts`, `cut_short` and `first_wait` in `crates/carrick-ladder/programs`.
+
 ## Container images
 
 `carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
 can map. It also takes along what the image says about how to start its program, and that is
 ["How an image's program is started"](#how-an-images-program-is-started). Only small programs were
-tried so far, and most others still ask for something that is missing.
+tried so far, and most others still ask for something that is missing. On arm64 nobody has run a
+program of Debian's or Alpine's image on carrick yet.
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -290,25 +319,41 @@ Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, own
 sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
 will show a difference.
 
-Docker itself has several ways to unpack a layer, and they don't agree. The table is about
+Docker itself has several ways to unpack a layer, and they don't agree. The first column is about
 **containerd's store, which new installations use by default:** since Docker Engine 29.0.0
 (but not with `userns-remap`), and since Docker Desktop 4.34.0. Its answers are from Docker
 28.0.4 with that store switched on.
 
-| A layer with | Docker with containerd's store | carrick | Why |
-|---|---|---|---|
-| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
-| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
-| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
-| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
-| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
-| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
-| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
-| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
-| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
-| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
-| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
-| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+**Docker's older store, overlay2, has two ways of its own.** It unpacks each layer *alone*, or *over*
+the older ones. The machine's kernel decides that: it's the second if overlays may rename
+folders, as on Ubuntu on GitHub's machines, and `docker info` says "Native Overlay Diff: false"
+then. "–" means that nobody has asked this way.
+
+A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
+mark for all that the older layers have in a folder.
+
+| A layer with | Docker with containerd's store | Docker with overlay2, each layer alone | Docker with overlay2, over the older ones | carrick | Why |
+|---|---|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The same | The new folder has only what this layer and later ones put in | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | The same | – | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | Refuses the image | The new file goes too | The new file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **a mark behind the folder that it names** | – | Refuses the image | Refuses the image | The new folder stays, and has nothing from below | As for a file |
+| **files in new folders, and `.wh..wh..opq` behind them** | All of them are there | The same | A folder that had the name of an older one is gone, with the new file in it | All of them are there | As for a file |
+| **a file in a folder that the layer itself doesn't name** | The folder keeps its owner and mode | It becomes root's, with mode 755. So a private one is open to everybody | It keeps its owner and mode | It keeps its owner and mode | The layer says nothing about it |
+| **folders that a layer doesn't name, and puts something into** | They were changed when Docker unpacked them | The same | – | The time stays, and a new folder is from 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | The same | – | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **a device in an archive from before POSIX and GNU** | The name goes: Docker reads the number 0:0, and that is a mark | – | – | Refuses the image | Such an archive has no place for the number, so nobody knows which device was meant |
+| **one name twice** | The last one counts | Refuses the image | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **another name for a file of a lower layer** | Refuses the image | Refuses the image | Both names have the file | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
+| **a mark for a file, and another name for it** | – | The new name is missing, and nobody hears of it | Refuses the image | The new name has the file | The mark is about the old name |
+| **a file under a name that is a file in a lower layer** | A folder takes that file's place | The same | Refuses the image | A folder takes that file's place | The layer says that there is a folder |
+| **a link to a folder that only a lower layer has, and files behind that link** | The files are in the folder where the link leads | Refuses the image | – | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **a link to a folder that isn't there, and files behind that link** | – | Refuses the image | Refuses the image | The folder is there, with the files. If the link leads out of the image, it's inside the image all the same | As for a folder that no layer names |
+| **more than 40 links on the way to a file, or links in a circle** | Follows 41 links, and refuses a circle | – | – | Refuses both if the links are the layer's own. If they are of a lower layer, a folder takes the place of the last one | No program on Linux gets past 40 |
+| **`..` in a name** | Doesn't go further up than the root | The same | The same | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | The same | – | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | The same | – | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | The same | – | Refuses the image | Nobody should become root by mistake |
 
 **A file behind a link of a lower layer** is where Docker's ways differ most. Say `lib` is a link
 to `usr/lib`, and a later layer brings `lib/x` without a word about `lib`:
@@ -484,7 +529,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* The same.
 
 - **The stack goes past the limit for addresses.**
-  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO: a program has none here, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
+  `RLIMIT_AS` counts as much of the stack as Linux does, so an `mmap` too many is refused at the same page, but for the few pages of the vDSO. On x86-64 a program has none here, and on arm64 it has one page of them, so it may have that much more of its own. And the stack itself can always grow to 8 MiB. On Linux it can't go past the limit, and the program gets SIGSEGV. If a program moves pages out of the stack with `mremap`, to a place that it names right below the stack, all of the stack may count.
   *Why:* The stack is one mapping of 8 MiB from the start. To refuse it a page, each touch of a new one would have to count all that the process has. And we tell such pages from the stack only by where they are.
 
 - **The heap and the data in the program's file.**
@@ -600,7 +645,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each number is closed once, and a file closes with the last of them.
 
 - **New memory comes in groups.**
-  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched. Before anybody is refused memory, all of them that nobody has used go back. Only those that a child has too stay, until one of the two has ended or has written there. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched. Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
@@ -647,6 +692,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the machine's free memory is in small pieces, a program waits for its reader sooner.
   *Why:* A program shouldn't fail to start because of that.
 
+- **A path with 21 to 40 links.**
+  It always opens. Linux opens it too, but now and then it says ELOOP, also if nobody changes anything there: 22 to 51 times in 400,000 with 21 and with 30 links, on Linux 6.12. With 20 links it never did. More than 40 are ELOOP on both.
+  *Why:* A program shouldn't fail by chance.
+
+- **`rt_sigreturn` checks the whole frame before changing anything.**
+  If a forged selector, `rip`/`pc`, `pstate`, `fpstate`, or arm64 extension record is rejected, the signal mask, alternate stack, and registers stay untouched before SIGSEGV is sent, and a non-canonical `rsp` on x86-64 is left to fault when used rather than sending SIGBUS in `rt_sigreturn`. Linux may update the mask before failing and sends SIGBUS for a non-canonical `rsp`.
+  *Why:* No untrusted value from user memory may partially change thread state or reach the kernel.
+
+- **`AT_MINSIGSTKSZ` follows carrick's fixed CPU model.**
+  It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
+  *Why:* Signal frames have the same layout and size on every host of the same CPU.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -667,10 +724,10 @@ Nobody has chosen these for good. Don't rely on them.
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **No memory left.**
-  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
+  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
 
 - **A signal with a handler.**
-  The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it.
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -742,7 +799,7 @@ Nobody has chosen these for good. Don't rely on them.
   A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address.
 
 - **What a program can ask about its start.**
-  The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
+  The auxiliary vector has nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
 
 - **`poll` on an output that nobody reads.**
   If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits.
@@ -793,8 +850,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Threads.** A program can fork, but it has only one thread.
 
-- **Signals.** A program can send them, hold them back and ignore them, but it can't catch
-  any.
+- **Signals.** A program can catch the signals that others send, hold them back and ignore them.
+  Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
 
 - **Time.** A program can ask what time it is, but not how long it has worked, and it can't
   sleep.

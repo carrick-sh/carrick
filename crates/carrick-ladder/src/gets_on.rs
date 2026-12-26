@@ -1,6 +1,7 @@
 //! Is a machine stuck, or only slow? The time alone doesn't say that. A busy host may take a machine's CPUs away for long, and there are
 //! programs that do the more, the longer that lasts (#5013). So a test looks at what the machine does.
-use carrick_wire::wrong;
+use carrick::Machine;
+use carrick_wire::{Count, wrong};
 use std::{
     fmt::{self, Display, Formatter},
     time::{Duration, Instant},
@@ -20,10 +21,19 @@ pub struct Work(
     /// Bare: a count of both together.
     pub u64,
 );
+impl Work {
+    /// Of this one, also while a program of it still runs.
+    pub fn of(machine: &Machine) -> Work {
+        let count = |what| machine.count_so_far(what);
+        Work(count(Count::Call) + count(Count::Fault))
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stuck {
     Silent(Duration),
     CallsForEver(Duration),
+    /// Nobody knows whether it would have come to its end.
+    InVain(Duration),
 }
 impl Display for Stuck {
     fn fmt(&self, to: &mut Formatter<'_>) -> fmt::Result {
@@ -32,6 +42,10 @@ impl Display for Stuck {
             Stuck::CallsForEver(time) => {
                 write!(to, "after {time:?}, and it makes calls all the time")
             }
+            Stuck::InVain(time) => write!(
+                to,
+                "after {time:?}. Something else is wrong, so nobody waited for its end"
+            ),
         }
     }
 }
@@ -43,6 +57,7 @@ pub struct GetsOn {
     began: Instant,
     /// What it had done by then, and that was the last news.
     last: (Instant, Work),
+    in_vain: Option<Duration>,
 }
 impl GetsOn {
     pub fn new(limits: Limits, now: Instant, work: Work) -> GetsOn {
@@ -50,7 +65,12 @@ impl GetsOn {
             limits,
             began: now,
             last: (now, work),
+            in_vain: None,
         }
+    }
+    /// Something else is wrong, so the test fails, whatever becomes of this one. It has so long, from its beginning on.
+    pub fn waits_in_vain(&mut self, at_most: Duration) {
+        self.in_vain = Some(at_most).filter(|_| !wrong!(OneMistakeIsntEnough))
     }
     /// `None` as long as it may still come to its end.
     pub fn looks(&mut self, now: Instant, work: Work) -> Option<Stuck> {
@@ -58,9 +78,12 @@ impl GetsOn {
         if self.last.1 != work && !wrong!(ASlowMachineIsStuck) {
             self.last = (now, work)
         }
-        if now.duration_since(self.last.0) > silent {
+        let since = now.duration_since(self.began);
+        if let Some(in_vain) = self.in_vain.filter(|at_most| since >= *at_most) {
+            Some(Stuck::InVain(in_vain))
+        } else if now.duration_since(self.last.0) > silent {
             Some(Stuck::Silent(silent))
-        } else if now.duration_since(self.began) > at_all && !wrong!(ItMayCallForEver) {
+        } else if since > at_all && !wrong!(ItMayCallForEver) {
             Some(Stuck::CallsForEver(at_all))
         } else {
             None
@@ -117,5 +140,23 @@ mod tests {
             Some((121, stuck)),
             "it calls again and again"
         )
+    }
+    /// Not at once: most programs end soon, and what is wrong with them helps whoever reads it.
+    #[test]
+    fn nobody_waits_in_vain() {
+        let began = Instant::now();
+        let mut machine = GetsOn::new(LIMITS, began, Work(7));
+        let mut after = |millis, work| machine.looks(began + Duration::from_millis(millis), work);
+        assert_eq!(after(5_000, Work(8)), None, "nothing is wrong yet");
+        machine.waits_in_vain(Duration::from_secs(1));
+        let mut soon = GetsOn::new(LIMITS, began, Work(7));
+        soon.waits_in_vain(Duration::from_secs(1));
+        let after = |machine: &mut GetsOn, millis| {
+            machine.looks(began + Duration::from_millis(millis), Work(9))
+        };
+        assert_eq!(after(&mut soon, 999), None, "it has just begun");
+        let stuck = Some(Stuck::InVain(Duration::from_secs(1)));
+        assert_eq!(after(&mut soon, 1_000), stuck, "it is wrong anyway");
+        assert_eq!(after(&mut machine, 5_001), stuck, "it is wrong anyway")
     }
 }

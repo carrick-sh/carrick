@@ -31,6 +31,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+pub mod frame;
 mod gives;
 mod machine;
 mod mapping;
@@ -62,6 +63,11 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use frame::{
+    AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
+    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
+    choose_stack,
+};
 pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{

@@ -214,7 +214,6 @@ impl Host {
                 "wrgsbase rax",
                 "push qword ptr [{flags}]",
                 "popfq",
-                "mov rax, [{gpr}]",
                 "mov rcx, [{gpr} + 8]",
                 "mov rdx, [{gpr} + 16]",
                 "mov rbx, [{gpr} + 24]",
@@ -230,6 +229,11 @@ impl Host {
                 "mov r13, [{gpr} + 104]",
                 "mov r14, [{gpr} + 112]",
                 "mov r15, [{gpr} + 120]",
+                // Touch the read-only page immediately before entering the guest instruction so a
+                // forbidden write to `FIXED` sees `P=1` (error 7) rather than `P=0` (error 6) if
+                // the kernel swapped it out, discarded its PTE, or marked it for NUMA balancing.
+                "mov al, byte ptr [{fixed}]",
+                "mov rax, [{gpr}]",
                 "jmp qword ptr [{entry}]",
                 "2:",
                 "mov [{gpr}], rax",
@@ -277,6 +281,7 @@ impl Host {
                 fs = const FS,
                 gs = const GS,
                 gpr = const GPR,
+                fixed = const FIXED,
                 entry = const ENTRY,
                 out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
                 out("r8") _, out("r9") _, out("r10") _, out("r11") _,
@@ -2576,6 +2581,121 @@ fn popf_and_popfq_at_cpl3_match_the_real_cpu() {
     assert!(
         wrong.is_empty(),
         "flags after POPF/POPFQ at CPL 3 don't match the real CPU:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// If the host evicts `FIXED` (a `PROT_READ` page) before a forbidden write to it, the real CPU
+/// raises `#PF` with `P=0` (error 6) instead of `P=1` (error 7) because Linux does not page in a
+/// non-writable VMA on a write fault. Reading one byte of `FIXED` immediately before entering the
+/// guest instruction brings `FIXED` back in with `P=1` on every run—covering swap reclaim
+/// (`MADV_PAGEOUT`), PTE discard (`MADV_DONTNEED`, which also forces `P=0` on swapless hosts), and
+/// NUMA balancing marks—without needing any `RLIMIT_MEMLOCK` budget.
+#[test]
+fn a_readonly_page_is_present_after_pageout() {
+    let mut wrong = Vec::new();
+    for (fill, advice, advice_name) in [
+        (0x5au8, libc::MADV_PAGEOUT, "MADV_PAGEOUT"),
+        (0x00u8, libc::MADV_DONTNEED, "MADV_DONTNEED"),
+    ] {
+        let host = Host::new();
+        let mut guest = Guest::new();
+        // `LOCK ADC qword ptr [RBX], RAX` — the instruction from #5081.
+        let bytes = vec![0xf0, 0x48, 0x11, 0x03];
+        let insn = Decoder::with_ip(64, &bytes, BASE, DecoderOptions::NONE).decode();
+        let case = Case {
+            insn,
+            bytes,
+            at: BASE,
+        };
+        load(std::slice::from_ref(&case), &host, &guest);
+        let fixed = [fill; PAGE as usize];
+        guest.at(FIXED, fixed.len()).copy_from(&fixed);
+        host.at(FIXED, fixed.len()).copy_from(&fixed);
+        host.protect();
+
+        let mut cpu = SoftCpu::new(&guest.extents).unwrap();
+        cpu.context_mut().cr3 = PML4;
+        let data = Box::new([0u8; DATA_LEN]);
+        let mut before = Regs {
+            gpr: [DATA + OPERAND as u64; 16],
+            flags: 0x202,
+            fs: 0,
+            gs: 0,
+            unused: 0,
+            fp: [0; 512],
+            high: [0; 256],
+        };
+        before.gpr[reg::RBX] = FIXED;
+        before.fp[..2].copy_from_slice(bytes_of(&0x37fu16));
+        before.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
+
+        let mut ask = |stage: &str, evict_before_real: bool| -> bool {
+            let (mut soft, mut real) = (before, before);
+            let ours = match run(&mut cpu, &mut guest, &case, &mut soft) {
+                Ended::Fault(fault) => Some(fault),
+                other @ (Ended::Done | Ended::Lacks | Ended::Otherwise(_)) => {
+                    panic!("{stage} ({advice_name}): engine did not fault: {other:?}")
+                }
+            };
+            assert_eq!(
+                ours.unwrap().error,
+                7,
+                "{stage} ({advice_name}): expected P=1 W=1 U=1 (7)"
+            );
+            if evict_before_real {
+                // Force `FIXED` out right before `host.run` enters the real CPU.
+                // SAFETY: `FIXED` is a mapped page in `host`'s window; `MADV_PAGEOUT` preserves
+                // contents via swap, and `MADV_DONTNEED` is used only when `FIXED` is all zeros.
+                let advised = unsafe { libc::madvise(FIXED as *mut _, PAGE as usize, advice) };
+                assert_eq!(
+                    advised,
+                    0,
+                    "madvise(FIXED, {advice_name}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let theirs = host.run(case.at, &mut real);
+            let after = |fault, regs| After {
+                fault,
+                regs,
+                data: data.clone(),
+            };
+            match compare(
+                &case,
+                (&before, &data),
+                after(ours, soft),
+                after(theirs, real),
+                Maker::of_this_cpu(),
+                None,
+            ) {
+                Ok(Alike::Yes) => true,
+                other => {
+                    wrong.push(format!("{stage} ({advice_name}): {other:?}"));
+                    false
+                }
+            }
+        };
+
+        assert!(
+            ask("before eviction", false),
+            "before eviction ({advice_name}) failed on {}: {}",
+            cpu_name(),
+            wrong.join("\n")
+        );
+        for _ in 0..8 {
+            if !ask("after forced eviction", true) {
+                break;
+            }
+        }
+        let mut back = [0u8; PAGE as usize];
+        host.at(FIXED, back.len()).copy_to(&mut back);
+        assert_eq!(back, fixed, "FIXED contents changed across {advice_name}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "read-only page mismatch on {}:\n{}",
+        cpu_name(),
         wrong.join("\n")
     );
 }
