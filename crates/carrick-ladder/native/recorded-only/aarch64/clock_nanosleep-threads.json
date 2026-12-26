@@ -1,0 +1,38 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "aarch64",
+  "program_sha256": "9df0a18042cca50d5bf539e49bf4b6b1d23c9fbb3ff368125556e2d001094079",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 839,
+  "stdout_sha256": "1370fbf43315ad0cb8d562a7fea2ba7d8f22a8a95d4bed88909ac99e7c85318e",
+  "stdout": "clocks of processes and threads, and no time\n  CLOCK_PROCESS_CPUTIME_ID 0\n    a time that there isn't -22\n    a time nowhere -14\n  this process 0\n    a time that there isn't -22\n  process 0, which is this one 0\n    a time that there isn't -22\n  a process that has gone -22\n    a time that there isn't -22\n  this thread -22\n    a time that there isn't -22\n  thread 0, which is this one -22\n    a time that there isn't -22\n  a thread that has gone -22\n    a time that there isn't -22\nanother thread works, and this one sleeps for 5 milliseconds of its process's time\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\nby the clock of that thread\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\na child works, and this one sleeps by its clock\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "51c199378ef20db2368674654ad276d6014af5d5b818a5ad2e5d5fac20a803d6",
+    "noticed": [
+      64,
+      98,
+      113,
+      115,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
