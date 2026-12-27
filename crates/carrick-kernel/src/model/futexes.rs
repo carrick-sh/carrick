@@ -38,6 +38,7 @@ scenarios! {
     a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(2);
     a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<ONE>, Some(2);
     two_turns_keep_one_order = two_turns_keep_one_order::<ONE>, Some(2);
+    a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<ONE>, Some(2);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -506,4 +507,73 @@ fn two_turns_keep_one_order<const ONE: bool>() {
     it.wakes_as(1, HERE, FutexBits::ANY, u32::MAX);
     it.wakes_as(1, THERE, FutexBits::ANY, u32::MAX);
     assert_eq!(join(s0), Slept::Woken);
+}
+/// P0: a wall-clock alert arrives before the sleeper enters the futex queue, while another thread stores a new
+/// number and wakes. The retry must read the number again (EAGAIN) instead of sleeping forever.
+fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
+    use crate::WALL_CLOCK_ALERT;
+    use core::ops::ControlFlow::{Break, Continue};
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        let mut at = top();
+        let me = it.me(0);
+        let mut was_woken = false;
+        loop {
+            let is_again = core::mem::take(&mut was_woken);
+            let look = || {
+                if is_again {
+                    Ok(FutexNumber(0))
+                } else {
+                    Ok(FutexNumber(it.number.load(Relaxed)))
+                }
+            };
+            let until = Until {
+                deadline: None,
+                accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
+            };
+            let res = it.table.sleep_rearm(
+                &mut at,
+                &me,
+                Want {
+                    key: HERE,
+                    bits: FutexBits::ANY,
+                },
+                until,
+                FutexNumber(0),
+                look,
+                |_, ended| match ended {
+                    Ended::Attention(a)
+                        if a.alerts().has(WALL_CLOCK_ALERT)
+                            && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
+                    {
+                        let _ = me.word().take_alert(WALL_CLOCK_ALERT);
+                        Continue(None)
+                    }
+                    other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
+                },
+            );
+            match res {
+                Ok(Ok(())) => return Slept::Woken,
+                Ok(Err(Ended::TimedOut)) => return Slept::TooLong,
+                Ok(Err(Ended::Killed(_))) => return Slept::Killed,
+                Ok(Err(Ended::Attention(_))) => {
+                    let _ = me.word().take_attention();
+                    was_woken = !is_again;
+                }
+                Err(Awake::AnotherNumber) => return Slept::AnotherNumber,
+                Err(Awake::Refused) => unreachable!("model look never faults"),
+            }
+        }
+    });
+    let wall = go!([it] {
+        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
+    });
+    it.stores(1);
+    it.wakes_as(2, HERE, FutexBits::ANY, 1);
+    join(wall);
+    let end = join(sleeper);
+    assert!(
+        matches!(end, Slept::Woken | Slept::AnotherNumber),
+        "sleeper must either be woken or see the new number: {end:?}"
+    );
 }
