@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, signal, sleep, sockets, start, turns, users,
-    write,
+    machine, memory, open, pipe, prctl, process, read, rseq, signal, sleep, sockets, start, turns,
+    users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -303,7 +303,7 @@ where
         Call::Futex => passed.to(|args| futex::futex(cx, me, args)),
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
-        Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
+        Call::Rseq => passed.to(|args| rseq::rseq(cx, me, args)),
         Call::Prctl => passed.to(|args| prctl::prctl(cx, me, args)),
         Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
         Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
@@ -375,7 +375,7 @@ where
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
-    let forgotten = wrong!(RseqStaysReachable) && feature == Feature::Rseq;
+    let forgotten = wrong!(PtraceStaysReachable) && feature == Feature::Ptrace;
     !me.process.features.has(feature) && !forgotten
 }
 impl Passed {

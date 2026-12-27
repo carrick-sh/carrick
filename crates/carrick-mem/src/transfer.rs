@@ -237,11 +237,12 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         self.copy(at, me, Ours::Get(*to), crate::space::OnKill::End)
     }
     /// Fills `to` from the program, staying in any wait on `Space::change` even if this thread is
-    /// killed. Intended only for the kernel's leaving/`Sole` helpers.
+    /// killed. Requires a [`Staying`](crate::Staying) proof from the kernel's leaving/`Sole` helpers.
     pub fn get_staying<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
+        _staying: crate::Staying<'_>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
         self.copy(at, me, Ours::Get(*to), crate::space::OnKill::Stay)

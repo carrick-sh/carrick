@@ -91,6 +91,10 @@ where
     }
     // Nothing has changed so far, and from here on nothing fails.
     let member = &me.process.family.member;
+    let too_early = wrong!(AFarewellUnderTheOldNumber);
+    if too_early {
+        says_farewell(me, &mut Leaves::ForAnotherProgram(cx, &sole))
+    }
     let is_another = me.family.called.tid() != Tid::first_of(member.pid());
     if is_another && !wrong!(TheNewProgramHasItsThreadsNumber) {
         let named = member.gives_its_name_to(&mut cx.at, &sole, &me.family.called);
@@ -100,7 +104,7 @@ where
         )
     }
     // The old memory hears of it under the new name, as on Linux *(record: `execve_shared`)*.
-    if !wrong!(AnExecSaysNoFarewell) {
+    if !wrong!(AnExecSaysNoFarewell) && !too_early {
         says_farewell(me, &mut Leaves::ForAnotherProgram(cx, &sole))
     }
     let old = cx.commit_space(&sole, space);

@@ -19,9 +19,9 @@ carrick_wire::mistakes! {
     /// A restarted call writes an answer over the syscall register before backing up over the call instruction.
     ACallIsMadeAgainAfterItsAnswer => [
         "carrick-ladder handlers::a_restarted_call_keeps_its_register" says "restarted rax"];
-    /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
+    /// A program without `ptrace` still gets to those calls, and to them alone. Every other call of a feature that is off is
     /// refused.
-    RseqStaysReachable => [
+    PtraceStaysReachable => [
         "carrick-ladder a_call_that_is_off_is_no_gap" says "all of them off",
         "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
 }
