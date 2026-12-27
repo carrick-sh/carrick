@@ -1391,7 +1391,7 @@ impl Parent {
     fn says(
         machine: &Machine,
         program: &'static str,
-        args: &'static [&'static str; 2],
+        args: &'static [&'static str],
     ) -> (Parent, String) {
         let brings: &'static [&'static str] = Box::leak(Box::new([program]));
         let case = Case {
@@ -1582,6 +1582,60 @@ fn nothing_is_left_after_two_thousand_threads() {
 #[ignore = "it takes long, so it runs each night"]
 fn nothing_is_left_after_ten_thousand_threads() {
     nothing_is_left_of_threads(5_000, 10_000)
+}
+/// A program becomes itself again and again, and each time a hundred other threads begin, end, compute and sleep:
+/// `programs/execve_crowd.rs`. After half of these times its process has as much in the kernel as after all, while it still lives.
+///
+/// Such a machine has room for two crowds and little more. So what stayed of each until the process ends would fill it, too.
+fn nothing_is_left_of_a_crowd(limit: HangLimit, cpus: &'static [u32], half: u32, all: u32) {
+    carrick_bare::alone(limit, move || {
+        for &cpus in cpus {
+            let machine = machine(cpus, 24 << 20);
+            let mut before = in_use(&machine);
+            let mut parents = Vec::new();
+            let had = [half, all].map(|times| {
+                let args = vec![&*times.to_string().leak()].leak();
+                let since = Instant::now();
+                let (parent, said) = Parent::says(&machine, "execve_crowd", args);
+                eprintln!("{times} times on {cpus} CPUs: {:?}", since.elapsed());
+                assert_eq!(
+                    said,
+                    format!("programs that came one after the other: {times}\n"),
+                    "on {cpus} CPUs"
+                );
+                parents.push(parent);
+                let now = in_use(&machine);
+                let more = |now: u64, before: u64| {
+                    let more = now.checked_sub(before);
+                    more.expect("a process more, and less is in use")
+                };
+                let its = Out {
+                    frames: more(now.frames, before.frames),
+                    pieces: more(now.pieces, before.pieces),
+                    stacks: more(now.stacks, before.stacks),
+                };
+                before = now;
+                its
+            });
+            assert_eq!(had[0].stacks, 1, "a process has one stack");
+            assert_eq!(
+                had[0], had[1],
+                "what a process has after {half} times beside a crowd, and after {all}, on {cpus} CPUs"
+            );
+            parents.into_iter().for_each(Parent::ends);
+            stop(machine);
+        }
+    })
+}
+#[test]
+fn nothing_is_left_of_a_crowd_beside_an_exec() {
+    nothing_is_left_of_a_crowd(LIMIT, &[1, 4], 100, 200)
+}
+/// The whole one: `docs/design/SLICE4.md`, 4.9.
+#[test]
+#[ignore = "it takes many minutes, so it's for the night"]
+fn a_hundred_thousand_execs_beside_a_crowd() {
+    nothing_is_left_of_a_crowd(HangLimit::secs(3 * 60 * 60), &[4], 1_000, 100_000)
 }
 /// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it belongs to
 /// [`THREADS_END`].
