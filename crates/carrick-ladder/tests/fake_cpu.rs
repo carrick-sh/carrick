@@ -133,6 +133,7 @@ fn an_alarm_and_a_wake_are_both_there() {
                 return Fake::nudge(&OwnSeat::default());
             }
             let pending = &FakeCpu::cpu().pending;
+            FakeCpu::let_the_clock_run();
             FakeCpu::alarm(Some(FakeCpu::now()));
             while pending.load(SeqCst) == 0 {
                 thread::yield_now()
@@ -240,6 +241,7 @@ fn the_last_errand_counts() {
         "the last errand went wrong",
         || {
             Fake::run(Setup { drain, ..setup(2) }, |cpu, _, _| {
+                FakeCpu::let_the_clock_run();
                 if cpu == CpuId(1) {
                     wait_for(&DONE);
                     LAST.store(true, Release);
@@ -263,6 +265,7 @@ fn an_alarm_that_is_due_counts() {
     let why = "the last errand went wrong";
     stops("an_alarm_that_is_due_counts", why, || {
         Fake::run(Setup { drain, ..setup(1) }, |_, _, _| {
+            FakeCpu::let_the_clock_run();
             FakeCpu::alarm(Some(FakeCpu::now()))
         });
     })
@@ -387,6 +390,7 @@ fn a_seat_may_go_before_queue_returns() {
 fn an_alarm_comes_in_time_and_once() {
     alone("an_alarm_comes_in_time_and_once", || {
         Fake::run(setup(1), |_, _, _| {
+            FakeCpu::let_the_clock_run();
             let pending = &FakeCpu::cpu().pending;
             let soon = || after(Duration::from_millis(1));
             let nothing_comes = |within: Duration, what: &str| {
@@ -442,6 +446,7 @@ fn an_alarm_that_rings_takes_the_next_one_along() {
     let why = "every CPU is idle, and nothing will wake one";
     stops("an_alarm_that_rings_takes_the_next_one_along", why, || {
         Fake::run(setup(1), |_, _, _| {
+            FakeCpu::let_the_clock_run();
             let pending = &FakeCpu::cpu().pending;
             FakeCpu::alarm(Some(FakeCpu::now()));
             FakeCpu::alarm(Some(after(Duration::from_millis(1))));
@@ -459,6 +464,7 @@ fn each_cpu_has_an_alarm_of_its_own() {
     const ANOTHERS: &str = "it has another's alarm";
     alone("each_cpu_has_an_alarm_of_its_own", || {
         Fake::run(setup(2), |cpu, _, _| {
+            FakeCpu::let_the_clock_run();
             let sleep = || {
                 FakeCpu::idle();
                 FakeCpu::cpu().pending.swap(0, SeqCst)

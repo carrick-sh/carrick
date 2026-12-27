@@ -257,6 +257,10 @@ impl Host {
         self.machine.stands.store(stands, Relaxed);
         Ticks(stands)
     }
+    /// Lets the clock run (spawning per-CPU clock threads once). By default the clock stands still.
+    pub fn let_the_clock_run(&mut self) {
+        self.machine.let_the_clock_run()
+    }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
         let before = self.machine.stands.fetch_add(by.0, Relaxed);

@@ -37,6 +37,7 @@ use carrick_sync::{At, Current, Level, Top, Word};
 use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, image::Soon, index, wrong};
 use std::{
     cell::Cell,
+    env,
     fs::File,
     mem,
     ops::Range,
@@ -46,7 +47,7 @@ use std::{
         Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release, SeqCst},
+            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -91,6 +92,8 @@ pub struct Machine {
     skipped: AtomicU64,
     /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
     stands: AtomicU64,
+    /// Whether clock threads have been spawned for this machine yet.
+    ticking: AtomicBool,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -194,7 +197,12 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
-            stands: AtomicU64::new(0),
+            stands: AtomicU64::new(if env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run") {
+                0
+            } else {
+                1
+            }),
+            ticking: AtomicBool::new(false),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
@@ -236,10 +244,18 @@ impl Machine {
                 process::exit(101)
             }
         }));
-        for one in &machine().cpus {
-            thread::spawn(|| machine().tick(one));
+        if machine().stands().is_none() {
+            machine().let_the_clock_run();
         }
         machine()
+    }
+    fn let_the_clock_run(&self) {
+        self.stands.store(0, Release);
+        if !self.ticking.swap(true, AcqRel) {
+            for one in &machine().cpus {
+                thread::spawn(|| machine().tick(one));
+            }
+        }
     }
     /// For a test's host side.
     pub fn ram(&self) -> &GuestRam {
@@ -743,6 +759,11 @@ impl FakeCpu {
     pub const HZ: u64 = 24_000_000;
     /// What the wall clock said when the counter was 0. It's always the same, so no test hangs on the host's clock.
     pub const WALL: WallTime = WallTime(1_600_000_000_123_456_789);
+    /// Lets the clock run on this machine, spawning per-CPU clock threads once.
+    /// By default the clock stands still on the fake CPU.
+    pub fn let_the_clock_run() {
+        machine().let_the_clock_run()
+    }
     /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
     /// an interrupt of the host may come there.
     pub fn dawdle() {
