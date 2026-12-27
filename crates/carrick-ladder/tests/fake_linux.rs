@@ -974,7 +974,7 @@ impl OneByOne {
         begins: Begin,
         places: &[(u64, Ticks)],
     ) -> (News, Gaps) {
-        self.goes_through_and_looks(all, begins, places, |_, _| ())
+        self.goes_through_and_looks(all, begins, places, |_, _, _| ())
     }
     /// The same. `looks` hears of each place just before it lets go of it, and of all where somebody is held then.
     fn goes_through_and_looks(
@@ -982,7 +982,7 @@ impl OneByOne {
         all: &Family,
         begins: Begin,
         places: &[(u64, Ticks)],
-        looks: impl Fn(u64, &[u64]),
+        looks: impl Fn(&Host, u64, &[u64]),
     ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
@@ -1001,7 +1001,7 @@ impl OneByOne {
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
-            looks(at, &held);
+            looks(&self.host, at, &held);
             if passes != Ticks(0) {
                 self.host.time_passes(passes)
             }

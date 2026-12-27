@@ -6,6 +6,10 @@ pub const PRE_FAULT_MEMORY: u32 = 0xc040_aed5;
 /// From now on Linux gives this thread that error for each `ioctl` with this request. A filter is for the thread
 /// that asks for it, and for good: seccomp(2).
 pub fn is_refused(request: u32, with: i32) {
+    filters(request, libc::SECCOMP_RET_ERRNO | with as u32, 0);
+}
+/// A filter of this thread for each `ioctl` with this request: seccomp(2).
+pub fn filters(request: u32, answer: u32, flags: libc::c_ulong) -> i32 {
     // `struct seccomp_data` has the call's number at 0, and its second argument at 24. A jump goes over so many.
     const CALL: u32 = 0;
     const REQUEST: u32 = 24;
@@ -23,7 +27,7 @@ pub fn is_refused(request: u32, with: i32) {
         or_over(3, libc::SYS_ioctl as u32),
         load(REQUEST),
         or_over(1, request),
-        ends(libc::SECCOMP_RET_ERRNO | with as u32),
+        ends(answer),
         ends(libc::SECCOMP_RET_ALLOW),
     ];
     let filter = libc::sock_fprog {
@@ -32,14 +36,11 @@ pub fn is_refused(request: u32, with: i32) {
     };
     // SAFETY: Linux copies the filter during the second call. Neither changes any memory.
     let done = unsafe {
-        [
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &raw const filter,
-            ),
-        ]
+        let no_more = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        assert_eq!(no_more, 0, "{}", std::io::Error::last_os_error());
+        let sets = libc::SECCOMP_SET_MODE_FILTER;
+        libc::syscall(libc::SYS_seccomp, sets, flags, &raw const filter)
     };
-    assert_eq!(done, [0; 2], "{}", std::io::Error::last_os_error());
+    assert!(done >= 0, "{}", std::io::Error::last_os_error());
+    done as i32
 }

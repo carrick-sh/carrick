@@ -22,8 +22,8 @@ use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
     CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
-    WaitidBounds, WaitsFor, Word,
+    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
+    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -764,6 +764,26 @@ impl<T: Record> Place<T> {
         done.map_err(|why| not_copied(cx, why))
     }
 }
+impl<T> Place<T> {
+    /// So many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn behind(&self, at: usize) -> Option<UserVa> {
+        let start = self.at?.get().checked_add(at as u64)?;
+        UserVa::new(start)
+    }
+    /// One part of it, so many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn put_part<S: Sys, P: Gives>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        at: usize,
+        part: P,
+    ) -> Result<(), NotCopied> {
+        give(cx, self.behind(at), part)
+    }
+}
 impl Place<SigInfo> {
     /// The two parts that `waitid` writes. The four bytes between them, and all that come behind them, stay as they are.
     pub(crate) fn put_news<S: Sys>(
@@ -781,21 +801,38 @@ impl Place<SigInfo> {
         self.put_part(cx, what_at, what)?;
         self.put_part(cx, child_at, child)
     }
-    /// One part of it, so many bytes behind its start.
-    ///
-    /// Bare: an offset in bytes, which the record has worked out itself.
-    fn put_part<S: Sys, P: Gives>(
+}
+/// `struct rseq` stays where it is as long as its thread has it, and each of these is one step there.
+impl Place<RseqArea> {
+    pub(crate) fn of_a_thread(at: UserVa) -> Self {
+        Place {
+            at: Some(at),
+            what: PhantomData,
+        }
+    }
+    /// Where the sequence is described that the thread says it's in, or 0.
+    pub(crate) fn sequence<S: Sys>(&self, cx: &mut Cx<'_, S>) -> Result<Word, NotCopied> {
+        let at = self.behind(offset_of!(RseqArea, sequence));
+        let what = PhantomData;
+        Place { at, what }.get(cx)
+    }
+    /// It's in none any more.
+    pub(crate) fn is_in_no_sequence<S: Sys>(&self, cx: &mut Cx<'_, S>) -> Result<(), NotCopied> {
+        self.put_part(cx, offset_of!(RseqArea, sequence), Word::ZERO)
+    }
+    pub(crate) fn runs_on<S: Sys>(
         &self,
         cx: &mut Cx<'_, S>,
-        at: usize,
-        part: P,
+        cpus: RseqCpus,
+        place: RseqPlace,
     ) -> Result<(), NotCopied> {
-        let start = self
-            .at
-            .and_then(|base| base.get().checked_add(at as u64))
-            .and_then(UserVa::new);
-        give(cx, start, part)
+        self.put_part(cx, offset_of!(RseqArea, cpus), cpus)?;
+        self.put_part(cx, offset_of!(RseqArea, place), place)
     }
+}
+/// Where the program says that something is, in a record of its own. It's no better than an address in a register.
+pub(crate) fn named_there<T: Record>(at: Word) -> Place<T> {
+    left_in_memory(at).place()
 }
 /// As Linux does it: whole numbers, one after the other, or byte by byte. So if the end of the record has no place, the program may have
 /// what comes before.

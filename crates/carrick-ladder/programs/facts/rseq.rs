@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "rseq",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -13,11 +13,14 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("rseq"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("its children go from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
+            ),
+            stumbles: Stumbles::AtNight(
+                "a child for each of its questions: all of its places took 9 minutes, 6 of them without memory",
             ),
             ..Facts::of(Case {
                 name: "rseq-sequence",
@@ -26,8 +29,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            // `sched_setaffinity` for another thread, which 4.8 brings.
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it chooses the CPUs of another thread, which slice 5 brings",
+            },
             cpus: Cpus::Two("somebody moves it from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-moved",
@@ -36,7 +42,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-vfork",
@@ -45,8 +51,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            // 4.10 brings a child in the memory of a parent that doesn't wait for it.
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-vm",
@@ -55,7 +60,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("its parent waits on the other one"),
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -63,6 +68,9 @@ pub const PROGRAM: Program = Program::manual(
             ),
             otherwise_on_arm64: Some(
                 "no instruction is at an odd address there, so that is SIGBUS",
+            ),
+            stumbles: Stumbles::AtNight(
+                "a child for each of its questions: all of its places took 12 minutes, 7 of them without memory",
             ),
             ..Facts::of(Case {
                 name: "rseq-wrong",
@@ -91,7 +99,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "rseq-signal",
                 args: &["signal"],

@@ -270,8 +270,8 @@ where
         None => Begins::AtOnce,
     };
     let new = member.expects_a_thread(&mut cx.at, begins);
-    let new = new.map_err(|why| no_child(cx, me, why))?;
-    let its = OfThread::new(new.called(), to_itself, as_it_ends);
+    let (new, called) = new.map_err(|why| no_child(cx, me, why))?;
+    let its = OfThread::new(called, to_itself, as_it_ends);
     let mut has_a_pointer = Ok(());
     let ready = me.beside(&mut cx.at, its).and_then(|role| {
         cx.sibling(role, |copy, extra| {
@@ -402,6 +402,9 @@ impl AsAChild {
         maker: Maker::Waits,
         ..Self::OF_FORK
     };
+    pub(crate) fn is_in_its_memory(&self) -> bool {
+        self.memory == Memory::Shared
+    }
     pub(crate) fn runs_beside_in_one_memory(&self) -> bool {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }

@@ -26,6 +26,7 @@ mod prctl;
 mod process;
 mod read;
 mod regs;
+mod rseq;
 mod signal;
 mod sleep;
 mod sockets;
@@ -61,6 +62,7 @@ carrick_wire::mistakes_of!(
     process,
     read,
     regs,
+    rseq,
     signal,
     sleep,
     sockets,

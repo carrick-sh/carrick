@@ -14,7 +14,7 @@ use crate::{
     pipe::{self, Pipes},
     process,
     regs::Heard,
-    signal,
+    rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
@@ -144,6 +144,12 @@ impl<S: Sys> LinuxThread<S> {
             self.signal.copy(at)
         };
         let about = self.about.for_a_child(at);
+        // A child in the same memory would write its CPU into the record of its parent.
+        let rseq = if as_a.is_in_its_memory() && !wrong!(AVforkKeepsTheRecord) {
+            rseq::OfThread::none()
+        } else {
+            self.rseq.copy()
+        };
         let thread = |process| LinuxThread {
             process,
             family,
@@ -152,6 +158,7 @@ impl<S: Sys> LinuxThread<S> {
             memory: self.memory.clone(),
             signal,
             about,
+            rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
         Ok(linux.roles(at, process, thread)?)
@@ -174,6 +181,7 @@ impl<S: Sys> LinuxThread<S> {
             memory,
             signal,
             about,
+            rseq: _,
         } = self;
         let thread = LinuxThread {
             process: process.clone(),
@@ -183,6 +191,7 @@ impl<S: Sys> LinuxThread<S> {
             memory: memory.clone(),
             signal: signal.beside(at),
             about: about.for_a_thread(at),
+            rseq: rseq::OfThread::none(),
         };
         let thread = Ref::new(at, &process.linux.threads, thread)?;
         Ok(as_dyn!(thread, dyn ThreadRole<S>))
@@ -204,6 +213,7 @@ impl<S: Sys> LinuxThread<S> {
             memory: _,
             signal: its_signals,
             about,
+            rseq,
         } = self;
         let LinuxProcess {
             linux: _,
@@ -223,6 +233,7 @@ impl<S: Sys> LinuxThread<S> {
         // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at, family.called.nth());
         its_signals.begin_again(at);
+        rseq.begin_again();
         about.begin_again(at, name);
         member.about.begin_again(at, memory, before)
     }
@@ -267,6 +278,7 @@ where
             memory: Default::default(),
             signal: Default::default(),
             about: about::OfThread::first(),
+            rseq: rseq::OfThread::none(),
         };
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
@@ -332,6 +344,7 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
     pub(crate) about: about::OfThread<S>,
+    pub(crate) rseq: rseq::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -370,6 +383,9 @@ where
             process::begins(cx, self)
         }
         signal::on_the_way_out(cx, self)
+    }
+    fn comes_back(&self, cx: &mut Cx<'_, S>, left_at: LeftAt) -> bool {
+        rseq::comes_back(cx, self, left_at)
     }
     /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
