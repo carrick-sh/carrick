@@ -155,7 +155,7 @@ fn a_thread_joins_beside<W: Ends, const ONE: bool>() {
 }
 
 /// This thread wants to be alone. It says whether it was, or its process had to go.
-fn is_alone<const ONE: bool>(cx: Cpu<'_, '_, ONE>) -> bool {
+pub(super) fn is_alone<const ONE: bool>(cx: Cpu<'_, '_, ONE>) -> bool {
     match cx.narrow() {
         Ok(sole) => {
             let us = cx.thread().id();
