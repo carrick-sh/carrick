@@ -800,7 +800,8 @@ carrick_wire::mistakes! {
     ProtectDoesntFlush => [
         "carrick-ladder rows::a_right_goes_everywhere" says "a right was still there",
         "carrick-ladder rows::an_unmapped_page_is_gone_everywhere" says "a right was still there",
-        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
+        "carrick-ladder rights::a_touch_in_the_middle_of_a_change" says "ahead of the change, with only"];
     /// The pages go back first, and the CPUs hear of it after that. Until then a copy writes to somebody else's memory.
     PagesGoBeforeTheFlush => [
         "carrick-ladder unmap_beside_a_copy" says "a copy writes to a page that goes back",

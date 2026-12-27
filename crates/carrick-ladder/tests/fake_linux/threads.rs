@@ -17,14 +17,14 @@ const ITS_OWN_POINTER: u32 = 0x8_0000;
 const WAIT: u32 = 0;
 const WAKE: u32 = 1;
 const PRIVATELY: u32 = 128;
-const THIRD: u64 = SECOND + 8;
-const FOURTH: u64 = THIRD + 8;
-const FIFTH: u64 = FOURTH + 8;
-const SIXTH: u64 = FIFTH + 8;
-const SEVENTH: u64 = SIXTH + 8;
-const EIGHTH: u64 = SEVENTH + 8;
+pub(super) const THIRD: u64 = SECOND + 8;
+pub(super) const FOURTH: u64 = THIRD + 8;
+pub(super) const FIFTH: u64 = FOURTH + 8;
+pub(super) const SIXTH: u64 = FIFTH + 8;
+pub(super) const SEVENTH: u64 = SIXTH + 8;
+pub(super) const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
-const NUMBER: u32 = GIVES;
+pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
 const WORD: u32 = GIVES + 0x40;
 const BESIDE: u32 = WORD + 8;
@@ -67,16 +67,16 @@ fn so_many(woken: u32) -> Answer {
 }
 impl Family {
     /// Another thread, which gets this number.
-    fn adds(&mut self, does: Begin, id: u32, number: u32) {
+    pub(super) fn adds(&mut self, does: Begin, id: u32, number: u32) {
         self.0.push(Step::Call(thread(0, number, 0)));
         self.back(does, id)
     }
     /// It sleeps until that thread has gone. It hasn't yet.
-    fn joins(&mut self, id: u32, number: u32) {
+    pub(super) fn joins(&mut self, id: u32, number: u32) {
         self.does(futex(number, WAIT, id))
     }
     /// Only this thread goes.
-    fn leaves(&mut self) {
+    pub(super) fn leaves(&mut self) {
         self.0.push(Step::Call([EXIT, 0, 0]))
     }
 }

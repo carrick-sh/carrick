@@ -1149,6 +1149,12 @@ where
             } else {
                 kept.closes(part)
             };
+            #[cfg(carrick_planted)]
+            let rights = if wrong!(ANewPageKeepsItsRights) && !part.is_touched {
+                part.rights
+            } else {
+                rights
+            };
             Some(Allowed {
                 rights,
                 mark: kept.mark(),

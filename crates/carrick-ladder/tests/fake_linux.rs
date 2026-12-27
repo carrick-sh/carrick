@@ -34,6 +34,8 @@ mod cuts;
 mod handlers;
 #[path = "fake_linux/polls.rs"]
 mod polls;
+#[path = "fake_linux/rights.rs"]
+mod rights;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
