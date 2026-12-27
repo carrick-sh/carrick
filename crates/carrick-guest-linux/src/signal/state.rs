@@ -1310,6 +1310,13 @@ impl<S: Sys> OfProcess<S> {
         let orphan = self.loses(at, nth);
         self.pass_on_signals(at, nth, orphan, goes_on_at_once);
     }
+    /// The oldest of those that haven't gone.
+    pub(crate) fn oldest<H: Level>(&self, at: &mut At<'_, H>) -> Option<Nth> {
+        self.all.with(at, |all, _| {
+            let (&oldest, _) = all.each.starting_at(&Nth::FIRST)?;
+            Some(oldest)
+        })
+    }
     /// This thread has gone, and here is what it could have taken.
     fn loses(&self, at: &mut At<'_, Drain>, nth: Nth) -> SignalSet {
         let (gone, orphan) = self.all.with(at, |all, _| {

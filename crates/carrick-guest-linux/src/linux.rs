@@ -361,12 +361,20 @@ where
     /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
+        let called = &self.family.called;
         if wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), &self.family.called)
+            member.thread_goes(&mut exiting.at(), called);
+            member.thread_has_gone(&mut exiting.at(), called)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), &self.family.called)
+            member.thread_goes(&mut exiting.at(), called);
+            while !member.leaves_its_children(&mut exiting.at(), called) {
+                if !wrong!(AThreadsEndKeepsItsCpu) {
+                    exiting.pauses()
+                }
+            }
+            member.thread_has_gone(&mut exiting.at(), called)
         }
     }
     #[cfg(carrick_planted)]

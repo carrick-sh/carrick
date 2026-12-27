@@ -339,6 +339,26 @@ carrick_wire::mistakes! {
     ADeadOrphanComesUnheard => ["carrick-guest-linux family::tests::what_a_sleeper_hears" says "it sleeps on"];
     /// After a wait with `WNOWAIT` nobody can wait for that child any more.
     ALookTakes => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
+    /// Whichever thread makes a child, it's the oldest one's. So that one finds it with `__WNOTHREAD`, and the other one doesn't.
+    EveryChildIsTheFirstThreads => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+    /// Whichever thread waits, it looks as the oldest one does.
+    EveryWaitIsTheFirstThreads => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+    /// With `__WNOTHREAD` and a number, a wait also finds another thread's child.
+    ANumberFindsAnyThreads => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+    /// A thread goes, and its children stay its own. No wait with `__WNOTHREAD` ever finds them.
+    AThreadKeepsItsChildren => ["carrick-ladder cases_that_run_already" says "wait4_threads-whose: it hasn't ended"];
+    /// The oldest thread goes, and nobody takes its place.
+    NobodyIsTheOldestAfterwards => ["carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom"];
+    /// A thread goes, and all of its children go to another one in one hold.
+    AThreadsChildrenGoInOneHold => ["carrick-guest-linux family::tests::a_threads_end_is_short" says "steps in one hold"];
+    /// A thread with very many children goes, and nobody else gets its CPU before all of them have.
+    AThreadsEndKeepsItsCpu => ["carrick-ladder threads::a_thread_with_many_children_gives_way" says "how the other thread ended"];
     /// `__WCLONE` also finds children that send SIGCHLD.
     ClonesAreAll => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// `waitid` waits for a child that stops, and gets one that has ended.

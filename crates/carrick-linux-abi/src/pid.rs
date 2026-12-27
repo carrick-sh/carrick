@@ -249,8 +249,6 @@ impl WaitsFor {
 }
 /// How a wait is to go: wait(2). `wait4` gets one of these, and any flag that isn't its own is EINVAL. `waitid` has others:
 /// [`WaitidOptions`].
-///
-/// `__WNOTHREAD` changes nothing before slice 4, because until then each process has one thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitOptions(u32);
 impl WaitOptions {
@@ -279,6 +277,10 @@ impl WaitOptions {
     /// The child stays, and somebody can wait for it again.
     pub const fn only_looks(self) -> bool {
         self.has(WaitOptions::WNOWAIT)
+    }
+    /// Only for the children of the thread that waits: `__WNOTHREAD`.
+    pub const fn only_its_threads(self) -> bool {
+        self.has(WaitOptions::WNOTHREAD)
     }
     /// For a child that has ended. Without it only a child that lives is meant, which may stop or go on. `wait4` always asks for
     /// the end too.

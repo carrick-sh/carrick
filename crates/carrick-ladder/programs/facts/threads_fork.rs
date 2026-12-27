@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "threads_fork",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it counts the children that ended otherwise",
@@ -12,7 +12,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("threads_fork"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it counts the children that ended otherwise",
