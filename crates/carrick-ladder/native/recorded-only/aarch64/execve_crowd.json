@@ -1,0 +1,40 @@
+{
+  "program": "execve_crowd",
+  "arch": "aarch64",
+  "program_sha256": "e480b257581588779cae62c745cc3d874ec28c1930250c3c14591f989532e674",
+  "args": [
+    "10"
+  ],
+  "brings": {
+    "execve_crowd": "e480b257581588779cae62c745cc3d874ec28c1930250c3c14591f989532e674"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 43,
+  "stdout_sha256": "3e13ce2a20dfabcfd94c4f9afa51e7e284ba0cdcaa7d1f55f41acdcd19b3a13e",
+  "stdout": "programs that came one after the other: 10\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "bd5ceec33ea3619f12799d1a001d58f4132d2bbf23177344f830cdc2bd0fd456",
+    "noticed": [
+      25,
+      64,
+      98,
+      124,
+      131,
+      172,
+      178,
+      220,
+      221
+    ],
+    "unnoticed": []
+  }
+}

@@ -401,7 +401,7 @@ fn many_numbers_hold_nobody_up() {
                 assert_eq!(steps, exactly, "steps past {many} numbers");
                 taken.push(child);
                 last_was(at, HIGHEST);
-                let (thread, thread_steps) = Fake::longest_hold(|| {
+                let ((thread, _), thread_steps) = Fake::longest_hold(|| {
                     first.expects_a_thread(at, Begins::AtOnce).ok().expect("a thread number")
                 });
                 assert_eq!(thread.tid(), Tid::first_of(pid(AND_THEN + many + 1)));
@@ -2244,7 +2244,7 @@ fn a_long_kill_gives_its_cpu_away() {
 }
 /// As after `clone` for another thread of `of`.
 fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
-    let new = of.expects_a_thread(at, Begins::AtOnce).ok().expect("memory");
+    let (new, _) = of.expects_a_thread(at, Begins::AtOnce).ok().expect("memory");
     let tid = new.tid();
     of.family.known.with(at, |known, _| {
         let its = known.people.get_mut(&new.number).expect("its number");

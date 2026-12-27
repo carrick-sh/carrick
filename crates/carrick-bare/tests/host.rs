@@ -142,6 +142,10 @@ impl Backend for FakeVm {
         0
     }
 
+    fn image_misses(&self) -> u64 {
+        0
+    }
+
     fn exits(&self) -> u64 {
         0
     }
