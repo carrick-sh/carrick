@@ -196,6 +196,9 @@ carrick_wire::mistakes! {
     /// That is a few nanoseconds, so the mistake waits there until one has come.
     AWakeFallsInTheGap => ["carrick-ladder no_wake_falls_between_the_last_look_and_the_sleep"
         says "a wake got lost"];
+    /// The test stops the clock in two steps: it looks at the time, and then it says that the clock stands there. A CPU looks in between,
+    /// and hears of an earlier time after that. It waits there until one has.
+    TheClockGoesBack => ["carrick-ladder a_clock_that_stops_never_goes_back" says "time went back"];
     /// Every CPU sets CPU 0's alarm.
     OneAlarmForAll => ["carrick-ladder each_cpu_has_an_alarm_of_its_own"
         says "it has another's alarm"];

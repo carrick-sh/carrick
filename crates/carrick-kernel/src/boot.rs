@@ -10,10 +10,11 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, PinnedQueues, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry, may_run,
-        out_if_alone, prepare, restrict, runs_here,
+        CpuSet, Desk, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry, may_run,
+        out_if_alone, prepare, restrict, runs_here, used, used_here,
     },
     time::Times,
+    worked::{Account, Used},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -163,6 +164,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     pub(crate) allowed: fn(&S::Seat, &mut At<'_, Drain>) -> CpuSet,
     pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,
+    pub(crate) used: fn(&Account, &mut At<'_, Drain>) -> Used,
+    pub(crate) used_here: fn() -> Used,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -203,6 +206,8 @@ impl<A: Arch> Real<A> {
         cpus: cpus::<A>,
         allowed: allowed::<A>,
         restrict: restrict::<A>,
+        used: used::<A>,
+        used_here: used_here::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -352,7 +357,7 @@ struct Home<A: Arch> {
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
     /// Never written: zeros will do (`Queue::new()` is two `None`s and `0`).
-    pinned: PinnedQueues,
+    each: OfEachCpu,
     /// Zeros will do.
     checker: Checker,
     kernel: &'static Kernel<Real<A>>,
@@ -395,8 +400,8 @@ impl<A: Arch> Home<A> {
             (&raw mut (*home).lock).write(SpinLock::new());
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
-            let pinned = &mut (*home).pinned;
-            (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, pinned)));
+            let each = &mut (*home).each;
+            (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, each)));
         }
     }
     /// With a frame of its own, because each of these states is on the stack for a moment.

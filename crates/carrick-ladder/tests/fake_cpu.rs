@@ -2,13 +2,14 @@
 use carrick_arch::{Arch, CpuHead, CpuId, Frame, Gpa, HaltCode, KernelStack, PAGE, Ticks};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Setup},
+    fake_cpu::{Fake, FakeCpu, Host, Setup},
     one_each::{OwnSeat, own_errands},
     plant::{How, watch},
 };
 use carrick_machine::RAM_BASE;
 use carrick_mem::{Pool, Pooled, Ref, Sys};
 use carrick_sync::*;
+use carrick_wire::BootRecord;
 use std::{
     array, env,
     mem::{self, MaybeUninit},
@@ -17,7 +18,7 @@ use std::{
     sync::{
         LazyLock,
         atomic::{
-            AtomicBool, AtomicU32,
+            AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -265,6 +266,48 @@ fn an_alarm_that_is_due_counts() {
         Fake::run(Setup { drain, ..setup(1) }, |_, _, _| {
             FakeCpu::alarm(Some(FakeCpu::now()))
         });
+    })
+}
+/// A CPU looks at the clock again and again while the test stops it. No look is earlier than the one before. Once the test has said where
+/// the clock stands, the CPU sees that too. Both have to hold without any other order between the two, so Miri tries it as well.
+#[test]
+fn a_clock_that_stops_never_goes_back() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static STANDS: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    fn in_time(what: &str, is_so: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !is_so() {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "after 60 s {what}"
+            );
+            thread::yield_now()
+        }
+    }
+    fn looks(_: &'static BootRecord, _: CpuId) -> ! {
+        while !SEEN.load(Relaxed) {
+            let stands = STANDS.load(Relaxed);
+            let Ticks(now) = FakeCpu::now();
+            let before = LAST.swap(now, Relaxed);
+            assert!(before <= now, "time went back from {before} to {now}");
+            if stands != 0 {
+                assert_eq!(now, stands, "the clock runs on");
+                SEEN.store(true, Relaxed)
+            }
+            thread::yield_now()
+        }
+        loop {
+            thread::park()
+        }
+    }
+    alone("a_clock_that_stops_never_goes_back", || {
+        let ram = 16 << 20;
+        let mut host = Host::boot(Setup { ram, ..setup(1) }, looks);
+        in_time("no CPU has looked at the clock", || LAST.load(Relaxed) != 0);
+        let Ticks(stands) = host.stop_the_clock();
+        STANDS.store(stands, Relaxed);
+        in_time("no CPU has seen where it stands", || SEEN.load(Relaxed))
     })
 }
 /// Also under Miri, which can't run a test that stops.

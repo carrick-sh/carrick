@@ -311,7 +311,7 @@ impl<S: Sys> HostPort<S> {
         self.requests.slot(id).ask(&request);
         self.out.set(self.out.get() + 1);
         count::<S>(Count::Request);
-        trace::<S>(Event::RequestSent, id.0.into(), 0);
+        trace::<S>(S::A::now(), Event::RequestSent, id.0.into(), 0);
         if self.rings().outbox.push(id) && !wrong!(NobodyRings) {
             self.must_ring.set(true)
         }
@@ -354,7 +354,7 @@ impl<S: Sys> HostPort<S> {
         let reply = self.requests.slot(id).answered();
         let reply = must(reply.ok(), "SLOT: the host gave an error that there isn't");
         count::<S>(Count::Reply);
-        trace::<S>(Event::ReplySeen, id.0.into(), reply.count);
+        trace::<S>(S::A::now(), Event::ReplySeen, id.0.into(), reply.count);
         let slot = OwnedSlot(id);
         match owner {
             InFlight::Channel { channel, half } => {
