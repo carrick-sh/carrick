@@ -62,6 +62,8 @@ pub struct ThisCpu<S: Sys> {
     slice_end: Cell<Option<Ticks>>,
     /// True once `slice_end` expired in `catch_up`, so `give_way` shares work only at slice end.
     pub(crate) slice_ended: Cell<bool>,
+    /// True when the current `give_way` came from a voluntary `Cx::give_way` (`sched_yield`).
+    pub(crate) voluntary_yield: Cell<bool>,
     drain_list: DrainList,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
@@ -100,6 +102,7 @@ impl<S: Sys> ThisCpu<S> {
             timer_alarm: Cell::new(None),
             slice_end: Cell::new(None),
             slice_ended: Cell::new(false),
+            voluntary_yield: Cell::new(false),
             drain_list: DrainList::new(),
             space: Cell::new(None),
             ground,
@@ -1337,14 +1340,17 @@ enum SwitchReason {
     SliceEnded,
     /// Had to leave this CPU because its affinity mask no longer allowed it.
     LeftCpu,
+    /// Preempted at trap exit by a non-slice interrupt (e.g. a host reply or prompt thread).
+    Preempted,
 }
 impl SwitchReason {
-    fn count(self) -> Count {
+    fn count(self) -> Option<Count> {
         match self {
-            SwitchReason::GaveWay => Count::GaveWay,
-            SwitchReason::Slept => Count::Slept,
-            SwitchReason::SliceEnded => Count::SliceEnd,
-            SwitchReason::LeftCpu => Count::LeftCpu,
+            SwitchReason::GaveWay => Some(Count::GaveWay),
+            SwitchReason::Slept => Some(Count::Slept),
+            SwitchReason::SliceEnded => Some(Count::SliceEnd),
+            SwitchReason::LeftCpu => Some(Count::LeftCpu),
+            SwitchReason::Preempted => None,
         }
     }
 }
@@ -1403,6 +1409,7 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
         let this = unsafe { seat.as_ref() };
         let disallowed = queue.allowed(this).0 & bit(me) == 0;
         let goes = queue.goes(me, this);
+        let voluntary = desk.cpu.voluntary_yield.take();
         let from_slice = desk.cpu.slice_ended.take();
         let wake = if goes && from_slice {
             queue.share_work_from(me)
@@ -1415,8 +1422,10 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
             Some(SwitchReason::LeftCpu)
         } else if from_slice {
             Some(SwitchReason::SliceEnded)
-        } else {
+        } else if voluntary {
             Some(SwitchReason::GaveWay)
+        } else {
+            Some(SwitchReason::Preempted)
         };
         (reason, wake)
     });
@@ -1771,7 +1780,9 @@ impl<A: Arch> Desk<A> {
                     // SAFETY: `switch_away` left it there, and nobody has called it.
                     let sleeps = unsafe { park(what) };
                     if sleeps {
-                        count::<Real<A>>(SwitchReason::Slept.count());
+                        if let Some(what) = SwitchReason::Slept.count() {
+                            count::<Real<A>>(what);
+                        }
                     } else {
                         let me = self.cpu.id();
                         self.queue.with(&mut at, |_, _| {
@@ -1782,7 +1793,9 @@ impl<A: Arch> Desk<A> {
                     (!sleeps).then_some(seat)
                 }
                 Left::GivesWay(reason) => {
-                    count::<Real<A>>(reason.count());
+                    if let Some(what) = reason.count() {
+                        count::<Real<A>>(what);
+                    }
                     // SAFETY: we're off its stack now, and nobody else runs it: it isn't in the queue.
                     unsafe {
                         seat.as_ref().state.set(SeatState::Saved);
@@ -1804,7 +1817,9 @@ impl<A: Arch> Desk<A> {
                     None
                 }
                 Left::Gone => {
-                    count::<Real<A>>(SwitchReason::Slept.count());
+                    if let Some(what) = SwitchReason::Slept.count() {
+                        count::<Real<A>>(what);
+                    }
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
                     None
@@ -2314,6 +2329,27 @@ mod tests {
             earlier_alarm(Some(Ticks(500)), Some(Ticks(100))),
             Some(Ticks(100)),
             "earlier slice must win over later timer"
+        );
+    }
+    /// Hurrying the first thread of a pinned line moves it to the front of the common line.
+    #[test]
+    fn hurry_moves_first_of_pinned_line() {
+        let mut queue = RunQueue::new(2);
+        let thread = seat(CpuId(0));
+        // SAFETY: `thread` lives for the test.
+        assert!(unsafe {
+            queue
+                .restrict_from(NonNull::from(&thread), CpuSet::only(CpuId(1)), None)
+                .is_some()
+        });
+        put_from(&mut queue, &thread, CpuId(0));
+        // SAFETY: `thread` lives for the test.
+        let wakes = unsafe { queue.hurry(NonNull::from(&thread)) };
+        assert!(wakes, "hurry must move first of pinned line");
+        assert_eq!(
+            queue.common.first,
+            Some(NonNull::from(&thread)),
+            "hurry must move first of pinned line"
         );
     }
 }

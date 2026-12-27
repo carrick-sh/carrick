@@ -370,7 +370,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
-        ThisCpu::<S>::mine().slice_ended.set(false);
+        let cpu = ThisCpu::<S>::mine();
+        cpu.slice_ended.set(false);
+        cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
     }
     /// The CPU that runs this thread just now.

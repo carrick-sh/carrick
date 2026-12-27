@@ -671,7 +671,7 @@ fn beside_a_refused_borrower(
         Step::Call([GIVE, 0, 0]),
     ];
     alone(name, || {
-        let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
+        let (mut host, mut slow) = (at_that_time(with_a_thief(5)), Slow::new(PAGE));
         let are_at = |host: &mut Host, slow: &mut Slow, want: &[u64], what| {
             slow.serve(host, |_, _| ());
             let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();

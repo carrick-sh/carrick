@@ -185,7 +185,7 @@ carrick_wire::mistakes! {
         says "a CPU takes a thread that may not run there"];
     /// The only CPU that may run a thread stays asleep when it is queued.
     ALonelyCpuSleepsOn => ["carrick-kernel sched::tests::the_only_allowed_cpu_sleeps"
-        says "woken"];
+        says "a thread waits while all CPUs sleep"];
     /// A slice end hides an earlier timer on the same CPU.
     ASliceForgetsTheTimers => ["carrick-kernel sched::tests::a_slice_keeps_an_earlier_timer"
         says "earlier timer must win over later slice"];
@@ -202,8 +202,8 @@ carrick_wire::mistakes! {
     SlicedClearedOutsideLock => ["carrick-kernel model::turns::an_arrival_beside_a_slices_end"
         says "sleeps for ever"];
     /// `hurry` mistakes the first thread of a pinned line for unqueued (point 2).
-    HurryTakesFirstForNotQueued => ["carrick-kernel model::turns::a_kill_beside_a_move"
-        says "sleeps for ever"];
+    HurryTakesFirstForNotQueued => ["carrick-kernel sched::tests::hurry_moves_first_of_pinned_line"
+        says "hurry must move first of pinned line"];
     /// A CPU goes to sleep without peeking at the front of other CPUs' pinned lines (subset rule 2).
     SleepsWithoutLookingAtOthers => ["carrick-kernel model::turns::an_idle_cpu_beside_two_of_three"
         says "sleeps for ever"];

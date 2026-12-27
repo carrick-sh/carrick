@@ -10,6 +10,9 @@ pub const PROGRAM: Program = Program::ours(
         ),
         may_never_end: Some("process 1 waits until everybody is there, and the last one says so"),
         may_miss: &[PRCTL],
+        stumbles: Stumbles::AtNight(
+            "on 1 CPU its spinning children burn dozens of 3 ms slices (~0.6s/run), so stumbling all ~2000 places exceeds 960s",
+        ),
         ..Facts::of(Case::plain("targets"))
     }],
 );
