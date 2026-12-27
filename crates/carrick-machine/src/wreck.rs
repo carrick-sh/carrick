@@ -104,6 +104,82 @@ pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
     }
     all
 }
+/// Snapshot of one lock kind's counters on one CPU.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LockStatSnapshot {
+    /// How often this lock kind was taken.
+    pub holds: u64,
+    /// Total counter ticks waited to acquire.
+    pub wait_ticks: u64,
+    /// Total counter ticks held.
+    pub hold_ticks: u64,
+    /// Longest single wait in counter ticks.
+    pub max_wait: u64,
+}
+/// Snapshot of all lock, clear, fault, flush, and shared-touch counters on one CPU.
+#[derive(Clone, Debug, Default)]
+pub struct CpuLockStats {
+    /// Scratch: ticks and times, by what this CPU spent them on.
+    pub spent: Vec<(u64, u64)>,
+    /// Per-level lock statistics.
+    pub locks: [LockStatSnapshot; carrick_wire::LOCK_KINDS],
+    /// Number of `Arch::clear` calls.
+    pub clear_count: u64,
+    /// Total counter ticks in `Arch::clear`.
+    pub clear_ticks: u64,
+    /// Number of `Space::resolve` calls.
+    pub fault_count: u64,
+    /// Total counter ticks in `Space::resolve`.
+    pub fault_ticks: u64,
+    /// Number of TLB flushes.
+    pub flush_count: u64,
+    /// Total counter ticks in `Arch::flush().wait()`.
+    pub flush_ticks: u64,
+    /// Shared-list touches completed under `LayoutLock::try_read`.
+    pub shared_ok: u64,
+    /// Shared-list touches that lost `PageSlot::claim` CAS.
+    pub shared_lost_cas: u64,
+    /// Shared-list touches where `LayoutLock::try_read` returned `None`.
+    pub shared_try_read_busy: u64,
+    /// Shared-list touches that fell back to `LayoutLock::write`.
+    pub shared_fallback_write: u64,
+}
+/// Reads `(counter_hz, per_cpu_stats)` from every CPU's [`TraceRing`].
+pub fn lock_stats(ram: &GuestRam, record: &BootRecord) -> (u64, Vec<CpuLockStats>) {
+    let mut per_cpu = Vec::new();
+    for (_, ring) in one_each::<TraceRing>(ram, record.trace, record.cpus) {
+        let s = &ring.stats;
+        let mut locks = [LockStatSnapshot::default(); carrick_wire::LOCK_KINDS];
+        for (dst, src) in locks.iter_mut().zip(&s.locks) {
+            *dst = LockStatSnapshot {
+                holds: src.holds.load(Relaxed),
+                wait_ticks: src.wait_ticks.load(Relaxed),
+                hold_ticks: src.hold_ticks.load(Relaxed),
+                max_wait: src.max_wait.load(Relaxed),
+            };
+        }
+        per_cpu.push(CpuLockStats {
+            spent: s
+                .spent
+                .iter()
+                .zip(&s.times)
+                .map(|(a, b)| (a.load(Relaxed), b.load(Relaxed)))
+                .collect(),
+            locks,
+            clear_count: s.clear_count.load(Relaxed),
+            clear_ticks: s.clear_ticks.load(Relaxed),
+            fault_count: s.fault_count.load(Relaxed),
+            fault_ticks: s.fault_ticks.load(Relaxed),
+            flush_count: s.flush_count.load(Relaxed),
+            flush_ticks: s.flush_ticks.load(Relaxed),
+            shared_ok: s.shared_ok.load(Relaxed),
+            shared_lost_cas: s.shared_lost_cas.load(Relaxed),
+            shared_try_read_busy: s.shared_try_read_busy.load(Relaxed),
+            shared_fallback_write: s.shared_fallback_write.load(Relaxed),
+        });
+    }
+    (record.counter_hz, per_cpu)
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

@@ -131,6 +131,102 @@ pub struct Entry {
     pub a: AtomicU64,
     pub b: AtomicU64,
 }
+/// How many lock kinds are tracked per CPU.
+pub const LOCK_KINDS: usize = 16;
+
+/// Human-readable name for each lock slot in [`LockStats::locks`].
+pub const LOCK_NAMES: [&str; LOCK_KINDS] = [
+    "PositionL",
+    "NameL",
+    "SizeL",
+    "ChangeL",
+    "LayoutL(R)",
+    "LayoutL(W)",
+    "FamilyL",
+    "SignalsL",
+    "ContainerL",
+    "MembersL",
+    "ObjectL",
+    "PagesL",
+    "TimerL",
+    "CpuL",
+    "HeapL",
+    "NodeL",
+];
+
+/// Maps a lock's rank (and whether it is a shared read hold) to its slot in [`LockStats::locks`].
+pub const fn rank_slot(rank: u8, shared: bool) -> usize {
+    match rank {
+        8 => 0,
+        10 => 1,
+        12 => 2,
+        15 => 3,
+        20 if shared => 4,
+        20 => 5,
+        30 => 6,
+        40 => 7,
+        45 => 8,
+        50 => 9,
+        60 => 10,
+        75 => 11,
+        85 => 12,
+        90 => 13,
+        95 => 14,
+        _ => 15,
+    }
+}
+
+/// Outcome of a shared-list touch attempt in `Space::touch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedOutcome {
+    /// Completed under `LayoutLock::try_read`.
+    Ok,
+    /// Lost `PageSlot::claim` CAS and fell back to `LayoutLock::write`.
+    LostCas,
+    /// `LayoutLock::try_read` returned `None` (writer active/waiting) and fell back to `LayoutLock::write`.
+    TryReadBusy,
+    /// Not eligible for shared install (cold block, missing table, shared list, `!is_open`, `new_pages > 1`, COW) and fell back to `LayoutLock::write`.
+    FallbackWrite,
+}
+
+/// Per-CPU counters for one lock kind (32 bytes, all atomic).
+#[repr(C)]
+pub struct LockStat {
+    pub holds: AtomicU64,
+    pub wait_ticks: AtomicU64,
+    pub hold_ticks: AtomicU64,
+    pub max_wait: AtomicU64,
+}
+
+/// Per-CPU lock and fault timing block, cache-line aligned, no lock of its own.
+#[repr(C, align(128))]
+pub struct LockStats {
+    pub locks: [LockStat; LOCK_KINDS],
+    pub clear_count: AtomicU64,
+    pub clear_ticks: AtomicU64,
+    pub fault_count: AtomicU64,
+    pub fault_ticks: AtomicU64,
+    pub flush_count: AtomicU64,
+    pub flush_ticks: AtomicU64,
+    pub shared_ok: AtomicU64,
+    pub shared_lost_cas: AtomicU64,
+    pub shared_try_read_busy: AtomicU64,
+    pub shared_fallback_write: AtomicU64,
+    /// Scratch: ticks that this CPU spent on what [`SPENT_ON`] says, and behind those on the call with the number `at - 16`.
+    pub spent: [AtomicU64; 512],
+    pub times: [AtomicU64; 512],
+    pub since: AtomicU64,
+    pub on: AtomicU64,
+    _pad: [AtomicU64; 4],
+}
+pub const SPENT_ON: [&str; 5] = [
+    "the program",
+    "a fault",
+    "after a switch or a sleep",
+    "idle",
+    "another trap",
+];
+
 /// One CPU's latest events. Interrupt handlers don't trace, so it has one writer.
 #[repr(C, align(128))]
 pub struct TraceRing {
@@ -142,6 +238,8 @@ pub struct TraceRing {
     /// For more of them, so that the entries stay where they are.
     _room: [AtomicU64; 31 - Count::ALL],
     pub entries: [Entry; 2048],
+    /// Per-CPU lock, clear, fault, flush, and shared-touch counters (measurement branch).
+    pub stats: LockStats,
 }
 
 /// Why this CPU's kernel gave up. The CPU leaf fills it for a fault in the kernel, and the panic
@@ -202,9 +300,12 @@ const _: () = {
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
     laid_out(Count::ALL == 20);
-    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
+    laid_out(size_of::<LockStat>() == 32);
+    laid_out(size_of::<LockStats>() == 640 + 8192);
+    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32 + 640 + 8192);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 256);
+    laid_out(offset_of!(TraceRing, stats) == 256 + 2048 * 32);
     laid_out(size_of::<CrashRecord>() == 512);
     laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
     laid_out(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);

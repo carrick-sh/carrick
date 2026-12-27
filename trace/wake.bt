@@ -1,0 +1,11 @@
+// wake.bt SECONDS: what it takes to wake a CPU that sleeps, from the moment that another CPU's order to do so reaches the host.
+tracepoint:kvm:kvm_msr { @msr[args.write, args.ecx] = count(); if (args.write && args.ecx == 0x830) { @sent[pid] = nsecs; } }
+tracepoint:kvm:kvm_exit /args.exit_reason == 0x78/ { @halt[tid] = nsecs; }
+tracepoint:kvm:kvm_entry /@halt[tid]/
+{
+  if (@sent[pid] > @halt[tid]) { @order_to_entry_us = hist((nsecs - @sent[pid]) / 1000); @sum_us = sum((nsecs - @sent[pid]) / 1000); @n = count(); }
+  else { @had_come_before = count(); }
+  @asleep_us = hist((nsecs - @halt[tid]) / 1000);
+  delete(@halt[tid]);
+}
+interval:s:$1 { clear(@sent); clear(@halt); exit(); }

@@ -79,7 +79,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, L, P, R>(raw, || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -113,8 +113,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, L, P, R>(&first.raw, || {
+            shut::<L, L, P, R>(&second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -165,13 +165,27 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
-        f()
+        let t1 = P::now_ticks();
+        let r = f();
+        let t2 = P::now_ticks();
+        P::record_lock(L::RANK, false, 0, t2.saturating_sub(t1));
+        r
     } else {
+        let t0 = P::now_ticks();
+        let mut t1 = 0u64;
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
         // sleep, or take an earlier lock.
-        unsafe { raw.hold(f) }
+        let r = unsafe {
+            raw.hold(|| {
+                t1 = P::now_ticks();
+                f()
+            })
+        };
+        let t2 = P::now_ticks();
+        P::record_lock(L::RANK, false, t1.saturating_sub(t0), t2.saturating_sub(t1));
+        r
     }
 }
 
@@ -201,6 +215,7 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
         until: Until,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> Result<R, Ended> {
+        let t0 = P::now_ticks();
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &Share::Write).is_none() {
             let until = Until {
@@ -219,10 +234,13 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
             let Ok(turn) = (self.turn).wait_until(at, me, Share::Write, until, goes, veto);
             turn?;
         }
+        let t1 = P::now_ticks();
         let mut inner = at.take::<L>();
         // SAFETY: the turn is ours alone.
         let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
         self.turn.with(at, |t, _| t.give_back(Share::Write));
+        let t2 = P::now_ticks();
+        P::record_lock(L::RANK, false, t1.saturating_sub(t0), t2.saturating_sub(t1));
         Ok(r)
     }
 }
@@ -270,10 +288,12 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         read: impl FnOnce(&T, &mut At<'_, LayoutL>, &mut C) -> Result<R, E>,
         write: impl FnOnce(&mut T, &mut At<'_, LayoutL>, &mut C, Upgrade<E>) -> R,
     ) -> R {
+        let t0 = P::now_ticks();
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &Share::Read).is_none() {
             self.turn.wait_promptly(at, me, Share::Read, goes, |_| ());
         }
+        let t1 = P::now_ticks();
         // SAFETY: the read turn is ours, and whoever else has one only reads.
         let done = self
             .value
@@ -281,6 +301,12 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         let e = match done {
             Ok(r) => {
                 self.turn.with(at, |t, _| t.give_back(Share::Read));
+                P::record_lock(
+                    LayoutL::RANK,
+                    true,
+                    t1.saturating_sub(t0),
+                    P::now_ticks().saturating_sub(t1),
+                );
                 return r;
             }
             Err(e) => e,
@@ -305,6 +331,8 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             }
             Upgrade::Again
         };
+        let t2 = P::now_ticks();
+        P::record_lock(LayoutL::RANK, true, t1.saturating_sub(t0), 0);
         // SAFETY: the write turn is ours alone (except under planted `UpgradesWithTwoReaders`).
         let r = self
             .value
@@ -312,6 +340,12 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         if !(upgraded && wrong!(UpgradeForgetsToWake)) {
             self.turn.with(at, |t, _| t.give_back(Share::Write));
         }
+        P::record_lock(
+            LayoutL::RANK,
+            false,
+            t2.saturating_sub(t1),
+            P::now_ticks().saturating_sub(t2),
+        );
         r
     }
     /// Takes a shared turn only if it is available at once (no writer holds or waits ahead of it).
@@ -323,12 +357,21 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         if Goes::here::<P>() == Goes::Late {
             return None;
         }
+        let t0 = P::now_ticks();
         self.turn.try_now(at, &Share::Read)?;
+        let t1 = P::now_ticks();
         let r = self.value.read(|v| {
             // SAFETY: the turn is ours, and whoever else has one only reads.
             f(unsafe { &*v }, &mut at.take::<LayoutL>())
         });
         self.turn.with(at, |t, _| t.give_back(Share::Read));
+        let t2 = P::now_ticks();
+        P::record_lock(
+            LayoutL::RANK,
+            true,
+            t1.saturating_sub(t0),
+            t2.saturating_sub(t1),
+        );
         Some(r)
     }
     pub fn read<H: MaySleep, R>(
@@ -360,12 +403,21 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         share: Share,
         f: impl FnOnce(&mut At<'_, LayoutL>) -> R,
     ) -> R {
+        let t0 = P::now_ticks();
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &share).is_none() {
             self.turn.wait_promptly(at, me, share, goes, |_| ());
         }
+        let t1 = P::now_ticks();
         let r = f(&mut at.take::<LayoutL>());
         self.turn.with(at, |t, _| t.give_back(share));
+        let t2 = P::now_ticks();
+        P::record_lock(
+            LayoutL::RANK,
+            matches!(share, Share::Read),
+            t1.saturating_sub(t0),
+            t2.saturating_sub(t1),
+        );
         r
     }
 }

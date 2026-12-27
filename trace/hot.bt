@@ -1,0 +1,11 @@
+// hot.bt SECONDS: where the guest is, by function, only once the machine has run for 100 ms, so that its boot isn't in it.
+tracepoint:kvm:kvm_exit
+{
+  if (@from[pid] == 0) { @from[pid] = nsecs; }
+  if (nsecs - @from[pid] > 100000000 && (args.exit_reason == 0x60 || args.exit_reason == 0x61)) {
+    if (args.guest_rip >= 0x800000000000) { @kernel[args.guest_rip] = count(); } else { @program[args.guest_rip] = count(); }
+  }
+  if (nsecs - @from[pid] > 100000000) { @exits[args.exit_reason] = count(); @left[tid] = nsecs; @why[tid] = args.exit_reason; }
+}
+tracepoint:kvm:kvm_entry /@left[tid]/ { @out_us[@why[tid]] = sum((nsecs - @left[tid]) / 1000); delete(@left[tid]); }
+interval:s:$1 { clear(@from); clear(@left); clear(@why); exit(); }

@@ -443,7 +443,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "PAGE: a program goes on, and it was refused a page",
             );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            crate::trace::spends::<S>(0);
             let trap = S::A::enter_user(self.regs);
+            crate::trace::spends::<S>(4);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
             self.see_to(trap)
         }

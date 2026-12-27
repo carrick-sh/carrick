@@ -1,0 +1,22 @@
+// line.bt SECONDS: one run as a timeline of 50 ms, from the machine's first entry. In samples of 1 ms: what each CPU's timer tick found.
+profile:hz:997 { @t[0] = count(); }
+tracepoint:kvm:kvm_exit
+{
+  if (@from[pid] == 0) { @from[pid] = nsecs; }
+  $b = (nsecs - @from[pid]) / 50000000;
+  if (args.exit_reason == 0x60 || args.exit_reason == 0x61) {
+    $rip = args.guest_rip;
+    if ($rip < 0x800000000000) { @program[$b] = count(); }
+    else if (($rip & 0xffffffff) >= 32 && ($rip & 0xffffffff) < 288) { @waits[$b] = count(); @who[tid] = count(); }
+    else { @kernel[$b] = count(); }
+  }
+  if (args.exit_reason == 0x400) { @npf[$b] = count(); }
+  @left[tid] = nsecs; @why[tid] = args.exit_reason; @b[tid] = $b;
+}
+tracepoint:kvm:kvm_entry /@left[tid]/
+{
+  $t = (nsecs - @left[tid]) / 1000;
+  if (@why[tid] == 0x78) { @halted_us[@b[tid]] = sum($t); }
+  if (@why[tid] == 0x400) { @npf_out_us[@b[tid]] = sum($t); }
+}
+interval:s:$1 { clear(@left); clear(@why); clear(@b); clear(@t); clear(@from); exit(); }

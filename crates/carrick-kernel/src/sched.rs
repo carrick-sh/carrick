@@ -203,6 +203,11 @@ impl<A: Arch> Sys for Real<A> {
         Some(done)
     }
     fn is_about(what: Doing) {
+        match what {
+            Doing::Fault => crate::trace::spends::<Self>(1),
+            Doing::Call(number) => crate::trace::spends::<Self>(16 + number as usize),
+            _ => {}
+        }
         if cfg!(carrick_planted)
             && let Some(errand) = errand::<A>()
         {
@@ -221,6 +226,18 @@ impl<A: Arch> Sys for Real<A> {
             let steps = &Desk::<A>::here().steps;
             steps.set(steps.get().saturating_add(1))
         }
+    }
+    fn record_clear(ticks: u64) {
+        crate::trace::record_clear::<Self>(ticks)
+    }
+    fn record_fault(ticks: u64) {
+        crate::trace::record_fault::<Self>(ticks)
+    }
+    fn record_flush(ticks: u64) {
+        crate::trace::record_flush::<Self>(ticks)
+    }
+    fn record_shared_touch(outcome: carrick_wire::SharedOutcome) {
+        crate::trace::record_shared_touch::<Self>(outcome)
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
@@ -317,6 +334,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
             // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
             unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
         }
+        crate::trace::spends::<Self>(2);
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
         // SAFETY: the caller's. `park` said yes, so the thread has been saved.
@@ -334,6 +352,15 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
+    }
+    fn now_ticks() -> u64 {
+        if !crate::trace::COUNTS {
+            return 0;
+        }
+        A::now().0
+    }
+    fn record_lock(rank: u8, shared: bool, wait: u64, hold: u64) {
+        crate::trace::record_lock::<Self>(rank, shared, wait, hold)
     }
     fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(
@@ -1236,7 +1263,9 @@ impl<A: Arch> Desk<A> {
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
             trace::<Real<A>>(Event::Idle, 0, 0);
+            crate::trace::spends::<Real<A>>(3);
             A::idle();
+            crate::trace::spends::<Real<A>>(2);
             self.wake_up(at);
         }
     }

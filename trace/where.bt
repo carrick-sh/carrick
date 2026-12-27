@@ -1,0 +1,21 @@
+// where.bt SECONDS: where the CPUs of carrick's machines are. x86-64, AMD's KVM. It ends by itself.
+profile:hz:997 /comm != "swapper"/ { @ticks[comm] = count(); }
+tracepoint:kvm:kvm_exit
+{
+  // 0x60: an interrupt of the host, 0x61: an NMI. Then guest_rip is a sample of the guest.
+  if (args.exit_reason == 0x60 || args.exit_reason == 0x61) {
+    if (args.guest_rip >= 0x800000000000) { @kernel[args.guest_rip] = count(); }
+    else { @program[args.guest_rip] = count(); }
+  }
+  @left[tid] = nsecs; @why[tid] = args.exit_reason;
+}
+tracepoint:kvm:kvm_page_fault { @gpa2m[args.fault_address >> 30] = count(); }
+tracepoint:kvm:kvm_entry /@left[tid]/
+{
+  $t = nsecs - @left[tid];
+  @exits[@why[tid]] = count(); @outside_us[@why[tid]] = sum($t / 1000);
+  if (@why[tid] == 0x400) { @npf_us = hist($t / 1000); }
+  if (@why[tid] == 0x78) { @hlt_us = hist($t / 1000); }
+  delete(@left[tid]); delete(@why[tid]);
+}
+interval:s:$1 { clear(@left); clear(@why); exit(); }

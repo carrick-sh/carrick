@@ -2678,7 +2678,10 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
     ) -> Result<(), TouchError> {
-        self.with_page(at, me, va, access, |_| {})
+        let t0 = S::now_ticks();
+        let done = self.with_page(at, me, va, access, |_| {});
+        S::record_fault(S::now_ticks().saturating_sub(t0));
+        done
     }
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
     /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
@@ -2829,7 +2832,10 @@ impl<S: Sys> Space<S> {
                         },
                     );
                     match step {
-                        Ok(done) => return Ok(Some(done)),
+                        Ok(done) => {
+                            S::record_shared_touch(carrick_wire::SharedOutcome::Ok);
+                            return Ok(Some(done));
+                        }
                         Err(Shared::AChangeIsOver) => return Ok(None),
                         Err(Shared::Never(why)) => return Err(why),
                         Err(Shared::Lacks { needs, exclusive }) => {
@@ -2845,6 +2851,7 @@ impl<S: Sys> Space<S> {
                             let took = has.take(at, needs);
                             took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
                             if exclusive {
+                                S::record_shared_touch(carrick_wire::SharedOutcome::FallbackWrite);
                                 break;
                             }
                         }
@@ -3072,6 +3079,7 @@ impl<S: Sys> Space<S> {
                 Ok(frame)
             }
             Err(unused) => {
+                S::record_shared_touch(carrick_wire::SharedOutcome::LostCas);
                 if wrong!(ALostClaimKeepsItsPage) {
                     let _ = unused.into_frame();
                 } else {

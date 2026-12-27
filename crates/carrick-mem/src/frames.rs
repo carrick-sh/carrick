@@ -1071,7 +1071,9 @@ impl<S: Sys> Frames<S> {
             unsafe {
                 check_poison(S::A::window(run.first), run.bytes());
                 if !wrong!(FrameNotZeroed) {
-                    S::A::clear(run.first, Pages(run.frames()))
+                    let t0 = S::now_ticks();
+                    S::A::clear(run.first, Pages(run.frames()));
+                    S::record_clear(S::now_ticks().saturating_sub(t0));
                 }
             }
         }

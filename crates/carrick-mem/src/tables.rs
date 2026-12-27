@@ -538,7 +538,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
                 self.list = None
             }
             if !wrong!(ProtectDoesntFlush) {
-                S::A::flush(self.space.root(), range).wait()
+                let t0 = S::now_ticks();
+                S::A::flush(self.space.root(), range).wait();
+                S::record_flush(S::now_ticks().saturating_sub(t0));
             }
             self.space.layout.is_heard()
         }
