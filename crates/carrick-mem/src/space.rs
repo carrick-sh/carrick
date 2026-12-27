@@ -317,7 +317,13 @@ impl<S: Sys> Mapping<S> {
         has: &mut Supplies<S>,
     ) -> Result<Does<S>, NotYet> {
         let copies = matches!(access, Access::Write) || wrong!(AReadTakesACopy);
-        Ok(match self.what.below(before) {
+        let below = self.what.below(before);
+        has.from = match &below {
+            Below::Image(its) => Some(*its),
+            Below::Damaged(its) => Some(its.from),
+            Below::Zeros | Below::Everybodys(_) | Below::Nothing => None,
+        };
+        Ok(match below {
             Below::Zeros => Does::Fill(None),
             Below::Image(old) if copies => Does::Fill(Some(Copied::all_of(old))),
             Below::Image(its) => Does::Show(PageRef::Image(its)),
@@ -2671,14 +2677,24 @@ impl<S: Sys> Space<S> {
         }
     }
     /// After a CPU has refused this access: makes it possible, or says why it can't be.
-    pub fn resolve<H: MayWaitForever>(
+    ///
+    /// If it brought a page of an image, the host hears that more of them will be wanted soon. By then this has let go of
+    /// everything.
+    pub fn resolve(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
     ) -> Result<(), TouchError> {
-        self.with_page(at, me, va, access, |_| {})
+        let mut has = Supplies::none();
+        let done = self.with_page_and(at, me, va, access, |_| {}, &mut has);
+        let from = has.from.take();
+        has.give_back(at);
+        if let Some(from) = from {
+            S::memory().wanted_soon(at, from.start())
+        }
+        done
     }
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
     /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
@@ -3568,6 +3584,8 @@ struct Supplies<S: Sys> {
     list: Option<List<S>>,
     their_block: Option<NewBlock<S>>,
     tables: Spare<S>,
+    /// The page of an image, or of the kernel, that the touch has found below the space's own.
+    from: Option<Frame>,
     /// Whether this touch has already waited for its object's page (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
@@ -3590,6 +3608,7 @@ impl<S: Sys> Supplies<S> {
             list: None,
             their_block: None,
             tables: Spare::none(),
+            from: None,
             #[cfg(carrick_planted)]
             object_page: false,
             #[cfg(carrick_planted)]

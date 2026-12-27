@@ -11,6 +11,20 @@ carrick_wire::mistakes! {
     APieceEndsAnywhere => ["carrick-ladder a_piece_ends_with_its_image" says "the file's bytes"];
     /// A program maps more pages than its file has, and gets those of the next file.
     AFileGoesOnForEver => ["carrick-ladder a_piece_ends_with_its_image" says "page 514 of 514"];
+    /// Each use of an image's page is a trip to the host, and not only the first in its stretch.
+    EachUseAsksAgain => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once"
+        says "the second time",
+        "carrick-ladder objects::soon::whoever_shares_an_image_finds_what_was_wanted"
+        says "the last page of the same stretch"];
+    /// The bit isn't set before the host has answered, so another CPU asks for the same pages meanwhile.
+    TheBitComesAfterTheAnswer => ["carrick-ladder objects::soon::two_cpus_name_a_stretch_once"
+        says "two CPUs, and one stretch"];
+    /// The host has said that it brings nothing, and the kernel goes on with a trip for each stretch.
+    AskedInVainForEver => ["carrick-ladder objects::soon::a_host_that_brings_nothing_hears_of_it_once"
+        says "each page of a long file"];
+    /// A read goes over the end of a stretch, and the next one comes page by page.
+    ALongReadNamesItsBeginning => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once"
+        says "all of a file"];
     /// Whoever walks from object to object goes on after one of another pool, on that one's list.
     WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
         says "it went on from there"];

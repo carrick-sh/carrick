@@ -47,12 +47,21 @@ pub const START_DATA: u16 = 16;
 pub const DOORBELL_PORT: u16 = 0x10;
 /// Writing 32 bits here stops the machine. They are the [`HaltCode`](crate::HaltCode).
 pub const HALT_PORT: u16 = 0x14;
+/// Writing the number of a [`Soon`](crate::image::Soon) here, in 32 bits, says that some of its pages will be wanted soon. The
+/// host may bring them all before it comes back. It leaves EAX as it is, or writes [`NEVER_BRINGS`] there.
+///
+/// Only if [`BRINGS_IMAGES`] is set.
+pub const SOON_PORT: u16 = 0x18;
+/// The host has found out that it can't do that, so there is no use in another request.
+pub const NEVER_BRINGS: u32 = u32::MAX;
 /// How the host's interrupt arrives.
 pub const HOST_VECTOR: u8 = 0x40;
 
 /// Set in the first word of [`BootRecord::platform`](crate::BootRecord::platform) if the hypervisor
 /// says which CPUs it has parked, and will flush one of those itself. [`StealTime`] has the rest.
 pub const FLUSHES_PARKED: u64 = 1;
+/// Set in the same word if the hypervisor can bring many pages of an image at once: [`SOON_PORT`].
+pub const BRINGS_IMAGES: u64 = 1 << 1;
 
 /// KVM's record of one CPU, which the leaf puts in RAM and KVM keeps up to date.
 ///

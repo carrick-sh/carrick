@@ -13,7 +13,7 @@ use carrick_ladder::{
     native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
     packed::with_the_lines,
     programs::{self, Case, Finds, Rounds, Runs, TargetArch, Timed},
-    run::{last_words, launch, launch_case, launch_timed, status, watched},
+    run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
 use carrick_linux::{Container, Image};
@@ -885,6 +885,7 @@ fn what_a_start_costs() {
                 Count::Doorbell,
                 Count::Reply,
                 Count::FrameUnused,
+                Count::WantedSoon,
             ] {
                 assert_eq!(each(nothing), 0, "{nothing:?} for {}", line.does)
             }
@@ -909,6 +910,41 @@ fn what_a_start_costs() {
                 wrong.push(format!(
                     "`{}` costs {costs:?}, and the list says {listed:?}",
                     line.does
+                ))
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+    })
+}
+/// How many parts of an image a new machine asks for, on one CPU. The last two read the same file, once and twice: whoever comes
+/// again finds that somebody has asked.
+const FIRST_USES: [(&str, u64); 3] = [
+    ("/bin/true", 13),
+    ("cat /usr/bin/perl > /dev/null", 29),
+    (
+        "cat /usr/bin/perl > /dev/null; cat /usr/bin/perl > /dev/null; (:)",
+        0,
+    ),
+];
+/// A trip to the host for each 256 KiB of an image that anybody uses, and none for what has come already.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn what_a_first_use_asks_of_the_host() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        let mut wrong = Vec::new();
+        for (line, listed) in FIRST_USES {
+            let machine = machine(1);
+            let shell = run_with(&debian, &["sh", "-c", line], &[the_plainest()]);
+            let output = does(&machine, shell);
+            assert_eq!(status(output.end), RecordStatus::Exited(0), "{line}");
+            let counts = stop(machine);
+            let wanted = counts.kernel[Count::WantedSoon as usize];
+            // Beside them, there is a trip for each doorbell, and one to stop.
+            assert_eq!(counts.exits, counts.doorbells + wanted + 1, "{line}");
+            if wanted != if_it_brings(listed) {
+                wrong.push(format!(
+                    "`{line}` asks {wanted} times, and the list says {listed}"
                 ))
             }
         }

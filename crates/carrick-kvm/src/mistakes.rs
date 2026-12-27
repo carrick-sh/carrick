@@ -14,6 +14,18 @@ carrick_wire::mistakes! {
     /// An image was cut short, and the embedder hears only that some address is bad.
     NobodySaysWhatIsGone => ["carrick-kvm an_image_that_was_cut_short_breaks_only_its_machine"
         says "nobody says why"] only_on "x86_64";
+    /// KVM can bring many pages at once, and the kernel doesn't hear of it. So each costs a trip.
+    NobodyIsToldThatItBrings => ["carrick-kvm the_kernel_hears_whether_kvm_brings_images"
+        says "what the kernel hears of this host"] only_on "x86_64";
+    /// Half of what the kernel wanted comes one page after the other, and nobody ever asks for that again.
+    OnlyHalfOfItComes => ["carrick-kvm cpu::tests::a_wanted_stretch_comes_whole_and_alone"
+        says "the pages of the stretch"] only_on "x86_64";
+    /// KVM can't bring any pages, and the kernel makes a trip for each stretch all the same.
+    ANoIsALater => ["carrick-kvm a_kvm_that_never_brings_images_says_so"
+        says "the kernel asks again and again"] only_on "x86_64";
+    /// An image is cut short, or the kernel names a wrong place, and nobody hears of it.
+    AnyErrorIsALater => ["carrick-kvm a_request_that_goes_wrong_ends_the_machine"
+        says "nobody hears of it"] only_on "x86_64";
     /// `sched_yield` alone, as it was. The thread waits for its turn on the CPU that refuses (#4436).
     OnlyYields => ["carrick-kvm leave::tests::a_thread_leaves_the_cpu_that_refuses"
         says "still on the CPU that refuses"] only_on "x86_64";

@@ -9,8 +9,8 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
-use carrick_wire::index;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
+use carrick_wire::{image::Soon, index};
 
 pub const PAGE: usize = 4096;
 const _: () = carrick_wire::check(
@@ -144,6 +144,15 @@ pub unsafe trait Arch: Sized + 'static {
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
 
+    /// Some pages of this stretch of an image will be wanted soon. A machine that takes long for each page that it brings, and less
+    /// for many at once, may bring them now. It needn't: whoever uses a page gets it in any case.
+    ///
+    /// The host does that on this CPU, so nobody calls it who has a lock. Only `carrick-mem` calls it, at most once for each
+    /// stretch.
+    fn wanted_soon(_: Soon) -> Hears {
+        Hears::Nothing
+    }
+
     fn cpu() -> &'static CpuHead;
     fn now() -> Ticks;
     /// Sets this CPU's only alarm, or none. If the last one has just rung, this one may be lost with it: set it
@@ -156,6 +165,16 @@ pub unsafe trait Arch: Sized + 'static {
     fn wake(cpu: CpuId);
     fn doorbell();
     fn halt(code: HaltCode) -> !;
+}
+
+/// Whether there is any use in [`Arch::wanted_soon`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hears {
+    /// The host has heard it. What it did, it doesn't say.
+    ThisOne,
+    /// This machine brings each page by itself, always. So nobody needs to ask again.
+    Nothing,
 }
 
 /// Why user mode stopped.
