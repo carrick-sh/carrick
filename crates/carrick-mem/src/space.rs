@@ -2739,7 +2739,12 @@ impl<S: Sys> Space<S> {
         access: Access,
     ) -> Result<(), TouchError> {
         let mut has = Supplies::none();
-        let done = self.with_page_and(at, me, va, access, |_| {}, &mut has);
+        let want = PageWant {
+            va,
+            access,
+            on_kill: OnKill::End,
+        };
+        let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
         has.give_back(at);
         if let Some(from) = from {
