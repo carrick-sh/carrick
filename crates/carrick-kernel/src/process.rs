@@ -206,9 +206,8 @@ impl<S: Sys> Process<S> {
             };
             let was_killed =
                 || matches!(members.phase, Phase::Ending(end) if end.how != How::Exited);
-            let stays = wrong!(ALeavingThreadStays)
-                || wrong!(AKilledThreadStays) && was_killed() && only_one_is_left();
-            (its, goes, stays)
+            let one_stays = wrong!(AKilledThreadStays) && was_killed() && only_one_is_left();
+            (its, goes, wrong!(ALeavingThreadStays) || one_stays)
         });
         if stays && matches!(goes, Goes::Others) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]

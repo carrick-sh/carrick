@@ -118,6 +118,11 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
+        test: "carrick-ladder another_container_ends_and_leaves_nothing",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
         test: "carrick-ladder nothing_is_left_after_two_thousand_children",
         why: COUNTS,
         says: NOBODY_COUNTS,

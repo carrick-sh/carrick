@@ -590,6 +590,8 @@ fn reads_to_the_end() {
 /// For `waits`.
 extern "C" fn reads_its_input(_: u64) {
     reads_to_the_end();
+    // Nobody in this process sleeps there. In one of `sleeps` somebody does, at the same address, and mustn't hear of this.
+    must(call(FUTEX, [&raw const WOKEN as u64, WAKE | PRIVATE, 1]));
     exit(CODE)
 }
 /// For `sleeps`: whoever sleeps at [`WOKEN`] sleeps until its word is 1.
