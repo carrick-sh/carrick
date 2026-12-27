@@ -12,6 +12,10 @@
 //!
 //! - `wait4_threads` asks each question once.
 //! - `wait4_threads crowd` lets six threads wait for many children that end at once.
+//! - `wait4_threads whose` asks which thread's child one is, when `__WNOTHREAD` wants to know: also once its thread has gone, and for an
+//!   orphan. And it asks in which order a wait finds the children of several threads.
+//!   If their process ends, its threads go in any order, and so do the children come to another process. Nobody asks about that here.
+//! - `wait4_threads sibling` asks the same about a sibling that a child has made with CLONE_PARENT.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -395,6 +399,427 @@ fn crowd() {
     say(b"  then there is none ", call(WAIT4, [ANY]));
 }
 
+/// What one of four threads does for whoever asks. That is the process's second thread, and these are its first one, its third, its fourth
+/// and its fifth.
+#[derive(Clone, Copy)]
+enum Does {
+    /// It makes a child, which ends at once.
+    Child = 1,
+    /// It makes a child, which ends once somebody writes into the pipe at [`GO`].
+    LongChild,
+    /// Its child makes a sibling with CLONE_PARENT, and ends.
+    Sibling,
+    /// Its child makes a child, and ends.
+    Orphan,
+    /// Whether it sees this child with `__WNOTHREAD`, which stays.
+    Sees,
+    /// It waits for any with `__WNOTHREAD`.
+    Waits,
+    /// It waits for any.
+    WaitsForAll,
+    Leaves,
+}
+struct Asked {
+    /// 0 if there is nothing to do.
+    does: AtomicU64,
+    with: AtomicU64,
+    answer: AtomicI64,
+}
+static ASKED: [Asked; 4] = [const {
+    Asked {
+        does: AtomicU64::new(0),
+        with: AtomicU64::new(0),
+        answer: AtomicI64::new(0),
+    }
+}; 4];
+/// The reading end of a pipe.
+static GO: AtomicU64 = AtomicU64::new(0);
+const CLONE_PARENT: u64 = 0x8000;
+
+fn makes(does: impl FnOnce()) -> u64 {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(7)
+    }
+    child
+}
+/// The child makes another process, and ends. This says who that is. The child itself has been waited for.
+fn makes_through_a_child(flags: u64) -> u64 {
+    let (hears, says) = Pipe::ends();
+    let child = makes(|| {
+        let another = must(call(CLONE, [flags]));
+        if another != 0 {
+            says.give(another as i64);
+        }
+    });
+    let another = hears.take() as u64;
+    must(call(WAIT4, [child, 0, 0]));
+    hears.close();
+    says.close();
+    another
+}
+extern "C" fn serves(which: u64) {
+    let asked = &ASKED[which as usize];
+    loop {
+        until(|| asked.does.load(Ordering::SeqCst) != 0);
+        let with = asked.with.load(Ordering::SeqCst);
+        let is = |does: Does| asked.does.load(Ordering::SeqCst) == does as u64;
+        let answer = if is(Does::Child) {
+            makes(|| ()) as i64
+        } else if is(Does::LongChild) {
+            makes(|| {
+                Reader(GO.load(Ordering::SeqCst)).take();
+            }) as i64
+        } else if is(Does::Sibling) {
+            makes_through_a_child(CLONE_PARENT | SIGCHLD) as i64
+        } else if is(Does::Orphan) {
+            makes_through_a_child(SIGCHLD) as i64
+        } else if is(Does::Sees) {
+            sees(with)
+        } else if is(Does::Waits) {
+            ABOUT_TO_WAIT.fetch_add(1, Ordering::SeqCst);
+            call(WAIT4, [ANY, 0, WNOTHREAD])
+        } else if is(Does::WaitsForAll) {
+            call(WAIT4, [ANY, 0, 0])
+        } else {
+            return;
+        };
+        asked.answer.store(answer, Ordering::SeqCst);
+        asked.does.store(0, Ordering::SeqCst);
+    }
+}
+fn begin(which: usize, does: Does, with: u64) {
+    ASKED[which].with.store(with, Ordering::SeqCst);
+    ASKED[which].does.store(does as u64, Ordering::SeqCst);
+}
+fn is_done(which: usize) -> bool {
+    ASKED[which].does.load(Ordering::SeqCst) == 0
+}
+fn ask(which: usize, does: Does) -> u64 {
+    begin(which, does, 0);
+    answer(which) as u64
+}
+fn answer(which: usize) -> i64 {
+    until(|| is_done(which));
+    ASKED[which].answer.load(Ordering::SeqCst)
+}
+/// It ends, and there is nothing left of it that anybody could still find.
+fn leaves(which: usize, number: u64) {
+    begin(which, Does::Leaves, 0);
+    has_left(number);
+}
+const NAMES: [&[u8]; 4] = [
+    b"    the first thread ",
+    b"    the third ",
+    b"    the fourth ",
+    b"    the fifth ",
+];
+/// What these threads hear of this child, which has ended, and the one that asks. It's the second thread.
+fn who_sees<const N: usize>(words: &[u8], child: u64, threads: [usize; N]) {
+    title(words);
+    has_ended(child);
+    for which in threads {
+        begin(which, Does::Sees, child);
+        say(NAMES[which], answer(which));
+    }
+    say(b"    the second, which asks ", sees(child));
+}
+/// Whether this thread sees this child with `__WNOTHREAD`, which stays.
+fn sees(child: u64) -> i64 {
+    let mut info = Info::EMPTY;
+    let how = WEXITED | WNOWAIT | WNOHANG | WNOTHREAD;
+    call(WAITID, [P_PID, child, &raw mut info as u64, how])
+}
+/// `asks` runs in a thread of its own in a new process, beside these four. It gets their numbers.
+fn beside_four(asks: extern "C" fn(u64)) {
+    let process = fork();
+    if process == 0 {
+        // The thread that asks waits until all are there.
+        Thread::new(asks, 0);
+        for which in 1..4 {
+            let thread = Thread::new(serves, which);
+            NUMBERS[which as usize].store(thread.id, Ordering::SeqCst);
+        }
+        NUMBERS[0].store(must(call(GETPID, [])), Ordering::SeqCst);
+        serves(0);
+        leave(0)
+    }
+    ended(process, 0)
+}
+static NUMBERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+fn numbers() -> [u64; 4] {
+    until(|| NUMBERS[0].load(Ordering::SeqCst) != 0);
+    NUMBERS.each_ref().map(|one| one.load(Ordering::SeqCst))
+}
+
+extern "C" fn asks_who_gets_it(_: u64) {
+    let numbers = numbers();
+    let child = ask(2, Does::Child);
+    who_sees(b"  the fourth thread's child", child, [0, 1, 2, 3]);
+    let another = ask(3, Does::Child);
+    leaves(2, numbers[2]);
+    who_sees(b"  the fourth one has gone", child, [0, 1, 3]);
+    who_sees(b"  and the fifth one's child", another, [0, 1, 3]);
+    let its_own = ask(0, Does::Child);
+    has_ended(its_own);
+    // Its first thread stays there until the process ends, though it runs no more.
+    begin(0, Does::Leaves, 0);
+    a_moment();
+    // It has gone once somebody else has its child.
+    until(|| {
+        let mut others = [1, 3].into_iter().filter(|&which| {
+            begin(which, Does::Sees, its_own);
+            answer(which) == 0
+        });
+        sees(its_own) == 0 || others.next().is_some()
+    });
+    who_sees(
+        b"  the first one has gone too, and this was its own",
+        its_own,
+        [1, 3],
+    );
+    who_sees(b"  this it had from the fourth one", child, [1, 3]);
+    exit(0)
+}
+extern "C" fn asks_about_a_sibling(_: u64) {
+    // Before the pipe: nobody would hear of a child that can't write.
+    title(b"five threads, and who sees a sibling with __WNOTHREAD");
+    numbers();
+    let sibling = ask(2, Does::Sibling);
+    who_sees(
+        b"  the fourth thread's child has made a sibling",
+        sibling,
+        [0, 1, 2, 3],
+    );
+    exit(0)
+}
+extern "C" fn asks_about_an_orphan(_: u64) {
+    const PR_SET_CHILD_SUBREAPER: u64 = 36;
+    let numbers = numbers();
+    must(call(PRCTL, [PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0]));
+    let orphan = ask(2, Does::Orphan);
+    who_sees(
+        b"  the fourth thread's child has left an orphan",
+        orphan,
+        [0, 1, 2, 3],
+    );
+    leaves(2, numbers[2]);
+    who_sees(b"  the fourth one has gone", orphan, [0, 1, 3]);
+    exit(0)
+}
+/// A place in the list of these.
+fn place(of: i64, among: &[u64]) -> i64 {
+    let at = among.iter().position(|&child| child as i64 == of);
+    at.map_or(of, |at| at as i64 + 1)
+}
+extern "C" fn asks_in_which_order(_: u64) {
+    let numbers = numbers();
+    let made_by = |threads: [usize; 5]| {
+        threads.map(|which| {
+            let child = ask(which, Does::Child);
+            has_ended(child);
+            child
+        })
+    };
+    title(b"  children of the fourth thread, the first, the fourth, the third, the first");
+    title(b"  the first one waits for any of them");
+    let all = made_by([2, 0, 2, 1, 0]);
+    for _ in all {
+        say(
+            b"    it gets number ",
+            place(ask(0, Does::WaitsForAll) as i64, &all),
+        );
+    }
+    title(b"  the fourth one waits for any of them");
+    let all = made_by([2, 0, 2, 1, 0]);
+    for _ in all {
+        say(
+            b"    it gets number ",
+            place(ask(2, Does::WaitsForAll) as i64, &all),
+        );
+    }
+    title(b"  the fourth one goes, and the first one waits for its own");
+    let all = made_by([2, 0, 2, 1, 0]);
+    leaves(2, numbers[2]);
+    for _ in 0..4 {
+        say(
+            b"    it gets number ",
+            place(ask(0, Does::Waits) as i64, &all),
+        );
+    }
+    say(b"    then ", ask(0, Does::Waits) as i64);
+    exit(0)
+}
+extern "C" fn asks_in_which_order_later(_: u64) {
+    let numbers = numbers();
+    let made_by = |which: usize| {
+        let child = ask(which, Does::Child);
+        has_ended(child);
+        child
+    };
+    let own = || {
+        let child = makes(|| ());
+        has_ended(child);
+        child
+    };
+    title(
+        b"  children of the fifth, the fourth, the third, the first, the second. The fourth waits",
+    );
+    let all = [made_by(3), made_by(2), made_by(1), made_by(0), own()];
+    for _ in all {
+        say(
+            b"    it gets number ",
+            place(ask(2, Does::WaitsForAll) as i64, &all),
+        );
+    }
+    title(b"  children of the third and the first. The third goes. The first makes one more, and waits");
+    let all = [made_by(1), made_by(0)];
+    leaves(1, numbers[1]);
+    let all = [all[0], all[1], made_by(0)];
+    for _ in all {
+        say(
+            b"    it gets number ",
+            place(ask(0, Does::Waits) as i64, &all),
+        );
+    }
+    title(b"  children of the fifth, the first and the second. The first two go, and the second waits");
+    let all = [made_by(3), made_by(0), own()];
+    leaves(3, numbers[3]);
+    begin(0, Does::Leaves, 0);
+    until(|| sees(all[1]) == 0);
+    for _ in all {
+        say(
+            b"    it gets number ",
+            place(call(WAIT4, [ANY, 0, WNOTHREAD]), &all),
+        );
+    }
+    title(b"  the first one has gone. The child of the fourth thread leaves an orphan");
+    const PR_SET_CHILD_SUBREAPER: u64 = 36;
+    must(call(PRCTL, [PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0]));
+    let orphan = ask(2, Does::Orphan);
+    has_ended(orphan);
+    begin(2, Does::Sees, orphan);
+    say(b"    the fourth ", answer(2));
+    say(b"    the second, which asks ", sees(orphan));
+    exit(0)
+}
+/// Whether this thread has an answer already. If not, it gets half a second.
+fn has_heard(which: usize) -> bool {
+    let end = time_by(MONOTONIC) + 500_000_000;
+    until(|| is_done(which) || time_by(MONOTONIC) > end);
+    is_done(which)
+}
+extern "C" fn asks_a_sleeper(_: u64) {
+    let numbers = numbers();
+    let (hears, says) = Pipe::ends();
+    GO.store(hears.0, Ordering::SeqCst);
+    let sleeps = |which| {
+        ABOUT_TO_WAIT.store(0, Ordering::SeqCst);
+        begin(which, Does::Waits, 0);
+        until(|| ABOUT_TO_WAIT.load(Ordering::SeqCst) == 1);
+        a_moment();
+    };
+    title(b"  the third one sleeps, and the first one takes its last child");
+    let child = ask(1, Does::LongChild);
+    sleeps(1);
+    begin(0, Does::WaitsForAll, 0);
+    a_moment();
+    says.give(1);
+    // Whoever is first gets it, and both may be.
+    let (first, second) = (answer(0), answer(1));
+    let got = |answer| i64::from(answer == child as i64);
+    say(b"    have got it ", got(first) + got(second));
+    say(
+        b"    heard that there is none ",
+        [first, second].iter().filter(|&&it| it == ECHILD).count() as i64,
+    );
+
+    title(b"  the third one sleeps, and another one's child ends");
+    let child = ask(1, Does::LongChild);
+    sleeps(1);
+    let another = ask(3, Does::Child);
+    has_ended(another);
+    say(b"    it has heard of that ", has_heard(1).into());
+    says.give(1);
+    say(b"    it gets its own ", is(answer(1), child));
+    say(
+        b"    the fifth one gets the other ",
+        is(ask(3, Does::Waits) as i64, another),
+    );
+
+    title(b"  the first one sleeps, and the fourth one goes, whose child has ended");
+    let child = ask(0, Does::LongChild);
+    let another = ask(2, Does::Child);
+    has_ended(another);
+    sleeps(0);
+    leaves(2, numbers[2]);
+    says.give(1);
+    has_ended(child);
+    let all = [child, another];
+    // Which one comes first is no question here: Linux lets it sleep until its own ends, and somebody else may tell it at once.
+    let got = [answer(0), ask(0, Does::Waits) as i64];
+    let mut places = got.map(|child| place(child, &all));
+    places.sort_unstable();
+    say(b"    it gets ", places[0]);
+    say(b"    and ", places[1]);
+    say(b"    and then ", ask(0, Does::Waits) as i64);
+
+    title(b"  the first one sleeps, and the fifth one goes, whose child ends after that");
+    let child = ask(3, Does::LongChild);
+    let own = ask(0, Does::LongChild);
+    sleeps(0);
+    leaves(3, numbers[3]);
+    // One of them hears this, and the other one stays. Whoever it is, the first thread hears of its end.
+    says.give(1);
+    let got = answer(0);
+    say(
+        b"    it gets one of the two ",
+        (got == child as i64 || got == own as i64).into(),
+    );
+    says.give(1);
+    let rest = child as i64 + own as i64 - got;
+    say(
+        b"    and then the other ",
+        is(ask(0, Does::Waits) as i64, rest as u64),
+    );
+    exit(0)
+}
+extern "C" fn becomes_another(path: u64) {
+    let numbers = numbers();
+    for which in 0..4 {
+        let child = ask(which, Does::Child);
+        has_ended(child);
+    }
+    let _ = numbers;
+    let arguments = [PATH.load(Ordering::SeqCst), c"counts".as_ptr() as u64, 0u64];
+    call(EXECVE, [arguments[0], arguments.as_ptr() as u64, path]);
+    exit(1)
+}
+static PATH: AtomicU64 = AtomicU64::new(0);
+fn counts() {
+    let mine = (0..9).take_while(|_| call(WAIT4, [ANY, 0, WNOTHREAD]) > 0);
+    say(
+        b"  the new program has with __WNOTHREAD ",
+        mine.count() as i64,
+    );
+}
+fn whose(start: &Start) {
+    title(b"five threads, and who sees a child with __WNOTHREAD");
+    beside_four(asks_who_gets_it);
+    beside_four(asks_about_an_orphan);
+    title(b"in which order");
+    beside_four(asks_in_which_order);
+    beside_four(asks_in_which_order_later);
+    title(b"who sleeps with __WNOTHREAD");
+    beside_four(asks_a_sleeper);
+    title(
+        b"each of the others has a child, and the second one, which has none, runs another program",
+    );
+    PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
+    beside_four(becomes_another);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -403,6 +828,9 @@ fn main(start: Start) {
             meanwhile();
         }
         b"crowd" => crowd(),
+        b"whose" => whose(&start),
+        b"sibling" => beside_four(asks_about_a_sibling),
+        b"counts" => counts(),
         _ => no_such_part(),
     }
 }
