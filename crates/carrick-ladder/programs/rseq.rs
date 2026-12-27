@@ -30,9 +30,11 @@
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 mod shared;
+mod shared_futex;
 mod shared_rseq;
 mod shared_signals;
 use shared::*;
+use shared_futex::*;
 use shared_rseq::*;
 use shared_signals::*;
 
@@ -794,7 +796,7 @@ impl Wrong {
     fn is_unheard(self, by: By) -> bool {
         match self {
             Wrong::RecordGone | Wrong::RecordReadOnly => true,
-            // The handler for the signal that made the kernel look runs, and then the program ends.
+            // If a signal makes the kernel look, the handler for SIGSEGV runs in both, and then the program ends.
             Wrong::SequenceNowhere | Wrong::SequenceInTheKernel => by == By::ALostCpu,
             _ => false,
         }
@@ -1053,10 +1055,9 @@ fn last_words(cpus: [u32; 2], by: By) {
             continue;
         }
         if is_unreadable {
-            as_seven(b"    so many handlers have run ", count as u32, 1, 1);
-            let first = left.heard[0][0].load(Ordering::SeqCst) as u32;
-            let [usr1, segv] = [SIGUSR1, SIGSEGV].map(|signal| signal as u32);
-            as_seven(b"      the first one for signal ", first, usr1, segv);
+            say(b"    so many handlers have run ", count as i64);
+            let first = left.heard[0][0].load(Ordering::SeqCst);
+            say(b"      the first one for signal ", first);
             continue;
         }
         for [signal, code, _, waits, is_kept] in &left.heard[..count.min(8)] {
@@ -1127,6 +1128,10 @@ const WRONG_ONES: &[(&[u8], Wrong)] = &[
 
 /// What a child has that `clone` has made.
 extern "C" fn has_what(other_cpu: u64) {
+    // Only a parent that sleeps leaves the record alone.
+    if IS_THERE.load(Ordering::SeqCst) == 1 {
+        until(|| sleep_at(&raw const IS_THERE as u64, 0) == 1)
+    }
     say(b"  it goes from the child ", AREA.unregisters());
     goes_to(0, other_cpu as u32);
     AREA.say(
@@ -1140,15 +1145,25 @@ extern "C" fn has_what(other_cpu: u64) {
     AREA.say(b"    and that says", other_cpu as u32);
     exit(0)
 }
+/// 1 while a child is there whose parent has to sleep by itself. The kernel writes the 0, and wakes whoever sleeps there: clone(2),
+/// CLONE_CHILD_CLEARTID.
+static IS_THERE: AtomicU32 = AtomicU32::new(0);
 fn a_child_of(flags: u64, cpus: [u32; 2]) {
+    const WAIT: u64 = 0;
     goes_to(0, cpus[0]);
     must(AREA.registers());
+    let sleeps_by_itself = flags & CLONE_VFORK == 0;
+    IS_THERE.store(sleeps_by_itself.into(), Ordering::SeqCst);
+    let place = &raw const IS_THERE as u64;
     let child = must(clone_does(
-        flags | SIGCHLD,
-        [0; 3],
+        flags | SIGCHLD | CLONE_CHILD_CLEARTID,
+        [0, place, 0],
         has_what,
         cpus[1].into(),
     ));
+    while IS_THERE.load(Ordering::SeqCst) == 1 {
+        call(FUTEX, [place, WAIT, 1]);
+    }
     ended(child, 0);
     title(b"  the child has ended");
     say(b"  the parent still has it ", AREA.registers());

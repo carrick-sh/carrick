@@ -119,7 +119,10 @@ extern "C" fn works(which: u64) {
             added += 1;
             // It asks for the time only now and then: whoever loses its CPU in a call isn't sent back.
             if added % 1024 == 0 && time_by(MONOTONIC) > end {
-                stop(b"  after a minute a thread has been sent back only so often ", back.into())
+                stop(
+                    b"  after a minute a thread has been sent back only so often ",
+                    back.into(),
+                )
             }
             continue;
         }
