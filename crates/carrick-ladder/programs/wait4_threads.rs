@@ -289,6 +289,8 @@ fn an_orphan_comes_with_it() {
             told.take();
             exit(1)
         }
+        // Before it listens, or it would never hear that nobody is left who could tell.
+        says.close();
         let orphan = hears.take() as u64;
         let waiters = wait_here::<3>(ANY, 0);
         go.give(1);

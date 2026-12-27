@@ -788,7 +788,6 @@ impl<S: Sys> Signals<S> {
         let so_many = self.sent_to_many.0.checked_add(1);
         self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals")
     }
-    /// All threads that there are now.
     /// The oldest thread there is, but for this one.
     fn oldest_but(&self, nth: Nth) -> Option<Nth> {
         match self.each.starting_at(&Nth::FIRST)? {
@@ -796,6 +795,7 @@ impl<S: Sys> Signals<S> {
             _ => (self.each.starting_at(&nth.after()?)).map(|(&next, _)| next),
         }
     }
+    /// All threads that there are now.
     fn everybody(&self) -> Ahead {
         Ahead {
             next: Nth::FIRST,
