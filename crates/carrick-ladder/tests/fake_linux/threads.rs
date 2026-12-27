@@ -1032,12 +1032,14 @@ fn a_signal_goes_to_its_thread() {
     let handler1 = all.handler_marks(HANDLED, 1);
     let handler2 = all.handler_marks(HANDLED + 8, 2);
 
-    // Thread 2: unblocks SIGUSR1 (inherited blocked), sleeps in pause waiting for SIGUSR2 directed to it.
+    // Thread 2: unblocks SIGUSR1 (inherited blocked), and sleeps in pause until SIGUSR2 comes for it. It stays until thread 1 has sent
+    // both, so whichever signal wakes it, thread 1 gets as far as its comparison.
     let second_takes = TAKES + 16;
     let second = all.here();
     all.0.push(Step::Store(second_takes.into(), bit(usr1)));
     all.does(let_through(second_takes));
     all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.comes_to(SECOND);
     all.leaves();
 
     let begins = all.here();
@@ -1053,11 +1055,10 @@ fn a_signal_goes_to_its_thread() {
     all.comes_to(FIRST);
     // Direct SIGUSR1 to Thread 1 (TID 1): Thread 2 unblocks SIGUSR1, so if it went to for_process Thread 2 would steal it!
     all.does([TGKILL, with_a_third(1, usr1.get().into()), 1]);
-    all.does([SCHED_YIELD, 0, 0]);
-    all.finds_at(HANDLED, 0);
     // Direct SIGUSR2 to Thread 2 (TID 2): Thread 2 wakes from pause and handles SIGUSR2.
     all.does([TGKILL, with_a_third(1, usr2.get().into()), 2]);
-    all.comes_to(SECOND);
+    all.comes_to(THIRD);
+    all.finds_at(HANDLED, 0);
     all.finds_at(HANDLED + 8, 2);
     // SIGUSR1 is still pending for Thread 1 alone; unblocking it runs handler1.
     all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
@@ -1069,7 +1070,7 @@ fn a_signal_goes_to_its_thread() {
 
     alone("threads::a_signal_goes_to_its_thread", || {
         let mut one = OneByOne::on(linux_with(2));
-        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND, THIRD]);
         assert_eq!(end, EXITED, "each thread took its own signal");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)
@@ -1394,4 +1395,79 @@ fn a_signal_to_a_second_thread_ends_its_process() {
             stop(one.host);
         },
     )
+}
+
+/// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
+/// `clone` has answered, and none of the signals goes to whoever sent it.
+#[test]
+fn a_signal_finds_a_new_and_busy_thread() {
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(HANDLED, 1);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    for _ in 0..5 {
+        all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
+    }
+    // The new thread is still at its place, so nobody has run the handler yet.
+    all.finds_at(HANDLED, 0);
+    all.joins(2, NUMBER);
+    all.ends();
+    alone("threads::a_signal_finds_a_new_and_busy_thread", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+        assert_eq!(end, EXITED, "the new thread took the signal, and no other");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// A thread sleeps in a `read` of the host's input, and a sibling sends it a signal with a handler. The read answers EINTR. What comes later
+/// is for the next one.
+#[test]
+fn a_sibling_cuts_a_read_of_the_input_short() {
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let second = all.here();
+    all.moves(READ, [0, 100], OWN, Errno::EINTR.into());
+    all.finds_at(HANDLED, 1);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.moves(READ, [0, 1], OWN, super::bytes(1));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.comes_to(FIRST);
+    all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
+    all.joins(2, NUMBER);
+    all.comes_to(SECOND);
+    all.moves(READ, [0, 100], OWN, super::bytes(4));
+    all.ends();
+    alone("threads::a_sibling_cuts_a_read_of_the_input_short", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
+        let first = slow.keep_the_recv(&mut host);
+        host.brings(first, b"1");
+        let recv = slow.keep_the_recv(&mut host);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(at, [SECOND], "the signal has cut the sibling's read short");
+        host.brings(recv, b"late");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "the next read has what came late");
+        stop(host)
+    })
 }

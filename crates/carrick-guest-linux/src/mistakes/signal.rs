@@ -104,7 +104,10 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on",
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "exiting thread passed the signal to its sibling"];
     /// A thread-directed signal goes to the process queue instead of its target thread, so a sibling can steal it.
-    ASignalGoesWithTheWrongThread => ["carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal"];
+    ASignalGoesWithTheWrongThread => [
+        "carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal",
+        "carrick-ladder threads::a_signal_finds_a_new_and_busy_thread" says "the new thread took the signal, and no other",
+        "carrick-ladder threads::a_sibling_cuts_a_read_of_the_input_short" says "the signal has cut the sibling's read short"];
     /// Unblocking a signal forgets to check what waits for the process.
     AMaskForgetsWhatWaits => [
         "carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal",
