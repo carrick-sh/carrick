@@ -222,7 +222,10 @@ fn a_number_is_one_case_or_none() {
         let cases = (0..100).filter_map(|n| Some(format!("{n} {:?}", numbered(n)?)));
         cases.collect()
     }
-    assert_eq!(cases(Verb::numbered), ["1 Launch", "2 Kill", "3 Stop"]);
+    assert_eq!(
+        cases(Verb::numbered),
+        ["1 Launch", "2 Kill", "3 Stop", "4 WallClock"]
+    );
     assert_eq!(
         cases(How::numbered),
         ["1 Exited", "2 Faulted", "3 Killed", "4 OutOfMemory"]

@@ -116,6 +116,8 @@ fn ends_all(at: At, signal: u64) -> (Family, Begin) {
 }
 fn all_at(cpus: u32, places: &[At]) {
     let mut one = OneByOne::on(linux_with(cpus));
+    // Nobody's slice ends, or the new thread could take the CPU before the signal is there.
+    one.host.stop_the_clock();
     for &at in places {
         let mut goes = |(all, begins): (Family, Begin), what| {
             let (end, _) = one.goes_through(&all, begins, at.places());
