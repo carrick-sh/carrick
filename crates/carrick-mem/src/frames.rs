@@ -157,7 +157,8 @@ impl<S: Sys> Memory<S> {
     /// in use, a free one that somebody wrote to, or a thread that has nearly filled its stack. It reads the
     /// frame table and every link, and no other free memory.
     ///
-    /// What still waits for a drain point counts as lost, so every drain list has to be empty.
+    /// What still waits for a drain point counts as lost, so every drain list has to be empty,
+    /// and every CPU's [`Pocket`] must be empty (an idle CPU empties both before it sleeps).
     ///
     /// # Safety
     /// Every other CPU is idle until this returns, or waits for this one. A stack that somebody is just making
@@ -904,7 +905,8 @@ impl<S: Sys> Frames<S> {
     pub fn all(&self) -> Pages {
         Pages(self.table.len())
     }
-    /// So many nobody has now.
+    /// So many nobody has now. Frames resting in a CPU's [`Pocket`] count as out; empty every
+    /// pocket first for an exact free count.
     pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
         let out = self.free.with(at, |free, _| index(free.out));
         Pages(self.table.len() - out)
@@ -1495,6 +1497,9 @@ impl<S: Sys> Frames<S> {
     /// Every frame is free or out, and the table and the lists agree on which are free.
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         self.free.with(at, |free, _| {
+            if !free.pockets.is_empty() {
+                return Err("PAGE: a CPU is idle with pages in its pocket");
+            }
             let Table { runs, spare, out } = self.look_through(free.untouched)?;
             for (n, (list, runs)) in (0..).zip(free.runs.iter().zip(runs)) {
                 let listed = list.walk(|run| {

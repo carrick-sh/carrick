@@ -155,8 +155,8 @@ pub(crate) fn audit<S: Sys>(
         Err(Finding("STACK: a CPU's own stack is nearly full"))
     })?;
     idle.report.clear();
-    // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list, and none makes
-    // a stack now.
+    // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list
+    // or in its pocket, and none makes a stack now.
     unsafe { S::memory().check(&mut idle.at()) }.map_err(|what| {
         if what == Stacks::<S>::TOO_DEEP {
             let deepest = S::memory().stacks.deepest(&mut idle.at());

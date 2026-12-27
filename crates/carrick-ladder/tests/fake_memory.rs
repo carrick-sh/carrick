@@ -6193,3 +6193,71 @@ fn own_pocket_stays_on_multi_page_request() {
         })
     })
 }
+
+/// With pockets enabled (32 frames), frames resting in a pocket count as out in `Frames::free`,
+/// and after 1,000 and 2,000 rounds of taking/mapping/dropping pages followed by emptying pockets,
+/// exact free counts match between 1,000 and 2,000 rounds and nothing is left behind.
+#[test]
+fn pocket_rounds_leave_nothing_behind() {
+    alone("pocket_rounds_leave_nothing_behind", || {
+        once(16 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let all = frames.all();
+            OneEach::set_pocket_limit(Pages(32));
+
+            // While frames rest in the pocket, `Frames::free` counts them as out.
+            let one = frames.take(&mut cx.at).expect("refills pocket of 32");
+            let while_held = frames.free(&mut cx.at.lend());
+            assert!(
+                while_held.0 < all.0 - 1,
+                "expected pocket frames to count as out: free={while_held:?}, all={all:?}"
+            );
+            assert!(
+                frames.empty_pocket(&mut cx.at),
+                "pocket should hold unused frames after first take"
+            );
+            assert_eq!(
+                frames.free(&mut cx.at.lend()).0,
+                all.0 - 1,
+                "emptying the pocket must return every unused frame immediately"
+            );
+            drop(one);
+            cx.drain();
+            assert_eq!(frames.free(&mut cx.at.lend()), all);
+            nothing_is_out(cx, "pocket fill and empty");
+
+            let run_rounds = |cx: &mut Cx, rounds: usize| {
+                for _ in 0..rounds {
+                    let frame = frames.take(&mut cx.at).expect("frame via pocket");
+                    let space = Active::own(cx);
+                    let target = pages(0, 1);
+                    map(cx, &space, Some(target.start), 1, WRITE).expect("mapped");
+                    space
+                        .resolve(&mut cx.at, &cx.me, target.start, Access::Write)
+                        .expect("fault via pocket");
+                    drop((space, frame));
+                    cx.drain();
+                    cx.round_done();
+                }
+            };
+
+            run_rounds(cx, 1_000);
+            frames.empty_pocket(&mut cx.at);
+            cx.drain();
+            let after_1000 = frames.free(&mut cx.at.lend());
+            nothing_is_out(cx, "1,000 rounds with pocket");
+
+            run_rounds(cx, 1_000);
+            frames.empty_pocket(&mut cx.at);
+            cx.drain();
+            let after_2000 = frames.free(&mut cx.at.lend());
+            assert_eq!(
+                after_2000, after_1000,
+                "free count after 2,000 rounds must match 1,000 rounds"
+            );
+            nothing_is_out(cx, "2,000 rounds with pocket");
+
+            OneEach::set_pocket_limit(Pages(0));
+        })
+    })
+}
