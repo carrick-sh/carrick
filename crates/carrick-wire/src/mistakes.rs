@@ -123,6 +123,10 @@ crate::mistakes! {
     ASettingIsReadRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
     ASettingIsSaidRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
     ASettingIsHeardRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    /// Host omits the full fence between setting the wall clock and checking `waiters`.
+    HostWallWaiterFenceMissing => ["carrick-wire model::holds::a_sleeper_never_misses_a_wall_setting" says "sleeper missed setting"];
+    /// Guest omits the full fence between registering in `waiters` and reading the wall clock.
+    GuestWallWaiterFenceMissing => ["carrick-wire model::holds::a_sleeper_never_misses_a_wall_setting" says "sleeper missed setting"];
 
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.
