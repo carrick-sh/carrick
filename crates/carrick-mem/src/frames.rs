@@ -9,11 +9,13 @@ use crate::{
     heap::{Heap, Room},
     list::SLOTS,
     live::{Links, Live},
+    soon::Wanted,
     space::{AT_ONCE, Looked},
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{
     At, AtomU64, Drain, Errand, Gate, HeapL, Level, Locked, MayAllocate, MaySleep, Prompt, State,
+    Top,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
@@ -112,20 +114,22 @@ pub struct Memory<S: Sys> {
     numbers: AtomicU64,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
+    wanted: Wanted<S>,
     /// Always-open gate for slice 3 file and object-page waits (3.12).
     #[cfg(carrick_planted)]
     pub later: crate::later::Later<S>,
 }
 impl<S: Sys> Memory<S> {
-    /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
-    /// each frame. `images` is what the boot record keeps for images.
+    /// Takes the start of `free` for three tables of its own: a bit for each place that a stack can have, one for each stretch of
+    /// the images, and 4 bytes for each frame. `images` is what the boot record keeps for images.
     ///
     /// # Safety
     /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
     /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
     /// never moves again.
     pub unsafe fn new(free: Range<Gpa>, images: Range<Gpa>) -> Memory<S> {
-        let rest = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
+        let wanted = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
+        let rest = Gpa(wanted.0 + Wanted::<S>::TABLE as u64);
         check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
             // SAFETY: the caller's.
@@ -139,9 +143,15 @@ impl<S: Sys> Memory<S> {
             objects: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
             images,
+            // SAFETY: the caller's.
+            wanted: unsafe { Wanted::new(wanted) },
             #[cfg(carrick_planted)]
             later: crate::later::Later::new(),
         }
+    }
+    /// Somebody will soon use this place, which may be an image's.
+    pub(crate) fn wanted_soon(&self, at: &mut At<'_, Top>, place: Gpa) {
+        self.wanted.soon(at, &self.images, place)
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor
     /// in use, a free one that somebody wrote to, or a thread that has nearly filled its stack. It reads the

@@ -2,6 +2,9 @@
 crate::mistakes! {
     /// The host reads a request and doesn't care what else is in its slot.
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
+    /// The kernel names the stretch behind the one that it means. That one comes, and the program's own pages one after the other.
+    TheNextStretchIsMeant => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once"
+        says "the head of a file"];
     /// A request may name more than the host does in one go.
     AnyLengthPasses => ["carrick-wire every_malformed_slot_is_refused" says "in piece 12 passes"];
     /// The kernel asks for more than its ring holds. The host would write past the ring.
