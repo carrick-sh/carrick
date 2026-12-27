@@ -10,9 +10,7 @@ use carrick_linux_abi::{
     SignalSet, Status, Uid, Word,
 };
 use carrick_mem::{Array, NoMemory, Sys};
-use carrick_sync::{
-    Alert, Alerts, At, FamilyL, Law, Level, Locked, MayAllocate, SignalsL, Top, Until,
-};
+use carrick_sync::{Alert, Alerts, At, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
 use carrick_wire::{Count, check, must};
 use core::mem;
 
@@ -107,7 +105,7 @@ impl<S: Sys> Law for Signals<S> {
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
 impl<S: Sys> Actions<S> {
-    fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -212,7 +210,7 @@ impl Now {
     }
 }
 impl<S: Sys> Signals<S> {
-    fn new<H: MayAllocate>(at: &mut At<'_, H>, whose: Whose) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
         Ok(Signals {
             actions: Actions::new(at)?,
             whose,
@@ -500,9 +498,9 @@ impl<S: Sys> OfProcess<S> {
     ///
     /// With it comes what the fork compares [when it's done](Self::sent_to_many). `None` if the process has a signal to take first:
     /// that one came before the fork, and it may have been sent to many.
-    pub(crate) fn copy<H: MayAllocate>(
+    pub(crate) fn copy(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
     ) -> Result<Option<(Self, SentToMany)>, NoMemory> {
         let mut copy = Signals::new(at, Whose::Another)?;
         let since = self.all.with(at, |all, _| {
@@ -528,6 +526,18 @@ impl<S: Sys> OfProcess<S> {
         });
         let all = Locked::new(copy);
         Ok(since.map(|since| (OfProcess { all }, since)))
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_any(&self, at: &mut At<'_, Top>) -> bool {
+        self.all
+            .with(at, |all, _| all.taken.is_some() || all.has_any())
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn copy_actions_to(&self, at: &mut At<'_, Top>, child: &Self) {
+        for signal in Signal::all() {
+            let act = self.all.with(at, |all, _| *all.actions.of(signal));
+            child.all.with(at, |all, _| *all.actions.of(signal) = act);
+        }
     }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is

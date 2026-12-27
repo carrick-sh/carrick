@@ -14,16 +14,9 @@ use crate::{
 };
 use carrick_arch::Arch;
 use carrick_mem::{Goes, NoFork, NoMemory, Part, Ref, Space, Sys, Vacant};
-use carrick_sync::{At, ChangeL, Killed, Spin};
+use carrick_sync::{At, Drain, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
-
-/// Why [`Cx::fork_with`] made no child. `made` is what its closure had already built before a
-/// later allocation failed, so the caller can take it back.
-pub struct ForkFailed<E, T> {
-    pub why: E,
-    pub made: Option<T>,
-}
 
 /// A whole second process that nobody can see, and all the memory that its commit needs.
 ///
@@ -72,40 +65,28 @@ impl<'a, S: Sys> Cx<'a, S> {
         goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.fork_with(goes, change, |_| Ok::<_, NoFork>((child, ())))
-            .map(|(ready, ())| ready)
-            .map_err(|failed| failed.why)
+        self.fork_with(child, goes, change, |_| ())
     }
-    /// As [`fork`](Cx::fork), but `beside` builds the child's roles (and any caller state `T`)
-    /// inside the same hold of [`Space::change`](carrick_mem::Space::change) that copies the
-    /// memory. If a later step fails after `beside` has run, `ForkFailed::made` hands `T` back so
-    /// the caller can undo it.
-    pub fn fork_with<T, E: From<NoFork>>(
+    /// As [`fork`](Cx::fork), and also runs `beside` inside the same hold of
+    /// [`Space::change`](carrick_mem::Space::change) once the memory has been copied.
+    /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
+    pub fn fork_with(
         &mut self,
+        child: Roles<S>,
         goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
-        beside: impl FnOnce(&mut At<'_, ChangeL>) -> Result<(Roles<S>, T), E>,
-    ) -> Result<(ForkReady<'a, S>, T), ForkFailed<E, T>> {
+        beside: impl FnOnce(&mut At<'_, Drain>),
+    ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]
         if wrong!(AForkTakesFiveMore) {
             self.turns_for_nothing(5)
         }
         let kernel = self.kernel();
-        let copied = Copied::new(&mut self.at, kernel).map_err(|why| ForkFailed {
-            why: NoFork::from(why).into(),
-            made: None,
-        })?;
-        let (space, (child, made)) = self
+        let copied = Copied::new(&mut self.at, kernel)?;
+        let space = self
             .space
-            .duplicate_with(&mut self.at, &self.me, goes, beside)
-            .map_err(|why| ForkFailed { why, made: None })?;
-        match self.finish_child(copied, space, child, change, Gets::ACopy) {
-            Ok(ready) => Ok((ready, made)),
-            Err(why) => Err(ForkFailed {
-                why: why.into(),
-                made: Some(made),
-            }),
-        }
+            .duplicate_with(&mut self.at, &self.me, goes, beside)?;
+        self.finish_child(copied, space, child, change, Gets::ACopy)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.

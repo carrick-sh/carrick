@@ -637,3 +637,174 @@ fn fork_copies_mdwe_with_memory() {
         stop(host)
     })
 }
+
+/// When a signal with a handler arrives right after a fork has copied the memory, the fork must
+/// still commit its child rather than discarding the copy and starting over.
+#[test]
+fn signals_beside_a_fork() {
+    const CHILD: u64 = FREE as u64 + 0x800;
+    const SENDS: u64 = FREE as u64 + 0x400;
+    let mut all = Family::new();
+    let handler = all.here();
+    all.comes_to(HANDLED);
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let grandchild = all.here();
+    all.comes_to(CHILD);
+    all.ends();
+    let sender = all.here();
+    all.comes_to(SENDS);
+    all.asks([KILL, 1, Signal::SIGUSR1.get().into()], ().into());
+    all.ends();
+    let begins = all.here();
+    all.maps([FREE, PAGE as u32], READ_PROT | WRITE_PROT, 0, true);
+    all.catches(Signal::SIGUSR1, handler, 0, 0);
+    all.forks(sender, 2);
+    all.comes_to(SECOND);
+    all.forks(grandchild, 3);
+    all.waits_for_a_good_one(3);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("shared::signals_beside_a_fork", || {
+        let where_all_are = |host: &Host| {
+            let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            held.sort();
+            held
+        };
+        let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+        for place in [SECOND, SENDS, CHILD, HANDLED] {
+            host.hold(place);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(where_all_are(&host), vec![SECOND, SENDS], "ready to fork");
+
+        // Hold NEW_STACK so the fork stops right after copying the memory.
+        host.hold(Host::NEW_STACK);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            where_all_are(&host),
+            vec![SENDS, Host::NEW_STACK],
+            "stopped in fork"
+        );
+
+        // Deliver SIGUSR1 while the fork is past the memory copy, then let the fork finish.
+        host.let_go(SENDS);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            where_all_are(&host),
+            vec![Host::NEW_STACK],
+            "signal queued while in fork"
+        );
+        host.let_go(Host::NEW_STACK);
+        slow.serve(&mut host, |_, _| ());
+
+        // Healthy fork commits the child (stops at CHILD) and delivers SIGUSR1 on the way out
+        // (stops at HANDLED). A fork that checks signals after the copy aborts and enters the
+        // handler without committing any child.
+        let held = where_all_are(&host);
+        assert!(
+            held.contains(&CHILD),
+            "how often the memory was copied for one fork: child not committed before handler ({held:x?})"
+        );
+        assert!(held.contains(&HANDLED), "handler should run ({held:x?})");
+
+        host.let_go(CHILD);
+        host.let_go(HANDLED);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
+    })
+}
+
+/// A sibling writes a word and then installs a signal action, just after a fork has copied the memory.
+/// The child must never see the new signal action without the word written before it.
+#[test]
+fn action_beside_a_fork() {
+    const W: u64 = FREE as u64;
+    const OLD: u32 = FREE + 0x100;
+    const TORN: u64 = FREE as u64 + 0x800;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let done = all.here();
+    all.0.push(Step::Call([EXIT, 0, 0]));
+    let fine = all.here();
+    all.ends();
+    let torn = all.here();
+    all.comes_to(TORN);
+    all.ends();
+    let forker = all.here();
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+    all.back(done, 0);
+    all.0.push(Step::Load(W));
+    all.back(fine, 0);
+    all.does(action(Signal::SIGUSR1, 0, OLD));
+    all.0.push(Step::Load(OLD.into()));
+    all.back(torn, 0);
+    all.ends();
+    let sets = all.here();
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(W, 1));
+    all.catches(Signal::SIGUSR1, handler, 0, 0);
+    all.comes_to(THIRD);
+    all.0.push(Step::Call([EXIT, 0, 0]));
+    let begins = all.here();
+    all.maps([FREE, PAGE as u32], READ_PROT | WRITE_PROT, 0, true);
+    all.0.push(Step::Store(W, 0));
+    let (a, b) = (NUMBER + 16, NUMBER + 24);
+    all.0.push(Step::Call(spawn_thread(a)));
+    all.back(forker, 2);
+    all.0.push(Step::Call(spawn_thread(b)));
+    all.back(sets, 3);
+    all.0.push(Step::Call(futex_wait(a, 2)));
+    all.0.push(Step::Call(futex_wait(b, 3)));
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    all.ends();
+    alone("shared::action_beside_a_fork", || {
+        let where_all_are = |host: &Host| {
+            let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            held.sort();
+            held
+        };
+        let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+        for place in [FIRST, SECOND, THIRD, TORN] {
+            host.hold(place)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            where_all_are(&host),
+            vec![FIRST, SECOND],
+            "both threads ready"
+        );
+
+        host.hold(Host::NEW_STACK);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            where_all_are(&host).contains(&Host::NEW_STACK),
+            "in its fork"
+        );
+
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            where_all_are(&host).contains(&THIRD),
+            "it has written, and said so: {:x?}",
+            where_all_are(&host)
+        );
+
+        host.let_go(Host::NEW_STACK);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            !where_all_are(&host).contains(&TORN),
+            "the child has the new action, and not the word before it"
+        );
+
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
+    })
+}

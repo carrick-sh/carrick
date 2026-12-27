@@ -19,7 +19,7 @@ use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, MayWaitForever, Top};
+use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
@@ -53,9 +53,9 @@ impl<S: Sys> Linux<S> {
     }
 }
 impl<S: Sys> Linux<S> {
-    fn roles<H: MayWaitForever>(
+    fn roles(
         &'static self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
         process: Ref<LinuxProcess<S>>,
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
     ) -> Result<Roles<S>, NoMemory>
@@ -81,30 +81,15 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
         &self.process.family.member.signals
     }
-    /// Copies the open descriptor table for a child, outside `Space::change` (it may wait for a
-    /// copy slot and breathe).
-    pub(crate) fn copy_files(&self, cx: &mut Cx<'_, S>) -> Result<files::OfProcess<S>, Early> {
-        let LinuxProcess { linux, files, .. } = &*self.process;
-        let files = if wrong!(AChildStartsWithThree) {
-            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
-        } else {
-            files.copy(cx, self)?
-        };
-        if wrong!(AChildOpensItsOwn) {
-            files.opens_its_own_input(&mut cx.at, &linux.files)?
-        }
-        Ok(files)
-    }
-    /// What a child of this process starts with, given its already-copied `files`, which `member`
-    /// will be in its family, and its first thread `family`. Runs without sleeping and takes no
-    /// lock below `ChangeL`, so `fork` can call it inside `Space::change`.
-    pub(crate) fn copy_with<H: MayWaitForever>(
+    /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
+    /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
+    /// isn't enough.
+    pub(crate) fn copy(
         &self,
-        at: &mut At<'_, H>,
-        files: files::OfProcess<S>,
+        cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
         family: process::OfThread<S>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -112,7 +97,7 @@ impl<S: Sys> LinuxThread<S> {
             linux,
             features,
             family: _,
-            files: _,
+            files,
             pipe,
             paths,
             memory,
@@ -122,6 +107,15 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(cx, self)?
+        };
+        let at = &mut cx.at;
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(at, &linux.files)?
+        }
         let process = LinuxProcess {
             linux,
             features,
@@ -143,7 +137,7 @@ impl<S: Sys> LinuxThread<S> {
             signal,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        linux.roles(at, process, thread)
+        Ok(linux.roles(at, process, thread)?)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
     /// new thread must not find says here what becomes of it.

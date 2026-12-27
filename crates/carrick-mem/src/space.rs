@@ -2407,41 +2407,36 @@ impl<S: Sys> Space<S> {
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
     /// waits until the fork is over. So it never sees a write without those that came before.
     ///
-    /// `goes` says for each mapping whether the child has it too.
+    /// `goes` hears of each mapping once.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         goes: impl FnMut(&Part) -> Goes,
     ) -> Result<Ref<Space<S>>, NoFork> {
-        self.duplicate_with(at, me, goes, |_| Ok::<(), NoFork>(()))
-            .map(|(space, ())| space)
+        self.duplicate_with(at, me, goes, |_| ())
     }
     /// As [`duplicate`](Space::duplicate), and also runs `beside` inside the same hold of
     /// [`Space::change`](Space::change) once the memory has been copied, so personality state
     /// tied to the memory sees the exact same moment as the copied mappings and pages.
-    pub fn duplicate_with<T, E: From<NoFork>>(
+    /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
+    pub fn duplicate_with(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         goes: impl FnMut(&Part) -> Goes,
-        beside: impl FnOnce(&mut At<'_, ChangeL>) -> Result<T, E>,
-    ) -> Result<(Ref<Space<S>>, T), E> {
+        beside: impl FnOnce(&mut At<'_, Drain>),
+    ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
             let space = self.copy(&mut at.lend(), me, None, goes)?;
-            let extra = beside(&mut at.lend())?;
-            return Ok((space, extra));
+            beside(&mut at.lend());
+            return Ok(space);
         }
-        match self.change(at, me, |ours, at| {
-            Ok::<_, Killed>((|| {
-                let space = self.copy(at, me, *ours.notes, goes)?;
-                let extra = beside(at)?;
-                Ok((space, extra))
-            })())
-        }) {
-            Ok(done) => done,
-            Err(why) => Err(NoFork::Killed(why).into()),
-        }
+        self.change(at, me, |ours, at| {
+            let space = self.copy(at, me, *ours.notes, goes)?;
+            beside(&mut at.lend());
+            Ok(space)
+        })
     }
     fn copy(
         &self,

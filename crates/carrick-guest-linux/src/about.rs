@@ -12,7 +12,7 @@ use carrick_linux_abi::{
     ThreadName, Uid, Word,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
-use carrick_sync::{At, Drain, Law, Level, Locked, MayWaitForever, ObjectL, SignalsL, Top};
+use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
 use core::mem;
 
@@ -46,6 +46,7 @@ pub(crate) enum Memory {
 pub(crate) struct OfTheMemory<S: Sys> {
     said: Locked<Said, ObjectL, S>,
 }
+#[derive(Clone, Copy)]
 struct Said {
     its: ItsMemory,
     /// Where a handler goes back to that brings no way of its own: `signal/way_back.rs`. Its program has a page there from its start,
@@ -69,8 +70,8 @@ impl<S: Sys> OfTheMemory<S> {
         let its = ItsMemory::FIRST;
         OfTheMemory::that_says(at, all, Said { its, way_back })
     }
-    fn that_says<H: MayWaitForever>(
-        at: &mut At<'_, H>,
+    fn that_says(
+        at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         what: Said,
     ) -> Result<Ref<Self>, NoMemory> {
@@ -158,9 +159,9 @@ impl<S: Sys> About<S> {
     /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
     /// real Linux that has its parent's too. So it has the name of whoever has forked. But it has no robust list, whatever its parent has.
     /// No man page says so either.
-    pub(crate) fn for_a_child<H: MayWaitForever>(
+    pub(crate) fn for_a_child(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
@@ -205,6 +206,23 @@ impl<S: Sys> About<S> {
             child.sets_robust_list(at, list)
         }
         Ok(child)
+    }
+    /// Copies the memory-tied state (`OfTheMemory`: `PR_SET_MDWE`, `way_back`, etc.) from `self`
+    /// into `child`'s already-allocated `OfTheMemory`. Runs inside `Space::change` at [`Drain`]
+    /// (cannot sleep, allocate, or fail) so the child sees the same moment as its copied memory.
+    pub(crate) fn copy_memory_to(&self, at: &mut At<'_, Drain>, child: &About<S>) {
+        let mut said = self.all.with(at, |all, at| {
+            all.memory.memory().said.with(at, |said, _| *said)
+        });
+        if wrong!(AChildHasNoWayBack) {
+            said.way_back = None;
+        }
+        if wrong!(EveryChildMayLeaveACore) {
+            said.its.dumpable = Dumpable::Yes;
+        }
+        child.all.with(at, |all, at| {
+            all.memory.memory().said.with(at, |dest, _| *dest = said)
+        });
     }
     pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {
         self.all.with(at, |all, _| all.limits.of(of))
@@ -280,7 +298,7 @@ impl<S: Sys> About<S> {
         })
     }
     /// Whether another program may give the process more rights than it has.
-    pub(crate) fn more_rights<H: Level>(&self, at: &mut At<'_, H>) -> MoreRights {
+    pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
         self.all.with(at, |all, _| all.more_rights)
     }
     pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
@@ -333,13 +351,13 @@ impl<S: Sys> About<S> {
             may_look.then_some(all.robust_list)
         })
     }
-    pub(crate) fn sets_robust_list<H: Level>(&self, at: &mut At<'_, H>, to: Word) {
+    pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
     pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
         self.all.with(at, |all, _| all.name = name)
     }
-    pub(crate) fn name<H: Level>(&self, at: &mut At<'_, H>) -> ThreadName {
+    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
         self.all.with(at, |all, _| all.name)
     }
     /// For the next program, which has this name and a new `memory`. `before` was read from the old memory once before checking

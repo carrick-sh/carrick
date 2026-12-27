@@ -98,4 +98,12 @@ carrick_wire::mistakes! {
             says "fork copied old way_back beside mremap",
         "carrick-ladder shared::fork_copies_mdwe_with_memory"
             says "fork copied mark without PR_SET_MDWE"];
+    /// `fork` checks for pending signals after copying the memory, so fast handled signals make it start over each time.
+    ForkChecksSignalsAfterMemory => [
+        "carrick-ladder shared::signals_beside_a_fork"
+            says "how often the memory was copied for one fork"];
+    /// `fork` copies signal actions after copying the memory, so a child can get a sibling's new handler without the word written before it.
+    ForkCopiesActionsAfterMemory => [
+        "carrick-ladder shared::action_beside_a_fork"
+            says "the child has the new action, and not the word before it"];
 }
