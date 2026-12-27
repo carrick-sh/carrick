@@ -1074,4 +1074,8 @@ carrick_wire::mistakes! {
     APageWaitIsDeafToSignals => [
         "carrick-guest-linux paths::tests::a_fatal_signal_ends_a_page_wait"
             says "signal did not end the wait"];
+    /// A private page of a file that was already copied to RAM is still reported as the file's own page.
+    ACopiedFilePageIsStillTheFiles => [
+        "carrick-ladder futexes::a_copied_file_page_answers_efault_when_read_only"
+            says "written private file page made read-only answers EFAULT"];
 }
