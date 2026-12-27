@@ -1,0 +1,35 @@
+{
+  "program": "set_tid_address",
+  "arch": "x86_64",
+  "program_sha256": "27d4c0f0f19ffee151e578ab182c4b9865e62fd6fc9d6261f0ade4a24ebed293",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 915,
+  "stdout_sha256": "f9490ef0eda19f2bbb37373597fa14485160d472f27b1f31bfb0e942cb2877f2",
+  "stdout": "what the call says\n  a place, and the answer is this thread's number 1\n  none 1\n  nowhere 1\n  in the kernel 1\n  an odd address 1\n  nothing has come there 7\na thread ends\n    the call has said its number 1\n  what is there 0\n    and behind it 7\n    the call has said its number 1\n  it has said that it has none 7\n    the call has said its number 1\n  nowhere, and the others go on 7\n    the call has said its number 1\n  in the kernel, and the others go on 7\n    the call has said its number 1\n  where one may only read: so much has changed 0\n    the call has said its number 1\n  at an address that is no multiple of 4 7\n    and behind it 0\nit had one from `clone`, and takes another one\n  what is in the first one 7\n  in the other one 0\nthree sleep at its place\n  so many are woken 1\n  what is there 0\n  all are back 3\nthree sleep there with FUTEX_PRIVATE_FLAG\n  so many are woken 0\n  what is there 0\n  all are back 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d195274524f7c775bed89920e95bc4f925dd63be049f814854e0a37d728fcc3a",
+    "noticed": [
+      1,
+      9,
+      24,
+      39,
+      56,
+      186,
+      202,
+      218,
+      234
+    ],
+    "unnoticed": []
+  }
+}
