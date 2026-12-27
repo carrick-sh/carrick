@@ -14,9 +14,11 @@
 //! - `wait4_threads crowd` lets six threads wait for many children that end at once.
 //! - `wait4_threads whose` asks which thread's child one is, when `__WNOTHREAD` wants to know: also once its thread has gone, and for an
 //!   orphan. And it asks in which order a wait finds the children of several threads.
+//!   It also asks what a child sends that is older than its parent's execve(2), once another thread has it.
 //!   If their process ends, its threads go in any order, and so do the children come to another process. Nobody asks about that here.
 //! - `wait4_threads sibling` asks the same about a sibling that a child has made with CLONE_PARENT.
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod shared;
@@ -32,6 +34,7 @@ const WCLONE: u64 = 0x8000_0000;
 const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 1 << 24;
 const P_PID: u64 = 1;
+const DUP3: u64 = number(292, 24);
 
 /// A thread that waits, and what it has heard.
 struct Waiter {
@@ -417,6 +420,10 @@ enum Does {
     Waits,
     /// It waits for any.
     WaitsForAll,
+    /// It waits for one of this group with `__WNOTHREAD`.
+    WaitsForGroup,
+    /// Once this thread has gone, it says in which order it gets those in [`IN_ORDER`], and the process ends.
+    Takes,
     Leaves,
 }
 struct Asked {
@@ -453,10 +460,11 @@ fn makes_through_a_child(flags: u64) -> u64 {
             says.give(another as i64);
         }
     });
+    // Before it listens, or it would never hear that nobody is left who could tell.
+    says.close();
     let another = hears.take() as u64;
     must(call(WAIT4, [child, 0, 0]));
     hears.close();
-    says.close();
     another
 }
 extern "C" fn serves(which: u64) {
@@ -482,6 +490,19 @@ extern "C" fn serves(which: u64) {
             call(WAIT4, [ANY, 0, WNOTHREAD])
         } else if is(Does::WaitsForAll) {
             call(WAIT4, [ANY, 0, 0])
+        } else if is(Does::WaitsForGroup) {
+            ABOUT_TO_WAIT.fetch_add(1, Ordering::SeqCst);
+            call(WAIT4, [(with as i64).wrapping_neg() as u64, 0, WNOTHREAD])
+        } else if is(Does::Takes) {
+            has_left(with);
+            let all = IN_ORDER.each_ref().map(|one| one.load(Ordering::SeqCst));
+            for _ in all {
+                say(
+                    b"    it gets number ",
+                    place(call(WAIT4, [ANY, 0, WNOTHREAD]), &all),
+                );
+            }
+            exit(0)
         } else {
             return;
         };
@@ -704,6 +725,24 @@ extern "C" fn asks_in_which_order_later(_: u64) {
     say(b"    the second, which asks ", sees(orphan));
     exit(0)
 }
+static IN_ORDER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+extern "C" fn asks_what_the_next_one_gets(_: u64) {
+    numbers();
+    title(b"  children of the second, the first and the first. These two go, one after the other, and the third waits");
+    let own = makes(|| ());
+    has_ended(own);
+    let [one, other] = [0; 2].map(|_| {
+        let child = ask(0, Does::Child);
+        has_ended(child);
+        child
+    });
+    for (at, child) in IN_ORDER.iter().zip([own, one, other]) {
+        at.store(child, Ordering::SeqCst)
+    }
+    begin(0, Does::Leaves, 0);
+    until(|| sees(one) == 0 && sees(other) == 0);
+    begin(1, Does::Takes, must(call(GETTID, [])));
+}
 /// Whether this thread has an answer already. If not, it gets half a second.
 fn has_heard(which: usize) -> bool {
     let end = time_by(MONOTONIC) + 500_000_000;
@@ -785,6 +824,30 @@ extern "C" fn asks_a_sleeper(_: u64) {
     );
     exit(0)
 }
+extern "C" fn asks_a_sleeper_for_a_group(_: u64) {
+    numbers();
+    let (hears, _says) = Pipe::ends();
+    GO.store(hears.0, Ordering::SeqCst);
+    title(b"  the third one sleeps, and its child goes to another group. Another thread's child of the old group ends");
+    let leads = ask(3, Does::LongChild);
+    must(call(SETPGID, [leads, leads]));
+    let child = ask(1, Does::LongChild);
+    must(call(SETPGID, [child, leads]));
+    ABOUT_TO_WAIT.store(0, Ordering::SeqCst);
+    begin(1, Does::WaitsForGroup, leads);
+    until(|| ABOUT_TO_WAIT.load(Ordering::SeqCst) == 1);
+    a_moment();
+    must(call(SETPGID, [child, child]));
+    must(call(KILL, [leads, SIGKILL]));
+    has_ended(leads);
+    say(b"    it has heard of that ", has_heard(1).into());
+    // It comes back, or nobody would ever wake whoever sleeps on.
+    must(call(SETPGID, [child, leads]));
+    must(call(KILL, [child, SIGKILL]));
+    has_ended(child);
+    say(b"    it gets its own ", is(answer(1), child));
+    exit(0)
+}
 extern "C" fn becomes_another(path: u64) {
     let numbers = numbers();
     for which in 0..4 {
@@ -804,6 +867,85 @@ fn counts() {
         mine.count() as i64,
     );
 }
+/// The writing ends of the pipes that these children read, from this number on. They are there in the new program too.
+const ENDS: u64 = 100;
+/// What the children send when they end. The last one's parent ignores SIGCHLD by then.
+const SENDS: [u64; 4] = [SIGUSR1, 0, SIGCHLD, 0];
+/// It makes these children, and becomes another program.
+extern "C" fn has_older_ones(part: u64) {
+    let pipes = SENDS.map(|_| Pipe::ends());
+    for (which, (_, says)) in (0..).zip(&pipes) {
+        must(call(DUP3, [says.descriptor(), ENDS + which, 0]));
+        must(call(CLOSE, [says.descriptor()]));
+    }
+    for (signal, (hears, _)) in SENDS.iter().zip(&pipes) {
+        if must(call(CLONE, [*signal])) == 0 {
+            for which in 0..SENDS.len() as u64 {
+                must(call(CLOSE, [ENDS + which]));
+            }
+            // Until nobody can write any more.
+            hears.wait();
+            exit(0)
+        }
+    }
+    let path = PATH.load(Ordering::SeqCst);
+    let arguments = [path, part, 0u64];
+    must(call(EXECVE, [path, arguments.as_ptr() as u64, 0]));
+    exit(1)
+}
+fn with_older_ones(part: &CStr) {
+    let process = fork();
+    if process == 0 {
+        // Whatever comes waits here until somebody asks.
+        block_only(only(SIGUSR1) | only(SIGCHLD));
+        Thread::new(has_older_ones, part.as_ptr() as u64);
+        loop {
+            call(FUTEX, [&raw const STEP as u64]);
+        }
+    }
+    ended(process, 0)
+}
+extern "C" fn what_the_older_ones_send(_: u64) {
+    // The other thread has gone once this one has its children.
+    until(|| call(WAIT4, [ANY, 0, WNOTHREAD | WNOHANG | WALL]) != ECHILD);
+    let at_once = [0i64; 2];
+    for (which, words) in (0..).zip([
+        &b"    one that was to send SIGUSR1 sends "[..],
+        b"    one that was to send nothing ",
+        b"    one that was to send SIGCHLD ",
+        b"    SIGCHLD is ignored, and the last one ends ",
+    ]) {
+        let is_ignored = which == 3;
+        if is_ignored {
+            Action::plain(IGNORE).set(SIGCHLD);
+        }
+        must(call(CLOSE, [ENDS + which]));
+        let mut status = 0u32;
+        let answer = call(WAIT4, [ANY, &raw mut status as u64, WALL]);
+        if status != 0 {
+            stop(b"  a child has ended with the status ", status.into())
+        }
+        if is_ignored {
+            say(words, answer);
+            break;
+        }
+        must(answer);
+        let any = only(SIGUSR1) | only(SIGCHLD);
+        let time = at_once.as_ptr() as u64;
+        say(
+            words,
+            call(RT_SIGTIMEDWAIT, [&raw const any as u64, 0, time, SET_LEN]),
+        );
+    }
+    exit(0)
+}
+fn older_ones_go_on(leaves_them: bool) {
+    if !leaves_them {
+        what_the_older_ones_send(0)
+    }
+    Thread::new(what_the_older_ones_send, 0);
+    leave(0)
+}
 fn whose(start: &Start) {
     title(b"five threads, and who sees a child with __WNOTHREAD");
     beside_four(asks_who_gets_it);
@@ -811,13 +953,21 @@ fn whose(start: &Start) {
     title(b"in which order");
     beside_four(asks_in_which_order);
     beside_four(asks_in_which_order_later);
+    beside_four(asks_what_the_next_one_gets);
     title(b"who sleeps with __WNOTHREAD");
     beside_four(asks_a_sleeper);
+    beside_four(asks_a_sleeper_for_a_group);
     title(
         b"each of the others has a child, and the second one, which has none, runs another program",
     );
     PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
     beside_four(becomes_another);
+    title(
+        b"the second thread has children, and runs another program. What they send when they end",
+    );
+    with_older_ones(c"older");
+    title(b"  the thread that has them goes before that");
+    with_older_ones(c"older-left");
 }
 
 fn main(start: Start) {
@@ -831,6 +981,8 @@ fn main(start: Start) {
         b"whose" => whose(&start),
         b"sibling" => beside_four(asks_about_a_sibling),
         b"counts" => counts(),
+        b"older" => older_ones_go_on(false),
+        b"older-left" => older_ones_go_on(true),
         _ => no_such_part(),
     }
 }
