@@ -811,7 +811,13 @@ carrick_wire::mistakes! {
         says "the parent reads what its child wrote"];
     /// The kernel repairs a page for its own copy, and lets go of the mappings before the bytes are there.
     RepairLetsGoBeforeTheBytes => ["carrick-ladder rows::a_fork_beside_a_copy"
-        says "copies of two pages"];
+        says "copies of two pages",
+        "carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+            says "the bytes don't come with the repair"];
+    /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
+    /// between ended the whole run (#4374).
+    ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+        says "what a call says beside forks"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
@@ -837,7 +843,8 @@ carrick_wire::mistakes! {
     ProtectDoesntFlush => [
         "carrick-ladder rows::a_right_goes_everywhere" says "a right was still there",
         "carrick-ladder rows::an_unmapped_page_is_gone_everywhere" says "a right was still there",
-        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
+        "carrick-ladder rights::a_touch_in_the_middle_of_a_change" says "ahead of the change, with only"];
     /// The pages go back first, and the CPUs hear of it after that. Until then a copy writes to somebody else's memory.
     PagesGoBeforeTheFlush => [
         "carrick-ladder unmap_beside_a_copy" says "a copy writes to a page that goes back",
@@ -876,8 +883,10 @@ carrick_wire::mistakes! {
     TheBytesComeTooLate => ["carrick-ladder rows::a_copy_beside_an_unmap"
         says "somebody wrote to memory after it was given back"];
     /// The kernel makes one page ready for a copy, and takes the whole copy for done.
-    RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
-        says "a new page is empty"];
+    RepairForgetsTheRest => [
+        "carrick-ladder rows::a_copy_into_another_space" says "a new page is empty",
+        "carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap" says "nobody has come to place 3",
+        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change"];
     /// A program that only reads a file takes a page of memory for each page of it.
     AReadTakesACopy => [
         "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"

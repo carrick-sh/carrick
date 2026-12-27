@@ -658,7 +658,7 @@ impl<S: Sys> Members<S> {
     /// For a thread that wants to make another one, or a child. If anybody has to go, it's this one too, though perhaps nobody has come
     /// to it yet.
     fn goes_on_with(&self, at: &mut At<'_, MembersL>, thread: &Thread<S>) -> Result<(), Killed> {
-        if self.phase != Phase::Open {
+        if self.phase != Phase::Open && !wrong!(AnUntoldMakerGoesOn) {
             thread.hears(at);
         }
         thread.word().alive()

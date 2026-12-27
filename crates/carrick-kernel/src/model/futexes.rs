@@ -30,6 +30,7 @@ scenarios! {
     a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<ONE>, None;
     a_move_beside_a_store = a_move_beside_a_store::<ONE>, None;
     a_moved_one_is_woken_there = a_moved_one_is_woken_there::<ONE>, Some(3);
+    a_time_ends_beside_a_move = a_time_ends_beside_a_move::<ONE>, Some(3);
     a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<ONE>, Some(3);
     a_wake_all_beside_a_move = a_wake_all_beside_a_move::<ONE>, Some(2);
     a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(2);
@@ -302,6 +303,20 @@ fn a_moved_one_is_woken_there<const ONE: bool>() {
     }
     let slept = join(sleeper);
     assert!(moved == 0 || slept == Slept::Woken, "{slept:?}");
+}
+/// One sleeps with a time, and is moved just as that ends. Nobody wakes it, so only its time can end the sleep, and nothing of it is left at
+/// either number. In the old carrick the clock looked for it at the first number, and then forgot its time (#3245).
+fn a_time_ends_beside_a_move<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
+    let mover = go!([it] it.moves(0).expect("nobody changes the number"));
+    it.world.tick();
+    let moved = join(mover);
+    assert!(moved <= 1, "one sleeps, and it has moved {moved}");
+    let slept = join(sleeper);
+    assert_eq!(slept, Slept::TooLong, "nobody has woken it");
+    let left = [HERE, THERE].map(|key| it.wakes(key, FutexBits::ANY, 1));
+    assert_eq!(left, [0; 2], "it is awake, and still in a queue");
 }
 /// A wake-op is one step across both numbers. Beside it somebody moves the sleeper from its second number to its first.
 fn a_wake_at_two_beside_a_move<const ONE: bool>() {

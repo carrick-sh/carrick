@@ -5,7 +5,7 @@
 //! Each run of a handler writes a byte into a pipe of its own. So a test sees one that never ran, and one that ran twice.
 use super::*;
 
-const PAUSE: u64 = 34;
+pub(super) const PAUSE: u64 = 34;
 pub(super) const RT_SIGSUSPEND: u64 = 130;
 const SA_SIGINFO: u64 = 4;
 /// The two sorts of handlers, for the messages.

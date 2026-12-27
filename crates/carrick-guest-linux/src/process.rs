@@ -229,7 +229,7 @@ where
     };
     let tid = new.tid();
     if wrong!(ANumberIsWrittenTooLate) {
-        member.has_a_thread(&mut cx.at, ready, new)?;
+        member.has_a_thread(&mut cx.at, me.family.tid, ready, new)?;
         return tells(cx, to_its_parent, tid).map(|()| tid);
     }
     if let Err(why) = tells(cx, to_its_parent, tid) {
@@ -237,7 +237,7 @@ where
         member.never_comes_a_thread(&mut cx.at, new);
         return Err(why);
     }
-    Ok(member.has_a_thread(&mut cx.at, ready, new)?)
+    Ok(member.has_a_thread(&mut cx.at, me.family.tid, ready, new)?)
 }
 /// Writes the number of a new thread or child into its maker's memory (`CLONE_PARENT_SETTID`). A bad place is no error on Linux, so only
 /// [`crate::args::NotCopied::Dying`] ends the call.
@@ -404,11 +404,21 @@ fn after_memory_mistakes<S: Sys>(
     me: &LinuxThread<S>,
     child: &Unborn<S>,
 ) -> Result<(), Early> {
-    if wrong!(ForkChecksSignalsAfterMemory) && me.signals().has_any(&mut cx.at) {
+    if wrong!(ForkChecksSignalsAfterMemory)
+        && me
+            .process
+            .family
+            .member
+            .signals
+            .has_any(&mut cx.at, me.family.tid)
+    {
         return Err(signal::comes_first(cx, me));
     }
     if wrong!(ForkCopiesActionsAfterMemory) {
-        me.signals()
+        me.process
+            .family
+            .member
+            .signals
             .copy_actions_to(&mut cx.at, &child.member().signals);
     }
     Ok(())
@@ -422,7 +432,7 @@ fn expects<S: Sys>(
     told: &Told,
 ) -> Result<Unborn<S>, Early> {
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end, memory);
+    let child = member.expects(&mut cx.at, me.family.tid, at_its_end, memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
     if told.to_itself.is_some() {
         child.begins_with_an_alert()
