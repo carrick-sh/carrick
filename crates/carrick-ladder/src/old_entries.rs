@@ -34,11 +34,10 @@ mod tests {
     #[test]
     fn only_a_right_excuses_an_old_entry() {
         let run = |old, rights, refuses_twice| {
-            let count = move |what: Count| match what {
-                Count::StaleRefusal => old,
-                Count::RightBack => rights,
-                _ => panic!("{what:?} has nothing to do with it"),
-            };
+            let mut counts = [0; Count::ALL];
+            counts[Count::StaleRefusal as usize] = old;
+            counts[Count::RightBack as usize] = rights;
+            let count = move |what: Count| counts[what as usize];
             catch_unwind(|| so_many(count, refuses_twice)).ok()
         };
         for (old, rights) in [(0, 0), (0, 3), (1, 1), (2, 3)] {
