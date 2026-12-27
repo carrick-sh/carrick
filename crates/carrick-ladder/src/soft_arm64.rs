@@ -58,13 +58,38 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("children")],
+        files: &[ladder("beside"), ladder("children")],
         long: &[],
         libraries: &[],
     },
     Part {
-        files: &[ladder("beside"), ladder("random_calls"), ladder("shared")],
-        long: &[],
+        files: &[ladder("random_calls"), ladder("shared")],
+        long: &[
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_return",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit_group",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_are_killed",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve_other",
+            ),
+        ],
         libraries: &[],
     },
     Part {
