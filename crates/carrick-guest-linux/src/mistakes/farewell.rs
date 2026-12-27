@@ -52,4 +52,16 @@ carrick_wire::mistakes! {
     /// in-progress `Space::change`.
     ExecveWalkEndsOnKill => ["carrick-ladder robust::an_execve_marks_its_lock_beside_a_vfork_child"
         says "execve beside vfork child marked the lock"];
+    /// Reading `entry.next` before handling the entry's own lock word leaves the entry unmarked
+    /// when `next` is unreadable.
+    UnreadableNextSkipsEntry => ["carrick-ladder robust::an_entry_with_unreadable_next_marks_its_lock_and_stops"
+        says "entry lock with unreadable next is marked FUTEX_OWNER_DIED"];
+    /// A fault reading `entry.next` breaks out of the loop and still handles `pending` instead of
+    /// stopping the walk immediately.
+    UnreadableNextStillMarksPending => ["carrick-ladder robust::an_entry_with_unreadable_next_marks_its_lock_and_stops"
+        says "pending lock after unreadable next stays unmarked"];
+    /// Marking an entry's lock and waking its sleeper before reading `entry.next` lets the woken
+    /// owner relink the entry into its own list so later locks of the dead thread stay unmarked.
+    MarksEntryBeforeReadingNext => ["carrick-ladder robust::the_next_owner_relinks_the_entry"
+        says "lock B was never marked: its waiter sleeps for ever"];
 }

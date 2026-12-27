@@ -482,6 +482,201 @@ fn a_broken_or_looping_robust_list_ends() {
     })
 }
 
+/// Real Linux (`robust_next`, both CPUs): when a dying thread's robust list entry has an
+/// unreadable `next` pointer (`PROT_NONE`, unmapped, or straddling into an unmapped page) while
+/// the entry's futex word (`entry + offset`) is still writable, the entry's own word IS marked
+/// `FUTEX_OWNER_DIED` and the walk then stops without marking `pending`.
+#[test]
+fn an_entry_with_unreadable_next_marks_its_lock_and_stops() {
+    const EXIT: u64 = 60;
+    let base = u64::from(AREA);
+    let page2 = AREA + PAGE as u32;
+    let head = base + 0x40;
+    let pending_word = base + 0x140;
+    let writable_entry = base + 0x200;
+
+    let mut all = Family::new();
+    let bad_entry = all.here().0;
+    all.0.push(Step::Call([EXIT, 10, 0]));
+    let bad_pending = all.here().0;
+    all.0.push(Step::Call([EXIT, 20, 0]));
+    let expect_at = |all: &mut Family, at: u64, want: u64, wrong: u64| {
+        all.0.push(Step::Load(at));
+        let back = all.here().0 - wrong;
+        all.0.push(Step::Until { back, n: want });
+    };
+
+    #[derive(Clone, Copy)]
+    enum Second {
+        Writable,
+        ProtNone,
+        Unmapped,
+    }
+    let cases = [
+        (2u32, Second::Writable, writable_entry, -8i64),
+        (3u32, Second::ProtNone, u64::from(page2), -8i64),
+        (4u32, Second::Unmapped, u64::from(page2), -8i64),
+        (5u32, Second::Unmapped, u64::from(page2) - 4, -12i64),
+    ];
+    let mut children = Vec::new();
+    for (pid, kind, entry, offset) in cases {
+        let word = (entry as i64 + offset) as u64;
+        let pending_entry = (pending_word as i64 - offset) as u64;
+        let start = all.here();
+        if matches!(kind, Second::Writable) {
+            all.0.push(Step::Store(entry, head));
+        }
+        all.0.push(Step::Store(word, u64::from(pid)));
+        all.0.push(Step::Store(pending_word, u64::from(pid)));
+        all.0.push(Step::Store(head, entry));
+        all.0.push(Step::Store(head + 8, offset as u64));
+        all.0.push(Step::Store(head + 16, pending_entry));
+        all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+        match kind {
+            Second::Writable => {}
+            Second::ProtNone => {
+                all.asks([MPROTECT, with_a_third(page2, 0), PAGE as u64], ().into());
+            }
+            Second::Unmapped => {
+                all.asks([MUNMAP, u64::from(page2), PAGE as u64], ().into());
+            }
+        }
+        all.ends();
+        children.push((pid, kind, word, start));
+    }
+
+    let begins = all.here();
+    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks(
+        [MMAP, with_a_third(AREA, 3), len],
+        UserVa::new(base).expect("a user address").into(),
+    );
+    for (pid, kind, word, start) in children {
+        all.forks(start, pid);
+        all.waits_for_a_good_one(pid);
+        expect_at(&mut all, word, FUTEX_OWNER_DIED, bad_entry);
+        let want_pending = match kind {
+            Second::Writable => FUTEX_OWNER_DIED,
+            Second::ProtNone | Second::Unmapped => u64::from(pid),
+        };
+        expect_at(&mut all, pending_word, want_pending, bad_pending);
+    }
+    all.ends();
+
+    alone(
+        "robust::an_entry_with_unreadable_next_marks_its_lock_and_stops",
+        || {
+            let mut one = OneByOne::on(linux_with(1));
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+            assert_ne!(
+                end,
+                News::Ended(End {
+                    how: How::Exited,
+                    code: 10,
+                }),
+                "entry lock with unreadable next is marked FUTEX_OWNER_DIED"
+            );
+            assert_ne!(
+                end,
+                News::Ended(End {
+                    how: How::Exited,
+                    code: 20,
+                }),
+                "pending lock after unreadable next stays unmarked"
+            );
+            assert_eq!(end, EXITED, "all robust_next cases match Linux");
+            stop(one.host)
+        },
+    )
+}
+
+/// The dead thread owns lock A and lock B. Who is woken for A takes it over and puts it into a
+/// list of its own, as every robust `pthread_mutex_t` does. Lock B must still be marked.
+#[test]
+fn the_next_owner_relinks_the_entry() {
+    let head = u64::from(AREA);
+    let page2 = head + PAGE as u64;
+    let offset = (0u64).wrapping_sub(PAGE as u64);
+    let (a, b) = (page2 + 0x40, page2 + 0x80);
+    let (word_a, word_b) = (head + 0x40, head + 0x80);
+    let its_head = head + 0x200;
+    let mut all = Family::new();
+    let copy = all.here();
+    all.ends();
+    let owner = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
+    let child = all.here();
+    // Only the first page of the two gets into this process's table.
+    all.0.push(Step::Store(head + 16, 0));
+    super::very_many_mappings(&mut all, 100);
+    all.adds(owner, 3, NUMBER);
+    all.comes_to(SECOND);
+    all.forks(copy, 4);
+    all.ends();
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    for (at, what) in [
+        (head, a),
+        (head + 8, offset),
+        (head + 16, 0),
+        (a, b),
+        (b, head),
+        (word_a, 3 | FUTEX_WAITERS),
+        (word_b, 3 | FUTEX_WAITERS),
+        (its_head, its_head),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(child, 2);
+    all.does(futex(word_a as u32, WAIT, (3 | FUTEX_WAITERS) as u32));
+    all.finds_at(word_a, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    // It has lock A now, and puts it into its own list.
+    all.0.push(Step::Store(word_a, 1));
+    all.0.push(Step::Store(a, its_head));
+    all.0.push(Step::Call(futex(
+        word_b as u32,
+        WAIT,
+        (3 | FUTEX_WAITERS) as u32,
+    )));
+    all.finds_at(word_b, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_one_that(2, 5 << 8);
+    all.ends();
+    alone("robust::the_next_owner_relinks_the_entry", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        let sorted = |h: &Host| {
+            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
+            v.sort();
+            v
+        };
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, SECOND], "before the fork");
+        host.hold(Host::IN_FORK);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, Host::IN_FORK], "in the fork");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![Host::IN_FORK], "the walk waits");
+        host.let_go(Host::IN_FORK);
+        slow.serve(&mut host, |_, _| ());
+        let &(_, news) = slow.news.last().expect("the launch");
+        assert_eq!(
+            news, EXITED,
+            "lock B was never marked: its waiter sleeps for ever ({:?})",
+            slow.news
+        );
+        stop(host)
+    })
+}
+
 /// If a lock in the robust list requires a page copy when memory is exhausted, the process is
 /// killed (`OutOfMemory`) AND the walk still continues to later locks whose pages are already
 /// mapped (such as a shared-memory lock).
@@ -533,7 +728,7 @@ fn a_robust_list_goes_on_without_memory() {
 
 /// A program that was refused memory reads its list without asking for more.
 #[test]
-fn probe_a_refused_program_has_a_list() {
+fn a_refused_program_reads_its_list_without_asking_for_memory() {
     const LIST: u32 = 0x5000_0000;
     const OTHER: u32 = 0x6000_0000;
     let mut all = Family::new();
@@ -550,9 +745,10 @@ fn probe_a_refused_program_has_a_list() {
     all.forks(child, 2);
     all.waits_for_one_that(2, SIGKILL);
     all.ends();
-    alone("robust::probe_a_refused_program_has_a_list", || {
-        without_memory_from(SECOND, &program(&all.0, begins.0))
-    })
+    alone(
+        "robust::a_refused_program_reads_its_list_without_asking_for_memory",
+        || without_memory_from(SECOND, &program(&all.0, begins.0)),
+    )
 }
 
 /// An owner killed by a signal (`SIGKILL`) still walks its robust list, marks its lock
@@ -988,9 +1184,10 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     )
 }
 
-/// A program that was refused memory checks its note BEFORE waiting on `Space::change`: even while
-/// a sibling holds `Space::change` in a long fork, the refused thread returns `NoMemory` without
-/// entering that wait.
+/// A program that was refused memory ends cleanly with `SIGKILL` when its robust list head is on
+/// an untouched page while a sibling attempts a fork. Does not hold the sibling at `Host::IN_FORK`,
+/// because black-box `fake_linux` cannot both set `note.is_here` on the owner and keep a sibling
+/// inside `Space::copy` (`failed.is_none()`).
 #[test]
 fn a_refused_owner_does_not_wait_for_a_change() {
     const LIST: u32 = 0x5000_0000;
@@ -1057,6 +1254,7 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
     all.ends();
 
     let sleeping_sib = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
     all.does(futex(wake_o, WAIT, 0));
     all.leaves();
 
@@ -1147,11 +1345,13 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
     alone(test_name, || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         host.hold(FIRST);
+        host.hold(Host::IN_FORK);
         host.hold(spin);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let before = host.counts();
         let mut saw_first = false;
+        let mut in_fork = 0u64;
         let mut slices = 0u64;
         for _ in 0..200 {
             if slow.news.last() == Some(&(1, EXITED)) {
@@ -1164,6 +1364,12 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
                 host.ring_due();
                 slices += 1;
                 host.let_go(FIRST);
+            } else if held.iter().any(|(_, at)| *at == Host::IN_FORK) {
+                in_fork += 1;
+                host.time_passes(Ticks(SLICE));
+                host.ring_due();
+                slices += 1;
+                host.let_one_pass(Host::IN_FORK);
             } else if held.iter().any(|(_, at)| *at == spin) {
                 host.time_passes(Ticks(SLICE));
                 host.ring_due();
@@ -1171,7 +1377,7 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
                 host.let_one_pass(spin);
             } else {
                 panic!(
-                    "unexpected hold state: held={held:x?}, news={:?}",
+                    "unexpected hold state: held={held:x?}, in_fork={in_fork}, news={:?}",
                     slow.news
                 );
             }
@@ -1191,6 +1397,10 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
             Some(&(1, EXITED)),
             "killed owner did not finish behind computing programs: {:?}",
             slow.news
+        );
+        assert_eq!(
+            in_fork, 3,
+            "the fork had to finish through all three stops while the killed owner waited"
         );
         stop(host)
     })

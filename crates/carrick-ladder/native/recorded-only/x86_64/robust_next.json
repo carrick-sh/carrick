@@ -1,0 +1,34 @@
+{
+  "program": "robust_next",
+  "arch": "x86_64",
+  "program_sha256": "1973697db922104cef9e0779421c7f6c08183e81744134918e375f342d7f1aa8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 240,
+  "stdout_sha256": "e5337ab4c40a0b00696e01ae5eae0bdbb1136726d4515b61fc0866a0b5a1645c",
+  "stdout": "next is writable (control)\n  the lock 10\n  the pending lock 10\nnext is PROT_NONE\n  the lock 10\n  the pending lock 1\nnext is unmapped\n  the lock 10\n  the pending lock 1\nnext straddles into an unmapped page\n  the lock 10\n  the pending lock 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "674f9c95ca8aaf15e3d1864bcaa55e06036f1ecacd50dccbfee8a9ef7317db05",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      56,
+      61,
+      186,
+      273
+    ],
+    "unnoticed": []
+  }
+}
