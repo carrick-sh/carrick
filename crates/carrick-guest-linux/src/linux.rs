@@ -391,10 +391,12 @@ where
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let leaves = |member: &Member<S>, exiting: &mut Exiting<'_, S>| {
-            let mut done = member.thread_goes(&mut exiting.at(), &self.family.called);
-            while !done {
+            let mut more = member.thread_goes(&mut exiting.at(), &self.family.called);
+            while let Some(mode) = more {
                 exiting.pauses();
-                done = member.thread_leaves(&mut exiting.at(), &self.family.called);
+                if member.thread_leaves(&mut exiting.at(), &self.family.called, mode) {
+                    more = None;
+                }
             }
         };
         if wrong!(TheNumberGoesFirst) {

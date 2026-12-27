@@ -2809,15 +2809,14 @@ fn a_creator_thread_notifies_its_children_once() {
                 .collect();
 
             let sib = Called::new(pid(tid.get()), nth);
-            assert!(
-                !parent.thread_goes(&mut at.lend(), &sib),
-                "more than AT_ONCE children must pause between holds"
-            );
+            let mode = parent
+                .thread_goes(&mut at.lend(), &sib)
+                .expect("more than AT_ONCE children must pause between holds");
             assert!(
                 parent.find(at, tid).is_some(),
                 "creator TID stays taken until all its children are notified"
             );
-            while !parent.thread_leaves(&mut at.lend(), &sib) {}
+            while !parent.thread_leaves(&mut at.lend(), &sib, mode) {}
             assert_eq!(parent.find(at, tid), None, "creator TID freed once done");
 
             for (i, child) in sib_children.iter().enumerate() {
@@ -2852,6 +2851,59 @@ fn a_creator_thread_notifies_its_children_once() {
             let mut all = [parent.pid, main_child.pid].to_vec();
             all.extend(sib_children.iter().map(|one| one.pid));
             gets_all(at, first, &all);
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
+
+/// When the last surviving thread of a process is a non-leader thread, it detaches its living
+/// children into `Creator::ProcessEnding` before forgetting its TID. A child that exits before
+/// the parent process finishes leaving must not panic looking up the forgotten creator TID, and
+/// a sibling child that lives until process exit must still receive `PR_SET_PDEATHSIG`.
+#[test]
+fn a_last_non_leader_thread_detaches_its_children_for_process_exit() {
+    const IT: Signal = Signal::SIGUSR1;
+    const ONE: AtItsParentsEnd = AtItsParentsEnd(Some(IT));
+    let name = "family::tests::a_last_non_leader_thread_detaches_its_children_for_process_exit";
+    alone(name, || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let tid = has_a_thread(at, &parent);
+            let nth = parent.find(at, tid).and_then(|who| who.nth);
+            let nth = nth.expect("sibling thread lives");
+            parent.signals.enters(at, nth, SignalSet::EMPTY, None);
+
+            // Main thread exits while sibling still lives.
+            a_thread_goes(at, &parent, Tid::first_of(parent.pid));
+
+            // Sibling (now the last living thread) forks two children with PDEATHSIG.
+            let dies_early = has_a_child_by(at, &parent, nth, pid(tid.get()), CHLD);
+            let lives_on = has_a_child_by(at, &parent, nth, pid(tid.get()), CHLD);
+            for child in [&dies_early, &lives_on] {
+                child.signals.holds_back(at, IT);
+                child.hears_of_its_parent(at, Tid::first_of(child.pid), ONE);
+            }
+
+            // Sibling exits as the last thread: its TID is freed immediately, without notifying yet.
+            let sib = Called::new(pid(tid.get()), nth);
+            assert!(parent.thread_goes(&mut at.lend(), &sib).is_none());
+            assert_eq!(parent.find(at, tid), None, "last thread TID freed");
+            assert!(
+                !lives_on.signals.has_come(at, IT),
+                "last thread defers PDEATHSIG to process exit"
+            );
+
+            // Child exits before parent's Leaving::leaves_some runs: must not panic on forgotten TID.
+            goes(&dies_early, &mut at.lend(), end_of(dies_early.pid));
+
+            // Parent process finishes exiting: remaining living child still gets PDEATHSIG.
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            assert!(
+                lives_on.signals.has_come(at, IT),
+                "living child must hear PDEATHSIG when parent process exits"
+            );
+            goes(&lives_on, &mut at.lend(), end_of(lives_on.pid));
+            gets_all(at, first, &[parent.pid, dies_early.pid, lives_on.pid]);
             assert_eq!(taken(at, first), [])
         })
     })

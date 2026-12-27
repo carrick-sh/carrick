@@ -70,8 +70,6 @@ enum CanTake {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Nth(u64);
 impl Nth {
-    /// No thread (e.g. a child whose creator thread already died and sent `PR_SET_PDEATHSIG`).
-    pub(crate) const NOBODY: Nth = Nth(0);
     /// The one that a process begins with, and that its program's `main` runs in. A signal for the process goes to the lowest that takes it,
     /// so this one comes before all others.
     pub(crate) const FIRST: Nth = Nth(1);

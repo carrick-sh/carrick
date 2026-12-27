@@ -579,27 +579,19 @@ impl<S: Sys> Known<S> {
         parent_pid: Pid,
         parent_children: &Gate<Children<S>, ObjectL, S>,
         child_pid: Pid,
+        replacement: Creator,
     ) {
         let links = parent_children.with(at, |all, _| {
             let child = all.all.get_mut(&child_pid)?;
-            if child.creator == Nth::NOBODY {
+            let Creator::Thread { nth, tid } = mem::replace(&mut child.creator, replacement) else {
                 return None;
-            }
-            let creator = mem::replace(&mut child.creator, Nth::NOBODY);
-            let creator_tid = child.creator_tid;
+            };
             let prev = child.older_of_creator.take();
             let next = child.newer_of_creator.take();
-            Some((creator, creator_tid, prev, next))
+            Some((nth, tid, prev, next))
         });
-        if let Some((creator, creator_tid, prev, next)) = links {
-            self.unlink_links(
-                at,
-                parent_pid,
-                parent_children,
-                creator,
-                creator_tid,
-                (prev, next),
-            );
+        if let Some((nth, tid, prev, next)) = links {
+            self.unlink_links(at, parent_pid, parent_children, nth, tid, (prev, next));
         }
     }
     fn unlink_detached_node(
@@ -609,19 +601,12 @@ impl<S: Sys> Known<S> {
         parent_children: &Gate<Children<S>, ObjectL, S>,
         child: &mut Child,
     ) {
-        if child.creator == Nth::NOBODY {
+        let Creator::Thread { nth, tid } = child.creator else {
             return;
-        }
+        };
         let prev = child.older_of_creator.take();
         let next = child.newer_of_creator.take();
-        self.unlink_links(
-            at,
-            parent_pid,
-            parent_children,
-            child.creator,
-            child.creator_tid,
-            (prev, next),
-        );
+        self.unlink_links(at, parent_pid, parent_children, nth, tid, (prev, next));
     }
     fn detach_one_from_creator(
         &mut self,
@@ -630,9 +615,10 @@ impl<S: Sys> Known<S> {
         parent_children: &Gate<Children<S>, ObjectL, S>,
         creator: Nth,
         creator_tid: Pid,
+        replacement: Creator,
     ) -> Option<Pid> {
         let child_pid = self.creator_head(parent_pid, creator, creator_tid)?;
-        self.unlink_child(at, parent_pid, parent_children, child_pid);
+        self.unlink_child(at, parent_pid, parent_children, child_pid, replacement);
         Some(child_pid)
     }
     /// One process as a signal call sees it, in the hold of the family's lock.
@@ -872,7 +858,7 @@ impl<S: Sys> Known<S> {
             {
                 sent = sent.and_sigchld(orphan)
             }
-            self.unlink_child(at, parent.pid, &parent.children, pid);
+            self.unlink_child(at, parent.pid, &parent.children, pid, Creator::None);
             let process = self.process(parent.pid);
             let (stays, rest) =
                 (parent.signals).hears_of_a_child(at, process, sent, budget, |at, remains| {
@@ -1113,11 +1099,13 @@ enum Says {
     /// What this thread wants to hear when its parent thread or process ends.
     ItsParent(Tid, AtItsParentsEnd),
 }
-/// Whether sibling threads still live when a thread exits.
+/// Whether a leaving thread notifies its children (`PR_SET_PDEATHSIG`) or detaches them for process exit.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Siblings {
-    Remain,
-    None,
+pub(crate) enum ThreadExit {
+    /// Sibling threads remain: notify each detached child with `PR_SET_PDEATHSIG`.
+    Notify,
+    /// Last thread of the process: detach into `Creator::ProcessEnding` so the parent process exit notifies them.
+    ForProcess,
 }
 
 /// The children of a process that has ended go to its heir, dead or alive, in the order in which they had come. If there is none any more,
@@ -1252,7 +1240,7 @@ impl<S: Sys> Leaving<S> {
         (pid, place, child): (Pid, Place<S>, Child),
         (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
     ) -> bool {
-        let notify = child.creator != Nth::NOBODY || wrong!(DeadCreatorsChildGetsItTwice);
+        let notify = child.creator != Creator::None || wrong!(DeadCreatorsChildGetsItTwice);
         let is_living = matches!(child.life, Life::Lives);
         let heir_main = match known.people.get(&heir.pid).map(|n| &n.person) {
             Some(Person::Lives { main, .. }) => Some(*main),
@@ -2309,48 +2297,61 @@ impl<S: Sys> Member<S> {
     }
     /// It's on its way out, and nobody finds it any more. Its signal state goes (passing on any process signals).
     /// If sibling threads remain, notifies up to `AT_ONCE` living children created by this thread (`PR_SET_PDEATHSIG`).
-    /// Returns `true` when done (and forgets the thread's number); if `false`, call [`thread_leaves`](Self::thread_leaves)
-    /// after pausing until it returns `true`.
-    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, its: &Called<S>) -> bool {
-        let siblings = if self.signals.thread_goes(at, its.nth) {
-            Siblings::Remain
+    /// Returns `None` when done (and forgets the thread's number); otherwise returns the [`ThreadExit`]
+    /// mode to pass to [`thread_leaves`](Self::thread_leaves) after pausing.
+    pub(crate) fn thread_goes(
+        &self,
+        at: &mut At<'_, Drain>,
+        its: &Called<S>,
+    ) -> Option<ThreadExit> {
+        let mode = if self.signals.thread_goes(at, its.nth) {
+            ThreadExit::Notify
         } else {
-            Siblings::None
+            ThreadExit::ForProcess
         };
-        self.thread_step(at, its, siblings)
+        (!self.thread_step(at, its, mode)).then_some(mode)
     }
-    /// Continues notifying remaining living children of a dying thread after a pause, forgetting its number once done.
-    pub(crate) fn thread_leaves(&self, at: &mut At<'_, Drain>, its: &Called<S>) -> bool {
-        self.thread_step(at, its, Siblings::Remain)
+    /// Continues detaching (and notifying if `mode` is [`ThreadExit::Notify`]) remaining living children
+    /// of a dying thread after a pause, forgetting its number once done.
+    pub(crate) fn thread_leaves(
+        &self,
+        at: &mut At<'_, Drain>,
+        its: &Called<S>,
+        mode: ThreadExit,
+    ) -> bool {
+        self.thread_step(at, its, mode)
     }
-    fn thread_step(&self, at: &mut At<'_, Drain>, its: &Called<S>, siblings: Siblings) -> bool {
+    fn thread_step(&self, at: &mut At<'_, Drain>, its: &Called<S>, mode: ThreadExit) -> bool {
         let number = its.number();
         let (done, rest, gone) = (self.family.known).with(at, |known, at| {
             let mut rest = None;
             let mut done = true;
-            if siblings == Siblings::Remain {
-                let mut budget = signal::Budget::of_one_hold();
-                for _ in 0..AT_ONCE {
-                    let Some(child) = known.detach_one_from_creator(
-                        at,
-                        self.pid,
-                        &self.children,
-                        its.nth,
-                        number,
-                    ) else {
-                        break;
-                    };
-                    if !wrong!(AThreadsExitSendsNoSignal) {
-                        rest = known.hears_of_its_parents_end(at, child, &mut budget);
-                    }
-                    if rest.is_some() {
-                        done = false;
-                        break;
-                    }
+            let replacement = match mode {
+                ThreadExit::Notify => Creator::None,
+                ThreadExit::ForProcess => Creator::ProcessEnding,
+            };
+            let mut budget = signal::Budget::of_one_hold();
+            for _ in 0..AT_ONCE {
+                let Some(child) = known.detach_one_from_creator(
+                    at,
+                    self.pid,
+                    &self.children,
+                    its.nth,
+                    number,
+                    replacement,
+                ) else {
+                    break;
+                };
+                if mode == ThreadExit::Notify && !wrong!(AThreadsExitSendsNoSignal) {
+                    rest = known.hears_of_its_parents_end(at, child, &mut budget);
                 }
-                if done && known.creator_head(self.pid, its.nth, number).is_some() {
+                if rest.is_some() {
                     done = false;
+                    break;
                 }
+            }
+            if done && known.creator_head(self.pid, its.nth, number).is_some() {
+                done = false;
             }
             let gone = if done && number != self.pid && !wrong!(AThreadsNumberStaysTaken) {
                 known.forgets(number)
@@ -2585,13 +2586,22 @@ struct Child {
     group: Group,
     /// It has become another program since its fork.
     is_another: bool,
-    /// Which thread of its parent created it (`Nth::NOBODY` once notified or ended).
-    creator: Nth,
-    /// TID key of the creator thread in `Known::people` (meaningful when `creator != Nth::NOBODY`).
-    creator_tid: Pid,
+    /// Who still owes `PR_SET_PDEATHSIG` for this child.
+    creator: Creator,
     /// Intrusive doubly-linked list of living children created by the same thread (under `FamilyL`).
     older_of_creator: Option<Pid>,
     newer_of_creator: Option<Pid>,
+}
+/// Who still owes `PR_SET_PDEATHSIG` for a child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creator {
+    /// Already notified (or dead): do not send `PR_SET_PDEATHSIG` again.
+    None,
+    /// Linked on the creator thread's `children_by_me` list.
+    Thread { nth: Nth, tid: Pid },
+    /// Detached by the last exiting thread so its TID can be forgotten immediately;
+    /// still owes `PR_SET_PDEATHSIG` when the parent process exits.
+    ProcessEnding,
 }
 #[derive(Clone, Copy)]
 enum Life {
@@ -2645,14 +2655,10 @@ impl Child {
         if wrong!(AnOrphanIsTheOldProgram) {
             self.is_another = false
         }
-        if matches!(self.life, Life::Lives)
-            && let Some((main, tid)) = heir_info
-        {
-            self.creator = main;
-            self.creator_tid = tid;
-        } else {
-            self.creator = Nth::NOBODY;
-        }
+        self.creator = match (self.life, heir_info) {
+            (Life::Lives, Some((nth, tid))) => Creator::Thread { nth, tid },
+            _ => Creator::None,
+        };
         self.older_of_creator = None;
         self.newer_of_creator = None;
         if wrong!(AnOrphanKeepsItsSignal) {
@@ -2818,8 +2824,10 @@ impl<S: Sys> Children<S> {
             at_its_end,
             group,
             is_another: false,
-            creator,
-            creator_tid,
+            creator: Creator::Thread {
+                nth: creator,
+                tid: creator_tid,
+            },
             older_of_creator: None,
             newer_of_creator: None,
         };
@@ -2947,7 +2955,7 @@ impl<S: Sys> Children<S> {
             Child {
                 turn,
                 life,
-                creator: Nth::NOBODY,
+                creator: Creator::None,
                 older_of_creator: None,
                 newer_of_creator: None,
                 ..child
