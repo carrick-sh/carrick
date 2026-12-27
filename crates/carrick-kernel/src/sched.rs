@@ -38,6 +38,9 @@ pub(crate) const SLICE: Duration = Duration::from_millis(3);
 /// How long a CPU may put off a wake at most, while a program computes: a tenth of a slice. So a wrong guess costs no more than that, and
 /// a program whose guesses are right pays for one alarm in this time.
 const BRAKES_IN_A_SLICE: u64 = 10;
+/// A thread may lose a twentieth of its time by wrong guesses, and saves up no more than one brake costs. So two that wake each other lose a
+/// tenth at most, whatever they do. That the host held one up for a moment is within that, and then changes nothing.
+const WRONG_GUESS_COUNTS: u64 = 20;
 /// Maximum number of CPUs a `u64` mask can represent.
 const MAX_CPUS: usize = u64::BITS as usize;
 
@@ -68,7 +71,8 @@ enum Woke {
 enum Shown {
     Nothing,
     Once,
-    /// Its CPU keeps the next one that it wakes.
+    /// Its CPU keeps the next one that it wakes, if that one has shown it too. Otherwise that one would work here, and the CPU that it left
+    /// would sleep for longer: the next crossing takes longer then.
     Twice,
 }
 /// What this CPU keeps, and no other CPU touches.
@@ -614,6 +618,8 @@ pub struct Seat {
     woken_at: Cell<Option<Ticks>>,
     /// Only the thread's own CPU uses it.
     shown: Cell<Shown>,
+    /// It owes nothing until then. Each wrong guess moves it on by [`WRONG_GUESS_COUNTS`] times its cost. Only the thread's own CPU uses it.
+    owes_again: Cell<Ticks>,
     cpu: OnCpu<AtomicU32>,
     /// Where it may run. It only changes under the run queue's lock (`CpuL`).
     allowed: Cell<CpuSet>,
@@ -660,6 +666,7 @@ impl Seat {
             has_run: Cell::new(false),
             woken_at: Cell::new(None),
             shown: Cell::new(Shown::Nothing),
+            owes_again: Cell::new(Ticks(0)),
             cpu: OnCpu::new(AtomicU32::new(0)),
             allowed: Cell::new(CpuSet(u64::MAX)),
         }
@@ -670,6 +677,7 @@ impl Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
         seat.has_run.set(true);
+        seat.shown.set(Shown::Twice);
         seat.allowed.set(CpuSet(allowed));
         seat
     }
@@ -1224,6 +1232,7 @@ impl RunQueue {
         }) = own
             && joins == Joins::AtTheEnd
             && this.has_run.get()
+            && (this.shown.get() == Shown::Twice || wrong!(OneIsEnough))
             && (allowed & bit(cpu) != 0 || wrong!(ADebtForWhomItMayNotRun))
             && (!self.has_work_for(cpu) || wrong!(ACpuOwesTwice))
             && self.asleep & allowed != 0
@@ -2136,11 +2145,13 @@ impl<A: Arch> Desk<A> {
             Woke::InThisCall(_) | Woke::BeforeThisCall(_) => {}
             Woke::Nobody => self.cpu.woke.set(Woke::InThisCall(at)),
             Woke::AndGoesOn => {
-                this.shown.set(Shown::Nothing);
+                self.was_wrong(this, None);
                 self.cpu.woke.set(Woke::InThisCall(at))
             }
         }
-        let has_shown = this.shown.get() == Shown::Twice || wrong!(EverybodyMayOwe);
+        let is_trusted = this.shown.get() == Shown::Twice
+            && (at >= this.owes_again.get() || wrong!(AWrongGuessCostsNothing));
+        let has_shown = is_trusted || wrong!(EverybodyMayOwe);
         Some(OwnWake {
             on: self.cpu.id(),
             at,
@@ -2154,15 +2165,29 @@ impl<A: Arch> Desk<A> {
             Woke::InThisCall(then) | Woke::BeforeThisCall(then) => {
                 let took = Ticks(A::now().0.saturating_sub(then.0));
                 match this.shown.get() {
-                    _ if !queue.is_soon(took) => Shown::Nothing,
+                    _ if !queue.is_soon(took) => return self.was_wrong(this, Some(took)),
                     Shown::Nothing if !wrong!(OnceIsEnough) => Shown::Once,
                     Shown::Nothing | Shown::Once | Shown::Twice => Shown::Twice,
                 }
             }
             Woke::AndGoesOn if wrong!(AWrongGuessIsForgiven) => return,
-            Woke::AndGoesOn => Shown::Nothing,
+            Woke::AndGoesOn => return self.was_wrong(this, None),
         };
         this.shown.set(shown)
+    }
+    /// The thread hasn't slept soon. It did so after that long, or not at all: then its brake has rung, or a call has ended.
+    fn was_wrong(&self, this: &Seat, slept_after: Option<Ticks>) {
+        let has_shown = this.shown.replace(Shown::Nothing) == Shown::Twice;
+        let (now, until) = (A::now(), this.owes_again.get());
+        if !has_shown || now < until {
+            return; // nobody has guessed
+        }
+        // More than the brake allows it can't have cost. The rest was the host.
+        let most = self.cpu.brakes_after;
+        let cost = slept_after.map_or(most, |took| took.min(most));
+        let [saved, spent] = [most, cost].map(|ticks| ticks.0.saturating_mul(WRONG_GUESS_COUNTS));
+        let from = until.0.max(now.0.saturating_sub(saved));
+        this.owes_again.set(Ticks(from.saturating_add(spent)))
     }
     fn do_put_action(&self, action: PutAction) {
         match action {
@@ -2261,7 +2286,7 @@ impl<A: Arch> Desk<A> {
                     unsafe {
                         // That it lost its CPU says nothing about it.
                         if self.cpu.woke.replace(Woke::Nobody) == Woke::AndGoesOn {
-                            seat.as_ref().shown.set(Shown::Nothing)
+                            self.was_wrong(seat.as_ref(), None)
                         }
                         seat.as_ref().state.set(SeatState::Saved);
                         ready_at_end::<A>(seat, &mut at.lend())
