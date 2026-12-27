@@ -1,7 +1,7 @@
 # How long do programs take on carrick, and how long in Docker? Both run in the same virtual machine, by turns, on x86-64.
 # Nobody else uses that machine. It runs the code of the commit that somebody names, so it has no secrets and no cache.
 name: docker-times
-run-name: "times against Docker at ${{ inputs.commit || github.sha }}"
+run-name: "times against Docker at ${{ inputs.commit }}"
 on:
   workflow_dispatch:
     inputs:
@@ -9,8 +9,6 @@ on:
         description: The commit to measure, with all its 40 digits
         required: true
         type: string
-  push:
-    branches: [try/docker-times]
 permissions:
   contents: read
 cache-mode: none
@@ -23,16 +21,21 @@ jobs:
       fail-fast: false
       matrix:
         # Each line is one machine, so that all of it is there in about the time that the longest takes.
+        # Nothing with four CPUs: these machines have four, but only two cores.
         rows:
           - calls lines forks pingpong
           - rewrite forks-1-mib forks-64-mib forks-64-mib-written
           - forks-64-mib-written-beside forks-512-mib forks-64-mib-read
           - starts debian-true debian-pipeline alpine-pipeline
-          - "--cpus=4 touches-1-apart touches-4-apart touches-4-processes-apart pairs-1 pairs-4"
     steps:
+      # Never write an input into a command itself: a shell would read it.
+      - run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
+        env:
+          COMMIT: ${{ inputs.commit }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit || github.sha }}
+          ref: ${{ inputs.commit }}
           persist-credentials: false
       # Hosted runners have KVM, but only root may open it.
       - run: |
