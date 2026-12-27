@@ -97,13 +97,14 @@ static STEP: AtomicU32 = AtomicU32::new(0);
 static LENT: AtomicPtr<Gate<Lent, ObjectL, Machine>> = AtomicPtr::new(null_mut());
 struct Lent(Option<Sole>);
 impl State for Lent {
+    type Shared = ();
     type Want = ();
     type Got = Sole;
     const NAME: &'static str = "another thread's proof";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0.is_some()
     }
-    fn take(&mut self, _: &()) -> Sole {
+    fn take(&mut self, _: &(), _: &()) -> Sole {
         self.0.take().expect("`ready` said so")
     }
 }

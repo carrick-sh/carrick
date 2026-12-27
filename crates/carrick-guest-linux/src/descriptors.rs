@@ -446,14 +446,15 @@ struct CopySlots(usize);
 #[derive(Clone, Copy, Debug)]
 struct WantCopy;
 impl State for CopySlots {
+    type Shared = ();
     type Want = WantCopy;
     type Got = ();
     const NAME: &'static str = "descriptor copy slots";
     const FIFO: bool = true;
-    fn ready(&self, _: &WantCopy) -> bool {
+    fn ready(&self, _: &(), _: &WantCopy) -> bool {
         self.0 < MOST_COPIES || wrong!(UnlimitedCopies)
     }
-    fn take(&mut self, _: &WantCopy) {
+    fn take(&mut self, _: &(), _: &WantCopy) {
         self.0 = self.0.saturating_add(1);
     }
 }

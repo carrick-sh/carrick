@@ -375,6 +375,13 @@ unsafe impl<A: Arch> Platform for Real<A> {
         }
         stays
     }
+    #[inline]
+    fn fast_path_check() {
+        if cfg!(debug_assertions) {
+            let desk = Desk::<A>::here();
+            desk.checker.lets_go_on(desk);
+        }
+    }
 }
 
 /// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
@@ -740,7 +747,8 @@ impl RunQueue {
 /// had an interrupt, and that sets a bit in its own [`CpuHead::pending`]. So nothing has changed that the check
 /// looks at: the threads' words, the gates with their queues and nodes, what the personalities keep, and the
 /// CPUs' counts of waiting objects. All of that is changed by a CPU that runs kernel code, and each such change
-/// takes the kernel's lock. So the lock is where a checked build notices a CPU that went on.
+/// takes the kernel's lock (or calls [`Platform::fast_path_check`] on lock-free `RwMutex` fast paths). So both
+/// are where a checked build notices a CPU that went on.
 ///
 /// It also knows who has the lock: [`Event::WaitsForLock`].
 pub(crate) struct Checker {

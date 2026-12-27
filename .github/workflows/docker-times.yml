@@ -26,10 +26,11 @@ jobs:
         # A new timed program needs a place here: nothing notices one that is missing.
         rows:
           - calls lines forks pingpong
-          - rewrite forks-1-mib forks-64-mib=30000 forks-64-mib-written=30000
+          - rewrite forks-1-mib forks-64-mib forks-64-mib-written
           - forks-64-mib-written-beside forks-512-mib forks-64-mib-read
           - starts=16000 debian-true=6000 debian-pipeline=4500 alpine-pipeline
           - debian-sort
+          - contended contended-long trees
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |
