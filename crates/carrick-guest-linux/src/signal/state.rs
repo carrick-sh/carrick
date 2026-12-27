@@ -290,7 +290,7 @@ impl<'a, S: Sys> ForThread<'a, S> {
     }
     #[cfg(carrick_planted)]
     pub(crate) fn repost_if_any(self, at: &mut At<'_, Top>, thread: &Thread<S>) {
-        self.process.repost_if_any(at, self.tid, thread)
+        self.process.repost_if_any(at, self.nth, thread)
     }
     pub(crate) fn apply_handler_mask(
         self,
@@ -1719,12 +1719,12 @@ impl<S: Sys> OfProcess<S> {
             }
         })
     }
-    /// `tid` has taken its alert, and doesn't look for its signal yet. So `SIGNAL` is posted again if there is still one that it may take,
+    /// `nth` has taken its alert, and doesn't look for its signal yet. So `SIGNAL` is posted again if there is still one that it may take,
     /// its own or the process's. Only a planted mistake needs that.
     #[cfg(carrick_planted)]
-    pub(crate) fn repost_if_any(&self, at: &mut At<'_, Top>, tid: Tid, thread: &Thread<S>) {
+    pub(crate) fn repost_if_any(&self, at: &mut At<'_, Top>, nth: Nth, thread: &Thread<S>) {
         self.all.with(at, |all, at| {
-            let one = all.one(tid);
+            let one = all.one(nth);
             if one.taken.is_some() || one.has_any(all.for_process) {
                 thread.post(at, SIGNAL)
             }
