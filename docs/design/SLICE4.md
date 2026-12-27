@@ -1295,8 +1295,8 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **28** | Two threads of one process call `vfork` at once | Each wakes only for its own child | Fake: `two_lend_at_once` |
 | **29** | A clock that is corrected beside somebody who reads it | Both numbers belong together | **Model:** `a_wall_in_two_halves` |
 | **30** | A thread with `rseq` goes to another CPU as its page is missing | The number that it finds is that of the CPU that it's on | Real: `restarts` |
-| **31** | One thread closes a descriptor, another's call has it, a third opens a file that gets its number | The call ends on the old one (S8) | Real: with a pipe |
-| **32** | A write to a full pipe beside a sibling's fork | The writer has the pipe's turn and waits for the list of mappings. The fork has the list and never wants a turn. So both go on | Fake: with the pipe's reader waiting too |
+| **31** | One thread closes a descriptor, another's call has it, a third opens a file that gets its number | The call ends on the old one (S8) | Fake: `a_call_keeps_its_file_after_close_and_reuse` (on the fake CPU the close, reopen, and write order is forced every time) |
+| **32** | A write to a full pipe beside a sibling's fork | The writer has the pipe's turn and waits for the list of mappings. The fork has the list and never wants a turn. So both go on | Fake: `a_write_to_a_full_pipe_beside_a_fork` (with the pipe's reader waiting too) |
 | **33** | `fork` beside another thread's `exit_group` | The child is there before the end and goes with its container, or it never was. The one that forks hears of the end by asking | **Model:** `forks::a_siblings_end` |
 | **34** | `fork` beside another thread's `execve` | The child lives on, or it never was. Nobody is alone while the one that forks is still there | **Model:** `forks::a_sibling_that_wants_to_be_alone` |
 | **35** | `exit_group` beside another thread's `execve` | One of them has its way: the new program goes on alone, or the process ends with `exit_group`'s code | **Model:** `alone_beside_an_end` |
