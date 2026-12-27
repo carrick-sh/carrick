@@ -326,7 +326,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 2. The same rows are measured again with 4 and with 8 CPUs: `touches`, apart and together, with threads and with processes. One more row counts wakes between threads.
 3. If more than 10% of the time on 8 CPUs is still waiting, the free frames get a lock of their own first (`HeapL`). Then it's measured again. The run queue, the gates and an object's pages come after that, and the counts by level say which.
 
-**Steps 2 and 3 were done on 2026-12-27, and step 3 brings nothing any more.** It's still far over 10%, but with a lock of their own the free frames are no faster. 4.14 has the numbers. So the free frames stay under the one lock, and each CPU keeps a few free pages instead (#5295). `ObjectL` is what has to go first (4.14).
+**Steps 2 and 3 were done on 2026-12-27, and step 3 brings nothing any more.** It's still far over 10%, but with a lock of their own the free frames are no faster. 4.14 has the numbers. So the free frames stay under the one lock. Fewer holds are to help instead: each CPU would keep a few free pages (#5295, paused and not on `main`). `ObjectL` is what has to go first (4.14).
 
 *Why the plan had the free frames first:* they gave the most for the least. Four processes touched new memory on 4 CPUs, before step 1. It took this long for a page *(KVM in a virtual machine, x86-64, the median of 6 runs, #5146)*:
 
@@ -1094,13 +1094,13 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 **What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
 
-**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md`, the "Stop if" of slice 4). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
 
 *Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
 
 *Done when* the table is filled in, and the decision stands in section 4.
 
-**What was measured** on 2026-12-27, on `main` at 8927b406e7: KVM on x86-64, in a virtual machine with 8 CPUs. How long CPUs waited for the one lock, in % of the machine's CPU time. The levels are what somebody wanted, and all of them wait for the same lock. Each range is over four to seven turns with 8 CPUs, with memory that is new to the host and memory that isn't. `contended` and `sort` had two turns, with new memory. With 4 CPUs there were one or two. Each turn is ten runs beside Docker. #5146 has each turn, the commands and the commits.
+**What was measured** on 2026-12-27, on `main` at 8927b406e7: KVM on x86-64, in a virtual machine with 8 CPUs. How long CPUs waited for the one lock, in % of the machine's CPU time. The levels are what somebody wanted, and all of them wait for the same lock. Each range is over four to seven turns with 8 CPUs, with memory that is new to the host and memory that isn't. `contended` and `sort` had two turns, with new memory. With 4 CPUs there were one or two. Each turn is ten runs beside Docker. #5146 has each turn, the commands and the commits. **The numbers in this table are too high, measured with counters.** That goes for the shares, and for the times against Docker.
 
 | | 8 CPUs | who waits | 4 CPUs | times Docker's median, 8 CPUs |
 |---|---|---|---|---|
@@ -1113,7 +1113,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | `contended-long` | 8 to 9 | `CpuL` 5 to 6, `ObjectL` 2 | 6 | 1.2 |
 | `sort` with four threads | 1 | `HeapL` | 2 | 1.2 to 1.3 |
 
-**The second rule,** a byte through pipes, 8 CPUs. It can be read in two ways, so both were measured. In brackets it's the same without the counters:
+**The second rule,** a byte through pipes, 8 CPUs. It can be read in two ways, so both were measured. The numbers outside the brackets are too high, measured with counters. In brackets it's the same without them, from one turn of ten runs:
 
 | | rate against one | times Docker's median | waits, in % |
 |---|---|---|---|
@@ -1126,15 +1126,17 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 
 **What is decided** (director, 2026-12-27):
 
-1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU keeps a few free pages (#5295). The rows of `touches` are measured again with it, and this slice doesn't wait for that.
+1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU would keep a few free pages (#5295, paused and not on `main`). When it lands, the rows of `touches` are measured again, and this slice doesn't wait for that.
 2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
-3. **Both of the design's marks are missed:** nearly every row with 8 CPUs waits over 10%, and eight processes with a pipe each get under 3 times the rate of one.
+3. **The design's second rule says split:** eight processes with a pipe each get under 3 times the rate of one. The first can't be asked yet, because it's about the stress, and that comes with slice 5. But most rows with 8 CPUs wait over 10%.
 
-**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 9.6 times as long. It's an exception for this one test, and the limit itself stays.
+**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 9.6 times as long, in one turn of ten runs. It's an exception for this one test, and the limit itself stays.
 
-**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds: first fewer holds for each byte, then a lock of its own for `ObjectL`. The alarm stays too: slice 5 can't close while the lock is over its mark.
+**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds: first fewer holds for each byte, then a lock of its own for `ObjectL`. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
 
-**What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed for a judgement of D7. Not measured: a Mac, bare KVM, and `storm`.
+**What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
+
+**What wasn't measured, and when it is:** `storm` belongs to the stress of slice 5. A Mac's row of `bytes-8-alone` comes with slice 5's work on it. Neither has to be there before this slice closes. Bare KVM isn't needed: carrick and Docker are compared in the same virtual machine (owner, 2026-12-26).
 
 ---
 
@@ -1213,7 +1215,7 @@ On KVM the largest part of the difference is no thread and no lock. It's the fir
 | | Question | How it's decided | Until then |
 |---|---|---|---|
 | **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. 4.11's first remedy is already on `main` (#4821); these numbers decide *whether* another remedy is built, and a trace of the same row decides *what* (see below) | none of the remaining remedies is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
-| **2** | Must a lock be split, and which? | 4.14. **Answered on 2026-12-27:** by both of the design's rules, yes: `ObjectL` first, and not the free frames. This slice may close before that, and it's the first speed work of slice 5 (owner, 4.14) | one lock |
+| **2** | Must a lock be split, and which? | 4.14. **Answered on 2026-12-27:** by the design's second rule, yes: `ObjectL` first, and not the free frames. This slice may close before that, and it's the first speed work of slice 5 (owner, 4.14) | one lock |
 | **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
 | **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
 | **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
@@ -1389,12 +1391,12 @@ It closes when
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
 - no row of 3.4 is open,
-- 4.14's table is filled in, and the lock is split or the numbers say why not,
+- 4.14's table is filled in, and the lock is split or the numbers say why not. **Met by an exception** (owner, 2026-12-27): the numbers say split, `bytes-8-alone` takes more than four times as long as in Docker, and this slice may close all the same. Of the runs that 4.14 asks for, `storm` and the Mac's row of `bytes-8-alone` come in slice 5, and bare KVM isn't needed,
 - and `docs/linux.md` says what isn't written: `epoll` and so Go, handlers and so `pthread_cancel`, mutexes with priorities, a wall clock that is set during a sleep, equal shares for everybody.
 
 **Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.
 
-**What it leaves for the next ones.** Slice 5 gets `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, `sched_setaffinity` for another thread or process and the processor time of ended children (both: owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
+**What it leaves for the next ones.** Slice 5 gets `bytes-8-alone` as its first speed work (4.14), `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, `sched_setaffinity` for another thread or process and the processor time of ended children (both: owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
 
 ## Handed over from slice 3
 
