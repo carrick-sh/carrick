@@ -1942,6 +1942,9 @@ impl<S: Sys> Space<S> {
         if matches!(to, Becomes::Forgotten) && wrong!(AForgetDoesntFlush) {
             old.pretend()
         }
+        if wrong!(WhatNobodyTouchedIsFlushed) && matches!(to, Becomes::Free) {
+            old.flushes(piece)
+        }
         if flushes {
             old.release(at)
         }
