@@ -1,6 +1,6 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Last, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Then,
+    About, Asks, Counted, Last, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     Vacant, Whose,
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
@@ -36,7 +36,7 @@ pub struct Space<S: Sys> {
     root: <S::A as Arch>::Root,
     pub(crate) layout: LayoutLock<S>,
     /// Behind all that has memory.
-    last: Last<S>,
+    pub(crate) last: Last<S>,
     nr: SpaceNr,
 }
 /// Tells a space from all others, as long as the machine lives. A copy of a space is another one.
@@ -1722,16 +1722,16 @@ impl<S: Sys> Space<S> {
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        self.last.one_more(at)
+        self.last.one_more(at, self.number())
     }
     /// Whether more than one program has it. That may change as soon as this has answered.
     pub fn others_have_it<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.last.has_several(at)
     }
-    /// A program lets go of it: it ends, or becomes another. `then` says whether it ends because it was refused a page. Then whoever
+    /// A program lets go of it: it ends, or becomes another. `refused` is that program if it ends because it was refused a page. Whoever
     /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
-    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, then: Then) {
-        self.last.one_less(at, then)
+    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, refused: Option<&Asks<S>>) {
+        self.last.one_less(at, refused)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

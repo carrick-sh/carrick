@@ -18,7 +18,7 @@
 //! Two rules for whoever comes later. Whoever stands in line holds nothing for which a thread of another program waits in a way that a kill
 //! doesn't end, because all threads of a refused program have to go. And once there is a wait for the host that a kill doesn't end, such a
 //! program must not hold up the line: whoever brings that wait says who takes the notes back.
-use crate::{Sys, frames::a_refused_program_is_gone};
+use crate::{Space, Sys, frames::a_refused_program_is_gone};
 use carrick_sync::{AskL, At, AtomU64, Current, Gate, Level, MayAllocate, ObjectL, Prompt, State};
 use carrick_wire::{check, wrong};
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -75,7 +75,7 @@ impl<S: Sys> Asks<S> {
     }
     /// All that a thread had is on this CPU's list, and its stack too. If it was the last one of a program that ends for want of memory,
     /// the first in line for memory hears of it once this CPU's list is empty.
-    pub fn has_one_less(&self) {
+    pub fn has_one_less<H: Level>(&self, at: &mut At<'_, H>) {
         // Its CPU said that it gives something before this, and the last one sees that.
         let before = self.threads.sub(1, AcqRel);
         check(
@@ -83,8 +83,16 @@ impl<S: Sys> Asks<S> {
             "PAGE: a stack comes back that its program doesn't know",
         );
         if before == 1 && self.then() == Then::Ends {
-            a_refused_program_is_gone::<S>()
+            a_refused_program_is_gone(at, self)
         }
+    }
+    /// Whether another thread is there. One that has gone counts until its stack is back.
+    pub(crate) fn has_several(&self) -> bool {
+        self.threads.load(Relaxed) > 1
+    }
+    /// Itself, if it ends because it was refused a page.
+    pub fn if_refused(&self) -> Option<&Self> {
+        (self.then() == Then::Ends).then_some(self)
     }
     /// Once it ends, that stays so. Whoever gets the turn, and the last thread that goes, sees what each thread before it has heard.
     pub fn then(&self) -> Then {
@@ -156,9 +164,22 @@ impl<S: Sys> WasRefused<S> {
 pub struct Asker<'a, S: Sys> {
     /// `None` for the kernel's own threads. They have no turn.
     pub program: Option<&'a Asks<S>>,
-    /// The thread's own, if its program ends unless there is memory.
-    pub or_ends: Option<&'a WasRefused<S>>,
+    /// If its program ends unless there is memory.
+    pub or_ends: Option<OrEnds<'a, S>>,
 }
+/// For a thread whose program ends unless there is memory.
+pub struct OrEnds<'a, S: Sys> {
+    /// The thread's own.
+    pub refused: &'a WasRefused<S>,
+    /// The program's. `None` only in a test, where a program needs none.
+    pub space: Option<&'a Space<S>>,
+}
+impl<S: Sys> Clone for OrEnds<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S: Sys> Copy for OrEnds<'_, S> {}
 impl<S: Sys> Clone for Asker<'_, S> {
     fn clone(&self) -> Self {
         *self

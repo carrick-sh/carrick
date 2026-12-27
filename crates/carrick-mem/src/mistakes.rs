@@ -201,6 +201,35 @@ carrick_wire::mistakes! {
         says "another program is refused although a program's memory is on its way back",
         "carrick-kernel model::memory::one::the_last_to_go_isnt_the_last_to_give"
             says "another program is refused although a program's memory is on its way back"];
+    /// A refused program has a note although another program has its memory. That one stands in line with the space's `change`, a sibling
+    /// needs `change` for its farewell, and the two wait for each other.
+    ASharedSpaceKeepsTheNote => ["carrick-ladder in_line::a_farewell_and_a_fork_dont_wait_for_each_other"
+        says "a farewell and a fork wait for each other",
+        "carrick-kernel model::memory::many::a_farewell_beside_a_borrowers_fork"
+        says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_farewell_beside_a_borrowers_fork"
+            says "a thread sleeps for ever"];
+    /// A refused program with one thread loses its note because another program has its memory. But its farewell waits for nobody, and its
+    /// stack comes back.
+    OneThreadLosesTheNote => ["carrick-kernel model::memory::many::one_thread_in_a_shared_space"
+        says "another program is refused although a program's memory is on its way back",
+        "carrick-kernel model::memory::one::one_thread_in_a_shared_space"
+            says "another program is refused although a program's memory is on its way back"];
+    /// The same as with the borrower's fork, if the other program gets the memory only after the refusal.
+    ALaterChildLeavesTheNote => ["carrick-kernel model::memory::many::a_farewell_beside_a_later_child"
+        says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_farewell_beside_a_later_child"
+            says "a thread sleeps for ever"];
+    /// A refused program without a note goes, and strikes out that of another one, whose memory is still on its way back.
+    AProgramStrikesOutAnothersNote => ["carrick-kernel model::memory::many::a_program_without_a_note_goes"
+        says "PAGE: a note is struck out, and there was none",
+        "carrick-kernel model::memory::one::a_program_without_a_note_goes"
+            says "PAGE: a note is struck out, and there was none"];
+    /// A refused program without a note is the last one that has its space, and makes a note for that all the same.
+    ASpaceIsNotedWithoutItsProgram => ["carrick-kernel model::memory::many::a_noted_program_gets_a_child"
+        says "PAGE: a note is struck out, and there was none",
+        "carrick-kernel model::memory::one::a_noted_program_gets_a_child"
+            says "PAGE: a note is struck out, and there was none"];
     /// A thread hears that its program ends for want of memory, and stands in line all the same.
     ASiblingAsksAgain => ["carrick-ladder in_line::a_program_ends_with_all_its_threads_before_anybody_else"
         says "another program is refused although a program's memory is on its way back"];

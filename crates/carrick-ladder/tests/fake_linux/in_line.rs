@@ -255,3 +255,144 @@ fn a_memory_that_a_child_has_isnt_waited_for() {
         },
     )
 }
+/// The first program has two threads, and another program is in its memory. One thread is refused a page. Then the other program forks, and
+/// there are only so many pages that it finds none in the middle of it. The second thread has been killed by then, and has two things to say:
+/// its word becomes 0, and whoever wants its mutex hears that the owner has died. Both are in pages that it can't write to before the fork is
+/// over. So the fork has to hear ENOMEM, or both wait for ever. The program that goes on looks at both.
+#[test]
+fn a_farewell_and_a_fork_dont_wait_for_each_other() {
+    const FORKS: u64 = ITS_SECOND_WANTS;
+    const LEAVES: u64 = ANOTHER_WANTS;
+    const GIVES_SOME: u64 = ALL_ARE_THERE;
+    const FIRST_ONE: u32 = 2;
+    const SECOND_THREAD: u32 = 3;
+    const BEFORE: u32 = 4;
+    const IN_ITS_MEMORY: u32 = 5;
+    /// A robust list with one mutex.
+    const LIST: u64 = FAR;
+    const MUTEX: u64 = LIST + 0x40;
+    const OWNER: u64 = MUTEX + 8;
+    const OWNER_DIED: u64 = 1 << 30;
+    const LIST_LEN: u64 = 24;
+    let mut all = Family::new();
+    let ends = all.here();
+    all.ends();
+    let second = all.here();
+    all.does([SET_ROBUST_LIST, LIST, LIST_LEN]);
+    all.comes_to(LEAVES);
+    all.ends();
+    let forks = all.here();
+    all.comes_to(FORKS);
+    all.asks([CLONE, SIGCHLD, 0], Errno::ENOMEM.into());
+    all.comes_to(IN_THE_MIDDLE);
+    all.finds_at(NUMBER.into(), 0);
+    all.finds_at(OWNER, OWNER_DIED);
+    all.ends();
+    let fills = all.here();
+    all.maps([PLACE, MANY * LEN], 3, 0, true);
+    // The copies of these need more memory than there is.
+    very_many_mappings(&mut all, 600);
+    let owner = SECOND_THREAD.into();
+    for (at, word) in [
+        (LIST, MUTEX),
+        (LIST + 8, 8),
+        (LIST + 16, 0),
+        (MUTEX, LIST),
+        (OWNER, owner),
+    ] {
+        all.0.push(Step::Store(at, word))
+    }
+    all.adds(second, SECOND_THREAD, NUMBER);
+    // From here on nobody may write to its pages. Whoever does so next gets that right back, and needs no memory for it.
+    all.forks(ends, BEFORE);
+    all.waits(BEFORE, BEFORE);
+    all.lends([CLONE, CLONE_VM | SIGCHLD, 0], forks, IN_ITS_MEMORY);
+    all.comes_to(FILLS);
+    touches(&mut all, 0..MANY);
+    all.ends();
+    let begins = all.here();
+    all.comes_to(BEGINS);
+    all.forks(fills, FIRST_ONE);
+    all.maps([PLACE, SOME * LEN], 3, 0, true);
+    touches(&mut all, 0..SOME);
+    // From here on that page is its own, and the wait needs no memory for it.
+    all.0.push(Step::Store(OWN, 0));
+    all.comes_to(GIVES_SOME);
+    all.does([MUNMAP, PLACE.into(), (SOME * LEN).into()]);
+    all.waits_for_one_that(FIRST_ONE, SIGKILL);
+    all.waits_for_one_that(IN_ITS_MEMORY, 0);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone(
+        "in_line::a_farewell_and_a_fork_dont_wait_for_each_other",
+        || {
+            let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
+            host.stop_the_clock();
+            let are_at = |host: &Host, mut places: Vec<u64>, what: &str| {
+                let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                held.sort();
+                places.sort();
+                assert_eq!(held, places, "{what}")
+            };
+            for at in [
+                BEGINS,
+                HERE,
+                FILLS,
+                GIVES_SOME,
+                FORKS,
+                LEAVES,
+                IN_THE_MIDDLE,
+            ] {
+                host.hold(at)
+            }
+            launch_linux(&mut host, 2, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            // While a CPU is held, it may be the one that has to hear of another job. So the thief comes before the others do.
+            let steps = [Step::Load(HERE), Step::Call([TAKE_AWAY, LEFT, 0])];
+            launch(&mut host, 1, [0; 3], &code(&steps));
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(BEGINS);
+            slow.serve(&mut host, |_, _| ());
+            let all_five = vec![HERE, FILLS, GIVES_SOME, FORKS, LEAVES];
+            are_at(&host, all_five, "all are there");
+            let stacks = host.out().stacks;
+            host.let_go(HERE);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.out().stacks + 1, stacks, "the thief has gone");
+            let stacks = host.out().stacks;
+            host.let_go(FILLS);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.out().stacks + 1, stacks, "one is refused, and goes");
+            host.let_go(GIVES_SOME);
+            slow.serve(&mut host, |_, _| ());
+            host.hold(Host::IN_FORK);
+            host.let_go(FORKS);
+            slow.serve(&mut host, |_, _| ());
+            are_at(&host, vec![LEAVES, Host::IN_FORK], "it forks");
+            host.let_go(LEAVES);
+            slow.serve(&mut host, |_, _| ());
+            are_at(
+                &host,
+                vec![Host::IN_FORK],
+                "the farewell waits for the fork",
+            );
+            host.let_go(Host::IN_FORK);
+            slow.serve(&mut host, |_, _| ());
+            are_at(
+                &host,
+                vec![IN_THE_MIDDLE],
+                "a farewell and a fork wait for each other",
+            );
+            host.let_go(IN_THE_MIDDLE);
+            slow.serve(&mut host, |_, _| ());
+            assert!(
+                slow.news.contains(&(2, EXITED)),
+                "a word or a mutex isn't as the farewell leaves it: {:?}",
+                slow.news
+            );
+            launch(&mut host, 3, [0; 3], &code_of_a_gift());
+            slow.serve(&mut host, |_, _| ());
+            stop(host)
+        },
+    )
+}

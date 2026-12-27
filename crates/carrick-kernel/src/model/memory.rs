@@ -4,9 +4,9 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        Asking, beside, calls, enable_pockets, faults, have_pages, idle_until_wake, join_all,
-        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
-        reach, register_wake, runs, start_with, take_wake, wait_for, wake_cpu,
+        Asking, beside, calls, enable_pockets, faults, faults_in, have_pages, idle_until_wake,
+        join_all, nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count,
+        on_pause, reach, register_wake, runs, start_with, take_wake, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
@@ -18,7 +18,7 @@ use carrick_mem::{
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
-use std::{iter, sync::Arc};
+use std::{array, iter, sync::Arc};
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
@@ -45,6 +45,13 @@ scenarios! {
     two_of_a_program_ask_an_empty_pocket = two_ask_an_empty_pocket::<ONE>, Some(1), Some(1);
     a_refused_call_refuses_no_sibling = beside_a_refused_call::<ONE>, None, None;
     the_last_to_go_isnt_the_last_to_give = goes_before_a_sibling_gives::<ONE>, Some(2), Some(2);
+    a_farewell_beside_a_borrowers_fork = goes_beside_a_borrowers_fork::<false, false, ONE>, Some(1), Some(1);
+    a_farewell_beside_a_later_child = goes_beside_a_borrowers_fork::<false, true, ONE>, Some(1), Some(1);
+    a_farewell_and_a_third_in_line = goes_beside_a_borrowers_fork::<true, false, ONE>, Some(0), Some(0);
+    a_program_without_a_note_goes = goes_beside_anothers_note::<true, ONE>, Some(2), Some(2);
+    one_thread_in_a_shared_space = one_thread_goes_from_a_shared_space::<ONE>, Some(2), Some(2);
+    a_noted_program_gets_a_child = a_child_of_the_noted_one::<ONE>, Some(1), Some(1);
+    two_refused_programs_go_at_once = goes_beside_anothers_note::<false, ONE>, Some(2), Some(2);
     a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
@@ -173,8 +180,8 @@ struct Has<const ONE: bool> {
 }
 impl<const ONE: bool> Has<ONE> {
     /// A program lets go of the space.
-    fn lets_go(&self, then: Then) {
-        self.space.lets_go(&mut top(), then)
+    fn lets_go(&self, refused: Option<&Asks<Loom<ONE>>>) {
+        self.space.lets_go(&mut top(), refused)
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);
@@ -196,7 +203,7 @@ fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Asks<Loom<
 }
 /// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
 fn has_gone<const ONE: bool>(program: &Asks<Loom<ONE>>) {
-    program.has_one_less();
+    program.has_one_less(&mut top());
     drain_here::<Loom<ONE>>(&mut top().lend());
     one_that_faults::<ONE>();
 }
@@ -245,7 +252,7 @@ fn wants_and_goes<const ONE: bool>(program: &'static Asks<Loom<ONE>>) {
         "no memory, and its program goes on"
     );
     drop(frame);
-    program.has_one_less();
+    program.has_one_less(&mut top());
     drain_here::<Loom<ONE>>(&mut top().lend())
 }
 /// A call of one thread hears that there is no memory, and its program goes on. Then a frame is on its way back, and a sibling has a page
@@ -276,7 +283,7 @@ fn goes_before_a_sibling_gives<const ONE: bool>() {
         runs(world.me(1));
         // It says that it has gone only once this is on its list. The list is emptied later.
         drop(of_the_sibling);
-        program.has_one_less();
+        program.has_one_less(&mut top());
         reach::<ONE>(1);
         drain_here::<Loom<ONE>>(&mut top().lend())
     });
@@ -294,16 +301,226 @@ fn goes_before_a_sibling_gives<const ONE: bool>() {
     has_gone(program);
     over(all)
 }
+/// When the other program gets the first one's memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shares {
+    BeforeTheRefusal,
+    AfterIt,
+}
+/// A program has two threads, and another program is in the same memory. That one forks. So it has the space's `change`, and in the middle of
+/// it there is no memory. By then a thread of the first program was refused a page. Its other thread is on its way out and wants one more
+/// page, which it can't have during a fork, and no kill ends that wait. Nobody may wait for each other.
+///
+/// `THIRD`: one more program stands in line, and it may come before the one that forks.
+fn goes_beside_a_borrowers_fork<const THIRD: bool, const LATER: bool, const ONE: bool>() {
+    let shares = match LATER {
+        true => Shares::AfterIt,
+        false => Shares::BeforeTheRefusal,
+    };
+    let (world, space) = warm_shared_space::<ONE>();
+    space.is_for_one_more(&mut top());
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let has = Has { space, seen };
+    let (forks, leaves) = (has.clone(), has.clone());
+    let program = with_two_threads::<ONE>();
+    if shares == Shares::BeforeTheRefusal {
+        has.space.is_for_one_more(&mut top())
+    }
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        calls::<ONE>(Box::leak(Box::default()));
+        // The new space is there now, and the fork hasn't begun with the pages.
+        on_count(Some(|what| {
+            if what == Count::PieceOut {
+                on_count(None);
+                reach::<ONE>(1);
+                wait_for::<ONE>(2)
+            }
+        }));
+        let child = (forks.space).duplicate(&mut top(), &world.me(1), |_| Goes::Too);
+        assert!(child.is_err(), "there is memory for a child");
+        forks.lets_go(None);
+        forks.goes();
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    });
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        faults(program);
+        wait_for::<ONE>(2);
+        let me = world.me(2);
+        _ = (leaves.space).resolve_staying(&mut top(), &me, page(2), Access::Write);
+        leaves.lets_go(program.if_refused());
+        leaves.goes();
+        program.has_one_less(&mut top());
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    });
+    wait_for::<ONE>(1);
+    let (all, pieces) = takes_everything::<ONE>();
+    let its = faults_in(program, &has.space);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
+    if shares == Shares::AfterIt {
+        has.space.is_for_one_more(&mut top())
+    }
+    reach::<ONE>(2);
+    has.goes();
+    has_gone(program);
+    if THIRD {
+        calls::<ONE>(Box::leak(Box::default()));
+        // It may get what the others give back, or be refused.
+        drop(take::<ONE>())
+    }
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    join_all::<ONE>();
+    drop(pieces);
+    over(all)
+}
+/// All frames, and all pieces that the heap has to spare. A fork wants those too.
+fn takes_everything<const ONE: bool>() -> (Vec<Frame<ONE>>, Vec<Bytes<Loom<ONE>>>) {
+    static ZEROS: [u8; PAGE] = [0; PAGE];
+    let all = iter::from_fn(take::<ONE>).collect();
+    let of_a_size = |size: usize| {
+        iter::from_fn(move || Bytes::<Loom<ONE>>::new(&mut top(), &ZEROS[..64 << size]).ok())
+    };
+    (all, (0..7).flat_map(of_a_size).collect())
+}
+/// A program with two threads was refused a page, and has no note, because another program has its memory too. Then a program of its own is
+/// refused, and has one. Both go, and the first one says nothing that is about the other one's note. Whoever is next in line gets all that
+/// both have.
+fn goes_beside_anothers_note<const SPACES_APART: bool, const ONE: bool>() {
+    let Two {
+        world,
+        all,
+        of_the_other,
+        spaces: [space, others],
+        programs: [first, other],
+    } = one_without_a_note_and_one_with::<ONE>();
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        one_that_faults::<ONE>();
+        // One is the root of each space.
+        let frames: [_; 3] = array::from_fn(|_| take::<ONE>());
+        assert!(
+            frames.iter().all(Option::is_some),
+            "another program is refused although a program's memory is on its way back"
+        );
+        drop(frames);
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    });
+    space.lets_go(&mut top(), first.if_refused());
+    drop(space);
+    (0..2).for_each(|_| first.has_one_less(&mut top()));
+    if SPACES_APART {
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    }
+    others.lets_go(&mut top(), other.if_refused());
+    drop(others);
+    drop(of_the_other);
+    has_gone(other);
+    over(all)
+}
+/// A program with one thread was refused a page, and another program has its memory too. It has its note all the same. So whoever is next in
+/// line waits until its stack is back.
+fn one_thread_goes_from_a_shared_space<const ONE: bool>() {
+    let (world, mut all) = with_free::<ONE>(2);
+    let space = Space::<Loom<ONE>>::new(&mut top()).expect("one for its root, and one to cut");
+    (0..2).for_each(|_| space.is_for_one_more(&mut top()));
+    all.extend(iter::from_fn(take::<ONE>));
+    // This is its stack.
+    let stack = all.pop();
+    let program: &'static Asks<Loom<ONE>> = Box::leak(Box::default());
+    program.has_one_more();
+    let its = faults_in(program, &space);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        one_that_faults::<ONE>();
+        assert!(
+            take::<ONE>().is_some(),
+            "another program is refused although a program's memory is on its way back"
+        );
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    });
+    space.lets_go(&mut top(), program.if_refused());
+    drop(stack);
+    has_gone(program);
+    join_all::<ONE>();
+    space.lets_go(&mut top(), None);
+    drop(space);
+    over(all)
+}
+/// The first one goes, and only then the other one's note is taken back, because a thread of that one makes a child in its memory. The first
+/// one's space goes last, and strikes out nothing.
+fn a_child_of_the_noted_one<const ONE: bool>() {
+    let Two {
+        all,
+        of_the_other,
+        spaces: [space, others],
+        programs: [first, other],
+        ..
+    } = one_without_a_note_and_one_with::<ONE>();
+    space.lets_go(&mut top(), first.if_refused());
+    others.is_for_one_more(&mut top());
+    drop(space);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    (0..2).for_each(|_| first.has_one_less(&mut top()));
+    others.lets_go(&mut top(), other.if_refused());
+    others.lets_go(&mut top(), None);
+    drop(others);
+    drop(of_the_other);
+    has_gone(other);
+    over(all)
+}
+/// Two programs that were refused a page.
+struct Two<const ONE: bool> {
+    world: &'static World<ONE>,
+    all: Vec<Frame<ONE>>,
+    of_the_other: Option<Frame<ONE>>,
+    spaces: [Ref<Space<Loom<ONE>>>; 2],
+    /// The first has two threads and no note. The other one has a note.
+    programs: [&'static Asks<Loom<ONE>>; 2],
+}
+fn one_without_a_note_and_one_with<const ONE: bool>() -> Two<ONE> {
+    let (world, mut all) = with_free::<ONE>(3);
+    let spaces: [_; 2] = array::from_fn(|_| {
+        let space = Space::<Loom<ONE>>::new(&mut top()).expect("one for its root, and one to cut");
+        space.is_for_one_more(&mut top());
+        space
+    });
+    let [space, others] = spaces;
+    space.is_for_one_more(&mut top());
+    all.extend(iter::from_fn(take::<ONE>));
+    let of_the_other = all.pop();
+    let first = with_two_threads::<ONE>();
+    let its = faults_in(first, &space);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
+    // Whoever had the memory too has gone.
+    space.lets_go(&mut top(), None);
+    let other: &'static Asks<Loom<ONE>> = Box::leak(Box::default());
+    other.has_one_more();
+    let its = faults_in(other, &others);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
+    Two {
+        world,
+        all,
+        of_the_other,
+        spaces: [space, others],
+        programs: [first, other],
+    }
+}
 /// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
 /// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
 fn two_let_go<const ONE: bool>() {
     let (all, space, note) = refused::<ONE>();
     let theirs = space.clone();
     beside::<ONE>(move || {
-        theirs.lets_go(Then::GoesOn);
+        theirs.lets_go(None);
         theirs.goes()
     });
-    space.lets_go(Then::Ends);
+    space.lets_go(Some(note));
     space.goes();
     has_gone(note);
     join_all::<ONE>();
@@ -318,9 +535,9 @@ fn two_let_go<const ONE: bool>() {
 fn is_the_last<const ONE: bool>() {
     let (all, space, note) = refused::<ONE>();
     let of_a_cpu = space.clone();
-    space.lets_go(Then::GoesOn);
+    space.lets_go(None);
     beside::<ONE>(move || of_a_cpu.goes());
-    space.lets_go(Then::Ends);
+    space.lets_go(Some(note));
     space.goes();
     has_gone(note);
     let frame = take::<ONE>();
@@ -1336,7 +1553,7 @@ fn pocket_program_ends<const ONE: bool>() {
     assert!(ends(refused), "refused program doesn't end");
 
     // End the refused program cleanly and verify the next waiter succeeds.
-    refused.program.has_one_less();
+    refused.program.has_one_less(&mut top());
     drop((first_saved, second_saved, third_saved));
     drain_here::<Loom<ONE>>(&mut top().lend());
     one_that_faults::<ONE>();

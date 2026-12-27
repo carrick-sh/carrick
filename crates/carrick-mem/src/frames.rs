@@ -4,8 +4,8 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    Bytes, MemObject, Pool, Space, Stacks, Sys,
-    asks::Then,
+    Bytes, MemObject, Pool, Space, SpaceNr, Stacks, Sys,
+    asks::{Asks, OrEnds, Then},
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Heap, Room},
     list::SLOTS,
@@ -595,6 +595,15 @@ struct FreeFrames<S: Sys> {
 ///    taken back in the same function (`take_or_with`). Whoever has asked for a call, or for a launch, may live on without the memory, so
 ///    nothing is noted for him.
 ///
+/// 6. **No note may make a circle.** If another program has the space too, a thread of that one may have the space's
+///    [`change`](crate::Space::change) while it stands in line. A thread of the refused program that is on its way out may need `change` for
+///    its farewell, and no kill ends that wait. So each would wait for the other. Then there is no note, and the line goes on: whoever has
+///    `change` gets a frame or its refusal. The space's memory wouldn't come back with that program anyway. But the stacks of its threads
+///    do, and somebody may be refused while those are on their way. The note also goes if a sibling makes such a child after the refusal.
+///
+///    A program with only one thread keeps its note, whoever has its space. That thread was refused itself, so it never waits in its
+///    farewell. And nobody else can add a thread to its program.
+///
 /// The note is made and struck out under the lock of `free`, and so are the bits taken back. Only a CPU that sets its bit doesn't have
 /// the lock. Whoever has heard of anything that it did after that sees the bit too, however weak the order is. Whoever
 /// hasn't can't tell that the frame had left its owner.
@@ -630,8 +639,33 @@ struct Line {
     ///
     /// Bare: a count of notes, at most two.
     ends: u32,
+    /// Whose notes those are. Between the refusal and this, only the refused thread does anything about them.
+    noted: Option<Noted>,
+}
+/// Which program has been refused, and has a note.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Noted {
+    program: ProgramAt,
+    /// `None` only in a test, where a program needs none.
+    space: Option<SpaceNr>,
+}
+/// Where a program's [`Asks`] is. It tells a program that has a note from all others, because that one is still there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProgramAt(usize);
+impl ProgramAt {
+    fn of<S: Sys>(program: &Asks<S>) -> Self {
+        ProgramAt(core::ptr::from_ref(program).addr())
+    }
 }
 impl Line {
+    /// Nobody has to be waited for any more. The next in line may be refused.
+    fn nobody_ends(&mut self) {
+        (self.ends, self.noted) = (0, None)
+    }
+    fn is_of<S: Sys>(&self, program: &Asks<S>) -> bool {
+        let program = ProgramAt::of(program);
+        self.noted.is_some_and(|noted| noted.program == program)
+    }
     /// One more. If it's the first, it notes whose bits are set.
     ///
     /// Bare: a bit for each CPU.
@@ -888,6 +922,7 @@ impl<S: Sys> Frames<S> {
                     waits_for: 0,
                     waits_pockets: PocketCpus::EMPTY,
                     ends: 0,
+                    noted: None,
                 },
                 unused: CameAlong(0),
                 all_used: CameAlong(0),
@@ -1364,12 +1399,13 @@ impl<S: Sys> Frames<S> {
                     });
                     if !before_unused && matches!(answer, Answer::Refused) {
                         let has_another = looks(at);
-                        if let Some(refused) = asker.or_ends {
+                        if let Some(OrEnds { refused, space }) = asker.or_ends {
                             // The hold that refused it has noted that a program ends. So it does, or that is taken back.
                             if !has_another || wrong!(WhoGoesOnStaysNoted) {
-                                refused.is_so_now()
+                                refused.is_so_now();
+                                self.is_noted(at, asker.program, space)
                             } else {
-                                self.free.with(at, |free, _| free.line.ends = 0)
+                                self.free.with(at, |free, _| free.line.nobody_ends())
                             }
                             if !has_another || wrong!(WhoFindsAPieceEndsItsProgram) {
                                 then = Then::Ends
@@ -1440,6 +1476,22 @@ impl<S: Sys> Frames<S> {
             }
         }
         (found, then)
+    }
+    /// This program was refused a page. Everybody waits for its end, unless that could make a circle: [`Line`], rule 6.
+    fn is_noted(&self, at: &mut At<'_, AskL>, program: Option<&Asks<S>>, space: Option<&Space<S>>) {
+        self.free.with(at, |free, _| {
+            let is_shared = space.is_some_and(|space| space.last.programs.load(Relaxed) > 1);
+            let has_siblings =
+                program.is_some_and(Asks::has_several) || wrong!(OneThreadLosesTheNote);
+            if is_shared && has_siblings && !wrong!(ASharedSpaceKeepsTheNote) {
+                return free.line.nobody_ends();
+            }
+            let space = space.map(Space::number);
+            free.line.noted = program.map(|program| Noted {
+                program: ProgramAt::of(program),
+                space,
+            })
+        })
     }
     /// It's zeros from now on.
     fn begins(&self, (run, used): Found<S>) -> Run<S> {
@@ -2003,6 +2055,9 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
                 "PAGE: a note is struck out, and there was none",
             );
             free.line.ends = less.unwrap_or(0);
+            if free.line.ends == 0 {
+                free.line.noted = None
+            }
             // The rest of that program may still be on other CPUs' lists. Whoever is the first in line has become so before that, and
             // didn't wait for them.
             if free.line.ends == 0 && !wrong!(OnlyTheLastOneToGoIsWaitedFor) {
@@ -2052,9 +2107,12 @@ impl<S: Sys> Gone<S> {
         self.of(whose).store(cpu, Relaxed)
     }
 }
-/// The stack of the last thread is on this CPU's list, and its program was refused a page.
-pub(crate) fn a_refused_program_is_gone<S: Sys>() {
-    if !wrong!(TheProgramPassesItsNoteOn) {
+/// The stack of the last thread is on this CPU's list, and its program was refused a page. It may have no note by now, and then another
+/// program may have one.
+pub(crate) fn a_refused_program_is_gone<S: Sys, H: Level>(at: &mut At<'_, H>, program: &Asks<S>) {
+    let has_note = (S::memory().frames.free).with(at, |free, _| free.line.is_of(program));
+    let has_note = has_note || wrong!(AProgramStrikesOutAnothersNote);
+    if has_note && !wrong!(TheProgramPassesItsNoteOn) {
         S::memory().frames.is_gone.is(Whose::AProgram)
     }
 }
@@ -2072,10 +2130,15 @@ impl<S: Sys> Last<S> {
             is_noted: S::U64::new(0),
         }
     }
-    pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        S::memory().frames.free.with(at, |_, _| {
+    pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>, nr: SpaceNr) {
+        S::memory().frames.free.with(at, |free, _| {
             let all = self.programs.load(Relaxed) + 1;
-            self.programs.store(all, Relaxed)
+            self.programs.store(all, Relaxed);
+            // If a refused program was the only one that had it, a thread of that one makes this child. So it has several: rule 6.
+            let is_noted = (free.line.noted).is_some_and(|noted| noted.space == Some(nr));
+            if is_noted && all == 2 && !wrong!(ALaterChildLeavesTheNote) {
+                free.line.nobody_ends()
+            }
         })
     }
     pub(crate) fn has_several<H: Level>(&self, at: &mut At<'_, H>) -> bool {
@@ -2083,7 +2146,9 @@ impl<S: Sys> Last<S> {
     }
     /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
     /// moment, exactly one of them was the last.
-    pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, then: Then) {
+    ///
+    /// `refused` is the program if it ends because it was refused a page.
+    pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, refused: Option<&Asks<S>>) {
         #[cfg(carrick_planted)]
         if wrong!(TwoHoldsForOneCount) {
             let free = &S::memory().frames.free;
@@ -2095,7 +2160,11 @@ impl<S: Sys> Last<S> {
             let rest = must(rest, "a program lets go of a space twice");
             self.programs.store(rest, Relaxed);
             let is_the_last = rest == 0 && !wrong!(TheLastKeepsTheNote);
-            if then == Then::Ends && (is_the_last || wrong!(TheNoteWaitsForASharedSpace)) {
+            // Without a note of its own it makes none for the space either. Another program may have one by now.
+            let has_note = refused.is_some_and(|program| {
+                free.line.is_of(program) || wrong!(ASpaceIsNotedWithoutItsProgram)
+            });
+            if has_note && (is_the_last || wrong!(TheNoteWaitsForASharedSpace)) {
                 if !wrong!(TheProgramPassesItsNoteOn) {
                     free.line.ends += 1
                 }

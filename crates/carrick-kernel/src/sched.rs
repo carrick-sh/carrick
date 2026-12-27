@@ -10,7 +10,7 @@ use crate::{
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Asker, Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Asker, Memory, OrEnds, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, AskL, At, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked, MaySleep,
     MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
@@ -259,7 +259,11 @@ impl<A: Arch> Sys for Real<A> {
         );
         let asker = Asker {
             program: thread.program.as_ref().map(|program| &program.process.asks),
-            or_ends: Some(&thread.was_refused).filter(|_| thread.has_fault.load(Relaxed) != 0),
+            or_ends: (thread.has_fault.load(Relaxed) != 0).then(|| OrEnds {
+                refused: &thread.was_refused,
+                // SAFETY: a thread keeps its space while it runs, and it sees to a fault of its own.
+                space: unsafe { thread.space.load(Relaxed).as_ref() },
+            }),
         };
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
@@ -2108,7 +2112,7 @@ impl<A: Arch> Desk<A> {
         if let Some(program) = program
             && wrong!(AThreadGoesBeforeItsStack)
         {
-            program.has_one_less()
+            program.has_one_less(at)
         }
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
@@ -2116,7 +2120,7 @@ impl<A: Arch> Desk<A> {
         if let Some(program) = program
             && !wrong!(AThreadGoesBeforeItsStack)
         {
-            program.has_one_less()
+            program.has_one_less(at)
         }
         drop(thread);
     }

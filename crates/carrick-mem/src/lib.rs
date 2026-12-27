@@ -23,7 +23,7 @@ mod stacks;
 mod tables;
 mod transfer;
 
-pub use asks::{Asker, Asks, Then, WasRefused};
+pub use asks::{Asker, Asks, OrEnds, Then, WasRefused};
 pub use collections::*;
 pub use frames::*;
 pub use image::*;

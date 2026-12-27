@@ -6,7 +6,7 @@ use crate::{
     drain::{drain_here, drain_quietly},
 };
 use carrick_arch::Pages;
-use carrick_mem::{Asks, Map, Pooled, Ref, Space, Sys, Then, Vacant};
+use carrick_mem::{Asks, Map, Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -150,7 +150,7 @@ impl<S: Sys> Process<S> {
                 wrong!(ABorrowerCountsTooEarly),
             ];
             if isnt_counted.contains(&true) && space.others_have_it(at) {
-                space.lets_go(at, Then::GoesOn)
+                space.lets_go(at, None)
             }
         });
         self.members.with(at, |members, _| {
@@ -355,13 +355,10 @@ impl<S: Sys> Process<S> {
                     true => !thread.was_refused.is_so(),
                     false => wrong!(TheSpaceGetsNoNote),
                 };
-                let then = match is_silent {
-                    true => Then::GoesOn,
-                    false => self.asks.then(),
-                };
-                space.lets_go(&mut at, then);
+                let refused = self.asks.if_refused().filter(|_| !is_silent);
+                space.lets_go(&mut at, refused);
                 if wrong!(TheNoteGoesWithTheSpace) {
-                    self.asks.has_one_less()
+                    self.asks.has_one_less(&mut at)
                 }
             }
             if let Some(loan) = loan {
@@ -393,7 +390,7 @@ impl<S: Sys> Process<S> {
         }
         self.container.leave(&mut at, number, end);
         if wrong!(TheNoteGoesBeforeTheStack) {
-            self.asks.has_one_less();
+            self.asks.has_one_less(&mut at);
             drain_quietly::<S>(&mut at.lend())
         }
     }
@@ -922,7 +919,7 @@ impl<S: Sys> OldSpace<S> {
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.lets_go(at, Then::GoesOn)
+            space.lets_go(at, None)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);

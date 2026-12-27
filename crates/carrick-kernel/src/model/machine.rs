@@ -11,7 +11,7 @@ use crate::{
     drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Asker, Asks, Memory, Pocket, Ref, Sys, WasRefused};
+use carrick_mem::{Asker, Asks, Memory, OrEnds, Pocket, Ref, Space, Sys, WasRefused};
 use carrick_sync::{AskL, At, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
@@ -264,27 +264,39 @@ pub struct Asking<const ONE: bool> {
     pub refused: WasRefused<Loom<ONE>>,
     /// It sees to a page fault, and a call would go on without memory.
     has_fault: bool,
+    space: Option<&'static Space<Loom<ONE>>>,
 }
 fn asks<const ONE: bool>(
     program: &'static Asks<Loom<ONE>>,
     has_fault: bool,
+    space: Option<&'static Space<Loom<ONE>>>,
 ) -> &'static Asking<ONE> {
     let refused = WasRefused::default();
     let its = Box::leak(Box::new(Asking {
         program,
         refused,
         has_fault,
+        space,
     }));
     ASKS.with(|this| this.set(ptr::from_ref(its).cast()));
     its
 }
 /// This CPU's thread is one of this program, and has a page fault.
 pub fn faults<const ONE: bool>(program: &'static Asks<Loom<ONE>>) -> &'static Asking<ONE> {
-    asks(program, true)
+    asks(program, true, None)
+}
+/// The same in this space. Loom would see each count on it, so the caller keeps it for longer than the fault.
+pub fn faults_in<const ONE: bool>(
+    program: &'static Asks<Loom<ONE>>,
+    space: &Ref<Space<Loom<ONE>>>,
+) -> &'static Asking<ONE> {
+    // SAFETY: the caller keeps it.
+    let space = unsafe { &*ptr::from_ref::<Space<_>>(space) };
+    asks(program, true, Some(space))
 }
 /// The same, and it makes a call.
 pub fn calls<const ONE: bool>(program: &'static Asks<Loom<ONE>>) {
-    asks(program, false);
+    asks(program, false, None);
 }
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
@@ -539,7 +551,10 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         let its = unsafe { ASKS.with(Cell::get).cast::<Asking<ONE>>().as_ref() };
         let asker = its.map_or(Asker::NOBODY, |its| Asker {
             program: Some(its.program),
-            or_ends: its.has_fault.then_some(&its.refused),
+            or_ends: its.has_fault.then_some(OrEnds {
+                refused: &its.refused,
+                space: its.space,
+            }),
         });
         Some(f(&me, asker))
     }
