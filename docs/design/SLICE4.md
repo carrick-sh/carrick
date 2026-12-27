@@ -913,7 +913,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 *With steps 3 and 4:* all cases of `execve_threads`. On the fake CPU, in `execs.rs`, and each for the first thread and for another one: `an_exec_waits_for_a_sibling_in_each_wait`, `a_kill_at_each_step_of_an_exec`, `a_siblings_open_pipe_is_closed`, `an_exec_says_farewell_to_whoever_has_the_memory`, a farewell at a bad place and one without memory. For another thread than the first: `the_holds_of_an_exec_are_short` and `execs_leave_nothing`. In the model, `names.rs`: signals and a fork elsewhere beside the new name.
 
-*With the robust list:* `execve_shared`, alone and with its memory lent, on one CPU and on two, and at each place where it can stumble. On the fake CPU, in `robust.rs`: `another_ones_exec_reads_its_list_under_the_new_name`, and a kill between the new name and the new memory, `a_kill_between_the_new_name_and_the_new_memory`.
+*With the robust list:* `execve_shared`, alone and with its memory lent, on one CPU and on two. With one CPU it stumbles at each place where it can. On the fake CPU, in `robust.rs`: `another_ones_exec_reads_its_list_under_the_new_name`, and a kill between the new name and the new memory, `a_kill_between_the_new_name_and_the_new_memory`.
 
 *Still to come:* `execve` beside 100 threads, 100,000 times.
 
