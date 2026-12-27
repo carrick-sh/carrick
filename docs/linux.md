@@ -302,7 +302,7 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 | `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. A process that has ended keeps what it was at its end, whatever others in the same memory say after that (Linux 6.12: `vforks` with `others`). Nobody writes one yet |
 | `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
 | `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
-| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends. A child doesn't have it, and the next program does |
+| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends (on Linux: when the thread ends that made it). A child doesn't have it, and the next program does |
 | `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the process keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
 | `PR_GET_SECUREBITS` | The same as a bit. No other bit can be set |
 | `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container. Every program is root, and has all of them |
@@ -595,6 +595,8 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
+  And it comes when the parent *process* ends. On Linux it comes when the *thread* ends that made the child, though its process goes on, also if a sibling's `execve` ends that thread (Linux 7.0 and 6.12: `execve_shared parents`). prctl(2) warns of that. So here a child of a program with several threads may get it later, or not before the last of them has gone.
+  *Why:* The family keeps who made a child by the process, and not by the thread. #5225 has it.
 
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
   It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks.

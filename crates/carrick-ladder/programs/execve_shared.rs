@@ -365,10 +365,14 @@ fn parents() {
         its.close();
     }
 }
-/// It says that it is there, and waits until its child has ended.
+/// It says that it is there, and waits for its child, which has to end well. A new program doesn't know that one's number.
 fn stays_by_its_child() -> ! {
     Writer(FOR_IT[1]).give(1);
-    must(call(WAIT4, [u64::MAX]));
+    let mut status = 0u32;
+    must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
+    if status != 0 {
+        stop(b"  its child has ended with the status ", status.into())
+    }
     exit(4)
 }
 
