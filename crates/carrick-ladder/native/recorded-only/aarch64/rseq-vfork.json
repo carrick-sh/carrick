@@ -1,0 +1,36 @@
+{
+  "program": "rseq",
+  "arch": "aarch64",
+  "program_sha256": "9076eb56261df34cab9b08e985dd3db32f2c60a87f6d37d23fc3522fca8e04ed",
+  "args": [
+    "vfork"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 536,
+  "stdout_sha256": "b0acbc3cbc1ef5b06765985cea3b2de443d73c34c76d319c9a9dfbffebae10c6",
+  "stdout": "a child in the same memory, and its parent waits for it\n  it goes from the child -22\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ab88ac764a8e7047a47525bde7b49aa1903b6e400d0c1e32bf0937e25c343811",
+    "noticed": [
+      64,
+      122,
+      123,
+      220,
+      222,
+      260,
+      293
+    ],
+    "unnoticed": []
+  }
+}
