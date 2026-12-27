@@ -22,7 +22,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::AProgramNeedsIt,
+                why: "the signal at a parent's end comes with the process's end, and not with the thread's: `docs/linux.md`, #5225",
+            },
             ..Facts::of(Case {
                 name: "execve_shared-parents",
                 args: &["parents"],
