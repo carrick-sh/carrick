@@ -39,5 +39,35 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("sched_setaffinity")
             })
         },
+        Facts {
+            due: Due::With(Slice(5)),
+            cpus: Cpus::Two("it moves threads from one to the other"),
+            ..Facts::of(Case {
+                name: "sched_setaffinity-moves",
+                args: &["moves"],
+                ..Case::plain("sched_setaffinity")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            cpus: Cpus::Two("it takes one away from a process that has two"),
+            ..Facts::of(Case {
+                name: "sched_setaffinity-ended",
+                args: &["ended"],
+                ..Case::plain("sched_setaffinity")
+            })
+        },
+        Facts {
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "everybody is root here, so nobody lacks the right",
+            },
+            ..Facts::of(Case {
+                name: "sched_setaffinity-rights",
+                args: &["rights"],
+                ..Case::plain("sched_setaffinity")
+            })
+        },
     ],
 );
