@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "be77810c89a08a128d57dfdf71da741f1ef86bade7bd1bd10276eaf8f5dee605",
+  "program_sha256": "f31356bf4ea46ae78c0c8cd8b7435ebd7540eb2fabf7170df01f6842e691e068",
   "args": [
     "vfork"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "47177752819afba74b6cf5739c54ba94f759194b6a4c6d1c76ffaf569da08574",
+    "by_sha256": "7109d903ac5e8b31f1294c8f34462af99a1109544b9928815f5564467d3c26d6",
     "noticed": [
       0,
       1,

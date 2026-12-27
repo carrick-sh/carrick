@@ -314,11 +314,12 @@ impl Builder {
         // Apple's library starts a thread of its own for this.
         let made = threads::deaf(|| backend::create(&cfg, self.kick_signal, bell));
         let (vm, facts) = made.map_err(Error::Host)??;
+        let initial_wall = wall_at_zero(facts.counter_hz, || vm.now(), &self.wall);
         let first = Start {
             cpus,
             facts: &facts,
             seed,
-            wall: wall_at_zero(facts.counter_hz, || vm.now(), &self.wall),
+            wall: initial_wall,
             own: 0,
         };
         let loaded = kernel.load(vm.ram(), &first)?;
@@ -354,7 +355,13 @@ impl Builder {
             threads,
             clock: Mutex::default(),
         };
-        match Clock::start(up.link.clone(), self.wall, up.board.alarm()) {
+        match Clock::start(
+            up.link.clone(),
+            up.board.clone(),
+            initial_wall,
+            self.wall,
+            up.board.alarm(),
+        ) {
             Ok(clock) => *lock(&up.clock) = Some(clock),
             Err(_) if wrong!(NoClockThreadIsFine) => {}
             // If there is no thread for a CPU either, the error says that.

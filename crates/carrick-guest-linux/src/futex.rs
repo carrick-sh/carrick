@@ -13,14 +13,14 @@ use crate::{
     signal::{self, Cut, NotYet, waits},
 };
 use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
-use carrick_kernel::{ContainerNr, Cx, Kinds, Moment};
+use carrick_kernel::{ContainerNr, Cx, Kinds, Moment, WALL_CLOCK_ALERT};
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, TimeSpec,
 };
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
-use carrick_sync::{At, Current, Ended, Level, MaySleep, Top, Until};
-use carrick_wire::{Ticks, WallTime, must, wrong};
+use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, RearmEnd, Top, Until};
+use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
 use table::{Awake, Moves, Rack, Table, WakeTwo, Want};
 
 mod table;
@@ -260,25 +260,36 @@ fn wakes_at_two<S: Sys>(
         }
     }
 }
-/// `None` if it may take for ever. `Some(None)` if a time was given that is further than the counter can count.
+/// When a futex wait ends by the clock.
+#[derive(Clone, Copy)]
+enum FutexTime {
+    /// No timeout.
+    None,
+    /// Monotonic tick deadline (or `None` if the counter never reaches it).
+    Moment(Option<Ticks>),
+    /// Absolute `CLOCK_REALTIME` target; re-evaluated on wall-clock advances and on timeout.
+    Wall(WallTime),
+}
+/// `FutexTime::None` if it may take for ever.
 fn deadline<S: Sys>(
     cx: &mut Cx<'_, S>,
     operation: FutexOperation,
     at: Arg,
-) -> Result<Option<Option<Ticks>>, Early> {
+) -> Result<FutexTime, Early> {
     let Some(at) = at.place_or_null::<TimeSpec>() else {
-        return Ok(None);
+        return Ok(FutexTime::None);
     };
     let time = at.get(cx)?.duration().ok_or(Errno::EINVAL)?;
     let is_a_moment = operation.what == FutexCommand::WaitBits;
-    let moment = match (is_a_moment, operation.by_the_wall) {
-        (true, true) => cx
-            .kernel()
-            .moment_on_the_wall(WallTime(0).saturating_add(time)),
-        (true, false) => Moment::since_zero(time),
-        (false, _) => cx.kernel().moment_after(time),
-    };
-    Ok(Some(cx.kernel().deadline(moment)))
+    match (is_a_moment, operation.by_the_wall) {
+        (true, true) => Ok(FutexTime::Wall(WallTime(0).saturating_add(time))),
+        (true, false) => Ok(FutexTime::Moment(
+            cx.kernel().deadline(Moment::since_zero(time)),
+        )),
+        (false, _) => Ok(FutexTime::Moment(
+            cx.kernel().deadline(cx.kernel().moment_after(time)),
+        )),
+    }
 }
 fn bits(operation: FutexOperation, last: Arg) -> Result<FutexBits, Errno> {
     let names_some = [FutexCommand::WaitBits, FutexCommand::WakeBits].contains(&operation.what);
@@ -304,17 +315,13 @@ fn wait<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (at, among, bits): (UserVa, FutexAmong, FutexBits),
-    time: Option<Option<Ticks>>,
+    time: FutexTime,
     expected: FutexNumber,
 ) -> Result<(), Early> {
-    let cut = if time.is_some() && !wrong!(ATimeBeginsAnew) {
+    let cut = if !matches!(time, FutexTime::None) && !wrong!(ATimeBeginsAnew) {
         Cut::Interrupted
     } else {
         Cut::Restarts
-    };
-    let until = Until {
-        deadline: time.flatten(),
-        ..signal::until_a_signal()
     };
     let mut was_woken = false;
     waits(cx, me, cut, |cx| {
@@ -331,14 +338,110 @@ fn wait<S: Sys>(
                 }
             };
             let whom = Want { key, bits };
-            match me
-                .futexes()
-                .0
-                .sleep(&mut cx.at, &cx.me, whom, until, expected, look)
-            {
+            let result = match time {
+                FutexTime::None => me
+                    .futexes()
+                    .0
+                    .sleep(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        Until {
+                            deadline: None,
+                            ..signal::until_a_signal()
+                        },
+                        expected,
+                        look,
+                    )
+                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
+                FutexTime::Moment(deadline) => me
+                    .futexes()
+                    .0
+                    .sleep(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        Until {
+                            deadline,
+                            ..signal::until_a_signal()
+                        },
+                        expected,
+                        look,
+                    )
+                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
+                FutexTime::Wall(wall) => {
+                    let kernel = cx.kernel();
+                    let thread = cx.thread();
+                    let _guard = kernel.enter_wall_wait();
+                    let (wall_deadline, version) = kernel.wall_deadline(wall);
+                    // Preserve EAGAIN-before-ETIMEDOUT: if already reached, still check `look()`
+                    // under the bucket lock with an immediate deadline (Ticks(0)).
+                    let deadline = match wall_deadline {
+                        WallDeadline::Reached => Some(Ticks(0)),
+                        WallDeadline::At(tick) => Some(tick),
+                        WallDeadline::Never => None,
+                    };
+                    kernel.enrol_wall_wait(&mut cx.at, thread, version);
+                    let until = Until {
+                        deadline,
+                        accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
+                    };
+                    let word = cx.me.word();
+                    let result = me.futexes().0.sleep_rearm(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        until,
+                        expected,
+                        look,
+                        |at, ended| {
+                            use core::ops::ControlFlow::{Break, Continue};
+                            let should_recheck = match &ended {
+                                Ended::TimedOut => !wrong!(AWallSleepNeverLooksAgain),
+                                Ended::Attention(attention) => {
+                                    let bits = attention.alerts();
+                                    bits.has(WALL_CLOCK_ALERT)
+                                        && bits.without(WALL_CLOCK_ALERT) == Alerts::NONE
+                                }
+                                Ended::Killed(_) => false,
+                            };
+                            if !should_recheck {
+                                return Break(ended);
+                            }
+                            let _ = word.take_alert(WALL_CLOCK_ALERT);
+                            kernel.withdraw_wall_wait(at, thread);
+                            let (next_deadline, next_version) = kernel.wall_deadline(wall);
+                            match next_deadline {
+                                WallDeadline::Reached => Break(Ended::TimedOut),
+                                WallDeadline::At(tick) => {
+                                    kernel.enrol_wall_wait(at, thread, next_version);
+                                    Continue(Some(tick))
+                                }
+                                WallDeadline::Never => {
+                                    kernel.enrol_wall_wait(at, thread, next_version);
+                                    Continue(None)
+                                }
+                            }
+                        },
+                    );
+                    kernel.withdraw_wall_wait(&mut cx.at, thread);
+                    result
+                }
+            };
+            match result {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
-                Ok(Err(why)) => {
+                Ok(Err(
+                    RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
+                )) => {
+                    return Err(Errno::ETIMEDOUT.into());
+                }
+                Ok(Err(RearmEnd::BeforeQueue(why))) => {
+                    was_woken = wrong!(WallAlertBeforeQueueSkipsLook)
+                        && !is_again
+                        && matches!(why, Ended::Attention(_));
+                    return Err(NotYet::Ended(why));
+                }
+                Ok(Err(RearmEnd::AfterQueue(why))) => {
                     was_woken = !is_again && matches!(why, Ended::Attention(_));
                     return Err(NotYet::Ended(why));
                 }
