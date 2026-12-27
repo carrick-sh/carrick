@@ -183,3 +183,312 @@ fn advice_is_taken_or_refused() {
         ]);
     })
 }
+
+mod one_lookup {
+    use super::super::{
+        Arg, FcntlOne, Files, IoctlOne, Numbers, OpenFile, What, fcntl_one, ioctl_one,
+    };
+    use super::std::{collections::BTreeMap, sync::LazyLock, thread::yield_now};
+    use crate::linux::Early;
+    use crate::paths::tests::root_of;
+    use carrick_ladder::{
+        alone::alone,
+        barrier::Barrier,
+        fake_cpu::{Fake, Setup},
+        one_each::{Place, own_errands},
+    };
+    use carrick_linux_abi::{Access, CloseOnExec, Control, Errno, Fd, FileCommand, Limit};
+    use carrick_mem::{Pool, Ref};
+    use carrick_sync::{At, Top};
+    use carrick_wire::Count;
+
+    fn pool() -> &'static Pool<OpenFile<Fake>> {
+        static POOL: LazyLock<Pool<OpenFile<Fake>>> = LazyLock::new(Pool::new::<Fake>);
+        &POOL
+    }
+    fn fd(n: u32) -> Fd {
+        Fd::new(n.into()).unwrap()
+    }
+    fn pieces() -> u64 {
+        let counts = Fake::counts();
+        counts[Count::PieceOut as usize] - counts[Count::PieceBack as usize]
+    }
+    fn drain(at: &mut At<'_, Top>) {
+        own_errands(&mut at.lend())
+    }
+    fn come(meeting: &Barrier) {
+        assert!(meeting.come(2, || {
+            yield_now();
+            true
+        }))
+    }
+    fn on_two(test: impl Fn(u32, &mut At<'_, Top>) + Sync) {
+        let setup = Setup {
+            cpus: 2,
+            ram: 8 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |cpu, at, _| test(cpu.0, at));
+        assert_eq!((pool().live(), pieces()), (0, 0), "something stayed behind");
+    }
+
+    /// `ioctl(FIOCLEX)` checks that the descriptor is not `O_PATH` and marks it in the same lock hold. If a sibling
+    /// closes the file and opens an `O_PATH` descriptor at the same number in between, `O_PATH` must never be marked.
+    #[test]
+    fn ioctl_cloexec_does_not_mark_replaced_opath() {
+        alone(
+            "files::tests::one_lookup::ioctl_cloexec_does_not_mark_replaced_opath",
+            || {
+                let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+                on_two(|cpu, at| {
+                    let any = Numbers {
+                        from: fd(0),
+                        below: Limit(16),
+                    };
+                    if cpu == 0 {
+                        let null =
+                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
+                                .unwrap();
+                        assert_eq!(shared.open(at, null, any, CloseOnExec(false)), Ok(fd(0)));
+                        let mut met = false;
+                        let meet = || {
+                            come(&meeting);
+                            come(&meeting);
+                            met = true;
+                            true
+                        };
+                        let res = Fake::during_if(Place::Opens, meet, || {
+                            ioctl_one(
+                                at,
+                                &shared,
+                                fd(0),
+                                Ok(Control::CloseOnExec(CloseOnExec(true))),
+                            )
+                        });
+                        assert!(met, "nobody met");
+                        assert!(matches!(res, Ok(IoctlOne::Done)), "ioctl failed");
+                        assert_eq!(
+                            shared.closes_on_exec(at, fd(0)),
+                            Ok(CloseOnExec(false)),
+                            "O_PATH descriptor marked close-on-exec by ioctl"
+                        );
+                        drop(shared.close_all(at));
+                        drain(at);
+                    } else {
+                        let place = Ref::new(
+                            at,
+                            pool(),
+                            OpenFile::new(
+                                What::Place(root_of(&BTreeMap::new(), |_| 0o755)),
+                                Access::Neither,
+                            ),
+                        )
+                        .unwrap();
+                        come(&meeting);
+                        assert_eq!(shared.close(at, fd(0)), Ok(()));
+                        assert_eq!(shared.open(at, place, any, CloseOnExec(false)), Ok(fd(0)));
+                        drain(at);
+                        come(&meeting);
+                    }
+                })
+            },
+        )
+    }
+
+    /// `fcntl(F_GETFD)` reads close-on-exec in one lock hold without cloning a `Ref<OpenFile>` across an unlocked gap.
+    /// If it took two holds, closing `fd` in between would leave the file alive while `F_GETFD` returned `EBADF`.
+    #[test]
+    fn fcntl_getfd_looks_up_once() {
+        alone(
+            "files::tests::one_lookup::fcntl_getfd_looks_up_once",
+            || {
+                let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+                on_two(|cpu, at| {
+                    let any = Numbers {
+                        from: fd(0),
+                        below: Limit(16),
+                    };
+                    if cpu == 0 {
+                        let null =
+                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
+                                .unwrap();
+                        assert_eq!(shared.open(at, null, any, CloseOnExec(true)), Ok(fd(0)));
+                        let mut met = false;
+                        let meet = || {
+                            come(&meeting);
+                            come(&meeting);
+                            met = true;
+                            true
+                        };
+                        let res = Fake::during_if(Place::Opens, meet, || {
+                            fcntl_one(
+                                at,
+                                &shared,
+                                fd(0),
+                                Ok(FileCommand::CloseOnExec),
+                                Arg::new(0),
+                                |_| Limit(16),
+                            )
+                        });
+                        assert!(met, "nobody met");
+                        assert!(
+                            matches!(res, Ok(FcntlOne::Done(ans)) if ans == CloseOnExec(true).into()),
+                            "F_GETFD looked up fd twice"
+                        );
+                        drop(shared.close_all(at));
+                        drain(at);
+                    } else {
+                        come(&meeting);
+                        assert_eq!(shared.close(at, fd(0)), Ok(()));
+                        drain(at);
+                        assert_eq!(
+                            pool().live(),
+                            0,
+                            "fcntl(F_GETFD) held file open after close"
+                        );
+                        come(&meeting);
+                    }
+                })
+            },
+        )
+    }
+
+    /// `fcntl(F_SETFD)` marks close-on-exec in one lock hold without cloning a `Ref<OpenFile>` across an unlocked gap.
+    #[test]
+    fn fcntl_setfd_looks_up_once() {
+        alone(
+            "files::tests::one_lookup::fcntl_setfd_looks_up_once",
+            || {
+                let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+                on_two(|cpu, at| {
+                    let any = Numbers {
+                        from: fd(0),
+                        below: Limit(16),
+                    };
+                    if cpu == 0 {
+                        let null =
+                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
+                                .unwrap();
+                        assert_eq!(shared.open(at, null, any, CloseOnExec(false)), Ok(fd(0)));
+                        let mut met = false;
+                        let meet = || {
+                            come(&meeting);
+                            come(&meeting);
+                            met = true;
+                            true
+                        };
+                        let res = Fake::during_if(Place::Opens, meet, || {
+                            fcntl_one(
+                                at,
+                                &shared,
+                                fd(0),
+                                Ok(FileCommand::SetCloseOnExec),
+                                Arg::new(1),
+                                |_| Limit(16),
+                            )
+                        });
+                        assert!(met, "nobody met");
+                        assert!(
+                            matches!(res, Ok(FcntlOne::Done(_))),
+                            "F_SETFD looked up fd twice"
+                        );
+                        drop(shared.close_all(at));
+                        drain(at);
+                    } else {
+                        come(&meeting);
+                        assert_eq!(shared.close(at, fd(0)), Ok(()));
+                        drain(at);
+                        assert_eq!(
+                            pool().live(),
+                            0,
+                            "fcntl(F_SETFD) held file open after close"
+                        );
+                        come(&meeting);
+                    }
+                })
+            },
+        )
+    }
+
+    /// `fcntl(F_DUPFD_CLOEXEC)` looks up the source and inserts the new descriptor in one lock hold.
+    /// If a sibling closes `fd(0)` and then takes the only free number `fd(2)`, no valid linearization can answer `EMFILE`.
+    #[test]
+    fn fcntl_dupfd_looks_up_once() {
+        alone(
+            "files::tests::one_lookup::fcntl_dupfd_looks_up_once",
+            || {
+                let shared: [LazyLock<Files<Fake>>; 2] = [
+                    LazyLock::new(Files::<Fake>::new),
+                    LazyLock::new(Files::<Fake>::new),
+                ];
+                let meetings = [Barrier::new(), Barrier::new()];
+                let between = Barrier::new();
+                on_two(|cpu, at| {
+                    for (round, pre_closed) in [false, true].into_iter().enumerate() {
+                        let shared = &shared[round];
+                        let meeting = &meetings[round];
+                        let any = Numbers {
+                            from: fd(0),
+                            below: Limit(3),
+                        };
+                        if cpu == 0 {
+                            let a =
+                                Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
+                                    .unwrap();
+                            let b =
+                                Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
+                                    .unwrap();
+                            assert_eq!(shared.open(at, a, any, CloseOnExec(false)), Ok(fd(0)));
+                            assert_eq!(shared.open(at, b, any, CloseOnExec(false)), Ok(fd(1)));
+                            if pre_closed {
+                                let c = Ref::new(
+                                    at,
+                                    pool(),
+                                    OpenFile::new(What::Null(None), Access::Both),
+                                )
+                                .unwrap();
+                                assert_eq!(shared.open(at, c, any, CloseOnExec(false)), Ok(fd(2)));
+                                assert_eq!(shared.close(at, fd(2)), Ok(()));
+                            }
+                            let mut met = false;
+                            let meet = || {
+                                come(meeting);
+                                come(meeting);
+                                met = true;
+                                true
+                            };
+                            let res = Fake::during_if(Place::Opens, meet, || {
+                                fcntl_one(
+                                    at,
+                                    shared,
+                                    fd(0),
+                                    Ok(FileCommand::Dup(CloseOnExec(true))),
+                                    Arg::new(2),
+                                    |_| Limit(3),
+                                )
+                            });
+                            assert!(met, "nobody met (pre_closed={pre_closed})");
+                            assert!(
+                                !matches!(res, Err(Early::Refused(Errno::EMFILE))),
+                                "F_DUPFD returned EMFILE after fd was closed (pre_closed={pre_closed})"
+                            );
+                            drop(shared.close_all(at));
+                            drain(at);
+                        } else {
+                            come(meeting);
+                            assert_eq!(shared.close(at, fd(0)), Ok(()));
+                            let from_two = Numbers {
+                                from: fd(2),
+                                below: Limit(3),
+                            };
+                            let _ = shared.dup(at, fd(1), from_two, CloseOnExec(false));
+                            drain(at);
+                            come(meeting);
+                        }
+                        come(&between);
+                    }
+                })
+            },
+        )
+    }
+}

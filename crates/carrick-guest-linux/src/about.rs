@@ -206,8 +206,17 @@ impl<S: Sys> About<S> {
         }
         Ok(child)
     }
-    pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
+    pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {
         self.all.with(at, |all, _| all.limits.of(of))
+    }
+    /// `RLIMIT_AS` and `RLIMIT_DATA` together, from one lock hold.
+    pub(crate) fn memory_limits<H: Level>(&self, at: &mut At<'_, H>) -> (Rlimit, Rlimit) {
+        self.all.with(at, |all, _| {
+            (
+                all.limits.of(Resource::AddressSpace),
+                all.limits.of(Resource::Data),
+            )
+        })
     }
     /// How many descriptors the process may have. One that it has already stays, whatever its number is.
     pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
@@ -221,20 +230,20 @@ impl<S: Sys> About<S> {
         limit
     }
     /// How much of its memory the program may lock.
-    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+    pub(crate) fn locked_memory<H: Level>(&self, at: &mut At<'_, H>) -> Limit {
         self.limit(at, Resource::LockedMemory).soft
     }
     /// What the process says about its memory, or somebody else who has that too.
-    pub(crate) fn its_memory<R>(
+    pub(crate) fn its_memory<H: Level, R>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         says: impl FnOnce(&mut ItsMemory) -> R,
     ) -> R {
         self.all
             .with(at, |all, at| all.memory.memory().says(at, says))
     }
     /// Where a handler of its program goes back to if it brings no way of its own.
-    pub(crate) fn way_back(&self, at: &mut At<'_, Top>) -> Option<UserVa> {
+    pub(crate) fn way_back<H: Level>(&self, at: &mut At<'_, H>) -> Option<UserVa> {
         self.all
             .with(at, |all, at| all.memory.memory().way_back(at))
     }
@@ -247,7 +256,12 @@ impl<S: Sys> About<S> {
     }
     /// These pages are in another place now, from there on. If its handlers go back to one of them, they find it there. So does arm64's Linux
     /// *(record: `moved_way_back`)*.
-    pub(crate) fn its_way_back_moves(&self, at: &mut At<'_, Top>, pages: VaRange, to: UserVa) {
+    pub(crate) fn its_way_back_moves<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        pages: VaRange,
+        to: UserVa,
+    ) {
         let moves = |old: UserVa| {
             let behind = old.get().checked_sub(pages.start.get());
             let behind = behind.filter(|behind| *behind < pages.pages.bytes());
