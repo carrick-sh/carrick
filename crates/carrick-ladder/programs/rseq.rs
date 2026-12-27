@@ -509,8 +509,8 @@ impl Sequence {
     }
 }
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
-/// Some seconds of adding. If the kernel hasn't done anything by then, it never does.
-const MOST: u64 = 2_000_000_000;
+/// A second of adding, or less. If the kernel hasn't done anything by then, it never does.
+const MOST: u64 = 300_000_000;
 /// A handler makes it less, so that nobody goes round for so long.
 static LIMIT: AtomicU64 = AtomicU64::new(MOST);
 /// Goes round until the kernel ends this, and says whether it has.
