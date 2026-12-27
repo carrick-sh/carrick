@@ -30,6 +30,12 @@ carrick_wire::mistakes! {
     UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
     /// Somebody asks for a thread that doesn't have its process's memory. That is no gap: Linux refuses it too.
     NoTwoFlagsAreRefused => ["carrick-linux-abi flags_that_dont_go_together" says "0x800"];
+    /// `clone3` makes something of whatever nobody has given a meaning.
+    CloneThreeTakesAnything => ["carrick-linux-abi what_a_record_asks_for" says "[(0, 10f00)]"];
+    /// A number that no descriptor can have stands for a group of processes as well as any other.
+    AnyNumberIsACgroup => ["carrick-linux-abi what_a_record_asks_for" says "(a, 80000000)"];
+    /// `clone3` has a stack's lowest address, and the child begins right there. Its first call writes below it.
+    TheStackBeginsAtItsLowestAddress => ["carrick-linux-abi what_a_record_asks_for" says "(5, 70000000)"];
     /// `waitid` with `WNOHANG` alone asks for nothing at all, and doesn't hear EINVAL.
     AWaitForNothing => ["carrick-linux-abi how_a_wait_goes" says "0x0 for waitid"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.

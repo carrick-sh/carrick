@@ -76,6 +76,7 @@ where
     }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
+        Call::Clone3 => passed.to(|args| process::clone3(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
         Call::Vfork => answer(process::vfork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
@@ -176,6 +177,35 @@ where
         | Call::Getcpu
         | Call::Sysinfo => who_and_where(cx, me, call, passed),
 
+        Call::ClockGettime
+        | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
+        | Call::Nanosleep
+        | Call::ClockNanosleep
+        | Call::RestartSyscall => about_time(cx, me, call, passed),
+
+        Call::Write => passed.to(|args| write::write(cx, me, args)),
+        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
+        Call::Unknown(_) => Err(Early::Unwritten),
+    }
+}
+/// The calls of `clock.rs` and `sleep.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test
+/// notices one that is missing.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn about_time<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
         Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
         Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
         Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
@@ -183,10 +213,7 @@ where
         Call::Nanosleep => passed.to(|args| sleep::nanosleep(cx, me, args)),
         Call::ClockNanosleep => passed.to(|args| sleep::clock_nanosleep(cx, me, args)),
         Call::RestartSyscall => answer(sleep::restart_syscall()),
-
-        Call::Write => passed.to(|args| write::write(cx, me, args)),
-        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        Call::Unknown(_) => Err(Early::Unwritten),
+        _ => Err(Early::Unwritten),
     }
 }
 /// The calls of `open.rs` and `read.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test

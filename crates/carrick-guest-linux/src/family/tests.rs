@@ -2247,7 +2247,11 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
     let tid = new.tid();
     of.family.known.with(at, |known, _| {
         let its = known.people.get_mut(&new.number).expect("its number");
-        its.person = Person::Thread { of: of.pid, nth: new.nth };
+        its.person = Person::Thread {
+            of: of.pid,
+            nth: new.nth,
+            robust_list: Word::ZERO,
+        };
     });
     tid
 }
@@ -2697,10 +2701,17 @@ fn only_another_thread_gets_the_name() {
 
             let old = has_a_thread(at, &child);
             let its = calls(at, old);
+            child.sets_robust_list(at, Tid::first_of(child.pid), Word::from(0x1111));
+            child.sets_robust_list(at, old, Word::from(0x2222));
             assert_eq!(child.gives_its_name_unproven(at, &its), Ok(()));
             let name = Tid::first_of(child.pid);
             assert_eq!(its.tid(), name, "the number that the thread itself knows");
             assert_eq!(first.find(at, old), None, "its old number is nobody's");
+            assert_eq!(
+                child.robust_list(at, None, name),
+                Ok(Word::from(0x2222)),
+                "its robust list moves with the process's number"
+            );
             let found = first.find(at, name).expect("the process goes on");
             assert_eq!(found.nth, Some(its.nth()), "whoever has the name");
             child.thread_goes(&mut at.lend(), &its);

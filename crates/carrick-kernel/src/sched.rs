@@ -411,6 +411,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn in_fork() {
+        A::in_fork()
+    }
     fn after_copy() {
         A::after_copy()
     }
@@ -933,6 +936,14 @@ impl CpuSet {
     pub fn each(self) -> impl Iterator<Item = CpuId> + Clone {
         each(self.0)
     }
+    /// This one, if it's in the set, and otherwise the lowest number there.
+    fn one_like(self, first: CpuId) -> CpuId {
+        if self.has(first) {
+            first
+        } else {
+            CpuId(self.0.trailing_zeros())
+        }
+    }
 }
 impl FromIterator<CpuId> for CpuSet {
     fn from_iter<T: IntoIterator<Item = CpuId>>(cpus: T) -> CpuSet {
@@ -981,18 +992,8 @@ struct Taken {
     seat: Option<NonNull<Seat>>,
     /// It owed another thread a wake and has taken this one instead. So it pays now.
     pays: PutAction,
-    /// This CPU has slept, and was woken for that thread by one that ran then.
+    /// The thread was woken by a program's call, and has waited until now: for this CPU, which slept, or because its waker's CPU has kept it.
     arrives: Option<Arrives>,
-}
-/// This one, if it's in the set, and otherwise the lowest number there.
-///
-/// Bare until #4616: a set of CPUs, a bit for each.
-fn one_of(cpus: u64, first: CpuId) -> CpuId {
-    if cpus & bit(first) != 0 {
-        first
-    } else {
-        CpuId(cpus.trailing_zeros())
-    }
 }
 /// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> + Clone {
@@ -1111,7 +1112,7 @@ impl RunQueue {
         let this = unsafe { seat.as_ref() };
         let sleeping = self.asleep & self.allowed(this).0;
         if sleeping != 0 {
-            let target = one_of(sleeping, this.cpu.last());
+            let target = CpuSet(sleeping).one_like(this.cpu.last());
             self.lift(QueueOf::Cpu(cpu), seat);
             this.in_queue.set(Some(QueueOf::Cpu(target)));
             // A CPU sleeps only beside an empty line.
@@ -1721,7 +1722,7 @@ impl RunQueue {
         }
         this.hurried.set(true);
         let wakes = (owed && self.asleep != 0 && !wrong!(AKillLeavesTheDebt))
-            .then(|| one_of(self.asleep, this.cpu.last()));
+            .then(|| CpuSet(self.asleep).one_like(this.cpu.last()));
         if let Some(cpu) = wakes {
             self.awake(cpu)
         }

@@ -30,6 +30,8 @@ use carrick_wire::{
 };
 #[path = "fake_linux/clocks.rs"]
 mod clocks;
+#[path = "fake_linux/clone3.rs"]
+mod clone3;
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
 #[path = "fake_linux/debts.rs"]
@@ -46,6 +48,8 @@ mod meetings;
 mod polls;
 #[path = "fake_linux/rights.rs"]
 mod rights;
+#[path = "fake_linux/robust.rs"]
+mod robust;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]

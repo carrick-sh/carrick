@@ -1,7 +1,7 @@
 {
   "program": "ends",
   "arch": "x86_64",
-  "program_sha256": "5f8805b8e4cffed886252501bdabf2c6305cecad2351295358850b3a986d0efc",
+  "program_sha256": "9fb02d5bbafb02a77335d0e06e3cc9357929371d97b27536654b64fb5f36a442",
   "args": [
     "exit",
     "2000"
@@ -17,7 +17,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "1d658b1b13438b4e0aca629397aa71041f24792a88a4d2e1ff937531eae030ad",
+    "by_sha256": "eda1c5ba5fcbb02bd792bdef13b30f1b17ae52c6e41077e201ea551a8bd8bfa1",
     "noticed": [
       1,
       3,

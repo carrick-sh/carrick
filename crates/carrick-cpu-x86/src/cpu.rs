@@ -582,6 +582,12 @@ unsafe impl Arch for X86 {
     fn flush(root: &Root, range: VaRange) -> Flushing {
         spaces::flush(root, range)
     }
+    fn may_write_now(_: &Root, _: UserVa) -> Told {
+        // Nothing to do. A CPU with the old entry faults, and has forgotten that entry by then (Intel SDM Vol. 3, 5.10.4.1 and
+        // 5.10.4.3), or it looks at the tables again before it faults (AMD64 manual, Vol. 2, 5.5.3, "Invalidation of Table Entry
+        // Upgrades": "an invalidation is not required").
+        Told::Nobody
+    }
     fn publish_entries() {
         // Nothing to do. The CPU remembers nothing about an absent entry (Intel SDM Vol. 3, 5.10.4.3,
         // "Optional Invalidation").

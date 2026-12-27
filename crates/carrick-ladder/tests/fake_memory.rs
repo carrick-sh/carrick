@@ -15,6 +15,8 @@ mod new_pages_tests;
 #[path = "../kernel/object_tests.rs"]
 mod object_tests;
 mod objects;
+#[path = "fake_memory/rights.rs"]
+mod rights;
 #[path = "../kernel/shared_tests.rs"]
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
@@ -179,6 +181,8 @@ mod rows {
         both_write_and_neither_sees_it: 100;
         each_step_costs_what_it_must: 5;
         the_last_one_keeps_the_page: 100;
+        a_writer_beside_forks_flushes_for_copies_only: 5;
+        a_fault_ends_on_another_cpu: 100;
         a_right_never_opens_a_shared_page: 100;
         a_child_opens_what_it_never_touched: 40;
         a_child_has_the_highest_pages: 20;
@@ -229,10 +233,18 @@ mod rows {
         a_new_page_takes_few_holds: 2;
         new_pages_stay_in_their_place: 5;
         new_code_comes_page_by_page: 5;
+        the_most_pages_are_known: 5;
         new_pages_go_back_one_by_one: 5;
         a_block_goes_in_one: 1;
         a_child_has_new_pages_of_its_own: 20;
         somebody_is_there_before_new_pages: 50;
+    }
+    /// With a third CPU, which gets the right as well before anything happens to the page.
+    #[test]
+    fn an_old_entry_does_no_harm() {
+        alone("rows::an_old_entry_does_no_harm", || {
+            on(3, RAM, 60, |cx| row(cx, "an_old_entry_does_no_harm"))
+        })
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
