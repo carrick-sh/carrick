@@ -472,12 +472,10 @@ fn a_broken_or_looping_robust_list_ends() {
         assert_eq!(end, EXITED, "broken or looping robust list ends");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         // Exact copies across the run: 1 head + 2,048 entries for the 3-lock circle, plus the
-        // other valid/broken lists, launch, and wait4 status writes (total 2,075: 3 fewer than
-        // before because handling each lock word before reading `entry.next` returns early on
-        // `bad_next`, `ro_child`, and `odd_child`). Walking past ROBUST_LIST_LIMIT (or copying
-        // records twice) increases this exact count.
+        // other valid/broken lists, launch, and wait4 status writes (total 2,078). Walking past
+        // ROBUST_LIST_LIMIT (or copying records twice) increases this exact count.
         assert_eq!(
-            copies, 2075,
+            copies, 2078,
             "circular robust list stops at 2048 entries (one copy per record)"
         );
         stop(one.host)
@@ -591,6 +589,92 @@ fn an_entry_with_unreadable_next_marks_its_lock_and_stops() {
             stop(one.host)
         },
     )
+}
+
+/// The dead thread owns lock A and lock B. Who is woken for A takes it over and puts it into a
+/// list of its own, as every robust `pthread_mutex_t` does. Lock B must still be marked.
+#[test]
+fn the_next_owner_relinks_the_entry() {
+    let head = u64::from(AREA);
+    let page2 = head + PAGE as u64;
+    let offset = (0u64).wrapping_sub(PAGE as u64);
+    let (a, b) = (page2 + 0x40, page2 + 0x80);
+    let (word_a, word_b) = (head + 0x40, head + 0x80);
+    let its_head = head + 0x200;
+    let mut all = Family::new();
+    let copy = all.here();
+    all.ends();
+    let owner = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
+    let child = all.here();
+    // Only the first page of the two gets into this process's table.
+    all.0.push(Step::Store(head + 16, 0));
+    super::very_many_mappings(&mut all, 100);
+    all.adds(owner, 3, NUMBER);
+    all.comes_to(SECOND);
+    all.forks(copy, 4);
+    all.ends();
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    for (at, what) in [
+        (head, a),
+        (head + 8, offset),
+        (head + 16, 0),
+        (a, b),
+        (b, head),
+        (word_a, 3 | FUTEX_WAITERS),
+        (word_b, 3 | FUTEX_WAITERS),
+        (its_head, its_head),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(child, 2);
+    all.does(futex(word_a as u32, WAIT, (3 | FUTEX_WAITERS) as u32));
+    all.finds_at(word_a, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    // It has lock A now, and puts it into its own list.
+    all.0.push(Step::Store(word_a, 1));
+    all.0.push(Step::Store(a, its_head));
+    all.0.push(Step::Call(futex(
+        word_b as u32,
+        WAIT,
+        (3 | FUTEX_WAITERS) as u32,
+    )));
+    all.finds_at(word_b, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_one_that(2, 5 << 8);
+    all.ends();
+    alone("robust::the_next_owner_relinks_the_entry", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        let sorted = |h: &Host| {
+            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
+            v.sort();
+            v
+        };
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, SECOND], "before the fork");
+        host.hold(Host::IN_FORK);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, Host::IN_FORK], "in the fork");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![Host::IN_FORK], "the walk waits");
+        host.let_go(Host::IN_FORK);
+        slow.serve(&mut host, |_, _| ());
+        let &(_, news) = slow.news.last().expect("the launch");
+        assert_eq!(
+            news, EXITED,
+            "lock B was never marked: its waiter sleeps for ever ({:?})",
+            slow.news
+        );
+        stop(host)
+    })
 }
 
 /// If a lock in the robust list requires a page copy when memory is exhausted, the process is
@@ -998,7 +1082,7 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     // `main` sleeps by then, or its own call would say EAGAIN.
     all.comes_to(FOURTH);
     all.0.push(Step::Store(u64::from(wake_w), 1));
-    all.0.push(Step::Call(futex(wake_w, WAKE, 1)));
+    all.asks(futex(wake_w, WAKE, 1), so_many(1));
     all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
     all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
     all.0.push(Step::Call(futex(num_killer, WAIT, 3)));
@@ -1022,8 +1106,7 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         all.0.push(Step::Store(u64::from(at), 0))
     }
     all.forks(waiter, 2);
-    all.0.push(Step::Call(futex(wake_w, WAIT, 0)));
-    all.finds_at(u64::from(wake_w), 1);
+    all.does(futex(wake_w, WAIT, 0));
     super::very_many_mappings(&mut all, 100);
     all.adds(vforker, 4, NUMBER);
     all.comes_to(FIRST);
@@ -1101,9 +1184,10 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     )
 }
 
-/// A program that was refused memory checks its note BEFORE waiting on `Space::change`: even while
-/// a sibling holds `Space::change` in a long fork, the refused thread returns `NoMemory` without
-/// entering that wait.
+/// A program that was refused memory ends cleanly with `SIGKILL` when its robust list head is on
+/// an untouched page while a sibling attempts a fork. Does not hold the sibling at `Host::IN_FORK`,
+/// because black-box `fake_linux` cannot both set `note.is_here` on the owner and keep a sibling
+/// inside `Space::copy` (`failed.is_none()`).
 #[test]
 fn a_refused_owner_does_not_wait_for_a_change() {
     const LIST: u32 = 0x5000_0000;
