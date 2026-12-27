@@ -20,9 +20,10 @@ use crate::{CpuOf, LinuxRegs, linux::Early};
 use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, ChildTid, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg,
-    FromArg, FutexNumber, Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, RseqArea,
-    RseqCpus, RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
+    Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
+    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
+    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
+    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -387,6 +388,113 @@ impl MaskBytes {
             .map_err(|why| not_copied(cx, why))?;
         Ok(CpuMask::from_bytes(slice))
     }
+}
+
+/// Where `clone3`'s record is, and how long the program says that it is.
+pub(crate) struct PlaceOfCloneRecord {
+    at: Arg,
+    len: Arg,
+}
+impl Argument<2> for PlaceOfCloneRecord {
+    type Read = PlaceOfCloneRecord;
+    fn read([at, len]: [Arg; 2]) -> PlaceOfCloneRecord {
+        PlaceOfCloneRecord { at, len }
+    }
+}
+/// What [`CloneRecord`] says, once it's all read.
+pub(crate) struct CloneAsked {
+    pub(crate) asked: Asked,
+    pub(crate) stack: ChildStack,
+    pub(crate) parent_tid: Place<ParentTid>,
+    pub(crate) child_tid: PlaceInTheChild<ChildTid>,
+    pub(crate) tls: Arg,
+}
+impl PlaceOfCloneRecord {
+    /// First whether it can be so long, wherever it is. Then the record as far as we know it. A shorter one ends with zeros, and a longer one has to: whoever asks for something that this
+    /// kernel hasn't heard of gets E2BIG. Then what it says, and which mistake comes first is the record `clone3-order`.
+    pub(crate) fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<CloneAsked, Early> {
+        if wrong!(TheSizeComesAfterThePlace) {
+            let (at, what) = (UserVa::new(self.at.0), PhantomData::<fn() -> Word>);
+            Place { at, what }.get(cx)?;
+        }
+        let size = CloneRecordLen::new(self.len.word())?;
+        let len = size.bytes();
+        if len > size_of::<CloneRecord>() && wrong!(ALongerRecordIsRefused) {
+            return Err(Errno::E2BIG.into());
+        }
+        let all = range(self.at.0, len).ok_or(Errno::EFAULT)?;
+        let copied = copied_with_what_is_behind(cx, all);
+        let (record, behind) = copied.map_err(|why| not_copied(cx, why))?;
+        if behind == Behind::Something && !wrong!(NonsenseBehindTheEndIsFine) {
+            return Err(Errno::E2BIG.into());
+        }
+        let chosen = record.chosen_tids(size)?;
+        if let Some(chosen) = chosen {
+            can_be_chosen(cx, chosen)?
+        }
+        let (asked, stack) = record.asked(chosen)?;
+        Ok(CloneAsked {
+            asked,
+            stack,
+            parent_tid: left_in_memory(record.parent_tid).place(),
+            child_tid: PlaceInTheChild::read([left_in_memory(record.child_tid)]),
+            tls: left_in_memory(record.tls),
+        })
+    }
+}
+/// Whether a child could have all of these numbers.
+fn can_be_chosen<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    ChosenTids { at, count }: ChosenTids,
+) -> Result<(), Early> {
+    let all = range(
+        left_in_memory(at).0,
+        count.saturating_mul(size_of::<ChosenTid>()),
+    );
+    let mut from = Transfer::new(&cx.space, all.ok_or(Errno::EFAULT)?);
+    let list: Result<[ChosenTid; ChosenTids::MOST], _> = received(|to| {
+        let to = to.part(0, from.left());
+        from.get(&mut cx.at, &cx.me, &must(to, "no more than the most"))
+    });
+    let list = list.map_err(|why| not_copied(cx, why))?;
+    if list.iter().take(count).all(|one| one.is_possible()) {
+        Ok(())
+    } else {
+        Err(Errno::EINVAL.into())
+    }
+}
+
+/// What a program has behind the last byte that this kernel knows of a record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    OnlyZeros,
+    Something,
+}
+fn copied_with_what_is_behind<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    all: UserRange,
+) -> Result<(CloneRecord, Behind), AccessError> {
+    let mut from = Transfer::new(&cx.space, all);
+    let record = received(|to| {
+        let to = to.part(0, from.left().min(size_of::<CloneRecord>()));
+        from.get(&mut cx.at, &cx.me, &must(to, "no longer than what we know"))
+    })?;
+    /// A record can be a page long, so nobody has all of it on the stack.
+    type Piece = [Word; 8];
+    while from.left() > 0 {
+        let piece: Piece = received(|to| {
+            let to = to.part(0, from.left().min(size_of::<Piece>()));
+            from.get(
+                &mut cx.at,
+                &cx.me,
+                &must(to, "no more than there is room for"),
+            )
+        })?;
+        if piece.iter().any(|&word| word != Word::ZERO) {
+            return Ok((record, Behind::Something));
+        }
+    }
+    Ok((record, Behind::OnlyZeros))
 }
 
 /// How long the program thinks that a record is: [`Arg::length_of`].

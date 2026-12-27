@@ -504,6 +504,9 @@ pub enum Finds {
 pub struct Beside {
     pub child: Child,
     pub busy: Busy,
+    /// If there is one, the row times the thread and not the children. So many rounds of its work come before each child, and then both sides do
+    /// the same work, however fast their forks are.
+    pub every: Option<Rounds>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Child {
@@ -529,12 +532,24 @@ impl Beside {
             Busy::Maps => "maps",
             Busy::Writes => "writes",
         };
-        format!("{rounds} {child} {busy} 1")
+        match self.every {
+            Some(Rounds(every)) if !wrong!(OnlyTheChildrenAreTimed) => {
+                format!("{rounds} {child} {busy} 1 every {every}")
+            }
+            Some(_) | None => format!("{rounds} {child} {busy} 1"),
+        }
     }
     /// What it writes if all has gone well.
     pub fn says(self, Rounds(rounds): Rounds) -> String {
+        let (its_rounds, children) = match self.every {
+            None => (String::new(), rounds),
+            Some(Rounds(every)) => (
+                format!("rounds that each thread did: {rounds}\n"),
+                rounds / every,
+            ),
+        };
         format!(
-            "children that came and went: {rounds}\nthreads that were busy meanwhile: 1\npages that had something else: 0\n"
+            "{its_rounds}children that came and went: {children}\nthreads that were busy meanwhile: 1\npages that had something else: 0\n"
         )
     }
 }
@@ -772,7 +787,23 @@ impl Timed {
     const fn beside(name: &'static str, child: Child, busy: Busy, rounds: Rounds) -> Timed {
         Timed {
             name,
-            beside: Some(Beside { child, busy }),
+            beside: Some(Beside {
+                child,
+                busy,
+                every: None,
+            }),
+            ..Timed::plain("forks_busy", Some(rounds))
+        }
+    }
+    /// The same the other way round: what the thread gets done while a child comes each time that it has done so many rounds more.
+    const fn beside_forks(name: &'static str, busy: Busy, rounds: Rounds, every: Rounds) -> Timed {
+        Timed {
+            name,
+            beside: Some(Beside {
+                child: Child::Fork,
+                busy,
+                every: Some(every),
+            }),
             ..Timed::plain("forks_busy", Some(rounds))
         }
     }
@@ -956,6 +987,13 @@ pub const TIMED: &[Timed] = &[
         Child::Vfork,
         Busy::Writes,
         Rounds(100_000),
+    ),
+    // None of these four says what the thread gets done meanwhile. Beside forks, one that writes got far less done than on Linux (#5243).
+    Timed::beside_forks(
+        "writes-beside-forks",
+        Busy::Writes,
+        Rounds(2_000_000),
+        Rounds(300),
     ),
     // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
     Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
@@ -1523,6 +1561,7 @@ mod tests {
             "forks-beside-writes: 30000 fork writes 1",
             "vforks-beside-maps: 60000 vfork maps 1",
             "vforks-beside-writes: 100000 vfork writes 1",
+            "writes-beside-forks: 2000000 fork writes 1 every 300",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }

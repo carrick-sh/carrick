@@ -16,9 +16,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{
-    Count, Doing, End, Errand, Event, Out, Racy, Stumble, WallVersion, check, must, wrong,
-};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -422,17 +420,6 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
-    }
-    /// Enrols this thread to receive [`WALL_CLOCK_ALERT`] if the host advances the wall clock
-    /// beyond `version`. Caller must call [`withdraw_wall_wait`](Self::withdraw_wall_wait) before
-    /// returning from the wait.
-    pub fn enrol_wall_wait(&mut self, version: WallVersion) {
-        self.kernel().wall_waiters().enrol(
-            &mut self.at,
-            self.thread,
-            |t: &Thread<S>| &t.wall_node,
-            version,
-        );
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).

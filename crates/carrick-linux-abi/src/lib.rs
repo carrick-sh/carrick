@@ -24,6 +24,7 @@ mod about;
 mod arm64_cpu;
 mod call;
 mod clock;
+mod clone;
 mod errno;
 mod fd;
 #[deny(
@@ -62,6 +63,10 @@ pub use call::{
     x86_64,
 };
 pub use clock::{ClockId, Seconds, SleepTime, TimeVal, TimeZone};
+pub use clone::{
+    Asked, ChildStack, ChosenTid, ChosenTids, CloneFlags, CloneRecord, CloneRecordLen, Makes,
+    NotAsked,
+};
 pub use errno::{Errno, Refusal, or};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
@@ -88,8 +93,8 @@ pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{First, Payload, Told};
 pub use pid::{
-    Asked, ChildStack, ChildTid, CloneFlags, Group, Makes, NotAsked, ParentTid, Pid, Sees, Session,
-    Tid, ToGroup, WaitKind, WaitOptions, WaitidOptions, WaitsFor, Whom,
+    ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
+    WaitidOptions, WaitsFor, Whom,
 };
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
