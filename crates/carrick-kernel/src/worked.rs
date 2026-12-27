@@ -77,6 +77,7 @@ impl Stands {
             Stands::InProgram(Ticks(since)) => since << 1 | Stands::RUNS,
         }
     }
+    /// Bare: the word as it's kept.
     fn of(word: u64) -> Stands {
         let ticks = Ticks(word >> 1);
         if word & Stands::RUNS == 0 || wrong!(OnlyTrapsCount) {

@@ -1,7 +1,7 @@
 //! Notes what each CPU did last, for whoever reads the wreckage, and how often.
 #![deny(clippy::todo)]
 use crate::ThisCpu;
-use carrick_arch::{Arch, CpuId, Ticks};
+use carrick_arch::{CpuId, Ticks};
 use carrick_mem::Sys;
 use carrick_wire::{Count, Event, Out, TraceRing, index, low_half, must, wrong};
 use core::sync::atomic::Ordering::{Relaxed, Release};
@@ -9,18 +9,10 @@ use core::sync::atomic::Ordering::{Relaxed, Release};
 /// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
 /// it.
 ///
-/// It says when that was.
+/// `now` is the caller's look at the clock, so that nobody looks twice.
 ///
 /// Bare until #4616: whatever the event is about, such as a thread's number.
-pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) -> Ticks {
-    let now = S::A::now();
-    trace_at::<S>(now, event, a, b);
-    now
-}
-/// The same for whoever has just looked at the clock.
-///
-/// Bare until #4616: as above.
-pub(crate) fn trace_at<S: Sys>(now: Ticks, event: Event, a: u64, b: u64) {
+pub(crate) fn trace<S: Sys>(now: Ticks, event: Event, a: u64, b: u64) {
     let cpu = ThisCpu::<S>::mine();
     let ring = ring(cpu);
     let n = ring.next.load(Relaxed);

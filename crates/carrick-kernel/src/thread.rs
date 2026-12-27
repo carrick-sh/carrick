@@ -538,10 +538,12 @@ impl<'a, S: Sys> Cx<'a, S> {
                 !self.thread.note.is_here(),
                 "PAGE: a program goes on, and it was refused a page",
             );
-            let now = trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            let now = S::A::now();
+            trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
             self.thread.share.goes_in(now);
             let trap = S::A::enter_user(self.regs);
-            let now = trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            let now = S::A::now();
+            trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
             self.thread.share.comes_out(now);
             self.see_to(trap)
         }

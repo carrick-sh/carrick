@@ -7,7 +7,7 @@ use crate::{
     AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
     drain::catch_up,
     drain_here, last_words,
-    trace::{count, noted, out, trace, trace_at},
+    trace::{count, noted, out, trace},
     worked::{Account, Used, Worked},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
@@ -1400,7 +1400,7 @@ impl Checker {
         if cpu == 0 || desk.cpu.thread.get() == 0 {
             return false;
         }
-        trace::<Real<A>>(Event::WaitsForLock, cpu - 1, who >> CPU_BITS);
+        trace::<Real<A>>(A::now(), Event::WaitsForLock, cpu - 1, who >> CPU_BITS);
         true
     }
     fn begin(&self, cpu: CpuId) {
@@ -1834,7 +1834,7 @@ impl<A: Arch> Desk<A> {
         match action {
             PutAction::Wake(cpu) if !wrong!(QueueDoesntWake) => {
                 count::<Real<A>>(Count::Wake);
-                trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
+                trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), 0);
                 A::wake(cpu);
                 if wrong!(EachWakeTwice) {
                     count::<Real<A>>(Count::Wake);
@@ -2068,7 +2068,7 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
-            trace::<Real<A>>(Event::Idle, 0, 0);
+            trace::<Real<A>>(A::now(), Event::Idle, 0, 0);
             A::idle();
             self.wake_up(at);
         }
@@ -2161,7 +2161,7 @@ impl<A: Arch> Desk<A> {
             // wait for it.
             self.cpu.leave_space();
         }
-        trace_at::<Real<A>>(this.worked.since(), Event::Switch, thread.id().0, 0);
+        trace::<Real<A>>(this.worked.since(), Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
         unsafe { A::switch(self.own.as_ptr(), this.saved.get()) }
         self.seat.set(None);
