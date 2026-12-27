@@ -845,10 +845,12 @@ fn a_childs_affinity_is_read_by_its_parent() {
     all.asks([SET_AFFINITY, with_a_third(0, OWN as u32), 8], ().into());
     all.forks(child, 2);
     all.0.push(Step::Store(OWN, 0));
-    all.0.push(Step::Call([GET_AFFINITY, with_a_third(0, OWN as u32), 8]));
+    all.0
+        .push(Step::Call([GET_AFFINITY, with_a_third(0, OWN as u32), 8]));
     all.finds_at(OWN, 1);
     all.0.push(Step::Store(OWN, 0));
-    all.0.push(Step::Call([GET_AFFINITY, with_a_third(2, OWN as u32), 8]));
+    all.0
+        .push(Step::Call([GET_AFFINITY, with_a_third(2, OWN as u32), 8]));
     all.finds_at(OWN, 1);
     all.waits_for_a_good_one(2);
     all.ends();

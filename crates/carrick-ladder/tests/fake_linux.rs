@@ -3925,7 +3925,11 @@ fn a_long_write_breathes() {
     all.ends();
     alone("a_long_write_breathes", || {
         let news = breathes_after_slice(all, begins);
-        assert_eq!(news, [(1, News::Loaded), (1, EXITED)], "a wait takes them in the order");
+        assert_eq!(
+            news,
+            [(1, News::Loaded), (1, EXITED)],
+            "a wait takes them in the order"
+        );
     })
 }
 /// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
@@ -3957,7 +3961,11 @@ fn who_breathes_goes_behind_the_others() {
     all.ends();
     alone("who_breathes_goes_behind_the_others", || {
         let news = breathes_after_slice(all, begins);
-        assert_eq!(news, [(1, News::Loaded), (1, EXITED)], "a wait takes them in the order");
+        assert_eq!(
+            news,
+            [(1, News::Loaded), (1, EXITED)],
+            "a wait takes them in the order"
+        );
     })
 }
 /// What a program has so much of that a fork takes more than one piece.
