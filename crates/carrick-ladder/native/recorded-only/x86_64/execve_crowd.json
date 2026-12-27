@@ -1,0 +1,40 @@
+{
+  "program": "execve_crowd",
+  "arch": "x86_64",
+  "program_sha256": "7c6fec5cac0f646cac5176df7b2491844a4964d197ea3d7be97ea906ad24bd74",
+  "args": [
+    "10"
+  ],
+  "brings": {
+    "execve_crowd": "7c6fec5cac0f646cac5176df7b2491844a4964d197ea3d7be97ea906ad24bd74"
+  },
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 43,
+  "stdout_sha256": "3e13ce2a20dfabcfd94c4f9afa51e7e284ba0cdcaa7d1f55f41acdcd19b3a13e",
+  "stdout": "programs that came one after the other: 10\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "2974eb6cdf8a1a2fca2f7d7efcd81ef7df99cf0218e446169489d1a00c24b4f2",
+    "noticed": [
+      1,
+      24,
+      39,
+      56,
+      59,
+      72,
+      186,
+      202,
+      234
+    ],
+    "unnoticed": []
+  }
+}
