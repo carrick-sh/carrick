@@ -5,11 +5,11 @@ use super::*;
 const EXIT: u64 = 60;
 const GETPGID: u64 = 121;
 const GETSID: u64 = 124;
-const GETTID: u64 = 186;
+pub(super) const GETTID: u64 = 186;
 const TKILL: u64 = 200;
 const FUTEX: u64 = 202;
 const SET_TID_ADDRESS: u64 = 218;
-const TGKILL: u64 = 234;
+pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
 const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
@@ -726,7 +726,7 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
 }
 impl Family {
     /// Another thread with its own stack so its signal frames never overlap its maker's.
-    fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
+    pub(super) fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
         let flags = A_THREAD | TELLS_PARENT | CLEARS;
         self.0.push(Step::Call([
             CLONE,
