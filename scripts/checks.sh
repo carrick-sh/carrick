@@ -41,6 +41,14 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
+# Checks that at least one test matches the word that splits the kernel's tests.
+check_models() {
+    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$models") || { red=1; return; }
+    echo "$listed" | grep -q ': test$' || {
+        echo "checks.sh splits $kernel by \"$models\", and no test has that word" >&2
+        exit 1
+    }
+}
 case $part in
 parts)
     # ["one", "two"]
@@ -58,8 +66,14 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel) tests -p "$kernel" --all-targets -- --skip "$models" ;;
-models) tests -p "$kernel" --all-targets -- "$models" ;;
+kernel)
+    check_models
+    tests -p "$kernel" --all-targets -- --skip "$models"
+    ;;
+models)
+    check_models
+    tests -p "$kernel" --all-targets -- "$models"
+    ;;
 guests)
     set --
     for crate in $guests; do set -- "$@" -p "$crate"; done
