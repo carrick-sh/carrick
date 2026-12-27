@@ -2,8 +2,10 @@
 carrick_wire::mistakes! {
     /// A child has its number and all else that its family needs, and then the kernel has no memory for it. Nobody else gets that
     /// number again.
-    FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
-        says "are out after a fork has failed"];
+    FailedForkKeepsTheNumber => [
+        "carrick-ladder a_fork_without_memory_is_refused" says "are out after a fork has failed",
+        "carrick-ladder vfork::a_copy_without_memory_leaves_nobody_waiting"
+            says "are out after a fork has failed"];
     /// There is no memory for a child, and whoever wanted it is ended.
     RefusedForkEndsItsCaller => ["carrick-ladder memory_may_run_out_anywhere"
         says "again at Clone: not as on Linux: OutputMismatch { detail: \"status expected Exited(0), got Signalled(9)"];
@@ -36,6 +38,7 @@ carrick_wire::mistakes! {
     /// `clone` is to tell a parent its child's number in its memory too, and doesn't.
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder vfork::a_waiting_parent_has_the_number_of_a_copy" says "how the first one ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
     /// The child doesn't wait until its parent has the number. Whoever shares the parent's memory then finds none there.
     TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_its_child_runs"

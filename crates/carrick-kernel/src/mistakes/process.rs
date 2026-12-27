@@ -74,6 +74,7 @@ carrick_wire::mistakes! {
     /// The same when it becomes another program.
     AnExecKeepsTheLoan => [
         "carrick-kernel model::lends::one::a_child_becomes_another" says "a thread sleeps for ever",
+        "carrick-kernel model::lends::one::a_copy_becomes_another" says "a thread sleeps for ever",
         "carrick-ladder vfork::an_execve_gives_the_memory_back"
             says "the new program and its parent run beside each other"];
     /// A child gives its parent's space back only with its last thread, and the first one has left long before.
@@ -93,6 +94,10 @@ carrick_wire::mistakes! {
     /// is one too many.
     ABorrowerIsntCounted => [
         "carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
+            says "a program lets go of a space twice",
+        "carrick-kernel model::lends::one::two_run_in_one_space"
+            says "a program lets go of a space twice",
+        "carrick-ladder vfork::a_memory_outlives_whoever_made_the_child"
             says "a program lets go of a space twice",
         "carrick-ladder vfork::two_run_in_one_memory"
             says "a program lets go of a space twice"];

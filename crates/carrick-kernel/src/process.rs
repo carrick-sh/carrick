@@ -138,9 +138,11 @@ impl<S: Sys> Process<S> {
             let space = must(now.0.as_ref(), HAS_A_SPACE);
             space.is_for_one_more(at);
             // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
-            if (wrong!(ABorrowerIsntCounted) || wrong!(ABorrowerCountsTooEarly))
-                && space.others_have_it(at)
-            {
+            let isnt_counted = [
+                wrong!(ABorrowerIsntCounted),
+                wrong!(ABorrowerCountsTooEarly),
+            ];
+            if isnt_counted.contains(&true) && space.others_have_it(at) {
                 space.lets_go(at, None)
             }
         });
