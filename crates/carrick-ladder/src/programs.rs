@@ -1040,6 +1040,42 @@ pub const MEASURED: &[Timed] = &[
     Timed::touches("touches-8-processes-apart", 8, Who::Processes, Way::Apart),
     Timed::pairs("pairs-1", 1),
     Timed::pairs("pairs-4", 4),
+    Timed::line(
+        "shells-1",
+        Official::Alpine,
+        "for k in 1; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
+    Timed::line(
+        "shells-8",
+        Official::Alpine,
+        "for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
+    Timed::line(
+        "pipelines-1",
+        Official::Alpine,
+        "for k in 1; do (j=0; while [ $j -lt 20 ]; do seq 1000 | sort -rn | head -3 >/dev/null; j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
+    Timed::line(
+        "pipelines-8",
+        Official::Alpine,
+        "for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do seq 1000 | sort -rn | head -3 >/dev/null; j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
+    Timed::line(
+        "reads-1",
+        Official::Alpine,
+        "l=; j=0; while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done; for k in 1; do (j=0; while [ $j -lt 20 ]; do md5sum $l >/dev/null; j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
+    Timed::line(
+        "reads-8",
+        Official::Alpine,
+        "l=; j=0; while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do md5sum $l >/dev/null; j=$((j + 1)); done) & done; wait",
+        Rounds(10),
+    ),
     Timed {
         name: "bytes-1-pair",
         pairs: Some(1),
