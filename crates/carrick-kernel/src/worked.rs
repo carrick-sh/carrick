@@ -35,13 +35,17 @@ impl Used {
 fn more(sum: Ticks, by: Ticks) -> Ticks {
     Ticks(sum.0.saturating_add(by.0))
 }
-/// From one look at the clock to a later one, which may have been on another CPU. All CPUs share the counter. Should one be behind all the
-/// same, the machine that ships goes on as if no time had passed, and a test build stops.
+/// From one look at the clock to a later one, which may have been on another CPU. On some hosts the counter of one CPU is behind another's
+/// by a few dozen ticks: `docs/linux.md`. Then no time has passed. A test build stops if it's more than that, for then somebody has mixed up
+/// two looks.
 fn between(earlier: Ticks, later: Ticks) -> Ticks {
+    /// More than any host has shown.
+    const APART: u64 = 1000;
     if cfg!(debug_assertions) {
+        let apart = earlier.0.saturating_sub(later.0);
         check(
-            earlier <= later,
-            "TIME: the clock of a CPU is behind another's",
+            apart <= APART,
+            "TIME: a look at the clock is far behind an earlier one",
         )
     }
     Ticks(later.0.saturating_sub(earlier.0))
@@ -107,8 +111,8 @@ impl<U: AtomU64> Share<U> {
 pub(crate) struct Account {
     all: Cell<Ticks>,
     program: Cell<Ticks>,
-    /// What was last said. The program's share is read beside the thread that changes it, so it may be off by a moment. This keeps
-    /// either half from going back.
+    /// What was last said. The program's share is read beside the thread that changes it, so it may be off by a moment. And the CPU
+    /// that asked last may be ahead of the one that asks now. This keeps either half from going back.
     shown: Cell<Used>,
     /// Where its threads run just now.
     on: Cell<CpuSet>,
@@ -140,6 +144,11 @@ impl Account {
             program = more(program, part.program);
         }
         let shown = self.shown.get();
+        let all = if wrong!(TheSumGoesBack) {
+            all
+        } else {
+            all.max(shown.all())
+        };
         let most = between(shown.kernel, all);
         let program = if wrong!(TheProgramsShareGoesBack) {
             program.min(all)
@@ -438,5 +447,17 @@ mod tests {
         assert_eq!(world.used(300), used(150, 150), "it was 50 ahead");
         share.goes_in(Ticks(300));
         assert_eq!(world.used(400), used(200, 200), "it goes on");
+    }
+    /// The counter of one CPU is a little ahead of another's, as on some hosts.
+    #[test]
+    fn a_cpu_whose_clock_is_behind() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 100);
+        world.has_worked(40, 0, "it was taken later than now");
+        world.has_worked(150, 50, "the CPU that is ahead asks");
+        world.has_worked(130, 50, "the one that is behind asks after it");
+        world.leaves(0, 200);
+        world.has_worked(140, 100, "in the end only its own CPU counts");
     }
 }
