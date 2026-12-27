@@ -67,9 +67,12 @@ pub(crate) fn prctl<S: Sys>(
         }
         Prctl::SetDumpable => {
             let may = one_of(value)?;
-            in_its_memory(cx, me, wrong!(SetMemoryFlagOutsideChange), |its| {
-                its.dumpable = may
-            })?;
+            let turn = if wrong!(SetMemoryFlagOutsideChange) {
+                Turn::Outside
+            } else {
+                Turn::Change
+            };
+            in_its_memory(cx, me, turn, |its| its.dumpable = may)?;
             done()
         }
         Prctl::Dumpable => about.its_memory(at, |its| its.dumpable).into(),
@@ -122,9 +125,12 @@ pub(crate) fn prctl<S: Sys>(
                 return Err(unwritten::<S>());
             }
             let huge = value.any();
-            in_its_memory(cx, me, wrong!(SetMemoryFlagOutsideChange), |its| {
-                its.huge_pages = huge
-            })?;
+            let turn = if wrong!(SetMemoryFlagOutsideChange) {
+                Turn::Outside
+            } else {
+                Turn::Change
+            };
+            in_its_memory(cx, me, turn, |its| its.huge_pages = huge)?;
             done()
         }
         Prctl::HugePages => {
@@ -211,22 +217,26 @@ fn broken_memory(does: Arg, when: Arg, others: [Arg; 2]) -> Result<BrokenMemory,
         MceKill::Set => one_of(when),
     }
 }
+/// Whether [`in_its_memory`] takes `Space::change` (always, unless a planted mistake skips it).
+enum Turn {
+    Change,
+    Outside,
+}
 /// Changes `OfTheMemory` under `Space::change` so a concurrent `fork` cannot copy the new value
 /// without writes that came before it.
 #[inline(never)]
 fn in_its_memory<S: Sys, R>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    outside: bool,
+    turn: Turn,
     change: impl FnOnce(&mut ItsMemory) -> R,
 ) -> Result<R, Early> {
     let about = me.about();
-    if outside {
-        Ok(about.its_memory(&mut cx.at, change))
-    } else {
-        Ok(cx.space.change(&mut cx.at, &cx.me, |_, at| {
+    match turn {
+        Turn::Outside => Ok(about.its_memory(&mut cx.at, change)),
+        Turn::Change => Ok(cx.space.change(&mut cx.at, &cx.me, |_, at| {
             Ok::<_, Killed>(about.its_memory(at, change))
-        })?)
+        })?),
     }
 }
 /// PR_SET_MDWE(2const). Takes `Space::change` so a concurrent `fork` cannot copy the new policy without writes that came before it.
@@ -239,9 +249,12 @@ fn set_new_code<S: Sys>(
 ) -> Result<Answer, Early> {
     let code = one_of(value)?;
     zeros(others)?;
-    let went = in_its_memory(cx, me, wrong!(SetNewCodeOutsideChange), |its| {
-        its.may_get_code(code)
-    })?;
+    let turn = if wrong!(SetNewCodeOutsideChange) {
+        Turn::Outside
+    } else {
+        Turn::Change
+    };
+    let went = in_its_memory(cx, me, turn, |its| its.may_get_code(code))?;
     went.map_err(|NoWayBack| Errno::EPERM)?;
     Ok(done())
 }
