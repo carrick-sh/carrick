@@ -217,6 +217,7 @@ carrick_wire::mistakes! {
     /// A thread leaves a process that others still have, and the process keeps it as a piece of the heap for ever.
     ALeavingThreadStays => ["carrick-ladder nothing_is_left_after_two_thousand_threads"
         says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)",
-        // The machine is full long before it has done half.
-        "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec" says "this program can't go on"];
+        // The machine is full long before it has done half. A call says so, or the process ends at a page without a word.
+        "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec"
+        says "what it said after 100 times beside a crowd, on 1 CPUs"];
 }

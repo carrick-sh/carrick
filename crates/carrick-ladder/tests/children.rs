@@ -1601,7 +1601,7 @@ fn nothing_is_left_of_a_crowd(limit: HangLimit, cpus: &'static [u32], half: u32,
                 assert_eq!(
                     said,
                     format!("programs that came one after the other: {times}\n"),
-                    "on {cpus} CPUs"
+                    "what it said after {times} times beside a crowd, on {cpus} CPUs"
                 );
                 parents.push(parent);
                 let now = in_use(&machine);
