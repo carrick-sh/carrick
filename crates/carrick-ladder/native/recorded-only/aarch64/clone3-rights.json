@@ -1,0 +1,33 @@
+{
+  "program": "clone3",
+  "arch": "aarch64",
+  "program_sha256": "4bb47f213c35a29128773b4d521c37d0ae0e1a0f1eb1e62fbefba3e9bd9c86ed",
+  "args": [
+    "rights"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 165,
+  "stdout_sha256": "f0fa18d8fd2aee2145ae087f13be2906b5a3a9a36532912ee8559248a939d5ef",
+  "stdout": "`set_tid`\n  1, which somebody has -1\n  1, and then 0 -1\n  0, and then 1 -22\n0x80, a new kind of time -1\n  and SIGCHLD at the end -1\n  and CLONE_VM -1\nCLONE_NEWNS -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c93ba638f41a4b7b1257a70d205f8f55beca5ce885386486834bbe7f19cb11ee",
+    "noticed": [
+      64,
+      220,
+      260,
+      435
+    ],
+    "unnoticed": []
+  }
+}

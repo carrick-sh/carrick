@@ -1,0 +1,39 @@
+{
+  "program": "clone3",
+  "arch": "x86_64",
+  "program_sha256": "da152aac45053831cecea0a187ef87a2883bab66d89ff3374d89b7394fa893f7",
+  "args": [
+    "signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1396,
+  "stdout_sha256": "12ed893296dbafb584b48b44d662afa419c7b848d68a5f89316376d2ab63d167",
+  "stdout": "CLONE_CLEAR_SIGHAND\n  its parent holds back 2\n      10\n      12\n    and there wait 2\n      10\n      12\n  the child holds back 2\n      10\n      12\n    and there wait 0\n    the one with a handler has its default 1\n    the other one is ignored 1\n  it sends itself both, and lets them come. It lives after the ignored one\n  its end 10\n  its parent hears of its own 1\n      10\nnothing\n  its parent holds back 2\n      10\n      12\n    and there wait 2\n      10\n      12\n  the child holds back 2\n      10\n      12\n    and there wait 0\n    the one with a handler has its default 0\n    the other one is ignored 1\n  it sends itself both, and lets them come. It lives after the ignored one\n  and after the other one, of which it has heard 1\n  its end 0\n  its parent hears of its own 1\n      10\nits parent doesn't want to wait for children: SA_NOCLDWAIT\n  CLONE_CLEAR_SIGHAND. The child waits for one of its own 1\n    its parent waits for it -10\n  nothing, and it does -10\n    its parent waits for it -10\na signal that is ignored, and has flags and a mask\n  CLONE_CLEAR_SIGHAND\n    the child ignores it 1\n      its flags are there 0\n      its mask is there 0\n  nothing\n    the child ignores it 1\n      its flags are there 1\n      its mask is there 1\nCLONE_CLEAR_SIGHAND, CLONE_VM and CLONE_VFORK. A C library begins another program like this\n  the child has the default 1\n  its parent has its handler still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "caa1bece3b8233d2cca8433689505ccf1e953df3514ec9abcb7b607c70f034b2",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      127,
+      435
+    ],
+    "unnoticed": []
+  }
+}

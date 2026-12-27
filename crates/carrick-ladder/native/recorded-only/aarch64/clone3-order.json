@@ -1,0 +1,37 @@
+{
+  "program": "clone3",
+  "arch": "aarch64",
+  "program_sha256": "4bb47f213c35a29128773b4d521c37d0ae0e1a0f1eb1e62fbefba3e9bd9c86ed",
+  "args": [
+    "order"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1103,
+  "stdout_sha256": "464d8db184c6e40a08eb960bf6eadd6ca86e36078915abe15682af09cf458498",
+  "stdout": "something behind the 88 bytes, and\n  nothing else -7\n  an unknown flag -7\n  the signal 65 -7\ntwo pages, and nobody may use one of them. Something other than 0 is behind the 88 bytes\n  the second one, and it's still in the first -7\n  the first one, with the 88 bytes -7\nCLONE_INTO_CGROUP with a descriptor that is closed, and\n  nothing else -9\n  the signal 65 -22\n  CLONE_SIGHAND without CLONE_VM -22\n  a stack without a length -22\n  a list for `set_tid` that is nowhere -14\n  that list, and the descriptor is -1 -22\n  that list, and it is 2^31 -22\n`set_tid`: a list that is nowhere\n  1 long -14\n  2 -14\n  31 -14\n  32 -14\n  33 -22\n  2^32 + 1 -22\n  1 long, and the signal 65 -22\n  1 long, and an unknown flag -14\n  1 long, and a stack without a length -14\n  a list that is there\n    0 -22\n    -1 -22\n0x80, which is a part of the signal for `clone`, and a new kind of time here\n  and SIGCHLD in the flags -22\n  and the signal 65 at the end -22\nCLONE_NEWNS\n  and CLONE_FS -22\n  and a thread -22\na stack whose end isn't a multiple of 16\n  it is 0\n    the child's end 0\n  8 bytes less 0\n    the child's end 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "602e4bce6405cbe9ecc294eec5677a4e106ccda99bebc6dbc70da80929d06994",
+    "noticed": [
+      23,
+      57,
+      64,
+      220,
+      222,
+      226,
+      260,
+      435
+    ],
+    "unnoticed": []
+  }
+}

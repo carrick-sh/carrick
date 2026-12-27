@@ -1,0 +1,33 @@
+{
+  "program": "clone3",
+  "arch": "aarch64",
+  "program_sha256": "4bb47f213c35a29128773b4d521c37d0ae0e1a0f1eb1e62fbefba3e9bd9c86ed",
+  "args": [
+    "by-clone"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 112,
+  "stdout_sha256": "f92205117ed8b7840c449f118a8a78f31a09c9ac7fcd641dac6f680b8b9e5c9b",
+  "stdout": "a stack whose end isn't a multiple of 16\n  it is 0\n    the child's end 0\n  8 bytes less 0\n    the child's end 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "75c2e25dc3d00c6655c1490b9b0de5b21188eb8937cf98d6740a91dd94d5d8b2",
+    "noticed": [
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
