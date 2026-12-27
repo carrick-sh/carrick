@@ -240,7 +240,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
 
-- **`rseq`:** All of it, but its feature is off unless somebody switches it on: see below.
+- **`rseq`:** All of it, with a few differences: see below.
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
@@ -452,7 +452,7 @@ Carrick doesn't look at these.
 You can start a program without some of Linux. It then sees a Linux that was built
 without that part: its calls answer ENOSYS, and nothing can switch it on again. Without
 `file-locks`, the lock commands of `fcntl` answer EINVAL, as Linux does for any command
-that it doesn't know. Everything but `rseq` is on unless you say otherwise:
+that it doesn't know. Everything is on unless you say otherwise:
 
 ```rust
 let image = Image::pack("rootfs")?;
@@ -840,10 +840,10 @@ Nobody has chosen these for good. Don't rely on them.
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.
 
 - **`rseq`.**
-  A C library asks for it at the start of each program, and goes on without it. Its feature is off for now, so the call answers ENOSYS, as on a Linux that was built without it. It's switched on once `restarts` has passed on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU. With it on, these differ:
+  glibc asks for it at the start of each program and of each thread, and goes on without it. These differ:
 
   - *A broken sequence ends the program at once with SIGSEGV,* also if the program has a handler for that, or a signal was about to be delivered. A sequence is broken if it can't be read, if it goes on where the signature is missing or no program can be, or if the record itself has gone. That is a mistake in the program, nobody can say where it should go on, and it mustn't go round for ever. Linux ends the program too, but its handler for SIGSEGV often runs once before that. If it's a signal that finds the sequence, Linux 7.0 even runs both handlers and lets the program go on *(record: `rseq-otherwise`)*.
-  - *The numbers are written after a move to another CPU,* and not each time that the thread gets a CPU. So if the program itself has written something else there, Linux corrects it sooner *(record: `rseq-otherwise`)*. The same goes for a record whose memory has gone, or may only be read. Linux finds out at the next loss of the CPU, wherever the thread is then, and ends the program. Here that comes with the next move, the next loss of the CPU in the program's own code, or the next handler.
+  - *The numbers are written after a move to another CPU,* and not each time that the thread gets a CPU. So if the program itself has written something else there, or a child of `CLONE_VM` that its parent doesn't wait for, Linux corrects it sooner *(record: `rseq-otherwise`)*. The same goes for a record whose memory has gone, or may only be read. Linux finds out at the next loss of the CPU, wherever the thread is then, and ends the program. Here that comes with the next move, the next loss of the CPU in the program's own code, or the next handler.
   - *`mm_cid` is the CPU's number.* Linux keeps it as small as it can. Two threads that run at the same time never have the same one here either.
   - *There is no flag for more time in the middle of something.* Linux 7.0 has one, and here it's EINVAL.
   - *The auxiliary vector says nothing about it,* so a C library registers 32 bytes. And there is no `membarrier`, with which one thread can send back others.

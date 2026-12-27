@@ -11,7 +11,7 @@ use crate::{
     times::HUGE_FROM,
     toy::MAX_CODE,
 };
-use carrick_linux_abi::{Call, Features};
+use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -345,14 +345,6 @@ impl Input {
     }
 }
 impl Case {
-    /// What it finds of Linux on carrick. `rseq` is still off for everybody else.
-    pub fn features(&self) -> Features {
-        if ["rseq", "restarts"].contains(&self.program) {
-            Features::EVERYTHING
-        } else {
-            Features::default()
-        }
-    }
     /// Without arguments or an environment.
     pub const fn plain(program: &'static str) -> Case {
         Case {
