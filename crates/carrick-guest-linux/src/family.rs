@@ -1095,9 +1095,6 @@ impl<S: Sys> Newcomer<S> {
     pub(crate) fn tid(&self) -> Tid {
         Tid::first_of(self.number)
     }
-    pub(crate) fn called(&self) -> Called<S> {
-        Called::new(self.number, self.nth)
-    }
 }
 /// Why a fork comes to nothing in its last step.
 #[derive(Debug)]
@@ -1712,22 +1709,25 @@ impl<S: Sys> Member<S> {
         }
         done.map(|_| pid)
     }
-    /// A number and signal-map slot for another thread of this process.
+    /// A number and signal-map slot for another thread of this process, and who it is. The latter is for the thread itself. There is no
+    /// other way to it, so nobody can make two of them. After an execve(2) only one of the two would know the thread's new number.
     pub(crate) fn expects_a_thread(
         &self,
         at: &mut At<'_, Top>,
         begins: Begins,
-    ) -> Result<Newcomer<S>, NoChild> {
+    ) -> Result<(Newcomer<S>, Called<S>), NoChild> {
         let place = Vacant::new(at)?;
         let signal_place = Vacant::new(at)?;
         let number = (self.family.known).with(at, |known, _| known.takes_a_number(place));
         let number = number.ok_or(NoChild::NoNumber)?;
-        Ok(Newcomer {
+        let nth = self.signals.expects_a_thread(at);
+        let new = Newcomer {
             number,
             begins,
             signal_place,
-            nth: self.signals.expects_a_thread(at),
-        })
+            nth,
+        };
+        Ok((new, Called::new(number, nth)))
     }
     /// The next one gets the number after this, if that is free.
     #[cfg(test)]
