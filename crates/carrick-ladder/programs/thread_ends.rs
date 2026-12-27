@@ -10,8 +10,9 @@
 //! - `return`: each thread's function returns, and the code that started it calls `exit`, as a C library's does. Up to four live at
 //!   once. Process 1 waits for each at the word of CLONE_CHILD_CLEARTID: clone(2).
 //!
-//! And many processes with five threads each. In those that end all at once, one thread computes, one sleeps at a futex, one waits in
-//! a pipe's `read`, and the others do what ends the process. Each child sees to that before the end comes, and the end comes just
+//! And many processes with five threads each. In those that end all at once, one thread computes, one sleeps at a futex for an hour at
+//! most, one waits in a pipe's `read`, and the others do what ends the process. The hour never passes. So whoever leaves a sleeper's
+//! time behind has something in the clock for long. Each child sees to that before the end comes, and the end comes just
 //! after the `clone` of one more thread, which may not have begun yet:
 //!
 //! - `exit`: all five leave with `exit`, the first one first, and the process ends with the last of them.
@@ -25,6 +26,9 @@
 //!
 //! - `waits`: one thread computes, one sleeps at a futex, and one reads the input. Once all are there, process 1 says so, and the
 //!   process ends when the input ends. `N` doesn't count.
+//! - `sleeps`: the same with nobody who computes, so that the whole machine can be idle beside it. One thread sleeps at a futex, one
+//!   reads the input, and process 1 waits for both at their words of CLONE_CHILD_CLEARTID. Before that it says that all are there.
+//!   When the input ends, the reader wakes the sleeper, both return, and process 1 says how many have heard their wake.
 //!
 //! These ask for what carrick doesn't have yet. `tests/children.rs` lists each with the piece that it waits for:
 //!
@@ -364,6 +368,7 @@ enum How {
     Rseq,
     Robust,
     Waits,
+    Sleeps,
 }
 use How::*;
 impl How {
@@ -379,6 +384,7 @@ impl How {
             b"rseq" => Rseq,
             b"robust" => Robust,
             b"waits" => Waits,
+            b"sleeps" => Sleeps,
             _ => exit(2),
         }
     }
@@ -515,6 +521,19 @@ extern "C" fn computes(_: u64) {
 extern "C" fn sleeps(_: u64) {
     sleep_at(&ASLEEP)
 }
+/// The same, but it would go on after an hour, and no run takes that long.
+extern "C" fn sleeps_for_an_hour(_: u64) {
+    // A timespec: seconds, and nanoseconds.
+    let hour = [3600u64, 0];
+    let args = [
+        &raw const ASLEEP as u64,
+        WAIT | PRIVATE,
+        0,
+        hour.as_ptr() as u64,
+    ];
+    // Nobody wakes it either, so there is no answer that it should get.
+    stop(call(FUTEX, args))
+}
 extern "C" fn reads(_: u64) {
     READS.store(1, SeqCst);
     let byte = 0u8;
@@ -554,20 +573,65 @@ extern "C" fn goes(_: u64) {
     leave(CODE)
 }
 
-/// For `waits`: once process 1 has said that all are there, the reader may read its input.
-extern "C" fn reads_its_input(_: u64) {
-    READS.store(1, SeqCst);
+/// Once process 1 has said that all are there, the reader may read its input, to its end.
+fn reads_to_the_end() {
     while GO.load(SeqCst) == 0 {
         waits_at(&GO, WAIT | PRIVATE, 0)
     }
     let mut bytes = [0u8; 64];
     loop {
         match call(READ, [0, bytes.as_mut_ptr() as u64, bytes.len() as u64]) {
-            0 => exit(CODE),
+            0 => return,
             more if more > 0 => {}
             error => stop(error),
         }
     }
+}
+/// For `waits`.
+extern "C" fn reads_its_input(_: u64) {
+    reads_to_the_end();
+    // Nobody in this process sleeps there. In one of `sleeps` somebody does, at the same address, and mustn't hear of this.
+    must(call(FUTEX, [&raw const WOKEN as u64, WAKE | PRIVATE, 1]));
+    exit(CODE)
+}
+/// For `sleeps`: whoever sleeps at [`WOKEN`] sleeps until its word is 1.
+static WOKEN: AtomicU32 = AtomicU32::new(0);
+extern "C" fn sleeps_until_it_is_woken(_: u64) {
+    // One wait and no loop. If anybody else woke it, it wouldn't count itself.
+    let answer = call(FUTEX, [&raw const WOKEN as u64, WAIT | PRIVATE, 0]);
+    if answer == 0 && WOKEN.load(SeqCst) == 1 {
+        WELL.fetch_add(1, SeqCst);
+    }
+}
+extern "C" fn reads_and_wakes(_: u64) {
+    reads_to_the_end();
+    WOKEN.store(1, SeqCst);
+    let woken = must(call(FUTEX, [&raw const WOKEN as u64, WAKE | PRIVATE, 1]));
+    WELL.fetch_add(woken, SeqCst);
+}
+/// All are there, and the reader may begin.
+fn says_so(threads: u64) {
+    say(b"all are there: ", threads);
+    GO.store(1, SeqCst);
+    must(call(FUTEX, [&raw const GO as u64, WAKE | PRIVATE, 1]));
+}
+/// `sleeps`: nobody computes. Process 1 counts itself too, once it has waited for both.
+fn all_sleep(stacks: u64) -> ! {
+    const THREADS: u64 = 2;
+    must(thread(
+        stacks,
+        0,
+        Some(sleeps_until_it_is_woken),
+        0,
+        Some(&WORDS[0]),
+    ));
+    must(thread(stacks, 1, Some(reads_and_wakes), 0, Some(&WORDS[1])));
+    until(|| sleepers_at(&WOKEN) == 1 && sleepers_at(&GO) == 1);
+    says_so(THREADS + 1);
+    WORDS[..THREADS as usize].iter().for_each(gone);
+    WELL.fetch_add(1, SeqCst);
+    say(b"threads that heard their wake: ", WELL.load(SeqCst));
+    exit(CODE)
 }
 /// `waits`: a computing thread, one that sleeps at a futex, and one that reads this process's input, as in a child of `exit_group`. Once
 /// all of them are there, process 1 says so and sleeps at the futex too. The process ends with `exit_group` when its input ends, or
@@ -575,12 +639,10 @@ extern "C" fn reads_its_input(_: u64) {
 fn waits() -> ! {
     STACKS.store(stacks(ITS_STACKS), SeqCst);
     new(1, computes);
-    new(2, sleeps);
+    new(2, sleeps_for_an_hour);
     new(3, reads_its_input);
     until(|| COMPUTED.load(SeqCst) > 0 && sleepers_at(&ASLEEP) == 1 && sleepers_at(&GO) == 1);
-    say(b"all are there: ", 4);
-    GO.store(1, SeqCst);
-    must(call(FUTEX, [&raw const GO as u64, WAKE | PRIVATE, 1]));
+    says_so(4);
     sleep_at(&ASLEEP)
 }
 
@@ -616,7 +678,7 @@ fn child(how: How, number: u64) {
     }
     SILENT.store(pipe()[0], SeqCst);
     new(1, computes);
-    new(2, sleeps);
+    new(2, sleeps_for_an_hour);
     new(3, reads);
     until(|| COMPUTED.load(SeqCst) > 0 && sleepers_at(&ASLEEP) == 1 && READS.load(SeqCst) == 1);
     match how {
@@ -682,6 +744,8 @@ extern "C" fn main(stack: *const u64) -> ! {
         (0..children.min(AT_ONCE)).for_each(|_| one_ends());
     } else if how == Waits {
         waits()
+    } else if how == Sleeps {
+        all_sleep(stacks)
     } else {
         one_process(how, all, stacks);
     }
