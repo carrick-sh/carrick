@@ -1,5 +1,7 @@
 //! What can go wrong in `futex.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A wait at a number is over at once. A C library just asks again, so a program does all that it should, and only keeps its CPU busy.
+    AFutexNeverSleeps => ["carrick-ladder threads_sleep_until_a_mutex_is_free" says "have slept"];
     /// Whoever wakes some wakes one more.
     WakesOneTooMany => [
         "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",

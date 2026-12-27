@@ -126,7 +126,7 @@ fn sleeps<S: Sys>(
             match target {
                 Target::Moment(until) => {
                     // A look at the clock comes first, so a time that has come wins over a signal that came with it.
-                    if cx.kernel().left_until(until).is_none() {
+                    if cx.kernel().left_until(until).is_none() || wrong!(ASleepEndsEarly) {
                         return Ok(());
                     }
                     let limit = Until {
