@@ -2,10 +2,11 @@
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     Vacant, Whose,
+    counts::Counts,
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
-    tables::{Counts, Missing, Old, Shootdown, Spare, Tables, To},
+    tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -58,7 +59,7 @@ pub struct SpaceNr(Nr);
 )]
 pub(crate) struct LayoutLock<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
-    counts: Counts<S>,
+    counts: Counts<S::U64>,
     /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them. The kernel that ships has
     /// the field too, and never uses it.
     unheard: atomic::AtomicUsize,
@@ -93,7 +94,7 @@ impl<S: Sys> LayoutLock<S> {
                 done
             })
     }
-    pub(crate) fn counts(&self) -> &Counts<S> {
+    pub(crate) fn counts(&self) -> &Counts<S::U64> {
         &self.counts
     }
     fn try_read<H: MaySleep, R>(
@@ -3180,7 +3181,7 @@ impl<S: Sys> Space<S> {
         if wrong!(ASharedTouchClaimsAfterEntry) {
             let frame = new.frame();
             layout.tables.fill_one_shared(page, frame, rights);
-            self.layout.counts.has_one_beside();
+            self.layout.counts.has_one_beside(S::A::cpu().id);
             S::between_claim_and_entry();
             return match slot.claim(new) {
                 Ok(frame) => Ok(frame),
@@ -3195,7 +3196,7 @@ impl<S: Sys> Space<S> {
             Ok(frame) => {
                 S::between_claim_and_entry();
                 layout.tables.fill_one_shared(page, frame, rights);
-                self.layout.counts.has_one_beside();
+                self.layout.counts.has_one_beside(S::A::cpu().id);
                 Ok(frame)
             }
             Err(unused) => {

@@ -4,6 +4,7 @@
 #![deny(clippy::todo)]
 
 mod collections;
+mod counts;
 mod frames;
 mod free_list;
 mod heap;
