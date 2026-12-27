@@ -5,13 +5,17 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../carrick-kvm/tests/refused/mod.rs"]
+mod refused;
+
 use carrick::{Counts, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{launch, launch_file, on_carrick, on_linux, watched},
+    run::{if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
@@ -192,9 +196,11 @@ fn a_program_that_must_fail_fails() {
     })
 }
 
-/// A CPU leaves the guest for each doorbell, and each of them once more, to halt. Nothing else takes it out.
+/// A CPU leaves the guest for each doorbell, once for each part of an image that it's the first to want, and each of them once more,
+/// to halt. Nothing else takes it out.
 fn leaves_only_for_that(counts: &Counts, cpus: u64) {
-    assert_eq!(counts.exits, counts.doorbells + cpus, "{counts:?}");
+    let wanted = count(counts, Count::WantedSoon);
+    assert_eq!(counts.exits, counts.doorbells + wanted + cpus, "{counts:?}");
 }
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
@@ -247,7 +253,28 @@ fn hello_makes_exactly_these_requests() {
             let counts = life(1, "hello", &[]);
             let trips = (count(&counts, Count::Request), counts.doorbells);
             assert_eq!(trips, (10, 6), "requests, and trips to the host");
+            let wanted = count(&counts, Count::WantedSoon);
+            assert_eq!(wanted, if_it_brings(1), "parts of the image");
+            leaves_only_for_that(&counts, 1);
         }
+    })
+}
+/// A host may find out only when it's asked that it can't bring many pages at once. Then the first request is the last one, and
+/// the program finds everything as before.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_host_that_cant_bring_an_image_is_asked_once() {
+    alone(|| {
+        // The machine's own threads come from this one, and have its filter.
+        refused::is_refused(refused::PRE_FAULT_MEMORY, libc::EOPNOTSUPP);
+        let counts = life(1, "hello", &[]);
+        assert_eq!(
+            count(&counts, Count::WantedSoon),
+            0,
+            "the kernel thinks that the host has brought something"
+        );
+        let asked = counts.exits - counts.doorbells - 1;
+        assert_eq!(asked, if_it_brings(1), "one request, and a no");
     })
 }
 /// 25 million calls, and the machine has done nothing that it doesn't do for the same program without them.

@@ -156,7 +156,7 @@ impl<S: Sys> Node<S> {
     /// caught signal never copies bytes into the wrong place.
     ///
     /// Bare: byte offset into the file, and count of bytes read.
-    pub(crate) fn read<W: AtWait<S>>(
+    pub(crate) fn read<W: AtWait<S, Level = Top>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,

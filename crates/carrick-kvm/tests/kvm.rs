@@ -1,12 +1,16 @@
 //! The adapter, against the host's KVM. The guest is a few instructions for each test, and writes
 //! its numbers out, so it also checks the ones in `carrick_wire::x86`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod refused;
+
 use carrick_kvm::{Kvm, KvmCpu, KvmOptions};
 use carrick_machine::*;
 use carrick_wire::{
     Cursor, REACH, bytes_of,
-    x86::{FLUSHES_PARKED, StealTime},
+    image::Soon,
+    x86::{BRINGS_IMAGES, FLUSHES_PARKED, NEVER_BRINGS, StealTime},
 };
+use refused::{PRE_FAULT_MEMORY, is_refused};
 use std::{
     arch::{
         global_asm,
@@ -35,7 +39,7 @@ const STUCK: Duration = Duration::from_secs(20);
 
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
-    ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
+    ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
     ".globl read_clock, take_turns, take_turns_here, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
@@ -128,6 +132,15 @@ global_asm!(
     "mov qword ptr [rbx + 0x1000], 99",
     "mov qword ptr [rdi + 24], 1",
     "out 0x14, eax",
+    // Says that it will soon want the stretch whose number is in the second word, keeps what EAX is then, and reads the image.
+    "want_image:",
+    "mov rbx, [rdi]",
+    "mov rax, [rdi + 8]",
+    "out 0x18, eax",
+    "mov [rdi + 16], rax",
+    "mov rax, [rbx + 0x1000]",
+    "mov [rdi + 24], rax",
+    "out 0x14, eax",
     //
     "read_clock:",
     "lfence",
@@ -210,6 +223,7 @@ unsafe extern "C" {
     static on_host: u8;
     static never_ends: u8;
     static use_image: u8;
+    static want_image: u8;
     static read_clock: u8;
     static take_turns: u8;
     static read_cpuid: u8;
@@ -823,6 +837,77 @@ fn an_image_can_be_read_and_run_but_not_written() {
     assert_eq!(now, Some(0x5555_6666_7777_8888), "the file");
 }
 
+/// Whether this host's KVM can bring many pages at once.
+fn brings() -> bool {
+    carrick_kvm::brings_images().unwrap()
+}
+/// The kernel asks only if it is told that it may.
+#[test]
+fn the_kernel_hears_whether_kvm_brings_images() {
+    let says = Machine::new(1).facts.platform[0] & BRINGS_IMAGES != 0;
+    assert_eq!(says, brings(), "what the kernel hears of this host");
+}
+const WORD: u64 = 0x5555_6666_7777_8888;
+/// A guest wants the first image's stretch with this number. Says how it ends, what EAX is after the request, and the word that it
+/// reads in the image then. `refused` is how KVM answers, if it isn't KVM that does.
+fn wants(which: u32, refused: Option<i32>) -> (Stop, u64, u64) {
+    let runs = || {
+        let m = Machine::new(1);
+        let (image, _) = image(WORD);
+        m.set(DATA, m.kvm.map_image(image).unwrap().0);
+        m.set(DATA + 8, which.into());
+        if let Some(why) = refused {
+            is_refused(PRE_FAULT_MEMORY, why)
+        }
+        let (mut cpu, all) = m.bind(at!(want_image));
+        let stop = cpu.run(&all);
+        (stop, m.get(DATA + 16), m.get(DATA + 24))
+    };
+    // A filter is for good, so it has a thread of its own.
+    thread::scope(|scope| scope.spawn(runs).join()).unwrap_or_else(|why| resume_unwind(why))
+}
+
+/// With KVM's own answer, and with those that mean "not now". Then the pages come one after the other, and nobody needs to hear
+/// of it.
+#[test]
+fn the_guest_goes_on_after_it_wanted_an_image() {
+    let own = if brings() { None } else { Some(libc::EAGAIN) };
+    for refused in [own, Some(libc::EAGAIN), Some(libc::EINTR)] {
+        let (stop, says, word) = wants(1, refused);
+        assert!(matches!(stop, Stop::Halted(_)), "{refused:?}: {stop:?}");
+        assert_eq!((says, word), (1, WORD), "{refused:?}");
+    }
+}
+/// KVM may find out only at the first request that it can't, and the kernel hears that it needn't ask again.
+#[test]
+fn a_kvm_that_never_brings_images_says_so() {
+    let (stop, says, word) = wants(1, Some(libc::EOPNOTSUPP));
+    assert!(matches!(stop, Stop::Halted(_)), "{stop:?}");
+    assert_eq!(
+        says,
+        u64::from(NEVER_BRINGS),
+        "the kernel asks again and again"
+    );
+    assert_eq!(word, WORD, "what the guest reads");
+}
+/// Every other answer means that something is wrong, and so does a stretch where there is no image.
+#[test]
+fn a_request_that_goes_wrong_ends_the_machine() {
+    for why in [libc::EFAULT, libc::EINVAL, libc::ENOENT, libc::EIO] {
+        let (stop, ..) = wants(1, Some(why));
+        let Stop::Broken(BackendFault(said)) = stop else {
+            panic!("{why}: nobody hears of it")
+        };
+        assert!(said.contains("can't bring an image's pages"), "{said}");
+    }
+    let behind = (BLOCK / Soon::LEN) as u32;
+    let (stop, ..) = wants(behind, None);
+    let Stop::Broken(BackendFault(said)) = stop else {
+        panic!("the host takes a place where there is no image")
+    };
+    assert!(said.contains("no image is there"), "{said}");
+}
+
 /// Nobody may do that. If somebody does, the machine ends, and says what may be the reason. This process goes on, though a
 /// read of its own there would end it.
 #[test]
@@ -866,46 +951,6 @@ fn a_counter_begins_with_its_machine() {
         );
     }
 }
-/// From now on Linux refuses this thread each `ioctl` with this request, as a KVM does that doesn't know it. A filter is for the thread
-/// that asks for it, and for good: seccomp(2).
-fn is_refused(request: u32) {
-    // `struct seccomp_data` has the call's number at 0, and its second argument at 24. A jump goes over so many.
-    const CALL: u32 = 0;
-    const REQUEST: u32 = 24;
-    let step = |code: u32, over: u8, k: u32| libc::sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf: over,
-        k,
-    };
-    let load = |from| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, from);
-    let or_over = |over, is| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, over, is);
-    let ends = |answer| step(libc::BPF_RET | libc::BPF_K, 0, answer);
-    let mut steps = [
-        load(CALL),
-        or_over(3, libc::SYS_ioctl as u32),
-        load(REQUEST),
-        or_over(1, request),
-        ends(libc::SECCOMP_RET_ERRNO | libc::ENXIO as u32),
-        ends(libc::SECCOMP_RET_ALLOW),
-    ];
-    let filter = libc::sock_fprog {
-        len: steps.len() as u16,
-        filter: steps.as_mut_ptr(),
-    };
-    // SAFETY: Linux copies the filter during the second call. Neither changes any memory.
-    let done = unsafe {
-        [
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &raw const filter,
-            ),
-        ]
-    };
-    assert_eq!(done, [0; 2], "{}", std::io::Error::last_os_error());
-}
 /// Then its CPUs wouldn't agree about the time. So there is none, and whoever wanted one hears why.
 #[test]
 fn a_host_that_refuses_the_beginning_gets_no_cpu() {
@@ -915,7 +960,8 @@ fn a_host_that_refuses_the_beginning_gets_no_cpu() {
     let (_roster, seats) = Roster::new(m.cpus);
     let entry = m.entry(at!(read_clock));
     let refused = || {
-        is_refused(SETS_AN_ATTRIBUTE);
+        // As a KVM does that doesn't know it.
+        is_refused(SETS_AN_ATTRIBUTE, libc::ENXIO);
         for seat in seats {
             let id = seat.id();
             let why = m.kvm.bind(seat, &entry).err();
@@ -1082,7 +1128,7 @@ fn the_guest_sees_the_pinned_cpu() {
     assert_eq!(got[2], [0, 0x0010_01a9, umip, 0]);
     assert_eq!((got[3], got[4]), ([0; 4], [0; 4]));
     assert_eq!(got[5], [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d]);
-    let flushes = m.facts.platform[0] == FLUSHES_PARKED;
+    let flushes = m.facts.platform[0] & FLUSHES_PARKED != 0;
     assert_eq!(got[6], [if flushes { 0x220 } else { 0 }, 0, 0, 0]);
     assert_eq!(got[7], [0, 0, 0x21, 0x2410_0800]);
 }
