@@ -7,8 +7,8 @@ use super::{
     platform::{Loom, Seat, cpu, join, top},
 };
 use crate::{
-    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId, drain_here,
-    time::Times, trace::count,
+    Add, CpuSet, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId,
+    drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
@@ -213,7 +213,9 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             may_run: may_run::<ONE>,
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
-            cpus: |_| unreachable!("nobody here asks how many there are"),
+            cpus: |_| CpuSet::only(CpuId(0)),
+            allowed: |_, _| CpuSet::only(CpuId(0)),
+            restrict: |_, set, _| !set.is_empty(),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,

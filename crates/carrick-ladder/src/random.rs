@@ -61,6 +61,9 @@ pub fn exceeds_discard_limit(discarded: u64, total: u64) -> bool {
 /// Returns true when more than 1 in 100 sequences stopped early on Linux < 7.0 due to a known
 /// pre-7.0 pipe habit (`docs/linux.md`: "A pipe after a `write` that failed with EFAULT").
 pub fn exceeds_stopped_early_limit(stopped: u64, total: u64) -> bool {
+    if wrong!(StoppedEarlyLimitIgnored) {
+        return false;
+    }
     total > 0 && stopped * 100 > total
 }
 
@@ -1426,11 +1429,36 @@ fn replay_pipe_state(
             }
             OP_READ | OP_READV => {
                 let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
-                if ret > 0
-                    && let Some(&pid) = fd_to_pipe.get(&fd)
+                if let Some(&pid) = fd_to_pipe.get(&fd)
                     && let Some(p) = pipes.get_mut(&pid)
                 {
-                    p.bytes = p.bytes.saturating_sub(ret as usize);
+                    let requested = if step.op == OP_READ {
+                        (step.arg1 as usize).min(8192)
+                    } else {
+                        let l0 = if step.aux >= 1 {
+                            (step.arg1 as usize).min(2048)
+                        } else {
+                            0
+                        };
+                        let l1 = if step.aux >= 2 {
+                            (step.arg2 as usize).min(2048)
+                        } else {
+                            0
+                        };
+                        l0 + l1
+                    };
+                    if ret > 0 {
+                        p.bytes = p.bytes.saturating_sub(ret as usize);
+                        // If a read drained all real bytes and still had room, it also popped any
+                        // trailing 0-byte EFAULT slot on Linux 6.12.
+                        if p.bytes == 0 && (ret as usize) < requested {
+                            p.had_efault_write = false;
+                        }
+                    } else if ret == -11 && c_ret == Some(-11) && p.bytes == 0 && requested > 0 {
+                        // On Linux 6.12, `read` returning EAGAIN on an empty pipe pops the 0-byte
+                        // EFAULT slot.
+                        p.had_efault_write = false;
+                    }
                 }
             }
             _ => {}

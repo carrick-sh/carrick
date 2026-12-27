@@ -360,11 +360,39 @@ const _: () = check(
     MAX_CPUS <= u64::BITS as usize,
     "a machine has more CPUs than a mask has bits",
 );
+impl CpuMask {
+    /// Every CPU whose bit is set, lowest first.
+    pub fn each(self) -> impl Iterator<Item = CpuId> {
+        let bits = self.0;
+        (0..u64::BITS)
+            .filter(move |&n| bits & (1u64 << n) != 0)
+            .map(CpuId)
+    }
+    /// Reads up to one word of a user-supplied affinity mask (shorter masks are zero-extended).
+    ///
+    /// Bare: raw mask bytes copied from user space by `sched_setaffinity`.
+    pub fn from_bytes(bytes: &[u8]) -> CpuMask {
+        let bits = bytes
+            .iter()
+            .take(size_of::<u64>())
+            .rev()
+            .fold(0u64, |bits, &byte| bits.wrapping_shl(8) | u64::from(byte));
+        CpuMask(bits)
+    }
+}
 impl FromIterator<CpuId> for CpuMask {
     fn from_iter<T: IntoIterator<Item = CpuId>>(cpus: T) -> CpuMask {
         let bits = cpus.into_iter().map(|cpu| 1u64.wrapping_shl(cpu.0));
         CpuMask(bits.fold(0, |all, one| all | one))
     }
+}
+record! {
+    /// A CPU number written by getcpu(2).
+    pub struct CpuNumber(pub u32);
+}
+record! {
+    /// A NUMA node number written by getcpu(2). Always 0 on our machines.
+    pub struct NodeNumber(pub u32);
 }
 /// How much room a program has for a [`CpuMask`]. It's EINVAL if that isn't in whole words of 8 bytes, or has fewer bits than the
 /// machine has CPUs. None of ours has more CPUs than one word has bits.

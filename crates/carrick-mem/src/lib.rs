@@ -96,6 +96,9 @@ pub trait Sys: Platform {
     /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
     /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
+    /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
+    /// runs, so tests on a fake CPU can stop at that boundary.
+    fn after_copy() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

@@ -2,10 +2,10 @@
 use carrick_ladder::{
     programs::TargetArch,
     random::{
-        CompareResult, DiffKind, MismatchKind, OP_PIPE2, OP_POLL, OP_WRITE, OutcomeStatus,
-        PTR_NOWHERE, PTR_VALID, RuleCounts, Sequence, Step, StoppedReason,
+        CompareResult, DiffKind, MismatchKind, OP_FCNTL, OP_PIPE2, OP_POLL, OP_READ, OP_WRITE,
+        OutcomeStatus, PTR_NOWHERE, PTR_VALID, RuleCounts, Sequence, Step, StoppedReason,
         compare_outcomes_for_linux, count_arm64_omitted_half_bytes, exceeds_discard_limit,
-        generate_pipes,
+        exceeds_stopped_early_limit, generate_pipes,
     },
 };
 
@@ -425,6 +425,77 @@ fn discard_rate_limit_enforces_one_in_hundred() {
         exceeds_discard_limit(2, 100),
         "over 1 in 100 discarded must fail"
     );
+}
+
+#[test]
+fn stopped_early_rate_limit_enforces_one_in_hundred() {
+    assert!(!exceeds_stopped_early_limit(0, 100));
+    assert!(!exceeds_stopped_early_limit(1, 100));
+    assert!(
+        exceeds_stopped_early_limit(2, 100),
+        "over 1 in 100 stopped early must fail"
+    );
+}
+
+/// No mistake: checks that on Linux < 7.0, once a `read` empties the 0-byte EFAULT slot,
+/// a later `write` diff is reported as `Diff` instead of `StoppedEarly`.
+#[test]
+fn write_rule_ends_after_read_empties_slot() {
+    // 0: pipe2(O_NONBLOCK) -> (s0=0, s1=1)
+    // 1: fcntl(s1, F_SETPIPE_SZ, 4096) -> 4096
+    // 2: write(s1, NOWHERE, 4096) -> -14  [leaves 0-byte slot on Linux 6.12]
+    // 3: read(s0, 16) -> -11 (EAGAIN)     [pops the 0-byte slot on Linux 6.12]
+    // 4: write(s1, valid, 16)             [Linux returns -11 (hypothetical bug) vs carrick 16]
+    let mut mk = step(OP_PIPE2);
+    mk.slot_out = 0;
+    mk.slot_out2 = 1;
+    let mut sz = step(OP_FCNTL);
+    sz.slot_a = 1;
+    sz.arg1 = 1031;
+    sz.arg2 = 4096;
+    let mut bad_w = step(OP_WRITE);
+    bad_w.slot_a = 1;
+    bad_w.flags = PTR_NOWHERE;
+    bad_w.arg1 = 4096;
+    let mut rd = step(OP_READ);
+    rd.slot_a = 0;
+    rd.arg1 = 16;
+    let mut good_w = step(OP_WRITE);
+    good_w.slot_a = 1;
+    good_w.arg1 = 16;
+    let seq = Sequence {
+        steps: vec![mk, sz, bad_w, rd, good_w],
+    };
+
+    let linux_out = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 4096\n\
+2: -14\n\
+3: -11 buf=a5\n\
+4: -11\n"
+            .to_owned(),
+    };
+    let carrick_out = Ok(carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 4096\n\
+2: -14\n\
+3: -11 buf=a5\n\
+4: 16\n"
+            .to_owned(),
+    });
+    let mut rules = RuleCounts::default();
+    assert!(
+        matches!(
+            compare_outcomes_for_linux(&seq, &linux_out, &carrick_out, &mut rules, true),
+            CompareResult::Diff(_)
+        ),
+        "write rule must end once a read has emptied the 0-byte EFAULT slot"
+    );
+    assert_eq!(rules.total_stopped_early(), 0);
 }
 
 /// Runs the fixed descriptor/pipe seeds against both real Linux and carrick, holding the 1-in-100
