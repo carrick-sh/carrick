@@ -5,6 +5,7 @@ use super::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, Setup},
+    hosted::Dice,
     native::record_of,
     one_each::own_errands,
     programs::{TargetArch, slice_2},
@@ -668,3 +669,186 @@ fn new_threads_hold_no_walk_up() {
         });
     })
 }
+/// Several walks take turns in one process, in small holds and in any order.
+struct Crowd {
+    it: OfProcess<Fake>,
+    live: Vec<Nth>,
+    /// These sleep in a call that only a deadly signal ends, or will.
+    sleep: Vec<Nth>,
+    walks: Vec<Walk>,
+    dice: Dice,
+}
+impl Crowd {
+    const KINDS: [Signal; 4] = [
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+        Signal::SIGCONT,
+        Signal::SIGTSTP,
+    ];
+    const LOOKS: usize = 3;
+    fn some(&mut self) -> SignalSet {
+        let bits = self.dice.below(16);
+        let has = |n: &usize| bits >> n & 1 != 0;
+        (0..4).filter(has).map(|n| Self::KINDS[n]).collect()
+    }
+    fn keeps(&mut self, walk: Walk) {
+        if !walk.is_over() {
+            self.walks.push(walk)
+        }
+    }
+    fn passes_on(&mut self, at: &mut At<'_, Top>, not: Nth, signals: SignalSet) {
+        let budget = &mut Budget(Self::LOOKS);
+        let walk = self.it.begins_to_pass_on(at, not, signals, budget);
+        self.keeps(walk)
+    }
+    fn sends(&mut self, at: &mut At<'_, Top>) {
+        let to = [To::Many, To::Process][self.dice.below(2)];
+        let what = (Self::KINDS[self.dice.below(4)], to);
+        let sent = self.it.is_told(at, None, what, &mut Budget(Self::LOOKS));
+        self.keeps(sent.ok().expect("each has a handler"))
+    }
+    fn holds_back(&mut self, at: &mut At<'_, Top>, who: Nth) {
+        let these = self.some();
+        let orphan = self.it.all.with(at, |all, at| {
+            let shared = all.for_process;
+            let one = all.one_mut(who);
+            let before = mem::replace(&mut one.held_back, these);
+            if one.has_any_after_mask(shared) {
+                one.hears(at)
+            }
+            shared.and(these.without(before))
+        });
+        self.passes_on(at, who, orphan)
+    }
+    /// It makes another thread, unless it sleeps.
+    fn makes_one(&mut self, at: &mut At<'_, Top>, who: Nth) {
+        if !self.sleep.contains(&who) {
+            let held_back = (self.it.all).with(at, |all, _| all.one(who).held_back);
+            self.live.push(self.it.adds_an_entry(at, held_back))
+        }
+    }
+    fn leaves(&mut self, at: &mut At<'_, Top>, who: Nth) {
+        if self.live.len() > 1 {
+            self.live.retain(|one| *one != who);
+            let orphan = self.it.loses(&mut at.lend(), who);
+            self.passes_on(at, who, orphan)
+        }
+    }
+    fn sleeps_or_wakes(&mut self, at: &mut At<'_, Top>, who: Nth) {
+        if !self.sleep.contains(&who) {
+            return self.sleep.push(who);
+        }
+        self.sleep.retain(|one| *one != who);
+        self.it.all.with(at, |all, at| {
+            let shared = all.for_process;
+            let one = all.one_mut(who);
+            one.can_take = CanTake::Any;
+            if one.has_any(shared) {
+                one.hears(at)
+            }
+        })
+    }
+    /// If it was told of something, it takes that now, or it sleeps and somebody else has to.
+    fn looks(&mut self, at: &mut At<'_, Top>, who: Nth) {
+        let sleeps = self.sleep.contains(&who);
+        let orphan = self.it.all.with(at, |all, _| {
+            let one = all.one_mut(who);
+            if !one.is_told.take() {
+                return SignalSet::EMPTY;
+            }
+            if sleeps {
+                one.can_take = CanTake::OnlyFatal;
+                let held_back = one.held_back;
+                return all.for_process.without(held_back);
+            }
+            while let Next::Runs(_) = all.takes(who) {}
+            SignalSet::EMPTY
+        });
+        self.passes_on(at, who, orphan)
+    }
+    fn a_walk_goes_on(&mut self, at: &mut At<'_, Top>) {
+        if self.walks.is_empty() {
+            return;
+        }
+        let n = self.dice.below(self.walks.len());
+        let walk = self.walks.swap_remove(n);
+        let budget = &mut Budget(Self::LOOKS);
+        let walk = self.it.goes_on(at, None, walk, budget);
+        self.keeps(walk.ok().expect("each has a handler"))
+    }
+    fn does_something(&mut self, at: &mut At<'_, Top>) {
+        let n = self.dice.below(self.live.len());
+        let who = self.live[n];
+        match self.dice.below(12) {
+            0 | 1 => self.sends(at),
+            2 | 3 => self.holds_back(at, who),
+            4 => self.makes_one(at, who),
+            5 => self.leaves(at, who),
+            6 => self.sleeps_or_wakes(at, who),
+            7 | 8 => self.looks(at, who),
+            _ => self.a_walk_goes_on(at),
+        }
+    }
+    /// Every walk comes to its end, and whoever was told of something looks.
+    fn gets_quiet(&mut self, at: &mut At<'_, Top>) {
+        for _ in 0..10_000 {
+            let told = self.it.all.with(at, |all, _| {
+                let is_told = |who: &&Nth| all.one(**who).is_told.get();
+                self.live.iter().find(is_told).copied()
+            });
+            match told {
+                Some(who) if self.walks.is_empty() || self.dice.below(2) == 0 => self.looks(at, who),
+                None if self.walks.is_empty() => return,
+                Some(_) | None => self.a_walk_goes_on(at),
+            }
+        }
+        panic!("it never gets quiet")
+    }
+    /// Somebody could take this, and nobody has told it.
+    fn missed(&self, at: &mut At<'_, Top>) -> Option<(Nth, SignalSet)> {
+        self.it.all.with(at, |all, _| {
+            let misses = |who: &Nth| {
+                let one = all.one(*who);
+                let could = all.for_process.without(one.held_back);
+                (one.can_take == CanTake::Any && !could.is_empty()).then_some((*who, could))
+            };
+            self.live.iter().find_map(misses)
+        })
+    }
+}
+/// Signals come to a process while its threads come, leave, hold other signals back, sleep, wake and take what they were told of. Up to a
+/// dozen walks are under way at once, and each has a small hold whenever chance says so. The same seed gives the same orders each time. Once
+/// all is quiet, nobody who could take a signal has one that waits for the process.
+#[test]
+fn walks_that_take_turns_miss_nobody() {
+    alone("signal::state::tests::walks_that_take_turns_miss_nobody", || {
+        Fake::run(SETUP, |_, at, _| {
+            let (mut dice, mut most) = (Dice(0x9e37_79b9_7f4a_7c15), 0);
+            for round in 0..ROUNDS {
+                let it = with_threads(at, 7, SignalSet::EMPTY);
+                for signal in Crowd::KINDS {
+                    it.wants(at, signal, catches());
+                }
+                let live = (1..=7).map(nth).collect();
+                let (sleep, walks) = (Vec::new(), Vec::new());
+                let mut all = Crowd { it, live, sleep, walks, dice };
+                for who in 1..=7 {
+                    all.holds_back(at, nth(who))
+                }
+                for _ in 0..40 {
+                    all.does_something(at);
+                    most = most.max(all.walks.len())
+                }
+                all.gets_quiet(at);
+                let missed = all.missed(at);
+                let Crowd { it, dice: rest, .. } = all;
+                dice = rest;
+                drop(it);
+                own_errands(&mut at.lend());
+                assert_eq!(missed, None, "somebody could take a signal, and never hears of it, in round {round}")
+            }
+            assert!(most > 4, "only {most} walks at once")
+        });
+    })
+}
+const ROUNDS: u32 = 2_000;

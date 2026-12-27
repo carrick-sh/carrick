@@ -387,6 +387,9 @@ pub(crate) struct OfOne<S: Sys> {
     runs: Option<Ref<Thread<S>>>,
     /// Whether this thread can currently run a signal handler, or is sleeping in an uninterruptible wait.
     can_take: CanTake,
+    /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
+    #[cfg(test)]
+    is_told: core::cell::Cell<bool>,
 }
 impl<S: Sys> OfOne<S> {
     fn empty(held_back: SignalSet, runs: Option<Ref<Thread<S>>>) -> Self {
@@ -397,10 +400,14 @@ impl<S: Sys> OfOne<S> {
             before: None,
             runs,
             can_take: CanTake::Any,
+            #[cfg(test)]
+            is_told: Default::default(),
         }
     }
     /// It has to look what waits.
     fn hears(&self, at: &mut At<'_, SignalsL>) {
+        #[cfg(test)]
+        self.is_told.set(true);
         if let Some(thread) = &self.runs {
             thread.post(at, SIGNAL)
         }
@@ -841,6 +848,8 @@ impl<S: Sys> Signals<S> {
         }
         let now = self.what_it_does(signal, one.runs.clone());
         if matches!(now, Now::TakeIt(_)) {
+            #[cfg(test)]
+            one.is_told.set(true);
             if to == To::Many || wrong!(ATimerStopsAFork) {
                 self.counts_as_sent_to_many()
             }
