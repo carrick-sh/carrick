@@ -52,4 +52,9 @@ carrick_wire::mistakes! {
     /// in-progress `Space::change`.
     ExecveWalkEndsOnKill => ["carrick-ladder robust::an_execve_marks_its_lock_beside_a_vfork_child"
         says "execve beside vfork child marked the lock"];
+    /// Marking a dead owner's futex word `FUTEX_OWNER_DIED` after waking sleepers lets a waiter
+    /// that just checked the word miss the wake and sleep forever.
+    MarkAfterWake => [
+        "carrick-kernel model::futexes::many::two_at_a_word_that_dies" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::two_at_a_word_that_dies" says "a thread sleeps for ever"];
 }
