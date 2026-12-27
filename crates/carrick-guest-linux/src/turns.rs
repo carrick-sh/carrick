@@ -4,7 +4,6 @@
 use crate::{
     MaskBytes, Place, PlaceOrNull, arguments,
     linux::{Early, LinuxThread},
-    start::about,
 };
 use carrick_kernel::{CpuSet, Cx};
 use carrick_linux_abi::{ByteCount, CpuMask, CpuNumber, Errno, NodeNumber, RoomForCpus, Tid};
@@ -27,6 +26,23 @@ arguments! {
     }
 }
 
+fn exists<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<(), Errno> {
+    match who {
+        None => Ok(()),
+        Some(who) => me
+            .process
+            .family
+            .member
+            .find(&mut cx.at, who)
+            .map(|_| ())
+            .ok_or(Errno::ESRCH),
+    }
+}
+
 /// sched_setaffinity(2): limits which CPUs a thread may run on.
 ///
 /// Linux's order: read the mask bytes first (EFAULT if len > 0 and bad pointer; len == 0 reads nothing),
@@ -42,7 +58,7 @@ pub(crate) fn sched_setaffinity<S: Sys>(
     let who = who.read()?;
     let is_self = who.is_none() || who == Some(me.family.tid);
     if !is_self {
-        about(cx, me, who)?;
+        exists(cx, me, who)?;
         return Err(Early::Unwritten);
     }
     let set: CpuSet = mask.each().collect();
@@ -65,13 +81,13 @@ pub(crate) fn sched_getaffinity<S: Sys>(
     let SchedGetaffinityArgs { who, room, to } = args;
     let who = if wrong!(NobodyComesBeforeTheRoom) {
         let who = who.read()?;
-        about(cx, me, who)?;
+        exists(cx, me, who)?;
         room.read()?;
         who
     } else {
         let _: RoomForCpus = room.read()?;
         let who = who.read()?;
-        about(cx, me, who)?;
+        exists(cx, me, who)?;
         who
     };
     let is_self = who.is_none() || who == Some(me.family.tid);
