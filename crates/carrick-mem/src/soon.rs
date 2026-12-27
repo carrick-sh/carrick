@@ -23,6 +23,9 @@ use core::{
 ///
 /// The bits belong to the machine, as the images do. So a fork, another container and a program that is started again find what
 /// has come already.
+///
+/// A bit stays set for good. If the host needs its memory and drops pages of a stretch later, nobody asks again, and they come back one by
+/// one. That is right, and only slower.
 pub(crate) struct Wanted<S: Sys> {
     /// A bit for each stretch that somebody has asked for. Whoever sets it asks, so nobody else does.
     asked: &'static [AtomicU64],

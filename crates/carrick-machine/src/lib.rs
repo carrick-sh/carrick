@@ -73,6 +73,9 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn entry_refusals(&self) -> u64;
     /// How many times a CPU's thread went to another CPU of the host, because the one that it was on kept refusing.
     fn entry_moves(&self) -> u64;
+    /// How many times the kernel said that it will want pages of an image soon, and the host couldn't read one of them. A backend that brings
+    /// each page only when a CPU uses it has none.
+    fn image_misses(&self) -> u64;
     /// How many times a CPU came back from the guest, whatever for: also when the backend saw to it and went on by
     /// itself. A refused entry isn't one, because no guest ran.
     fn exits(&self) -> u64;
