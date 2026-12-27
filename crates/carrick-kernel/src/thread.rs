@@ -627,9 +627,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             process,
         };
         program.role.ending(&mut exiting);
-        let Exiting {
-            mut at, me, space, ..
-        } = exiting;
+        let Exiting { mut at, space, .. } = exiting;
         if wrong!(WhoGoesLastSaysHow) {
             process.goes(&mut at, goes)
         }
@@ -637,7 +635,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             let goes = process.retires(&mut at, thread.id());
             space.leave(thread, &mut at);
             if let Goes::Last(end) = goes {
-                process.last_out(at, &me, thread, end)
+                process.last_out(at, thread, end)
             }
             return;
         }
@@ -660,7 +658,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     loan.release(&mut at)
                 }
             }
-            Goes::Last(end) => process.last_out(at, &me, thread, end),
+            Goes::Last(end) => process.last_out(at, thread, end),
         }
     }
 }

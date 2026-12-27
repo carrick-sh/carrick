@@ -252,50 +252,48 @@ fn new_code_comes_page_by_page(cx: &mut Cx) {
 fn the_most_pages_are_known(cx: &mut Cx) {
     const PAGES: usize = 200;
     let mut most = 0;
-    let mut knows = |cx: &mut Cx, space: &Space, after: &str| {
+    let mut knows = |space: &Space, after: &str| {
         let now = there(0..PAGES).count();
         most = now.max(most);
-        let Pages(says) = space.most_pages(&mut cx.at, &cx.me);
+        let Pages(says) = space.most_pages();
         assert_eq!(says, most, "the most pages after {after}");
         now
     };
     let space = Active::own(cx);
     map(cx, &space, Some(place(0)), PAGES, WRITE).expect("room");
-    assert_eq!(knows(cx, &space, "nothing"), 0);
+    assert_eq!(knows(&space, "nothing"), 0);
     // From the last one down, so each comes alone.
     for page in (100..110).rev() {
         touch(cx, &space, page);
-        knows(cx, &space, "a page that came alone");
+        knows(&space, "a page that came alone");
     }
     for page in 0..64 {
         touch(cx, &space, page);
-        knows(cx, &space, "pages that came together");
+        knows(&space, "pages that came together");
     }
     unmap(cx, &space, range(place(0), 40)).expect("it's mapped");
-    let left = knows(cx, &space, "an unmap");
+    let left = knows(&space, "an unmap");
     assert_eq!(left, 74 - 40, "what is left");
     touch_all(cx, &space, 120..130);
-    knows(cx, &space, "fewer pages than have gone");
+    knows(&space, "fewer pages than have gone");
     protect(cx, &space, range(place(100), 10), Some(READ)).expect("it's mapped");
     protect(cx, &space, range(place(100), 10), Some(WRITE)).expect("it's mapped");
-    knows(cx, &space, "other rights");
+    knows(&space, "other rights");
     let child = fork(cx, &space);
     let space = space.leave();
-    Active::with(cx, &child, |cx, child| {
-        let none = child.most_pages(&mut cx.at, &cx.me);
-        assert_eq!(none, Pages(0), "a new child has touched nothing");
-    });
+    let none = child.most_pages();
+    assert_eq!(none, Pages(0), "a new child has touched nothing");
     Active::with(cx, &space, |cx, space| {
         // Each is copied, because the child has it too.
         for page in 100..110 {
             write(cx, space, place(page), 1).expect("it may be written");
         }
-        knows(cx, space, "a copy of each page");
+        knows(space, "a copy of each page");
         touch_all(cx, space, 130..PAGES);
-        let now = knows(cx, space, "more pages than ever");
+        let now = knows(space, "more pages than ever");
         assert!(now > 74, "it's a new peak");
         unmap(cx, space, range(place(0), PAGES)).expect("it's mapped");
-        assert_eq!(knows(cx, space, "the end of all"), 0);
+        assert_eq!(knows(space, "the end of all"), 0);
     })
 }
 /// Pages that came together are pages like all others: each goes back by itself, in any order, and its frame is free after that.

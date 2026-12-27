@@ -5,7 +5,7 @@ use crate::{
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
-    tables::{Missing, Old, Shootdown, Spare, Tables, To},
+    tables::{Counts, Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -55,6 +55,7 @@ pub struct SpaceNr(Nr);
 )]
 pub(crate) struct LayoutLock<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
+    counts: Counts<S>,
     /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them. The kernel that ships has
     /// the field too, and never uses it.
     unheard: atomic::AtomicUsize,
@@ -63,6 +64,7 @@ impl<S: Sys> LayoutLock<S> {
     fn new(tables: Tables<S>) -> LayoutLock<S> {
         LayoutLock {
             layout: RwMutex::new(Layout::new(tables)),
+            counts: Counts::new(),
             unheard: 0.into(),
         }
     }
@@ -84,8 +86,12 @@ impl<S: Sys> LayoutLock<S> {
                     )
                 }
                 layout.tables.are_published();
+                layout.tables.tells(&self.counts);
                 done
             })
+    }
+    pub(crate) fn counts(&self) -> &Counts<S> {
+        &self.counts
     }
     fn try_read<H: MaySleep, R>(
         &self,
@@ -117,6 +123,7 @@ impl<S: Sys> LayoutLock<S> {
                 )
             }
             layout.tables.are_published();
+            layout.tables.tells(&self.counts);
             done
         })
     }
@@ -1689,8 +1696,10 @@ impl<S: Sys> Space<S> {
     }
     /// The most pages that were here at one time, also if they have gone since. A page counts if a program could reach it without a
     /// fault, whoever else has it too.
-    pub fn most_pages<H: MaySleep>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) -> Pages {
-        self.layout.read(at, me, |layout, _| layout.tables.most())
+    ///
+    /// It never waits. If another thread changes something meanwhile, it may miss what that does.
+    pub fn most_pages(&self) -> Pages {
+        self.layout.counts.most()
     }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
@@ -3075,10 +3084,11 @@ impl<S: Sys> Space<S> {
             }
             return Err(Shared::TakeExclusive);
         }
-        Self::claim_shared(layout, page, rights, slot, has)
+        self.claim_shared(layout, page, rights, slot, has)
     }
     /// Claims an empty slot under `LayoutLock::read` and writes + publishes its page-table entry.
     fn claim_shared(
+        &self,
         layout: &Layout<S>,
         page: UserVa,
         rights: Rights,
@@ -3104,6 +3114,7 @@ impl<S: Sys> Space<S> {
         if wrong!(ASharedTouchClaimsAfterEntry) {
             let frame = new.frame();
             layout.tables.fill_one_shared(page, frame, rights);
+            self.layout.counts.has_one_beside();
             S::between_claim_and_entry();
             return match slot.claim(new) {
                 Ok(frame) => Ok(frame),
@@ -3118,6 +3129,7 @@ impl<S: Sys> Space<S> {
             Ok(frame) => {
                 S::between_claim_and_entry();
                 layout.tables.fill_one_shared(page, frame, rights);
+                self.layout.counts.has_one_beside();
                 Ok(frame)
             }
             Err(unused) => {

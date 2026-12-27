@@ -59,7 +59,7 @@ fn a_process_keeps_its_peak(row: &mut Row<'_, '_, '_>) {
         PROGRAMS.store(0, Relaxed);
         let most = AT_MOST.load(Relaxed);
         assert_ne!(most, 0, "a program has pages");
-        let Pages(said) = process.had_at_most(row.at);
+        let Pages(said) = process.most_pages(row.at);
         assert_eq!(said, most, "the most pages of a process that has ended");
         round_done()
     }
@@ -244,9 +244,10 @@ impl ExecThread {
         beside(cx, Between::TheOldProgramAndNarrow);
         let sole = cx.narrow()?;
         beside(cx, Between::NarrowAndCommit);
-        let before = cx.most_pages();
+        let before = cx.process().most_pages(&mut cx.at);
         let old = cx.commit_space(&sole, new);
-        assert_eq!(cx.most_pages(), before, "the most pages after an exec");
+        let after = cx.process().most_pages(&mut cx.at);
+        assert_eq!(after, before, "the most pages after an exec");
         match load_code(cx, toy!("toy_keeps")) {
             Ok(()) | Err(StartError::Killed) => {}
             Err(why) => panic!("no program: {why:?}"),
@@ -266,7 +267,7 @@ impl ExecThread {
         if calls == 0 {
             PROGRAMS.fetch_add(1, Relaxed);
         }
-        AT_MOST.store(cx.most_pages().0, Relaxed);
+        AT_MOST.store(cx.process().most_pages(&mut cx.at).0, Relaxed);
         if calls == 101 && how > 0 {
             self.how.store(how - 1, Relaxed);
             return self.exec(cx, |_, _| {}).expect("nobody kills it");
