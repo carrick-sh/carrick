@@ -165,8 +165,7 @@ fn a_threads_number_goes_last() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, word);
-        host.let_go(word);
-        host.hold(word);
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         held.sort();
