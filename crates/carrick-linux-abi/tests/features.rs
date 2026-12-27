@@ -7,9 +7,7 @@ fn everything_is_on_unless_somebody_says_so() {
     assert_eq!(Features::without([]), Ok(first));
     for &feature in Feature::ALL {
         assert!(Features::EVERYTHING.has(feature), "{feature:?}");
-        // Slice 4 writes that one.
-        let on = feature != Feature::Rseq;
-        assert_eq!(first.has(feature), on, "{feature:?} at first");
+        assert!(first.has(feature), "{feature:?} at first");
     }
     let everything =
         Features::without(Feature::ALL.iter().copied()).expect("nothing is left that needs any");
@@ -25,7 +23,7 @@ fn one_goes_and_the_others_stay() {
         let set = Features::without(Feature::ALL.iter().copied().filter(|one| gone(*one)));
         let set = set.expect("nothing that is on needs it");
         for &one in Feature::ALL {
-            let on = !gone(one) && Features::default().has(one);
+            let on = !gone(one);
             assert_eq!(set.has(one), on, "{one:?} without {off:?}");
         }
     }

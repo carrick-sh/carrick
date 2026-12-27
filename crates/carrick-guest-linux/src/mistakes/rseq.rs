@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     GoesWithAnAnswer => ["carrick-ladder cases_that_run_already" says "rseq-wrong: not as on Linux"];
     /// A child of `vfork` writes its CPU into the record of its parent, which isn't there.
     AVforkKeepsTheRecord => ["carrick-ladder cases_that_run_already" says "rseq-vfork: not as on Linux"];
+    /// A child of `vfork` has registered the place of its parent. The parent comes back to its old CPU, and finds the child's there.
+    AChildsNumberStays => ["carrick-ladder cases_that_run_already" says "rseq-vfork: not as on Linux"];
     /// A new program can't register a record: the old one's is still there, in a memory that has gone.
     ANewProgramHasTheOldRecord => ["carrick-ladder cases_that_run_already" says "rseq: not as on Linux"];
 }

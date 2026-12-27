@@ -165,6 +165,27 @@ fn says<S: Sys>(cx: &mut Cx<'_, S>, its: &Registered, cpu: CpuNumber) -> Result<
         .runs_on(cx, RseqCpus::on(cpu), RseqPlace::on(cpu))
 }
 
+/// A child has had this memory for itself, and may have registered the very same place: then its CPU is there. So the thread's own is
+/// written again at once, as on Linux. The thread may have come back to the CPU that it had, and then nothing else would do it.
+pub(crate) fn has_its_memory_back<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<(), Early> {
+    let Some(its) = me.rseq.registered() else {
+        return Ok(());
+    };
+    if wrong!(AChildsNumberStays) {
+        return Ok(());
+    }
+    // If this sleeps for a page and is on another CPU then, `comes_back` sees to that, because this is the number that is there.
+    let cpu = CpuNumber(cx.cpu().0);
+    let done = says(cx, &its, cpu);
+    if !goes_on(cx, me, done) {
+        return Err(NotCopied::Dying.into());
+    }
+    me.rseq.cpu.store(cpu.0.into(), Relaxed);
+    Ok(())
+}
 /// The thread has got a CPU since its program last ran. This may sleep for a page, and the thread may be on yet another CPU then. The
 /// kernel calls this again in that case. The answer is whether there was anything to do.
 ///

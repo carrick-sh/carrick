@@ -17,7 +17,8 @@ use carrick_ladder::{
     run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
-use carrick_linux::{Container, Image};
+use carrick_linux::{Container, Features, Image};
+use carrick_linux_abi::{aarch64, x86_64};
 use carrick_wire::{Count, Cursor, How, Out};
 use std::{
     io::{self, PipeWriter, Read, Write},
@@ -1048,6 +1049,56 @@ fn debians_sort_with_threads() {
                 "{cpus} CPUs: threaded sort made no extra thread (stacks: parallel {parallel_stacks}, single {single_stacks})"
             );
         }
+    })
+}
+
+/// glibc asks for `rseq` at the start of each program and of each thread. Whoever starts a container may switch it off, and then a program
+/// goes on without it: `docs/linux.md`. The same `sort` with threads says the same both ways. All other tests here have it on.
+///
+/// Perl says that each of the two is what it's called. With nothing registered, `rseq` for a place at 0 is EINVAL, and without the feature it's ENOSYS.
+/// No mistake: `TheSetGetsLost` gives a program what is off, and is noticed without an image.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_sort_goes_on_without_rseq() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        let number = match host() {
+            TargetArch::X86_64 => x86_64::SYS_RSEQ,
+            TargetArch::Aarch64 => aarch64::SYS_RSEQ,
+        };
+        let asks = format!("perl -e 'syscall({number}, 0, 0, 0, 0); print $! + 0'");
+        let sorts = "sort $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        let without = carrick_linux::without(["rseq"]).expect("nothing needs it");
+        let [on, off] = [Features::default(), without].map(|features| {
+            let machine = machine(2);
+            let says = |line: &str| {
+                let words = ["sh", "-c", line];
+                let mut container = Container::new(debian.clone()).command(words);
+                container.features = features;
+                let launch = LaunchSpec {
+                    stdout: ALL,
+                    stderr: ALL,
+                    ..container.launch().expect("a command")
+                };
+                let said = does(&machine, launch);
+                assert_eq!(
+                    status(said.end),
+                    RecordStatus::Exited(0),
+                    "{line}: {said:?}"
+                );
+                assert!(said.stderr.bytes.is_empty(), "{line}: {said:?}");
+                String::from_utf8(said.stdout.bytes).expect("text")
+            };
+            let said = [says(&asks), says(sorts)];
+            stop(machine);
+            said
+        });
+        assert_eq!(
+            [&*on[0], &*off[0]],
+            ["22", "38"],
+            "EINVAL with it, and ENOSYS without"
+        );
+        assert_eq!(on[1], off[1], "`sort` with it, and without");
     })
 }
 
