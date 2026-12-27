@@ -334,7 +334,12 @@ fn processes() {
             must(call(KILL, [child, SIGKILL]));
         }
         told.close();
-        say(b"    its end ", end_of(child).into());
+        let end = end_of(child);
+        say(b"    its end ", end.into());
+        // 0, or SIGKILL. One that has got no thread has ended otherwise.
+        if u64::from(end) != how * SIGKILL {
+            stop(b"  that is another end than it should have: ", end.into())
+        }
         for place in &KEPT {
             say(b"    there ", place.get());
         }

@@ -1,7 +1,7 @@
 {
   "program": "set_tid_address",
   "arch": "aarch64",
-  "program_sha256": "37112fcf048d62bde41aac0eab63b2a6f087b7f6d6b4c9ebb272234c0071ada6",
+  "program_sha256": "f3da8fa2133a9aa83b9eafe352ec0f59801eca141b15bbb21360cc41314b77ac",
   "args": [
     "processes"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "879cb1a31e177c129ac0d60a12946b3dc4123b1c353932061a5697dab6ff7f55",
+    "by_sha256": "0439e75e7c4fe6bcc9476be78add1c88bf7518731e7a9a4278aa8b061cce2caa",
     "noticed": [
       57,
       59,
