@@ -1,8 +1,9 @@
 //! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
 use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run, run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Personality,
+    Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run,
+    run_with,
 };
 use carrick_ladder::{
     alone::alone,

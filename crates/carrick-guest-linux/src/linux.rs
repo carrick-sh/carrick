@@ -77,9 +77,12 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn futexes(&self) -> &'static Futexes<S> {
         &self.process.linux.futexes
     }
-    /// Its process's signals, bound to this thread's [`Tid`].
+    /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(&self.process.family.member.signals, self.family.tid)
+        signal::ForThread::new(
+            &self.process.family.member.signals,
+            self.family.called.nth(),
+        )
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -211,24 +214,21 @@ impl<S: Sys> LinuxThread<S> {
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
-        member.signals.begin_again(at, family.tid);
+        member.signals.begin_again(at, family.called.nth());
         its_signals.begin_again(at);
         rseq.begin_again();
         member.about.begin_again(at, memory, before, name)
     }
 }
-impl<S: Sys> Personality<S> for Linux<S>
+impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
-    fn admit(
+    fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
         what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let features = if wrong!(TheSetGetsLost) {
             Features::EVERYTHING
@@ -239,11 +239,12 @@ where
         // program either.
         let image = what.image.ok_or(StartError::BadProgram)?;
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
             features,
             family: process::OfProcess {
-                member: self.families.first(at)?,
+                member: member.clone(),
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
@@ -263,7 +264,30 @@ where
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
-        Ok(self.roles(at, process, thread)?)
+        Ok((self.roles(at, process, thread)?, member))
+    }
+    #[cfg(test)]
+    pub(crate) fn admit_with_member(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
+        self.admit_inner(at, what)
+    }
+}
+impl<S: Sys> Personality<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.admit_inner(at, what).map(|(roles, _)| roles)
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -347,11 +371,11 @@ where
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         if wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), self.family.tid)
+            member.thread_goes(&mut exiting.at(), &self.family.called)
         }
         farewell::says_farewell(self, exiting);
         if !wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), self.family.tid)
+            member.thread_goes(&mut exiting.at(), &self.family.called)
         }
     }
     #[cfg(carrick_planted)]
