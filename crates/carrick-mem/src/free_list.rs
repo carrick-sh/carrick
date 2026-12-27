@@ -157,3 +157,26 @@ pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
         check(whole, WRITTEN)
     }
 }
+
+const NOT_ZERO: &str = "PAGE: a pocket page called untouched is not zero";
+
+/// Checks that every word is zero. Only in test builds.
+///
+/// # Safety
+/// As for [`check_poison`], except the bytes are expected to be zero.
+///
+/// Bare: a count of bytes.
+pub(crate) unsafe fn check_zeroed(piece: NonNull<u8>, len: usize) {
+    if cfg!(debug_assertions) {
+        let (first, n) = (piece.cast::<usize>(), len / size_of::<usize>());
+        #[expect(clippy::disallowed_methods, reason = "it looks for a wrong byte")]
+        // SAFETY: the caller's.
+        let words = unsafe { slice::from_raw_parts(first.as_ptr(), n) };
+        // Each word is as the one before it. Miri compares all of them at once, and takes minutes one by one.
+        let zero = match (words.split_first(), words.split_last()) {
+            (Some((first, rest)), Some((_, most))) => *first == 0 && rest == most,
+            _ => true,
+        };
+        check(zero, NOT_ZERO)
+    }
+}

@@ -174,8 +174,11 @@ carrick_wire::mistakes! {
     WhoeverLeavesAnOrphanStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
         says "what a process has after 1000 children, on 1 CPUs (orphan)"];
     /// A signal ends a process, and a piece of the heap stays for each that ends like that.
-    WhoeverIsKilledStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
-        says "what a process has after 1000 children, on 1 CPUs (kill)"];
+    WhoeverIsKilledStays => [
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children, on 1 CPUs (kill)",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (kill)"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => [
         "carrick-ladder the_first_child" says "a number is still taken",
@@ -375,8 +378,11 @@ carrick_wire::mistakes! {
         "carrick-ladder tgkills::a_signal_for_a_busy_thread"
             says "a handler runs for a thread that is there"];
     /// A thread has gone, and its number still stands for its process.
-    AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
-        says "a number is still taken, and the whole family has gone"];
+    AThreadsNumberStaysTaken => [
+        "carrick-ladder threads::a_threads_number_goes_last"
+            says "a number is still taken, and the whole family has gone",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)"];
     /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
     AThreadsNumberIsAProcess => [
         "carrick-guest-linux family::tests::known_find_and_setpgid_for_a_thread"
