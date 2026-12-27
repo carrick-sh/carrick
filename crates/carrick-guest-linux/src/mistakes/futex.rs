@@ -4,6 +4,9 @@ carrick_wire::mistakes! {
     WakesOneTooMany => [
         "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",
         "carrick-kernel model::futexes::one::a_wake_a_time_and_a_kill" says "one was to be woken"];
+    /// With more than one CPU, whoever wakes somebody is queued twice for nothing. There and back takes at most two turns there, and
+    /// maybe none. It has two wakes, so this makes four.
+    AWakeTakesTwoMore => ["carrick-ladder there_and_back_costs_exactly_this" says "in the machine's whole life, and"];
     /// A wake lets go of the lock after each sleeper, so a thread that sleeps again right away can be woken twice by one call.
     AWakeGoesOneByOne => [
         "carrick-kernel model::futexes::many::a_wake_never_wakes_the_same_thread_twice" says "woken",

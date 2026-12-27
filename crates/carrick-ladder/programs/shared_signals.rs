@@ -353,7 +353,7 @@ pub struct Thread {
 const STACK: usize = 4 * PAGE;
 unsafe extern "C" {
     /// `clone`. Whoever is new takes its function and an argument for it from its stack.
-    fn new_thread(flags: u64, stack: u64, parent: u64, child: u64, tls: u64) -> i64;
+    pub fn new_thread(flags: u64, stack: u64, parent: u64, child: u64, tls: u64) -> i64;
     /// `clone3`. The stack in its structure ends with the same two.
     fn new_thread_3(arguments: u64, len: u64) -> i64;
 }

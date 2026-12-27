@@ -217,6 +217,10 @@ where
         to_itself,
         as_it_ends,
     } = told;
+    #[cfg(carrick_planted)]
+    if wrong!(AThreadTakesTwoMore) {
+        cx.turns_for_nothing(2)
+    }
     regs.answer(().into());
     let member = &me.process.family.member;
     let begins = match to_itself {
