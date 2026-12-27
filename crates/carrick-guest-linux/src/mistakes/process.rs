@@ -69,6 +69,10 @@ carrick_wire::mistakes! {
     /// A child is to have a thread pointer of its own, and has its parent's.
     AChildHasItsParentsThreadPointer => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"];
+    /// A child in its parent's memory ends, and its number stays there. A parent that sleeps at it is never woken.
+    ASharedNumberIsNeverCleared => [
+        "carrick-ladder vfork::a_waiting_parent_finds_the_zero" says "who is where after",
+        "carrick-ladder vfork::a_parent_is_woken_at_the_number" says "who is where after"];
     /// No program can have that thread pointer, and there is a child all the same. On arm64 any number will do.
     ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"] only_on "x86_64";

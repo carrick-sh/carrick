@@ -1242,7 +1242,7 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// The mistake to guard against: a thread's signals go to the place of the first one, which has gone.
-    #[cfg(test)]
+    #[cfg(carrick_planted)]
     pub(crate) fn move_to_the_first<H: Level>(
         &self,
         at: &mut At<'_, H>,

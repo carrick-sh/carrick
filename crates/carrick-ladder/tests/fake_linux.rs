@@ -32,6 +32,8 @@ use carrick_wire::{
 mod clone3;
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/execs.rs"]
+mod execs;
 #[path = "fake_linux/futexes.rs"]
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
@@ -311,40 +313,39 @@ fn with_a_thief(cpus: u32) -> Host {
         })
     })
 }
+/// It takes all the memory between [`HERE`] and [`THERE`], and gives it back after that.
+///
+/// A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
+/// any other job until it goes on: there is one slot for all reports. So it stops at the first place, and takes the answer after that.
+const THIEF: [Step; 4] = [
+    Step::Load(HERE),
+    Step::Call([TAKE, 0, 0]),
+    Step::Load(THERE),
+    Step::Call([GIVE, 0, 0]),
+];
 /// The program is held at [`FIRST`]. While it goes on to the `last` place, a thief takes all the memory. The thief is held at [`THERE`] then,
 /// and gives it back after that.
 fn a_thief_comes(host: &mut Host, slow: &mut Slow, last: u64) {
-    // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
-    // any other job until it goes on: there is one slot for all reports. So it stops here first, and takes the answer after that.
-    let thief = [
-        Step::Load(HERE),
-        Step::Call([TAKE, 0, 0]),
-        Step::Load(THERE),
-        Step::Call([GIVE, 0, 0]),
-    ];
-    launch(host, 2, [0; 3], &code(&thief));
+    launch(host, 2, [0; 3], &code(&THIEF));
     // Only one CPU hears of that. If it's the other one, the thief is there after this.
     slow.serve(host, |_, _| ());
     // If it's the program's, it hears of it now, and before the program's next step.
     host.let_go(FIRST);
     slow.serve(host, |_, _| ());
-    let places = |host: &Host| {
-        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        places.sort();
-        places
-    };
-    let sorted = |mut places: [u64; 2]| {
-        places.sort();
-        places
-    };
-    assert_eq!(places(host), sorted([HERE, last]), "both are there");
+    are_held(host, &[HERE, last]);
     host.let_go(HERE);
     slow.serve(host, |_, _| ());
-    assert_eq!(
-        places(host),
-        sorted([THERE, last]),
-        "all the memory is gone, and it goes on"
-    );
+    // All the memory is gone, and it goes on.
+    are_held(host, &[THERE, last])
+}
+/// Somebody is at each of these places, and nobody anywhere else.
+#[track_caller]
+fn are_held(host: &Host, places: &[u64]) {
+    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    let mut places = places.to_vec();
+    held.sort();
+    places.sort();
+    assert_eq!(held, places, "who is held, and where")
 }
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
@@ -375,6 +376,8 @@ fn a_child_without_memory(call: [u64; 3]) {
 /// only then does it go on. The first process has to end well.
 fn without_memory_from(last: u64, program: &LinuxLaunch) {
     let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+    // No slice ends either, or the first process may be the one that finds no memory.
+    host.stop_the_clock();
     [FIRST, last, HERE, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
@@ -2903,6 +2906,8 @@ fn beside_a_refused_child(name: &str, then: Then) {
     let program = program(&all.0, begins.0);
     alone(name, || {
         let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        // Nobody's slice ends: another order on the CPUs has other frames in use when they are counted.
+        host.stop_the_clock();
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
@@ -5770,6 +5775,8 @@ fn a_fork_without_memory_is_refused() {
     all.ends();
     alone("a_fork_without_memory_is_refused", || {
         let mut host = short::<false>();
+        // There is one CPU, and nobody takes it from the parent in the middle of its fork.
+        host.stop_the_clock();
         let mut slow = Slow::new(PAGE);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
