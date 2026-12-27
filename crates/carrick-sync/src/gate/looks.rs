@@ -15,11 +15,22 @@ use std::{
 
 std::thread_local! {
     static LOOKS: Cell<u32> = const { Cell::new(0) };
+    static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
 }
 /// Somebody has looked at one place in a queue.
 pub(crate) fn look() {
     LOOKS.set(LOOKS.get() + 1)
+}
+/// Somebody compared one place during a sorted queue insertion.
+pub(crate) fn insert_step() {
+    INSERT_STEPS.set(INSERT_STEPS.get() + 1);
+}
+/// How many sorted insertion comparisons that takes on this thread.
+fn insert_steps(f: impl FnOnce()) -> usize {
+    INSERT_STEPS.set(0);
+    f();
+    INSERT_STEPS.take()
 }
 /// How many looks that takes.
 fn looks(f: impl FnOnce()) -> u32 {
@@ -321,7 +332,6 @@ fn a_sorted_queue_stops_at_the_first_not_ready() {
 /// instead of walking backwards past all newer waiters.
 #[test]
 fn a_late_old_waiter_does_not_walk_a_sorted_queue() {
-    use core::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
 
     #[derive(Default)]
@@ -389,30 +399,32 @@ fn a_late_old_waiter_does_not_walk_a_sorted_queue() {
 
     // A stale waiter (version 0 < latest 1) checked via `enrol_if` does not enter or walk.
     let late = Ref(Arc::new(Waiter(Node::new())));
-    SORTED_INSERT_STEPS.store(0, Relaxed);
-    let inserted = gate.enrol_if(
-        &mut at,
-        &late,
-        |w: &Waiter| &w.0,
-        0,
-        |v, want| *want >= v.latest,
-    );
-    let stale_steps = SORTED_INSERT_STEPS.load(Relaxed);
+    let mut inserted = true;
+    let stale_steps = insert_steps(|| {
+        inserted = gate.enrol_if(
+            &mut at,
+            &late,
+            |w: &Waiter| &w.0,
+            0,
+            |v, want| *want >= v.latest,
+        );
+    });
     assert!(!inserted, "stale waiter must not be inserted");
     assert_eq!(stale_steps, 0, "stale waiter must take 0 insert steps");
     assert_eq!(gate.withdraw(&mut at, &late.0.0), None);
 
     // A current waiter (version 1 == latest 1) inserts at the tail in O(1) steps.
     let fresh = Ref(Arc::new(Waiter(Node::new())));
-    SORTED_INSERT_STEPS.store(0, Relaxed);
-    let inserted = gate.enrol_if(
-        &mut at,
-        &fresh,
-        |w: &Waiter| &w.0,
-        1,
-        |v, want| *want >= v.latest,
-    );
-    let fresh_steps = SORTED_INSERT_STEPS.load(Relaxed);
+    let mut inserted = false;
+    let fresh_steps = insert_steps(|| {
+        inserted = gate.enrol_if(
+            &mut at,
+            &fresh,
+            |w: &Waiter| &w.0,
+            1,
+            |v, want| *want >= v.latest,
+        );
+    });
     assert!(inserted, "current waiter must be inserted");
     assert!(
         fresh_steps <= 2,
@@ -421,9 +433,9 @@ fn a_late_old_waiter_does_not_walk_a_sorted_queue() {
 
     // Without `enrol_if`, inserting version 0 walks past every newer waiter.
     let unguarded = Ref(Arc::new(Waiter(Node::new())));
-    SORTED_INSERT_STEPS.store(0, Relaxed);
-    gate.enrol(&mut at, &unguarded, |w: &Waiter| &w.0, 0);
-    let unguarded_steps = SORTED_INSERT_STEPS.load(Relaxed);
+    let unguarded_steps = insert_steps(|| {
+        gate.enrol(&mut at, &unguarded, |w: &Waiter| &w.0, 0);
+    });
     assert!(
         unguarded_steps >= MANY,
         "expected unguarded stale insert to walk past {MANY} newer waiters, got {unguarded_steps}"

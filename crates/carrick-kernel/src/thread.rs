@@ -14,7 +14,7 @@ use carrick_sync::{
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
 use carrick_wire::{
-    Count, Doing, End, Errand, Event, Out, Stumble, WallVersion, check, must, wrong,
+    Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong,
 };
 use core::{
     marker::PhantomData,
@@ -434,21 +434,6 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
-    }
-    /// Enrols this thread to receive [`WALL_CLOCK_ALERT`] if the host advances the wall clock
-    /// beyond `version`. Returns `false` if the setting has already advanced past `version` so
-    /// the caller re-reads it instead of queueing with an old version. Caller must call
-    /// [`withdraw_wall_wait`](Self::withdraw_wall_wait) before returning from the wait when this
-    /// returns `true`.
-    pub fn enrol_wall_wait(&mut self, version: WallVersion) -> bool {
-        let kernel = self.kernel();
-        crate::time::WallWaiters::enrol_if_current(
-            kernel.wall_waiters(),
-            &mut self.at,
-            self.thread,
-            |t: &Thread<S>| &t.wall_node,
-            version,
-        )
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).

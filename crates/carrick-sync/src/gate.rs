@@ -23,10 +23,6 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 
-#[cfg(test)]
-pub(crate) static SORTED_INSERT_STEPS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
@@ -199,7 +195,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         } else if T::SORTED && !wrong!(SortedInsertAtBack) {
             let before_first = self.queue.first().is_some_and(|f| {
                 #[cfg(test)]
-                SORTED_INSERT_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                looks::insert_step();
                 // SAFETY: we hold the lock, and `f` is in our queue.
                 let (_, its) = unsafe { f.waiter() };
                 T::cmp_want(&want, &its) == Ordering::Less
@@ -210,7 +206,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 let mut prev = self.queue.tail();
                 while let Some(p) = prev {
                     #[cfg(test)]
-                    SORTED_INSERT_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    looks::insert_step();
                     // SAFETY: we hold the lock, and `p` is in our queue.
                     let (_, its) = unsafe { p.waiter() };
                     if T::cmp_want(&want, &its) != Ordering::Less {
