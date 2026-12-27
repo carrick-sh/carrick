@@ -198,4 +198,19 @@ carrick_wire::mistakes! {
     /// A process gets no new code in the memory that it has, and that goes with its `execve`. The new program could be written and run, and
     /// is refused.
     TheOldMemoryCounts => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
+    /// `mmap` reads `PR_SET_MDWE` before taking `Space::change`, letting a sibling enable MDWE while `mmap` is queued.
+    NewCodeReadBeforeChange => ["carrick-ladder shared::mdwe_is_checked_inside_space_change"
+        says "mmap RWX after PR_SET_MDWE: queued call used stale policy"];
+    /// `mprotect` reads `PR_SET_MDWE` before taking `Space::change`, letting a sibling enable MDWE while `mprotect` is queued.
+    MprotectNewCodeReadBeforeChange => ["carrick-ladder shared::mdwe_is_checked_inside_space_change"
+        says "mprotect RW->RX after PR_SET_MDWE: queued call used stale policy"];
+    /// `mmap(MAP_LOCKED)` reads `RLIMIT_MEMLOCK` before taking `Space::change`.
+    LockedLimitReadBeforeChange => ["carrick-ladder shared::memory_limits_are_checked_inside_space_change"
+        says "mmap MAP_LOCKED after RLIMIT_MEMLOCK=0: queued call used stale policy"];
+    /// `mmap`, `mprotect`, `brk`, or `mremap` reads `RLIMIT_AS`/`RLIMIT_DATA` before taking `Space::change`.
+    LimitsReadBeforeChange => ["carrick-ladder shared::memory_limits_are_checked_inside_space_change"
+        says "mmap after RLIMIT_AS lowered: queued call used stale policy"];
+    /// `mremap` updates arm64's `way_back` after releasing `Space::change`, letting concurrent remaps reorder.
+    WayBackMovesOutsideChange => ["carrick-guest-linux memory::tests::way_back_moves_inside_space_change"
+        says "way_back moved outside Space::change"];
 }
