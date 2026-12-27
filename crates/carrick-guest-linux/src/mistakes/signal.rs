@@ -147,7 +147,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::a_long_kill_gives_its_cpu_away" says "how often it gives its CPU away"];
     /// When a child's end sends two signals past the first portion, the second overwrites the first's unfinished walk.
     SecondChildSignalIsDropped => [
-        "carrick-guest-linux family::tests::all_who_hear_of_an_end_hear_all_of_it" says "SIGCHLD and SIGUSR1, above and at the parent",
+        "carrick-guest-linux family::tests::all_who_hear_of_an_end_hear_all_of_it" says "who isn't done when the lock is open",
         "carrick-guest-linux signal::state::tests::both_child_signals_continue_past_portion" says "both unfinished child signals continued"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
