@@ -532,7 +532,7 @@ fn a_robust_list_goes_on_without_memory() {
 
 /// A program that was refused memory reads its list without asking for more.
 #[test]
-fn probe_a_refused_program_has_a_list() {
+fn a_refused_program_reads_its_list_without_asking_for_memory() {
     const LIST: u32 = 0x5000_0000;
     const OTHER: u32 = 0x6000_0000;
     let mut all = Family::new();
@@ -549,9 +549,10 @@ fn probe_a_refused_program_has_a_list() {
     all.forks(child, 2);
     all.waits_for_one_that(2, SIGKILL);
     all.ends();
-    alone("robust::probe_a_refused_program_has_a_list", || {
-        without_memory_from(SECOND, &program(&all.0, begins.0))
-    })
+    alone(
+        "robust::a_refused_program_reads_its_list_without_asking_for_memory",
+        || without_memory_from(SECOND, &program(&all.0, begins.0)),
+    )
 }
 
 /// An owner killed by a signal (`SIGKILL`) still walks its robust list, marks its lock
@@ -883,7 +884,7 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         all.0.push(Step::Store(at, what))
     }
     all.0.push(Step::Store(u64::from(wake_w), 1));
-    all.asks(futex(wake_w, WAKE, 1), so_many(1));
+    all.0.push(Step::Call(futex(wake_w, WAKE, 1)));
     all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
     all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
     all.0.push(Step::Call(futex(num_killer, WAIT, 3)));
@@ -907,7 +908,8 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         all.0.push(Step::Store(u64::from(at), 0))
     }
     all.forks(waiter, 2);
-    all.does(futex(wake_w, WAIT, 0));
+    all.0.push(Step::Call(futex(wake_w, WAIT, 0)));
+    all.finds_at(u64::from(wake_w), 1);
     super::very_many_mappings(&mut all, 100);
     all.adds(vforker, 4, NUMBER);
     all.comes_to(FIRST);
@@ -1051,6 +1053,7 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
     all.ends();
 
     let sleeping_sib = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
     all.does(futex(wake_o, WAIT, 0));
     all.leaves();
 
@@ -1141,11 +1144,13 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
     alone(test_name, || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         host.hold(FIRST);
+        host.hold(Host::IN_FORK);
         host.hold(spin);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let before = host.counts();
         let mut saw_first = false;
+        let mut in_fork = 0u64;
         let mut slices = 0u64;
         for _ in 0..200 {
             if slow.news.last() == Some(&(1, EXITED)) {
@@ -1158,6 +1163,12 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
                 host.ring_due();
                 slices += 1;
                 host.let_go(FIRST);
+            } else if held.iter().any(|(_, at)| *at == Host::IN_FORK) {
+                in_fork += 1;
+                host.time_passes(Ticks(SLICE));
+                host.ring_due();
+                slices += 1;
+                host.let_one_pass(Host::IN_FORK);
             } else if held.iter().any(|(_, at)| *at == spin) {
                 host.time_passes(Ticks(SLICE));
                 host.ring_due();
@@ -1165,7 +1176,7 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
                 host.let_one_pass(spin);
             } else {
                 panic!(
-                    "unexpected hold state: held={held:x?}, news={:?}",
+                    "unexpected hold state: held={held:x?}, in_fork={in_fork}, news={:?}",
                     slow.news
                 );
             }
@@ -1185,6 +1196,10 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
             Some(&(1, EXITED)),
             "killed owner did not finish behind computing programs: {:?}",
             slow.news
+        );
+        assert_eq!(
+            in_fork, 3,
+            "the fork had to finish through all three stops while the killed owner waited"
         );
         stop(host)
     })
