@@ -765,6 +765,80 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
         host.wait_for_the_end()
     })
 }
+/// One CPU, clock moved by hand: one program computes, another one wants the CPU too, and then more than a slice passes. Returns how many
+/// alarms rang, how many slices ended, and how often the CPU went to another thread.
+///
+/// Bare: three counts.
+fn one_waits_for_a_whole_slice(name: &str, then: fn(), want: [u64; 3], why: &str) {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    let spin = [
+        Step::Load(THERE),
+        Step::Call([99, 0, 0]),
+        Step::Load(HERE),
+        Step::Until { back: 3, n: 1 },
+    ];
+    alone(name, || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
+        host.hold(THERE);
+        launch(&mut host, 1, [0; 3], &code(&spin));
+        serve(&mut host, &mut slow);
+        then();
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        launch(&mut host, 2, [0; 3], &code(&spin));
+        host.hold(THERE);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+        let now =
+            |host: &Host| [Count::SliceEnd, Count::Switch].map(|what| host.counts()[what as usize]);
+        let before = now(&host);
+        host.time_passes(SLICE);
+        let rang = host.ring_due() as u64;
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        let after = now(&host);
+        assert_eq!(
+            [rang, after[0] - before[0], after[1] - before[1]],
+            want,
+            "{why}: alarms, slices that ended, switches"
+        );
+        stop_beside(&mut host);
+        host.let_go(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
+/// The kernel and the test have a page together, and the test says there that no slice ends. So nobody takes the CPU from a thread that
+/// computes, however long that takes.
+#[test]
+#[cfg(carrick_planted)]
+fn no_slice_ends_if_a_test_says_so() {
+    let says_so = || {
+        let test = carrick_wire::stumbling().expect("the kernel runs in this process");
+        test.no_slice_ends()
+    };
+    one_waits_for_a_whole_slice(
+        "no_slice_ends_if_a_test_says_so",
+        says_so,
+        [0; 3],
+        "a test has stopped the slices",
+    )
+}
+/// The same, and no test has said anything.
+#[test]
+fn a_slice_ends_if_no_test_says_otherwise() {
+    one_waits_for_a_whole_slice(
+        "a_slice_ends_if_no_test_says_otherwise",
+        || (),
+        [1; 3],
+        "nobody has stopped them",
+    )
+}
 /// A personality for [`a_machine_stops_before_an_old_alarm`]. Its first program starts three more, and each of the four leaves an
 /// object that waits for an hour, on the clock of a CPU of its own. The fifth takes them all back. Then each is the toy's.
 struct Leaver {
