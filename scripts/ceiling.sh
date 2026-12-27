@@ -1,8 +1,8 @@
 #!/bin/sh
-# For #5236, on a branch that never lands: what does it save if an idle CPU leaves its alarm in place?
+# For #5236, on a branch that never lands: what does it save if a CPU may put off a wake, and does anything get slower?
 #   ceiling.sh             # on another CPU than the one that is too slow it says so, and ends with 2
 #   ceiling.sh --any-cpu   # there too, to try the script
-# Both sides are this tree, and only `sched.rs` differs: `before` has main's, `after` has the change.
+# Both sides are this tree, and only the kernel differs: `before` has the one of #5275, `after` has way A.
 set -eu
 cd "$(dirname "$0")/.."
 cpu=$(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1)
@@ -15,60 +15,22 @@ rounds=300000
 folder=$(mktemp -d)
 runs=
 trap '[ -z "$runs" ] || kill "$runs" 2>/dev/null; rm -rf "$folder"' EXIT
-sched=crates/carrick-kernel/src/sched.rs
+old=85e541fd9d6af5e03995daae40753e564a85d334
+git cat-file -e "$old" 2>/dev/null || git fetch -q --depth 1 origin "$old"
 git worktree add --detach "$folder/before" HEAD
-cp scripts/sched-of-main.rs "$folder/before/$sched"
-cp scripts/mistakes-of-main.rs "$folder/before/crates/carrick-kernel/src/mistakes/sched.rs"
+git -C "$folder/before" checkout "$old" -- crates/carrick-kernel/src crates/carrick-guest-linux/src
 after=$(pwd)
 before=$folder/before
-git -C "$before" diff --stat
+git -C "$before" diff --cached --stat
 for side in "$before" "$after"; do
     (cd "$side" && cargo build --locked --release -p carrick-ladder --bin against-docker --example alone)
 done
-# Two cores, as `against-docker` has them, and never two threads of one.
-cpus=$(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -u | head -2 | cut -d, -f1 | paste -sd,)
-# 0x6e0 is the alarm: 0 takes it back. 2096 is 0x830, which sends an interrupt.
-cat >"$folder/trips.bt" <<'BT'
-tracepoint:kvm:kvm_exit /pid == $1/ { @exits[args->exit_reason] = count(); }
-tracepoint:kvm:kvm_msr /pid == $1 && args->write && args->ecx == 0x6e0 && args->data == 0/ { @alarm_back = count(); }
-tracepoint:kvm:kvm_msr /pid == $1 && args->write && args->ecx == 0x6e0 && args->data != 0/ { @alarm_set = count(); }
-tracepoint:kvm:kvm_msr /pid == $1 && args->write && args->ecx != 0x6e0/ { @other_msr[args->ecx] = count(); }
-interval:s:30 { exit(); }
-BT
-alone() { (cd "$1" && taskset -c "$cpus" target/release/examples/alone "$2" "$3" | grep -v ready); }
-for turn in 1 2 3 4 5; do
+# What the change is for and what may lose come first, in case the job's time runs out.
+for what in pingpong=$rounds phases-20 phases-100 phases-500 phases-change pairs-1 debian-sort pairs-4 forks calls; do
     for side in before after; do
         eval "tree=\$$side"
-        for what in pingpong=$rounds calls lines; do
-            echo "== turn $turn, $side, $what"
-            alone "$tree" $what 1
-        done
+        echo "
+== $side, beside Docker, ten turns: $what"
+        (cd "$tree" && target/release/against-docker "$what") || echo "it ended with $?"
     done
-done
-for side in before after; do
-    eval "tree=\$$side"
-    # The trace is there before the program is, and sees all of one run.
-    echo "
-== $side, pingpong once, traced, divided by its rounds. The machine's start and end are in it too."
-    mkfifo "$folder/go"
-    sh -c "read -r _ <'$folder/go'; cd '$tree'; exec taskset -c '$cpus' target/release/examples/alone pingpong=$rounds 1" >"$folder/run" &
-    runs=$!
-    sudo bpftrace "$folder/trips.bt" "$runs" >"$folder/trips" 2>&1 &
-    trace=$!
-    until grep -q Attach "$folder/trips"; do sleep 0.2; kill -0 "$trace"; done
-    sleep 2
-    echo >"$folder/go"
-    wait "$runs"
-    runs=
-    grep took "$folder/run"
-    # It ends by itself.
-    wait "$trace" || true
-    grep '^@' "$folder/trips" | awk -F': ' -v rounds=$rounds '{ printf "%s: %d, %.3f in each round\n", $1, $2, $2 / rounds }'
-    rm "$folder/go"
-done
-for side in before after; do
-    eval "tree=\$$side"
-    echo "
-== $side, beside Docker, ten turns each"
-    (cd "$tree" && target/release/against-docker pingpong=$rounds calls lines) || echo "it ended with $?"
 done
