@@ -103,7 +103,7 @@ impl Setting {
             if self.shows(Ticks(mid), hz) >= target {
                 hi = mid;
             } else {
-                lo = mid + 1;
+                lo = mid.saturating_add(1);
             }
         }
         WallDeadline::At(Ticks(lo))

@@ -11,7 +11,7 @@ use core::{num::NonZeroU64, time::Duration};
 
 /// Waiters sleeping until a wall-clock time. Each waiter notes under [`ObjectL`] which
 /// [`WallVersion`] its deadline was computed with; the single waker (`control`) advances `latest`
-/// and wakes older waiters in chunks of [`Self::CHUNK`] per lock hold so many sleepers never cause
+/// and wakes older waiters in chunks of 32 per lock hold so many sleepers never cause
 /// one long hold of [`ObjectL`].
 pub struct WallWaiters {
     latest: WallVersion,
