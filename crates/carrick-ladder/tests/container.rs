@@ -268,6 +268,9 @@ fn a_container_ends_for_one_reason() {
         let mut host = boot_with(4, 64 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
         });
+        // Or a slice could end while the second ender is held. Its CPU would look for another thread first, and find the crowd's first
+        // process, which has just been killed. That one would be gone before the ender's call.
+        host.stop_the_clock();
         let mut slow = Slow::new(PAGE);
         let mut serve = |host: &mut Host| slow.serve(host, |_, _| ());
         ENDERS.iter().for_each(|(_, at)| host.hold(*at));
