@@ -105,6 +105,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "some of its waits have no place for the end of a child, or a bad one",
+            ),
             ..Facts::of(Case {
                 name: "wait4-usage",
                 args: &["usage"],

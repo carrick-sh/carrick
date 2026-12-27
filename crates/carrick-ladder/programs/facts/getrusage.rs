@@ -9,6 +9,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "nobody can ask how a child ended that is ignored, or that process 1 got from its parent",
+            ),
             ..Facts::of(Case {
                 name: "getrusage-children",
                 args: &["children"],
