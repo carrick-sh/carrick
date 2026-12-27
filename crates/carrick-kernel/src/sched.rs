@@ -222,6 +222,18 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn record_clear(ticks: u64) {
+        crate::trace::record_clear::<Self>(ticks)
+    }
+    fn record_fault(ticks: u64) {
+        crate::trace::record_fault::<Self>(ticks)
+    }
+    fn record_flush(ticks: u64) {
+        crate::trace::record_flush::<Self>(ticks)
+    }
+    fn record_shared_touch(outcome: carrick_wire::SharedOutcome) {
+        crate::trace::record_shared_touch::<Self>(outcome)
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,
@@ -334,6 +346,12 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
+    }
+    fn now_ticks() -> u64 {
+        A::now().0
+    }
+    fn record_lock(rank: u8, shared: bool, wait: u64, hold: u64) {
+        crate::trace::record_lock::<Self>(rank, shared, wait, hold)
     }
     fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(

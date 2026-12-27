@@ -172,11 +172,16 @@ got some of them, the timed one had fewer, and nobody can tell."
     let time = |timed: &Timed| {
         let right = images.right(timed);
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
-        by_turns(
+        let row_stats =
+            std::sync::Mutex::new((0u64, Vec::<carrick_machine::CpuLockStats>::new(), 0usize));
+        let turns = by_turns(
             || images.run(timed, &right),
-            || on_carrick(&kernel, timed, &right, &side, has_been),
+            || on_carrick(&kernel, timed, &right, &side, has_been, &row_stats),
             |turn| println!("  {turn}"),
-        )
+        );
+        let (hz, per_cpu, n) = row_stats.into_inner().expect("stats lock");
+        print_lock_stats(timed.name, hz, &per_cpu, n);
+        turns
     };
     let mut answers = Vec::new();
     for timed in asked.programs() {
@@ -313,12 +318,14 @@ fn on_carrick(
     right: &Right,
     side: &SideCpus,
     has_been: HasBeen,
+    row_stats: &std::sync::Mutex<(u64, Vec<carrick_machine::CpuLockStats>, usize)>,
 ) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
         let look = || (side.known != Known::Virtual).then(counted);
         let (before, busy) = (look(), cpu_time());
-        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, side, has_been));
+        let runs =
+            (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, side, has_been, row_stats));
         let runs: Vec<_> = runs.collect();
         let (after, busy) = (look(), cpu_time() - busy);
         for once in &runs {
@@ -352,7 +359,13 @@ struct Once {
     output: Vec<u8>,
     refused: u64,
 }
-fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: HasBeen) -> Once {
+fn once_on_carrick(
+    kernel: &System,
+    timed: &Timed,
+    side: &SideCpus,
+    has_been: HasBeen,
+    row_stats: &std::sync::Mutex<(u64, Vec<carrick_machine::CpuLockStats>, usize)>,
+) -> Once {
     let machine = machine(kernel, side).start(LIMIT).expect("a machine");
     if side.known != Known::Virtual {
         // The one that watches for a machine that hangs is among them.
@@ -375,6 +388,34 @@ fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: Ha
     let (took, cpu) = (start.elapsed(), cpu_time() - busy);
     let output = output.expect("it runs");
     let refused = machine.entry_refusals();
+    let (hz, per_cpu) = machine.lock_stats();
+    {
+        let mut acc = row_stats.lock().expect("stats lock");
+        acc.0 = hz;
+        if acc.1.len() < per_cpu.len() {
+            acc.1
+                .resize(per_cpu.len(), carrick_machine::CpuLockStats::default());
+        }
+        for (dst, src) in acc.1.iter_mut().zip(&per_cpu) {
+            for (d, s) in dst.locks.iter_mut().zip(&src.locks) {
+                d.holds += s.holds;
+                d.wait_ticks += s.wait_ticks;
+                d.hold_ticks += s.hold_ticks;
+                d.max_wait = d.max_wait.max(s.max_wait);
+            }
+            dst.clear_count += src.clear_count;
+            dst.clear_ticks += src.clear_ticks;
+            dst.fault_count += src.fault_count;
+            dst.fault_ticks += src.fault_ticks;
+            dst.flush_count += src.flush_count;
+            dst.flush_ticks += src.flush_ticks;
+            dst.shared_ok += src.shared_ok;
+            dst.shared_lost_cas += src.shared_lost_cas;
+            dst.shared_try_read_busy += src.shared_try_read_busy;
+            dst.shared_fallback_write += src.shared_fallback_write;
+        }
+        acc.2 += 1;
+    }
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Once {
         took,
@@ -528,4 +569,158 @@ fn cpu() -> String {
         .find_map(|line| line.strip_prefix("model name"));
     let name = name.map(|name| name.trim_start_matches([' ', '\t', ':']));
     name.unwrap_or("a CPU without a name").to_owned()
+}
+
+fn print_lock_stats(name: &str, hz: u64, per_cpu: &[carrick_machine::CpuLockStats], turns: usize) {
+    if turns == 0 || per_cpu.is_empty() {
+        return;
+    }
+    let n = turns as f64;
+    let to_ms = |ticks: u64| -> f64 {
+        if hz == 0 {
+            0.0
+        } else {
+            (ticks as f64) * 1_000.0 / (hz as f64)
+        }
+    };
+    let to_us = |ticks: u64| -> f64 {
+        if hz == 0 {
+            0.0
+        } else {
+            (ticks as f64) * 1_000_000.0 / (hz as f64)
+        }
+    };
+    println!(
+        "\n  === lock & fault stats for {name} (avg per turn over {turns} turns, counter_hz={hz}) ==="
+    );
+    println!(
+        "  {:<12} {:>4} {:>10} {:>14} {:>9} {:>14} {:>9} {:>12} {:>9}",
+        "Lock",
+        "CPU",
+        "holds",
+        "wait_ticks",
+        "wait_ms",
+        "hold_ticks",
+        "hold_ms",
+        "max_wait_tk",
+        "max_us"
+    );
+    for (i, lock_name) in carrick_wire::LOCK_NAMES.iter().enumerate() {
+        let mut tot = carrick_machine::LockStatSnapshot::default();
+        for c in per_cpu {
+            tot.holds += c.locks[i].holds;
+            tot.wait_ticks += c.locks[i].wait_ticks;
+            tot.hold_ticks += c.locks[i].hold_ticks;
+            tot.max_wait = tot.max_wait.max(c.locks[i].max_wait);
+        }
+        if tot.holds == 0 {
+            continue;
+        }
+        for (cpu, c) in per_cpu.iter().enumerate() {
+            let s = c.locks[i];
+            if s.holds == 0 {
+                continue;
+            }
+            println!(
+                "  {:<12} {:>4} {:>10.0} {:>14.0} {:>9.2} {:>14.0} {:>9.2} {:>12} {:>9.2}",
+                lock_name,
+                cpu,
+                s.holds as f64 / n,
+                s.wait_ticks as f64 / n,
+                to_ms(s.wait_ticks) / n,
+                s.hold_ticks as f64 / n,
+                to_ms(s.hold_ticks) / n,
+                s.max_wait,
+                to_us(s.max_wait),
+            );
+        }
+        println!(
+            "  {:<12} {:>4} {:>10.0} {:>14.0} {:>9.2} {:>14.0} {:>9.2} {:>12} {:>9.2}",
+            lock_name,
+            "ALL",
+            tot.holds as f64 / n,
+            tot.wait_ticks as f64 / n,
+            to_ms(tot.wait_ticks) / n,
+            tot.hold_ticks as f64 / n,
+            to_ms(tot.hold_ticks) / n,
+            tot.max_wait,
+            to_us(tot.max_wait),
+        );
+    }
+    println!(
+        "\n  {:<12} {:>4} {:>10} {:>14} {:>9} {:>9}",
+        "Op", "CPU", "count", "ticks", "ms", "ns/op"
+    );
+    for (op, get) in [
+        (
+            "clear",
+            (|c: &carrick_machine::CpuLockStats| (c.clear_count, c.clear_ticks))
+                as fn(&carrick_machine::CpuLockStats) -> (u64, u64),
+        ),
+        ("fault", |c| (c.fault_count, c.fault_ticks)),
+        ("flush", |c| (c.flush_count, c.flush_ticks)),
+    ] {
+        let mut tc = 0u64;
+        let mut tt = 0u64;
+        for (cpu, c) in per_cpu.iter().enumerate() {
+            let (cnt, ticks) = get(c);
+            tc += cnt;
+            tt += ticks;
+            let ns_op = if cnt > 0 && hz > 0 {
+                (ticks as f64) * 1e9 / (hz as f64) / (cnt as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "  {:<12} {:>4} {:>10.0} {:>14.0} {:>9.2} {:>9.1}",
+                op,
+                cpu,
+                cnt as f64 / n,
+                ticks as f64 / n,
+                to_ms(ticks) / n,
+                ns_op,
+            );
+        }
+        let ns_op = if tc > 0 && hz > 0 {
+            (tt as f64) * 1e9 / (hz as f64) / (tc as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "  {:<12} {:>4} {:>10.0} {:>14.0} {:>9.2} {:>9.1}",
+            op,
+            "ALL",
+            tc as f64 / n,
+            tt as f64 / n,
+            to_ms(tt) / n,
+            ns_op,
+        );
+    }
+    println!(
+        "\n  {:<4} {:>12} {:>12} {:>14} {:>14}",
+        "CPU", "shared_ok", "lost_cas", "try_read_busy", "fallback_wr"
+    );
+    let (mut sok, mut scas, mut sbusy, mut sfb) = (0u64, 0u64, 0u64, 0u64);
+    for (cpu, c) in per_cpu.iter().enumerate() {
+        sok += c.shared_ok;
+        scas += c.shared_lost_cas;
+        sbusy += c.shared_try_read_busy;
+        sfb += c.shared_fallback_write;
+        println!(
+            "  {:<4} {:>12.0} {:>12.0} {:>14.0} {:>14.0}",
+            cpu,
+            c.shared_ok as f64 / n,
+            c.shared_lost_cas as f64 / n,
+            c.shared_try_read_busy as f64 / n,
+            c.shared_fallback_write as f64 / n,
+        );
+    }
+    println!(
+        "  {:<4} {:>12.0} {:>12.0} {:>14.0} {:>14.0}",
+        "ALL",
+        sok as f64 / n,
+        scas as f64 / n,
+        sbusy as f64 / n,
+        sfb as f64 / n,
+    );
 }

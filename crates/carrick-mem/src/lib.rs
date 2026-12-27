@@ -79,6 +79,14 @@ pub trait Sys: Platform {
     /// Called on the shared-list touch path between claiming an empty slot and writing its page-table entry,
     /// so a model can explore interleavings at that boundary.
     fn between_claim_and_entry() {}
+    /// Records ticks spent clearing frames (`Arch::clear`).
+    fn record_clear(_ticks: u64) {}
+    /// Records ticks spent in a page fault (`Space::resolve`).
+    fn record_fault(_ticks: u64) {}
+    /// Records ticks spent in a TLB flush (`Arch::flush().wait()`).
+    fn record_flush(_ticks: u64) {}
+    /// Records the outcome of a shared-list touch attempt.
+    fn record_shared_touch(_outcome: carrick_wire::SharedOutcome) {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
