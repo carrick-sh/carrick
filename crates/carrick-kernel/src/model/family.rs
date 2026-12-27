@@ -84,10 +84,21 @@ pub struct Its<S: Sys> {
     kin: &'static Kin<S>,
     member: Ref<Member<S>>,
     program: Program<S>,
+    of: Of,
+}
+/// Whose roles these are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// Of a process and its first thread.
+    AProcess,
+    /// Of one more thread, which may go long before its process.
+    ASibling,
 }
 impl<S: Sys> Pooled for Its<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        Member::never_ran(&self.member, at)
+        if self.of == Of::AProcess {
+            Member::never_ran(&self.member, at)
+        }
     }
 }
 
@@ -166,7 +177,7 @@ impl<S: Sys> Its<S> {
     }
     /// Another thread with all that its commit needs.
     pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
-        let roles = self.kin.roles(&mut cx.at, self.member.clone(), program);
+        let roles = (self.kin).roles_of(&mut cx.at, self.member.clone(), program, Of::ASibling);
         let role = roles.expect("there is memory").thread;
         let ready = cx.sibling(role, |_, _| ());
         ready.expect("there is memory")
@@ -250,10 +261,20 @@ impl<S: Sys> Kin<S> {
         member: Ref<Member<S>>,
         program: Program<S>,
     ) -> Result<Roles<S>, NoMemory> {
+        self.roles_of(at, member, program, Of::AProcess)
+    }
+    fn roles_of(
+        &'static self,
+        at: &mut At<'_, Top>,
+        member: Ref<Member<S>>,
+        program: Program<S>,
+        of: Of,
+    ) -> Result<Roles<S>, NoMemory> {
         let its = Its {
             kin: self,
             member,
             program,
+            of,
         };
         let its = Ref::new(at, &self.roles, its)?;
         Ok(Roles {

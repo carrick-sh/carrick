@@ -29,6 +29,13 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "each_thread_hears_of_an_end" => each_thread_hears_of_an_end(row),
         "a_container_ends_in_small_holds" => a_container_ends_in_small_holds(row),
         "a_thread_is_alone_and_makes_others_again" => a_thread_is_alone_and_makes_others_again(row),
+        "sleepers_hear_that_one_wants_to_be_alone" => {
+            for _ in 0..rounds() {
+                let process = launch(row, Crews::IsAloneAmongSleepers, 0);
+                assert_eq!(row.end_of(&process), WELL, "how the last one left");
+                round_done()
+            }
+        }
         "an_abandoned_thread_leaves_nothing" => {
             for n in 0..rounds() {
                 let process = launch(row, Crews::GivesUp, n % 4);
@@ -177,6 +184,7 @@ enum Crews {
     HasACrew,
     ForksThree,
     IsAlone,
+    IsAloneAmongSleepers,
     GivesUp,
     HasNoMemory,
     /// These are never the first of a launch. This one looks for its number.
@@ -199,6 +207,7 @@ impl Crews {
             Crews::HasACrew,
             Crews::ForksThree,
             Crews::IsAlone,
+            Crews::IsAloneAmongSleepers,
             Crews::GivesUp,
             Crews::HasNoMemory,
         ];
@@ -378,6 +387,19 @@ impl CrewThread {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         self.sleeps(cx)
     }
+    /// All others sleep, and no other CPU has anything to do. So if nobody told them, the idle check would come, and has to say so.
+    fn is_alone_among_sleepers(&self, cx: &mut Cx<'_, Machine>) {
+        ARE_THERE.store(0, Relaxed);
+        (0..MANY).for_each(|_| self.adds(cx, Crews::Sleeps));
+        while ARE_THERE.load(Acquire) < MANY {
+            cx.breathe().expect("nobody ends it")
+        }
+        let sole = cx.narrow().expect("nobody ends it");
+        let stay = ARE_THERE.load(Acquire);
+        assert_eq!(stay, 0, "a thread is alone, and others are still there");
+        cx.reopen(sole);
+        cx.end_thread(WELL)
+    }
     fn gives_up(&self, cx: &mut Cx<'_, Machine>) {
         let ready = self.sibling(cx, Crews::IsNeverThere);
         let ready = ready.expect("memory for a thread");
@@ -527,6 +549,7 @@ impl ThreadRole<Machine> for CrewThread {
             }
             Crews::ForksThree => self.has_crews(cx),
             Crews::IsAlone => self.is_alone(cx),
+            Crews::IsAloneAmongSleepers => self.is_alone_among_sleepers(cx),
             Crews::GivesUp => self.gives_up(cx),
             Crews::HasNoMemory => self.has_no_memory(cx),
             Crews::Sleeps => self.sleeps(cx),
@@ -561,6 +584,7 @@ impl ThreadRole<Machine> for CrewThread {
             | Crews::HasACrew
             | Crews::ForksThree
             | Crews::IsAlone
+            | Crews::IsAloneAmongSleepers
             | Crews::GivesUp
             | Crews::HasNoMemory
             | Crews::HasANumber
