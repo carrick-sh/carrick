@@ -1,0 +1,57 @@
+{
+  "program": "usr/bin/awk",
+  "arch": "aarch64",
+  "args": [
+    "BEGIN { print system(\"exit 3\"); \"echo from a child\" | getline x; print x; print \"to a child\" | \"head -1\" }"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "c2fd04c01d77deaa530a5f17f47fa2637f40fb7b5d4fbe7e043a07840b850ef3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 26,
+  "stdout_sha256": "cdd4f2f2d78453a3fb41fd38146c80157b96a2e2e3f7af9283792f00b37a64ad",
+  "stdout": "3\nfrom a child\nto a child\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "27fae7ae7f85a1cb5178a5b899be06066131f6628f9f63accc922b491fc15f2a",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      66,
+      79,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": [
+      17,
+      25,
+      29,
+      96,
+      134,
+      135,
+      172,
+      173,
+      174,
+      214,
+      215,
+      226
+    ]
+  }
+}

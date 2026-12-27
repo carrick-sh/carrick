@@ -29,7 +29,7 @@ carrick_wire::mistakes! {
             says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
             says "STACK: the threads don't have the stacks that are out",
-        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+        "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "STACK: the threads don't have the stacks that are out"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
@@ -87,10 +87,10 @@ carrick_wire::mistakes! {
         says "whether it's over after 10 ms"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
-        says "a program computes that should have ended"] only_waits 1;
+        says "the kill did not ring the computing CPU"];
     /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
     OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
-        says "a program computes that should have ended"] only_waits 1;
+        says "the kill did not ring the program's new CPU"];
     /// Whoever has just set a time for its CPU goes to sleep at once if a lock is taken.
     EarlierTimeEndsTheTries => ["carrick-ladder a_call_sets_a_time"
         says "whoever has set a time doesn't try for a lock"];

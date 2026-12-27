@@ -55,6 +55,9 @@ pub(crate) enum Key {
         place: ObjectPlace,
     },
     Shared(ObjectPlace),
+    /// Under a mistake: whoever has something at this address.
+    #[cfg(carrick_planted)]
+    Anybodys(UserVa),
 }
 impl Key {
     /// `None` is EFAULT: nobody can have a number there. Linux looks for the memory to find out who else has it.
@@ -68,6 +71,10 @@ impl Key {
     ) -> Option<Key> {
         let nr = space.number();
         if among == FutexAmong::OneProcess {
+            #[cfg(carrick_planted)]
+            if wrong!(APrivateKeyForgetsWhose) {
+                return Some(Key::Anybodys(at));
+            }
             return Some(Key::Private { space: nr, at });
         }
         let own = Key::Own { space: nr, at };

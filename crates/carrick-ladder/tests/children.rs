@@ -446,28 +446,15 @@ fn trees_writes_what_its_record_says() {
     let want = few.says(programs::Rounds(20));
     assert_eq!(want, says, "not what trees asks for");
 }
-/// The same for what it only measures, once. `pairs-1` and `pairs-4` already run; `touches` rows with several threads wait until
-/// `touches_beside-threads` is no longer waiting for slice 4, and real Linux runs them in `tests/native.rs`.
+/// The same for what it only measures, once.
 #[test]
 fn each_measured_program_runs() {
-    let threads_wait = carrick_ladder::facts::programs()
-        .find(|program| program.spec.name == "touches_beside")
-        .expect("touches_beside")
-        .cases
-        .iter()
-        .find(|case| case.case.name == "touches_beside-threads")
-        .expect("touches_beside-threads")
-        .due
-        == carrick_ladder::facts::Due::With(carrick_ladder::facts::Slice(4));
-    alone(move || {
+    alone(|| {
         let mut ran = 0;
         for timed in programs::MEASURED {
             let once = programs::Rounds(1);
             let (few, want) = match (timed.touches, timed.pairs) {
                 (Some(touches), None) => {
-                    if threads_wait && !touches.needs_no_thread() {
-                        continue;
-                    }
                     // An eighth of its pages, because our own arm64 CPU has to get through them too.
                     let touches = programs::Touches { mib: 32, ..touches };
                     let few = programs::Timed {
@@ -497,12 +484,7 @@ fn each_measured_program_runs() {
             stop(machine);
             ran += 1
         }
-        let want = if threads_wait {
-            10
-        } else {
-            programs::MEASURED.len()
-        };
-        assert_eq!(ran, want, "measured rows that ran")
+        assert_eq!(ran, programs::MEASURED.len(), "measured rows that ran")
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
@@ -1419,6 +1401,8 @@ impl Parent {
         BufReader::new(out)
             .read_line(&mut said)
             .expect("it says so");
+        // Its output has ended without a word, so it's over, or the whole machine is. Then that has the reason.
+        assert!(!said.is_empty(), "it says nothing: {:?}", running.wait());
         let fills = running.take_stderr().expect("a pipe");
         (Parent { running, fills }, said)
     }
@@ -1507,45 +1491,126 @@ fn nothing_is_left_after_two_thousand_children() {
         }
     })
 }
-/// How threads end in `programs/thread_ends.rs`. The first is one process that makes threads and ends them again and again, and the
-/// others are many processes with five threads each, which are in all kinds of places when the end comes.
-const THREADS_END: [&str; 8] = [
-    "return",
-    "clone3",
-    "exit",
-    "exit_group",
-    "kill",
-    "execve",
-    "execve_other",
-    "robust",
-];
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
-/// `threads_that_wait_for_a_piece` says that it belongs to [`THREADS_END`] now.
+/// `threads_that_wait_for_a_piece` says that it gets its own tests in [`threads_leave_nothing`] now.
 const THREADS_WAIT: [(&str, &str); 1] = [("rseq", "rseq: #5238")];
-/// What a process of `thread_ends` has in the kernel after so many threads have ended in each way, while it still lives. After
-/// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
-/// nor a place in a row, nor an open file.
+/// Threads that end in each way leave nothing behind: `docs/design/SLICE4.md`, section 7. Each way has a test of its own, and so a limit
+/// of its own. A pull request takes two thousand threads, and each night ten thousand.
 ///
-/// One with no threads may have less, because something is made when it is needed first, and then it stays: the test says what.
-fn nothing_is_left_of_threads(half: u32, all: u32) {
-    alone(move || {
-        for (cpus, how) in [1, 4]
-            .into_iter()
-            .flat_map(|cpus| THREADS_END.map(move |how| (cpus, how)))
-        {
+/// `return` and `clone3` are one process that makes threads and ends them again and again. The others are many processes with five threads each, which
+/// are in all kinds of places when the end comes: `programs/thread_ends.rs`.
+mod threads_leave_nothing {
+    use super::*;
+
+    /// The slowest way takes less than a tenth of these on KVM. Our own arm64 CPU has three times as long, and may need eight times as
+    /// long as KVM.
+    const LIMIT: HangLimit = HangLimit::secs(120);
+    const LIMIT_AT_NIGHT: HangLimit = HangLimit::secs(900);
+
+    /// What a pull request takes, and what each night does.
+    fn two_thousand(how: &'static str) {
+        carrick_bare::alone(LIMIT, move || after(how, 1_000, 2_000))
+    }
+    fn ten_thousand(how: &'static str) {
+        carrick_bare::alone(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
+    }
+
+    #[test]
+    fn two_thousand_return() {
+        two_thousand("return")
+    }
+    #[test]
+    fn two_thousand_clone3() {
+        two_thousand("clone3")
+    }
+    #[test]
+    fn two_thousand_exit() {
+        two_thousand("exit")
+    }
+    #[test]
+    fn two_thousand_exit_group() {
+        two_thousand("exit_group")
+    }
+    #[test]
+    fn two_thousand_are_killed() {
+        two_thousand("kill")
+    }
+    #[test]
+    fn two_thousand_execve() {
+        two_thousand("execve")
+    }
+    #[test]
+    fn two_thousand_execve_other() {
+        two_thousand("execve_other")
+    }
+    #[test]
+    fn two_thousand_robust() {
+        two_thousand("robust")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_return() {
+        ten_thousand("return")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_clone3() {
+        ten_thousand("clone3")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_exit() {
+        ten_thousand("exit")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_exit_group() {
+        ten_thousand("exit_group")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_are_killed() {
+        ten_thousand("kill")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_execve() {
+        ten_thousand("execve")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_execve_other() {
+        ten_thousand("execve_other")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_robust() {
+        ten_thousand("robust")
+    }
+
+    /// What a process of `thread_ends` has in the kernel after so many threads have ended in this way, while it still lives. After
+    /// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
+    /// nor a place in a row, nor an open file.
+    ///
+    /// One with no threads may have less, because something is made when it is needed first, and then it stays: the test says what.
+    fn after(how: &'static str, half: u32, all: u32) {
+        for cpus in [1, 4] {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
             let mut parents = Vec::new();
-            let mut had = Vec::new();
-            for threads in [0, half, all] {
-                let threads: &'static str = threads.to_string().leak();
-                let args = Box::leak(Box::new([how, threads]));
+            let had = [0, half, all].map(|threads| {
+                let args = Box::leak(Box::new([how, &*threads.to_string().leak()]));
                 let (parent, said) = Parent::of_threads(&machine, args);
-                assert_eq!(
-                    said,
-                    format!("threads that ended as they should: {threads}\n"),
-                    "{how} on {cpus} CPUs"
-                );
+                let want = format!("threads that ended as they should: {threads}\n");
+                assert_eq!(said, want, "{how} on {cpus} CPUs");
                 parents.push(parent);
                 let now = in_use(&machine);
                 // Less than before would be a process that has taken away what isn't its own.
@@ -1560,12 +1625,10 @@ fn nothing_is_left_of_threads(half: u32, all: u32) {
                 };
                 eprintln!("{how} {threads} on {cpus} CPUs: {its:?}");
                 assert_eq!(its.stacks, 1, "a process has one stack");
-                had.push((threads, its));
-                before = now
-            }
-            let [(_, none), (half, after_half), (all, after_all)] = had[..] else {
-                unreachable!("three of them")
-            };
+                before = now;
+                its
+            });
+            let [none, after_half, after_all] = had;
             if none != after_half {
                 eprintln!(
                     "{how} on {cpus} CPUs: a process without threads has {none:?}, and one after {half} has {after_half:?}"
@@ -1578,22 +1641,97 @@ fn nothing_is_left_of_threads(half: u32, all: u32) {
             parents.into_iter().for_each(Parent::ends);
             stop(machine);
         }
+    }
+}
+
+/// A container ends beside another one that goes on, and the kernel has exactly as much in use as before it came.
+///
+/// Container B is `thread_ends sleeps`: a futex sleeper, a reader of the input, and process 1 that waits for both. Nobody computes and
+/// nobody waits for a time, so B does nothing until its input ends, and whatever has changed is A's. A program that waits for a time
+/// won't do: the kernel is idle meanwhile, then that one goes on, and gives back memory of its own.
+///
+/// Container A is the same program or `waits`, and it ends by itself or is killed. Both have their threads at the same addresses as B, and
+/// each wakes somebody at the address where B's sleeper is, `waits` although nobody of its own is there. So B says at its end that each
+/// of its threads has heard one wake, and that it was the right one.
+#[test]
+fn another_container_ends_and_leaves_nothing() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            let machine = machine(cpus, 64 << 20);
+            let (mut b, mut says) = waits_for_its_input(&machine, "sleeps");
+            let before = in_use(&machine);
+            for (how, is_killed) in [
+                ("waits", false),
+                ("sleeps", false),
+                ("waits", true),
+                ("sleeps", true),
+            ] {
+                let (a, input) = reads_much(&machine, how);
+                let want = if is_killed {
+                    a.kill().expect("the kernel answers");
+                    How::Killed
+                } else {
+                    drop(input);
+                    How::Exited
+                };
+                assert_eq!(a.wait().expect("it runs").how, want);
+                assert_eq!(
+                    in_use(&machine),
+                    before,
+                    "what is in use after a container beside another one, and before it, on {cpus} CPUs ({how}, killed: {is_killed})"
+                );
+            }
+            drop(b.take_stdin());
+            let mut said = String::new();
+            says.read_line(&mut said).expect("a pipe");
+            assert_eq!(
+                said, "threads that heard their wake: 3\n",
+                "container B, on {cpus} CPUs"
+            );
+            let end = b.wait().expect("it runs");
+            assert_eq!((end.how, end.code), (How::Exited, 7));
+            stop(machine);
+        }
     })
 }
-/// Ten thousand threads that end in each way leave nothing behind: `docs/design/SLICE4.md`, section 7. A pull request takes this
-/// much, and the whole one runs each night.
-#[test]
-fn nothing_is_left_after_two_thousand_threads() {
-    nothing_is_left_of_threads(1_000, 2_000)
+/// `thread_ends` in this way. It ends when its input does.
+fn until_its_input_ends(how: &'static str) -> LaunchSpec {
+    let case = Case {
+        args: Box::leak(Box::new([how, "0"])),
+        brings: &["thread_ends"],
+        ..Case::plain("thread_ends")
+    };
+    LaunchSpec {
+        stdin: Stdin::Piped,
+        ..launch_case(&case)
+    }
 }
-/// The whole one.
-#[test]
-#[ignore = "it takes long, so it runs each night"]
-fn nothing_is_left_after_ten_thousand_threads() {
-    nothing_is_left_of_threads(5_000, 10_000)
+/// The same as container A, once all of its threads are there. That shows at its input: nobody reads before all are there, and this is far
+/// more than there is room for on the way.
+///
+/// It has no pipe for its output. The host closes such a pipe on a thread of its own, and hears of the end before that. So the kernel
+/// could still have a stream of a program that is over, and whoever counts then would find that.
+fn reads_much(machine: &Machine, how: &'static str) -> (Running, PipeWriter) {
+    let mut a = machine.run(until_its_input_ends(how)).expect("a launch");
+    let mut input = a.take_stdin().expect("a pipe");
+    input.write_all(&[0; 256 << 10]).expect("it reads");
+    (a, input)
 }
-/// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it belongs to
-/// [`THREADS_END`].
+/// The same as container B, once it has said that all of its threads are there.
+fn waits_for_its_input(machine: &Machine, how: &'static str) -> (Running, BufReader<PipeReader>) {
+    let launch = LaunchSpec {
+        stdout: Stdio::Piped,
+        ..until_its_input_ends(how)
+    };
+    let mut running = machine.run(launch).expect("a launch");
+    let mut says = BufReader::new(running.take_stdout().expect("a pipe"));
+    let mut said = String::new();
+    says.read_line(&mut said).expect("a pipe");
+    assert!(said.starts_with("all are there: "), "{said:?}");
+    (running, says)
+}
+/// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it gets tests
+/// of its own in [`threads_leave_nothing`].
 #[test]
 fn threads_that_wait_for_a_piece() {
     /// Four children with five threads each, or 20 threads in one process.
@@ -1614,7 +1752,7 @@ fn threads_that_wait_for_a_piece() {
         }
         assert!(
             run.is_empty(),
-            "move these to THREADS_END:\n{}",
+            "give these tests of their own in threads_leave_nothing:\n{}",
             run.join("\n")
         )
     })
@@ -1968,6 +2106,66 @@ fn a_fork_costs_exactly_this() {
                     }
                 });
                 rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
+                rounds.on(cpus, &name, TURNS)
+            }
+        }
+    })
+}
+/// A hundred threads that all start a program at the same moment, each in a child that has its parent's memory for so long. Nothing is
+/// left of any of them once they have ended, or the machine doesn't stop, and nobody has asked for anything that isn't there.
+#[test]
+fn nothing_is_left_of_a_hundred_who_start_programs() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            let machine = machine(cpus, 64 << 20);
+            let (_, case, linux) = early("spawns");
+            does_as(&linux, &machine, case, &[], || ());
+            let unknown = stop(machine).kernel[Count::UnknownCall as usize];
+            assert_eq!(unknown, 0, "calls that nobody has written")
+        }
+    })
+}
+/// What a child costs that its parent lends its memory to, with the child's whole life. As above, no number comes from a run.
+///
+/// Nothing here depends on how much memory the parent has: that is what `vfork` is for.
+#[test]
+fn a_vfork_costs_exactly_this() {
+    let cost = |records: i64| {
+        [
+            // `clone` and `wait4`, and the child's `exit_group`.
+            (Count::Call, 3),
+            // Both are in one memory, and all that they touch is there. So nobody takes a page, changes an entry or copies anything.
+            (Count::Fault, 0),
+            (Count::Flush, 0),
+            (Count::PageCopied, 0),
+            (Count::ListCopied, 0),
+            (Count::FrameOut, 0),
+            (Count::FrameBack, 0),
+            // The child is a thread of the kernel's like any other.
+            (Count::StackOut, 1),
+            (Count::StackBack, 1),
+            // How the child ended, and the record that says what it is to be.
+            (Count::Copy, 1 + records),
+        ]
+    };
+    // The parent sleeps until its child has given the memory back. On one CPU the child has ended by the time the parent goes on.
+    // On two, the parent may be there before the child has ended, and sleeps for that too.
+    const TURNS: Turns = Turns {
+        alone: 2,
+        most: 3,
+        once: 0,
+    };
+    alone(move || {
+        for cpus in [1, 2] {
+            for (what, records) in [("vfork", 0), ("clone3", 1)] {
+                let name = format!("{what} on {cpus} CPUs");
+                let rounds = Rounds::of(cpus, what, &[], rounds::OF_A_VFORK, |_| Shared {
+                    // Both are in one memory, so no page has two owners.
+                    copied: [0, 0],
+                    rights_back: 0,
+                    both_write: 0,
+                });
+                rounds.each_cost(&name, &cost(records));
                 rounds.on(cpus, &name, TURNS)
             }
         }
