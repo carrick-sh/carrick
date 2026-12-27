@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AnybodysThreadHasAClock => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
     /// The number of a process's second thread stands for the process, whoever asks for its clock.
     AnyThreadIsItsProcess => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
+    /// A second thread asks how fine the clock of its own process is, and says 0 for that one. It hears that there is no such clock.
+    NobodysNumberIsMine => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
     /// A second thread asks by its own number how fine its process's clock is. It gets an answer, and Linux knows no such process.
     ItsOwnNumberIsAlwaysItsProcess => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
     /// A process without children waits for one, for ever.

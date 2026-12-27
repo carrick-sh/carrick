@@ -169,6 +169,8 @@ extern "C" fn another_thread(me: u64) {
         b"  the first one's number, as a thread ",
         clock(me, A_THREADS | ALL),
     );
+    say_both(b"  0, as a process ", clock(0, ALL));
+    say_both(b"  0, as a thread ", clock(0, A_THREADS | ALL));
     NUMBER.store(its, SeqCst);
     until(|| GOES_ON.load(SeqCst) != 0)
 }

@@ -246,7 +246,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children answer ENOSYS, and are counted. For what is always 0 see "Different for now".
 
-- **`clock_gettime`:** Every clock but that of a process that has ended and that nobody has waited for: ENOSYS, and counted. Those that say how long somebody has worked go by its number: any other process of the container, and any thread of the own process. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
+- **`clock_gettime`:** Every clock but that of a process that has ended and that nobody has waited for: ENOSYS, and counted. Those that say how long somebody has worked go by its number: any other process of the container, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
@@ -854,6 +854,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **What `getrusage` says of faults, of memory and of files.**
   It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.
+
+- **The clock of a first thread that has left with `pthread_exit`.**
+  The others of its process may still ask for it by its number, because that number stays taken. Linux goes on to show the time that it had at the end, and here it's EINVAL (#5353).
 
 - **What `sysinfo` says when several containers share a machine.**
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.

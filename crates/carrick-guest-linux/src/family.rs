@@ -1357,7 +1357,7 @@ impl<S: Sys> Member<S> {
     /// one that has ended until somebody has waited for it, and any thread of this process. `caller` is the thread that asks.
     ///
     /// A process has the number of its first thread, and those of the others don't stand for it. But a thread that wants to know what its own
-    /// process's clock shows may call that by its own number, and not if it only asks how fine that is (Linux 6.12, x86-64).
+    /// process's clock shows may call that by its own number, and not if it only asks how fine that is *(record: `cpuclocks`)*.
     pub(crate) fn who_works(
         &self,
         at: &mut At<'_, Top>,
@@ -1366,6 +1366,8 @@ impl<S: Sys> Member<S> {
     ) -> Option<Works<S>> {
         (self.family.known).with(at, |known, at| {
             let (Worker::Process(who) | Worker::Thread(who)) = whose;
+            // 0 is nobody's number. It stands for whoever asks, and there any thread may mean its process.
+            let is_named = who.is_some() || wrong!(NobodysNumberIsMine);
             let who = who.unwrap_or(caller);
             let found = known.find(who)?;
             let is_mine = found.process == self.pid;
@@ -1378,7 +1380,8 @@ impl<S: Sys> Member<S> {
                 (Worker::Process(_), person) => {
                     let shows = asks == Asks::WhatItShows || wrong!(ItsOwnNumberIsAlwaysItsProcess);
                     let is_itself = who == caller && shows;
-                    let may = found.is_first() || is_itself || wrong!(AnyThreadIsItsProcess);
+                    let may =
+                        found.is_first() || is_itself || !is_named || wrong!(AnyThreadIsItsProcess);
                     match person {
                         Person::Lives { process, .. } if may => process.clone().map(Works::Process),
                         Person::Left { .. } => Some(Works::HasEnded),
