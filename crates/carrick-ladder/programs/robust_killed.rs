@@ -4,10 +4,12 @@
 //! 1,000 threads are killed with `SIGKILL` while each holds a robust mutex (`set_robust_list(2)`)
 //! in memory shared with another process (the survivor). Each wave forks a child process that
 //! starts 10 threads (itself plus 9 siblings); every thread locks its own mutex, registers its
-//! robust list, increments a shared counter (waking the survivor when all 10 are ready), and blocks
-//! in `futex(WAIT)`. Only once all 10 hold their mutexes does the survivor send `SIGKILL` to the
-//! child, reap it, verify every mutex word is marked `FUTEX_OWNER_DIED` with no owning TID, take
-//! ownership (recovering as `EOWNERDEAD`), and unlock it.
+//! robust list, increments a shared counter (waking the survivor when all 10 are ready), and enters
+//! a `futex(WAIT)` loop. Once all 10 hold their mutexes and have registered their lists (the last
+//! ones may still be on their way to `futex(WAIT)`), the survivor sends `SIGKILL` to the child,
+//! reaps it, verifies every mutex word is marked `FUTEX_OWNER_DIED` with no owning TID, takes
+//! ownership (recovering as `EOWNERDEAD`), and unlocks it. Nobody waits for any of these mutexes,
+//! so this program checks the mark and not the wake (`robust_ends` checks the wake).
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -19,6 +21,7 @@ use shared_signals::*;
 const WAVES: usize = 100;
 const PER_WAVE: usize = 10;
 const TOTAL: usize = WAVES * PER_WAVE;
+const STACK_LEN: usize = 4 * PAGE;
 
 const FUTEX_OWNER_DIED: u32 = 1 << 30;
 const TID: u32 = (1 << 30) - 1;
@@ -27,6 +30,7 @@ const WAIT: u64 = 0;
 const WAKE: u64 = 1;
 const EINTR: i64 = -4;
 const EAGAIN: i64 = -11;
+const PRIVATE_ANONYMOUS: u64 = 0x22;
 const SHARED_ANONYMOUS: u64 = 0x21;
 const READ_WRITE: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -56,32 +60,66 @@ fn both() -> &'static Both {
     unsafe { &*(BOTH.load(SeqCst) as *const Both) }
 }
 
+fn fail_wave(b: &Both, err: i64) -> ! {
+    b.failed.store(err, SeqCst);
+    b.ready.fetch_or(FAILED, SeqCst);
+    let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
+    exit(1)
+}
+
+extern "C" fn thread_entry(what: *const [u64; 2]) {
+    // SAFETY: `spawn_thread` writes `[hold_mutex as u64, idx]` at `what` before cloning.
+    let (func, arg) = unsafe {
+        let [func, arg] = *what;
+        (core::mem::transmute::<u64, extern "C" fn(u64)>(func), arg)
+    };
+    func(arg);
+    call(EXIT, []);
+}
+
+fn spawn_thread(b: &Both, stacks: u64, slot: usize, idx: u64) {
+    let top = stacks + ((slot + 1) * STACK_LEN) as u64 - 32;
+    let frame = [
+        thread_entry as *const () as u64,
+        top + 16,
+        hold_mutex as *const () as u64,
+        idx,
+    ];
+    // SAFETY: this wave's child has exclusive use of its stack slot before `new_thread`.
+    unsafe { (top as *mut [u64; 4]).write(frame) };
+    // SAFETY: `top` points to a 16-byte-aligned stack frame matching `new_thread`.
+    let r = unsafe { new_thread(A_THREAD, top, 0, 0, 0) };
+    if r < 0 {
+        fail_wave(b, r);
+    }
+}
+
 extern "C" fn hold_mutex(idx: u64) {
     let b = both();
     let slot = &b.held[idx as usize];
     let head = &raw const slot.first as u64;
-    let me = must(call(GETTID, [])) as u32;
+    let tid = call(GETTID, []);
+    if tid < 0 {
+        fail_wave(b, tid);
+    }
     slot.offset.store(size_of::<u64>() as i64, SeqCst);
     slot.next.store(head, SeqCst);
     slot.first.store(&raw const slot.next as u64, SeqCst);
-    slot.word.store(me, SeqCst);
+    slot.word.store(tid as u32, SeqCst);
     let r = call(SET_ROBUST_LIST, [head, 3 * size_of::<u64>() as u64]);
     if r < 0 {
-        b.failed.store(r, SeqCst);
-        b.ready.fetch_or(FAILED, SeqCst);
-        let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
-        exit(2)
+        fail_wave(b, r);
     }
     if b.ready.fetch_add(1, SeqCst) + 1 == PER_WAVE as u32 {
-        must(call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]));
+        let r = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
+        if r < 0 {
+            fail_wave(b, r);
+        }
     }
     loop {
         let r = call(FUTEX, [b.go.as_ptr() as u64, WAIT, 0]);
         if r != 0 && r != EAGAIN && r != EINTR {
-            b.failed.store(r, SeqCst);
-            b.ready.fetch_or(FAILED, SeqCst);
-            let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
-            exit(2)
+            fail_wave(b, r);
         }
     }
 }
@@ -91,6 +129,11 @@ fn main(_: Start) {
     let at = must(call(
         MMAP,
         [0, len, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0],
+    ));
+    let stacks_len = ((PER_WAVE - 1) * STACK_LEN) as u64;
+    let stacks = must(call(
+        MMAP,
+        [0, stacks_len, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0],
     ));
     BOTH.store(at, SeqCst);
     let b = both();
@@ -106,10 +149,9 @@ fn main(_: Start) {
         let child = fork();
         if child == 0 {
             for t in 1..PER_WAVE {
-                Thread::new(hold_mutex, (base + t) as u64);
+                spawn_thread(b, stacks, t - 1, (base + t) as u64);
             }
             hold_mutex(base as u64);
-            exit(99)
         }
         loop {
             let cur = b.ready.load(SeqCst);
