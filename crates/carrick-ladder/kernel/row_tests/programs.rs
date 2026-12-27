@@ -27,6 +27,7 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "the_first_to_end_a_process_wins" => row.the_first_to_end_a_process_wins(),
         "an_alert_reaches_a_program" => row.an_alert_reaches_a_program(),
         "a_call_sets_a_time" => row.a_call_sets_a_time(),
+        "a_pocket_of_a_cpu_that_computes" => row.a_pocket_of_a_cpu_that_computes(),
         _ => return false,
     }
     true
@@ -286,6 +287,95 @@ impl Row<'_, '_, '_> {
             assert_eq!(self.end_of(&process), KILLED, "how a killed program ended");
             round_done();
         }
+    }
+    /// One CPU computes in user mode (`toy_spins`) while holding pages in its pocket; the other
+    /// CPU drains every free frame, proving the computing CPU answers `Arch::wake` and empties its
+    /// pocket, every handed-out frame reads all zeros, and no frame is refused while one rests in
+    /// a pocket.
+    fn a_pocket_of_a_cpu_that_computes(&mut self) {
+        const MOST: usize = 40_000;
+        struct Taken(core::cell::UnsafeCell<[Option<carrick_mem::Counted<Machine>>; MOST]>);
+        // SAFETY: only the first thread uses it.
+        unsafe impl Sync for Taken {}
+        static TAKEN: Taken = Taken(core::cell::UnsafeCell::new([const { None }; MOST]));
+        struct Seen(core::cell::UnsafeCell<[u8; 4096]>);
+        // SAFETY: only the first thread uses it.
+        unsafe impl Sync for Seen {}
+        static PAGE_SEEN: Seen = Seen(core::cell::UnsafeCell::new([1; 4096]));
+
+        let frames = &<Machine as carrick_mem::Sys>::memory().frames;
+        let (mut met, mut most) = (0u64, 0u64);
+        for n in 0..rounds() {
+            // The other CPU sleeps, so its pocket is empty: what is neither free nor counted as
+            // out is the kernel's own.
+            let other = 1 - Cpu::cpu().id.0;
+            spin_until(|| last_event(other) == Event::Idle as u32);
+            let out = super::left(
+                carrick_wire::Count::FrameOut,
+                carrick_wire::Count::FrameBack,
+            );
+            let own = frames.all().0 as u64 - out - frames.free(&mut self.at.lend()).0 as u64;
+            if n < 2 {
+                shared().out[4 + n as usize].store(own, Relaxed)
+            }
+            if n == 100 {
+                shared().out[6].store(own, Relaxed)
+            }
+            if n == 101 {
+                shared().out[7].store(
+                    super::left(
+                        carrick_wire::Count::PieceOut,
+                        carrick_wire::Count::PieceBack,
+                    ),
+                    Relaxed,
+                )
+            }
+            let computes = self.toy(toy!("toy_spins"));
+            self.has_loaded(&computes);
+            the_other_cpu_computes();
+            let out = super::left(
+                carrick_wire::Count::FrameOut,
+                carrick_wire::Count::FrameBack,
+            );
+            let seen = frames.free(&mut self.at.lend()).0 as u64;
+            let there = frames.all().0 as u64 - out - own;
+            let rests = there.saturating_sub(seen);
+            met += u64::from(rests > 0);
+            most = most.max(rests);
+            // SAFETY: only the first thread uses `TAKEN` and `PAGE_SEEN`.
+            let taken = unsafe { &mut *TAKEN.0.get() };
+            // SAFETY: as above.
+            let first = unsafe { &mut *PAGE_SEEN.0.get() };
+            let mut many = 0;
+            while let Ok(frame) = frames.take(self.at) {
+                first.fill(1);
+                frame.bytes().copy_to(first);
+                assert!(first.iter().all(|byte| *byte == 0), "old bytes");
+                first.fill(0xA5);
+                frame.bytes().copy_from(first); // so that all of them are used next time
+                taken[many] = Some(frame);
+                many += 1;
+            }
+            let after = super::left(
+                carrick_wire::Count::FrameOut,
+                carrick_wire::Count::FrameBack,
+            );
+            shared().out[3].store(own, Relaxed);
+            assert_eq!(
+                after,
+                frames.all().0 as u64 - own,
+                "refused while pages lay in a pocket"
+            );
+            assert!(many as u64 >= there, "fewer than there were");
+            for one in &mut taken[..many] {
+                *one = None
+            }
+            self.kill_it_computes(&computes, n);
+            round_done();
+        }
+        shared().out[1].store(met, Relaxed);
+        shared().out[2].store(most, Relaxed);
+        assert!(met > 0, "no pocket had anything");
     }
 }
 

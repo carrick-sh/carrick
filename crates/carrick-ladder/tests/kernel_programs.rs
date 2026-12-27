@@ -71,3 +71,11 @@ fn an_alert_reaches_a_program() {
 fn a_call_sets_a_time() {
     passes("a_call_sets_a_time", 20);
 }
+#[test]
+fn a_pocket_of_a_cpu_that_computes() {
+    let end = passes("a_pocket_of_a_cpu_that_computes", 200);
+    println!(
+        "a pocket held pages {} times, at most {} pages",
+        end.out[1], end.out[2]
+    );
+}

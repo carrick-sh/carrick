@@ -1131,6 +1131,10 @@ carrick_wire::mistakes! {
         "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
             says "PAGE: a CPU sleeps with pages in its pocket",
         "carrick-kernel model::memory::one::a_pocket_holder_empties_before_sleep"
+            says "PAGE: a CPU sleeps with pages in its pocket",
+        "carrick-ladder a_pocket_of_a_cpu_that_computes"
+            says "PAGE: a CPU sleeps with pages in its pocket",
+        "carrick-ladder nothing_is_left_after_a_program"
             says "PAGE: a CPU sleeps with pages in its pocket"];
     /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
     RefillWhileLineWaits => [
@@ -1178,10 +1182,14 @@ carrick_wire::mistakes! {
         "carrick-kernel model::memory::many::two_in_line_for_one_page"
             says "PAGE: a pocket appeared while looking for unused pages",
         "carrick-kernel model::memory::one::two_in_line_for_one_page"
+            says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-ladder a_pocket_of_a_cpu_that_computes"
             says "PAGE: a pocket appeared while looking for unused pages"];
     /// `Pocket::fill` marks reused frames as untouched, skipping the poison check and zeroing.
     PocketForgetsUsed => [
         "carrick-ladder pocket_used_pages_are_zeroed"
+            says "PAGE: a pocket page called untouched is not zero",
+        "carrick-ladder a_pocket_of_a_cpu_that_computes"
             says "PAGE: a pocket page called untouched is not zero"];
     /// `take_from_pocket` skips the test-build zero check on a pocket page called untouched.
     PocketSkipsZeroCheck => [

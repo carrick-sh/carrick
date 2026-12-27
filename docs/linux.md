@@ -240,7 +240,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
 
-- **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
+- **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. Pages resting in other CPUs' per-CPU pockets (up to 32 per CPU) count as used until those pockets are emptied. The rest is 0: see "Different for now".
 
 - **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
