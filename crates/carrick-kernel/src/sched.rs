@@ -166,6 +166,10 @@ impl<S: Sys> ThisCpu<S> {
         Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
+    ///
+    /// Each call of a program comes past it several times. Left to itself, the compiler makes a function of it once there are enough places, and
+    /// `calls` takes 3% longer (#5286).
+    #[inline(always)]
     pub(crate) fn mine() -> &'static ThisCpu<S> {
         let this = NonNull::new(S::A::cpu().kernel().cast::<ThisCpu<S>>());
         // SAFETY: `install` put it there, and it stays.
@@ -271,6 +275,7 @@ impl<S: Sys> ThisCpu<S> {
     /// It hasn't slept after its wake. If its CPU still owes that one, it pays now.
     fn goes_on(&self) {
         self.woke.set(Woke::AndGoesOn);
+        self.has_woken.set(false); // its later calls have nothing to see to
         if self.owes.get() {
             self.came.set(true)
         }
@@ -2136,12 +2141,13 @@ impl<A: Arch> Desk<A> {
     /// Is the wake that this CPU is about to make one of its program's own? These aren't:
     ///
     /// - a wake by a thread on its way out, which may still have much to do (it's in no call any more),
-    /// - a wake by a call that has slept.
+    /// - a wake by a call that has slept,
+    /// - what the host, the clock or another CPU wants of this one, though a program's call may be in the middle of something here. Then
+    ///   something has [come](ThisCpu::came), and the CPU looks for another thread anyway.
     ///
-    /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then, and if the CPU doesn't have to look for another
-    /// thread anyway. It has to when the host, the clock or another CPU wants something of it, so what comes of that is never put off.
+    /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then.
     fn own_wake(&self) -> Option<OwnWake> {
-        if !self.cpu.calls.get() {
+        if !self.cpu.calls.get() || self.cpu.came.get() {
             return None;
         }
         // SAFETY: the thread runs here, so it is there.
@@ -2163,7 +2169,7 @@ impl<A: Arch> Desk<A> {
         Some(OwnWake {
             on: self.cpu.id(),
             at,
-            may_be_owed: has_shown && !self.cpu.came.get() && !wrong!(EachWakeCrosses),
+            may_be_owed: has_shown && !wrong!(EachWakeCrosses),
         })
     }
     /// The thread sleeps now, or has tried to. What does that say of the last one that it has woken?
