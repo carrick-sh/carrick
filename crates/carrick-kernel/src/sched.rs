@@ -295,6 +295,12 @@ impl<A: Arch> Sys for Real<A> {
     fn zero_object_at(addr: usize) {
         A::zero_object_at(addr)
     }
+    fn after_clear_tid() {
+        A::after_clear_tid()
+    }
+    fn told_in_one_hold(count: usize) {
+        A::told_in_one_hold(count)
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,

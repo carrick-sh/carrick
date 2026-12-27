@@ -105,8 +105,10 @@ impl Host {
     pub const AFTER_COPY: u64 = Host::ACTIVATES + MAX_CPUS as u64;
     /// Where a CPU is between chunks of copying an address space while `layout.is_forking` is true.
     pub const IN_FORK: u64 = Host::AFTER_COPY + 1;
+    /// Where a leaving thread is inside `clear_tid`, right after waking a joiner and before exiting.
+    pub const AFTER_CLEAR_TID: u64 = Host::IN_FORK + 1;
     /// The same for a CPU that has just refused a number of the program's to its kernel, and this for each CPU.
-    pub(super) const REFUSES: u64 = Host::IN_FORK + 1;
+    pub(super) const REFUSES: u64 = Host::AFTER_CLEAR_TID + 1;
     /// From here on the places are a test's own, for [`stops_at`].
     pub const A_TESTS_OWN: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
@@ -384,6 +386,10 @@ impl Host {
     /// Pool addresses of anonymous shared `MemObject`s allocated since boot, in order.
     pub fn zero_objects(&self) -> Vec<usize> {
         self.machine.power().zero_objects.clone()
+    }
+    /// Number of threads told in each non-empty `Members::tells_more` hold since boot.
+    pub fn told_in_holds(&self) -> Vec<usize> {
+        self.machine.power().told_in_holds.clone()
     }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {

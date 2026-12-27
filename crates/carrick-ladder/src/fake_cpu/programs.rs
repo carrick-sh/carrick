@@ -156,7 +156,8 @@ pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
     }
 }
 std::thread_local! {
-    /// Tracks consecutive faults at the same `pc` on this CPU so a skipped TLB flush stops fast.
+    /// Tracks consecutive faults at the same `pc` on this guest thread (each kernel stack has its
+    /// own host thread) so a skipped TLB flush stops fast.
     static SAME_FAULT: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
 }
 /// One step. `Err` if it needs the kernel. After a fault, `pc` is still at the step.

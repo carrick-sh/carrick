@@ -303,15 +303,10 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
         return;
     }
     wake_one(me, leaves, place);
+    S::after_clear_tid();
     #[cfg(carrick_planted)]
     if wrong!(AThreadTouchesItsStackAfterClearing) {
-        while leaves.user_u32(place, UserOp::Load).is_ok() {
-            leaves.pauses();
-        }
-        carrick_wire::check(
-            false,
-            "the leaving thread touched its stack after clearing the word",
-        );
+        let _ignored = clears(leaves, place).is_ok();
     }
 }
 

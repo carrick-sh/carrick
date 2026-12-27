@@ -138,6 +138,8 @@ struct Power {
     inbox: host::Inbox,
     /// Pool addresses of anonymous shared `MemObject`s created so far, for reuse assertions.
     zero_objects: Vec<usize>,
+    /// Number of threads told in each non-empty `Members::tells_more` hold so far.
+    told_in_holds: Vec<usize>,
 }
 impl Power {
     fn has_halted(&self, one: &One) -> bool {
@@ -219,6 +221,7 @@ impl Machine {
                 halted: Vec::new(),
                 inbox: host::Inbox::default(),
                 zero_objects: Vec::new(),
+                told_in_holds: Vec::new(),
             }),
             over: Condvar::new(),
             threads: threads::Threads::new(setup.cpus),
@@ -1043,5 +1046,11 @@ unsafe impl Arch for FakeCpu {
     }
     fn zero_object_at(addr: usize) {
         machine().power().zero_objects.push(addr)
+    }
+    fn after_clear_tid() {
+        machine().stop_if_held(Host::AFTER_CLEAR_TID, 1)
+    }
+    fn told_in_one_hold(count: usize) {
+        machine().power().told_in_holds.push(count)
     }
 }

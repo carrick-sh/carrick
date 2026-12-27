@@ -74,14 +74,15 @@ fn a_sleep_with_a_time_doesnt_begin_again() {
     })
 }
 
-/// Row 14 of `SLICE4.md` section 5: a futex word lives on a private page that `fork` marked
-/// copy-on-write. Thread 2 loads the page into its CPU's TLB, thread 1 stores a new value (COW copy
-/// plus TLB flush) and wakes, and only then does thread 2 enter `futex(WAIT, 0)`. It must read the
-/// new page (`EAGAIN`) rather than sleep on the stale read-only translation.
+/// Row 14 of `SLICE4.md` section 5: a futex word lives on a private page of its own that `fork`
+/// marked copy-on-write (separate from the thread-id word so `clone` does not copy it first).
+/// Thread 2 loads the page into its CPU's TLB, thread 1 stores a new value (COW copy plus TLB
+/// flush) and wakes, and only then does thread 2 enter `futex(WAIT, 0)`. It must read the new page
+/// (`EAGAIN`) rather than sleep on the stale read-only translation.
 #[test]
 fn a_futex_in_a_page_that_a_fork_copies() {
     use super::threads::PRIVATELY;
-    const WORD: u32 = (OWN + 0x400) as u32;
+    const WORD: u32 = 0x3120_0000;
     let mut all = Family::new();
 
     let keeper = all.here();
@@ -102,6 +103,7 @@ fn a_futex_in_a_page_that_a_fork_copies() {
     all.leaves();
 
     let begins = all.here();
+    all.maps([WORD, PAGE as u32], 3, 0, true);
     all.0.push(Step::Store(WORD.into(), 0));
     all.pipes(OWN, 0, [3, 4]);
     all.forks(keeper, 2);
@@ -130,12 +132,74 @@ fn a_futex_in_a_page_that_a_fork_copies() {
     })
 }
 
+/// Row 14 of `SLICE4.md` section 5 (the other order): thread 2 already sleeps in `futex(WAIT, 0)`
+/// on a private page of its own marked copy-on-write by `fork`. Thread 1 stores `1` (copy plus TLB
+/// flush) and calls `futex(WAKE, 1)`, which must wake thread 2 and return 1.
+#[test]
+fn a_futex_copy_wakes_a_sleeper() {
+    use super::threads::PRIVATELY;
+    const WORD: u32 = 0x3130_0000;
+    let mut all = Family::new();
+
+    let keeper = all.here();
+    all.moves(READ, [3, 1], FAR, bytes(1));
+    all.ends();
+
+    let waiter = all.here();
+    all.asks(
+        [
+            FUTEX,
+            with_a_third(WORD, 0),
+            with_a_fourth(WAIT | PRIVATELY, 0),
+        ],
+        ().into(),
+    );
+    all.finds_at(WORD.into(), 1);
+    all.leaves();
+
+    let begins = all.here();
+    all.maps([WORD, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(WORD.into(), 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(keeper, 2);
+    all.adds(waiter, 3, super::threads::NUMBER);
+    all.comes_to(FIRST);
+    all.0.push(Step::Store(WORD.into(), 1));
+    all.asks(
+        [
+            FUTEX,
+            with_a_third(WORD, 1),
+            with_a_fourth(WAKE | PRIVATELY, 0),
+        ],
+        FutexFound(1).into(),
+    );
+    all.0.push(Step::Call([
+        FUTEX,
+        with_a_third(super::threads::NUMBER, 3),
+        with_a_fourth(WAIT, 0),
+    ]));
+    all.finds_at(super::threads::NUMBER.into(), 0);
+    all.moves(WRITE, [4, 1], WORD.into(), bytes(1));
+    all.waits_for_a_good_one(2);
+    all.ends();
+
+    alone("futexes::a_futex_copy_wakes_a_sleeper", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        stop(one.host)
+    })
+}
+
 /// Row 17 of `SLICE4.md` section 5: a waiter sleeps on a shared anonymous futex while its own
 /// sibling and the parent both unmap the mapping, so the old `MemObject` is freed and its pool slot
-/// is reused by a new shared anonymous mapping. Waking the new object must wake 0 waiters.
+/// is reused by a new shared anonymous mapping. Waking the new object must wake 0 waiters, and the
+/// parent asserts the child was killed by signal 9 (still sleeping in `futex(WAIT, 0)`).
 #[test]
 fn a_shared_futex_keeps_its_object() {
     const MUNMAP: u64 = 11;
+    const STATUS: u64 = OWN + 0x300;
     let mut all = Family::new();
 
     let unmapper = all.here();
@@ -149,6 +213,7 @@ fn a_shared_futex_keeps_its_object() {
     all.leaves();
 
     let begins = all.here();
+    all.0.push(Step::Store(STATUS, 0));
     all.shares_a_number();
     all.0.push(Step::Store(NUMBER.into(), 0));
     all.forks(child, 2);
@@ -169,7 +234,8 @@ fn a_shared_futex_keeps_its_object() {
     );
     all.asks([MUNMAP, NUMBER.into(), PAGE as u64], ().into());
     all.asks([KILL, 2, 9], ().into());
-    all.0.push(Step::Call([WAIT4, 2, 0]));
+    all.0.push(Step::Call([WAIT4, 2, STATUS]));
+    all.finds_at(STATUS, 9);
     all.ends();
 
     alone("futexes::a_shared_futex_keeps_its_object", || {

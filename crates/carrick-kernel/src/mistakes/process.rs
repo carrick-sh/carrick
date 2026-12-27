@@ -214,8 +214,11 @@ carrick_wire::mistakes! {
         "carrick-kernel model::threads::one::alone_beside_an_end"
             says "a thread sleeps for ever"];
     /// Somebody tells all others at once that they have to go, however many they are, and every CPU waits for the lock meanwhile.
-    AllHearInOneHold => ["carrick-ladder execs::the_holds_of_an_exec_are_short"
-        says "LOCK: too many steps in one hold"];
+    AllHearInOneHold => [
+        "carrick-ladder execs::the_holds_of_an_exec_are_short"
+            says "LOCK: too many steps in one hold",
+        "carrick-ladder threads::each_one_is_told"
+            says "expected more than one portion hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];

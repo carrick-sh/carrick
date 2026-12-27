@@ -1942,9 +1942,11 @@ fn sigcont_comes_back_with_65_threads() {
 /// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
 /// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
 /// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads.
 #[test]
 fn each_one_is_told() {
     const WORKERS: u32 = 33;
+    const AT_MOST: usize = 16;
     let mut all = Family::new();
     let worker = all.here();
     all.does(futex(WORD, WAIT | PRIVATELY, 0));
@@ -1978,17 +1980,28 @@ fn each_one_is_told() {
         let mut one = OneByOne::on(host);
         let (end, gaps) = one.goes_through(&all, begins, &[]);
         assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        let holds = one.host.told_in_holds();
+        assert!(
+            holds.len() >= 2,
+            "expected more than one portion hold: {holds:?}"
+        );
+        assert!(
+            holds.iter().all(|&n| n <= AT_MOST),
+            "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
         stop(one.host)
     })
 }
 
 /// Row 11 of `SLICE4.md` section 5: a leaving thread's user stack (holding its clear-tid word) is
-/// unmapped by the joiner right after `clear_tid` wakes it, while the leaving thread is still inside
-/// `clear_tid` with the old translation cached on its CPU.
+/// unmapped and replaced with a new page holding a sentinel while the leaving thread is still
+/// inside `clear_tid` right after waking the joiner (`Host::AFTER_CLEAR_TID`). After the leaving
+/// thread finishes, the sentinel must still be intact.
 #[test]
 fn a_stack_goes_at_once() {
     const STACK: u32 = 0x3100_0000;
     const MUNMAP: u64 = 11;
+    const SENTINEL: u64 = 0x1234_5678;
     let mut all = Family::new();
 
     let child = all.here();
@@ -2014,7 +2027,10 @@ fn a_stack_goes_at_once() {
     all.comes_to(FIRST);
     all.does(futex(STACK, WAIT, 2));
     all.asks([MUNMAP, STACK.into(), PAGE as u64], ().into());
+    all.asks([MMAP, with_a_third(STACK, 3), mmap_flags], here);
+    all.0.push(Step::Store(STACK.into(), SENTINEL));
     all.comes_to(THIRD);
+    all.finds_at(STACK.into(), SENTINEL);
     all.ends();
 
     alone("threads::a_stack_goes_at_once", || {
@@ -2039,25 +2055,30 @@ fn a_stack_goes_at_once() {
         // Let thread 1 enter futex(STACK, WAIT, 2) and sleep.
         one.host.let_go(FIRST);
         one.slow.serve(&mut one.host, |_, _| ());
-        // Hold Host::LEAVES so thread 2 is still leaving (has not retired its CPU yet) when thread 1
-        // unmaps STACK and hits THIRD.
-        one.host.hold(Host::LEAVES);
+        // Hold Host::AFTER_CLEAR_TID so thread 2 stops inside clear_tid right after wake_one, while
+        // thread 1 unmaps STACK, maps a new page with SENTINEL, and reaches THIRD.
+        one.host.hold(Host::AFTER_CLEAR_TID);
         one.host.let_go(SECOND);
         one.slow.serve(&mut one.host, |_, _| ());
         let held = one.host.held();
         assert!(
             held.iter().any(|&(_, at)| at == THIRD),
-            "thread 1 did not unmap STACK and reach THIRD: {held:x?}"
+            "thread 1 did not replace STACK and reach THIRD: {held:x?}"
         );
         assert!(
-            held.iter().any(|&(_, at)| at == Host::LEAVES),
-            "thread 2 had already left before thread 1 unmapped STACK: {held:x?}"
+            held.iter().any(|&(_, at)| at == Host::AFTER_CLEAR_TID),
+            "thread 2 was not still inside clear_tid after waking thread 1: {held:x?}"
         );
-        one.host.let_go(Host::LEAVES);
+        one.host.let_go(Host::AFTER_CLEAR_TID);
+        one.slow.serve(&mut one.host, |_, _| ());
         one.host.let_go(THIRD);
         one.slow.serve(&mut one.host, |_, _| ());
         let &(whose, news) = one.slow.news.last().expect("the launch");
-        assert_eq!((whose, news), (one.ran, EXITED));
+        assert_eq!(
+            (whose, news),
+            (one.ran, EXITED),
+            "the leaving thread overwrote the reused stack page"
+        );
         stop(one.host)
     })
 }
