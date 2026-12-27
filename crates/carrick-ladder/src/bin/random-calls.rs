@@ -137,6 +137,10 @@ fn main() -> std::process::ExitCode {
             }
             NativeResult::Ok(linux) => {
                 checked += 1;
+                let (arm_steps, arm_bytes) =
+                    carrick_ladder::random::count_arm64_omitted_half_bytes(&seq, arch);
+                rules.arm64_partial_write_before_hole_steps += arm_steps;
+                rules.arm64_partial_write_before_hole_bytes += arm_bytes;
                 let carrick = runner.run_carrick(&seq);
                 if linux.status == OutcomeStatus::DidNotEnd
                     && matches!(&carrick, Ok(c) if c.status == OutcomeStatus::DidNotEnd)

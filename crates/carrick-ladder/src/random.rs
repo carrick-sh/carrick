@@ -930,7 +930,7 @@ pub fn generate_pipes(seed: u64, arch: TargetArch) -> Sequence {
     Sequence { steps }
 }
 
-/// Documented differences on purpose between Linux 6.12 and carrick (which follows Linux 7.0).
+/// Documented differences on purpose between Linux and carrick.
 /// Every rule names its entry in `docs/linux.md` and is counted in [`RuleCounts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KnownRule {
@@ -938,21 +938,65 @@ pub enum KnownRule {
     /// If a `write` into an empty pipe answered EFAULT, Linux 6.12 `poll`/`ppoll` reports
     /// `POLLIN` (and `POLLRDNORM`), whereas Linux 7.0 and carrick report `0`.
     PollAfterFailedPipeWrite,
+    /// `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
+    /// On arm64 Linux, byte-copied answers whose end lies in an unmapped page (`pipe2`, `read`,
+    /// `readv`, `fstat`, `fstatfs`) leave some prefix bytes unwritten on EFAULT, whereas x86-64
+    /// Linux and carrick copy byte-by-byte. `play.rs` omits those unspecified prefix bytes on
+    /// `aarch64`, and [`RuleCounts::arm64_partial_write_before_hole_bytes`] counts them.
+    Arm64PartialWriteBeforeHole,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RuleCounts {
     pub poll_after_failed_pipe_write: u64,
+    pub arm64_partial_write_before_hole_steps: u64,
+    pub arm64_partial_write_before_hole_bytes: u64,
 }
 
 impl fmt::Display for RuleCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PollAfterFailedPipeWrite={}",
-            self.poll_after_failed_pipe_write
+            "PollAfterFailedPipeWrite={}, Arm64PartialWriteBeforeHole={} ({} bytes)",
+            self.poll_after_failed_pipe_write,
+            self.arm64_partial_write_before_hole_steps,
+            self.arm64_partial_write_before_hole_bytes,
         )
     }
+}
+
+/// Counts how many prefix bytes before an unmapped page `play.rs` omits on `aarch64` under
+/// [`KnownRule::Arm64PartialWriteBeforeHole`] (`docs/linux.md`: "An answer whose end is in a bad
+/// address, on arm64"). Returns `(steps, bytes)`.
+pub fn count_arm64_omitted_half_bytes(seq: &Sequence, arch: TargetArch) -> (u64, u64) {
+    if arch != TargetArch::Aarch64 {
+        return (0, 0);
+    }
+    let mut steps = 0u64;
+    let mut bytes = 0u64;
+    for s in &seq.steps {
+        if s.flags != PTR_HALF {
+            continue;
+        }
+        let omitted = match s.op {
+            OP_PIPE2 => {
+                if s.aux == 1 {
+                    7
+                } else {
+                    4
+                }
+            }
+            OP_READ | OP_READV => 4,
+            OP_FSTAT => 127,   // size_of::<StatArm>() - 1
+            OP_FSTATFS => 119, // size_of::<Statfs>() - 1
+            _ => 0,
+        };
+        if omitted > 0 {
+            steps += 1;
+            bytes += omitted;
+        }
+    }
+    (steps, bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
