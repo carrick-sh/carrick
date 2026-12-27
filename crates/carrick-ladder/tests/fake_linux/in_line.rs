@@ -227,27 +227,22 @@ fn a_thousand_threads_have_one_place_in_line() {
         },
     )
 }
-/// A child has the first program's memory. So when all threads of that have gone, only their stacks are back, and that isn't enough for the
+/// A child has the first program's memory. So when the only thread of that has gone, only its stack is back, and that isn't enough for the
 /// other program. It is refused then, and nobody waits for the memory that stays.
 #[test]
 fn a_memory_that_a_child_has_isnt_waited_for() {
     everybody_wants(
         "in_line::a_memory_that_a_child_has_isnt_waited_for",
         Takes::AtFirst,
-        &[FILLS, ANOTHER_WANTS, ITS_SECOND_WANTS],
+        &[FILLS, ANOTHER_WANTS],
         SIGKILL,
         |all| {
             let child = all.here();
             all.does(futex(MINE as u32, WAIT, 0));
             all.ends();
-            let second = all.here();
-            all.comes_to(ITS_SECOND_WANTS);
-            touches(all, MANY..MANY + 1);
-            all.ends();
             let fills = all.here();
             all.0.push(Step::Store(MINE, 0));
             all.lends([CLONE, CLONE_VM | SIGCHLD, 0], child, ITS_SECOND);
-            all.adds(second, ITS_SECOND + 1, NUMBER);
             all.comes_to(FILLS);
             touches(all, 0..MANY);
             all.ends();

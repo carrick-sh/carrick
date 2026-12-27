@@ -147,12 +147,16 @@ carrick_wire::mistakes! {
     /// A program is refused a page, and ends of it. Before it has a CPU again, the next one in line is refused too, and one of the two
     /// would have been enough.
     NobodyWaitsForItsEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
-        says "left: Some((2, Ended(End { how: OutOfMemory"];
+        says "left: Some((2, Ended(End { how: OutOfMemory",
+        "carrick-ladder in_line::a_program_that_ends_at_a_page_ends_before_anybody_else"
+            says "another program is refused although a program's memory is on its way back"];
     /// A program that was refused a page has gone, with all its memory, and nobody says so. Whoever comes after it waits for ever.
     NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
     /// A program was refused a page, and another one still has its space. Whoever is next in line waits until that has gone too.
     TheNoteWaitsForASharedSpace => ["carrick-ladder vfork::nobody_waits_for_a_memory_that_lives_on"
-        says "left: Some((2, Loaded))"];
+        says "left: Some((2, Loaded))",
+        "carrick-ladder in_line::a_memory_that_a_child_has_isnt_waited_for"
+            says "another program is refused although a program's memory is on its way back"];
     /// A program was refused a page, and nobody else has its space. But a CPU hasn't let go of that yet, and whoever is next in line
     /// doesn't wait for it.
     TheLastKeepsTheNote => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space"
@@ -232,7 +236,9 @@ carrick_wire::mistakes! {
             says "PAGE: a note is struck out, and there was none"];
     /// A thread hears that its program ends for want of memory, and stands in line all the same.
     ASiblingAsksAgain => ["carrick-ladder in_line::a_program_ends_with_all_its_threads_before_anybody_else"
-        says "another program is refused although a program's memory is on its way back"];
+        says "another program is refused although a program's memory is on its way back",
+        "carrick-ladder in_line::a_thousand_threads_have_one_place_in_line"
+            says "LOCK: too many steps in one hold"];
     /// A call hears that there is no memory, and says ENOMEM. Its program goes on, and no thread of it gets a page any more.
     ARefusedCallEndsItsProgram => ["carrick-kernel model::memory::many::a_refused_call_refuses_no_sibling"
         says "a page is refused, because a call was",
