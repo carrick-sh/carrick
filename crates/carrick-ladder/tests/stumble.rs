@@ -904,8 +904,8 @@ impl Together {
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
     /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
-    /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
-    /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
+    /// did. Each run goes the same way there, unless a slice ends in it, because this test captures what a program writes: the host
+    /// then answers inside the doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
     /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
     /// it's every one (#4759).
     const ONE_IN: u32 = 4;
@@ -1713,6 +1713,8 @@ fn a_kill_ends_an_exec_at_each_wait() {
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
 /// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
 /// lets the next program run cleanly.
+///
+/// With one CPU no time slice ends here. So each run of a program goes the same way, and none may miss its place.
 fn kill_at_each_wait(programs: &[Program]) {
     let only = env::var("CARRICK_ONLY").ok();
     let wrong = side_by_side(programs, |_, program| {
@@ -1721,6 +1723,11 @@ fn kill_at_each_wait(programs: &[Program]) {
         }
         let cpus = if ON_TWO.contains(&program.name) { 2 } else { 1 };
         let mut test = Stumbles::new(cpus);
+        if cpus == 1 {
+            test.test().no_slice_ends()
+        }
+        let slices = |test: &Stumbles| test.machine.counts()[Count::SliceEnd as usize];
+        let before = slices(&test);
         let its = match test.looks_at(program, Stumble::WaitOnce, 0) {
             Ok(its) => its,
             Err(why) => return vec![format!("{}: nothing happens to it: {why}", program.name)],
@@ -1781,6 +1788,13 @@ fn kill_at_each_wait(programs: &[Program]) {
                 program.name,
                 places.len()
             ));
+        }
+        let ended = slices(&test) - before;
+        if cpus == 1 && ended > 0 {
+            wrong.push(format!(
+                "{}: {ended} time slices ended, and none should",
+                program.name
+            ))
         }
         println!(
             "{} on {cpus} CPUs: killed at {killed}/{} wait kinds (missed {missed})",
