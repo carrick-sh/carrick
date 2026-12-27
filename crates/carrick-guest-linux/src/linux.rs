@@ -30,18 +30,26 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     pub(crate) pipes: Pipes<S>,
-    pub(crate) futexes: Futexes<S>,
+    futexes: Futexes<S>,
 }
-impl<S: Sys> Default for Linux<S> {
-    fn default() -> Self {
-        Linux {
+impl<S: Sys> Linux<S> {
+    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Ok(Linux {
+            futexes: Futexes::new(kinds, at)?,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             pipes: Pipes::default(),
-            futexes: Futexes::new(),
-        }
+        })
+    }
+    /// For a kernel file whose Linux needs nothing of its own.
+    pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+    {
+        let linux = Linux::new(kinds, at)?;
+        kinds.add(at, linux)
     }
 }
 impl<S: Sys> Linux<S> {
@@ -65,6 +73,9 @@ impl<S: Sys> LinuxThread<S> {
     /// What others can ask about its process.
     pub(crate) fn about(&self) -> &About<S> {
         &self.process.family.member.about
+    }
+    pub(crate) fn futexes(&self) -> &'static Futexes<S> {
+        &self.process.linux.futexes
     }
     /// Its process's, and its own among them.
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {

@@ -136,9 +136,6 @@ fn a_call_that_works_is_no_gap() {
             let second = if *call == Call::RtSigpending {
                 // Nobody has written it for less than a whole set of signals.
                 8
-            } else if *call == Call::Futex {
-                // `FUTEX_WAKE`, the only one that somebody has written.
-                1
             } else {
                 0
             };

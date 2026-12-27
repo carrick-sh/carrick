@@ -382,7 +382,7 @@ pub(crate) fn boot_on(cpus: u32) -> Host {
     const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
     boot_with(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            let (linux, last) = (Linux::default(), Mutex::new(None));
+            let (linux, last) = (Linux::new(kinds, at)?, Mutex::new(None));
             kinds.add(at, Watched { linux, last })
         })
     })

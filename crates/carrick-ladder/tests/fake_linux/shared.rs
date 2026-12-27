@@ -184,10 +184,11 @@ impl ThreadRole<Fakes> for HoldChangeThread {
 fn hold_change_host(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
+            let linux = Linux::new(kinds, at)?;
             kinds.add(
                 at,
                 HoldChange {
-                    linux: Linux::default(),
+                    linux,
                     threads: Pool::new::<Fakes>(),
                 },
             )

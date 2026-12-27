@@ -97,6 +97,8 @@ loom::thread_local! {
     static NOTE: Cell<*const ()> = Cell::new(null());
     static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
+    static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
+    static ON_BEFORE_CLAIM: Cell<Option<fn()>> = Cell::new(None);
 }
 
 /// All that one order's machine has.
@@ -113,6 +115,8 @@ struct Home<S: Sys> {
     others: RefCell<Vec<JoinHandle<()>>>,
     /// How far the scenario has come, for whoever waits for that.
     step: AtomicU32,
+    /// Preemption point between claiming an empty slot and writing its page-table entry.
+    shared_touch_point: AtomicU32,
     first: loom::thread::Thread,
 }
 /// This order's, which is of the type that `S` says.
@@ -165,6 +169,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         before: Cell::new([0; 3]),
         others: RefCell::new(Vec::new()),
         step: AtomicU32::new(0),
+        shared_touch_point: AtomicU32::new(0),
         first: current(),
     }));
     HOME.set((&raw const **new).cast());
@@ -231,6 +236,14 @@ pub fn on_count(f: Option<fn(Count)>) {
 /// Called on this CPU right after `Sys::pauses` drains.
 pub fn on_pause(f: Option<fn()>) {
     ON_PAUSE.with(|slot| slot.set(f))
+}
+/// Called on this CPU right before claiming an empty slot on the shared-list touch path.
+pub fn on_before_claim(f: Option<fn()>) {
+    ON_BEFORE_CLAIM.with(|slot| slot.set(f))
+}
+/// Called on this CPU between claiming an empty slot and writing its page-table entry.
+pub fn on_claim(f: Option<fn()>) {
+    ON_CLAIM.with(|slot| slot.set(f))
 }
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
@@ -410,6 +423,22 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         Some(f(&me, unsafe {
             NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
         }))
+    }
+    fn before_claim() {
+        home::<Self>()
+            .shared_touch_point
+            .fetch_add(1, loom::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = ON_BEFORE_CLAIM.with(Cell::get) {
+            f()
+        }
+    }
+    fn between_claim_and_entry() {
+        home::<Self>()
+            .shared_touch_point
+            .fetch_add(1, loom::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = ON_CLAIM.with(Cell::get) {
+            f()
+        }
     }
 }
 

@@ -5657,3 +5657,211 @@ fn a_whole_write_checks_the_first_page_first() {
         })
     })
 }
+/// CPU 1 is inside its shared hold just before reading the leaf entry; CPU 0 claims the slot and
+/// writes the entry (`Release`) meanwhile. Only the kernel's own atomics order the two, so under
+/// Miri a `Relaxed` load in `Tables::look` can see the entry before its slot (`ALookLoadsEntryRelaxed`).
+#[test]
+fn an_entry_is_seen_before_its_place() {
+    static IN: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    fn wait(for_what: &AtomicU32, n: u32) {
+        while for_what.load(Relaxed) < n {
+            thread::yield_now()
+        }
+    }
+    alone("an_entry_is_seen_before_its_place", || {
+        on(2, 64 << 20, 1, |cx| {
+            let space = Active::shared(cx);
+            let at = 1 << 21;
+            let page = |n: u32| va(at + 2 * u64::from(n) * PAGE as u64);
+            let goes = |cx: &mut Cx, n| {
+                space
+                    .resolve(&mut cx.at, &cx.me, page(n), Access::Write)
+                    .expect("it may be written")
+            };
+            if cx.cpu.0 == 0 {
+                map(cx, &space, Some(page(0)), 500, WRITE).expect("room");
+                goes(cx, 0);
+            }
+            cx.meet();
+            for n in 1..40_u32 {
+                if cx.cpu.0 == 0 {
+                    wait(&IN, n);
+                    goes(cx, n);
+                    DONE.store(n, Relaxed)
+                } else {
+                    // Three looks lead down to the last table, and the fourth finds the entry in it.
+                    let stay = move || {
+                        IN.store(n, Relaxed);
+                        wait(&DONE, n)
+                    };
+                    at_look(3, stay, || goes(cx, n));
+                }
+                cx.meet();
+            }
+            drop(space);
+            cx.drain();
+            cx.meet();
+            cx.round_done()
+        })
+    })
+}
+/// CPU 0 resolves a warm empty page on the shared-list path; CPU 1 (with the same space active)
+/// reads the page directly through the CPU without faulting. Without `publish_entries()` on the
+/// shared path (`ASharedTouchForgetsPublish`), the fake CPU refuses the unpublished entry.
+#[test]
+fn a_shared_touch_publishes_its_entry_to_another_cpu() {
+    alone("a_shared_touch_publishes_its_entry_to_another_cpu", || {
+        on(2, 64 << 20, 1, |cx| {
+            let space = Active::shared(cx);
+            let at = 1 << 21;
+            let page = |n: u64| va(at + 2 * n * PAGE as u64);
+            if cx.cpu.0 == 0 {
+                map(cx, &space, Some(page(0)), 32, WRITE).expect("room");
+                space
+                    .resolve(&mut cx.at, &cx.me, page(0), Access::Write)
+                    .expect("warm");
+            }
+            cx.meet();
+            for n in 1..=4_u64 {
+                if cx.cpu.0 == 0 {
+                    space
+                        .resolve(&mut cx.at, &cx.me, page(n), Access::Write)
+                        .expect("shared touch");
+                }
+                cx.meet();
+                if cx.cpu.0 == 1 {
+                    // Entering a program is a barrier for CPU 1, so any entry published by CPU 0
+                    // must be visible to CPU 1's direct read.
+                    assert_eq!(
+                        shared_tests::glances(page(n)),
+                        Some(0),
+                        "another CPU didn't see the published entry at page {n}"
+                    );
+                }
+                cx.meet();
+            }
+            drop(space);
+            cx.drain();
+            cx.meet();
+            cx.round_done()
+        })
+    })
+}
+/// No mistake: regression guard ensuring a child's first read (8 holds), subsequent write (6 holds),
+/// and COW write (8 holds) take no extra spinlock holds from the shared-list fast path.
+#[test]
+fn a_childs_read_takes_no_extra_holds() {
+    alone("a_childs_read_takes_no_extra_holds", || {
+        on(1, 64 << 20, 1, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(va(1 << 21)), 1024, WRITE).expect("room");
+            write(cx, &space, va(1 << 21), 1).expect("w");
+            write(cx, &space, va(2 << 21), 1).expect("w");
+            let child = shared_tests::fork(cx, &space);
+            for (name, access, at, want) in [
+                ("first read", Access::Read, 1 << 21, 8),
+                ("then a write", Access::Write, 1 << 21, 6),
+                ("a write that has to copy", Access::Write, 2 << 21, 8),
+            ] {
+                let (_, holds) = OneEach::holds_of(|| {
+                    child
+                        .resolve(&mut cx.at, &cx.me, va(at), access)
+                        .expect("ok")
+                });
+                assert_eq!(holds, want, "spinlock holds for {name}");
+            }
+            drop(child);
+            drop(space);
+            cx.drain();
+            cx.round_done()
+        })
+    })
+}
+/// When one thread takes `LayoutLock::write` for a cold block, other threads touching warm pages
+/// wait as readers and never become writers. With `N` cold blocks, exclusive fault holds stay at `N`
+/// (with `ABusyListMakesAWriter`, the waiting threads become writers and exceed the bound).
+#[test]
+fn a_busy_list_makes_no_extra_writers() {
+    static PAUSED: AtomicU32 = AtomicU32::new(0);
+    static RELEASE: AtomicU32 = AtomicU32::new(0);
+    alone("a_busy_list_makes_no_extra_writers", || {
+        on(4, 64 << 20, 1, |cx| {
+            const BLOCK: u64 = 1 << 21;
+            let space = Active::shared(cx);
+            // Block 0 is warmed for CPUs 1..3; blocks 1..=4 are cold blocks for CPU 0.
+            let warm_page =
+                |cpu: u32, i: u64| va(BLOCK + ((u64::from(cpu) * 64 + i * 2) * PAGE as u64));
+            let cold_page = |b: u64| va((2 + b) * BLOCK);
+            if cx.cpu.0 == 0 {
+                map(cx, &space, Some(va(BLOCK)), 512 * 5, WRITE).expect("room");
+                space
+                    .resolve(&mut cx.at, &cx.me, va(BLOCK), Access::Write)
+                    .expect("warm block 0");
+            }
+            cx.meet();
+            let before = OneEach::exclusive_touches();
+            cx.meet();
+            const COLD: u64 = 4;
+            for b in 0..COLD {
+                let target = (b as u32 + 1) * 3;
+                if cx.cpu.0 == 0 {
+                    // Hold `LayoutLock::write` on a cold block until CPUs 1..3 have arrived at the lock.
+                    let mut paused = false;
+                    let stay = || {
+                        if !paused {
+                            paused = true;
+                            PAUSED.store(b as u32 + 1, Release);
+                            while RELEASE.load(Acquire) < target {
+                                thread::yield_now();
+                            }
+                        }
+                    };
+                    let done = OneEach::during(Place::ExclusiveTouch, stay, || {
+                        space.resolve(&mut cx.at, &cx.me, cold_page(b), Access::Write)
+                    });
+                    assert!(done.is_ok(), "cold block {b}");
+                    assert!(
+                        paused,
+                        "CPU 0 never entered ExclusiveTouch on cold block {b}"
+                    );
+                } else {
+                    while PAUSED.load(Acquire) < b as u32 + 1 {
+                        thread::yield_now();
+                    }
+                    // Signal CPU 0 once we are queued on `LayoutLock`.
+                    let mut signaled = false;
+                    let on_wait = || {
+                        if !signaled {
+                            signaled = true;
+                            RELEASE.fetch_add(1, Release);
+                        }
+                    };
+                    OneEach::during(Place::FallsAsleep, on_wait, || {
+                        space
+                            .resolve(
+                                &mut cx.at,
+                                &cx.me,
+                                warm_page(cx.cpu.0, b + 1),
+                                Access::Write,
+                            )
+                            .expect("warm page")
+                    });
+                    assert!(signaled, "CPU {} never waited on LayoutLock", cx.cpu.0);
+                }
+                cx.meet();
+            }
+            if cx.cpu.0 == 0 {
+                let exclusive = OneEach::exclusive_touches() - before;
+                assert!(
+                    exclusive <= COLD,
+                    "exclusive holds in fault path: {exclusive} for {COLD} cold blocks"
+                );
+            }
+            drop(space);
+            cx.drain();
+            cx.meet();
+            cx.round_done()
+        })
+    })
+}
