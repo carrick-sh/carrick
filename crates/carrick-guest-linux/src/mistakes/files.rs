@@ -72,4 +72,6 @@ carrick_wire::mistakes! {
     /// `fcntl(F_DUPFD*)` looks up the source descriptor in one hold and inserts the duplicate in a second hold.
     FcntlDupLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_dupfd_looks_up_once"
         says "F_DUPFD returned EMFILE after fd was closed"];
+    /// `fcntl(F_GETFL)` forgets `O_APPEND`.
+    GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"];
 }

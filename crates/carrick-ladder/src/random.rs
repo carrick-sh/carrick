@@ -14,22 +14,32 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use carrick::{End, How, Machine, Stdin, Stdio, System};
+#[cfg(target_os = "linux")]
+use carrick_wire::{Count, Event};
 use carrick_wire::{Writer, record, wrong};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 #[cfg(target_os = "linux")]
 use std::{
+    fs,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
     process::{Command, Stdio as OsStdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const TRACE_FD: u64 = 200;
 pub const SLOTS: usize = 16;
 pub const RAW_SLOT: u8 = 255;
+
+/// Fixed `RLIMIT_NOFILE` soft limit held on both real Linux and carrick.
+pub const FIXED_NOFILE: u64 = 1024;
+
+/// 1 in `HANG_SHARE_DENOM` seeds deliberately constructs a sequence that waits forever
+/// (blocking `read`, `readv`, `ppoll`, or `write` on a full pipe).
+pub const HANG_SHARE_DENOM: u64 = 10;
 
 /// Fixed seed budget for proving that `random-calls` catches the planted descriptor/pipe mistakes.
 pub const PLANTED_BUDGET: u64 = 250;
@@ -47,6 +57,10 @@ pub const PLANTED_MISTAKES: &[&str] = &[
     "carrick_guest_linux::DupKeepsCloseOnExec",
     "carrick_guest_linux::OnlyTheFirstPageIsReady",
     "carrick_guest_linux::EndBeforeTheBytes",
+    "carrick_guest_linux::PollBlindAfterFailedWrite",
+    "carrick_guest_linux::BlockingReadNeverWaits",
+    "carrick_guest_linux::PollHidesBytesAfterHangUp",
+    "carrick_guest_linux::GetFlForgetsAppend",
 ];
 
 pub const OP_PIPE2: u8 = 1;
@@ -203,12 +217,13 @@ impl Sequence {
     }
 }
 
-/// Encodes a batch of sequences (`CBAT`) for `play.rs` to execute in sequence (each in a forked child).
+/// Encodes a batch of non-hanging sequences (`CBAT`) for `play.rs` to execute in sequence
+/// (each in a forked child). Used by `programs/facts/play.rs` where the whole batch must exit 0.
 pub fn encode_batch(first_seed: u64, count: u16, arch: TargetArch) -> Vec<u8> {
     let encoded: Vec<(u64, Vec<u8>)> = (0..u64::from(count))
         .map(|i| {
             let seed = first_seed + i;
-            (seed, generate_pipes(seed, arch).encode())
+            (seed, generate_pipes_nonhanging(seed, arch).encode())
         })
         .collect();
     let total = size_of::<Header>()
@@ -408,10 +423,25 @@ fn set_nonblock_all(slots: &mut [SlotKind; SLOTS], target_id: u32, nb: bool) {
 }
 
 /// Generates a random sequence of descriptor & pipe calls for a single process.
+/// When `seed % HANG_SHARE_DENOM == 0`, the sequence deliberately ends in a blocking call
+/// that waits forever (`read`, `readv`, `ppoll`, or `write` on a full pipe).
 pub fn generate_pipes(seed: u64, arch: TargetArch) -> Sequence {
+    generate_pipes_inner(seed, arch, seed.is_multiple_of(HANG_SHARE_DENOM))
+}
+
+/// Generates a non-hanging sequence for `CBAT` batch mode (used by `play.json`).
+pub fn generate_pipes_nonhanging(seed: u64, arch: TargetArch) -> Sequence {
+    generate_pipes_inner(seed, arch, false)
+}
+
+fn generate_pipes_inner(seed: u64, arch: TargetArch, wants_hang: bool) -> Sequence {
     let mut rng = Rng::new(seed);
-    let len = 8 + rng.range(28);
-    let mut steps = Vec::with_capacity(len + 3);
+    let len = if wants_hang {
+        6 + rng.range(10)
+    } else {
+        8 + rng.range(28)
+    };
+    let mut steps = Vec::with_capacity(len + 8);
     let mut slots = [SlotKind::Empty; SLOTS];
     let mut next_file_id = 1u32;
 
@@ -927,6 +957,63 @@ pub fn generate_pipes(seed: u64, arch: TargetArch) -> Sequence {
         steps.push(step);
     }
 
+    if wants_hang {
+        // Append a deterministic blocking call on a fresh blocking pipe so 1 in `HANG_SHARE_DENOM`
+        // seeds tests waiting forever on both real Linux and carrick.
+        let r_slot = 14u8;
+        let w_slot = 15u8;
+        let mut mk = empty_step(OP_PIPE2);
+        mk.arg0 = 0; // blocking
+        mk.slot_out = r_slot;
+        mk.slot_out2 = w_slot;
+        steps.push(mk);
+        match (seed / HANG_SHARE_DENOM) % 4 {
+            0 => {
+                // Blocking `read` on an empty pipe with an open write end.
+                let mut rd = empty_step(OP_READ);
+                rd.slot_a = r_slot;
+                rd.arg1 = 16;
+                steps.push(rd);
+            }
+            1 => {
+                // Blocking `readv` on an empty pipe with an open write end.
+                let mut rv = empty_step(OP_READV);
+                rv.slot_a = r_slot;
+                rv.arg1 = 8;
+                rv.arg2 = 8;
+                rv.aux = 2;
+                steps.push(rv);
+            }
+            2 => {
+                // Blocking `ppoll` (NULL timespec) on an empty pipe with an open write end.
+                let mut pp = empty_step(OP_PPOLL);
+                pp.slot_a = r_slot;
+                pp.arg2 = 1; // POLLIN
+                pp.aux = 1;
+                pp.arg3 = 1; // blocking (no timeout)
+                steps.push(pp);
+            }
+            _ => {
+                // Blocking `write` on a full 4 KiB pipe with an open read end.
+                let mut sz = empty_step(OP_FCNTL);
+                sz.slot_a = w_slot;
+                sz.arg1 = F_SETPIPE_SZ;
+                sz.arg2 = 4096;
+                steps.push(sz);
+                let mut fill = empty_step(OP_WRITE);
+                fill.slot_a = w_slot;
+                fill.arg1 = 4096;
+                fill.aux = 0x55;
+                steps.push(fill);
+                let mut wr = empty_step(OP_WRITE);
+                wr.slot_a = w_slot;
+                wr.arg1 = 16;
+                wr.aux = 0xaa;
+                steps.push(wr);
+            }
+        }
+    }
+
     Sequence { steps }
 }
 
@@ -965,35 +1052,22 @@ impl fmt::Display for RuleCounts {
     }
 }
 
-/// Counts how many prefix bytes before an unmapped page `play.rs` omits on `aarch64` under
-/// [`KnownRule::Arm64PartialWriteBeforeHole`] (`docs/linux.md`: "An answer whose end is in a bad
-/// address, on arm64"). Returns `(steps, bytes)`.
-pub fn count_arm64_omitted_half_bytes(seq: &Sequence, arch: TargetArch) -> (u64, u64) {
-    if arch != TargetArch::Aarch64 {
-        return (0, 0);
-    }
+/// Counts how many prefix bytes before an unmapped page `play.rs` actually omitted on `aarch64`
+/// under [`KnownRule::Arm64PartialWriteBeforeHole`] (`docs/linux.md`: "An answer whose end is in
+/// a bad address, on arm64"), by parsing `half=omitted(<n>)` markers from the player's output.
+/// Returns `(steps, bytes)`.
+pub fn count_arm64_omitted_half_bytes(stdout: &str) -> (u64, u64) {
     let mut steps = 0u64;
     let mut bytes = 0u64;
-    for s in &seq.steps {
-        if s.flags != PTR_HALF {
-            continue;
-        }
-        let omitted = match s.op {
-            OP_PIPE2 => {
-                if s.aux == 1 {
-                    7
-                } else {
-                    4
-                }
+    for line in stdout.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("half=omitted(")
+                && let Some(num) = rest.strip_suffix(')')
+                && let Ok(n) = num.parse::<u64>()
+            {
+                steps += 1;
+                bytes += n;
             }
-            OP_READ | OP_READV => 4,
-            OP_FSTAT => 127,   // size_of::<StatArm>() - 1
-            OP_FSTATFS => 119, // size_of::<Statfs>() - 1
-            _ => 0,
-        };
-        if omitted > 0 {
-            steps += 1;
-            bytes += omitted;
         }
     }
     (steps, bytes)
@@ -1024,6 +1098,8 @@ pub enum NativeResult {
     Ok(RunOutcome),
     /// Two consecutive Linux runs disagreed.
     NonDeterministic,
+    /// Runner failed to start or inspect the native player (never disguised as `DidNotEnd`).
+    Error(String),
 }
 
 /// Classifies a mismatch so shrinking preserves the SAME kind of difference on the SAME call.
@@ -1032,6 +1108,7 @@ pub enum MismatchKind {
     ReturnVal,
     OutputBytes,
     Status,
+    InvalidOutcome,
     Hang,
     CarrickError,
 }
@@ -1064,29 +1141,248 @@ fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns true when the host Linux kernel is older than 7.0 (e.g. 6.12).
+/// On Linux 7.0+, the Linux 6.12 failed-write pipe rule must never apply.
+pub fn host_linux_is_before_7() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rel) = fs::read_to_string("/proc/sys/kernel/osrelease")
+            && let Some(major) = rel.trim().split('.').next()
+            && let Ok(v) = major.parse::<u32>()
+        {
+            return v < 7;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Validates that a player outcome ended cleanly with one line per executed step:
+/// - `Exited(0)` must have one line for every step in `seq`.
+/// - `Exited(38)` (ENOSYS) must have `1..=seq.steps.len()` lines with `-38` on the last line.
+/// - `DidNotEnd` must have `< seq.steps.len()` lines (blocked before finishing).
+/// - Any other exit code or signal is invalid and must never count as agreement.
+pub fn validate_outcome(seq: &Sequence, outcome: &RunOutcome) -> Result<(), String> {
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let prefix = format!("{i}: ");
+        if !line.starts_with(&prefix) {
+            return Err(format!("line {i} missing prefix {prefix:?}: {line:?}"));
+        }
+    }
+    match outcome.status {
+        OutcomeStatus::Exited(0) => {
+            if lines.len() != seq.steps.len() {
+                return Err(format!(
+                    "exited 0 with {} lines for {} steps",
+                    lines.len(),
+                    seq.steps.len()
+                ));
+            }
+            Ok(())
+        }
+        OutcomeStatus::Exited(38) => {
+            if lines.is_empty() || lines.len() > seq.steps.len() {
+                return Err(format!(
+                    "exited 38 (ENOSYS) with {} lines for {} steps",
+                    lines.len(),
+                    seq.steps.len()
+                ));
+            }
+            let last_ret = lines
+                .last()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            if last_ret != "-38" {
+                return Err(format!(
+                    "exited 38 (ENOSYS) but last line returned {last_ret:?}"
+                ));
+            }
+            Ok(())
+        }
+        OutcomeStatus::DidNotEnd => {
+            if lines.len() >= seq.steps.len() {
+                return Err(format!(
+                    "DidNotEnd after {} lines for {} steps",
+                    lines.len(),
+                    seq.steps.len()
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("unexpected player status {other:?}")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TrackedPipe {
+    bytes: usize,
+    efault_while_empty: bool,
+}
+
+/// Replays the executed prefix `0..up_to` from the sequence and its trace lines to track
+/// which open descriptors belong to which pipe, how many bytes are in each pipe, and
+/// whether an `-EFAULT` write occurred while that specific pipe was empty.
+fn replay_pipe_state(
+    seq: &Sequence,
+    l_lines: &[&str],
+    c_lines: &[&str],
+    up_to: usize,
+) -> (BTreeMap<i32, usize>, BTreeMap<usize, TrackedPipe>) {
+    let mut slots = [-1i32; SLOTS];
+    let mut fd_to_pipe: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut pipes: BTreeMap<usize, TrackedPipe> = BTreeMap::new();
+    let mut next_pipe_id = 1usize;
+
+    let resolve = |slot: u8, raw: u64, slots: &[i32; SLOTS]| -> i32 {
+        let fd = if (slot as usize) < SLOTS {
+            slots[slot as usize]
+        } else {
+            raw as i32
+        };
+        if fd as u64 == TRACE_FD {
+            (TRACE_FD + 1) as i32
+        } else {
+            fd
+        }
+    };
+
+    for j in 0..up_to {
+        let Some(step) = seq.steps.get(j) else {
+            break;
+        };
+        let l_line = l_lines.get(j).copied().unwrap_or("");
+        let c_line = c_lines.get(j).copied().unwrap_or("");
+        let l_ret = l_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|t| t.parse::<i64>().ok());
+        let c_ret = c_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|t| t.parse::<i64>().ok());
+        let Some(ret) = l_ret else {
+            continue;
+        };
+
+        match step.op {
+            OP_PIPE2 | OP_PIPE => {
+                if ret == 0
+                    && step.flags == PTR_VALID
+                    && let Some(hex) = l_line
+                        .split_whitespace()
+                        .find_map(|t| t.strip_prefix("buf="))
+                    && let Some(bytes) = parse_hex_bytes(hex)
+                    && bytes.len() == 8
+                {
+                    let r_fd = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let w_fd = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                    let pid = next_pipe_id;
+                    next_pipe_id += 1;
+                    pipes.insert(pid, TrackedPipe::default());
+                    fd_to_pipe.insert(r_fd, pid);
+                    fd_to_pipe.insert(w_fd, pid);
+                    if (step.slot_out as usize) < SLOTS {
+                        slots[step.slot_out as usize] = r_fd;
+                    }
+                    if (step.slot_out2 as usize) < SLOTS {
+                        slots[step.slot_out2 as usize] = w_fd;
+                    }
+                }
+            }
+            OP_DUP | OP_DUP2 | OP_DUP3 => {
+                if ret >= 0 {
+                    let src = resolve(step.slot_a, step.arg0, &slots);
+                    let dst = ret as i32;
+                    if let Some(&pid) = fd_to_pipe.get(&src) {
+                        fd_to_pipe.insert(dst, pid);
+                    }
+                    if (step.slot_out as usize) < SLOTS {
+                        slots[step.slot_out as usize] = dst;
+                    }
+                }
+            }
+            OP_FCNTL => {
+                if ret >= 0 && (step.arg1 == F_DUPFD || step.arg1 == F_DUPFD_CLOEXEC) {
+                    let src = resolve(step.slot_a, step.arg0, &slots);
+                    let dst = ret as i32;
+                    if let Some(&pid) = fd_to_pipe.get(&src) {
+                        fd_to_pipe.insert(dst, pid);
+                    }
+                    if (step.slot_out as usize) < SLOTS {
+                        slots[step.slot_out as usize] = dst;
+                    }
+                }
+            }
+            OP_CLOSE => {
+                if ret == 0 {
+                    let fd = resolve(step.slot_a, step.arg0, &slots);
+                    fd_to_pipe.remove(&fd);
+                }
+            }
+            OP_CLOSE_RANGE => {
+                if ret == 0 && step.arg2 == 0 {
+                    let first = step.arg0;
+                    let last = step.arg1;
+                    fd_to_pipe.retain(|&fd, _| {
+                        let u = fd as u64;
+                        !(u >= first && u <= last)
+                    });
+                }
+            }
+            OP_WRITE | OP_WRITEV => {
+                let fd = resolve(step.slot_a, step.arg0, &slots);
+                if let Some(&pid) = fd_to_pipe.get(&fd)
+                    && let Some(p) = pipes.get_mut(&pid)
+                {
+                    if ret > 0 {
+                        p.bytes = p.bytes.saturating_add(ret as usize);
+                        p.efault_while_empty = false;
+                    } else if ret == -14 && c_ret == Some(-14) && p.bytes == 0 {
+                        p.efault_while_empty = true;
+                    }
+                }
+            }
+            OP_READ | OP_READV => {
+                let fd = resolve(step.slot_a, step.arg0, &slots);
+                if ret > 0
+                    && let Some(&pid) = fd_to_pipe.get(&fd)
+                    && let Some(p) = pipes.get_mut(&pid)
+                {
+                    p.bytes = p.bytes.saturating_sub(ret as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    (fd_to_pipe, pipes)
+}
+
 /// Checks if a single differing `poll`/`ppoll` line is strictly explained by
 /// [`KnownRule::PollAfterFailedPipeWrite`] (`docs/linux.md`: "`poll` after a `write` that failed").
+///
+/// Holds ONLY when `linux_is_before_7` is true (never on Linux 7.0+), ONLY for the exact polled
+/// pipe that had an earlier `-EFAULT` write while empty, and ONLY while that pipe is still empty.
 fn matches_poll_after_failed_write(
     seq: &Sequence,
     step_idx: usize,
     l_lines: &[&str],
     c_lines: &[&str],
+    linux_is_before_7: bool,
 ) -> bool {
+    if !linux_is_before_7 {
+        return false;
+    }
     let Some(step) = seq.steps.get(step_idx) else {
         return false;
     };
     if (step.op != OP_POLL && step.op != OP_PPOLL) || step.flags != PTR_VALID {
         return false;
     }
-    // Must have an earlier `write`/`writev` that returned `-14` (`-EFAULT`) on both sides.
-    let had_efault_write = (0..step_idx).any(|j| {
-        matches!(seq.steps.get(j).map(|s| s.op), Some(OP_WRITE | OP_WRITEV))
-            && l_lines.get(j).and_then(|l| l.split_whitespace().nth(1)) == Some("-14")
-            && c_lines.get(j).and_then(|l| l.split_whitespace().nth(1)) == Some("-14")
-    });
-    if !had_efault_write {
-        return false;
-    }
+    let (fd_to_pipe, pipes) = replay_pipe_state(seq, l_lines, c_lines, step_idx);
     let (Some(l_line), Some(c_line)) = (l_lines.get(step_idx), c_lines.get(step_idx)) else {
         return false;
     };
@@ -1130,6 +1426,17 @@ fn matches_poll_after_failed_write(
                 }
                 continue;
             }
+            let fd = i32::from_le_bytes([lb[base], lb[base + 1], lb[base + 2], lb[base + 3]]);
+            let Some(&pid) = fd_to_pipe.get(&fd) else {
+                return false;
+            };
+            let Some(pipe) = pipes.get(&pid) else {
+                return false;
+            };
+            // Must be THIS pipe, still empty, and after an EFAULT write into it while empty.
+            if pipe.bytes != 0 || !pipe.efault_while_empty {
+                return false;
+            }
             // Only POLLIN / POLLRDNORM may be present on Linux 6.12 and absent on carrick.
             if (l_rev & !POLLIN_RDNORM) != (c_rev & !POLLIN_RDNORM) {
                 return false;
@@ -1145,12 +1452,24 @@ fn matches_poll_after_failed_write(
     l_ret == c_ret + dropped_ready
 }
 
-/// Compares Linux and carrick outcomes, applying typed [`KnownRule`]s and counting every hit.
+/// Compares Linux and carrick outcomes using the host's Linux version, applying typed
+/// [`KnownRule`]s and counting every hit.
 pub fn classify_diff(
     seq: &Sequence,
     linux: &RunOutcome,
     carrick: &Result<RunOutcome, String>,
     rules: &mut RuleCounts,
+) -> Option<DiffKind> {
+    classify_diff_for_linux(seq, linux, carrick, rules, host_linux_is_before_7())
+}
+
+/// Compares Linux and carrick outcomes with an explicit `linux_is_before_7` flag (for unit tests).
+pub fn classify_diff_for_linux(
+    seq: &Sequence,
+    linux: &RunOutcome,
+    carrick: &Result<RunOutcome, String>,
+    rules: &mut RuleCounts,
+    linux_is_before_7: bool,
 ) -> Option<DiffKind> {
     let Ok(c) = carrick else {
         return Some(DiffKind {
@@ -1158,6 +1477,12 @@ pub fn classify_diff(
             kind: MismatchKind::CarrickError,
         });
     };
+    if validate_outcome(seq, linux).is_err() || validate_outcome(seq, c).is_err() {
+        return Some(DiffKind {
+            op: None,
+            kind: MismatchKind::InvalidOutcome,
+        });
+    }
     if *c == *linux {
         return None;
     }
@@ -1177,7 +1502,7 @@ pub fn classify_diff(
         let l = l_lines.get(i).copied().unwrap_or("");
         let r = c_lines.get(i).copied().unwrap_or("");
         if l != r {
-            if matches_poll_after_failed_write(seq, i, &l_lines, &c_lines) {
+            if matches_poll_after_failed_write(seq, i, &l_lines, &c_lines, linux_is_before_7) {
                 excused_poll += 1;
                 continue;
             }
@@ -1209,6 +1534,113 @@ pub struct PlayRunner {
     native_path: PathBuf,
     machine: Option<Machine>,
     kernel: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct OsRlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn getrlimit(resource: i32, rlim: *mut OsRlimit) -> i32;
+    fn setrlimit(resource: i32, rlim: *const OsRlimit) -> i32;
+}
+
+/// Returns true when the native Linux `play` process (`pid`) is sleeping in a blocking
+/// internal pipe/poll syscall with 1 thread and 0 children, so nobody can ever wake it.
+#[cfg(target_os = "linux")]
+fn linux_pid_is_blocked_forever(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = after_comm.split_whitespace();
+    let Some(state) = fields.next() else {
+        return false;
+    };
+    if state != "S" {
+        return false;
+    }
+    // Field 20 in `/proc/<pid>/stat` is `num_threads` (17 fields after `state` = field 3).
+    let Some(num_threads) = fields.nth(16) else {
+        return false;
+    };
+    if num_threads != "1" {
+        return false;
+    }
+    // Must have no child processes that could hold or signal a pipe.
+    if let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        && !children.trim().is_empty()
+    {
+        return false;
+    }
+    let Ok(syscall) = fs::read_to_string(format!("/proc/{pid}/syscall")) else {
+        return false;
+    };
+    let mut parts = syscall.split_whitespace();
+    let Ok(nr) = parts.next().unwrap_or("").parse::<i64>() else {
+        return false;
+    };
+    let arg0 = parts
+        .next()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        const SYS_READ: i64 = 0;
+        const SYS_WRITE: i64 = 1;
+        const SYS_POLL: i64 = 7;
+        const SYS_READV: i64 = 19;
+        const SYS_WRITEV: i64 = 20;
+        const SYS_PPOLL: i64 = 271;
+        match nr {
+            SYS_POLL | SYS_PPOLL => true,
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != 0 && arg0 != TRACE_FD,
+            _ => false,
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        const SYS_READ: i64 = 63;
+        const SYS_WRITE: i64 = 64;
+        const SYS_READV: i64 = 65;
+        const SYS_WRITEV: i64 = 66;
+        const SYS_PPOLL: i64 = 73;
+        match nr {
+            SYS_PPOLL => true,
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != 0 && arg0 != TRACE_FD,
+            _ => false,
+        }
+    }
+}
+
+/// Returns true when every CPU in carrick has entered `Event::Idle` (after the kernel's own
+/// idle check ran), no counters moved across the observation, and only `NextCommand` is open
+/// (`Request - Reply == 1`, meaning zero host I/O requests are in flight).
+#[cfg(target_os = "linux")]
+fn carrick_is_idle_forever(machine: &Machine) -> bool {
+    let c1 = machine.counts();
+    let trace = machine.trace();
+    if trace.is_empty() {
+        return false;
+    }
+    let all_idle = trace
+        .iter()
+        .all(|cpu| cpu.last().is_some_and(|e| e.event == Event::Idle));
+    if !all_idle {
+        return false;
+    }
+    let c2 = machine.counts();
+    if c1 != c2 {
+        return false;
+    }
+    let open = c2[Count::Request as usize].saturating_sub(c2[Count::Reply as usize]);
+    open == 1
 }
 
 #[cfg(target_os = "linux")]
@@ -1252,68 +1684,92 @@ impl PlayRunner {
         Ok(self.machine.as_ref().expect("machine started"))
     }
 
-    fn run_native_once(&self, input: &[u8], timeout: Duration) -> RunOutcome {
-        let Ok(mut child) = Command::new(&self.native_path)
-            .stdin(OsStdio::piped())
+    fn run_native_once(&self, input: &[u8]) -> Result<RunOutcome, String> {
+        const RLIMIT_NOFILE: i32 = 7;
+        let mut cmd = Command::new(&self.native_path);
+        cmd.stdin(OsStdio::piped())
             .stdout(OsStdio::piped())
-            .stderr(OsStdio::null())
+            .stderr(OsStdio::null());
+        // SAFETY: `getrlimit`/`setrlimit` are async-signal-safe and run in the child before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut rlim = OsRlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if getrlimit(RLIMIT_NOFILE, &raw mut rlim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if rlim.rlim_max < FIXED_NOFILE {
+                    return Err(std::io::Error::other(format!(
+                        "RLIMIT_NOFILE hard limit ({}) is below {FIXED_NOFILE}",
+                        rlim.rlim_max
+                    )));
+                }
+                rlim.rlim_cur = FIXED_NOFILE;
+                if setrlimit(RLIMIT_NOFILE, &raw const rlim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
             .spawn()
-        else {
-            return RunOutcome {
-                status: OutcomeStatus::DidNotEnd,
-                stdout: String::new(),
-            };
-        };
+            .map_err(|e| format!("spawn native play failed: {e}"))?;
+        let pid = child.id();
 
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(input);
         }
-        let Some(mut stdout_pipe) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return RunOutcome {
-                status: OutcomeStatus::DidNotEnd,
-                stdout: String::new(),
-            };
-        };
-        let (tx, rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| "native play stdout missing".to_owned())?;
+        let reader = thread::spawn(move || -> Result<Vec<u8>, String> {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            stdout_pipe
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read native play stdout: {e}"))?;
+            Ok(buf)
         });
 
-        match rx.recv_timeout(timeout) {
-            Ok(stdout_bytes) => {
-                let exit = child.wait().ok();
-                let _ = reader.join();
-                let status = match exit {
-                    Some(st) => {
-                        if let Some(sig) = st.signal() {
-                            OutcomeStatus::Signalled(sig)
-                        } else {
-                            OutcomeStatus::Exited(st.code().unwrap_or(1) as u8)
-                        }
-                    }
-                    None => OutcomeStatus::DidNotEnd,
+        let safety_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(st) = child
+                .try_wait()
+                .map_err(|e| format!("try_wait native play: {e}"))?
+            {
+                let stdout_bytes = reader
+                    .join()
+                    .map_err(|_| "native stdout reader panicked".to_owned())??;
+                let status = if let Some(sig) = st.signal() {
+                    OutcomeStatus::Signalled(sig)
+                } else {
+                    OutcomeStatus::Exited(st.code().unwrap_or(1) as u8)
                 };
-                RunOutcome {
+                return Ok(RunOutcome {
                     status,
                     stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                }
+                });
             }
-            Err(_) => {
+            if linux_pid_is_blocked_forever(pid) {
                 let _ = child.kill();
                 let _ = child.wait();
-                let stdout_bytes = rx
-                    .recv_timeout(Duration::from_millis(200))
-                    .unwrap_or_default();
-                let _ = reader.join();
-                RunOutcome {
+                let stdout_bytes = reader
+                    .join()
+                    .map_err(|_| "native stdout reader panicked".to_owned())??;
+                return Ok(RunOutcome {
                     status: OutcomeStatus::DidNotEnd,
                     stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                }
+                });
             }
+            if Instant::now() >= safety_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("native play neither exited nor blocked within 30s".to_owned());
+            }
+            thread::yield_now();
         }
     }
 
@@ -1321,17 +1777,22 @@ impl PlayRunner {
     /// step, that is a deterministic answer and is returned as `NativeResult::Ok` to compare with carrick.
     pub fn run_native_checked(&self, seq: &Sequence) -> NativeResult {
         let input = seq.encode();
-        let timeout = Duration::from_secs(1);
-        let first = self.run_native_once(&input, timeout);
-        let second = self.run_native_once(&input, timeout);
+        let first = match self.run_native_once(&input) {
+            Ok(o) => o,
+            Err(e) => return NativeResult::Error(e),
+        };
+        let second = match self.run_native_once(&input) {
+            Ok(o) => o,
+            Err(e) => return NativeResult::Error(e),
+        };
         if first != second {
             return NativeResult::NonDeterministic;
         }
         NativeResult::Ok(first)
     }
 
-    /// Runs the sequence on carrick, capturing stdout live via a pipe so even a hanging run
-    /// reports the exact lines printed before it hung (`DidNotEnd`).
+    /// Runs the sequence on carrick, detecting waiting forever via the kernel's own idle check
+    /// (`Event::Idle` on all CPUs with `Request - Reply == 1`) rather than by the clock.
     pub fn run_carrick(&mut self, seq: &Sequence) -> Result<RunOutcome, String> {
         let input = seq.encode();
         let mut spec = launch_play_image(self.image.clone());
@@ -1347,51 +1808,111 @@ impl PlayRunner {
                 return Err(format!("carrick run failed: {e:?}"));
             }
         };
+        if let Err(e) = running.loaded() {
+            self.machine = None;
+            return Err(format!("carrick loaded failed: {e:?}"));
+        }
         let mut stdout_pipe = running.take_stdout().expect("stdout piped");
-        let (out_tx, out_rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
+        let reader = thread::spawn(move || -> Result<Vec<u8>, String> {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            let _ = out_tx.send(buf);
+            stdout_pipe
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read carrick play stdout: {e}"))?;
+            Ok(buf)
         });
+        let running = Arc::new(running);
+        let waiter_running = Arc::clone(&running);
         let (end_tx, end_rx) = mpsc::channel();
         let waiter = thread::spawn(move || {
-            let _ = end_tx.send(running.wait());
+            let _ = end_tx.send(waiter_running.wait());
         });
 
-        match end_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(end)) => {
-                let _ = waiter.join();
-                let stdout_bytes = out_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap_or_default();
-                let _ = reader.join();
-                Ok(RunOutcome {
-                    status: end_to_outcome_status(end),
-                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                })
+        let safety_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match end_rx.try_recv() {
+                Ok(Ok(end)) => {
+                    let _ = waiter.join();
+                    let stdout_bytes = reader
+                        .join()
+                        .map_err(|_| "carrick stdout reader panicked".to_owned())??;
+                    return Ok(RunOutcome {
+                        status: end_to_outcome_status(end),
+                        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                    });
+                }
+                Ok(Err(e)) => {
+                    let _ = waiter.join();
+                    let _ = reader.join();
+                    self.machine = None;
+                    return Err(format!("carrick wait failed: {e:?}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = waiter.join();
+                    let _ = reader.join();
+                    self.machine = None;
+                    return Err("carrick waiter thread disconnected".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            Ok(Err(e)) => {
-                let _ = waiter.join();
-                let _ = reader.join();
-                self.machine = None;
-                Err(format!("carrick wait failed: {e:?}"))
+
+            if carrick_is_idle_forever(self.machine.as_ref().expect("machine live")) {
+                match end_rx.try_recv() {
+                    Ok(Ok(end)) => {
+                        let _ = waiter.join();
+                        let stdout_bytes = reader
+                            .join()
+                            .map_err(|_| "carrick stdout reader panicked".to_owned())??;
+                        return Ok(RunOutcome {
+                            status: end_to_outcome_status(end),
+                            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = waiter.join();
+                        let _ = reader.join();
+                        self.machine = None;
+                        return Err(format!("carrick wait failed: {e:?}"));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = waiter.join();
+                        let _ = reader.join();
+                        self.machine = None;
+                        return Err("carrick waiter thread disconnected".to_owned());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let _ = running.kill();
+                        let res = end_rx
+                            .recv()
+                            .map_err(|_| "carrick waiter disconnected after kill".to_owned())?;
+                        let _ = waiter.join();
+                        let stdout_bytes = reader
+                            .join()
+                            .map_err(|_| "carrick stdout reader panicked".to_owned())??;
+                        let status = match res {
+                            Ok(end) if end.how == How::Exited => end_to_outcome_status(end),
+                            Ok(_) => OutcomeStatus::DidNotEnd,
+                            Err(e) => {
+                                self.machine = None;
+                                return Err(format!("carrick wait after kill failed: {e:?}"));
+                            }
+                        };
+                        return Ok(RunOutcome {
+                            status,
+                            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                        });
+                    }
+                }
             }
-            Err(_) => {
-                // Sequence hung in carrick: tear down the machine so the pipe closes and we get all output so far.
+
+            if Instant::now() >= safety_deadline {
                 if let Some(m) = self.machine.take() {
                     let _ = m.give_up();
                 }
                 let _ = waiter.join();
-                let stdout_bytes = out_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap_or_default();
                 let _ = reader.join();
-                Ok(RunOutcome {
-                    status: OutcomeStatus::DidNotEnd,
-                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                })
+                return Err("carrick play neither exited nor went idle within 30s".to_owned());
             }
+            thread::yield_now();
         }
     }
 }

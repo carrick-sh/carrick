@@ -33,7 +33,17 @@ const GETGID: u64 = number(104, 176);
 const FSTATFS: u64 = number(138, 44);
 const PPOLL: u64 = number(271, 73);
 const DUP3: u64 = number(292, 24);
+const PRLIMIT64: u64 = number(302, 261);
 const CLOSE_RANGE: u64 = number(436, 436);
+
+const RLIMIT_NOFILE: u64 = 7;
+const FIXED_NOFILE: u64 = 1024;
+
+#[repr(C)]
+struct Rlimit {
+    cur: u64,
+    max: u64,
+}
 
 #[cfg(target_arch = "x86_64")]
 const POLL: u64 = 7;
@@ -108,6 +118,24 @@ impl Out {
         let n = if b.len() < room { b.len() } else { room };
         self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
         self.len += n;
+    }
+    /// Prints the prefix bytes before an unmapped page (`PTR_HALF`).
+    ///
+    /// On arm64, `docs/linux.md` ("An answer whose end is in a bad address, on arm64") documents
+    /// that byte-copied calls leave unspecified prefix bytes unwritten ONLY when they return
+    /// `-EFAULT` (`-14`). All other return values (including success) are printed and compared
+    /// byte-for-byte. When omitted, `half=omitted(<n>)` records the exact byte count omitted.
+    fn half_bytes(&mut self, ret: i64, bytes: &[u8], whole_or_nothing: bool) {
+        #[cfg(target_arch = "aarch64")]
+        if !whole_or_nothing && ret == -14 {
+            self.bytes(b" half=omitted(");
+            self.u64(bytes.len() as u64);
+            self.bytes(b")");
+            return;
+        }
+        let _ = (ret, whole_or_nothing);
+        self.bytes(b" half=");
+        self.whole_buf(bytes);
     }
     fn byte(&mut self, b: u8) {
         if self.len < self.buf.len() {
@@ -364,6 +392,27 @@ fn as_bytes<T>(val: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((val as *const T) as *const u8, size_of::<T>()) }
 }
 
+/// Maps each distinct non-zero inode number seen in a sequence to a deterministic 1-based ID,
+/// so both ends of the same pipe match while distinct pipes stay distinct without leaking host inodes.
+fn norm_ino(ino: u64, seen: &mut [u64; 64], count: &mut usize) -> u64 {
+    if ino == 0 {
+        return 0;
+    }
+    let mut i = 0;
+    while i < *count {
+        if seen[i] == ino {
+            return (i + 1) as u64;
+        }
+        i += 1;
+    }
+    if *count < seen.len() {
+        seen[*count] = ino;
+        *count += 1;
+        return *count as u64;
+    }
+    0xffff_ffff
+}
+
 fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
     if data.len() < 8 || &data[0..4] != b"CSEQ" {
         shared::exit(11);
@@ -375,6 +424,8 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
     }
 
     let mut fds = [-1i32; SLOTS];
+    let mut seen_inos = [0u64; 64];
+    let mut seen_ino_count = 0usize;
     let mut out = Out::new();
     // SAFETY: single-threaded, static buffers accessed only in this loop.
     let io_buf = unsafe { &mut *(&raw mut IO_BUF) };
@@ -424,14 +475,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                         store_fd(step.slot_out2, ends[1] as i32, &mut fds);
                     }
                 } else if step.flags == PTR_HALF {
-                    // `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
-                    // byte-by-byte partial writes before a hole match Linux on x86-64, while
-                    // arm64 Linux leaves some prefix bytes unwritten on EFAULT.
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        out.bytes(b" half=");
-                        out.whole_buf(read_half(half_end, half_len));
-                    }
+                    out.half_bytes(ret, read_half(half_end, half_len), false);
                 }
             }
             OP_DUP => {
@@ -531,14 +575,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     out.bytes(b" buf=");
                     out.whole_buf(&io_buf[..check_len]);
                 } else if step.flags == PTR_HALF {
-                    // `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
-                    // byte-by-byte partial writes before a hole match Linux on x86-64, while
-                    // arm64 Linux leaves some prefix bytes unwritten on EFAULT.
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        out.bytes(b" half=");
-                        out.whole_buf(read_half(half_end, half_len));
-                    }
+                    out.half_bytes(ret, read_half(half_end, half_len), false);
                 }
             }
             OP_WRITE => {
@@ -590,11 +627,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     out.bytes(b" buf=");
                     out.whole_buf(&io_buf[..check_len]);
                     if step.flags == PTR_HALF {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            out.bytes(b" half=");
-                            out.whole_buf(read_half(half_end, half_len));
-                        }
+                        out.half_bytes(ret, read_half(half_end, half_len), false);
                     }
                 }
             }
@@ -664,7 +697,8 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 let ret = if step.op == OP_POLL {
                     #[cfg(target_arch = "x86_64")]
                     {
-                        call(POLL, [p_ptr, nfds, 0])
+                        let timeout = if step.arg3 == 1 { u64::MAX } else { 0 };
+                        call(POLL, [p_ptr, nfds, timeout])
                     }
                     #[cfg(target_arch = "aarch64")]
                     {
@@ -672,7 +706,12 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     }
                 } else {
                     let ts = Timespec { sec: 0, nsec: 0 };
-                    call(PPOLL, [p_ptr, nfds, (&raw const ts) as u64, 0, 8])
+                    let ts_ptr = if step.arg3 == 1 {
+                        0
+                    } else {
+                        (&raw const ts) as u64
+                    };
+                    call(PPOLL, [p_ptr, nfds, ts_ptr, 0, 8])
                 };
                 out.ret(ret);
                 if step.flags == PTR_VALID {
@@ -700,7 +739,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 if step.flags == PTR_VALID {
                     if ret == 0 {
                         st.st_dev = 0;
-                        st.st_ino = 0;
+                        st.st_ino = norm_ino(st.st_ino, &mut seen_inos, &mut seen_ino_count);
                         st.st_rdev = 0;
                         st.st_atime = 0;
                         st.st_atime_nsec = 0;
@@ -726,15 +765,35 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     // SAFETY: `copy` is `size_of::<StatBuf>()` initialized bytes.
                     let mut st_half: StatBuf =
                         unsafe { (copy.as_ptr() as *const StatBuf).read_unaligned() };
-                    st_half.st_dev = 0;
-                    st_half.st_ino = 0;
-                    st_half.st_rdev = 0;
-                    st_half.st_atime = 0;
-                    st_half.st_atime_nsec = 0;
-                    st_half.st_mtime = 0;
-                    st_half.st_mtime_nsec = 0;
-                    st_half.st_ctime = 0;
-                    st_half.st_ctime_nsec = 0;
+                    let old_u64 = u64::from_ne_bytes([OLD; 8]);
+                    if st_half.st_dev != old_u64 {
+                        st_half.st_dev = 0;
+                    }
+                    if st_half.st_ino != old_u64 {
+                        st_half.st_ino =
+                            norm_ino(st_half.st_ino, &mut seen_inos, &mut seen_ino_count);
+                    }
+                    if st_half.st_rdev != old_u64 {
+                        st_half.st_rdev = 0;
+                    }
+                    if st_half.st_atime != old_u64 as i64 {
+                        st_half.st_atime = 0;
+                    }
+                    if st_half.st_atime_nsec != old_u64 as i64 {
+                        st_half.st_atime_nsec = 0;
+                    }
+                    if st_half.st_mtime != old_u64 as i64 {
+                        st_half.st_mtime = 0;
+                    }
+                    if st_half.st_mtime_nsec != old_u64 as i64 {
+                        st_half.st_mtime_nsec = 0;
+                    }
+                    if st_half.st_ctime != old_u64 as i64 {
+                        st_half.st_ctime = 0;
+                    }
+                    if st_half.st_ctime_nsec != old_u64 as i64 {
+                        st_half.st_ctime_nsec = 0;
+                    }
                     if (st_half.st_mode & S_IFMT) == S_IFIFO {
                         if st_half.st_uid == my_uid {
                             st_half.st_uid = 0;
@@ -743,15 +802,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                             st_half.st_gid = 0;
                         }
                     }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        out.bytes(b" half=");
-                        out.whole_buf(&as_bytes(&st_half)[..slice.len()]);
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        let _ = st_half;
-                    }
+                    out.half_bytes(ret, &as_bytes(&st_half)[..slice.len()], false);
                 }
             }
             OP_FSTATFS => {
@@ -797,15 +848,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                         sfs_half.f_ffree = 0;
                         sfs_half.f_flags = 0;
                     }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        out.bytes(b" half=");
-                        out.whole_buf(&as_bytes(&sfs_half)[..slice.len()]);
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        let _ = sfs_half;
-                    }
+                    out.half_bytes(ret, &as_bytes(&sfs_half)[..slice.len()], false);
                 }
             }
             OP_LSEEK => {
@@ -824,9 +867,13 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 let a_ptr = ptr_for(step.flags, addr.as_mut_ptr() as u64, half_end, half_len);
                 let ret = call(GETPEERNAME, [fd, a_ptr, (&raw mut len) as u64]);
                 out.ret(ret);
+                out.bytes(b" len=");
+                out.whole_buf(as_bytes(&len));
                 if step.flags == PTR_VALID {
                     out.bytes(b" buf=");
                     out.whole_buf(&addr);
+                } else if step.flags == PTR_HALF {
+                    out.half_bytes(ret, read_half(half_end, half_len), false);
                 }
             }
             OP_IGNORE_SIGPIPE => {
@@ -851,6 +898,24 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
 }
 
 fn main(_start: Start) {
+    // Hold `RLIMIT_NOFILE` at 1024 on both real Linux and carrick regardless of the host's `ulimit -n`.
+    let mut rlim = Rlimit { cur: 0, max: 0 };
+    if call(PRLIMIT64, [0, RLIMIT_NOFILE, 0, (&raw mut rlim) as u64]) != 0 {
+        shared::exit(42);
+    }
+    if rlim.max < FIXED_NOFILE {
+        shared::exit(42);
+    }
+    if rlim.cur != FIXED_NOFILE {
+        let want = Rlimit {
+            cur: FIXED_NOFILE,
+            max: rlim.max,
+        };
+        if call(PRLIMIT64, [0, RLIMIT_NOFILE, (&raw const want) as u64, 0]) != 0 {
+            shared::exit(42);
+        }
+    }
+
     if call(DUP3, [1, TRACE_FD, O_CLOEXEC]) < 0 {
         shared::exit(10);
     }

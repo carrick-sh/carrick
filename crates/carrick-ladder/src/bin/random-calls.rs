@@ -23,6 +23,39 @@ fn main() -> std::process::ExitCode {
             "--prove-planted" => {
                 use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
                 let exe = env::current_exe().expect("current exe");
+                let parse_diffs = |stderr: &str| -> Option<usize> {
+                    stderr.lines().rev().find_map(|line| {
+                        let rest = line.split("diffs=").nth(1)?;
+                        let num = rest.split_whitespace().next()?;
+                        num.parse::<usize>().ok()
+                    })
+                };
+                // 1. Healthy run first: must exit 0 and report diffs=0.
+                let healthy = std::process::Command::new(&exe)
+                    .env_remove("CARRICK_PLANTED")
+                    .args([
+                        "--seed",
+                        "1",
+                        "--count",
+                        &PLANTED_BUDGET.to_string(),
+                        "--max-diffs",
+                        "1",
+                    ])
+                    .output()
+                    .expect("spawn healthy random-calls");
+                let healthy_err = String::from_utf8_lossy(&healthy.stderr);
+                if !healthy.status.success() || parse_diffs(&healthy_err) != Some(0) {
+                    eprintln!(
+                        "FAIL: healthy run was NOT green (status={:?}):\n{}\n{}",
+                        healthy.status,
+                        String::from_utf8_lossy(&healthy.stdout),
+                        healthy_err
+                    );
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("OK: healthy run green across {PLANTED_BUDGET} seeds");
+
+                // 2. Each planted mistake must exit non-zero AND report at least one real difference.
                 for &mistake in PLANTED_MISTAKES {
                     let out = std::process::Command::new(&exe)
                         .env("CARRICK_PLANTED", mistake)
@@ -36,14 +69,18 @@ fn main() -> std::process::ExitCode {
                         ])
                         .output()
                         .expect("spawn random-calls");
-                    if out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let diffs = parse_diffs(&stderr).unwrap_or(0);
+                    let has_mismatch = stdout.contains("=== MISMATCH seed=");
+                    if out.status.success() || diffs == 0 || !has_mismatch {
                         eprintln!(
-                            "FAIL: {mistake} was NOT caught within {PLANTED_BUDGET} seeds!\n{}",
-                            String::from_utf8_lossy(&out.stderr)
+                            "FAIL: {mistake} did NOT report a difference within {PLANTED_BUDGET} seeds (status={:?}, diffs={diffs}, has_mismatch={has_mismatch})!\n{stdout}\n{stderr}",
+                            out.status
                         );
                         return ExitCode::FAILURE;
                     }
-                    eprintln!("OK: caught {mistake}");
+                    eprintln!("OK: caught {mistake} (diffs={diffs})");
                 }
                 eprintln!(
                     "all {} planted mistakes caught within {PLANTED_BUDGET} seeds",
@@ -53,22 +90,24 @@ fn main() -> std::process::ExitCode {
             }
             "--build-play" => {
                 use carrick_ladder::programs::{self, ProgramKind, Spec, TargetArch};
-                let spec = Spec {
-                    name: "play",
-                    kind: ProgramKind::Linux,
-                };
-                let dir =
-                    std::env::temp_dir().join(format!("carrick-build-play-{}", std::process::id()));
-                let _ = std::fs::create_dir_all(&dir);
-                for arch in TargetArch::ALL {
-                    let bytes = programs::build(&spec, arch, &dir).expect("build play");
-                    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("programs")
-                        .join(format!("play.{}", arch.name()));
-                    std::fs::write(&out, &bytes).expect("write play binary");
-                    eprintln!("wrote {} ({} bytes)", out.display(), bytes.len());
+                for name in ["play", "pipe_efault"] {
+                    let spec = Spec {
+                        name,
+                        kind: ProgramKind::Linux,
+                    };
+                    let dir = std::env::temp_dir()
+                        .join(format!("carrick-build-{name}-{}", std::process::id()));
+                    let _ = std::fs::create_dir_all(&dir);
+                    for arch in TargetArch::ALL {
+                        let bytes = programs::build(&spec, arch, &dir).expect("build program");
+                        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("programs")
+                            .join(format!("{name}.{}", arch.name()));
+                        std::fs::write(&out, &bytes).expect("write program binary");
+                        eprintln!("wrote {} ({} bytes)", out.display(), bytes.len());
+                    }
+                    let _ = std::fs::remove_dir_all(&dir);
                 }
-                let _ = std::fs::remove_dir_all(&dir);
                 return ExitCode::SUCCESS;
             }
             "--seed" => {
@@ -114,7 +153,8 @@ fn main() -> std::process::ExitCode {
     let mut total = 0u64;
     let mut checked = 0u64;
     let mut both_hung = 0u64;
-    let mut linux_nondet = 0u64;
+    let mut discarded_seeds: Vec<u64> = Vec::new();
+    let mut runner_errors = 0usize;
     let mut rules = RuleCounts::default();
     let mut total_diffs = 0usize;
     let mut distinct = BTreeSet::new();
@@ -133,12 +173,17 @@ fn main() -> std::process::ExitCode {
         let seq = generate_pipes(seed, arch);
         match runner.run_native_checked(&seq) {
             NativeResult::NonDeterministic => {
-                linux_nondet += 1;
+                discarded_seeds.push(seed);
+            }
+            NativeResult::Error(e) => {
+                runner_errors += 1;
+                eprintln!("ERROR seed={seed}: native runner failed: {e}");
+                break;
             }
             NativeResult::Ok(linux) => {
                 checked += 1;
                 let (arm_steps, arm_bytes) =
-                    carrick_ladder::random::count_arm64_omitted_half_bytes(&seq, arch);
+                    carrick_ladder::random::count_arm64_omitted_half_bytes(&linux.stdout);
                 rules.arm64_partial_write_before_hole_steps += arm_steps;
                 rules.arm64_partial_write_before_hole_bytes += arm_bytes;
                 let carrick = runner.run_carrick(&seq);
@@ -163,8 +208,9 @@ fn main() -> std::process::ExitCode {
         seed = seed.wrapping_add(1);
     }
 
+    let linux_nondet = discarded_seeds.len() as u64;
     eprintln!(
-        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}) known_rules=({rules})",
+        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}, seeds={discarded_seeds:?}) known_rules=({rules})",
         started.elapsed(),
         distinct.len()
     );
@@ -172,7 +218,7 @@ fn main() -> std::process::ExitCode {
     if too_many_discarded {
         eprintln!("ERROR: discarded {linux_nondet}/{total} (> 1%) — generator defect");
     }
-    if total_diffs > 0 || too_many_discarded {
+    if total_diffs > 0 || too_many_discarded || runner_errors > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

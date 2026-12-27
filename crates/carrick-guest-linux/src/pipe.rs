@@ -83,6 +83,8 @@ impl<S: Sys> Pipes<S> {
             turn: Mutex::new(ring),
             readers: Side::new(There::Nothing),
             writers: Side::new(There::Something),
+            #[cfg(carrick_planted)]
+            failed_write: core::sync::atomic::AtomicBool::new(false),
         };
         let pipe = Ref::new(at, &self.all, pipe)?;
         Ok((Reading(pipe.clone()), Writing(pipe)))
@@ -95,6 +97,8 @@ struct Pipe<S: Sys> {
     turn: Mutex<Ring<S>, SizeL, S>,
     readers: Side<S>,
     writers: Side<S>,
+    #[cfg(carrick_planted)]
+    failed_write: core::sync::atomic::AtomicBool,
 }
 impl<S: Sys> Pooled for Pipe<S> {
     /// Its pages go with it.
@@ -157,7 +161,11 @@ impl Seen {
             There::Nothing => PollEvents::NONE,
         };
         if self.others_gone {
-            found.with(gone)
+            if wrong!(PollHidesBytesAfterHangUp) {
+                PollEvents::NONE.with(gone)
+            } else {
+                found.with(gone)
+            }
         } else {
             found
         }
@@ -566,6 +574,9 @@ impl<S: Sys> Reading<S> {
             if done > 0 || end {
                 return Ok(Turn::Ends(Rest::Nothing));
             }
+            if wrong!(BlockingReadNeverWaits) {
+                return Ok(Turn::FoundNothing(None));
+            }
             if wrong!(AReaderAsksAgain) {
                 asked = None
             }
@@ -579,7 +590,21 @@ impl<S: Sys> Reading<S> {
     };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        self.0.readers.look(at, Self::POLLED)
+        let found = self.0.readers.look(at, Self::POLLED);
+        #[cfg(carrick_planted)]
+        if wrong!(PollBlindAfterFailedWrite)
+            && self
+                .0
+                .failed_write
+                .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return if found.has(PollEvent::HUP) {
+                PollEvents::NONE.with(PollEvent::HUP)
+            } else {
+                PollEvents::NONE
+            };
+        }
+        found
     }
     /// Sleeps until poll(2) finds something of `wanted` or the end, and says all that it finds then.
     pub(crate) fn polls(
@@ -642,7 +667,15 @@ impl<S: Sys> Writing<S> {
                 return Err(nobody_reads(at).into());
             }
             let before = *done;
-            ring.write(at, me, from, done)?;
+            let wrote = ring.write(at, me, from, done);
+            #[cfg(carrick_planted)]
+            if wrong!(PollBlindAfterFailedWrite)
+                && matches!(wrote, Err(PipeEnd::Refused(Errno::EFAULT)))
+            {
+                pipe.failed_write
+                    .store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+            wrote?;
             if from.left() == 0 {
                 return Ok(Turn::Ends(Rest::Nothing));
             }
