@@ -386,7 +386,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | The first thread ends by itself | the process stays, and no `wait4` sees an end until the last thread has gone |
 | The process's status, if all ended by themselves | the *last* one's |
 | `exit_group` beside them | its status, whatever the others say |
-| The word of `CLONE_CHILD_CLEARTID` | becomes 0, with a wake that isn't private, at each kind of end, SIGKILL and `exit_group` too. Only if somebody else has the same memory still: so not for the last one who has it. At `execve` the words of the threads that it ends become 0, and that of the thread which runs the new program stays. In memory that may only be read: nothing happens |
+| The word of `CLONE_CHILD_CLEARTID` | becomes 0, with a wake that isn't private, at each kind of end, SIGKILL and `exit_group` too. Only if somebody else has the same memory still: so not for the last one who has it. At `execve` the words of the threads that it ends become 0, and that of the thread which runs the new program stays. In memory that may only be read the word stays. Whoever sleeps there is woken if the memory is shared, and only then *(record `set_tid_address-unwritable`)* |
 | Robust list | walked before the word is cleared, at each kind of end and at `execve`. Each word that has this thread's number becomes `FUTEX_OWNER_DIED`, and keeps `FUTEX_WAITERS`. One is woken if that was set, and that wake isn't private. A list in a circle ends, because the walk stops after 2,048 |
 
 *`clone`, `clone3`, `vfork`:*
