@@ -417,13 +417,6 @@ impl<'a, S: Sys> Cx<'a, S> {
         cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
     }
-    /// Until its call is over, each wake that this thread makes crosses to another CPU at once. Otherwise its CPU may put one off until the
-    /// call sleeps or is over ([owes](ThisCpu::owes) it). For a call that does something long after such a wake.
-    pub fn owes_no_more(&self) {
-        if !wrong!(ALoansEndIsOwedToo) {
-            ThisCpu::<S>::mine().calls.set(false)
-        }
-    }
     /// The CPU that runs this thread just now.
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
@@ -579,8 +572,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
                 ThisCpu::<S>::mine().calls.set(true);
-                role.syscall(self, imm);
-                ThisCpu::<S>::mine().call_is_over()
+                role.syscall(self, imm)
             }
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
@@ -637,6 +629,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
+        ThisCpu::<S>::mine().calls.set(false); // whoever it wakes from here on isn't for its CPU to keep: it may still have much to do
         let Cx {
             mut at,
             me,

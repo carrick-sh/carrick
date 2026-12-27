@@ -32,6 +32,8 @@ use carrick_wire::{
 mod clocks;
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/debts.rs"]
+mod debts;
 #[path = "fake_linux/execs.rs"]
 mod execs;
 #[path = "fake_linux/futexes.rs"]

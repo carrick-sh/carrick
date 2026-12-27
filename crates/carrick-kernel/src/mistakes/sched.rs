@@ -80,8 +80,9 @@ carrick_wire::mistakes! {
     LaterTimeOnAnyClock => ["carrick-ladder a_time_on_another_cpus_clock"
         says "failed: halt 0 (done="];
     /// The alarm has rung too early, and its CPU thinks that it is still set.
-    RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
-        says "whoever is to end it still sleeps"] only_waits 1;
+    RungAlarmStaysSet => [
+        "carrick-ladder a_deadline_passes_while_a_program_runs" says "whoever is to end it still sleeps",
+        "carrick-ladder threads::an_old_alarm_before_a_sleepers_time" says "whether it's over after 10 ms"] only_waits 1;
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
         says "a program computes that should have ended"] only_waits 1;
@@ -244,14 +245,8 @@ carrick_wire::mistakes! {
     ADebtIsForgotten => ["carrick-ladder debts::a_waker_that_goes_on_pays"
         says "wakes for one that was owed"];
     /// No CPU ever puts off a wake.
-    EachWakeCrosses => ["carrick-ladder debts::a_byte_there_and_back_needs_one_cpu"
-        says "wakes in the rounds"];
-    /// The host's reply comes in the middle of a program's call. The wake that it makes is put off as if the call had made it.
-    TheHostsWakesAreOwedToo => ["carrick-ladder debts::the_hosts_reply_is_never_owed"
-        says "wakes for the host's reply"];
-    /// A program becomes another one and gives back the memory that it had from its parent. Its CPU puts off the parent's wake.
-    ALoansEndIsOwedToo => ["carrick-ladder debts::a_lender_goes_on_at_once"
-        says "wakes for the lender"];
+    EachWakeCrosses => ["carrick-ladder debts::the_first_two_wakes_cross"
+        says "wakes in a later round"];
     /// A CPU owes a wake and sets no limit, and its program computes.
     ADebtHasNoLimit => ["carrick-ladder debts::the_brake_rings"
         says "alarms for a CPU that owes a wake"];
@@ -260,7 +255,7 @@ carrick_wire::mistakes! {
         says "wakes before a long call is over"];
     /// A thread sleeps, whenever that is, and it counts as soon.
     EachSleepIsSoon => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
-        says "wakes for one that sleeps late"];
+        says "wakes by one that sleeps late"];
     /// A thread has slept soon after one wake, and that's enough.
     OnceIsEnough => ["carrick-ladder debts::the_first_two_wakes_cross"
         says "wakes in the first two rounds"];
@@ -269,12 +264,12 @@ carrick_wire::mistakes! {
         says "wakes in the first two rounds"];
     /// A CPU has put off a wake for nothing, and does it again at the next one.
     AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
-        says "wakes after a wrong guess"];
+        says "wakes with a wrong guess"];
     /// The same once it has shown it twice again. So a program with two short rounds before each long one loses each time.
     AWrongGuessCostsNothing => ["carrick-ladder debts::who_is_wrong_each_time_seldom_owes"
         says "wakes put off by a program that is wrong each time"];
     /// The waker sleeps soon, and that's enough, though the woken one works for long.
-    OneIsEnough => ["carrick-ladder debts::one_that_works_for_long_is_never_carried"
+    OneIsEnough => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
         says "wakes for one that works for long"];
     /// A CPU has nothing to do, and turns off the alarm that nobody waits for any more. The next thread sets it again.
     AnIdleCpuTakesItsAlarmBack => [

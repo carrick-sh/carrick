@@ -104,12 +104,12 @@ pub struct ThisCpu<S: Sys> {
     /// other CPU was about to take it. This CPU looks before it goes on with a program, however long the thread that
     /// it has now stays in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
-    /// The program that runs here is in a call, and hasn't slept there.
+    /// The program that runs here is in a call, and hasn't slept there. It's over at the last look before the program.
     pub(crate) calls: Cell<bool>,
-    /// It does what others want of it just now. Then no wake is the running program's own.
-    pub(crate) drains: Cell<bool>,
     /// When the thread that runs here has woken another one in a call.
     woke: Cell<Woke>,
+    /// It has, or this CPU still owes a wake. Most calls end with a look at this and nothing else.
+    has_woken: Cell<bool>,
     /// This CPU owes a wake, or did: the queue knows ([`RunQueue::owes`]).
     owes: Cell<bool>,
     /// Then it pays at the latest, whatever its program does.
@@ -148,8 +148,8 @@ impl<S: Sys> ThisCpu<S> {
             thread: Cell::new(0),
             came: Cell::new(false),
             calls: Cell::new(false),
-            drains: Cell::new(false),
             woke: Cell::new(Woke::Nobody),
+            has_woken: Cell::new(false),
             owes: Cell::new(false),
             brake: Cell::new(None),
             brakes_after,
@@ -176,12 +176,6 @@ impl<S: Sys> ThisCpu<S> {
     /// program's turn, and an idle CPU's sleep. That goes for an earlier time too, which a call may set, or an
     /// errand. That something has come is in [`came`](ThisCpu::came).
     pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
-        let before = self.drains.replace(true);
-        let first = self.does_all(at);
-        self.drains.set(before);
-        first
-    }
-    fn does_all(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -222,7 +216,7 @@ impl<S: Sys> ThisCpu<S> {
                 let is_over = *end <= now;
                 if is_over {
                     self.brake.set(None);
-                    self.woke.set(Woke::AndGoesOn)
+                    self.goes_on()
                 }
                 !is_over
             });
@@ -241,18 +235,23 @@ impl<S: Sys> ThisCpu<S> {
             return first;
         }
     }
-    /// Whether this CPU looks at the queue before it goes on with a program: something [came](ThisCpu::came), or it owes a wake and the
-    /// thread that made it doesn't sleep after all.
+    /// Whether this CPU looks at the queue before it goes on with a program: something [came](ThisCpu::came). If this is the end of a call
+    /// that has woken somebody, or of the next one, it sees to that first.
     pub(crate) fn has_to_look(&self) -> bool {
-        self.came.take() || self.owes.get() && self.woke.get() == Woke::AndGoesOn
+        let was_a_call = self.calls.replace(false);
+        if self.has_woken.get() && was_a_call {
+            self.call_is_over()
+        }
+        self.came.take()
     }
     /// The same in the middle of a long call, where the CPU never keeps a debt.
     fn has_to_look_now(&self) -> bool {
         self.came.take() || self.owes.get() && !wrong!(ALongCallKeepsItsDebt)
     }
     /// The program goes on now. The first time after a wake its CPU takes the debt along, and sets a limit. The next call must sleep.
-    pub(crate) fn call_is_over(&self) {
-        self.calls.set(false);
+    #[cold]
+    #[inline(never)]
+    fn call_is_over(&self) {
         match self.woke.get() {
             Woke::InThisCall(then) => {
                 self.woke.set(Woke::BeforeThisCall(then));
@@ -262,10 +261,18 @@ impl<S: Sys> ThisCpu<S> {
                     self.alarm_by(end)
                 }
             }
-            Woke::BeforeThisCall(_) if !wrong!(ADebtIsForgotten) => self.woke.set(Woke::AndGoesOn),
+            Woke::BeforeThisCall(_) if !wrong!(ADebtIsForgotten) => self.goes_on(),
             // Its sleep came to nothing, because what it waited for was there by then.
-            Woke::Nobody if self.owes.get() => self.woke.set(Woke::AndGoesOn),
-            Woke::BeforeThisCall(_) | Woke::Nobody | Woke::AndGoesOn => {}
+            Woke::Nobody if self.owes.get() => self.goes_on(),
+            Woke::Nobody => self.has_woken.set(false),
+            Woke::BeforeThisCall(_) | Woke::AndGoesOn => {}
+        }
+    }
+    /// It hasn't slept after its wake. If its CPU still owes that one, it pays now.
+    fn goes_on(&self) {
+        self.woke.set(Woke::AndGoesOn);
+        if self.owes.get() {
+            self.came.set(true)
         }
     }
     /// The queue has seen to it: this CPU owes nothing any more.
@@ -277,6 +284,7 @@ impl<S: Sys> ThisCpu<S> {
     fn has_nobody(&self) {
         self.calls.set(false);
         self.woke.set(Woke::Nobody);
+        self.has_woken.set(false);
         self.has_paid()
     }
     /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
@@ -1522,7 +1530,7 @@ impl RunQueue {
         let Taken { seat, pays, .. } = self.take_and_pay(cpu);
         match pays {
             PutAction::Wake(other) => (seat, Some(other)),
-            _ => (seat, None),
+            PutAction::ArmOwnSlice | PutAction::Owes | PutAction::Nothing => (seat, None),
         }
     }
     #[cfg(test)]
@@ -1984,9 +1992,10 @@ unsafe fn ready_at_end<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, place: PlaceIn) {
     let desk = Desk::<A>::here();
     let me = desk.cpu.id();
-    let own = desk.own_wake();
     // SAFETY: the caller's.
     let (action, looks) = desk.queue.with(at, |queue, _| unsafe {
+        // While no CPU sleeps, nobody can be kept from one, and nothing is to be learned. So it doesn't even ask what time it is.
+        let own = (queue.asleep != 0).then(|| desk.own_wake()).flatten();
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
         let thread = seat.as_ref().thread::<A>().as_ref();
         let joins = if place == PlaceIn::AtEnd {
@@ -2126,20 +2135,19 @@ impl<A: Arch> Desk<A> {
     }
     /// Is the wake that this CPU is about to make one of its program's own? These aren't:
     ///
-    /// - what the host, the clock or another CPU wants of this one, though a program's call may be in the middle of something here,
     /// - a wake by a thread on its way out, which may still have much to do (it's in no call any more),
-    /// - a wake by a call that has slept, or that does something long after it and says so: [`Cx::owes_no_more`](crate::Cx::owes_no_more).
+    /// - a wake by a call that has slept.
     ///
     /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then, and if the CPU doesn't have to look for another
-    /// thread anyway.
+    /// thread anyway. It has to when the host, the clock or another CPU wants something of it, so what comes of that is never put off.
     fn own_wake(&self) -> Option<OwnWake> {
-        let drains = self.cpu.drains.get() && !wrong!(TheHostsWakesAreOwedToo);
-        if !self.cpu.calls.get() || drains {
+        if !self.cpu.calls.get() {
             return None;
         }
         // SAFETY: the thread runs here, so it is there.
         let this = unsafe { self.seat.get()?.as_ref() };
         let at = A::now();
+        self.cpu.has_woken.set(true);
         match self.cpu.woke.get() {
             // It counts from the first one.
             Woke::InThisCall(_) | Woke::BeforeThisCall(_) => {}
@@ -2360,23 +2368,15 @@ impl<A: Arch> Desk<A> {
             }
             self.cpu.came.set(false);
             self.cpu.slice_ended.set(false);
-            let (
-                Taken {
-                    seat,
-                    pays,
-                    woken_at,
-                },
-                needs_alarm,
-            ) = self.queue.with(at, |queue, _| {
+            let (Taken { seat, pays, .. }, needs_alarm) = self.queue.with(at, |queue, _| {
                 let taken = queue.take_and_pay(id);
+                if let Some(then) = taken.woken_at {
+                    queue.has_crossed(Ticks(A::now().0.saturating_sub(then.0)))
+                }
                 (taken, queue.needs_alarm(id))
             });
             if let PutAction::Wake(_) = pays {
                 self.do_put_action(pays) // whatever else it may say is in `needs_alarm`
-            }
-            if let Some(then) = woken_at {
-                let took = Ticks(A::now().0.saturating_sub(then.0));
-                self.queue.with(at, |queue, _| queue.has_crossed(took))
             }
             if let Some(seat) = seat {
                 count::<Real<A>>(Count::Switch);

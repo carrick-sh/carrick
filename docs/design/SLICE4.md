@@ -817,6 +817,13 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 - At the end of a slice the running thread goes behind the others by `give_way`, as it does today when something has come. If still more wait, this CPU gives the next one a new slice, and interrupts *one* other CPU that has no end yet. So after a few slices every busy CPU takes turns, and nobody is interrupted by each new thread.
 - The alarm is the earlier of the slice's end and the CPU's next time. `catch_up` already sets one alarm for all (`sched.rs:115–131`).
 - An alarm that nobody waits for any more stays, also when the CPU goes to sleep. It rings at most once for nothing. Taking it back and setting the next one would be two trips out of the guest for each sleep (#5236).
+
+**A CPU may put off a wake, if its thread is about to sleep anyway** (#5236). Two threads that hand something to and fro never work at the same time. If each wake crosses to another CPU, it costs an interrupt, and a CPU that sleeps has to wake. So the CPU of the waker may *owe* the wake: whoever was woken waits in that CPU's own line, and the debt names him.
+
+- **Who may:** only if both have shown that they sleep soon. *Soon* means in the same call as their wake or in the next one, and in less time than another CPU has lately needed to come. The queue measures that. Both must have done so after each of their last two wakes. If the waker alone had to, a thread that computes for long would move to the waker's CPU, and the CPU that it left would sleep for longer.
+- **How it ends:** the waker sleeps, and its CPU takes the thread. Or another CPU runs out of work and takes it. Or the waker goes on: at the end of its next call, at a pause of a long one, or after 300 µs, its CPU wakes another one. That limit is an alarm.
+- **What a wrong guess costs:** the thread has to show it twice again. And it may lose a twentieth of its time at most: 20 times what the guess has cost has to go by, and no more than one limit is saved up. So two threads that wake each other lose a tenth at most.
+- **What must hold:** if a CPU sleeps and a thread waits that may run anywhere, a CPU comes for that thread or owes it. `model/turns.rs` checks this after each hold, with two and three CPUs. The clock and who may owe are in `fake_linux/debts.rs`.
 - `give_way` also leaves a CPU that the thread may no longer run on, even if nobody waits.
 
 **Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.

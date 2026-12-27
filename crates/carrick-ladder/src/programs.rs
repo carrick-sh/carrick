@@ -1534,8 +1534,25 @@ mod tests {
             let timed = TIMED.iter().find(|timed| timed.name == name);
             timed.expect(name).args()
         };
-        let all = ["contended", "contended-long", "trees"].map(told);
-        let want = ["6000000 4 short", "400000 4 long", "4 16 120"];
+        let all = [
+            "contended",
+            "contended-long",
+            "trees",
+            "phases-20",
+            "phases-100",
+            "phases-500",
+            "phases-change",
+        ];
+        let all = all.map(told);
+        let want = [
+            "6000000 4 short",
+            "400000 4 long",
+            "4 16 120",
+            "60000 20",
+            "15000 100",
+            "3000 500",
+            "5000 300 after-two-short",
+        ];
         assert_eq!(all, want.map(|one| [one]), "what the threads are told");
     }
     /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.
