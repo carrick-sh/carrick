@@ -85,6 +85,9 @@ pub trait Sys: Platform {
     /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
     /// so tests can assert a bound on exclusive fault holds.
     fn exclusive_touch() {}
+    /// Called between chunks of copying an address space while `layout.is_forking` is true, so
+    /// tests on a fake CPU can stop mid-fork.
+    fn in_fork() {}
     /// Lends `f` this CPU's [`Pocket`]. Only the current CPU ever touches it, and it must not sleep
     /// while the borrow lasts. Returns `None` while no pocket is wired (the kernel doesn't wire one
     /// yet, so callers go straight to `FreeFrames`).

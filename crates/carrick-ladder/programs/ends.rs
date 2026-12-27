@@ -12,6 +12,8 @@
 //!   soon. The others are killed right after the `fork`, and on one CPU none of those has begun.
 //! - `beside-exit` and `beside-exec`: a child runs beside process 1 in the same memory (`CLONE_VM`), and goes like the first and the third.
 //! - `waits-exit` and `waits-exec`: it has a copy, and process 1 waits until it has gone, or has become another program (`CLONE_VFORK`).
+//! - `refused-exit`: before each child of `beside-exit`, `clone` refuses one, with `CLONE_VM` or with `CLONE_VFORK`: its thread pointer
+//!   (`CLONE_SETTLS`) is an address of the kernel's. arm64 takes that one, so nobody is refused there.
 //!
 //! Every second child begins a session of its own, and so a group.
 
@@ -158,6 +160,8 @@ const SIGCHLD: u64 = 17;
 const CLONE_VM: u64 = 0x100;
 /// The parent waits until the child has gone, or has become another program.
 const CLONE_VFORK: u64 = 0x4000;
+/// The child gets a thread pointer of its own.
+const CLONE_SETTLS: u64 = 0x8_0000;
 /// 0 in the child, and the child's number in its parent.
 fn fork() -> u64 {
     must(call(CLONE, [SIGCHLD]))
@@ -214,22 +218,29 @@ enum How {
 struct Way {
     how: How,
     flags: u64,
+    /// Somebody is refused before each child.
+    refuses: bool,
 }
 use How::*;
 impl Way {
     fn of(word: &[u8]) -> Way {
+        let refuses = word == b"refused-exit";
         let (how, flags) = match word {
             b"exit" => (Exits, 0),
             b"orphan" => (LeavesAnOrphan, 0),
             b"exec" => (Becomes, 0),
             b"kill" => (IsKilled, 0),
-            b"beside-exit" => (Exits, CLONE_VM),
+            b"beside-exit" | b"refused-exit" => (Exits, CLONE_VM),
             b"beside-exec" => (Becomes, CLONE_VM),
             b"waits-exit" => (Exits, CLONE_VFORK),
             b"waits-exec" => (Becomes, CLONE_VFORK),
             _ => exit(2),
         };
-        Way { how, flags }
+        Way {
+            how,
+            flags,
+            refuses,
+        }
     }
 }
 impl How {
@@ -251,7 +262,17 @@ const SIGKILL: u64 = 9;
 const CODE: u32 = 7;
 
 /// One child, which ends as it was told. It's the one with this number.
-fn child(Way { how, flags }: Way, number: u64) {
+fn child(
+    Way {
+        how,
+        flags,
+        refuses,
+    }: Way,
+    number: u64,
+) {
+    if refuses {
+        is_refused(number)
+    }
     if flags == CLONE_VM {
         return child_beside(how, number);
     }
@@ -269,6 +290,23 @@ fn child(Way { how, flags }: Way, number: u64) {
         return;
     }
     goes(how, number, says)
+}
+/// No program can have an address of the kernel's as its thread pointer. So there is no child, and nobody waits for one.
+fn is_refused(number: u64) {
+    const KERNELS: u64 = 1 << 63;
+    const EPERM: i64 = -1;
+    if cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let kind = if number % 2 == 0 {
+        CLONE_VM
+    } else {
+        CLONE_VFORK
+    };
+    // A child that is there all the same leaves here too.
+    if call(CLONE, [kind | CLONE_SETTLS | SIGCHLD, 0, 0, 0, KERNELS]) != EPERM {
+        exit(1)
+    }
 }
 /// The same in this memory. The child with the same stack before this one has gone: `main` waits for all of them together.
 fn child_beside(how: How, number: u64) {

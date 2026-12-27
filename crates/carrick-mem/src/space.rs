@@ -5,7 +5,7 @@ use crate::{
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
-    tables::{Missing, Old, Shootdown, Spare, Tables, To},
+    tables::{Counts, Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
@@ -49,12 +49,16 @@ pub struct SpaceNr(Nr);
 /// Whoever has the list goes by the page tables, and not by what a CPU remembers of them. So nobody lets go of it before every CPU has
 /// heard of the entries that changed, and may find those that are new. Only a longer change may leave the first for later, and then the
 /// list [says so](Layout::is_halfway). A test build looks each time.
+///
+/// One new entry isn't such a change: a page that only gets back its right to write ([`Tables::adds_write`]). Another CPU may still
+/// refuse to write there when the list is free again. It has the same page, and its next look finds the right.
 #[expect(
     clippy::disallowed_types,
     reason = "a count for a check. Whoever changes it has the list, and a shootdown can't show that"
 )]
 pub(crate) struct LayoutLock<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
+    counts: Counts<S>,
     /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them. The kernel that ships has
     /// the field too, and never uses it.
     unheard: atomic::AtomicUsize,
@@ -63,6 +67,7 @@ impl<S: Sys> LayoutLock<S> {
     fn new(tables: Tables<S>) -> LayoutLock<S> {
         LayoutLock {
             layout: RwMutex::new(Layout::new(tables)),
+            counts: Counts::new(),
             unheard: 0.into(),
         }
     }
@@ -84,8 +89,12 @@ impl<S: Sys> LayoutLock<S> {
                     )
                 }
                 layout.tables.are_published();
+                layout.tables.tells(&self.counts);
                 done
             })
+    }
+    pub(crate) fn counts(&self) -> &Counts<S> {
+        &self.counts
     }
     fn try_read<H: MaySleep, R>(
         &self,
@@ -117,6 +126,7 @@ impl<S: Sys> LayoutLock<S> {
                 )
             }
             layout.tables.are_published();
+            layout.tables.tells(&self.counts);
             done
         })
     }
@@ -1643,12 +1653,27 @@ impl<S: Sys> Pooled for Space<S> {
         );
     }
 }
+/// Whether a wait on `Space::change` ends on a kill (`End`, for normal calls) or stays until the
+/// in-progress change finishes (`Stay`, only for the kernel's leaving/`Sole` helpers).
+#[derive(Clone, Copy)]
+pub(crate) enum OnKill {
+    End,
+    Stay,
+}
+
+#[derive(Clone, Copy)]
+struct PageWant {
+    va: UserVa,
+    access: Access,
+    on_kill: OnKill,
+}
+
 impl<S: Sys> Space<S> {
     /// An empty one.
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
         Space::with_notes(at, None)
     }
-    fn with_notes<H: MayWaitForever>(
+    fn with_notes<H: MayAllocate>(
         at: &mut At<'_, H>,
         notes: Notes,
     ) -> Result<Ref<Space<S>>, NoMemory> {
@@ -1658,14 +1683,15 @@ impl<S: Sys> Space<S> {
         let root = unsafe { S::A::new_root(table.frame()) };
         // The kernel's half is new.
         S::A::publish_entries();
-        let space = Space {
+        // It's large, so it's made where it stays.
+        let space = move || Space {
             change: Mutex::new(notes),
             root,
             layout: LayoutLock::new(Tables::new(table)),
             last: Last::new(),
             nr: SpaceNr(Nr::new::<S>()),
         };
-        Ref::new(at, &memory.spaces, space)
+        Ref::made(at, &memory.spaces, space, |_| ())
     }
     pub fn number(&self) -> SpaceNr {
         if wrong!(ASpacesAddressIsItsNumber) {
@@ -1685,6 +1711,13 @@ impl<S: Sys> Space<S> {
         va: UserVa,
     ) -> Option<(Whose, Rights)> {
         self.layout.read(at, me, |layout, _| layout.whose(va))
+    }
+    /// The most pages that were here at one time, also if they have gone since. A page counts if a program could reach it without a
+    /// fault, whoever else has it too.
+    ///
+    /// It never waits. If another thread changes something meanwhile, it may miss what that does.
+    pub fn most_pages(&self) -> Pages {
+        self.layout.counts.most()
     }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
@@ -1748,6 +1781,20 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         f: impl FnOnce(&mut Mappings<'_, S>, &mut At<'_, ChangeL>) -> Result<R, E>,
     ) -> Result<R, E> {
+        self.alone_on_kill(at, me, OnKill::End, f)
+    }
+    fn alone_on_kill<H: MayWaitForever, R, E: From<Killed>>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        on_kill: OnKill,
+        f: impl FnOnce(&mut Mappings<'_, S>, &mut At<'_, ChangeL>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if matches!(on_kill, OnKill::Stay) && !wrong!(LeavingWaitsEndOnKill) {
+            return self.change.with_prompt(at, me, |notes, at| {
+                f(&mut Mappings { space: self, notes }, at)
+            });
+        }
         let done = self.change.with(at, me, Until::default(), |notes, at| {
             f(&mut Mappings { space: self, notes }, at)
         });
@@ -2547,6 +2594,7 @@ impl<S: Sys> Space<S> {
             }
             // Not if it has failed: then it ends first.
             if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
+                S::in_fork();
                 gives_way(at, me)
             }
         }
@@ -2712,13 +2760,29 @@ impl<S: Sys> Space<S> {
         access: Access,
     ) -> Result<(), TouchError> {
         let mut has = Supplies::none();
-        let done = self.with_page_and(at, me, va, access, |_| {}, &mut has);
+        let want = PageWant {
+            va,
+            access,
+            on_kill: OnKill::End,
+        };
+        let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
         has.give_back(at);
         if let Some(from) = from {
             S::memory().wanted_soon(at, from.start())
         }
         done
+    }
+    /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
+    /// thread is killed. Intended only for the kernel's leaving/`Sole` helpers.
+    pub fn resolve_staying<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+    ) -> Result<(), TouchError> {
+        self.with_page_on_kill(at, me, va, access, OnKill::Stay, |_| {})
     }
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
     /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
@@ -2748,8 +2812,24 @@ impl<S: Sys> Space<S> {
         access: Access,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
+        self.with_page_on_kill(at, me, va, access, OnKill::End, f)
+    }
+    pub(crate) fn with_page_on_kill<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        on_kill: OnKill,
+        f: impl Fn(&Racy<'_>) -> R,
+    ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
-        let done = self.with_page_and(at, me, va, access, f, &mut has);
+        let want = PageWant {
+            va,
+            access,
+            on_kill,
+        };
+        let done = self.with_page_and(at, me, want, f, &mut has);
         has.give_back(at);
         done
     }
@@ -2758,11 +2838,15 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        va: UserVa,
-        access: Access,
+        want: PageWant,
         f: impl Fn(&Racy<'_>) -> R,
         has: &mut Supplies<S>,
     ) -> Result<R, TouchError> {
+        let PageWant {
+            va,
+            access,
+            on_kill,
+        } = want;
         if wrong!(AFrameJustInCase) {
             has.pages = Singles::of(S::memory().frames.take(at)?)
         }
@@ -2788,7 +2872,7 @@ impl<S: Sys> Space<S> {
             }
             #[cfg(carrick_planted)]
             while wrong!(AWaitForAChangeIsNoTurn) {
-                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?;
+                self.alone_on_kill(at, me, on_kill, |_, _| Ok::<_, Killed>(()))?;
                 if let Some(done) = self.touch(at, me, va, access, has, &f)? {
                     return Ok(done);
                 }
@@ -2797,9 +2881,11 @@ impl<S: Sys> Space<S> {
                 }
             }
             if wrong!(AWaitForAChangeIsTwo) {
-                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?
+                self.alone_on_kill(at, me, on_kill, |_, _| Ok::<_, Killed>(()))?
             }
-            let done = self.alone(at, me, |_, at| self.touch(at, me, va, access, has, &f))?;
+            let done = self.alone_on_kill(at, me, on_kill, |_, at| {
+                self.touch(at, me, va, access, has, &f)
+            })?;
             #[cfg(carrick_planted)]
             if done.is_none() && has.waits_for_page(at, me)? {
                 continue;
@@ -2808,7 +2894,7 @@ impl<S: Sys> Space<S> {
         }
     }
     /// `None` if it has to wait for whoever has `change`.
-    fn touch<H: MayWaitForever, R>(
+    fn touch<H: MayAllocate, R>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -2877,12 +2963,8 @@ impl<S: Sys> Space<S> {
                         Err(Shared::Lacks { needs, exclusive }) => {
                             #[cfg(carrick_planted)]
                             if needs.object_page && !has.object_page {
-                                if wrong!(APageWaitHoldsChange) {
-                                    has.wait_for_page(at, me, needs)?;
-                                } else {
-                                    has.lacks_page = true;
-                                    return Ok(None);
-                                }
+                                has.lacks_page = true;
+                                return Ok(None);
                             }
                             let took = has.take(at, needs);
                             took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
@@ -2921,12 +3003,8 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Lacks(needs)) => {
                     #[cfg(carrick_planted)]
                     if needs.object_page && !has.object_page {
-                        if wrong!(APageWaitHoldsChange) {
-                            has.wait_for_page(at, me, needs)?;
-                        } else {
-                            has.lacks_page = true;
-                            return Ok(None);
-                        }
+                        has.lacks_page = true;
+                        return Ok(None);
                     }
                     let took = has.take(at, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
@@ -3072,10 +3150,11 @@ impl<S: Sys> Space<S> {
             }
             return Err(Shared::TakeExclusive);
         }
-        Self::claim_shared(layout, page, rights, slot, has)
+        self.claim_shared(layout, page, rights, slot, has)
     }
     /// Claims an empty slot under `LayoutLock::read` and writes + publishes its page-table entry.
     fn claim_shared(
+        &self,
         layout: &Layout<S>,
         page: UserVa,
         rights: Rights,
@@ -3101,6 +3180,7 @@ impl<S: Sys> Space<S> {
         if wrong!(ASharedTouchClaimsAfterEntry) {
             let frame = new.frame();
             layout.tables.fill_one_shared(page, frame, rights);
+            self.layout.counts.has_one_beside();
             S::between_claim_and_entry();
             return match slot.claim(new) {
                 Ok(frame) => Ok(frame),
@@ -3115,6 +3195,7 @@ impl<S: Sys> Space<S> {
             Ok(frame) => {
                 S::between_claim_and_entry();
                 layout.tables.fill_one_shared(page, frame, rights);
+                self.layout.counts.has_one_beside();
                 Ok(frame)
             }
             Err(unused) => {
@@ -3227,8 +3308,8 @@ impl<S: Sys> Space<S> {
         let there = layout.tables.look(page);
         let trusts = wrong!(ATouchLooksOnce) && has.pages.left().0 > 0;
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
-            // Somebody else has repaired it, or this CPU refused by what it still knew. If every CPU has flushed since, a program
-            // that comes back to it looks again (DESIGN.md D7).
+            // Somebody else has repaired it, or this CPU refused by what it still knew. It looks again if the program comes back
+            // to it: every CPU has flushed since, or the refusal alone does it (`Arch::may_write_now`, DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
                 return Err(NO);
             }
@@ -3466,7 +3547,8 @@ impl<S: Sys> Space<S> {
     /// Gives the page a new entry with these rights. If there is a `new` one, that takes its place.
     ///
     /// The old entry out, a flush, and only then the new one: no two CPUs may have different pages here (Arm DDI
-    /// 0487N.a, D8.17.2, R_WHZWS). A page that nobody has touched has no old entry, and then nobody flushes.
+    /// 0487N.a, D8.17.2, R_WHZWS). A page that nobody has touched has no old entry, and then nobody flushes. If it's the same page
+    /// and one may only write there now, that is no other page to anybody, and [`Tables::adds_write`] does it.
     fn replace(
         &self,
         at: &mut At<'_, LayoutL>,
@@ -3476,13 +3558,22 @@ impl<S: Sys> Space<S> {
         to: Option<Rights>,
         has: &mut Supplies<S>,
     ) {
+        if new.is_none()
+            && let Some(rights) = to
+            && !wrong!(ANewRightFlushes)
+        {
+            let turn = layout.front.turn(one_page(va));
+            if layout.tables.adds_write(self.root(), turn, rights).is_ok() {
+                return;
+            }
+        }
         let mut old = Shootdown::new(self);
         let forgets = match new {
             Some(_) if wrong!(AnImagesPageIsRemembered) => {
                 layout.front.slot(va).counted().is_none()
             }
             Some(_) => wrong!(BreakDoesntFlush),
-            None => wrong!(RaisedRightDoesntFlush),
+            None => false,
         };
         let page = one_page(va);
         layout

@@ -95,7 +95,6 @@ impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}
 impl MayWaitForever for NameL {}
 impl MayWaitForever for SizeL {}
-impl MayWaitForever for ChangeL {}
 
 macro_rules! spin {
     ($($level:ty)*) => {$(

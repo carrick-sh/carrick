@@ -695,6 +695,7 @@ fn shared_touches_same_page<const ONE: bool>() {
 
 /// Two threads touch different empty pages concurrently under `LayoutLock::read`. CPU 0 holds the shared
 /// lock between claim and entry until CPU 1 finishes its own touch, proving neither took `LayoutLock::write`.
+/// Then CPU 1 touches one more in any order beside the rest of CPU 0's touch, which counts its page there.
 fn shared_touches_different_pages<const ONE: bool>() {
     let (world, space) = warm_shared_space::<ONE>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
@@ -707,6 +708,7 @@ fn shared_touches_different_pages<const ONE: bool>() {
         wait_for::<ONE>(1);
         writes(&theirs.space, 4, 44);
         reach::<ONE>(2);
+        writes(&theirs.space, 5, 55);
         theirs.goes()
     });
     on_claim(Some(|| {
@@ -719,6 +721,9 @@ fn shared_touches_different_pages<const ONE: bool>() {
     join_all::<ONE>();
     assert_eq!(reads(&space, 2), 22);
     assert_eq!(reads(&space, 4), 44);
+    assert_eq!(reads(&space, 5), 55);
+    let most = space.most_pages();
+    assert_eq!(most, Pages(4), "each thread's page counts");
     drop(space);
     nothing_is_left::<ONE>()
 }
