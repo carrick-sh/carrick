@@ -44,7 +44,9 @@ carrick_wire::mistakes! {
     /// A sleeper looks at the number before it takes the lock. In between somebody changes it and wakes nobody, and then it sleeps for ever.
     LooksBeforeTheLock => [
         "carrick-kernel model::futexes::many::a_store_then_a_wake" says "a thread sleeps for ever",
-        "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever"];
+        "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::many::one_held_up_sees_the_change" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::one_held_up_sees_the_change" says "a thread sleeps for ever"];
     /// Whoever moves sleepers compares the number before it takes the lock. So it also moves those who came after somebody had changed it.
     ComparesOutsideTheLock => [
         "carrick-kernel model::futexes::many::a_move_beside_a_store" says "it has moved one who came later",

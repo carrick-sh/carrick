@@ -1115,6 +1115,8 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
 
+**How it was built (2026-12-27).** `replaced` is called `execve_threads`. A program comes to thousands of places, and most are alike: the same thread, about the same call, at the same step. `stumble.rs` lists these kinds by itself, sends a run to the first place of each, and names any kind that it has left out (`EACH_KIND`).
+
 ---
 
 ### 4.16 The demonstration, the counts and Docker (A)
