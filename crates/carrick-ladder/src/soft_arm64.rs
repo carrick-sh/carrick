@@ -60,7 +60,11 @@ pub const RUN: [Part; 9] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("random_calls"), ladder("shared")],
+        files: &[
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("shared"),
+        ],
         long: &[],
         libraries: &[],
     },
@@ -316,5 +320,6 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("soft_x86"),
     ladder("streams"),
     ladder("to_facts"),
+    ladder("tiers"),
     ladder("workflows"),
 ];

@@ -1,9 +1,9 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
-    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, HOLDS, IS_HELD, IS_KEPT,
-    LEFT_BELL, MOST_TURNS, Machine, NOBODY, NOBODYS_TIME, OURS, ROW, Row, TAKEN_BACK, last_event,
-    late, left, record, ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total,
-    trace_of, turn,
+    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, HOLDS, IS_HELD, LEFT_BELL,
+    MOST_TURNS, Machine, NOBODY, NOBODYS_TIME, OURS, ROW, Row, TAKEN_BACK, last_event, late, left,
+    record, ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total, trace_of,
+    turn,
 };
 use carrick_arch::{Arch, CpuId, KernelStack};
 use carrick_kernel::Launch;
@@ -99,7 +99,6 @@ impl Row<'_, '_, '_> {
             "{set} alarms were set, and nobody waits for a time"
         );
         let keeper = self.keep_a_cpu();
-        spin_until(|| IS_KEPT.load(Acquire));
         let wakes = self.wakes_for_a_turn(Self::let_go);
         assert!(wakes == 0, "{wakes} wakes for one thread, and no CPU slept");
         self.end_of(&keeper);

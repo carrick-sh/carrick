@@ -1,0 +1,76 @@
+# What a pull request may change and never need the full set of checks. `scripts/tier.sh` reads this, and nobody else says so.
+#
+# Whatever is not here needs the full set before it joins a batch. That is on purpose: all that has to do with locks, memory, signals or a
+# CPU, the checks themselves, and each new file that nobody has thought about yet. If in doubt, leave it out.
+#
+#   docs/                 the folder, with all that is in it
+#   crates/a/src/b.rs     the file, and the folder crates/a/src/b/ that belongs to it
+#   not PATH              the same, and it is sensitive although a line above has it
+#
+# Text never needs the full set, and so it has no line here: docs/NAME.md, and NAME.md in capitals at the top.
+#
+# A line that names nothing is an error, so whoever moves a file mends its line. And `tests/tiers.rs` in carrick-ladder refuses one whose
+# code has a lock, an atomic or `unsafe`, waits for a signal, or gets at a space or a program's memory by itself. A test that reads our
+# scripts or workflows is refused too.
+
+# Pictures and the like.
+docs/
+
+# The programs that we run, what is known of them, and the tests that run them.
+crates/carrick-ladder/calls/
+crates/carrick-ladder/native/
+crates/carrick-ladder/programs/
+crates/carrick-ladder/tests/
+# But not the tests of the checks themselves: what they miss, no other line on GitHub shows.
+not crates/carrick-ladder/tests/ask_linux.rs
+not crates/carrick-ladder/tests/bare.rs
+not crates/carrick-ladder/tests/frames.rs
+not crates/carrick-ladder/tests/habits.rs
+not crates/carrick-ladder/tests/layers.rs
+not crates/carrick-ladder/tests/limits.rs
+not crates/carrick-ladder/tests/native.rs
+not crates/carrick-ladder/tests/plant.rs
+not crates/carrick-ladder/tests/soft_arm64.rs
+not crates/carrick-ladder/tests/stumble.rs
+not crates/carrick-ladder/tests/tiers.rs
+not crates/carrick-ladder/tests/to_facts.rs
+not crates/carrick-ladder/tests/workflows.rs
+crates/carrick-ladder/src/early.rs
+crates/carrick-ladder/src/facts.rs
+crates/carrick-ladder/src/forms.rs
+crates/carrick-ladder/src/images.rs
+crates/carrick-ladder/src/lines.rs
+crates/carrick-ladder/src/programs.rs
+crates/carrick-ladder/src/times.rs
+crates/carrick-ladder/src/yardstick.rs
+
+# The lists of planted mistakes. Each run tries those whose entry has changed.
+crates/carrick-guest-linux/src/mistakes/
+crates/carrick-kernel/src/mistakes/
+crates/carrick-ladder/src/mistakes.rs
+crates/carrick-linux-abi/src/mistakes.rs
+crates/carrick-mem/src/mistakes.rs
+crates/carrick-sync/src/mistakes.rs
+
+# What Linux says about files, times and users, and its numbers for that. The code here only asks: what it asks has its own locks.
+crates/carrick-elf/
+crates/carrick-guest-linux/src/attributes.rs
+crates/carrick-guest-linux/src/clock.rs
+crates/carrick-guest-linux/src/file_systems.rs
+crates/carrick-guest-linux/src/sockets.rs
+crates/carrick-guest-linux/src/users.rs
+crates/carrick-guest-linux/tests/
+crates/carrick-linux-abi/src/about.rs
+crates/carrick-linux-abi/src/clock.rs
+crates/carrick-linux-abi/src/errno.rs
+crates/carrick-linux-abi/src/fd.rs
+crates/carrick-linux-abi/src/file_system.rs
+crates/carrick-linux-abi/src/machine.rs
+crates/carrick-linux-abi/src/open.rs
+crates/carrick-linux-abi/src/owner.rs
+crates/carrick-linux-abi/src/pid.rs
+crates/carrick-linux-abi/src/prctl.rs
+crates/carrick-linux-abi/src/script.rs
+crates/carrick-linux-abi/src/socket.rs
+crates/carrick-linux-abi/src/status.rs
+crates/carrick-linux-abi/tests/
