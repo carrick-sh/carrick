@@ -6,7 +6,7 @@ use crate::{
     Arg, LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
     about::{EVERYBODY, Memory},
     arguments,
-    family::{Begins, Belongs, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
+    family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
     memory,
     signal::{self, Cut, waits},
@@ -26,8 +26,8 @@ pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
 }
 pub(crate) struct OfThread<S: Sys> {
-    /// The thread's own number, which nobody changes. The first one's is its process's.
-    pub(crate) tid: Tid,
+    /// Its number, and where its signals are.
+    pub(crate) called: Called<S>,
     places: Locked<Places, ObjectL, S>,
 }
 /// Where the thread's number is to be in the program's memory, if anybody wants that.
@@ -42,13 +42,17 @@ impl Law for Places {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfThread<S> {
-    fn new(tid: Tid, begins: Option<PlaceInTheChild<ChildTid>>, ends: Option<UserVa>) -> Self {
+    fn new(
+        called: Called<S>,
+        begins: Option<PlaceInTheChild<ChildTid>>,
+        ends: Option<UserVa>,
+    ) -> Self {
         let places = Locked::new(Places { begins, ends });
-        OfThread { tid, places }
+        OfThread { called, places }
     }
     /// For the first thread of a container.
     pub(crate) fn of_the_first(member: &Member<S>) -> Self {
-        OfThread::new(Tid::first_of(member.pid()), None, None)
+        OfThread::new(Called::as_the_first(member.pid()), None, None)
     }
     /// The thread is on its way out. `None` if nobody wants to hear of that.
     pub(crate) fn clears_at_its_end<H: Level>(&self, at: &mut At<'_, H>) -> Option<UserVa> {
@@ -204,7 +208,7 @@ where
     };
     let new = member.expects_a_thread(&mut cx.at, begins);
     let new = new.map_err(|why| no_child(cx, me, why))?;
-    let its = OfThread::new(new.tid(), to_itself, as_it_ends);
+    let its = OfThread::new(new.called(), to_itself, as_it_ends);
     let mut has_a_pointer = Ok(());
     let ready = me.beside(&mut cx.at, its).and_then(|role| {
         cx.sibling(role, |copy, extra| {
@@ -229,7 +233,7 @@ where
     };
     let tid = new.tid();
     if wrong!(ANumberIsWrittenTooLate) {
-        member.has_a_thread(&mut cx.at, ready, new)?;
+        member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?;
         return tells(cx, to_its_parent, tid).map(|()| tid);
     }
     if let Err(why) = tells(cx, to_its_parent, tid) {
@@ -237,7 +241,7 @@ where
         member.never_comes_a_thread(&mut cx.at, new);
         return Err(why);
     }
-    Ok(member.has_a_thread(&mut cx.at, ready, new)?)
+    Ok(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?)
 }
 /// Writes the number of a new thread or child into its maker's memory (`CLONE_PARENT_SETTID`). A bad place is no error on Linux, so only
 /// [`crate::args::NotCopied::Dying`] ends the call.
@@ -292,7 +296,7 @@ pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
     let Some(place) = place else {
         return;
     };
-    let put = place.put_as_the_child(cx, me.family.tid.into());
+    let put = place.put_as_the_child(cx, me.family.called.tid().into());
     if put.is_err() && wrong!(ABadPlaceEndsTheChild) {
         cx.end_process(Status::Signalled(Signal::SIGSEGV).into())
     }
@@ -335,15 +339,35 @@ where
         to_itself,
         as_it_ends,
     } = told;
-    let its = OfThread::new(Tid::first_of(child.member().pid()), to_itself, as_it_ends);
+    let its = OfThread::new(
+        Called::as_the_first(child.member().pid()),
+        to_itself,
+        as_it_ends,
+    );
     let roles = me.copy(cx, child.member(), its);
     let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
-        Ok(match memory {
+        #[cfg(carrick_planted)]
+        let mut signal_came = false;
+        let ready = match memory {
             Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
-            Memory::Lent | Memory::Copied => cx.fork(roles, goes, change)?,
-        })
+            Memory::Lent | Memory::Copied => cx.fork_with(roles, goes, change, |at| {
+                if !wrong!(ForkCopiesAboutBeforeChange) {
+                    me.about().copy_memory_to(at, &child.member().about);
+                }
+                #[cfg(carrick_planted)]
+                {
+                    signal_came = after_memory_mistakes(at, me, &child);
+                }
+            })?,
+        };
+        #[cfg(carrick_planted)]
+        if signal_came {
+            drop(ready);
+            return Err(signal::comes_first(cx, me));
+        }
+        Ok(ready)
     });
     let ready = match ready {
         Ok(ready) => ready,
@@ -387,6 +411,28 @@ where
     }
     Ok(child)
 }
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn after_memory_mistakes<S: Sys>(
+    at: &mut carrick_sync::At<'_, carrick_sync::Drain>,
+    me: &LinuxThread<S>,
+    child: &Unborn<S>,
+) -> bool {
+    if wrong!(ForkCopiesActionsAfterMemory) {
+        me.process
+            .family
+            .member
+            .signals
+            .copy_actions_to(at, &child.member().signals);
+    }
+    wrong!(ForkChecksSignalsAfterMemory)
+        && me
+            .process
+            .family
+            .member
+            .signals
+            .has_any(at, me.family.called.nth())
+}
 /// All that the child needs of its family, and what the two have to do before its program begins.
 fn expects<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -396,7 +442,7 @@ fn expects<S: Sys>(
     told: &Told,
 ) -> Result<Unborn<S>, Early> {
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end, memory);
+    let child = member.expects(&mut cx.at, me.family.called.nth(), at_its_end, memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
     if told.to_itself.is_some() {
         child.begins_with_an_alert()
@@ -579,7 +625,7 @@ pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<
     if wrong!(EveryThreadHasTheProcessesNumber) {
         return getpid(cx, me).map(Tid::first_of);
     }
-    Ok(me.family.tid)
+    Ok(me.family.called.tid())
 }
 impl From<Stays> for Early {
     fn from(why: Stays) -> Self {

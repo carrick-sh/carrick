@@ -980,7 +980,11 @@ mod tests {
         }
     }
     const fn by(test: &'static str) -> Witness {
-        Witness { test, says: "" }
+        Witness {
+            test,
+            says: "",
+            only_on: None,
+        }
     }
     const ALL: [Planted; 8] = [
         planted("carrick_mem::Near", &[by("carrick-mem near::tests::one")]),

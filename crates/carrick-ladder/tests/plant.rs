@@ -188,6 +188,7 @@ fn a_mistake_that_is_noticed_is_no_error() {
     let report = one(&[Witness {
         test: "carrick-ladder stand_in::fails_if_planted",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!(report.errors, [""; 0]);
     assert_eq!(report.noticed, ["a::B"]);
@@ -200,10 +201,12 @@ fn a_mistake_that_nobody_catches_is_reported() {
         Witness {
             test: "carrick-ladder stand_in::fails_if_planted",
             says: SAYS,
+            only_on: None,
         },
         Witness {
             test: "carrick-ladder stand_in::always_passes",
             says: SAYS,
+            only_on: None,
         },
     ]);
     assert_eq!(
@@ -217,6 +220,7 @@ fn a_test_that_isnt_there_is_reported() {
     let report = one(&[Witness {
         test: "carrick-ladder stand_in::was_renamed",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -229,6 +233,7 @@ fn a_test_that_is_broken_anyway_is_reported() {
     let report = one(&[Witness {
         test: "carrick-ladder stand_in::always_fails",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -243,6 +248,7 @@ fn a_test_that_fails_for_another_reason_is_reported() {
     let report = one(&[Witness {
         test: "carrick-ladder stand_in::fails_if_planted",
         says: "a page is stale",
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -256,7 +262,11 @@ fn words_that_a_healthy_test_says_too_are_reported() {
     // None at all, what every test says, and its own name.
     for says in ["", "test result", "if_planted"] {
         let test = "carrick-ladder stand_in::fails_if_planted";
-        let report = one(Box::leak(Box::new([Witness { test, says }])));
+        let report = one(Box::leak(Box::new([Witness {
+            test,
+            says,
+            only_on: None,
+        }])));
         assert_eq!(
             only_error(&report),
             format!("a::B: with nothing planted, `{test}` says {says:?} too")
@@ -269,6 +279,7 @@ fn a_process_that_dies_has_noticed_nothing() {
     let report = one(&[Witness {
         test: "carrick-ladder stand_in::dies_if_planted",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -284,17 +295,20 @@ fn what_miri_stops_has_been_noticed() {
     let report = tries(&[Witness {
         test: "carrick-ladder stand_in::is_stopped_by_miri_if_planted",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!((report.noticed, report.errors), (vec!["a::B"], vec![]));
     // A fake CPU under Miri panics and calls `process::exit(101)`; noticed only if it says the right words.
     let report = tries(&[Witness {
         test: "carrick-ladder stand_in::panics_and_exits_if_planted",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!((report.noticed, report.errors), (vec!["a::B"], vec![]));
     let report = tries(&[Witness {
         test: "carrick-ladder stand_in::panics_and_exits_if_planted",
         says: "something else",
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -304,6 +318,7 @@ fn what_miri_stops_has_been_noticed() {
     let report = tries(&[Witness {
         test: "carrick-ladder stand_in::dies_if_planted",
         says: SAYS,
+        only_on: None,
     }]);
     assert_eq!(
         only_error(&report),
@@ -323,6 +338,7 @@ fn a_test_that_hangs_is_killed_and_has_noticed_nothing() {
         &[Witness {
             test: "carrick-ladder stand_in::hangs_if_planted",
             says: SAYS,
+            only_on: None,
         }],
     );
     assert_eq!(
@@ -339,6 +355,7 @@ fn no_two_mistakes_share_a_number() {
     let test: &[Witness] = &[Witness {
         test: "carrick-ladder stand_in::fails_if_planted",
         says: SAYS,
+        only_on: None,
     }];
     let report = check(
         &[planted(first, test), planted(second, test)],
@@ -361,6 +378,7 @@ fn a_mistake_for_another_cpu_is_left_out() {
             &[Witness {
                 test: "carrick-ladder stand_in::fails_if_planted",
                 says: SAYS,
+                only_on: None,
             }],
         )
     };
@@ -370,6 +388,27 @@ fn a_mistake_for_another_cpu_is_left_out() {
     assert_eq!(on_x86.to_string(), sum);
     let on_arm64 = check(&[mistake], "aarch64", &run_with(LONG));
     assert_eq!((on_arm64.noticed, on_arm64.errors), (vec!["a::B"], vec![]));
+}
+
+#[test]
+fn a_mistake_whose_tests_are_all_skipped_is_left_out() {
+    let report = check(
+        &[planted(
+            "a::B",
+            &[Witness {
+                test: "carrick-ladder stand_in::fails_if_planted",
+                says: SAYS,
+                only_on: Some("aarch64"),
+            }],
+        )],
+        "x86_64",
+        &|test, _| panic!("ran {test}"),
+    );
+    assert_eq!(
+        report.noticed, [""; 0],
+        "all-skipped mistake must not count as noticed"
+    );
+    assert_eq!(report.left_out, [("a::B", "aarch64")]);
 }
 
 #[test]
@@ -434,12 +473,14 @@ fn a_lane_plants_what_it_can_lose() {
     const OF_THE_KERNEL: &[Witness] = &[Witness {
         test: "the-kernel a::test",
         says: SAYS,
+        only_on: None,
     }];
     const OF_BOTH: &[Witness] = &[
         OF_THE_KERNEL[0],
         Witness {
             test: "the-files a::test",
             says: SAYS,
+            only_on: None,
         },
     ];
     let plants = |list, tests| {
@@ -548,10 +589,12 @@ fn a_test_that_nobody_runs_is_named() {
             Witness {
                 test: "p is_there_only_then",
                 says: SAYS,
+                only_on: None,
             },
             Witness {
                 test: "p a_release_lacks_it",
                 says: SAYS,
+                only_on: None,
             },
         ],
     )];
@@ -577,6 +620,7 @@ fn a_test_that_a_mac_lacks_is_named() {
     const TEST: &[Witness] = &[Witness {
         test: "p asks_linux",
         says: SAYS,
+        only_on: None,
     }];
     let errors = |text: &str, only_on| {
         let mistake = Planted {
@@ -616,6 +660,17 @@ fn a_test_that_a_mac_lacks_is_named() {
         let text = format!("#[test]\n{its_own}\nfn asks_linux() {{}}\n");
         assert_eq!(errors(&text, None).len(), missing, "{its_own}");
     }
+    // A mistake whose witnesses are all restricted to Linux has no test left on macOS.
+    const LINUX_WITNESS: &[Witness] = &[Witness {
+        test: "p asks_linux",
+        says: SAYS,
+        only_on: Some("linux"),
+    }];
+    let tests = tests_in(&with_tests(of_linux)).expect("one file");
+    assert_eq!(
+        missing_somewhere(&tests, &[planted("a::B", LINUX_WITNESS)]),
+        ["a::B has no test that runs on macos with aarch64"]
+    );
 }
 
 /// A test of a reader has sources in its strings. Those aren't ours, and none of their braces ends a module of ours.
@@ -668,7 +723,15 @@ fn whoever_only_waits_has_a_machine() {
     let errors = |only_waits, test| {
         let mistake = Planted {
             only_waits,
-            ..planted("a::B", vec![Witness { test, says: SAYS }].leak())
+            ..planted(
+                "a::B",
+                vec![Witness {
+                    test,
+                    says: SAYS,
+                    only_on: None,
+                }]
+                .leak(),
+            )
         };
         carrick_ladder::sources::waits_without_a_machine(&tests, &[mistake])
     };
@@ -746,10 +809,12 @@ fn a_list_says_all_about_each_mistake() {
         Witness {
             test: "p b::one",
             says: "a \"word\"",
+            only_on: None,
         },
         Witness {
             test: "p a::two",
             says: "another",
+            only_on: None,
         },
     ];
     let [first, second] = [planted("b::B", TWO), planted("a::A", &TWO[..1])];
@@ -764,6 +829,7 @@ fn a_list_says_all_about_each_mistake() {
     const OTHER_WORDS: &[Witness] = &[Witness {
         test: "p b::one",
         says: "a",
+        only_on: None,
     }];
     let changes = [
         ("a mistake is gone", vec![first]),
@@ -789,6 +855,20 @@ fn a_list_says_all_about_each_mistake() {
             ],
         ),
         ("it waits", vec![first, waiting(0, second)]),
+        (
+            "a single test is for another OS",
+            vec![
+                first,
+                planted(
+                    "a::A",
+                    &[Witness {
+                        test: "p b::one",
+                        says: "a \"word\"",
+                        only_on: Some("linux"),
+                    }],
+                ),
+            ],
+        ),
     ];
     for (what, after) in changes {
         assert_ne!(
@@ -798,6 +878,17 @@ fn a_list_says_all_about_each_mistake() {
         )
     }
     assert!(listed(&[planted("a::A", &[])]).contains("no test"));
+    assert!(
+        listed(&[planted(
+            "a::A",
+            &[Witness {
+                test: "p b::one",
+                says: "a \"word\"",
+                only_on: Some("linux"),
+            }],
+        )])
+        .contains("(only on linux)")
+    );
 }
 
 #[test]
@@ -922,6 +1013,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::fails_if_planted",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -929,6 +1021,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::always_passes",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -936,6 +1029,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::fails_if_planted",
                 says: "something else",
+                only_on: None,
             }],
         ),
         planted(
@@ -943,6 +1037,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::hangs_if_planted",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -950,6 +1045,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::dies_if_planted",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -957,6 +1053,7 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::checks_cargo_env",
                 says: SAYS,
+                only_on: None,
             }],
         ),
     ];
@@ -1004,6 +1101,7 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
             &[Witness {
                 test: "carrick-ladder stand_in::was_renamed",
                 says: SAYS,
+                only_on: None,
             }],
             "`carrick-ladder stand_in::was_renamed` isn't there, or is ignored",
         ),
@@ -1011,6 +1109,7 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
             &[Witness {
                 test: "carrick-ladder stand_in::always_fails",
                 says: SAYS,
+                only_on: None,
             }],
             "`carrick-ladder stand_in::always_fails` fails",
         ),
@@ -1018,6 +1117,7 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
             &[Witness {
                 test: "carrick-ladder stand_in::fails_if_planted",
                 says: "if_planted",
+                only_on: None,
             }],
             "`carrick-ladder stand_in::fails_if_planted` says \"if_planted\" too",
         ),
@@ -1216,6 +1316,7 @@ fn a_waiter_without_a_machine_is_reported() {
     let test: &[Witness] = &[Witness {
         test: "carrick-ladder stand_in::fails_if_planted",
         says: SAYS,
+        only_on: None,
     }];
     let schedule = Schedule {
         cpu: "x86_64",
@@ -1242,6 +1343,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
             &[Witness {
                 test: "carrick-ladder stand_in::fails_if_planted",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -1249,6 +1351,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
             &[Witness {
                 test: "carrick-ladder stand_in::checks_cargo_env",
                 says: SAYS,
+                only_on: None,
             }],
         ),
     ];
@@ -1490,6 +1593,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             &[Witness {
                 test: "p non_vm_a",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -1497,6 +1601,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             &[Witness {
                 test: "p non_vm_b",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -1504,6 +1609,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             &[Witness {
                 test: "p vm_a",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         planted(
@@ -1511,6 +1617,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             &[Witness {
                 test: "p vm_b",
                 says: SAYS,
+                only_on: None,
             }],
         ),
         waiting(
@@ -1520,6 +1627,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 &[Witness {
                     test: "p wait_0a",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1530,6 +1638,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 &[Witness {
                     test: "p wait_0b",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1540,6 +1649,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 &[Witness {
                     test: "p wait_1",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1550,6 +1660,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 &[Witness {
                     test: "p wait_2",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1640,6 +1751,7 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
                 &[Witness {
                     test: "p a",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1650,6 +1762,7 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
                 &[Witness {
                     test: "p b",
                     says: SAYS,
+                    only_on: None,
                 }],
             ),
         ),
@@ -1681,7 +1794,11 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
 #[test]
 fn a_test_that_is_broken_anyway_ends_the_run() {
     const fn named(test: &'static str) -> Witness {
-        Witness { test, says: SAYS }
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
     }
     let all = [
         planted("p::Healthy", &[const { named("p passes") }]),
@@ -1729,6 +1846,7 @@ fn a_test_runs_healthy_in_each_company() {
     let test: &[Witness] = &[Witness {
         test: "p a",
         says: SAYS,
+        only_on: None,
     }];
     let all = [
         waiting(0, planted("w::Waits", test)),
@@ -1761,6 +1879,7 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     let test: &[Witness] = &[Witness {
         test: "p a",
         says: SAYS,
+        only_on: None,
     }];
     let names = ["v::Quick", "v::Slow", "w::Quick", "w::Slow"];
     let all = names.map(|name| Planted {
@@ -1798,10 +1917,12 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
                 Witness {
                     test: "p waits",
                     says: SAYS,
+                    only_on: None,
                 },
                 Witness {
                     test: "p sees_it_at_once",
                     says: SAYS,
+                    only_on: None,
                 },
             ],
         ),
@@ -1829,7 +1950,11 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
 #[test]
 fn every_mistake_is_in_one_part() {
     const fn of(test: &'static str) -> Witness {
-        Witness { test, says: SAYS }
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
     }
     const ONE: &[Witness] = &[of("p one")];
     const TWO: &[Witness] = &[of("p two")];
@@ -1907,7 +2032,11 @@ fn every_mistake_is_in_one_part() {
 #[test]
 fn the_slowest_tests_are_named() {
     const fn of(test: &'static str) -> Witness {
-        Witness { test, says: SAYS }
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
     }
     const ONE: &[Witness] = &[of("p one"), of("p two")];
     const TWO: &[Witness] = &[of("p two")];

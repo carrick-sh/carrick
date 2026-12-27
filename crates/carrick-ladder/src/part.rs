@@ -4,7 +4,10 @@
 //! machine each. `CARRICK_PART=1/2` is the first of two. The other jobs have `CARRICK_PART=elsewhere`. Without the
 //! variable it's all of them.
 use carrick_wire::wrong;
-use std::env;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+};
 
 /// The two tests that ask Linux about every case. The job `records` runs only these, by their names. If there is no test of a name,
 /// it runs none, and says that all is well. So `tests/native.rs` looks whether they are there.
@@ -97,16 +100,145 @@ pub const STARTS_CHECKS: [&str; 5] = [
     "parts=$(scripts/checks.sh parts)",
     "echo \"checks=$parts\" | tee -a \"$GITHUB_OUTPUT\"",
     "checks: ${{ steps.checks.outputs.checks }}",
-    "part: ${{ fromJSON(needs.what.outputs.checks) }}",
+    EACH_PART,
     "- run: scripts/checks.sh ${{ matrix.part }}",
 ];
-/// Which of these a workflow lacks.
-pub fn checks_not_started(workflow: &str) -> Vec<&'static str> {
+const EACH_PART: &str = "part: ${{ fromJSON(needs.what.outputs.checks) }}";
+/// What keeps a workflow from starting them all, and from being red if one of them is.
+pub fn checks_not_started(workflow: &str) -> Vec<String> {
     let lacks = |line: &&str| !workflow.lines().any(|its| its.trim() == *line);
     let lines = STARTS_CHECKS.into_iter().filter(lacks);
-    lines
-        .filter(|_| !wrong!(APartOfTheChecksIsForgotten))
-        .collect()
+    let lines = lines.filter(|_| !wrong!(APartOfTheChecksIsForgotten));
+    let mut wrong: Vec<_> = lines.map(|line| format!("it lacks `{line}`")).collect();
+    let jobs = jobs(workflow);
+    let Some((_, its)) = jobs.iter().find(|(name, _)| *name == "checks") else {
+        wrong.push("there is no job `checks`".to_owned());
+        return wrong;
+    };
+    let its = its.iter().filter(|line| !line.starts_with('#'));
+    let its: Vec<&str> = its.copied().collect();
+    let matrix = its.iter().skip_while(|line| **line != "matrix:").skip(1);
+    let more = matrix
+        .take_while(|line| **line != "steps:")
+        .filter(|line| **line != EACH_PART);
+    // It has to run whenever there is code, and a step of its own may look at the machine after a failure.
+    let known = ["if: needs.what.outputs.code == 'true'", "- if: failure()"];
+    let excuses = its.iter().filter(|line| {
+        let key = line.trim_start_matches("- ");
+        (key.starts_with("if:") && !known.contains(line)) || key.starts_with("continue-on-error:")
+    });
+    let more = more
+        .chain(excuses)
+        .filter(|_| !wrong!(APartOfTheChecksIsLeftOut));
+    wrong.extend(more.map(|line| format!("the job `checks` has `{line}`")));
+    wrong
+}
+
+/// The jobs of a workflow, each with its lines.
+fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    let lines = workflow.lines().skip_while(|line| *line != "jobs:").skip(1);
+    for line in lines {
+        let name = line
+            .strip_prefix("  ")
+            .and_then(|name| name.strip_suffix(':'));
+        match name.filter(|name| !name.starts_with([' ', '#', '-'])) {
+            Some(name) => jobs.push((name, Vec::new())),
+            None => jobs
+                .iter_mut()
+                .last()
+                .into_iter()
+                .for_each(|(_, its)| its.push(line.trim())),
+        }
+    }
+    jobs
+}
+
+/// The files below a folder `tests` that nobody compiles, though they look like tests. Cargo and rustc say nothing about those: a folder
+/// without a `main.rs`, or a file that no `mod` names. `files` has all our Rust files with what is in them, and cargo's `programs`
+/// begin with these ones.
+pub fn nobody_compiles(files: &BTreeMap<String, String>, programs: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    // A program's modules are beside it, whatever it's called.
+    let mut next: Vec<_> = (programs.iter())
+        .map(|file| (file.clone(), folder_of(file).to_owned()))
+        .collect();
+    while let Some((file, beside)) = next.pop() {
+        if let Some(code) = files.get(&file)
+            && seen.insert(file.clone())
+        {
+            next.extend(modules(&file, &beside, code))
+        }
+    }
+    let is_a_test = |file: &&String| file.split('/').rev().skip(1).any(|it| it == "tests");
+    let lost = files.keys().filter(is_a_test);
+    let lost = lost.filter(|file| !seen.contains(*file) && !wrong!(AFileOfTestsIsLost));
+    lost.cloned().collect()
+}
+fn folder_of(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+/// Where the modules may be that this file names, and in which folder each of them has its own. `beside` is that folder for this file.
+/// Each `mod` has a line of its own, as `rustfmt` writes it.
+fn modules(file: &str, beside: &str, code: &str) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    // The modules around this line that are in this file themselves, and how far each stands to the right.
+    let mut around: Vec<(usize, &str)> = Vec::new();
+    let mut path = None;
+    for line in code.lines() {
+        let words = line.trim_start();
+        let right = line.len() - words.len();
+        if words == "}" {
+            around.retain(|(its, _)| *its < right)
+        }
+        if let Some(its) = words.strip_prefix("#[path = \"") {
+            path = its.strip_suffix("\"]");
+            continue;
+        }
+        if words.starts_with("#[") || words.starts_with("//") {
+            continue;
+        }
+        let path = path.take();
+        let item = match words.split_once("mod ") {
+            Some((before, item)) if before.is_empty() || before.starts_with("pub") => item,
+            _ => continue,
+        };
+        if let Some(name) = item.strip_suffix(" {") {
+            around.push((right, name));
+            continue;
+        }
+        let Some(name) = item.strip_suffix(';') else {
+            continue;
+        };
+        let inside: String = around.iter().map(|(_, name)| format!("/{name}")).collect();
+        if let Some(path) = path {
+            let from = if inside.is_empty() {
+                folder_of(file).to_owned()
+            } else {
+                format!("{beside}{inside}")
+            };
+            let there = without_dots(&format!("{from}/{path}"));
+            let its_folder = folder_of(&there).to_owned();
+            all.push((there, its_folder));
+            continue;
+        }
+        let folder = format!("{beside}{inside}/{name}");
+        all.push((format!("{folder}.rs"), folder.clone()));
+        all.push((format!("{folder}/mod.rs"), folder));
+    }
+    all
+}
+/// `a/b/../c` is `a/c`.
+fn without_dots(path: &str) -> String {
+    let mut all = Vec::new();
+    for part in path.split('/') {
+        match part {
+            ".." => _ = all.pop(),
+            "." => {}
+            part => all.push(part),
+        }
+    }
+    all.join("/")
 }
 
 #[cfg(test)]
@@ -175,36 +307,72 @@ mod tests {
         assert_eq!(parts_of(&[]), None);
     }
 
+    /// The least that starts every part.
+    fn starts_them() -> String {
+        let [parts, echo, output, part, run] = STARTS_CHECKS;
+        format!(
+            "\
+jobs:
+  what:
+    outputs:
+      {output}
+    steps:
+      - run: |
+          {parts}
+          {echo}
+  checks:
+    if: needs.what.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        {part}
+    steps:
+      {run}
+      # What machine this was.
+      - if: failure()
+        run: lscpu
+  others:
+    if: false
+"
+        )
+    }
     #[test]
     fn a_workflow_that_forgets_the_checks_is_noticed() {
-        let whole = STARTS_CHECKS.map(|line| format!("    {line}\n"));
-        assert_eq!(checks_not_started(&whole.concat()), [""; 0]);
-        for (at, line) in STARTS_CHECKS.iter().enumerate() {
-            let mut lacks = whole.clone();
-            lacks[at] = format!("    # {line}\n");
-            assert_eq!(checks_not_started(&lacks.concat()), [*line], "forgotten");
+        let whole = starts_them();
+        assert_eq!(checks_not_started(&whole), [""; 0]);
+        for line in STARTS_CHECKS {
+            let lacks = whole.replacen(line, &format!("# {line}"), 1);
+            let said = checks_not_started(&lacks);
+            assert_eq!(said, [format!("it lacks `{line}`")], "forgotten");
+        }
+        let gone = whole.replacen("  checks:\n    if", "  other:\n    if", 1);
+        assert_eq!(checks_not_started(&gone), ["there is no job `checks`"]);
+    }
+    /// All its lines are there, and one more takes a part away, or its verdict.
+    #[test]
+    fn a_workflow_that_leaves_a_part_out_is_noticed() {
+        let whole = starts_them();
+        for (before, more) in [
+            (
+                "    steps:\n      - run: scripts",
+                "        exclude: [{part: guests}]\n",
+            ),
+            ("    steps:\n      - run: scripts", "        exclude:\n"),
+            ("    strategy:\n", "    continue-on-error: true\n"),
+            ("      # What machine", "        continue-on-error: true\n"),
+            (
+                "      # What machine",
+                "        if: matrix.part != 'guests'\n",
+            ),
+            ("      # What machine", "        if: failure()\n"),
+        ] {
+            let bad = whole.replacen(before, &format!("{more}{before}"), 1);
+            assert_ne!(bad, whole, "{before:?} isn't there");
+            let error = format!("the job `checks` has `{}`", more.trim());
+            assert_eq!(checks_not_started(&bad), [error], "left out");
         }
     }
 
-    /// The jobs of a workflow, each with its lines.
-    fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
-        let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
-        let lines = workflow.lines().skip_while(|line| *line != "jobs:").skip(1);
-        for line in lines {
-            let name = line
-                .strip_prefix("  ")
-                .and_then(|name| name.strip_suffix(':'));
-            match name.filter(|name| !name.starts_with([' ', '#', '-'])) {
-                Some(name) => jobs.push((name, Vec::new())),
-                None => jobs
-                    .iter_mut()
-                    .last()
-                    .into_iter()
-                    .for_each(|(_, its)| its.push(line.trim())),
-            }
-        }
-        jobs
-    }
     /// What is wrong with a workflow in which some job leaves the questions to another one.
     fn nobody_asks(workflow: &str) -> Vec<String> {
         const PART: &str = "CARRICK_PART: ${{ matrix.part }}";
@@ -340,5 +508,38 @@ jobs:
                 "{instead:?} instead of {part:?}"
             );
         }
+    }
+
+    /// Two ways to lose a file of tests, beside all the ways to have one.
+    #[test]
+    fn a_file_of_tests_that_nobody_compiles_is_noticed() {
+        let files = [
+            (
+                "one/tests/a.rs",
+                "mod b;\n#[path = \"c/d.rs\"]\nmod e;\n// mod lost;\nmod in_here {\n    pub(super) mod f;\n}\nmod g;",
+            ),
+            ("one/tests/b/mod.rs", "mod h;"),
+            ("one/tests/b/h.rs", ""),
+            (
+                "one/tests/c/d.rs",
+                "mod i;\n#[path = \"../../../two/tests/j.rs\"]\nmod j;",
+            ),
+            ("one/tests/c/i.rs", ""),
+            ("one/tests/in_here/f.rs", ""),
+            ("one/tests/g.rs", "mod k;"),
+            ("one/tests/g/k.rs", ""),
+            ("one/tests/whole/main.rs", "mod l;"),
+            ("one/tests/whole/l.rs", ""),
+            ("two/tests/j.rs", ""),
+            // These two are lost, and the last one is no test.
+            ("one/tests/lost.rs", ""),
+            ("one/tests/without_main/things.rs", ""),
+            ("one/src/tests.rs", ""),
+        ];
+        let files = files.map(|(name, code)| (name.to_owned(), code.to_owned()));
+        let programs = ["one/tests/a.rs", "one/tests/whole/main.rs"].map(str::to_owned);
+        let lost = nobody_compiles(&files.into(), &programs);
+        let these = ["one/tests/lost.rs", "one/tests/without_main/things.rs"];
+        assert_eq!(lost, these, "nobody compiles these");
     }
 }

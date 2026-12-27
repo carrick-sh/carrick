@@ -20,12 +20,23 @@ scenarios! {
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     mutex_prompt_stays_through_kill = mutex_prompt_stays_through_kill(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
-    readers_share = readers_share(), None;
+    // Bounded after RwWord added atomic steps on the fast path; unbounded exceeded 5 minutes.
+    readers_share = readers_share(), Some(3);
     readers_behind_a_writer = readers_behind_a_writer(), Some(2);
     rw_mutex_two_upgrades = rw_mutex_two_upgrades(), Some(3);
     rw_mutex_upgrade_beside_writer = rw_mutex_upgrade_beside_writer(), Some(2);
     rw_mutex_upgrade_beside_reader = rw_mutex_upgrade_beside_reader(), Some(3);
     rw_mutex_upgrade_killed = rw_mutex_upgrade_killed(), Some(3);
+    rw_mutex_write_release_vs_parked = rw_mutex_write_release_vs_parked(), Some(2);
+    rw_mutex_upgrade_beside_reader_and_writer = rw_mutex_upgrade_beside_reader_and_writer(), Some(2);
+    rw_mutex_upgrade_beside_two_readers = rw_mutex_upgrade_beside_two_readers(), Some(2);
+    rw_mutex_try_write_beside_reader = rw_mutex_try_write_beside_reader(), Some(2);
+    rw_mutex_late_beside_fast_writer = rw_mutex_late_beside_fast_writer(), Some(3);
+    rw_mutex_readers_granted_beside_fast_leave = rw_mutex_readers_granted_beside_fast_leave(), Some(2);
+    rw_mutex_audit_inflight_last_reader = rw_mutex_audit_inflight_last_reader(), Some(3);
+    rw_mutex_fast_path_checks_checker = rw_mutex_fast_path_checks_checker(), None;
+    rw_mutex_tries_before_queue = rw_mutex_mix(1, [Does::Write, Does::Read, Does::Upgrade]), Some(2);
+    rw_mutex_writer_beside_two_upgrades = rw_mutex_mix(0, [Does::Write, Does::Upgrade, Does::Upgrade]), Some(2);
 }
 
 /// The lock itself.
@@ -182,6 +193,7 @@ fn rw_mutex<const ONE: bool>() {
     });
     let _ = readers.map(join);
     m.read(&mut top(), &w.me(0), |v, _| assert_eq!(*v, [1, 1]));
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
 }
 /// One reader waits, inside, for another that has to get in.
 fn readers_share<const ONE: bool>() {
@@ -328,6 +340,159 @@ fn rw_mutex_upgrade_killed<const ONE: bool>() {
     assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
     let killed = gate(Event(None)).wait(&mut top(), &w.me(1), (), FOREVER);
     assert!(matches!(killed, Err(Ended::Killed(_))), "{killed:?}");
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// Two writers and a reader racing; exercises fast-path write release vs a queued waiter.
+fn rw_mutex_write_release_vs_parked<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let w1 = go!([w, m] m.write(&mut top(), &w.me(0), |v, _| *v += 1));
+    let r1 = go!([w, m] m.read(&mut top(), &w.me(1), |v, _| *v));
+    m.write(&mut top(), &w.me(2), |v, _| *v += 1);
+    join(w1);
+    let _ = join(r1);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 2);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// An upgrade beside a reader and a queued writer; exercises non-sole upgrade dropping its read
+/// turn and settling any queued writer before re-acquiring write.
+fn rw_mutex_upgrade_beside_reader_and_writer<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let sync = Arc::new((loom::sync::Mutex::new(0u8), loom::sync::Condvar::new()));
+    let mut handles = None;
+    m.read_or_write(
+        &mut top(),
+        &w.me(2),
+        &mut handles,
+        |v, _, slot| {
+            let s = sync.clone();
+            let r1 = go!([w, m, s] {
+                m.read(&mut top(), &w.me(0), |v, _| {
+                    let mut g = s.0.lock().unwrap();
+                    *g = 1;
+                    s.1.notify_one();
+                    while *g < 2 {
+                        g = s.1.wait(g).unwrap();
+                    }
+                    *v
+                })
+            });
+            let mut g = sync.0.lock().unwrap();
+            while *g < 1 {
+                g = sync.1.wait(g).unwrap();
+            }
+            let w1 = go!([w, m] m.write(&mut top(), &w.me(1), |v, _| *v += 1));
+            *g = 2;
+            sync.1.notify_one();
+            drop(g);
+            *slot = Some((r1, w1));
+            Err(*v)
+        },
+        |v, _, _, how| {
+            if let Upgrade::Kept(seen) = how {
+                assert_eq!(*v, seen, "Kept saw a stale value");
+            }
+            *v += 1;
+        },
+    );
+    let (r1, w1) = handles.unwrap();
+    let _ = join(r1);
+    join(w1);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 2);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// An upgrade beside two readers; catches an upgrade that checks sole-reader status without `PARKED`.
+fn rw_mutex_upgrade_beside_two_readers<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let r1 = go!([w, m] m.read(&mut top(), &w.me(0), |v, _| *v));
+    let r2 = go!([w, m] m.read(&mut top(), &w.me(1), |v, _| *v));
+    m.read_or_write(
+        &mut top(),
+        &w.me(2),
+        &mut (),
+        |v, _, _| Err(*v),
+        |v, _, _, how| {
+            if let Upgrade::Kept(seen) = how {
+                assert_eq!(*v, seen, "Kept saw a stale value");
+            }
+            *v += 1;
+        },
+    );
+    let _ = join(r1);
+    let _ = join(r2);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// `Gate::try_now` for a write beside a fast reader; catches a hold that looks and takes without `PARKED`.
+fn rw_mutex_try_write_beside_reader<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let r1 = go!([w, m] m.read(&mut top(), &w.me(0), |v, _| *v));
+    let wrote = m.try_write(&mut top(), |v, _| *v += 1).is_some() as u32;
+    let _ = join(r1);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), wrote);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// A `Goes::Late` reader queues even when free while a fast writer arrives; catches `LateForgetsParked`
+/// and `ParkedClearedBeforeLastGrant`.
+fn rw_mutex_late_beside_fast_writer<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    #[cfg(carrick_planted)]
+    let flag = Arc::new(loom::sync::atomic::AtomicBool::new(false));
+    #[cfg(carrick_planted)]
+    set_late_flag(flag.clone());
+    let late_reader = go!([w, m] {
+        set_wait_once();
+        m.read(&mut top(), &w.me(0), |v, _| *v)
+    });
+    #[cfg(carrick_planted)]
+    let fast_writer = go!([w, m, flag] {
+        let was_late = flag.load(loom::sync::atomic::Ordering::Acquire);
+        m.write(&mut top(), &w.me(1), |v, _| *v += 1);
+        was_late
+    });
+    #[cfg(not(carrick_planted))]
+    let fast_writer = go!([w, m] {
+        m.write(&mut top(), &w.me(1), |v, _| *v += 1);
+        false
+    });
+    let seen = join(late_reader);
+    let was_late = join(fast_writer);
+    if was_late {
+        assert_eq!(seen, 0, "fast writer overtook late reader");
+    }
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// A queued reader is granted by `settle` while a concurrent fast reader leaves (`GrantLoadsAndStores`).
+fn rw_mutex_readers_granted_beside_fast_leave<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let r1 = go!([w, m] {
+        let _ = m.read(&mut top(), &w.me(0), |v, _| *v);
+        m.read(&mut top(), &w.me(0), |v, _| *v)
+    });
+    let r2 = go!([w, m] m.read(&mut top(), &w.me(1), |v, _| *v));
+    m.write(&mut top(), &w.me(2), |v, _| *v += 1);
+    let _ = join(r1);
+    let _ = join(r2);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+/// A gate hold ends with `audit` while a fast reader is between `sub(1)` and entering the gate.
+fn rw_mutex_audit_inflight_last_reader<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let r1 = go!([w, m] m.read(&mut top(), &w.me(0), |v, _| *v));
+    let looker = go!([m] m.looks_in_vain(&mut top()));
+    m.write(&mut top(), &w.me(1), |v, _| *v += 1);
+    let _ = join(r1);
+    join(looker);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
 }
 /// The lock is handed to a thread at the moment it is killed. Either way the next one gets it.
 fn mutex_kill_meets_handover<const ONE: bool>() {
@@ -377,4 +542,96 @@ fn until_parked(n: usize) {
     while !parked(n) {
         loom::thread::yield_now()
     }
+}
+/// Every uncontended `RwMutex` fast path notifies the debug idle `Checker` (`Platform::fast_path_check`).
+fn rw_mutex_fast_path_checks_checker<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = RwMutex::<u32, LayoutL, Loom<ONE>>::new(0);
+    let before = fast_checks();
+    let _ = m.read(&mut top(), &w.me(0), |v, _| *v);
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    m.write(&mut top(), &w.me(0), |v, _| *v += 1);
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    assert_eq!(m.try_read(&mut top(), |v, _| *v), Some(1));
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    assert!(m.try_write(&mut top(), |v, _| *v += 1).is_some());
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    m.read_or_write(
+        &mut top(),
+        &w.me(0),
+        &mut (),
+        |v, _, _| Err(*v),
+        |v, _, _, _| *v += 1,
+    );
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+#[derive(Clone, Copy)]
+enum Does {
+    Read,
+    Write,
+    Upgrade,
+}
+fn does<const ONE: bool>(
+    w: &World<ONE>,
+    m: &RwMutex<u32, LayoutL, Loom<ONE>>,
+    i: usize,
+    what: Does,
+) -> u32 {
+    match what {
+        Does::Read => {
+            let _ = m.read(&mut top(), &w.me(i), |v, _| *v);
+            0
+        }
+        Does::Write => {
+            m.write(&mut top(), &w.me(i), |v, _| *v += 1);
+            1
+        }
+        Does::Upgrade => {
+            m.read_or_write(
+                &mut top(),
+                &w.me(i),
+                &mut (),
+                |v, _, _| Err(*v),
+                |v, _, _, how| {
+                    if let Upgrade::Kept(seen) = how {
+                        assert_eq!(*v, seen, "Kept saw a stale value");
+                    }
+                    *v += 1;
+                },
+            );
+            1
+        }
+    }
+}
+/// Three threads mixing read, write, and upgrade, optionally trying before queueing.
+fn rw_mutex_mix<const ONE: bool>(tries: u32, all: [Does; 3]) {
+    let w = World::<ONE>::new();
+    set_tries(tries);
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let [a, b, c] = all;
+    let x = go!([w, m] does(&w, &m, 0, a));
+    let y = go!([w, m] does(&w, &m, 1, b));
+    let sum = does(&w, &m, 2, c) + join(x) + join(y);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), sum);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
 }

@@ -34,14 +34,20 @@ mod cuts;
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/meetings.rs"]
+mod meetings;
 #[path = "fake_linux/polls.rs"]
 mod polls;
+#[path = "fake_linux/rights.rs"]
+mod rights;
 #[path = "fake_linux/robust.rs"]
 mod robust;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
+#[path = "fake_linux/tgkills.rs"]
+mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]
@@ -959,6 +965,16 @@ impl OneByOne {
         begins: Begin,
         places: &[(u64, Ticks)],
     ) -> (News, Gaps) {
+        self.goes_through_and_looks(all, begins, places, |_, _| ())
+    }
+    /// The same. `looks` hears of each place just before it lets go of it, and of all where somebody is held then.
+    fn goes_through_and_looks(
+        &mut self,
+        all: &Family,
+        begins: Begin,
+        places: &[(u64, Ticks)],
+        looks: impl Fn(u64, &[u64]),
+    ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
             [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
@@ -976,6 +992,7 @@ impl OneByOne {
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
+            looks(at, &held);
             if passes != Ticks(0) {
                 self.host.time_passes(passes)
             }
@@ -3047,7 +3064,7 @@ fn one_cpu_is_enough_for_an_end() {
     all.ends();
     let program = program(&all.0, begins.0);
     alone("one_cpu_is_enough_for_an_end", || {
-        let (mut host, mut slow) = (with_a_thief(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (at_that_time(with_a_thief(1)), Slow::new(PAGE));
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
@@ -3183,27 +3200,42 @@ fn a_pipeline_waits_for_the_memory_of_an_old_program() {
 fn whoever_closes_many_gives_way() {
     let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]].map(closes_many);
     alone("whoever_closes_many_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         let each = ways.iter().flat_map(|way| [(way, false), (way, true)]);
         for (job, (way, is_killed)) in (1..).zip(each) {
+            const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+            const THIRD: u64 = SECOND + 16;
             let mut slow = Slow::new(PAGE);
             host.hold(FIRST);
-            launch_linux(&mut host, job, [0; 3], way);
+            host.hold(SECOND);
+            host.hold(THIRD);
+            launch_linux(&mut host, job, [0, 1, 2], way);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, THIRD);
+            host.let_go(THIRD);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND);
+            // Advance the stopped clock by one slice so closing gives way at its first breath.
+            host.time_passes(SLICE);
+            host.let_go(SECOND);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, FIRST);
             if is_killed {
                 kill(&mut host, job)
             }
-            let turns = |host: &Host| host.counts()[Count::Switch as usize];
-            let before = turns(&host);
             host.let_go(FIRST);
             slow.serve(&mut host, |_, _| ());
             let end = if is_killed { KILLED } else { EXITED };
             assert_eq!(slow.news.last(), Some(&(job, end)), "how the parent ended");
             if is_killed {
-                // The kernel's own thread does the kill, then the child hears of it, and then the parent does. If the child
-                // went on, it would give way to its parent after the next stretch, and have one more.
-                assert_eq!(turns(&host) - before, 3, "turns after a kill")
+                // Killed in `in_stretches` after stretch 1: stopping immediately lets `close_all`
+                // close from highest fd down (fd 307 before fd 140), whereas going on in
+                // `in_stretches` would close from lowest fd up (fd 140 before fd 307).
+                assert_eq!(
+                    slow.closed,
+                    [b"/o".to_vec(), b"/".to_vec()],
+                    "the order in which files close after a kill"
+                )
             }
         }
         stop(host)
@@ -3232,22 +3264,54 @@ fn closes_many(closes: [u64; 3]) -> LinuxLaunch {
 
     let mut all = Family::new();
     let child = all.here();
+    // Place stream 1 at fd 140 (stretch 2) and stream 2 at fd 307 (stretch 3), both CLOEXEC,
+    // so `close_all` (highest down) and `in_stretches` (lowest up) close them in opposite orders.
+    all.asks([CLOSE, 140, 0], ().into());
+    all.asks(
+        [FCNTL, with_a_third(1, 140), DUP_AND_MARK],
+        Fd::new(140).expect("fd 140").into(),
+    );
+    all.asks(
+        [FCNTL, with_a_third(2, writes + 1), DUP_AND_MARK],
+        Fd::new((writes + 1).into()).expect("fd 307").into(),
+    );
+    all.asks([CLOSE, 1, 0], ().into());
+    all.asks([CLOSE, 2, 0], ().into());
+    // Fault SECOND's page in `child` before stopping at SECOND so resuming does not page-fault before `closes`.
+    all.0.push(Step::Load(SECOND + 8));
+    all.comes_to(SECOND);
     all.asks(closes, ().into());
     has_none(&mut all);
+    let helper = all.here();
+    all.ends();
     let begins = all.here();
+    all.moves(WRITE, [1, 1], FAR, bytes(1));
+    all.moves(WRITE, [2, 2], FAR, bytes(2));
     all.pipes(one, CLOSES_ON_EXEC, [3, 4]);
     let next = all.here();
     let up = [FCNTL, with_a_third(0, 5), DUP_AND_MARK];
     all.0.push(Step::Call(up));
     all.back(next, LAST);
     all.pipes(other, CLOSES_ON_EXEC | NEVER_WAITS, [reads, writes]);
+    // Fault the page holding SECOND and FAR's first page before fork so `child` never traps before closing.
+    all.0.push(Step::Store(SECOND + 8, 0));
+    all.0.push(Step::Load(FAR));
+    // Hold so the host answers `Report(Loaded)` and `waits_for_nobody` drains its interrupt before forking.
+    all.comes_to(SECOND + 16);
+    all.waits_for_nobody();
     all.forks(child, 2);
+    all.asks([CLOSE, 1, 0], ().into());
+    all.asks([CLOSE, 2, 0], ().into());
     all.asks([CLOSE, 4, 0], ().into());
     all.asks([CLOSE, writes.into(), 0], ().into());
+    // Keep a runnable sibling in the queue when `child` enters `closes` so its slice is armed;
+    // it has neither pipe's writing end, so closing fd 4 in `child` wakes the parent immediately.
+    all.forks(helper, 3);
     all.moves(READ, [3, 100], buffer, bytes(0));
     all.moves(READ, [reads, 100], buffer, Errno::EAGAIN.into());
     all.comes_to(FIRST);
     all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
     all.moves(READ, [reads, 100], buffer, bytes(0));
     all.ends();
     let first = file(b"/other\0", &all.0, begins.0);
@@ -3658,6 +3722,7 @@ fn an_end_leaves_no_recv_out() {
 fn a_signal_after_a_breath() {
     let mut all = Family::new();
     let writes = all.here();
+    all.comes_to(SECOND);
     all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
     all.ends();
     let third = all.here();
@@ -3665,6 +3730,9 @@ fn a_signal_after_a_breath() {
     let begins = all.here();
     all.pipes(OWN, 0, [3, 4]);
     all.changes_size(4, MOST as u32, bytes(MOST));
+    // Fault SECOND's page and FAR's file-backed first page before fork so `writes` never traps or sleeps before breathing.
+    all.0.push(Step::Store(SECOND + 8, 0));
+    all.0.push(Step::Load(FAR));
     alone_with_its_cpu(&mut all);
     all.forks(writes, 2);
     all.forks(writes, 3);
@@ -3678,7 +3746,7 @@ fn a_signal_after_a_breath() {
     }
     all.ends();
     alone("a_signal_after_a_breath", || {
-        let (news, _) = goes_through_on(linux_with(1), all, begins, &[FIRST]);
+        let news = breathes_after_slice(all, begins);
         assert!(
             news.contains(&(1, EXITED)),
             "how the parent ended: {news:?}"
@@ -3820,6 +3888,27 @@ fn alone_with_its_cpu(all: &mut Family) {
     all.comes_to(FIRST);
     all.waits_for_nobody()
 }
+/// Runs a stopped-clock single-CPU test, letting go of `FIRST`, then advancing the clock by one
+/// slice at `SECOND` (without ringing the alarm) so the next long-call breath gives way.
+fn breathes_after_slice(all: Family, begins: Begin) -> Vec<(u32, News)> {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+    host.hold(FIRST);
+    host.hold(SECOND);
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, FIRST);
+    host.let_go(FIRST);
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, SECOND);
+    host.time_passes(SLICE);
+    host.let_go(SECOND);
+    slow.serve(&mut host, |_, _| ());
+    if let Some((_, News::Ended(_))) = slow.news.last() {
+        stop(host)
+    }
+    slow.news
+}
 /// There is one CPU. A child fills the largest pipe, and has a page left. That wakes its parent, which takes only one byte. The
 /// child breathes there, so it's in the queue for the CPU, and not asleep at the pipe. It is there before its brother, whom the
 /// parent makes only now. So the brother finds the last page.
@@ -3827,7 +3916,10 @@ fn alone_with_its_cpu(all: &mut Family) {
 fn a_long_write_breathes() {
     let mut all = Family::new();
     let writes = all.here();
+    all.comes_to(SECOND);
     all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    all.ends();
+    let helper = all.here();
     all.ends();
     let brother = all.here();
     all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
@@ -3835,17 +3927,28 @@ fn a_long_write_breathes() {
     let begins = all.here();
     all.pipes(OWN, 0, [3, 4]);
     all.changes_size(4, MOST as u32, bytes(MOST));
+    // Fault SECOND's page and FAR's file-backed first page before fork so `writes` never traps or sleeps before breathing.
+    all.0.push(Step::Store(SECOND + 8, 0));
+    all.0.push(Step::Load(FAR));
     alone_with_its_cpu(&mut all);
     all.forks(writes, 2);
+    // Keep a runnable sibling in the queue when `writes` begins so its slice is armed.
+    all.forks(helper, 3);
     all.moves(READ, [3, 1], FAR, bytes(1));
     never_waits(&mut all, 3);
-    all.forks(brother, 3);
+    all.forks(brother, 4);
     all.moves(READ, [3, MOST as u32], FAR, bytes(MOST - 1));
-    all.waits_for_a_good_one(3);
+    all.waits_for_a_good_one(4);
     all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
     all.ends();
     alone("a_long_write_breathes", || {
-        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+        let news = breathes_after_slice(all, begins);
+        assert_eq!(
+            news,
+            [(1, News::Loaded), (1, EXITED)],
+            "a wait takes them in the order"
+        );
     })
 }
 /// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
@@ -3855,6 +3958,7 @@ fn a_long_write_breathes() {
 fn who_breathes_goes_behind_the_others() {
     let mut all = Family::new();
     let writes = all.here();
+    all.comes_to(SECOND);
     all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
     all.ends();
     let brother = all.here();
@@ -3863,6 +3967,9 @@ fn who_breathes_goes_behind_the_others() {
     let begins = all.here();
     all.pipes(OWN, 0, [3, 4]);
     all.changes_size(4, MOST as u32, bytes(MOST));
+    // Fault SECOND's page and FAR's file-backed first page before fork so `writes` never traps or sleeps before breathing.
+    all.0.push(Step::Store(SECOND + 8, 0));
+    all.0.push(Step::Load(FAR));
     alone_with_its_cpu(&mut all);
     all.forks(writes, 2);
     all.forks(brother, 3);
@@ -3872,7 +3979,12 @@ fn who_breathes_goes_behind_the_others() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("who_breathes_goes_behind_the_others", || {
-        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+        let news = breathes_after_slice(all, begins);
+        assert_eq!(
+            news,
+            [(1, News::Loaded), (1, EXITED)],
+            "a wait takes them in the order"
+        );
     })
 }
 /// What a program has so much of that a fork takes more than one piece.
@@ -3922,10 +4034,14 @@ impl Much {
 /// the byte is there right after it.
 fn a_long_call(
     comes: impl FnOnce(&mut Family),
+    child_check: impl FnOnce(&mut Family),
     calls: impl FnOnce(&mut Family, Begin),
 ) -> (Family, Begin) {
     let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
     let child = all.here();
+    child_check(&mut all);
     all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.comes_to(SECOND);
     all.ends();
@@ -3934,15 +4050,23 @@ fn a_long_call(
     comes(&mut all);
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
-    calls(&mut all, child);
+    // Hold after the fork so the child is queued (arming the slice) and the test can advance the clock.
+    all.comes_to(BEFORE_LONG_CALL);
+    calls(&mut all, grandchild);
     all.moves(READ, [3, 1], OWN, bytes(1));
     all.ends();
     (all, begins)
 }
-/// It forks once more, with so much of each.
+/// It forks once more, with so much of each. Child 2 checks that child 3 does not exist yet
+/// (`getpgid(3) == ESRCH`), proving it got the CPU in the middle of the fork and not after `fork` returned.
 fn long_forks() -> [(String, (Family, Begin)); 3] {
+    const GETPGID: u64 = 121;
     EACH.map(|much| {
-        let forks = a_long_call(|all| much.comes(all), |all, child| all.forks(child, 3));
+        let forks = a_long_call(
+            |all| much.comes(all),
+            |all| all.asks([GETPGID, 3, 0], Errno::ESRCH.into()),
+            |all, grandchild| all.forks(grandchild, 3),
+        );
         (format!("a long fork gives way: {much:?}"), forks)
     })
 }
@@ -4013,7 +4137,7 @@ impl Changes {
 /// It changes its memory.
 fn long_changes(all: &[Changes]) -> Vec<(String, (Family, Begin))> {
     let each = all.iter().map(|how| {
-        let changes = a_long_call(|all| how.comes(all), |all, _| how.does(all));
+        let changes = a_long_call(|all| how.comes(all), |_| (), |all, _| how.does(all));
         (format!("a long change gives way: {how:?}"), changes)
     });
     each.collect()
@@ -4028,6 +4152,8 @@ fn very_many_mappings(all: &mut Family, pairs: u64) {
     let times = pairs - 1;
     all.0.push(Step::Repeat { back: 2, times })
 }
+/// Hold point right before the long call in [`a_long_call`] / [`long_calls`].
+const BEFORE_LONG_CALL: u64 = SECOND + 16;
 /// Runs each of them on a machine with one CPU. `in_the_middle` comes when the first child has got the CPU, if it's held there.
 fn long_calls(
     host: &mut Host,
@@ -4036,13 +4162,20 @@ fn long_calls(
     end: News,
     mut in_the_middle: impl FnMut(&mut Host, &mut Slow, u32),
 ) {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
     for (job, (what, (all, begins))) in (1..).zip(each) {
         let mut slow = Slow::new(PAGE);
         held.iter().for_each(|&at| host.hold(at));
+        host.hold(BEFORE_LONG_CALL);
         launch_linux(host, job, [0; 3], &program(&all.0, begins.0));
         slow.serve(host, |_, _| ());
         only_one_is_at(host, FIRST);
         host.let_go(FIRST);
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, BEFORE_LONG_CALL);
+        // Advance the stopped clock by one slice without ringing the alarm so the long call gives way at its first breath.
+        host.time_passes(SLICE);
+        host.let_go(BEFORE_LONG_CALL);
         slow.serve(host, |_, _| ());
         in_the_middle(host, &mut slow, job);
         let last = slow.news.last();
@@ -4052,7 +4185,7 @@ fn long_calls(
 #[test]
 fn a_long_fork_gives_way() {
     alone("a_long_fork_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(&mut host, long_forks(), &[FIRST], EXITED, |_, _, _| ());
         stop(host)
     })
@@ -4065,7 +4198,7 @@ fn a_long_change_gives_way() {
         Unmaps, MapsOver, Closes, Moves, Empties, Advises, Looks, CountsAll,
     ]);
     alone("a_long_change_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
         stop(host)
     })
@@ -4078,7 +4211,7 @@ fn a_kill_ends_a_long_change() {
     use Changes::*;
     let each = long_changes(&[Unmaps, MapsOver, Moves, Empties]);
     alone("a_kill_ends_a_long_change", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         let flushes = |host: &Host| host.counts()[Count::Flush as usize];
         long_calls(
             &mut host,
@@ -4107,7 +4240,7 @@ fn a_kill_ends_a_long_change() {
 #[test]
 fn a_kill_ends_a_long_fork() {
     alone("a_kill_ends_a_long_fork", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(
             &mut host,
             long_forks(),
@@ -4145,7 +4278,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
     all.forks(child, 3);
     all.ends();
     alone("a_kill_stops_a_fork_of_very_many_mappings", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         for at in [FIRST, SECOND, THIRD] {
             host.hold(at)
         }
@@ -4162,6 +4295,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
         only_one_is_at(&host, THIRD);
         let taken = |host: &Host| host.counts()[Count::PieceOut as usize];
         let before = taken(&host);
+        host.time_passes(Ticks(3 * FakeCpu::HZ / 1000));
         host.let_go(THIRD);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, SECOND);
@@ -4184,6 +4318,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
 /// very many files. The fork breaks off, and there never is a second child.
 #[test]
 fn a_signal_ends_a_long_fork() {
+    const THIRD: u64 = SECOND + 8;
     let mut all = Family::new();
     let first = all.here();
     all.asks([KILL, 2, SIGQUIT], ().into());
@@ -4196,6 +4331,7 @@ fn a_signal_ends_a_long_fork() {
     // If the host's last answer interrupted it, it would hear of the signal there, and not in its fork.
     alone_with_its_cpu(&mut all);
     all.forks(first, 3);
+    all.comes_to(THIRD);
     all.forks(second, 4);
     all.ends();
     let begins = all.here();
@@ -4203,13 +4339,18 @@ fn a_signal_ends_a_long_fork() {
     all.waits_for_one_that(2, SIGQUIT);
     all.ends();
     alone("a_signal_ends_a_long_fork", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
+        host.hold(THIRD);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.time_passes(Ticks(3 * FakeCpu::HZ / 1000));
+        host.let_go(THIRD);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "it went on to the end");
         assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
@@ -4958,7 +5099,7 @@ fn a_signal_comes_just_after_a_wait() {
     all.ends();
     alone("a_signal_comes_just_after_a_wait", || {
         let places = [LAUNCHED, BEFORE, FIRST, AFTER, OTHERS];
-        let (news, _) = goes_through_on(boot_linux(2), all, begins, &places);
+        let (news, _) = goes_through_on(at_that_time(boot_linux(2)), all, begins, &places);
         assert!(
             news.contains(&(1, EXITED)),
             "how the parent ended: {news:?}"
@@ -5278,17 +5419,17 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// knows of a process and its thread, and the rest for the kernel's half. That part grows by one for each mapping, and by one for
 /// each 2 MiB in which the program has touched a page. The list of those pages needs nothing, because the child gets its parent's.
 /// It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be one more.
-const PLACES: u32 = 30;
-/// The first fourteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
+const PLACES: u32 = 31;
+/// The first fifteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
-const PLACES_OF_A_VFORK: u32 = 19;
+const PLACES_OF_A_VFORK: u32 = 20;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 24;
+const HAS_ITS_OWN: u64 = 1 << 16 | 0b11 << 25;
 /// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 14 | 1 << 16;
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 15 | 1 << 17;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -5315,9 +5456,9 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, once for what it wants done with its signals, once for what others may ask about it, once for what is said of its
+/// descriptors, twice for its signals (actions and first thread), once for what others may ask about it, once for what is said of its
 /// memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 14;
+const ADMITS: u32 = 15;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {

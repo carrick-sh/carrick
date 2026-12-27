@@ -37,6 +37,8 @@ pub mod kernels;
 pub mod lanes;
 #[cfg(not(target_os = "none"))]
 pub mod layers;
+#[cfg(not(target_os = "none"))]
+pub mod lines;
 #[cfg(target_os = "linux")]
 pub mod listen;
 #[cfg(target_os = "linux")]
@@ -58,6 +60,8 @@ pub mod part;
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
+#[cfg(not(target_os = "none"))]
+pub mod random;
 #[cfg(not(target_os = "none"))]
 pub mod reach;
 #[cfg(not(target_os = "none"))]

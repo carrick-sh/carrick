@@ -221,13 +221,14 @@ impl ProcessRole<Machine> for Role {
 
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "something that never comes";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         false
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
     let never = Gate::<Never, ObjectL, Machine>::new(Never);
@@ -244,13 +245,14 @@ fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
 /// Whose turn it is to pass it on.
 struct Token(u8);
 impl State for Token {
+    type Shared = ();
     type Want = u8;
     type Got = ();
     const NAME: &'static str = "the token";
-    fn ready(&self, who: &u8) -> bool {
+    fn ready(&self, _: &(), who: &u8) -> bool {
         self.0 == *who
     }
-    fn take(&mut self, who: &u8) {
+    fn take(&mut self, _: &(), who: &u8) {
         self.0 = 1 - who
     }
 }
@@ -732,14 +734,19 @@ fn an_old_space_goes_beside_a_busy_cpu() {
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
     const WANTS: u8 = 0;
-    const COMPUTES: u8 = 1;
+    const WAKER: u8 = 1;
+    const COMPUTES: u8 = 2;
     static RAN: AtomicBool = AtomicBool::new(false);
     let it = Test {
         first: |row| {
-            let both = [WANTS, COMPUTES].map(|who| row.launch(who));
-            both.iter().for_each(|one| _ = row.end_of(one))
+            let all = [WANTS, WAKER, COMPUTES].map(|who| row.launch(who));
+            all.iter().for_each(|one| _ = row.end_of(one))
         },
         program: |cx, who| {
+            if who == WAKER {
+                admit_go().with(&mut cx.at, |go, _| go.0 = true);
+                return Err(StartError::BadProgram);
+            }
             if who == COMPUTES {
                 RAN.store(true, Relaxed);
                 return Err(StartError::BadProgram);
@@ -753,7 +760,9 @@ fn whoever_waited_for_memory_goes_on_first() {
             let ran = RAN.load(Relaxed);
             assert!(!ran, "a program ran before whoever had its memory");
             drop((frame, all));
-            cx.give_way();
+            // Sleep until WAKER wakes us while COMPUTES is already queued: without `wants_memory`,
+            // we join behind COMPUTES and COMPUTES runs first.
+            let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
             let ran = RAN.load(Relaxed);
             assert!(ran, "it gives way, and no other program runs");
             Err(StartError::BadProgram)
@@ -800,13 +809,14 @@ const RETRY_36: u8 = 9;
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
 impl State for AdmitGo {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "admit after Open";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         self.0
     }
-    fn take(&mut self, (): &()) {
+    fn take(&mut self, _: &(), (): &()) {
         self.0 = false
     }
 }

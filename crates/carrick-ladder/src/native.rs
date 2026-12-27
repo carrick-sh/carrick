@@ -7,8 +7,8 @@ use crate::{
     images::{self, Official},
     layers::Unpacks,
     programs::{
-        self, Case, Files, Form, Input, KEEPS_INPUT, KILLS_ONE, ProgramKind, REFUSES, START, Spec,
-        TargetArch,
+        self, Case, Files, Finds, Form, Input, KEEPS_INPUT, KILLS_ONE, ProgramKind, REFUSES, START,
+        Spec, TargetArch,
     },
     yardstick,
 };
@@ -858,14 +858,20 @@ impl Linux {
             more(root)
         })
     }
-    /// For `against-docker`: these programs at the root of an official image, or alone.
+    /// For `against-docker`: these programs at the root of an official image, or alone, and what else the timed one finds there.
     pub fn to_time(
         arch: TargetArch,
         which: Option<Official>,
+        finds: Finds,
         ours: &[&'static Spec],
     ) -> io::Result<Linux> {
         let ours = ours.iter().map(|spec| yardstick::program(spec, arch));
-        let ours = Layer::of(&ours.collect::<io::Result<Vec<_>>>()?)?;
+        let mut ours = ours.collect::<io::Result<Vec<_>>>()?;
+        match finds {
+            Finds::OnlyItsOwn => {}
+            Finds::TheLines => ours.push(yardstick::four_million_lines()),
+        }
+        let ours = Layer::of(&ours)?;
         let mut layers = which.map_or(Ok(Vec::new()), |which| Layer::official(arch, which))?;
         layers.push(ours);
         Linux::load(arch, layers, &[])
@@ -1086,7 +1092,7 @@ impl Linux {
         record: &NativeRecord,
     ) -> Result<Refused, RecordError> {
         let without = |call: u32| {
-            if !matches!(case.input, Input::Counted(_)) {
+            if !matches!(case.input, Input::Counted(_) | Input::Sequences { .. }) {
                 return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
             }
             // Only whoever listens can bring these bytes: without them the program would always say something else.
@@ -1182,7 +1188,7 @@ impl Linux {
         // program with counted bytes may ask for that. Letters come through number 3, which `keeps_input` has opened.
         let front: &[&str] = match case.input {
             Input::Nothing | Input::Letters => &[START.name],
-            Input::Counted(_) => &[],
+            Input::Counted(_) | Input::Sequences { .. } => &[],
         };
         self.run_by(front, case, most)
     }
@@ -1221,7 +1227,7 @@ impl Linux {
         let input = case.input.bytes().map(through_a_pipe).transpose()?;
         let through_docker = match case.input {
             Input::Letters => Input::Letters,
-            Input::Nothing | Input::Counted(_) => Input::Nothing,
+            Input::Nothing | Input::Counted(_) | Input::Sequences { .. } => Input::Nothing,
         };
         let (run, heard) = listen::while_it_runs(Ear::new()?, most, does, input, end, |socket| {
             let socket = format!(
@@ -1628,7 +1634,7 @@ fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDi
     let mut child = command
         .stdin(match input {
             Input::Nothing => Stdio::null(),
-            Input::Letters | Input::Counted(_) => Stdio::piped(),
+            Input::Letters | Input::Counted(_) | Input::Sequences { .. } => Stdio::piped(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

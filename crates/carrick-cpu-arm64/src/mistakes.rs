@@ -1,6 +1,9 @@
 //! What can go wrong in this crate, and who notices. It builds everywhere, unlike the rest, so that the
 //! runner can read it.
 carrick_wire::mistakes! {
+    /// X0 has whatever was there when the kernel rings. This number looks like a call for the hypervisor of a Mac, which
+    /// answers it alone. So the machine never starts (#5233). Our own soft CPU doesn't look at X0.
+    ABellSaysAnything => ["carrick-ladder the_first_line" says "the kernel wasn't up in"] only_on "aarch64" only_waits 0;
     /// `stack_at` forgets that the CPUs' own stacks come first, so it isn't where `map_stack` put the
     /// stack (#4433).
     StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"

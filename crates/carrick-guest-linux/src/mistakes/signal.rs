@@ -94,8 +94,84 @@ carrick_wire::mistakes! {
     /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
     EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it sends SIGCHLD to the thread: how the parent ended"];
-    /// A second thread sleeps with another mask while the first one does, and both share one. The kernel stops.
-    TwoSleepWithOneMask => ["carrick-ladder threads::only_one_thread_sleeps_with_a_mask" says "one call sleeps in another"];
+    /// All threads of a process share one signal mask, so one thread blocking signals blocks them for its siblings too.
+    OneMaskForAll => [
+        "carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected",
+        "carrick-ladder threads::two_threads_sleep_with_their_own_masks" says "one call sleeps in another",
+        "carrick-ladder a_thread_that_masks_all_and_exits_leaves_siblings_open" says "carrick's answers to"];
+    /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
+    NobodyPassesItOn => [
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "somebody could take a signal, and never hears of it",
+        "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
+        "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on",
+        "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "exiting thread passed the signal to its sibling"];
+    /// Another thread has its process's name from now on, and its signals have moved along with that. A walk on its way through the process has
+    /// just passed the place where they are now.
+    SignalsMoveWithAName => [
+        "carrick-guest-linux family::tests::a_walk_finds_a_thread_with_a_new_name" says "what waits behind SIGCONT and a new name",
+        "carrick-kernel model::names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-kernel model::names::one::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-kernel model::names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
+        "carrick-kernel model::names::one::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
+    /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
+    ANameStaysWithTheFirst => [
+        "carrick-kernel model::names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
+        "carrick-kernel model::names::one::a_name_beside_a_signal_for_it" says "the process's own number, and what waits"];
+    /// Whoever asks for its process's name gets it. The first thread would take its own process out of the family.
+    AnybodyGetsTheName => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the first thread has the name"];
+    /// A thread has its process's name, and itself still knows the old number, which is nobody's.
+    AThreadKeepsItsOldNumber => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows"];
+    /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
+    AWalkFollowsNewThreads => [
+        "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];
+    /// A thread-directed signal goes to the process queue instead of its target thread, so a sibling can steal it.
+    ASignalGoesWithTheWrongThread => [
+        "carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal",
+        "carrick-ladder threads::a_signal_finds_a_new_and_busy_thread" says "the new thread took the signal, and no other",
+        "carrick-ladder threads::a_sibling_cuts_a_read_of_the_input_short" says "the signal has cut the sibling's read short"];
+    /// Unblocking a signal forgets to check what waits for the process.
+    AMaskForgetsWhatWaits => [
+        "carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal",
+        "carrick-ladder threads::a_signal_beside_a_new_thread" says "new thread inherited mask and took the signal"];
+    /// A caught signal alerts a thread in an uninterruptible wait instead of passing over it to a sibling that can take it.
+    OnlyFatalTakesCaughtSignal => [
+        "carrick-kernel model::sleeps::many::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever",
+        "carrick-kernel model::sleeps::one::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever"];
+    /// `kill` hasn't finished one process of a group when its hold ends. It finishes that one, and forgets everybody behind it.
+    AKillEndsWithALongOne => [
+        "carrick-kernel model::exits::many::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by",
+        "carrick-kernel model::exits::one::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by"];
+    /// A portioned `SIG_IGN` clear keeps deleting `for_thread` signals in later holds after a handler was installed.
+    IgnoreClearRunsOnAfterHandler => [
+        "carrick-guest-linux signal::state::tests::a_signal_after_a_later_handler_stays" says "a signal sent after the handler was set is gone"];
+    /// SIGCONT clears stop signals in several holds, and goes on with that although a newer stop signal has come and has taken it back.
+    StopContClearRunsOnAfterNew => [
+        "carrick-guest-linux signal::state::tests::a_stop_after_sigcont_stays" says "a stop sent after SIGCONT is gone"];
+    /// Clearing `for_thread` or skipping non-matching processes isn't counted in the spinlock hold budget.
+    ClearIsFreeInBudget => [
+        "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
+        "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
+    AClearingBeginsAgain => [
+        "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_63_threads" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_64_threads" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_65_threads" says "a walk gets on with each step"];
+    /// A newer stop signal comes while an older one still clears SIGCONT, and the older one is gone. Real Linux keeps both.
+    ANewerOneDropsTheOlder => [
+        "carrick-guest-linux signal::state::tests::what_crosses_is_as_on_linux" says "what waits in the end"];
+    /// A process ends, and each of its children has as many looks in that hold as if it were alone there.
+    EachHasItsOwnBudget => [
+        "carrick-guest-linux family::tests::a_parents_end_is_short" says "steps in one hold"];
+    /// `kill` goes through thousands of threads, and nobody else has its CPU meanwhile.
+    AKillKeepsItsCpu => [
+        "carrick-guest-linux family::tests::a_long_kill_gives_its_cpu_away" says "how often it gives its CPU away"];
+    /// When a child's end sends two signals past the first portion, the second overwrites the first's unfinished walk.
+    SecondChildSignalIsDropped => [
+        "carrick-guest-linux family::tests::all_who_hear_of_an_end_hear_all_of_it" says "who isn't done when the lock is open",
+        "carrick-guest-linux signal::state::tests::both_child_signals_continue_past_portion" says "both unfinished child signals continued"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
@@ -224,7 +300,4 @@ carrick_wire::mistakes! {
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];
-    /// A second thread sleeps in `rt_sigsuspend` while the first calls `execve`, and the new program keeps that temporary mask.
-    AnExecKeepsATemporaryMask => ["carrick-ladder threads::an_exec_clears_a_siblings_temporary_mask"
-        says "how the new program ended"];
 }

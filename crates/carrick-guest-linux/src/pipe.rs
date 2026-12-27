@@ -119,6 +119,9 @@ struct Seen {
     there: There,
     /// The other side's last end is closed.
     others_gone: bool,
+    /// Planted mistake `PollBlindAfterFailedWrite`: a write to this pipe failed.
+    #[cfg(carrick_planted)]
+    failed_write: bool,
 }
 /// Until when somebody sleeps.
 #[derive(Clone, Copy, Debug)]
@@ -129,17 +132,18 @@ enum Awaits {
     TheEnd,
 }
 impl State for Seen {
+    type Shared = ();
     type Want = Awaits;
     /// As it was when the sleep was over.
     type Got = Seen;
     const NAME: &'static str = "a pipe's other side";
-    fn ready(&self, awaits: &Awaits) -> bool {
+    fn ready(&self, _: &(), awaits: &Awaits) -> bool {
         match awaits {
             Awaits::Something => self.there == There::Something || self.others_gone,
             Awaits::TheEnd => self.others_gone,
         }
     }
-    fn take(&mut self, _: &Awaits) -> Seen {
+    fn take(&mut self, _: &(), _: &Awaits) -> Seen {
         *self
     }
 }
@@ -152,12 +156,20 @@ struct Polled {
 }
 impl Seen {
     fn polled(self, Polled { there, gone }: Polled) -> PollEvents {
+        #[cfg(carrick_planted)]
+        let blind = wrong!(PollBlindAfterFailedWrite) && self.failed_write;
+        #[cfg(not(carrick_planted))]
+        let blind = false;
         let found = match self.there {
-            There::Something => there,
-            There::Nothing => PollEvents::NONE,
+            There::Something if !blind => there,
+            There::Something | There::Nothing => PollEvents::NONE,
         };
         if self.others_gone {
-            found.with(gone)
+            if wrong!(PollHidesBytesAfterHangUp) {
+                PollEvents::NONE.with(gone)
+            } else {
+                found.with(gone)
+            }
         } else {
             found
         }
@@ -168,7 +180,12 @@ impl<S: Sys> Side<S> {
         let others_gone = false;
         Side {
             line: Mutex::new(()),
-            seen: Gate::new(Seen { there, others_gone }),
+            seen: Gate::new(Seen {
+                there,
+                others_gone,
+                #[cfg(carrick_planted)]
+                failed_write: false,
+            }),
         }
     }
     fn others_gone<H: Level>(&self, at: &mut At<'_, H>) -> bool {
@@ -566,6 +583,9 @@ impl<S: Sys> Reading<S> {
             if done > 0 || end {
                 return Ok(Turn::Ends(Rest::Nothing));
             }
+            if wrong!(BlockingReadNeverWaits) {
+                return Ok(Turn::FoundNothing(None));
+            }
             if wrong!(AReaderAsksAgain) {
                 asked = None
             }
@@ -642,7 +662,14 @@ impl<S: Sys> Writing<S> {
                 return Err(nobody_reads(at).into());
             }
             let before = *done;
-            ring.write(at, me, from, done)?;
+            let wrote = ring.write(at, me, from, done);
+            #[cfg(carrick_planted)]
+            if wrong!(PollBlindAfterFailedWrite) && wrote.is_err() {
+                pipe.readers
+                    .seen
+                    .with(at, |seen, _| seen.failed_write = true);
+            }
+            wrote?;
             if from.left() == 0 {
                 return Ok(Turn::Ends(Rest::Nothing));
             }

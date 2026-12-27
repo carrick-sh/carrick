@@ -986,7 +986,19 @@ pub fn check_scheduled(
             report.left_out.push((name, only));
             continue;
         }
-        for (witness, Witness { test, .. }) in mistake.tests.iter().enumerate() {
+        let mut outcomes = vec![None; mistake.tests.len()];
+        let mut ran_any = false;
+        for (witness, Witness { test, only_on, .. }) in mistake.tests.iter().enumerate() {
+            let runs_here = match *only_on {
+                None => true,
+                Some("linux") => cfg!(target_os = "linux"),
+                Some(only) => only == schedule.cpu,
+            };
+            if !runs_here {
+                outcomes[witness] = Some(Ok(String::new()));
+                continue;
+            }
+            ran_any = true;
             let (lane, cores) = match ((schedule.is_vm)(test), mistake.only_waits) {
                 (false, None) => (&mut without, 1),
                 (true, None) => (&mut alone, 1),
@@ -1005,10 +1017,20 @@ pub fn check_scheduled(
             };
             add_to(lane, test, one);
         }
+        if !mistake.tests.is_empty() && !ran_any && !wrong!(AllSkippedCountsAsNoticed) {
+            let only = mistake
+                .tests
+                .first()
+                .and_then(|w| w.only_on)
+                .unwrap_or("other");
+            println!("left out  {name}, only for {only}");
+            report.left_out.push((name, only));
+            continue;
+        }
         states.push(MistakeState {
             name,
             tests: mistake.tests,
-            outcomes: vec![None; mistake.tests.len()],
+            outcomes,
             took: Took {
                 name,
                 ..Took::default()
@@ -1354,11 +1376,16 @@ pub fn listed(all: &[Planted]) -> String {
         let waits = only_waits.map_or(String::new(), |cores| {
             format!(" (only waits, {cores} busy)")
         });
-        lines.extend(
-            tests.iter().map(|Witness { test, says }| {
-                format!("{name}{only}{waits}: {test} says {says:?}\n")
-            }),
-        );
+        lines.extend(tests.iter().map(
+            |Witness {
+                 test,
+                 says,
+                 only_on,
+             }| {
+                let w_only = only_on.map_or(String::new(), |o| format!(" (only on {o})"));
+                format!("{name}{only}{waits}: {test}{w_only} says {says:?}\n")
+            },
+        ));
         // The runner calls that an error, and nobody shall think that it isn't there.
         if tests.is_empty() {
             lines.push(format!("{name}{only}{waits}: no test\n"))

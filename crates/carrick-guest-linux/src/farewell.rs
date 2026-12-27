@@ -109,11 +109,11 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
     } else {
         crate::family::ClearHead::Clear
     };
-    let head = me
-        .process
-        .family
-        .member
-        .take_robust_list(&mut how.at(), me.family.tid, after);
+    let head =
+        me.process
+            .family
+            .member
+            .take_robust_list(&mut how.at(), me.family.called.tid(), after);
     if head == Word::ZERO {
         return;
     }
@@ -199,7 +199,7 @@ fn handle_futex_death<S: Sys>(
         .futex_at(offset)
         .ok_or(AccessError::Fault { done: 0 })?;
     let pi = entry.is_pi();
-    let tid = me.family.tid.get();
+    let tid = me.family.called.tid().get();
     let mut uval = how.user_u32(at, UserOp::Load)?;
     loop {
         if (uval & RobustList::FUTEX_TID_MASK) == tid || wrong!(AStrangersMutexDies) {
@@ -260,7 +260,7 @@ fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa
     } else {
         return;
     };
-    let _nobody_asks = me.futexes().wake(&mut how.at(), key, FutexBits::ANY, 1);
+    let _nobody_asks = me.futexes().wake(&mut how.at(), key, FutexBits::ANY);
 }
 
 /// A 0 goes where the thread's number was, and one of those who sleep there is woken. That is how `pthread_join` hears of it.

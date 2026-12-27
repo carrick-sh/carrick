@@ -93,7 +93,7 @@ pub(crate) fn set_robust_list<S: Sys>(
     me.process
         .family
         .member
-        .sets_robust_list(&mut cx.at, me.family.tid, head);
+        .sets_robust_list(&mut cx.at, me.family.called.tid(), head);
     Ok(())
 }
 arguments! {
@@ -119,7 +119,7 @@ pub(crate) fn get_robust_list<S: Sys>(
         .process
         .family
         .member
-        .robust_list(&mut cx.at, who, me.family.tid)?;
+        .robust_list(&mut cx.at, who, me.family.called.tid())?;
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
     args.head.read().put(cx, head)?;

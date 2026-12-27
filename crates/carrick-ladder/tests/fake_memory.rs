@@ -4046,6 +4046,54 @@ fn a_new_page_runs_no_old_code() {
         })
     })
 }
+/// A new code page claimed on the shared-list fast path (`claim_shared`) is published for instruction fetch,
+/// so it never runs code that was in the frame before (on one CPU, this verifies that it is published at all).
+#[test]
+fn a_warm_new_page_runs_no_old_code() {
+    // More than the first touch needs: a page, a block of slots, three page tables, and what the heap may want.
+    const FREE: usize = 16;
+    alone("a_warm_new_page_runs_no_old_code", || {
+        once(SMALL, |cx| {
+            let (first, at) = (pages(0, 1).start, pages(2, 1).start);
+            let space = Active::own(cx);
+            map(cx, &space, Some(first), 4, RUN).expect("room");
+            space
+                .resolve(&mut cx.at, &cx.me, first, Access::Execute)
+                .expect("warm");
+            let before = OneEach::exclusive_touches();
+            let mut others: Vec<_> =
+                iter::from_fn(|| memory().frames.take(&mut cx.at).ok()).collect();
+            let ran = others.split_off(others.len() - FREE);
+            for frame in &ran {
+                let code = Step::Call([1, 0, 0]).words();
+                frame
+                    .bytes()
+                    .part(0, 24)
+                    .expect("in a page")
+                    .copy_from(bytes_of(&code));
+                FakeCpu::publish_code(frame.frame())
+            }
+            let old: Vec<_> = ran.iter().map(Counted::frame).collect();
+            drop(ran);
+            cx.drain();
+
+            space
+                .resolve(&mut cx.at, &cx.me, at, Access::Execute)
+                .expect("it may be run");
+            assert_eq!(OneEach::exclusive_touches(), before, "not the shared path");
+            let new = frame_at(at).expect("it's there");
+            assert!(
+                old.contains(&new),
+                "nobody ran code in {new:?}, so this test shows nothing"
+            );
+            let (trap, regs) = space_tests::run(at);
+            let is_old = matches!(trap, Trap::Syscall { .. }) && regs.call[0] != 0;
+            assert!(!is_old, "it runs what was in the frame before: {trap:?}");
+            drop(others);
+            cx.drain()
+        })
+    })
+}
 /// A page with code in it is copied because somebody writes beside that. The copy runs the same code, and not what
 /// was in its frame before.
 #[test]
@@ -5748,8 +5796,9 @@ fn a_shared_touch_publishes_its_entry_to_another_cpu() {
         })
     })
 }
-/// No mistake: regression guard ensuring a child's first read (8 holds), subsequent write (6 holds),
-/// and COW write (8 holds) take no extra spinlock holds from the shared-list fast path.
+/// No mistake: regression guard ensuring a child's first read (4 holds), subsequent write (2 holds),
+/// and COW write (4 holds) take no extra spinlock holds from the shared-list fast path and pay zero
+/// spinlock holds for uncontended `RwMutex` turns.
 #[test]
 fn a_childs_read_takes_no_extra_holds() {
     alone("a_childs_read_takes_no_extra_holds", || {
@@ -5760,9 +5809,9 @@ fn a_childs_read_takes_no_extra_holds() {
             write(cx, &space, va(2 << 21), 1).expect("w");
             let child = shared_tests::fork(cx, &space);
             for (name, access, at, want) in [
-                ("first read", Access::Read, 1 << 21, 8),
-                ("then a write", Access::Write, 1 << 21, 6),
-                ("a write that has to copy", Access::Write, 2 << 21, 8),
+                ("first read", Access::Read, 1 << 21, 4),
+                ("then a write", Access::Write, 1 << 21, 2),
+                ("a write that has to copy", Access::Write, 2 << 21, 4),
             ] {
                 let (_, holds) = OneEach::holds_of(|| {
                     child
@@ -5861,6 +5910,68 @@ fn a_busy_list_makes_no_extra_writers() {
             drop(space);
             cx.drain();
             cx.meet();
+            cx.round_done()
+        })
+    })
+}
+/// On a read-only mapping whose block's list is shared after a fork, `repair_shared` must not claim
+/// a new page into the shared list: it takes the exclusive path to break the list first.
+#[test]
+fn a_shared_touch_never_claims_in_a_shared_list() {
+    alone("a_shared_touch_never_claims_in_a_shared_list", || {
+        on(1, 64 << 20, 1, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 4, READ).expect("room");
+            space
+                .resolve(&mut cx.at, &cx.me, pages(0, 1).start, Access::Read)
+                .expect("warm");
+            let child = shared_tests::fork(cx, &space);
+            let before = OneEach::exclusive_touches();
+            space
+                .resolve(&mut cx.at, &cx.me, pages(2, 1).start, Access::Read)
+                .expect("read after fork");
+            assert!(
+                OneEach::exclusive_touches() > before,
+                "shared touch claimed into a shared list"
+            );
+            drop(child);
+            drop(space);
+            cx.drain();
+            cx.round_done()
+        })
+    })
+}
+/// A brand-new mapping in an already-warm, open block must still take the exclusive path on its first
+/// touch so `layout.first_touch` marks `mapping.is_touched = true`.
+#[test]
+fn a_shared_touch_never_skips_first_touch() {
+    alone("a_shared_touch_never_skips_first_touch", || {
+        on(1, 64 << 20, 1, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 2, WRITE).expect("warm mapping");
+            space
+                .resolve(&mut cx.at, &cx.me, pages(0, 1).start, Access::Write)
+                .expect("warm block 0");
+            // Different rights so this stays a separate, untouched mapping inside the same 2 MiB block.
+            let second = pages(4, 2);
+            map(cx, &space, Some(second.start), 2, READ).expect("untouched mapping");
+            assert!(
+                !space_tests::first_in(cx, &space, second)
+                    .expect("mapped")
+                    .is_touched,
+                "second mapping begins untouched"
+            );
+            space
+                .resolve(&mut cx.at, &cx.me, second.start, Access::Read)
+                .expect("first touch");
+            assert!(
+                space_tests::first_in(cx, &space, second)
+                    .expect("mapped")
+                    .is_touched,
+                "a first touch on a warm block must mark the mapping touched"
+            );
+            drop(space);
+            cx.drain();
             cx.round_done()
         })
     })

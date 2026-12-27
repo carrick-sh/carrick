@@ -50,13 +50,14 @@ const REFUSED: Reply = Reply {
 
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "a launch that waits";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         false
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 struct Probe<S: Sys> {
     roles: Pool<ProbeRole<S>>,

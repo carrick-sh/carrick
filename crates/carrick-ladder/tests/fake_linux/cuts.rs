@@ -5,7 +5,7 @@
 //! Each run of a handler writes a byte into a pipe of its own. So a test sees one that never ran, and one that ran twice.
 use super::*;
 
-const PAUSE: u64 = 34;
+pub(super) const PAUSE: u64 = 34;
 pub(super) const RT_SIGSUSPEND: u64 = 130;
 const SA_SIGINFO: u64 = 4;
 /// The two sorts of handlers, for the messages.
@@ -431,7 +431,7 @@ fn a_part_that_is_done_is_the_answer() {
 #[test]
 fn the_first_of_two_signals_decides() {
     alone("cuts::the_first_of_two_signals_decides", || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         for (sort, [first, second]) in [
             ("only the first has SA_RESTART", [SA_RESTART, 0]),
             ("only the second has SA_RESTART", [0, SA_RESTART]),
@@ -502,7 +502,7 @@ fn what_is_there_wins_over_a_signal() {
         ),
     ];
     alone("cuts::what_is_there_wins_over_a_signal", || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         for (name, comes, call, answer) in rows {
             let mut all = Family::new();
             let handler = all.handler(|_| ());
@@ -674,7 +674,7 @@ fn a_signal_by_hand_tells_of_no_child() {
     all.hears(EXITS, 2, 5);
     all.ends();
     alone("cuts::a_signal_by_hand_tells_of_no_child", || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         for (what, begins) in [
             ("it has ignored SIGCHLD in between", ignores),
             ("it sends SIGCHLD to the thread", to_the_thread),

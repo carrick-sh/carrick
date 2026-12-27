@@ -378,7 +378,7 @@ fn a_seek_in_the_middle_waits_for_the_copy() {
     )
 }
 /// The same while the parent copies nothing. There is one CPU, and the child waits for a byte from its parent, which lists right
-/// after that. No time passes, and the host has nothing to say. So the child's turn comes when the parent gives way, and not before.
+/// after that. While the first stretch copies, a slice passes so the parent gives way at the pause, and the child seeks back.
 #[test]
 fn a_seek_in_the_pause_ends_a_list() {
     alone("folders::tests::a_seek_in_the_pause_ends_a_list", || {
@@ -396,6 +396,9 @@ fn a_child_seeks_back(when: When) {
         When::InTheCopy => 2,
         When::InThePause => 1,
     });
+    if matches!(when, When::InThePause) {
+        host.stop_the_clock();
+    }
     let image = tree((0..600).map(|n| format!("{n}")));
     let mut texts = Texts::default();
     let (path, gate) = (texts.at("/all"), DATA + 1024);
@@ -409,7 +412,7 @@ fn a_child_seeks_back(when: When) {
         When::InTheCopy => (vec![stop_here], vec![]),
         When::InThePause => (
             vec![call(SYS_READ, [reading, byte, 1])],
-            vec![stop_here, call(SYS_WRITE, [writing, byte, 1])],
+            vec![call(SYS_WRITE, [writing, byte, 1])],
         ),
     };
     let back = [call(SYS_LSEEK, [FOLDER, 0, SET]), Step::Load(behind.into())];
@@ -428,8 +431,15 @@ fn a_child_seeks_back(when: When) {
     let program = linux_files(Features::default(), &[File::unnamed(&program)]);
     // 256 names take 6 KiB.
     let second = to + 2 * PAGE as u32;
-    host.hold(gate.into());
-    host.hold(second.into());
+    match when {
+        When::InTheCopy => {
+            host.hold(gate.into());
+            host.hold(second.into());
+        }
+        When::InThePause => {
+            host.hold(to.into());
+        }
+    }
     let mut slow = Slow::new(hosted::ROOM);
     launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
     slow.serve(&mut host, |_, _| ());
@@ -444,10 +454,11 @@ fn a_child_seeks_back(when: When) {
             host.let_go(second.into())
         }
         When::InThePause => {
-            only_one_is_at(&host, gate.into());
-            host.stop_the_clock();
-            host.let_go(second.into());
-            host.let_go(gate.into())
+            only_one_is_at(&host, to.into());
+            host.time_passes(carrick_wire::Ticks(
+                3 * carrick_ladder::fake_cpu::FakeCpu::HZ / 1000,
+            ));
+            host.let_go(to.into())
         }
     }
     slow.serve(&mut host, |_, _| ());
@@ -933,6 +944,88 @@ fn a_kill_ends_a_wait_under_the_position() {
                     "{what} ({signal}): holder died and waiter finished"
                 );
             }
+            stop(host)
+        },
+    )
+}
+
+/// Threads 1 and 4 wait for a folder's turn (`lseek`), while thread 5 sleeps in `pause`.
+/// All let `SIGUSR1` through: the search passes over the uninterruptible waiters and wakes thread 5 without livelocking.
+/// No mistake: fake-CPU witness for `OnlyFatalTakesCaughtSignal` (which uses the fast loom witness so planted runs do not livelock).
+#[test]
+fn two_wait_for_a_folder_and_one_sleeps() {
+    const SIGUSR1: u32 = 10;
+    const LEN: u32 = 1000;
+    const A_THREAD: u32 = 0x1_0f00;
+    alone(
+        "folders::tests::two_wait_for_a_folder_and_one_sleeps",
+        || {
+            let mut host = boot_on(5);
+            let to = DATA + PAGE as u32;
+            let (action_at, handled_at) = (DATA + 512, DATA + 600);
+            let (one, two, kills) = (DATA + 1024, DATA + 1032, DATA + 1040);
+            let _ = mem::take(&mut *ANSWERS.lock().unwrap());
+            let mut texts = Texts::default();
+            let path = texts.at("/all");
+            let thread = |does: &[Step], rest: &[Step]| {
+                let over = does.len() as u64 + 2;
+                let to_the_rest = Step::Until {
+                    back: over.wrapping_neg(),
+                    n: 0,
+                };
+                [
+                    &[call(SYS_CLONE, [A_THREAD, 0, 0]), to_the_rest],
+                    does,
+                    &[call(SYS_EXIT, [0])],
+                    rest,
+                ]
+                .concat()
+            };
+            let seek = call(SYS_LSEEK, [FOLDER, 0, SET]);
+            let main = [Step::Load(one.into()), seek];
+            let sleeper = [call(SYS_PAUSE, []), call(SYS_WRITE, [1, handled_at, 8])];
+            let waiter = [Step::Load(two.into()), seek];
+            let threads = thread(&waiter, &thread(&sleeper, &main));
+            let killer = [Step::Load(kills.into()), call(SYS_KILL, [1, SIGUSR1])];
+            let both = forks(
+                &[call(SYS_GETDENTS64, [FOLDER, to, LEN])],
+                &forks(&killer, &threads),
+            );
+            let body = [&[call(SYS_OPEN, [path, 0])], &both[..]].concat();
+            let steps = with_handler(SIGUSR1, action_at, handled_at, &body);
+            let program = file_with(&steps, &texts.0, 2 * PAGE);
+            let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+            for place in [one, two, kills, to] {
+                host.hold(place.into())
+            }
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(
+                &mut host,
+                tree((0..10).map(|n| format!("{n}"))),
+                1,
+                [0, 1, 0],
+                &program,
+            );
+            let at = |host: &Host| {
+                let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                held.sort();
+                held
+            };
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(at(&host), [one, two, kills, to].map(u64::from));
+            host.let_go(one.into());
+            host.let_go(two.into());
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(at(&host), [kills, to].map(u64::from), "both wait");
+            host.let_go(kills.into());
+            slow.serve(&mut host, |_, _| ());
+            let eintr = no(Errno::EINTR);
+            assert!(
+                ANSWERS.lock().unwrap().contains(&eintr),
+                "the one that sleeps never heard of the signal"
+            );
+            host.let_go(to.into());
+            slow.serve(&mut host, |_, _| ());
             stop(host)
         },
     )

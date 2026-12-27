@@ -338,7 +338,7 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 ### 3.6 Why no wake can be lost
 
-**A. When a gate's lock is free, no enrolled waiter is both unclaimed and ready.** The state changes only inside `with`, which ends in `settle`. That stops only when no enrolled waiter is ready, or the gate is FIFO and its first waiter isn't.
+**A. When a gate's lock is free, no enrolled waiter is both unclaimed and ready.** For gates whose state lives inside the lock, the state changes only inside `with`, which ends in `settle`. For `RwMutex`, whose turn word (`RwWord`) sits beside the lock for uncontended fast paths, every hold of the gate sets `PARKED` first and clears it last when the queue is empty; a fast release that sees `PARKED` enters the gate to `settle`. In both cases `settle` stops only when no enrolled waiter is ready, or the gate is FIFO and its first waiter isn't.
 
 **B. A waiter doesn't sleep through a change.** Checking and enrolling share one lock hold. A change happens in another. If the change came first, the waiter saw it. If the enrolment came first, `settle` sees the node.
 
@@ -370,7 +370,7 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 1. a thread sleeps, and what it waits for is there, or it has an alert that it accepts;
 2. a thread could run, and it's in no queue;
-3. a process ends, and its thread hasn't heard of it;
+3. a process ends, or one of its threads wants to be alone, and another thread hasn't heard of it;
 4. an object waits, and what it waits for is there;
 5. an object waits, and nobody shows it, or one is shown twice;
 6. a stream still has something to send or may get it, and doesn't wait for that;
@@ -469,7 +469,7 @@ Ranks 30 to 44 are free for a personality's own locks. Linux and NT locks never 
 
 Two locks of one level are held together only by `requeue` and wait-for-all, which sort by address. Moving a dead parent's children takes the two parents' gates one after the other, under `FamilyL`.
 
-**Sleeping locks are gates:** `Mutex` and `RwMutex` are about 130 lines over a FIFO `Gate`, so a release hands the lock to the next in line. Taking a *prompt* one can't fail. Taking a *wait-forever* one returns `Result<_, Ended>`. A holder of `LayoutL` can't start a wait for the host, by type.
+**Sleeping locks are gates:** `Mutex` is built over a FIFO `Gate`, and `RwMutex` pairs a FIFO `Gate` with an atomic `RwWord` beside it so uncontended turns take and release one word without touching `ObjectL`, while contended paths settle through the gate so a release hands the lock to the next in line. Taking a *prompt* one can't fail. Taking a *wait-forever* one returns `Result<_, Ended>`. A holder of `LayoutL` can't start a wait for the host, by type.
 
 **Global locks:** only the page allocator, when a per-CPU cache of 64 pages runs dry. At 8 CPUs forking flat out I expect `FamilyL` under 5% busy *(estimate)*.
 
@@ -697,7 +697,7 @@ A zombie keeps its pid record and its group until it is reaped, so `kill(-pgid)`
 
 The signal check means `kill(-pgid, SIGKILL)` can't miss the child. The sender walks the group under the same lock, so either the child is in the group, or the parent has the signal.
 
-**vfork** puts a `Loan` beside the child's space. It names the thread that made the call. It can't be dropped, only given back, which opens that thread's gate. The child has two ways to let go of its space, exec and exit. Both return the old space by value, so both must deal with the loan.
+**vfork** gives the child's first thread a `Loan`. It names the thread that made the call. It must be given back, which opens that thread's gate. The child's first thread does so when it becomes another program, or when it leaves. If the child has made more threads, they may go on in the space beside the parent: Linux doesn't wait for them (record `clone-vfork`).
 
 **Exec:** build the whole new space and a private descriptor table. Then `narrow`. Then, as the only thread: commit the space, move the pid if a sibling had it, reset handlers, close `CLOEXEC` descriptors, `reopen`. One thing can still fail after `narrow`: another *process* that shares the descriptor table grew it meanwhile, and there's no memory to copy the rest. The process then dies, as there's nothing to go back to.
 
@@ -1004,7 +1004,7 @@ None of these changes the word, the gate, the lock order or the page-table rule.
 
 These are non-test lines, estimated by part. If the core reaches 9,000 before the first proof passes, stop and ask what crept in.
 
-**I'd refuse to add before the first proof:** kernel preemption; worker threads or deferred work; RCU; priority-inheritance futexes; huge pages; swap; NUMA; CPU hot-unplug; real-time guarantees; freezing, and limits beyond counters; page-table prefill at fork; a second copy path, unless 6.4's measurement asks for it; a try-lock that returns "busy"; any generation number; anything only NT would use.
+**I'd refuse to add before the first proof:** kernel preemption; worker threads or deferred work; RCU; priority-inheritance futexes; huge pages; swap; NUMA; CPU hot-unplug; real-time guarantees; freezing, and limits beyond counters; page-table prefill at fork; a second copy path, unless 6.4's measurement asks for it; a try-lock that returns "busy"; any generation number; anything only NT would use. From the end of slice 4 on, work on NT may ask the core for something neutral, through the core lane. Its own code has crates of its own.
 
 ---
 

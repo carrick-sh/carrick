@@ -65,7 +65,7 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
-            SYS_STATX => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
+            SYS_STATX | 25 => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
             SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             _ => {
                 let (first, second) = (above(32) | half(one), above(47) | one >> 32);
@@ -95,15 +95,19 @@ impl LinuxRegs for FakeRegs {
     fn again(&mut self) {
         self.pc = self.pc.wrapping_sub(Step::LEN)
     }
-    fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
-        unreachable!("no program here forks")
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.sp = top
+        }
+        Ok(())
     }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
     }
-    fn thread_pointer(_: &mut FakeExtra, _: Arg) -> Result<(), Errno> {
-        unreachable!("no program here makes a thread")
+    fn thread_pointer(extra: &mut FakeExtra, to: Arg) -> Result<(), Errno> {
+        extra.0 = to.address().ok_or(Errno::EPERM)?.get();
+        Ok(())
     }
     fn sp(&self) -> Word {
         Word::from(self.sp)
@@ -699,6 +703,7 @@ fn a_closed_output_is_heard_before_the_cpu_sleeps() {
 /// for that alone, as it must if the program's container goes on.
 fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
     let mut host = boot_on(1);
+    host.stop_the_clock();
     let here = u64::from(DATA);
     let there = here + 1024;
     let close_none = call(SYS_CLOSE, [9]);

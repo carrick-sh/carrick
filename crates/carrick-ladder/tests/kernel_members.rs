@@ -47,6 +47,12 @@ fn a_container_ends_in_small_holds() {
 fn a_thread_is_alone_and_makes_others_again() {
     machine::passes(&KERNEL, "a_thread_is_alone_and_makes_others_again", 60);
 }
+/// The idle check looks for whoever hasn't heard of this, as it does at an end. Its own words have to come: without them the row would only
+/// run out of time.
+#[test]
+fn sleepers_hear_that_one_wants_to_be_alone() {
+    machine::passes(&KERNEL, "sleepers_hear_that_one_wants_to_be_alone", 60);
+}
 /// No mistake: checks that dropping an uncommitted SiblingReady leaves no frames, pieces, or stacks behind.
 #[test]
 fn an_abandoned_thread_leaves_nothing() {

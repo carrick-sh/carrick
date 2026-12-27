@@ -7,6 +7,7 @@
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
     family::{Found, Member, Remains},
+    fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
 };
@@ -21,13 +22,16 @@ use carrick_sync::{
 };
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
-use state::{Then, Unwritten, WaitSignal, misses_a_handler};
+use state::{Then, WaitSignal, misses_a_handler};
 
 mod deliver;
 mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
-pub(crate) use state::{OfProcess, SentToMany, To, Whose, until_a_signal};
+pub(crate) use state::{
+    Budget, ForThread, FromAChild, Nth, OfProcess, Rest, SOMEBODY_RUNS, SentToMany, ThreadPlace,
+    To, Unwritten, Whose, goes_on_at_once, others_go_first, until_a_signal,
+};
 pub(crate) use way_back::{counts, maps};
 
 impl From<Unwritten> for Early {
@@ -196,6 +200,7 @@ pub(crate) fn waits<S: Sys, T>(
 }
 
 /// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.
+#[cfg(carrick_planted)]
 fn take_fatal_at<S: Sys, H: Level>(
     at: &mut At<'_, H>,
     me: &LinuxThread<S>,
@@ -222,7 +227,7 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
     me: &LinuxThread<S>,
     mut once: impl FnMut(&mut W, Fatal) -> Result<T, Ended>,
 ) -> Result<T, Early> {
-    let mut saw_attention = false;
+    let mut changed_only_fatal = false;
     let done = loop {
         match once(at, Fatal(until_a_signal())) {
             Ok(got) => break Ok(got),
@@ -230,20 +235,27 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
             Err(Ended::TimedOut) => stop("a turn wait has no time limit"),
             Err(Ended::Attention(_)) => {
                 // Clear before inspecting so the next wait sleeps if only a caught signal waits,
-                // while any subsequent fatal signal posts a fresh alert.
-                let fatal = at.with_wait(|tok, current, process, _| {
+                // while any subsequent fatal signal posts a fresh alert. Marking `OnlyFatal` and
+                // passing on caught `for_process` signals happen in one `SignalsL` hold.
+                let outcome = at.with_wait(|tok, current, process, _| {
                     current.word().take_attention();
-                    take_fatal_at(tok, me, process)
+                    match me.signals().takes_fatal_or_only_fatal(tok, process) {
+                        Err(signal) => {
+                            leaves_no_core_at(tok, me, signal);
+                            Err(signal)
+                        }
+                        Ok(changed) => Ok(changed),
+                    }
                 });
-                if fatal.is_some() {
-                    break Err(Early::Dying);
+                match outcome {
+                    Err(_) => break Err(Early::Dying),
+                    Ok(changed) => changed_only_fatal |= changed,
                 }
-                saw_attention = true;
             }
         }
     };
-    if saw_attention && done.is_ok() {
-        at.with_wait(|tok, _, _, thread| me.signals().repost_if_any(tok, thread));
+    if changed_only_fatal {
+        at.with_wait(|tok, _, _, thread| me.signals().leave_only_fatal(tok, thread));
     }
     done
 }
@@ -290,20 +302,22 @@ pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal
 /// Whoever writes, for the moment when nobody reads any more.
 pub(crate) struct Writer<'a, S: Sys> {
     signals: &'a OfProcess<S>,
-    its: (&'a Process<S>, &'a Thread<S>),
+    process: &'a Process<S>,
+    nth: Nth,
 }
 impl<'a, S: Sys> Writer<'a, S> {
     pub(crate) fn new(cx: &Cx<'a, S>, me: &'a LinuxThread<S>) -> Self {
         Writer {
-            signals: me.signals(),
-            its: (cx.process(), cx.thread()),
+            signals: &me.process.family.member.signals,
+            process: cx.process(),
+            nth: me.family.called.nth(),
         }
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
     pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
         if !wrong!(NobodyHearsOfABrokenPipe) {
-            let sent = (self.signals).gets(at, self.its, Signal::SIGPIPE, To::Thread);
+            let sent = (self.signals).gets(at, self.process, Signal::SIGPIPE, To::Thread(self.nth));
             must(sent.ok(), "SIGPIPE stops nobody")
         }
         Errno::EPIPE
@@ -430,25 +444,24 @@ fn send<S: Sys>(
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
-    let mut sent = Ok(());
-    let anybody = me
+    let to_send = signal.ok().flatten();
+    let result = me
         .process
         .family
         .member
-        .means(&mut cx.at, whom, |at, _, found| {
-            if let (Ok(Some(signal)), Found::Lives { member, runs }) = (signal, found) {
-                let its = must(runs, "somebody runs before the first process has a thread");
-                let its = (&*its.process, &*its.thread);
-                if let Err(why) = member.signals.gets(at, its, signal, to) {
-                    sent = Err(why)
-                }
-            }
-        });
+        .send_to(&mut cx.at, whom, to_send, to);
+    let anybody = match result {
+        Ok(anybody) => anybody,
+        Err(why) => {
+            signal?;
+            return Err(why.into());
+        }
+    };
     if !anybody {
         return Err(Errno::ESRCH.into());
     }
     signal?;
-    Ok(sent?)
+    Ok(())
 }
 arguments! {
     pub(crate) struct TkillArgs {
@@ -495,15 +508,25 @@ fn send_to_thread<S: Sys>(
         signal?;
     }
     let mut sent = Ok(());
-    let found = member.reaches(at, process, thread, |at, _, found| {
-        if let (Ok(Some(signal)), Found::Lives { member, runs }) = (signal, found) {
-            let its = must(runs, "somebody runs before the first process has a thread");
-            let its = (&*its.process, &*its.thread);
-            if let Err(why) = member.signals.gets(at, its, signal, To::Thread) {
-                sent = Err(why)
+    let mut rest = None;
+    let found = member.reaches(at, process, thread, |at, who, found| {
+        let to = who.nth.map(To::Thread);
+        if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
+        {
+            let its = must(process, SOMEBODY_RUNS);
+            let budget = &mut Budget::of_one_hold();
+            let what = (signal, to);
+            match (member.signals).is_told(at, Some(its), what, budget) {
+                Ok(walk) => {
+                    rest = Rest::of(process, walk).map(|rest| (member.clone(), rest));
+                }
+                Err(why) => sent = Err(why),
             }
         }
     });
+    if let Some((member, rest)) = rest {
+        sent = rest.finishes(at, &member.signals, others_go_first::<S>)
+    }
     if !found {
         return Err(Errno::ESRCH.into());
     }

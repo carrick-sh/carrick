@@ -10,8 +10,9 @@ carrick_wire::mistakes! {
     EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
         says "two outputs"];
     /// A new descriptor gets a number above all others, and not the lowest free one.
-    NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
-        says "from 2 on"];
+    NumberFromTheTop => [
+        "carrick-guest-linux descriptors::tests::the_lowest_free_number" says "from 2 on",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -52,8 +53,10 @@ carrick_wire::mistakes! {
         "carrick-guest-linux descriptors::tests::a_closed_low_number_keeps_its_place"
             says "close_for_exec gives back all closed low places"];
     /// A second number for a file is closed on exec because the first one is.
-    DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
-        says "close on exec"];
+    DupKeepsCloseOnExec => [
+        "carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
+            says "close on exec",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// A child gets as many descriptors as there were at the last look, although more have come since.
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
@@ -97,7 +100,7 @@ carrick_wire::mistakes! {
     /// Whoever closes half a million descriptors keeps the CPU until all are closed, and doesn't hear a kill.
     ClosingIsOneStretch => ["carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
     /// It gives way after each stretch, but goes on when it has been killed.
-    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "turns after a kill"];
+    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "the order in which files close after a kill"];
     /// After its first stretch it has given way, and forgets the rest.
     ClosingStopsAtABreath => ["carrick-ladder whoever_closes_many_gives_way" says "how the parent ended"];
     /// Each stretch but the first begins one number too late, and that one stays open.
@@ -113,11 +116,13 @@ carrick_wire::mistakes! {
     NoCopyHearsOfAnExec => ["carrick-guest-linux descriptors::tests::two_copies_beside_any_change"
         says "the child's, step"];
     /// `close_range` goes on behind its last number.
-    RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
-        says "on exec"];
+    RangeHasNoEnd => [
+        "carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked" says "on exec",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// `close_range` closes at once what should only close on exec.
-    CloseRangeAlwaysCloses => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
-        says "on exec"];
+    CloseRangeAlwaysCloses => [
+        "carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked" says "on exec",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// Nobody asks whether a write may wait.
     NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
         says "with a full stream"];

@@ -327,7 +327,7 @@ fn programs_that_only_need_children() {
 #[test]
 fn each_timed_program_runs() {
     alone(|| {
-        let mut others = Vec::new();
+        let (mut others, mut with_threads) = (Vec::new(), Vec::new());
         for timed in programs::TIMED {
             if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
@@ -343,16 +343,41 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            match timed.memory {
-                Some(memory) => {
+            match (timed.memory, timed.threads) {
+                (Some(memory), _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
                 }
-                None => others.push(few.name),
+                (None, Some(threads)) => {
+                    let want = threads.says(programs::Rounds(5));
+                    assert_eq!(says, want, "{}", few.name);
+                    with_threads.push(few.name)
+                }
+                (None, None) => others.push(few.name),
             }
             stop(machine);
         }
-        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
+        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
+        assert_eq!(with_threads, ["contended", "contended-long", "trees"])
     })
+}
+/// What we expect of `trees` is what real Linux has said: with four threads, 8 levels and 20 trees.
+#[test]
+fn trees_writes_what_its_record_says() {
+    let its = |early: &'static Early| {
+        let mut cases = early.cases(host());
+        Some((early.image, cases.find(|case| case.name == "trees")?))
+    };
+    let (image, case) = SLICES.iter().find_map(its).expect("it's a case");
+    assert_eq!(case.args, ["4 8 20"]);
+    let now = Linux::taken(host(), image).expect("the runner's files are committed");
+    let record = early_record_of(case, host(), &now).expect("its record");
+    let few = programs::InTheWay::InTheAllocator {
+        count: 4,
+        levels: 8,
+    };
+    let says = record.stdout.expect("a short one is in its record");
+    let want = few.says(programs::Rounds(20));
+    assert_eq!(want, says, "not what trees asks for");
 }
 /// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
 /// slice 4, and real Linux runs them in `tests/native.rs`.
@@ -732,7 +757,15 @@ fn storm() {
 fn programs_from_the_manuals() {
     alone(|| {
         for case in named::asked(named::from_the_manuals(host())) {
-            for cpus in [1, 2] {
+            let cpus_of = carrick_ladder::facts::cases()
+                .find(|its| its.case.name == case.name)
+                .map_or(carrick_ladder::facts::Cpus::Any, |its| its.cpus);
+            let counts_of_cpus: &[u32] = match cpus_of {
+                carrick_ladder::facts::Cpus::Any => &[1, 2],
+                carrick_ladder::facts::Cpus::One(_) => &[1],
+                carrick_ladder::facts::Cpus::Two(_) => &[2],
+            };
+            for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
                 assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
@@ -1706,7 +1739,16 @@ fn a_start_costs_exactly_this() {
             });
             let name = format!("exec on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
@@ -1741,12 +1783,21 @@ fn a_pipe_costs_exactly_this() {
             let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 2], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
-/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
-/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+/// `sched_yield` lets another process go on if one is ready. Whatever the clock does (time slices on slow CPUs),
+/// each round has exactly two voluntary yields (`Count::GaveWay`).
 #[test]
 fn a_yield_costs_exactly_this() {
     let cost = [
@@ -1769,8 +1820,27 @@ fn a_yield_costs_exactly_this() {
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);
             // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            // Each slice end or preemption can let one thread finish a round early so the other's last yield runs alone,
+            // costing at most one GaveWay each: `2*N - SliceEnd - Preempted <= GaveWay <= 2*N`.
+            // The exact `2*N` with 0 slice ends (and `2*N - k` with `k` forced slice ends) is held by
+            // `fake_linux::threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one`.
             if cpus == 1 {
-                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+                rounds.each_cost(&name, &[(Count::Wake, 0)]);
+                let whole = rounds.whole.kernel;
+                let gave = whole[Count::GaveWay as usize];
+                let slices = whole[Count::SliceEnd as usize];
+                let preempted = whole[Count::Preempted as usize];
+                let target = 2 * 2 * ROUNDS;
+                assert!(
+                    gave <= target && gave + slices + preempted >= target,
+                    "{ROUNDS} rounds of {name}: GaveWay={gave}, SliceEnd={slices}, Preempted={preempted}, expected {target} - SliceEnd - Preempted <= GaveWay <= {target}"
+                );
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{ROUNDS} rounds of {name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
             }
         }
     })

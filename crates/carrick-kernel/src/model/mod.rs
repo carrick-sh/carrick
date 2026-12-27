@@ -19,6 +19,7 @@
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
 //! | a sleep at a number in memory, beside a store and a wake, a time and a kill, or a move to another number (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
+//! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
@@ -73,6 +74,7 @@ macro_rules! scenarios {
 #[path = "../../../carrick-guest-linux/src/about.rs"]
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod about;
+mod alone;
 mod execs;
 mod exits;
 mod family;
@@ -86,6 +88,7 @@ mod lends;
 mod linux_family;
 mod machine;
 mod memory;
+mod names;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 mod platform;
@@ -94,6 +97,7 @@ mod platform;
 mod signal;
 mod sleeps;
 mod threads;
+mod turns;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

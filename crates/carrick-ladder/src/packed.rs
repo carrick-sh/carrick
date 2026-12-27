@@ -17,6 +17,7 @@ use std::{
     ffi::CString,
     io::{self, Read},
     ops::ControlFlow,
+    sync::Mutex,
 };
 use tar::Archive;
 
@@ -54,7 +55,7 @@ impl ForCarrick {
         crate::run::with_output(LaunchSpec {
             stdin: match case.input {
                 Input::Letters => Stdin::Piped,
-                input @ (Input::Nothing | Input::Counted(_)) => {
+                input @ (Input::Nothing | Input::Counted(_) | Input::Sequences { .. }) => {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
@@ -76,6 +77,22 @@ pub fn tree(image: early::Image, arch: TargetArch) -> io::Result<(Packer<'static
     };
     unpacked(&mut packer, &yardstick::archive(&entries)?[..])?;
     Ok((packer, ours))
+}
+/// An official image, and the [`lines`](crate::lines) in it. It is packed once for a process, because that takes a second or more.
+pub fn with_the_lines(which: Official, arch: TargetArch) -> io::Result<Image> {
+    static ALL: Mutex<Vec<(Official, TargetArch, Image)>> = Mutex::new(Vec::new());
+    let mut all = ALL.lock().expect("a panic ends the test");
+    let has = (all.iter()).find(|(its, on, _)| (*its, *on) == (which, arch));
+    if let Some((.., image)) = has {
+        return Ok(image.clone());
+    }
+    let mut packer = Packer::new();
+    official(&mut packer, which, arch)?;
+    let lines = yardstick::archive(&[yardstick::four_million_lines()])?;
+    unpacked(&mut packer, &lines[..])?;
+    let image = Image::of(packer).map_err(io::Error::other)?;
+    all.push((which, arch, image.clone()));
+    Ok(image)
 }
 /// [`early::Image::Small`], as `Linux::small` has it for Docker.
 fn small(arch: TargetArch) -> io::Result<Vec<Entry>> {

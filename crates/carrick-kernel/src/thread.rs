@@ -1,12 +1,12 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
     drain::catch_up,
     drain_here,
-    process::{Goes, Lent, Sole},
+    process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
 };
-use carrick_arch::{Access, Arch, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
     AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Transfer, UserRange,
     Whose,
@@ -49,6 +49,8 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
     pub(crate) lent: Gate<Lent, ObjectL, S>,
+    /// What it has to give back to such a thread of another process.
+    pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
@@ -145,6 +147,7 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
+            loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
             note: Note::default(),
@@ -185,6 +188,20 @@ impl<S: Sys> Thread<S> {
     /// Which thread this CPU runs just now, whoever that is.
     pub(crate) fn runs_here(&self) -> Option<ThreadId> {
         (self.kernel.sched.runs_here)()
+    }
+    /// Which CPUs this thread may run on.
+    pub fn allowed<H: Level>(&self, at: &mut At<'_, H>) -> CpuSet {
+        (self.kernel.sched.allowed)(self.seat(), &mut at.lend())
+    }
+    /// Limits which CPUs this thread may run on. Returns `false` if none of the machine's CPUs are in `set`.
+    /// If this is the running thread and its current CPU is no longer allowed, it leaves it before returning.
+    pub fn restrict(&self, at: &mut At<'_, Top>, set: CpuSet) -> bool {
+        (self.kernel.sched.restrict)(self.seat(), set, at)
+    }
+    /// Killed threads and the kernel's own go first in the common line regardless of affinity mask (point 7).
+    pub(crate) fn is_prompt_common(&self) -> bool {
+        let own = self.program.is_none() && !wrong!(CommandsWaitTheirTurn);
+        own || self.word.alive().is_err() && !wrong!(KilledSleeperWaitsItsTurn)
     }
     /// It never keeps a CPU for long: it is the kernel's own, or on its way out. So the scheduler lets it go
     /// first. Whoever runs programs that only compute can still end them.
@@ -359,7 +376,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
+        let cpu = ThisCpu::<S>::mine();
+        cpu.slice_ended.set(false);
+        cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
+    }
+    /// The CPU that runs this thread just now.
+    pub fn cpu(&self) -> CpuId {
+        ThisCpu::<S>::mine().id()
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
@@ -523,7 +547,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            self.give_way()
+            (self.kernel().sched.give_way)(&mut self.at.lend())
         }
     }
     fn see_to(&mut self, trap: Trap) {
@@ -623,8 +647,24 @@ impl<'a, S: Sys> Cx<'a, S> {
             return;
         }
         space.leave(thread, &mut at);
+        #[cfg(carrick_planted)]
+        if wrong!(ALoanGoesWithTheLastThread) && process.has_another(&mut at.lend(), thread.id()) {
+            process.hands_the_loan_on(&mut at, thread)
+        }
         match process.retires(&mut at, thread.id()) {
-            Goes::Others => {}
+            // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
+            Goes::Others => {
+                let loan = thread.gives_back(&mut at);
+                #[cfg(carrick_planted)]
+                let loan = if wrong!(AnyThreadGivesALoanBack) {
+                    loan.or_else(|| process.somebodys_loan(&mut at))
+                } else {
+                    loan
+                };
+                if let Some(loan) = loan {
+                    loan.release(&mut at)
+                }
+            }
             Goes::Last(end) => process.last_out(at, thread, end),
         }
     }

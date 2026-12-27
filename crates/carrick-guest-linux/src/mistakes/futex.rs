@@ -16,6 +16,24 @@ carrick_wire::mistakes! {
     AMoveSkipsTheTurn => [
         "carrick-kernel model::futexes::many::a_wake_all_beside_a_move" says "all or none",
         "carrick-kernel model::futexes::one::a_wake_all_beside_a_move" says "all or none"];
+    /// `FUTEX_WAKE_OP` doesn't wait for a gate's turn, so it can split sleepers beside a move.
+    AWakeOpSkipsTheTurn => [
+        "carrick-kernel model::futexes::many::a_wake_op_all_beside_a_move" says "all or none",
+        "carrick-kernel model::futexes::one::a_wake_op_all_beside_a_move" says "all or none"];
+    /// A killed waker stops between portions instead of finishing and releasing the turn.
+    AKilledWakerStopsBetweenPortions => [
+        "carrick-kernel model::futexes::many::a_killed_waker_finishes_and_passes_the_turn" says "killed waker still finishes all or none",
+        "carrick-kernel model::futexes::one::a_killed_waker_finishes_and_passes_the_turn" says "killed waker still finishes all or none"];
+    /// A move holds the turn of its first gate only and forgets the second gate's turn.
+    AMoveSkipsTheSecondTurn => [
+        "carrick-kernel model::futexes::many::a_move_holds_the_second_gates_turn" says "all or none there",
+        "carrick-kernel model::futexes::one::a_move_holds_the_second_gates_turn" says "all or none there"];
+    /// Two turns are taken in the order of the call instead of the gates' addresses, so opposite moves deadlock.
+    ATurnPairTakesCallOrder => [
+        "carrick-kernel model::futexes::many::two_turns_keep_one_order" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::two_turns_keep_one_order" says "a thread sleeps for ever"];
+    /// An idle futex bucket says it isn't over even when nobody waits for a turn, so every new sleeper walks the whole queue.
+    AnIdleFutexIsNeverOver => ["carrick-guest-linux futex::tests::an_idle_futex_is_over" says "an idle futex is over"];
     /// A wake finds fewer sleepers than it may wake. Those who come later don't sleep.
     AWakeLeavesItsMark => [
         "carrick-kernel model::futexes::many::a_wake_is_a_moment" says "were woken",

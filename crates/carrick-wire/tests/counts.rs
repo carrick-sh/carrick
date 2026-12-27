@@ -29,6 +29,12 @@ fn the_host_finds_each_count() {
         Count::Copy,
         Count::FrameUnused,
         Count::ListCopied,
+        Count::GaveWay,
+        Count::Slept,
+        Count::SliceEnd,
+        Count::LeftCpu,
+        Count::Preempted,
+        Count::Alarm,
     ];
     let mut raw = Box::new(Raw([0; size_of::<TraceRing>()]));
     let bytes = Racy::of(&mut raw.0);

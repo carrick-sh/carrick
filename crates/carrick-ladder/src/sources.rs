@@ -660,6 +660,22 @@ pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
             // Miri, on whatever machine.
             Some(_) => &[],
         };
+        let witness_applies = |only_on: Option<&str>, on: &Build| match only_on {
+            None => true,
+            Some("linux") => on.os == "linux",
+            Some("x86_64") => *on == Build::KVM,
+            Some("aarch64") => *on == Build::MAC,
+            Some("aarch64-linux") => *on == Build::ARM_LINUX,
+            Some(_) => false,
+        };
+        if !mistake.tests.is_empty() {
+            for on in tried {
+                if !mistake.tests.iter().any(|w| witness_applies(w.only_on, on)) {
+                    let (name, Build { os, arch, .. }) = (mistake.name, on);
+                    missing.push(format!("{name} has no test that runs on {os} with {arch}"));
+                }
+            }
+        }
         for witness in mistake.tests {
             let its = || tests.iter().filter(|test| test.name == witness.test);
             // A macro may have made it.
@@ -667,6 +683,9 @@ pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
                 continue;
             };
             for on in tried {
+                if !witness_applies(witness.only_on, on) {
+                    continue;
+                }
                 if !its().any(|test| test.runs(on.with_mistakes())) {
                     let (name, test, Build { os, arch, .. }) = (mistake.name, witness.test, on);
                     missing.push(format!(

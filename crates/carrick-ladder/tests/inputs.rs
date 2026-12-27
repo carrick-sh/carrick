@@ -1,13 +1,13 @@
 //! Standard input, with a host that brings bytes when a test says so, or never. The kernel is the one that ships, on the fake
 //! CPU. The programs are the toy's.
-use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{PAGE, Pages, Rights, Ticks, UserVa, VaRange};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Personality, Process, ProcessRole,
     Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{Asked, FakeCpu, Host, Step},
+    fake_cpu::{Asked, FakeCpu, Host, Step, stops_at},
     hoard::{Free, Hoard},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, ROOM, Slow, THERE, WAIT, boot, boot_with,
@@ -554,6 +554,8 @@ const MID_WRITE_AFTER: u64 = 7;
 const MID_MIDDLE: u64 = 8;
 const MID_KILL_MIDDLE: u64 = 10;
 const MID_PREPARE_BIG: u64 = 11;
+const MID_WAIT_READY: u64 = 12;
+const MID_HOLD: u64 = Host::A_TESTS_OWN;
 
 struct MidFamily;
 impl Law for MidFamily {
@@ -572,13 +574,14 @@ impl<S: Sys> Law for MidSlots<S> {
 }
 struct WakeFlag(bool);
 impl State for WakeFlag {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "mid gate";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         self.0
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 struct MidPersonality<S: Sys> {
     processes: Pool<MidProcess<S>>,
@@ -881,10 +884,9 @@ where
                     .expect("middle process");
                 middle.end(&mut cx.at, Kill::Asked);
             }
-            MID_FORK => {
-                // Wait until both `reader` and `killer` are asleep on their gates, then wake them in strict FIFO order
-                // (`reader` before `killer`) right before our multi-piece `fork` yields behind them on 1 CPU.
-                let exit_pc = a;
+            MID_WAIT_READY => {
+                // Wait until both `reader` and `killer` are asleep on their gates, then return so `may_go_on`
+                // clears any earlier `came` while we are alone on CPU 0.
                 let _ = self
                     .kind
                     .killer_ready
@@ -893,12 +895,19 @@ where
                     .kind
                     .reader_ready
                     .wait(&mut cx.at, &cx.me, (), Until::default());
+            }
+            MID_FORK => {
+                // Wake `reader` and `killer` in strict FIFO order (`reader` before `killer`) so they enter
+                // CPU 0's run queue and arm its slice alarm, then stop at `MID_HOLD` so the test advances the
+                // stopped clock by one slice right before our multi-piece `fork` yields behind them on 1 CPU.
+                let exit_pc = a;
                 self.kind
                     .reader_go
                     .with(&mut cx.at, |flag, _| flag.0 = true);
                 self.kind
                     .killer_go
                     .with(&mut cx.at, |flag, _| flag.0 = true);
+                stops_at(MID_HOLD);
                 let _ = fork_at(cx, exit_pc, false);
                 let _ = self
                     .kind
@@ -1024,15 +1033,17 @@ fn boot_mid(cpus: u32) -> Host {
 /// A `Stream::read` (or `Stream::write`) that is killed after copying its first page must return `Ended(Killed)`, not a partial
 /// count. For a read, the dead reader's copied page must not come a second time to another reader, and the rest must stay.
 fn copy_killed_in_the_middle(name: &str, mode: u64) {
-    let middle_pc = CODE + 5 * Step::LEN;
-    let reader_pc = CODE + 7 * Step::LEN;
-    let killer_pc = CODE + 9 * Step::LEN;
-    let kill_middle_pc = CODE + 11 * Step::LEN;
-    let exit_pc = CODE + 12 * Step::LEN;
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    let middle_pc = CODE + 6 * Step::LEN;
+    let reader_pc = CODE + 8 * Step::LEN;
+    let killer_pc = CODE + 10 * Step::LEN;
+    let kill_middle_pc = CODE + 12 * Step::LEN;
+    let exit_pc = CODE + 13 * Step::LEN;
     let steps = [
-        // 0..5: holder / changer (process 1 — stays alive to drain remaining input / write after)
+        // 0..6: holder / changer (process 1 — stays alive to drain remaining input / write after)
         Step::Call([MID_SETUP, killer_pc, kill_middle_pc]),
         Step::Call([MID_PREPARE_BIG, middle_pc, 0]),
+        Step::Call([MID_WAIT_READY, 0, 0]),
         Step::Call([MID_FORK, exit_pc, 0]),
         Step::Call([
             if mode == 0 {
@@ -1044,29 +1055,35 @@ fn copy_killed_in_the_middle(name: &str, mode: u64) {
             0,
         ]),
         Step::Call([MID_EXIT, 0, 0]),
-        // 5..7: middle (lends to reader, then killed by middle-killer)
+        // 6..8: middle (lends to reader, then killed by middle-killer)
         Step::Call([MID_MIDDLE, reader_pc, 0]),
         Step::Call([MID_EXIT, 0, 0]),
-        // 7..9: reader
+        // 8..10: reader
         Step::Call([MID_COPY, mode, 0]),
         Step::Call([MID_EXIT, 0, 0]),
-        // 9..11: reader-killer
+        // 10..12: reader-killer
         Step::Call([MID_KILL_READER, 0, 0]),
         Step::Call([MID_EXIT, 0, 0]),
-        // 11..13: middle-killer (falls through to shared exit at 12)
+        // 12..14: middle-killer (falls through to shared exit at 13)
         Step::Call([MID_KILL_MIDDLE, 0, 0]),
-        // 12: shared exit (middle-killer and fork_child)
+        // 13: shared exit (middle-killer and fork_child)
         Step::Call([MID_EXIT, 0, 0]),
     ];
     alone(name, || {
         *LAST_OUTCOME.lock().expect("outcome lock") = None;
         let input: Vec<u8> = (0..=250).cycle().take(1 + MID_PAGES).collect();
         let (mut host, mut slow) = (boot_mid(1), Slow::new(ROOM));
+        host.stop_the_clock();
+        host.hold(MID_HOLD);
         if mode == 0 {
             slow.input.push_back(input.clone());
         }
         let offers = if mode == 0 { [1, 2, 0] } else { [0, 1, 0] };
         launch_as(&mut host, MID, 1, offers, &code(&steps));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, MID_HOLD);
+        host.time_passes(SLICE);
+        host.let_go(MID_HOLD);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             *LAST_OUTCOME.lock().expect("outcome lock"),
