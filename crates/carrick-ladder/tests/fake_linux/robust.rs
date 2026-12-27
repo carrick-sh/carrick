@@ -15,6 +15,7 @@ const WORD_OFFSET: u64 = 8;
 const THIRD: u64 = SECOND + 8;
 const FOURTH: u64 = THIRD + 8;
 const FIFTH: u64 = FOURTH + 8;
+const SIXTH: u64 = FIFTH + 8;
 
 /// Shared scratch pages for robust list heads and locks.
 const AREA: u32 = 0x3000_0000;
@@ -94,6 +95,9 @@ fn each_thread_has_its_own_robust_list() {
     all.finds_at(out1.into(), LIST_B);
     all.joins(3, NUMBER);
     all.finds_at(NUMBER.into(), 0);
+    // `clear_tid` wakes `joins` before `member.thread_goes` removes thread 3 from `known.people`.
+    // Wait until the machine is idle again after releasing `THIRD` so thread 3's number is gone.
+    all.comes_to(SIXTH);
     // After thread 3 leaves, its number is ESRCH and thread 2 still has LIST_A.
     all.asks(get_list_at(3, out1), Errno::ESRCH.into());
     all.does(get_list_at(0, out1));
@@ -113,7 +117,8 @@ fn each_thread_has_its_own_robust_list() {
 
     alone("robust::each_thread_has_its_own_robust_list", || {
         let mut one = OneByOne::on(linux_with(3));
-        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, FIFTH, SECOND, FOURTH, THIRD]);
+        let (end, gaps) =
+            one.goes_through(&all, begins, &[FIRST, FIFTH, SECOND, FOURTH, THIRD, SIXTH]);
         assert_eq!(end, EXITED, "each thread keeps its own robust list");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)
