@@ -1,7 +1,7 @@
 //! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that. And
 //! `scripts/checks.sh` keeps one of them short, in parts.
 #![cfg(unix)]
-use carrick_ladder::part::{checks_not_started, nobody_compiles, not_in_one};
+use carrick_ladder::part::{checks_not_started, halves_joined, nobody_compiles, not_in_one};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -352,6 +352,52 @@ fn no_file_of_tests_is_lost() {
         "crates outside of the workspace"
     );
 }
+/// A crate whose tests take too long for one machine is in two parts. They have to be exact halves, or tests are lost.
+#[test]
+fn two_halves_are_one_part() {
+    let part = |words: &str| words.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let join = |parts: &[&str]| halves_joined(parts.iter().map(|words| part(words)).collect());
+    let whole = join(&["-p b", "-p a -- --skip ::one::", "-p a -- ::one::"]);
+    assert_eq!(whole, Ok(vec![part("-p b"), part("-p a")]));
+    let lost = join(&["-p a -- --skip ::one::"]);
+    assert!(lost.is_err(), "the tests with a word are lost");
+    assert!(
+        join(&["-p a ::one::"]).is_err(),
+        "a bare word before -- must be refused"
+    );
+    for lost in [
+        &["-p a -- ::one::"][..],
+        &["-p a -- --skip ::one::", "-p a -- ::two::"],
+        &["-p a -- --skip ::one::", "-p b -- ::one::"],
+        &["-p a --lib -- --skip ::one::", "-p a -- ::one::"],
+        &[
+            "-p a -- --skip ::one::",
+            "-p a -- ::one::",
+            "-p a -- ::one::",
+        ],
+        &["-p a -- --skip ::one:: --skip ::two::", "-p a -- ::one::"],
+        &["-p a -- --ignored"],
+        &["-p a --all-targets sched"],
+        &["-p a --test foo bar"],
+        &["--workspace --exclude foo bar"],
+        &["RUSTC_BOOTSTRAP= test -p a --all-targets test"],
+        &[
+            "-p a --all-targets sched -- --skip ::one::",
+            "-p a -- ::one::",
+        ],
+    ] {
+        assert!(join(lost).is_err(), "{lost:?}")
+    }
+    assert_eq!(
+        join(&[
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets -- --skip ::one::",
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets -- ::one::"
+        ]),
+        Ok(vec![part(
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets"
+        )]),
+    );
+}
 /// CI runs the job `checks` on several machines. Each file of the ladder's tests has to be in exactly one of its parts, and so has each
 /// crate, and each kind of test that isn't in a file of its own.
 #[test]
@@ -359,7 +405,8 @@ fn every_test_is_in_one_part() {
     let (_, good) = calls(checks(&root(), "all"));
     assert!(!good, "it has no such part");
     let is_ladders = |asked: &Vec<String>| behind(asked, "-p") == ["carrick-ladder"];
-    let (ladder, crates): (Vec<_>, Vec<_>) = all_parts(&root()).into_iter().partition(is_ladders);
+    let all = halves_joined(all_parts(&root())).expect("each half has its other one");
+    let (ladder, crates): (Vec<_>, Vec<_>) = all.into_iter().partition(is_ladders);
 
     let files: Vec<_> = ladder.iter().map(|asked| behind(asked, "--test")).collect();
     let ours = programs_of_tests();
@@ -448,6 +495,26 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
     let said = String::from_utf8(out.stderr).expect("text");
     assert!(!out.status.success() && out.stdout.is_empty(), "{said}");
     assert!(said.contains("\"native\""), "{said}")
+}
+/// If no test has the word that splits the kernel's tests, `scripts/checks.sh` says so and exits non-zero.
+///
+/// No mistake: the check is in the script, and nothing can be planted there.
+#[test]
+fn a_split_word_that_no_test_has_is_red() {
+    for part in ["kernel", "models"] {
+        let mut sh = checks(&root(), part);
+        sh.env("NO_MODEL_TEST", "yes");
+        let out = sh.output().expect("sh");
+        let said = String::from_utf8(out.stderr).expect("text");
+        assert!(
+            !out.status.success(),
+            "{part} passed without any matching test"
+        );
+        assert!(
+            said.contains("no test has that word"),
+            "{part} did not explain why it failed: {said}"
+        );
+    }
 }
 /// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.
 ///

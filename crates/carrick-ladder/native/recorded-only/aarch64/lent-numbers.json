@@ -1,0 +1,34 @@
+{
+  "program": "lent",
+  "arch": "aarch64",
+  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
+  "args": [
+    "numbers"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2193,
+  "stdout_sha256": "988aca32882c2c7677fecf25917270ab02deb2547cca1e96889f82d25b2cbe0e",
+  "stdout": "CLONE_VM and CLONE_VFORK\n  and CLONE_PARENT_SETTID\n  the child sees its number\n    where its parent wants it 1\n    where the child wants it 0\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 0\nCLONE_VM and CLONE_VFORK\n  and CLONE_CHILD_SETTID\n  the child sees its number\n    where its parent wants it 0\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 0\n    where the child wants it 1\nCLONE_VM and CLONE_VFORK\n  and both\n  the child sees its number\n    where its parent wants it 1\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 1\n  there is no place for them, and there is a child all the same\n    nowhere 1\n    in the kernel 1\nCLONE_VM\n  and CLONE_PARENT_SETTID\n  the child sees its number\n    where its parent wants it 1\n    where the child wants it 0\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 0\nCLONE_VM\n  and CLONE_CHILD_SETTID\n  the child sees its number\n    where its parent wants it 0\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 0\n    where the child wants it 1\nCLONE_VM\n  and both\n  the child sees its number\n    where its parent wants it 1\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 1\n  there is no place for them, and there is a child all the same\n    nowhere 1\n    in the kernel 1\nCLONE_VFORK\n  and CLONE_PARENT_SETTID\n  the child sees its number\n    where its parent wants it 0\n    where the child wants it 0\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 0\nCLONE_VFORK\n  and CLONE_CHILD_SETTID\n  the child sees its number\n    where its parent wants it 0\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 0\n    where the child wants it 0\nCLONE_VFORK\n  and both\n  the child sees its number\n    where its parent wants it 0\n    where the child wants it 1\n  its parent sees it\n    where its parent wants it 1\n    where the child wants it 0\n  there is no place for them, and there is a child all the same\n    nowhere 1\n    in the kernel 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5e4c74d9bf88ec499ba49de9e9c5c03576e281d7d2fa7da2d0a02186d52bce01",
+    "noticed": [
+      64,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

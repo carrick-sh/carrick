@@ -1,0 +1,44 @@
+{
+  "program": "lent",
+  "arch": "aarch64",
+  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 626,
+  "stdout_sha256": "0abf3fb22c271c694169caf5c0e354fc0c63c3309bc53e12a703ddbf4fee748a",
+  "stdout": "CLONE_VM. Both run, and each sees what the other one writes\n  the child has seen a 5, and says 6\nCLONE_VM, and the parent ends first\n  its end 2304\n  its child has another parent 1\n    and sees what the first one has written 8\n    and there is a new page for it 0\nCLONE_VM and CLONE_VFORK. The parent's other thread kills the child\n  the child's end 9\nCLONE_VM and CLONE_VFORK. The child can't run another program\n  what the child has written since 3\n    its error was 2\nset_robust_list: whether the child has its parent's list\nCLONE_VM and CLONE_VFORK\n  it has 0\nCLONE_VM\n  it has 0\nCLONE_VFORK\n  it has 0\nneither\n  it has 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "77be8cf4d9d80b657f2223b9c64976c95fa3c11719c1af8e0ddf4e104e03431d",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      98,
+      99,
+      100,
+      113,
+      124,
+      129,
+      136,
+      172,
+      173,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

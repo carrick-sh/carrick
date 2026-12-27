@@ -18,7 +18,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -146,6 +146,7 @@ pub struct Kernel<S: Sys> {
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
+    pub(crate) wall_waiters: Gate<crate::time::WallWaiters, ObjectL, S>,
     pub(crate) sched: &'static Scheduler<S>,
 }
 /// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
@@ -257,6 +258,7 @@ impl<S: Sys> Kernel<S> {
             }),
             random,
             times,
+            wall_waiters: Gate::new(crate::time::WallWaiters::new()),
             sched,
         })
     }
@@ -432,7 +434,10 @@ impl<A: Arch> Home<A> {
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
             );
-            let slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            let mut slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            if wrong!(ASliceIsNothing) {
+                slice_ticks = Ticks(1)
+            }
             Desk::install(desk, ground, queue, checker, crash.as_ref(), slice_ticks)
         }
     }

@@ -53,6 +53,12 @@ fn a_thread_is_alone_and_makes_others_again() {
 fn sleepers_hear_that_one_wants_to_be_alone() {
     machine::passes(&KERNEL, "sleepers_hear_that_one_wants_to_be_alone", 60);
 }
+/// The idle check leaves out the thread that waits to be alone. The row goes on only once that check has looked, so it can't miss it.
+#[test]
+fn one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone() {
+    let row = "one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone";
+    machine::passes(&KERNEL, row, 60);
+}
 /// No mistake: checks that dropping an uncommitted SiblingReady leaves no frames, pieces, or stacks behind.
 #[test]
 fn an_abandoned_thread_leaves_nothing() {

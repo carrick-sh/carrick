@@ -4,7 +4,8 @@
 #   checks.sh parts     the names of all parts, as CI wants them
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
-# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
+# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `models` has
+# the kernel's models with one lock for all, by their names, and `kernel` leaves out exactly these.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -12,11 +13,12 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel guests others"
+parts="memory native programs ladder kernel models guests others"
 memory="fake_linux fake_memory"
 native="linux native stumble"
 programs="children embedder forms jobs ladder line slice3 streams"
 kernel="carrick-kernel"
+models="::one::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}
 
@@ -39,6 +41,14 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
+# Checks that at least one test matches the word that splits the kernel's tests.
+check_models() {
+    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$models") || { red=1; return; }
+    echo "$listed" | grep -q ': test$' || {
+        echo "checks.sh splits $kernel by \"$models\", and no test has that word" >&2
+        exit 1
+    }
+}
 case $part in
 parts)
     # ["one", "two"]
@@ -56,10 +66,17 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel | guests)
-    if [ "$part" = kernel ]; then crates=$kernel; else crates=$guests; fi
+kernel)
+    check_models
+    tests -p "$kernel" --all-targets -- --skip "$models"
+    ;;
+models)
+    check_models
+    tests -p "$kernel" --all-targets -- "$models"
+    ;;
+guests)
     set --
-    for crate in $crates; do set -- "$@" -p "$crate"; done
+    for crate in $guests; do set -- "$@" -p "$crate"; done
     tests "$@" --all-targets
     ;;
 others)

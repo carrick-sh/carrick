@@ -1,5 +1,19 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A hundred rounds have one fault too many. That is 4.01 in each and not 4, and somebody calls it 4.
+    ACountIsRounded => ["carrick-ladder rounds::tests::one_more_in_a_hundred_rounds_shows" says "is as good as"];
+    /// A time slice has ended in the middle of a run, and then any number is right.
+    ACutExcusesEverything => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts can't do",
+        "carrick-ladder rounds::tests::a_cut_that_changes_nothing_explains_nothing" says "14 cuts can't do"];
+    /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.
+    ACutIsNoExcuse => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts may do",
+        "carrick-ladder clocks::a_cut_in_a_threads_life" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_there_and_back" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_beside_sleepers" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_after_a_first_child" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_in_a_fork" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];
@@ -344,6 +358,10 @@ carrick_wire::mistakes! {
         says "one part is missing"];
     /// CI runs the tests in parts, and a file of them is in none.
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
+    /// A part leaves out some tests by their names, and nobody asks who has them.
+    AHalfIsAWhole => ["carrick-ladder two_halves_are_one_part" says "the tests with a word are lost"];
+    /// A bare word before `--` chooses among tests unnoticed.
+    ABareWordIsFine => ["carrick-ladder two_halves_are_one_part" says "a bare word before --"];
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
@@ -475,8 +493,9 @@ carrick_wire::mistakes! {
     OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
         says "127 for 300 rounds"];
     /// One turn of `touches` had huge pages and the other 9 didn't, and nobody warns.
-    OneGoodTurnHidesTheRest => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
-        says "one good turn"];
+    OneGoodTurnHidesTheRest => [
+        "carrick-ladder times::tests::every_round_needs_its_huge_pages" says "one good turn",
+        "carrick-ladder times::tests::half_of_the_turns_need_their_huge_pages" says "good turns"];
     /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
     AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
         says "short run"];
@@ -636,4 +655,7 @@ carrick_wire::mistakes! {
     /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
     StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
         says "stopped early must not count as equal"];
+    /// An older Linux record is used even when running on Linux 7.0.
+    OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
+        says "7.0 must use the main record"];
 }

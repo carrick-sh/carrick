@@ -132,9 +132,43 @@ pub const LOOKS: usize = 8;
 /// it might never come.
 pub fn wall_at_zero(
     hz: NonZeroU64,
-    mut counter: impl FnMut() -> Ticks,
-    mut wall: impl FnMut() -> SystemTime,
+    counter: impl FnMut() -> Ticks,
+    wall: impl FnMut() -> SystemTime,
 ) -> WallTime {
+    let best = best_look(counter, wall);
+    wall_from_look(hz, best)
+}
+/// Like [`wall_at_zero`], but skips the look if even the tightest of [`LOOKS`] took longer than
+/// `max_span`, or if `counter` returned `None` (the machine has stopped).
+pub fn wall_at_zero_if_prompt(
+    hz: NonZeroU64,
+    max_span: Duration,
+    mut counter: impl FnMut() -> Option<Ticks>,
+    mut wall: impl FnMut() -> SystemTime,
+) -> Option<WallTime> {
+    let mut look = || -> Option<Look> {
+        let Ticks(before) = counter()?;
+        let wall = wall();
+        let Ticks(after) = counter()?;
+        Some(Look {
+            took: after.wrapping_sub(before),
+            middle: Ticks(before.midpoint(after)),
+            wall,
+        })
+    };
+    let mut best = look()?;
+    for _ in 1..LOOKS {
+        let next = look()?;
+        if next.took < best.took && !wrong!(TheFirstLookCounts) {
+            best = next
+        }
+    }
+    if Ticks(best.took).since_zero(hz) > max_span {
+        return None;
+    }
+    Some(wall_from_look(hz, best))
+}
+fn best_look(mut counter: impl FnMut() -> Ticks, mut wall: impl FnMut() -> SystemTime) -> Look {
     let mut look = || {
         let (Ticks(before), wall, Ticks(after)) = (counter(), wall(), counter());
         Look {
@@ -151,6 +185,9 @@ pub fn wall_at_zero(
             best = next
         }
     }
+    best
+}
+fn wall_from_look(hz: NonZeroU64, best: Look) -> WallTime {
     let mut runs = best.middle.since_zero(hz);
     if wrong!(TheCounterBeganNow) {
         runs = Duration::ZERO

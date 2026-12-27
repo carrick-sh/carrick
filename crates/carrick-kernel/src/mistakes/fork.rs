@@ -2,9 +2,18 @@
 carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
+    ACopysMakerGoesOn => [
+        "carrick-kernel model::lends::one::a_copy_leaves" says "a parent goes on, and its child has its space",
+        "carrick-kernel model::lends::one::a_copys_first_thread_leaves"
+            says "a parent goes on, and its child's first thread has its space",
+        "carrick-ladder vfork::a_parent_waits_for_a_copy" says "who runs beside whom",
+        "carrick-ladder vfork::a_waiting_parent_has_the_number_of_a_copy" says "who runs beside whom"];
     /// A child counts as one more program in its parent's space, though it may never be there.
     ABorrowerCountsTooEarly => [
         "carrick-ladder vfork::a_vfork_without_memory_is_refused"
+            says "LEAVE: a space goes, and a program still has it",
+        "carrick-ladder vfork::a_child_beside_its_parent_without_memory_is_refused"
             says "LEAVE: a space goes, and a program still has it",
         "carrick-ladder a_parent_without_memory_for_the_number_is_killed"
             says "LEAVE: a space goes, and a program still has it"];

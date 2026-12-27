@@ -204,7 +204,8 @@ carrick_wire::mistakes! {
             says "O2: objects were never let go"];
     /// Nobody interrupts a thread in user mode.
     NoNudge => ["carrick-sync model::threads::many::user_mode"
-        says "a thread sleeps for ever"];
+        says "a thread sleeps for ever",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram"];
     /// `nudge` reads the thread's CPU, and what it has told the thread isn't there yet.
     NudgeWithoutFence => ["carrick-sync model::threads::many::user_mode_on_its_first_turn"
         says "a thread sleeps for ever"];
@@ -435,4 +436,16 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// `settle` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_WAKE` returns 0.
+    WakeSkipsRearmable => [
+        "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken",
+        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken"];
+    /// `shift` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_REQUEUE` fails to move it.
+    RequeueSkipsRearmable => [
+        "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
+            says "FUTEX_REQUEUE must move a rearming sleeper",
+        "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
+            says "FUTEX_REQUEUE must move a rearming sleeper"];
 }

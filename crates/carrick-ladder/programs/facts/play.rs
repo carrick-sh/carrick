@@ -13,6 +13,10 @@ pub const PROGRAM: Program = Program::manual(
             &[exits(0), exits(1), exits(10)],
             "it exits 1 when a required call such as fork or mmap fails, and 10 when dup3 for the trace descriptor fails",
         ),
+        otherwise_on_linux: &[OlderLinux {
+            version: "6.12",
+            why: "after a write into a pipe answers EFAULT, Linux 6.12 leaves an empty slot behind (docs/linux.md); Linux 7.0 doesn't",
+        }],
         ..Facts::of(Case {
             input: Input::Sequences {
                 first: 1,

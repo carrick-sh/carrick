@@ -44,6 +44,7 @@ mod holds {
         a_line_that_has_gone_waits_for_no_reader = super::a_line_that_has_gone_waits_for_no_reader, None;
         a_kill_at_any_point = super::a_kill_at_any_point, Some(3);
         a_setting_is_whole = super::a_setting_is_whole, None;
+        a_sleeper_never_misses_a_wall_setting = super::a_sleeper_never_misses_a_wall_setting, None;
     }
 }
 
@@ -53,6 +54,12 @@ impl Shared for AtomicU32 {
     }
     fn store(&self, v: u32, o: Ordering) {
         self.store(v, o)
+    }
+    fn fetch_add(&self, v: u32, o: Ordering) -> u32 {
+        self.fetch_add(v, o)
+    }
+    fn fetch_sub(&self, v: u32, o: Ordering) -> u32 {
+        self.fetch_sub(v, o)
     }
     fn fence() {
         fence(SeqCst)
@@ -64,6 +71,12 @@ impl Shared<u64> for AtomicU64 {
     }
     fn store(&self, v: u64, o: Ordering) {
         self.store(v, o)
+    }
+    fn fetch_add(&self, v: u64, o: Ordering) -> u64 {
+        self.fetch_add(v, o)
+    }
+    fn fetch_sub(&self, v: u64, o: Ordering) -> u64 {
+        self.fetch_sub(v, o)
     }
     fn fence() {
         fence(SeqCst)
@@ -596,4 +609,30 @@ fn a_setting_is_whole() {
     }
     host.join().unwrap();
     assert_eq!(clock.get(), third, "the last one is lost");
+}
+
+/// The host sets a new wall-clock setting and checks `has_waiters()` while a guest sleeper
+/// calls `enter_wait()` and reads `get_versioned()`. In every interleaving, either the sleeper
+/// sees the new setting or the host sees `waiters > 0` and sends `Verb::WallClock`.
+fn a_sleeper_never_misses_a_wall_setting() {
+    let first = Setting::always(WallTime(1));
+    let second = Setting::always(WallTime(2));
+    let clock = Arc::new(WallClock::new(AtomicU32::new, AtomicU64::new));
+    clock.set(first);
+    let host_saw_waiter = Arc::new(AtomicU32::new(0));
+    let saw = host_saw_waiter.clone();
+    let host = beside(&clock, move |clock| {
+        clock.set(second);
+        if clock.has_waiters() {
+            saw.store(1, SeqCst);
+        }
+    });
+    clock.enter_wait();
+    let (seen, _) = clock.get_versioned();
+    host.join().unwrap();
+    clock.leave_wait();
+    assert!(
+        seen == second || host_saw_waiter.load(SeqCst) == 1,
+        "sleeper missed setting: seen={seen:?}"
+    );
 }

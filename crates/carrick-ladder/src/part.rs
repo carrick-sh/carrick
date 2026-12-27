@@ -95,6 +95,74 @@ pub fn not_in_one(all: &[String], parts: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
+/// Refuses any word before `--` that is neither a flag, the value of `-p`/`--test`/`--exclude`,
+/// nor the `test` subcommand immediately following `RUSTC_BOOTSTRAP=...`.
+fn check_before_dash(asked: &[String]) -> Result<(), String> {
+    if wrong!(ABareWordIsFine) {
+        return Ok(());
+    }
+    let mut expects_value = false;
+    let mut expects_subcommand = false;
+    for word in asked {
+        if expects_value {
+            expects_value = false;
+            continue;
+        }
+        if expects_subcommand {
+            expects_subcommand = false;
+            if word == "test" {
+                continue;
+            }
+        }
+        if word.starts_with("RUSTC_BOOTSTRAP=") {
+            expects_subcommand = true;
+            continue;
+        }
+        if matches!(word.as_str(), "-p" | "--test" | "--exclude") {
+            expects_value = true;
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        return Err(format!("{asked:?} chooses by bare word {word:?}"));
+    }
+    Ok(())
+}
+
+/// The parts, with two halves of one made whole again: they ask cargo for the same, one leaves out all tests with a word in their
+/// names (`-- --skip WORD`), and the other has only these (`-- WORD`). Whoever else chooses among tests loses some, and that's the
+/// error.
+pub fn halves_joined(parts: Vec<Vec<String>>) -> Result<Vec<Vec<String>>, String> {
+    let (mut whole, mut without, mut only) = (Vec::new(), Vec::new(), Vec::new());
+    for mut asked in parts {
+        let Some(at) = asked.iter().position(|word| word == "--") else {
+            check_before_dash(&asked)?;
+            whole.push(asked);
+            continue;
+        };
+        let chosen = asked.split_off(at);
+        check_before_dash(&asked)?;
+        match chosen.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [_, "--skip", word] => without.push((asked, word.to_owned())),
+            [_, word] if !word.starts_with('-') => only.push((asked, word.to_owned())),
+            _ => return Err(format!("{asked:?} chooses by {chosen:?}")),
+        }
+    }
+    for half in without {
+        match only.iter().position(|other| *other == half) {
+            Some(at) => drop(only.remove(at)),
+            None if wrong!(AHalfIsAWhole) => {}
+            None => return Err(format!("nobody has the tests with {:?}", half.1)),
+        }
+        whole.push(half.0);
+    }
+    match only.first() {
+        None => Ok(whole),
+        Some((_, word)) => Err(format!("nobody has the tests without {word:?}")),
+    }
+}
+
 /// The lines that a workflow needs to start each part of `checks`, however many there are. The script says which.
 pub const STARTS_CHECKS: [&str; 5] = [
     "parts=$(scripts/checks.sh parts)",

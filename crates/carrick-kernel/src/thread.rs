@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, Sole, ThisCpu, ThreadRole, Trouble,
+    WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent},
     trace::{count, trace},
 };
@@ -11,9 +11,11 @@ use carrick_mem::{
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
-    MembersL, ObjectL, Top, Word,
+    MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong};
+use carrick_wire::{
+    Count, Doing, End, Errand, Event, Out, Stumble, WallVersion, check, must, wrong,
+};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -34,6 +36,10 @@ impl ThreadId {
     }
 }
 
+/// Alert bit posted when the host advances the wall clock while a thread sleeps on a
+/// `CLOCK_REALTIME` deadline inside another gate (such as `futex`).
+pub const WALL_CLOCK_ALERT: Alert = Alert::new(3);
+
 /// Its stack belongs to the scheduler, which takes it back once the thread has left it for good.
 pub struct Thread<S: Sys> {
     id: ThreadId,
@@ -47,6 +53,8 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
     pub(crate) lent: Gate<Lent, ObjectL, S>,
+    /// Observer node enrolled in [`Kernel::wall_waiters`] during a wall-clock sleep in another gate.
+    pub(crate) wall_node: Node<WallWaiters, ObjectL, S>,
     /// What it has to give back to such a thread of another process.
     pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
@@ -114,6 +122,12 @@ impl<S: Sys> Law for NotYet<S> {
     /// Nothing waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+impl<S: Sys> Observer<WallWaiters> for Thread<S> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
+        this.word.post(at, WALL_CLOCK_ALERT)
+    }
+}
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         // The model needs this first: its `unused_stack` says why.
@@ -121,6 +135,10 @@ impl<S: Sys> Pooled for Thread<S> {
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
+        );
+        check(
+            self.loan.last_look(|its| its.is_nothing()),
+            "a thread went and kept its loan",
         );
         if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
@@ -145,6 +163,7 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
+            wall_node: Node::new(),
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
@@ -331,6 +350,25 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn thread(&self) -> &'a Ref<Thread<S>> {
         self.thread
     }
+    /// As [`Exiting::user_u32`], for the only thread of a process that is about to become another program.
+    ///
+    /// Bare: a word of the program's, that means something only to its personality.
+    pub fn user_u32_sole(
+        &mut self,
+        sole: &Sole,
+        at: UserVa,
+        op: UserOp,
+    ) -> Result<u32, AccessError> {
+        self.is_ours(sole);
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
+    }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
     }
@@ -396,6 +434,26 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// Enrols this thread to receive [`WALL_CLOCK_ALERT`] if the host advances the wall clock
+    /// beyond `version`. Caller must call [`withdraw_wall_wait`](Self::withdraw_wall_wait) before
+    /// returning from the wait.
+    pub fn enrol_wall_wait(&mut self, version: WallVersion) {
+        self.kernel().wall_waiters().enrol(
+            &mut self.at,
+            self.thread,
+            |t: &Thread<S>| &t.wall_node,
+            version,
+        );
+    }
+    /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
+    /// without disturbing other alerts (such as signals).
+    pub fn withdraw_wall_wait(&mut self) {
+        let _ = self
+            .kernel()
+            .wall_waiters()
+            .withdraw(&mut self.at, &self.thread.wall_node);
+        let _ = self.me.word().take_alert(WALL_CLOCK_ALERT);
     }
     /// The one that the process has now. The thread's count on the old one goes after that.
     pub(crate) fn enter_new_space(&mut self) {
@@ -612,6 +670,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         match process.retires(&mut at, thread.id()) {
             // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
             Goes::Others => {
+                #[cfg(carrick_planted)]
+                if wrong!(AThreadGoesWithItsLoan) {
+                    return;
+                }
                 let loan = thread.gives_back(&mut at);
                 #[cfg(carrick_planted)]
                 let loan = if wrong!(AnyThreadGivesALoanBack) {
@@ -659,25 +721,14 @@ impl<S: Sys> Exiting<'_, S> {
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        let access = match op {
-            UserOp::Load => Access::Read,
-            UserOp::CompareAndSwap { .. } => Access::Write,
-        };
-        // Each round but the first comes after a repair that has worked. Only another thread can undo that.
-        loop {
-            if let Ok(before) = S::A::user_u32(at, op) {
-                return Ok(before);
-            }
-            if self.thread.note.is_here() {
-                return Err(AccessError::NoMemory);
-            }
-            let done = self.space.resolve(&mut self.at, &self.me, at, access);
-            done.map_err(|why| match why {
-                TouchError::Killed(why) => AccessError::Killed(why),
-                TouchError::NoMemory => AccessError::NoMemory,
-                TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
-            })?
-        }
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
@@ -692,5 +743,36 @@ impl<S: Sys> Exiting<'_, S> {
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
+    }
+}
+/// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
+///
+/// Bare: a word of the program's, that means something only to its personality.
+fn user_u32_in<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    space: &ActiveSpace<S>,
+    note: &Note<S>,
+    place: UserVa,
+    op: UserOp,
+) -> Result<u32, AccessError> {
+    let access = match op {
+        UserOp::Load => Access::Read,
+        UserOp::CompareAndSwap { .. } => Access::Write,
+    };
+    // Each round but the first comes after a repair that has worked. Only another thread can undo that.
+    loop {
+        if let Ok(before) = S::A::user_u32(place, op) {
+            return Ok(before);
+        }
+        if note.is_here() {
+            return Err(AccessError::NoMemory);
+        }
+        let done = space.resolve(at, me, place, access);
+        done.map_err(|why| match why {
+            TouchError::Killed(why) => AccessError::Killed(why),
+            TouchError::NoMemory => AccessError::NoMemory,
+            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+        })?
     }
 }
