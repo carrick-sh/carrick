@@ -73,8 +73,23 @@ commit messages and the dated documents in `docs/design` still say it that way.
   author's own agent never counts as the reviewer.
 - **A pull request never starts from another one.** Bring this branch in by
   merging. Never use `git stash`, `git add -A` or `--no-verify`.
-- **Before each push,** run the steps of `.github/workflows/checks.yml` that
-  apply. `scripts/lint.sh` always does.
+- **Before each push,** run `scripts/lint.sh` and the tests that your change is
+  about. GitHub runs the rest.
+- **Checks come in tiers** (owner, 2026-12-27).
+  - Each push to a pull request gets the quick set, about ten minutes: the lints,
+    the tests, and the planted mistakes that the change is about.
+  - A change of locks, memory, signals, CPU code or the checks gets the full set
+    too, before it joins a batch. So does all else that `scripts/quick.list`
+    doesn't name. Mark the pull request as ready, and run all jobs again.
+  - A `batch/` branch gets everything, with every planted mistake. `main` moves
+    only from there, after a Mac's run and a review. The night runs stay.
+    Text alone has a job of its own, `documents`.
+  - The last line of the job `limits` says which set it was. Quick and green is
+    never enough to land.
+- **The third mend of one rule is a decision first:** keep the rule, or change it
+  (owner, 2026-12-27).
+- **A second review round that finds a new P0 means stop and redesign** (owner,
+  2026-12-27).
 - **A problem in something we depend on** goes to the director, who keeps a
   list. Nobody reports it to its authors without the owner's yes.
 - **This repository is public.** No local paths, machine names, keys or personal

@@ -15,6 +15,8 @@ env:
   CARGO_TERM_COLOR: always
   GUEST_CRATES: -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
 
+# A push gets the quick set, about ten minutes: the jobs with `code == 'true'`. The full set has those with `full == 'true'` too, and every
+# mistake that the change can reach. A batch gets it with every mistake there is, and `main` moves only from there. `scripts/tier.sh` decides.
 jobs:
   # Documents alone can't break the code. So then only the job `documents` runs, and all others are skipped.
   what:
@@ -24,24 +26,29 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      code: ${{ steps.files.outputs.code }}
+      code: ${{ steps.tier.outputs.code }}
+      full: ${{ steps.tier.outputs.full }}
+      later: ${{ steps.tier.outputs.later }}
       miri: ${{ steps.miri.outputs.miri }}
       checks: ${{ steps.checks.outputs.checks }}
     steps:
-      # A renamed file counts under both names. No list, or one shorter than it should be, is an error.
-      - id: files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PULL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh api --paginate "$PULL/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
-          test "$(wc -l < files)" -eq "$(gh api "$PULL" --jq .changed_files)"
-          if [ ! -s files ] || tr '\t' '\n' < files | grep -vE '^(docs/.*|[A-Z]+)\.md$'; then code=true; else code=false; fi
-          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A renamed file counts under both names. No list, or one shorter than it should be, is an error. Whether it is a draft is asked
+      # now, and not taken from the event: so a second run of the same push sees that somebody has marked it as ready.
+      - id: tier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "$PULL/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > "$RUNNER_TEMP/files"
+          pull=$(gh api "$PULL" --jq '"\(.changed_files) \(.draft)"')
+          read -r count draft <<< "$pull"
+          test "$(wc -l < "$RUNNER_TEMP/files")" -eq "$count"
+          scripts/tier.sh "$BRANCH" "$draft" < "$RUNNER_TEMP/files" | tee -a "$GITHUB_OUTPUT"
       # The parts that the job `miri` runs side by side.
       - id: miri
         run: |
@@ -132,7 +139,7 @@ jobs:
   # Cargo runs one test program after the other, and the model in this crate alone takes over six minutes.
   sync:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -170,8 +177,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
-      # A pull request tries what its change can reach, and a batch tries them all (#5011).
-      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}
+      # A quick run tries what the change is about, a full one what it can reach, and a batch tries them all (#5011).
+      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}
       # The product doesn't check whether a Shootdown was dropped: it flushes then. And it does check that a page
       # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
       - if: matrix.part == '2/4'
@@ -185,7 +192,7 @@ jobs:
   # Undefined behaviour that no ordinary run can see. `scripts/miri.list` says which tests Miri looks at, in which part and how.
   miri:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -223,7 +230,9 @@ jobs:
       # The soft arm64 CPU runs only on such a machine. Its rows want CPUs that run at the same moment, so one at a time.
       - run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1
       - run: cargo test --locked -p carrick-soft
-      - run: scripts/mistakes.sh aarch64-linux
+      # Four and a half of this job's twelve minutes. So a quick run has only the tests.
+      - if: needs.what.outputs.full == 'true'
+        run: scripts/mistakes.sh aarch64-linux
 
   # Asks real Linux about every program, and prints the records that are missing. That takes minutes, so it is in parts, on
   # a machine each. The other jobs leave it to this one: `CARRICK_PART` in carrick-ladder's `src/part.rs`.
@@ -252,7 +261,7 @@ jobs:
   # part, and why not the others.
   soft-arm64:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04-arm
     # These machines differ by up to 1.4, and two parts took 590 seconds. Each test has a limit of its own.
     timeout-minutes: 15
@@ -271,7 +280,7 @@ jobs:
   # once in hundreds of runs (#5254).
   slices:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -285,7 +294,7 @@ jobs:
   # kernel that ships (#5110).
   ships:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -1,0 +1,314 @@
+//! Which checks a push gets: `scripts/tier.sh` says it, and `scripts/quick.list` has what never needs all of them. If the script were wrong,
+//! a change of a lock would come into a batch with the quick checks alone, and every line on GitHub would be green.
+//!
+//! No mistake: a script and a list decide, and nothing can be planted there. So each rule has a wrong list or a wrong word here.
+#![cfg(unix)]
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const LIST: &str = "\
+# A comment, and an empty line
+
+docs/
+crates/a/src/quick.rs
+";
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+/// A folder with our script, with this list, and with the files that `LIST` names. Each test needs a name of its own for it.
+fn folder(name: &str, list: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    for inside in ["scripts", "docs", "crates/a/src"] {
+        fs::create_dir_all(folder.join(inside)).expect("our own directory");
+    }
+    let script = "scripts/tier.sh";
+    fs::copy(root().join(script), folder.join(script)).expect("the script");
+    fs::write(folder.join("scripts/quick.list"), list).expect("our own directory");
+    fs::write(folder.join("crates/a/src/quick.rs"), "").expect("our own directory");
+    folder
+}
+/// What the script says to a change of these files, or `None` if it refuses.
+fn says(folder: &Path, branch_and_draft: [&str; 2], files: &str) -> Option<String> {
+    let mut sh = Command::new("sh");
+    sh.arg(folder.join("scripts/tier.sh"))
+        .args(branch_and_draft)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut sh = sh.spawn().expect("sh");
+    let mut input = sh.stdin.take().expect("a pipe");
+    // It may refuse before it has read them.
+    let _ = input.write_all(files.as_bytes());
+    drop(input);
+    let out = sh.wait_with_output().expect("it ends");
+    let said = String::from_utf8(out.stdout).expect("text");
+    out.status.success().then_some(said)
+}
+
+const TEXT: &str = "code=false\nfull=false\nlater=false\n";
+const QUICK: &str = "code=true\nfull=false\nlater=false\n";
+/// Quick for now. The full set has to follow.
+const LATER: &str = "code=true\nfull=false\nlater=true\n";
+const FULL: &str = "code=true\nfull=true\nlater=false\n";
+const DRAFT: [&str; 2] = ["work/one", "true"];
+const READY: [&str; 2] = ["work/one", "false"];
+const BATCH: [&str; 2] = ["batch/one", "true"];
+
+#[test]
+fn each_change_has_its_tier() {
+    let ours = folder("tiers-each", LIST);
+    let quick = "crates/a/src/quick.rs\n";
+    let sensitive = "crates/a/src/lock.rs\n";
+    for (files, draft, ready, batch) in [
+        ("docs/a.md\nAGENTS.md\n", TEXT, TEXT, TEXT),
+        (quick, QUICK, QUICK, FULL),
+        (
+            "docs/a.png\ncrates/a/src/quick/part.rs\n",
+            QUICK,
+            QUICK,
+            FULL,
+        ),
+        (sensitive, LATER, FULL, FULL),
+        // One file is enough, wherever it stands, and also with what it was called before.
+        (
+            "crates/a/src/quick.rs\ncrates/a/src/lock.rs\ndocs/a.md\n",
+            LATER,
+            FULL,
+            FULL,
+        ),
+        (
+            "crates/a/src/quick.rs\tcrates/a/src/lock.rs\n",
+            LATER,
+            FULL,
+            FULL,
+        ),
+        // Nobody has thought about these. The last two only begin like one that is there.
+        ("crates/new/src/lib.rs\n", LATER, FULL, FULL),
+        ("a new file.md\n", LATER, FULL, FULL),
+        ("crates/a/src/quick.rs.new\n", LATER, FULL, FULL),
+        ("crates/a/src/quicker.rs\n", LATER, FULL, FULL),
+        // A commit that changes nothing.
+        ("", LATER, FULL, FULL),
+    ] {
+        for (of, want) in [(DRAFT, draft), (READY, ready), (BATCH, batch)] {
+            assert_eq!(
+                says(&ours, of, files).as_deref(),
+                Some(want),
+                "{of:?}: {files:?}"
+            )
+        }
+    }
+    // Only the beginning of the name makes a batch.
+    let near = ["work/batch/one", "true"];
+    assert_eq!(says(&ours, near, quick).as_deref(), Some(QUICK));
+}
+
+#[test]
+fn what_nobody_understands_is_an_error() {
+    let file = "docs/a.md\n";
+    let good = folder("tiers-good", LIST);
+    assert_eq!(says(&good, READY, file).as_deref(), Some(TEXT));
+    for of in [["", "true"], ["work/one", ""], ["work/one", "null"]] {
+        assert_eq!(says(&good, of, file), None, "{of:?}")
+    }
+    for (name, list) in [
+        ("tiers-gone", "docs/\ncrates/a/src/gone.rs\n"),
+        ("tiers-no-folder", "docs/\ncrates/b/\n"),
+        ("tiers-a-file-as-folder", "docs/\ncrates/a/src/quick.rs/\n"),
+        // Without its `/` it would mean only the folder itself, and no file in it.
+        ("tiers-a-folder-as-file", "docs\n"),
+        ("tiers-empty", "# nothing\n"),
+    ] {
+        let bad = folder(name, list);
+        assert_eq!(says(&bad, READY, file), None, "{list:?}");
+        assert_eq!(says(&bad, BATCH, file), None, "{list:?}, also in a batch");
+    }
+}
+
+/// The lines of our list that count.
+fn ours() -> Vec<String> {
+    let list = fs::read_to_string(root().join("scripts/quick.list")).expect("our list");
+    let lines = list.lines().filter(|line| !line.is_empty());
+    let lines = lines.filter(|line| !line.starts_with('#'));
+    lines.map(str::to_owned).collect()
+}
+/// Our own list and script, with what the owner has named: locks, memory, signals, CPUs and the checks (2026-12-27).
+#[test]
+fn our_own_list_leaves_out_what_is_sensitive() {
+    let to = |file: &str| {
+        assert!(
+            root().join(file).exists(),
+            "{file} has gone: name what has its place"
+        );
+        says(&root(), READY, &format!("{file}\n"))
+    };
+    for file in [
+        "crates/carrick-sync/src/lib.rs",
+        "crates/carrick-arch/src/lib.rs",
+        "crates/carrick-mem/src/lib.rs",
+        "crates/carrick-cpu-arm64/src/lib.rs",
+        "crates/carrick-cpu-x86/src/lib.rs",
+        "crates/carrick-hvf/src/lib.rs",
+        "crates/carrick-kvm/src/lib.rs",
+        "crates/carrick-soft/src/lib.rs",
+        "crates/carrick-soft-arm64/src/lib.rs",
+        "crates/carrick-soft-x86/src/lib.rs",
+        "crates/carrick-wire/src/ring.rs",
+        "crates/carrick-machine/src/kick.rs",
+        "crates/carrick-kernel/src/sched.rs",
+        "crates/carrick-kernel/src/fork.rs",
+        "crates/carrick-kernel/src/thread.rs",
+        "crates/carrick-kernel/src/process.rs",
+        "crates/carrick-kernel/src/stream.rs",
+        "crates/carrick-kernel/src/time.rs",
+        "crates/carrick-kernel/src/idle.rs",
+        "crates/carrick-guest-linux/src/futex.rs",
+        "crates/carrick-guest-linux/src/signal.rs",
+        "crates/carrick-guest-linux/src/memory.rs",
+        "crates/carrick-guest-linux/src/farewell.rs",
+        "crates/carrick-guest-linux/src/exec.rs",
+        "crates/carrick-guest-linux/src/rseq.rs",
+        "crates/carrick-guest-linux/src/turns.rs",
+        "crates/carrick-ladder/src/plant.rs",
+        "crates/carrick-ladder/src/reach.rs",
+        "crates/carrick-ladder/src/bin/mistakes.rs",
+        ".github/workflows/checks.yml",
+        "scripts/quick.list",
+        "scripts/tier.sh",
+        "scripts/limits.sh",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+    ] {
+        assert_eq!(to(file).as_deref(), Some(FULL), "{file}")
+    }
+    // And something is quick, or there would be no tiers.
+    let quick = "crates/carrick-guest-linux/src/attributes.rs";
+    assert_eq!(to(quick).as_deref(), Some(QUICK));
+}
+
+/// All Rust files that a line of the list stands for.
+fn files_of(line: &str) -> Vec<PathBuf> {
+    let place = root().join(line);
+    let mut folders = vec![place.with_extension("")];
+    let mut files = Vec::new();
+    if place.is_file() {
+        files.push(place)
+    }
+    while let Some(folder) = folders.pop().filter(|it| it.is_dir()) {
+        for it in fs::read_dir(folder).expect("our folder") {
+            let path = it.expect("a file").path();
+            match path.is_dir() {
+                true => folders.insert(0, path),
+                false => files.push(path),
+            }
+        }
+    }
+    files.retain(|file| file.extension().is_some_and(|it| it == "rs"));
+    files
+}
+/// The first line of code that has to do with other CPUs or with bare memory.
+fn is_sensitive(code: &str) -> Option<&str> {
+    let words = |line: &str| {
+        let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '!');
+        words.any(|word| {
+            ["unsafe", "Mutex", "RwMutex", "asm!", "global_asm!"].contains(&word)
+                || word.starts_with("Atomic")
+        })
+    };
+    let mut lines = code.lines().map(str::trim);
+    lines.find(|line| !line.starts_with("//") && words(line))
+}
+/// A file is quick today, and somebody puts a lock into it. Then its line has to go.
+#[test]
+fn what_is_quick_has_no_lock() {
+    assert_eq!(is_sensitive("// a Mutex\n#![forbid(unsafe_code)]\n"), None);
+    for code in [
+        "use x::{A, Mutex};",
+        "unsafe { it() }",
+        "AtomicU32::new(0)",
+        "asm!(\"\")",
+    ] {
+        assert_eq!(is_sensitive(&format!("fn a() {{}}\n  {code}")), Some(code))
+    }
+    let mut looked = 0;
+    // The ladder's programs and tests may do anything: they are what looks at the others.
+    for line in ours()
+        .iter()
+        .filter(|line| !line.starts_with("crates/carrick-ladder/"))
+    {
+        for file in files_of(line) {
+            if file.components().any(|it| it.as_os_str() == "tests") {
+                continue;
+            }
+            let code = fs::read_to_string(&file).expect("text");
+            let name = file.display();
+            assert_eq!(
+                is_sensitive(&code),
+                None,
+                "{name} is no longer quick: {line} has to go"
+            );
+            looked += 1
+        }
+    }
+    assert!(looked > 0, "it has looked at nothing")
+}
+
+/// The workflow asks the script, and every job is of a kind that `scripts/limits.sh` knows. With any other `if` it would take a job that
+/// was left out for one that has failed, or the other way round.
+#[test]
+fn the_workflow_does_what_the_script_says() {
+    let workflow = fs::read_to_string(root().join(".github/workflows/checks.yml"));
+    let workflow = workflow.expect("our workflow");
+    for line in [
+        "scripts/tier.sh \"$BRANCH\" \"$draft\" < \"$RUNNER_TEMP/files\" | tee -a \"$GITHUB_OUTPUT\"",
+        "BRANCH: ${{ github.head_ref }}",
+        "code: ${{ steps.tier.outputs.code }}",
+        "full: ${{ steps.tier.outputs.full }}",
+        "later: ${{ steps.tier.outputs.later }}",
+    ] {
+        let has = workflow.lines().any(|its| its.trim() == line);
+        assert!(has, "checks.yml lacks `{line}`")
+    }
+    let (_, jobs) = workflow.split_once("\njobs:\n").expect("its jobs");
+    let mut of = String::new();
+    let mut kinds: Vec<(String, &str)> = Vec::new();
+    for line in jobs.lines() {
+        if let Some(name) = line.strip_prefix("  ").and_then(|it| it.strip_suffix(':'))
+            && !name.starts_with([' ', '#'])
+        {
+            of = name.to_owned()
+        }
+        if let Some(when) = line.strip_prefix("    if: ") {
+            kinds.push((of.clone(), when))
+        }
+    }
+    let with = |when: &str| -> Vec<&str> {
+        let its = kinds.iter().filter(|(_, its)| *its == when);
+        its.map(|(job, _)| &job[..]).collect()
+    };
+    let text = with("needs.what.outputs.code == 'false'");
+    let quick = with("needs.what.outputs.code == 'true'");
+    let full = with("needs.what.outputs.full == 'true'");
+    let last = with("always() && needs.what.outputs.code != 'false'");
+    assert_eq!(text, ["documents"]);
+    assert_eq!(
+        quick,
+        ["lint", "checks", "mistakes", "native-arm64", "records"]
+    );
+    assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
+    assert_eq!(last, ["limits"]);
+    let known = text.len() + quick.len() + full.len() + last.len();
+    assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
+    // The one step that waits for the full set. The job itself always runs.
+    let step = "      - if: needs.what.outputs.full == 'true'\n        run: scripts/mistakes.sh aarch64-linux\n";
+    assert_eq!(workflow.matches(step).count(), 1);
+    let steps = workflow
+        .lines()
+        .filter(|line| line.starts_with("      - if: needs."));
+    assert_eq!(steps.count(), 1, "another step that a quick run leaves out")
+}
