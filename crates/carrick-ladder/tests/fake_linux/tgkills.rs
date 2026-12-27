@@ -1,7 +1,7 @@
 //! `tgkill` to a thread that isn't asleep: one that its maker has just made and that has had no CPU yet, one that is busy in its program, and
 //! one in the middle of a call. In the old carrick the caller heard ESRCH for a living thread (#2068), or the signal did nothing and the program
 //! hung (#1974). tgkill(2) knows ESRCH only for a thread that isn't there.
-use super::threads::{NUMBER, TGKILL};
+use super::threads::{GETTID, NUMBER, TGKILL};
 use super::*;
 
 /// Where the thread is when the signal is sent.
@@ -69,11 +69,11 @@ fn computes(all: &mut Family) {
         times: 1_000,
     })
 }
-/// Its handler runs, though the thread makes no call after the signal has been sent. Signal 0 finds it too: kill(2). This doesn't ask in
-/// which thread the handler runs.
+/// Its handler runs, and in that thread, though it makes no call after the signal has been sent. Signal 0 finds it too: kill(2).
 fn takes_it(at: At) -> (Family, Begin) {
     let mut all = Family::new();
     let handler = all.here();
+    all.is_told(GETTID, 2);
     all.0.push(Step::Store(HANDLED, 1));
     all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
     let second = all.here();

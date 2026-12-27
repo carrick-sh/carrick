@@ -29,7 +29,8 @@ carrick_wire::mistakes! {
     /// A thread sleeps in a call, and a signal that should end that doesn't wake it.
     AWaitThatHearsNothing => [
         "carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place",
-        "carrick-ladder a_signal_ends_a_pipes_wait" says "in a read"];
+        "carrick-ladder a_signal_ends_a_pipes_wait" says "in a read",
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)"];
     /// A call goes on for long without waiting, and never looks whether a signal has come.
     LongCallIsDeafToSignals => [
         "carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end",
@@ -131,7 +132,10 @@ carrick_wire::mistakes! {
     ASignalGoesWithTheWrongThread => [
         "carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal",
         "carrick-ladder threads::a_signal_finds_a_new_and_busy_thread" says "the new thread took the signal, and no other",
-        "carrick-ladder threads::a_sibling_cuts_a_read_of_the_input_short" says "the signal has cut the sibling's read short"];
+        "carrick-ladder threads::a_sibling_cuts_a_read_of_the_input_short" says "the signal has cut the sibling's read short",
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (HeldBack)",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram",
+        "carrick-ladder tgkills::a_signal_right_after_clone" says "a handler runs for a thread that is there, ItsBeginning"];
     /// Unblocking a signal forgets to check what waits for the process.
     AMaskForgetsWhatWaits => [
         "carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal",
@@ -187,7 +191,8 @@ carrick_wire::mistakes! {
     ASleepKeepsItsMask => ["carrick-ladder polls::a_byte_wins_over_what_a_poll_lets_through"
         says "ppoll lets the signal through: true"];
     /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
-    RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART"];
+    RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART",
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)"];
     /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.
     EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART"];
     /// `rt_sigsuspend` is made again behind a handler with `SA_RESTART`. The signal has gone by then, and nothing wakes the program.

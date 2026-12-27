@@ -967,7 +967,8 @@ pub const TIMED: &[Timed] = &[
         }),
         ..Timed::plain("trees", Some(Rounds(120)))
     },
-    // And an ordinary program with four threads. Each start is on a machine of its own, so each of them reads the file for the first time.
+    // And an ordinary program with four threads. On carrick each start is on a machine of its own, so each reads the file for the first time.
+    // In Docker only the very first one does.
     // There are two in a turn, because one takes less than a second on some of GitHub's machines. More rounds in one start would not do:
     // from the second on, the file is there already.
     Timed {
