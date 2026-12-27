@@ -156,7 +156,9 @@ fn every_record_has_its_case() {
             .collect();
         for case in recorded(arch) {
             for older in facts::otherwise_on_linux(case.name) {
-                ours.insert(older_record_path(case.name, older.version, arch));
+                if older.archs.contains(&arch) {
+                    ours.insert(older_record_path(case.name, older.version, arch));
+                }
             }
         }
         let folder = record_path("any", arch);
@@ -166,25 +168,47 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Checks older-Linux record invariants on a folder of files: each must be named by its case,
-/// recorded on that release, and differ from the main record.
+/// Checks older-Linux record invariants on a folder of files: each must be named by its case
+/// for that arch, recorded on that release, and differ from the main record; and every named
+/// `(case, version, arch)` must have a committed file.
 fn older_record_problems(
     arch: carrick_ladder::programs::TargetArch,
     files: &std::collections::BTreeSet<String>,
     read: impl Fn(&str) -> String,
 ) -> Vec<String> {
     use carrick_ladder::{
-        facts,
-        native::{kernel_is_version, record_in},
+        facts::{self, OlderLinuxVersion},
+        native::record_in,
     };
     let mut problems = Vec::new();
     let cases: std::collections::BTreeMap<_, _> =
         recorded(arch).map(|case| (case.name, case)).collect();
+    // Every named older-Linux entry for this arch must have a file.
+    for case in cases.values() {
+        for older in facts::otherwise_on_linux(case.name) {
+            if older.archs.contains(&arch) {
+                let expected = format!("{}-linux-{}.json", case.name, older.version);
+                if !files.contains(&expected) {
+                    problems.push(format!(
+                        "{expected}: missing older-Linux record named by {} for {}",
+                        case.name,
+                        arch.name()
+                    ));
+                }
+            }
+        }
+    }
     for file in files {
         let Some(stem) = file.strip_suffix(".json") else {
             continue;
         };
-        let Some((case_name, version)) = stem.split_once("-linux-") else {
+        let Some((case_name, version_text)) = stem.split_once("-linux-") else {
+            continue;
+        };
+        let Some(version) = OlderLinuxVersion::parse(version_text) else {
+            problems.push(format!(
+                "{file}: invalid older Linux version {version_text:?} (must be MAJOR.MINOR before 7.0)"
+            ));
             continue;
         };
         let Some(case) = cases.get(case_name) else {
@@ -193,10 +217,11 @@ fn older_record_problems(
         };
         if !facts::otherwise_on_linux(case.name)
             .iter()
-            .any(|older| older.version == version)
+            .any(|older| older.version == version && older.archs.contains(&arch))
         {
             problems.push(format!(
-                "{file}: {case_name} does not name Linux {version} in otherwise_on_linux"
+                "{file}: {case_name} does not name Linux {version} for {} in otherwise_on_linux",
+                arch.name()
             ));
             continue;
         }
@@ -207,7 +232,7 @@ fn older_record_problems(
                 continue;
             }
         };
-        if !kernel_is_version(&older.kernel, version) {
+        if !version.matches(&older.kernel) {
             problems.push(format!(
                 "{file}: kernel {:?} is not Linux {version}",
                 older.kernel
@@ -239,10 +264,27 @@ fn older_record_problems(
 #[test]
 fn older_linux_records_are_used_only_where_named() {
     use carrick_ladder::{
-        native::{older_record_path, record_path, record_path_for_linux},
+        facts::OlderLinuxVersion,
+        native::{
+            RunDigest, ask_case, older_record_path, record_of, record_path, record_path_for_linux,
+        },
         programs::{Case, TargetArch},
     };
     use std::{collections::BTreeSet, fs};
+
+    assert!(
+        OlderLinuxVersion::try_new(7, 0).is_none(),
+        "7.0 must be refused"
+    );
+    assert!(
+        OlderLinuxVersion::try_new(8, 1).is_none(),
+        "8.1 must be refused"
+    );
+    let v612 = OlderLinuxVersion::new(6, 12);
+    assert_eq!(OlderLinuxVersion::parse("6.12"), Some(v612));
+    for bad in ["", "6", "7", "7.0", "6.12.1", "6.12-rc1", "abc"] {
+        assert_eq!(OlderLinuxVersion::parse(bad), None, "{bad:?}");
+    }
 
     let arch = TargetArch::X86_64;
     for name in ["pipe_efault", "play"] {
@@ -259,8 +301,41 @@ fn older_linux_records_are_used_only_where_named() {
         );
         assert_eq!(
             record_path_for_linux(&case, arch, "6.12.115+deb13.1-cloud-amd64"),
-            older_record_path(name, "6.12", arch),
+            older_record_path(name, v612, arch),
             "6.12 must use its own record for {name}"
+        );
+        let real_case = carrick_ladder::facts::cases()
+            .find(|f| f.case.name == name)
+            .expect("case in facts")
+            .case;
+        let main_rec = record_of(&real_case, arch).expect("main record");
+        let main_run = RunDigest {
+            status: main_rec.status,
+            stdout_bytes: main_rec.stdout_bytes,
+            stdout_sha256: main_rec.stdout_sha256,
+            stdout: main_rec.stdout,
+            stderr_bytes: main_rec.stderr_bytes,
+            stderr_sha256: main_rec.stderr_sha256,
+            stderr: main_rec.stderr,
+        };
+        let got = ask_case(
+            &real_case,
+            arch,
+            "6.12.115+deb13.1-cloud-amd64",
+            &main_run,
+            |_, _, why| Err(why),
+        );
+        assert!(
+            matches!(
+                got,
+                Err(carrick_ladder::native::RecordError::OutputMismatch { .. })
+            ),
+            "agrees must use the 6.12 record for {name} (7.0 run must mismatch), got {got:?}"
+        );
+        assert_eq!(
+            record_path_for_linux(&case, TargetArch::Aarch64, "6.12.115"),
+            record_path(name, TargetArch::Aarch64),
+            "aarch64 has no 6.12 record listed for {name}"
         );
     }
     let hello = Case::plain("hello");
@@ -270,7 +345,8 @@ fn older_linux_records_are_used_only_where_named() {
         "a case that doesn't name 6.12 uses the main record"
     );
 
-    // Every committed older-Linux record must be valid, named, and differ from its main record.
+    // Every committed older-Linux record must be valid, named, and differ from its main record;
+    // and every named entry must have a file on disk on every machine.
     for arch in TargetArch::ALL {
         let dir = record_path("any", arch);
         let dir = dir.parent().expect("a folder");
@@ -290,7 +366,7 @@ fn older_linux_records_are_used_only_where_named() {
         assert!(problems.is_empty(), "{arch:?}: {problems:#?}");
     }
 
-    // Synthetic checks: identical older record, unnamed older record, and wrong kernel version.
+    // Synthetic checks: identical, wrong kernel, unnamed, and missing named older records.
     let main_json =
         fs::read_to_string(record_path("pipe_efault", TargetArch::X86_64)).expect("pipe_efault");
     let main: NativeRecord = serde_json::from_str(&main_json).expect("json");
@@ -300,28 +376,54 @@ fn older_linux_records_are_used_only_where_named() {
     let files = BTreeSet::from([
         "pipe_efault.json".to_owned(),
         "pipe_efault-linux-6.12.json".to_owned(),
+        "play-linux-6.12.json".to_owned(),
     ]);
-    let probs = older_record_problems(TargetArch::X86_64, &files, |file| {
-        if file == "pipe_efault.json" {
-            main_json.clone()
-        } else {
-            same_612_json.clone()
-        }
+    let play_612 =
+        fs::read_to_string(older_record_path("play", v612, TargetArch::X86_64)).expect("play 6.12");
+    let play_main = fs::read_to_string(record_path("play", TargetArch::X86_64)).expect("play main");
+    let probs = older_record_problems(TargetArch::X86_64, &files, |file| match file {
+        "pipe_efault.json" => main_json.clone(),
+        "pipe_efault-linux-6.12.json" => same_612_json.clone(),
+        "play-linux-6.12.json" => play_612.clone(),
+        _ => play_main.clone(),
     });
     assert!(
         probs.iter().any(|p| p.contains("identical to main record")),
         "must reject identical older record: {probs:?}"
     );
-    let probs = older_record_problems(TargetArch::X86_64, &files, |_| main_json.clone());
+    let probs = older_record_problems(TargetArch::X86_64, &files, |file| match file {
+        "play-linux-6.12.json" => play_612.clone(),
+        "play.json" => play_main.clone(),
+        _ => main_json.clone(),
+    });
     assert!(
         probs.iter().any(|p| p.contains("is not Linux 6.12")),
         "must reject wrong kernel version: {probs:?}"
     );
-    let unnamed = BTreeSet::from(["hello.json".to_owned(), "hello-linux-6.12.json".to_owned()]);
-    let probs = older_record_problems(TargetArch::X86_64, &unnamed, |_| String::new());
+    let unnamed = BTreeSet::from([
+        "hello.json".to_owned(),
+        "hello-linux-6.12.json".to_owned(),
+        "pipe_efault-linux-6.12.json".to_owned(),
+        "play-linux-6.12.json".to_owned(),
+    ]);
+    let probs = older_record_problems(TargetArch::X86_64, &unnamed, |file| match file {
+        "pipe_efault.json" => main_json.clone(),
+        "pipe_efault-linux-6.12.json" => same_612_json.clone(),
+        "play-linux-6.12.json" => play_612.clone(),
+        "play.json" => play_main.clone(),
+        _ => String::new(),
+    });
     assert!(
         probs.iter().any(|p| p.contains("does not name Linux 6.12")),
         "must reject unnamed older record: {probs:?}"
+    );
+    let missing = BTreeSet::from(["pipe_efault.json".to_owned()]);
+    let probs = older_record_problems(TargetArch::X86_64, &missing, |_| String::new());
+    assert!(
+        probs
+            .iter()
+            .any(|p| p.contains("pipe_efault-linux-6.12.json: missing")),
+        "must reject missing named older record: {probs:?}"
     );
 }
 /// Linux says the same on both CPUs, but for these. `O_LARGEFILE` has another number on each, only arm64 looks away
@@ -484,10 +586,7 @@ fn agrees(
 ) {
     use carrick_ladder::{
         ask::{Answer, Answers},
-        native::{
-            self, NewRecords, RecordError, is_asked, record_from_run, record_of_on_linux,
-            record_path_for_linux,
-        },
+        native::{self, NewRecords, RecordError, ask_case, record_path_for_linux},
         programs::{Case, Form, TargetArch},
         take,
     };
@@ -533,21 +632,7 @@ fn agrees(
             as_its_cpu_says(&run, &kernel);
             return Ok(Answer::Same);
         }
-        let (form, case) = (case.form, &case.recorded_as());
-        let record = match record_of_on_linux(case, arch, &kernel) {
-            // It may say something else than its case does as process 1. So this is no record of that.
-            Err(why) if why.is_a_gap() && form != case.form => return Ok(Answer::Waits),
-            Err(why) if why.is_a_gap() => {
-                let observed = record_from_run(case, arch, kernel.clone(), &run)?;
-                return new_record(case, observed, why);
-            }
-            record => record?,
-        };
-        compare_run(&record, &kernel, &run)?;
-        if form == Form::First && !is_asked(&record, arch)? {
-            return new_record(case, record, RecordError::NothingRefused);
-        }
-        Ok(Answer::Same)
+        ask_case(case, arch, &kernel, &run, new_record)
     };
     let answers = Answers::default();
     // Each has a container of its own.

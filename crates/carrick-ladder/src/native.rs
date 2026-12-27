@@ -297,30 +297,34 @@ pub fn record_path(name: &str, arch: TargetArch) -> PathBuf {
     records_dir().join(arch.name()).join(format!("{name}.json"))
 }
 /// The record for an older Linux release, beside the main one.
-pub fn older_record_path(name: &str, version: &str, arch: TargetArch) -> PathBuf {
+pub fn older_record_path(
+    name: &str,
+    version: crate::facts::OlderLinuxVersion,
+    arch: TargetArch,
+) -> PathBuf {
     records_dir()
         .join(arch.name())
         .join(format!("{name}-linux-{version}.json"))
 }
-/// Whether `kernel` (from `/proc/sys/kernel/osrelease`) is release `version` (`MAJOR.MINOR`).
-pub fn kernel_is_version(kernel: &str, version: &str) -> bool {
-    kernel == version
-        || kernel
-            .strip_prefix(version)
-            .is_some_and(|rest| rest.starts_with(['.', '-']))
-}
-/// The older Linux release whose record should be used when running `case` on `kernel`, if any.
-pub fn older_linux_for(case: &Case, kernel: &str) -> Option<&'static str> {
+/// The older Linux release whose record should be used when running `case` on `arch` and `kernel`, if any.
+pub fn older_linux_for(
+    case: &Case,
+    arch: TargetArch,
+    kernel: &str,
+) -> Option<crate::facts::OlderLinuxVersion> {
     crate::facts::otherwise_on_linux(case.name)
         .iter()
         .find_map(|older| {
-            let matches = kernel_is_version(kernel, older.version) || wrong!(OlderRecordOnAnyLinux);
+            if !older.archs.contains(&arch) {
+                return None;
+            }
+            let matches = older.version.matches(kernel) || wrong!(OlderRecordOnAnyLinux);
             matches.then_some(older.version)
         })
 }
 /// The record path to compare real Linux on `kernel` against for `case`.
 pub fn record_path_for_linux(case: &Case, arch: TargetArch, kernel: &str) -> PathBuf {
-    match older_linux_for(case, kernel) {
+    match older_linux_for(case, arch, kernel) {
         Some(version) => older_record_path(case.name, version, arch),
         None => record_path(case.name, arch),
     }
@@ -362,12 +366,12 @@ pub fn record_of_on_linux(
     arch: TargetArch,
     kernel: &str,
 ) -> Result<NativeRecord, RecordError> {
-    let Some(version) = older_linux_for(case, kernel) else {
+    let Some(version) = older_linux_for(case, arch, kernel) else {
         return record_of(case, arch);
     };
     let path = older_record_path(case.name, version, arch);
     let record = record_in(&kept(case, &path)?, case, arch)?;
-    if !kernel_is_version(&record.kernel, version) {
+    if !version.matches(&record.kernel) {
         return Err(RecordError::OutputMismatch {
             detail: format!(
                 "{} was recorded on kernel {:?}, not Linux {version}",
@@ -377,6 +381,38 @@ pub fn record_of_on_linux(
         });
     }
     Ok(record)
+}
+/// Compares one run of `case` on `arch` and `kernel` against the kept record (or calls `on_new`
+/// if no record exists yet or a `Form::First` record has nothing refused yet). Used directly by
+/// `tests/native.rs::agrees`, and tested on a fake Linux 6.12 kernel with a 7.0 run digest so
+/// `AgreesIgnoresOlderLinux` watches `agrees`'s real record lookup on every machine.
+pub fn ask_case(
+    case: &Case,
+    arch: TargetArch,
+    kernel: &str,
+    run: &RunDigest,
+    on_new: impl FnOnce(&Case, NativeRecord, RecordError) -> Result<ask::Answer, RecordError>,
+) -> Result<ask::Answer, RecordError> {
+    let (form, recorded) = (case.form, case.recorded_as());
+    let record = if wrong!(AgreesIgnoresOlderLinux) {
+        record_of(&recorded, arch)
+    } else {
+        record_of_on_linux(&recorded, arch, kernel)
+    };
+    let record = match record {
+        // It may say something else than its case does as process 1. So this is no record of that.
+        Err(why) if why.is_a_gap() && form != recorded.form => return Ok(ask::Answer::Waits),
+        Err(why) if why.is_a_gap() => {
+            let observed = record_from_run(&recorded, arch, kernel.to_owned(), run)?;
+            return on_new(&recorded, observed, why);
+        }
+        record => record?,
+    };
+    compare_run(&record, kernel, run)?;
+    if form == Form::First && !is_asked(&record, arch)? {
+        return on_new(&recorded, record, RecordError::NothingRefused);
+    }
+    Ok(ask::Answer::Same)
 }
 fn kept(case: &Case, path: &Path) -> Result<String, RecordError> {
     fs::read_to_string(path).map_err(|why| {

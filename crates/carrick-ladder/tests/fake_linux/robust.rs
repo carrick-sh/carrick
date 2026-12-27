@@ -259,15 +259,16 @@ fn a_robust_list_runs_before_clear_tid() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, word);
-        host.let_go(word);
-        // Second hold of `NUMBER` catches `clear_tid` during `owner`'s exit.
-        host.hold(word);
+        // Only that store goes on. The hold stays, and catches `clear_tid` during `owner`'s exit.
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         held.sort();
         assert_eq!(held, [word, FIRST], "owner reached clear_tid");
         // Release thread 1 while owner is still held at `clear_tid`: lock0 must ALREADY be marked!
+        // It has looked before `owner` goes on, or `owner` could still mark it in time.
         host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
         host.let_go(word);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -994,6 +995,8 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     ] {
         all.0.push(Step::Store(at, what))
     }
+    // `main` sleeps by then, or its own call would say EAGAIN.
+    all.comes_to(FOURTH);
     all.0.push(Step::Store(u64::from(wake_w), 1));
     all.0.push(Step::Call(futex(wake_w, WAKE, 1)));
     all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
@@ -1043,7 +1046,7 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         "robust::an_execve_marks_its_lock_beside_a_vfork_child",
         || {
             let (mut host, mut slow) = (linux_then(3), Slow::new(PAGE));
-            for place in [FIRST, SECOND, THIRD] {
+            for place in [FIRST, SECOND, THIRD, FOURTH] {
                 host.hold(place);
             }
             let sorted = |h: &Host| {
@@ -1052,6 +1055,9 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
                 v
             };
             launch_linux(&mut host, 1, [0; 3], &image);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(sorted(&host), [THIRD, FOURTH], "main sleeps");
+            host.let_go(FOURTH);
             slow.serve(&mut host, |_, _| ());
             let mut want = vec![FIRST, THIRD];
             want.sort();

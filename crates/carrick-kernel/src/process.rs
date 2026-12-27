@@ -5,6 +5,7 @@ use crate::{
     container::Places,
     drain::{drain_here, drain_quietly},
 };
+use carrick_arch::Pages;
 use carrick_mem::{Map, Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
@@ -104,7 +105,10 @@ impl<S: Sys> Process<S> {
                 own: None,
                 told: ThreadId::NONE,
             }),
-            space: Locked::new(CurrentSpace(Some(space))),
+            space: Locked::new(CurrentSpace {
+                space: Some(space),
+                most_before: Pages(0),
+            }),
             role,
             container,
         }
@@ -135,7 +139,7 @@ impl<S: Sys> Process<S> {
         thread: &Ref<Thread<S>>,
     ) {
         self.space.with(at, |now, at| {
-            let space = must(now.0.as_ref(), HAS_A_SPACE);
+            let space = must(now.space.as_ref(), HAS_A_SPACE);
             space.is_for_one_more(at);
             // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
             let isnt_counted = [
@@ -261,14 +265,23 @@ impl<S: Sys> Process<S> {
             .with(at, |members, _| members.all.get(&thread).is_some())
     }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
-        let space = self.space.with(at, |now, _| now.0.clone());
+        let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }
     /// Its old one.
     fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> Ref<Space<S>> {
         new.is_for_one_more(at);
-        let old = self.space.with(at, |now, _| now.0.replace(new));
+        let old = self.space.with(at, |now, _| {
+            if !wrong!(AnExecForgetsThePeak) {
+                now.most_before = now.most()
+            }
+            now.space.replace(new)
+        });
         must(old, HAS_A_SPACE)
+    }
+    /// The most pages that it had at one time, in the memory that it has now or in one before that. It may have ended.
+    pub fn most_pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
+        self.space.with(at, |now, _| now.most())
     }
     /// Under a mistake. The next thread of this process gets the loan of `thread`, which is about to retire.
     #[cfg(carrick_planted)]
@@ -323,7 +336,12 @@ impl<S: Sys> Process<S> {
             } else {
                 loan
             };
-            let space = self.space.with(&mut at, |now, _| now.0.take());
+            let space = self.space.with(&mut at, |now, _| {
+                if !wrong!(AnEndForgetsThePeak) {
+                    now.most_before = now.most()
+                }
+                now.space.take()
+            });
             if let Some(space) = space {
                 let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
                 space.lets_go(&mut at, note);
@@ -828,8 +846,18 @@ impl<S: Sys> State for Members<S> {
     }
 }
 
-/// Until the last thread has left.
-struct CurrentSpace<S: Sys>(Option<Ref<Space<S>>>);
+struct CurrentSpace<S: Sys> {
+    /// Until the last thread has left.
+    space: Option<Ref<Space<S>>>,
+    /// The most pages that were in any space that it had before this one.
+    most_before: Pages,
+}
+impl<S: Sys> CurrentSpace<S> {
+    fn most(&self) -> Pages {
+        let now = self.space.as_ref().map(|space| space.most_pages());
+        now.unwrap_or(Pages(0)).max(self.most_before)
+    }
+}
 impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     /// Nothing waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}

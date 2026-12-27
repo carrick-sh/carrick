@@ -1,7 +1,7 @@
 {
   "program": "forks_busy",
   "arch": "x86_64",
-  "program_sha256": "c0d6879f9fe9117c90fbc9fa697467ee6cb462c196af129253a864fec927ed0e",
+  "program_sha256": "76ea0dae4ae52b75b8ea0141c302e3aa5f2d9c3b99a68cf302dff8b6be843e95",
   "args": [
     "20 fork writes 1"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "dd26b75e5756772bf54f86e55395e5b2df4161fbec0518c090c0d431cfffd302",
+    "by_sha256": "c4f54579f391585c61127ce593bece3435819848d6edaefb33d9cd778ea67f31",
     "noticed": [
       1,
       9,

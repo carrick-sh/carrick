@@ -45,7 +45,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_accept4, "accept4"),
     (libc::SYS_bind, "bind"),
     (libc::SYS_chroot, "chroot"),
-    (libc::SYS_clone3, "clone3"),
     (libc::SYS_copy_file_range, "copy_file_range"),
     (libc::SYS_epoll_create1, "epoll_create1"),
     (libc::SYS_epoll_ctl, "epoll_ctl"),

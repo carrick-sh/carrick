@@ -55,6 +55,10 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::one::a_moved_one_is_woken_there" says "it has other bits"];
     /// A wait at a place where nobody can have a number sleeps for ever, and a wake there says that nobody sleeps. Linux says EFAULT.
     NobodyLooksForTheNumber => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// Two processes run in one memory, and each sleeps at numbers of its own. So one never wakes the other.
+    EachProcessHasItsOwnNumbers => [
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other" says "who is where after",
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other_without_the_flag" says "who is where after"];
     /// Memory that two processes share is taken for each one's own. So one never wakes the other.
     SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already" says "sharedanonfutexfork: not as on Linux"];
     /// Somebody sleeps at zeros of its own that it can't write to. Linux says EFAULT.
@@ -77,4 +81,10 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-kernel model::futexes::one::a_wall_alert_before_queue_reads_the_number_again"
             says "a thread sleeps for ever"];
+    /// `FUTEX_WAKE` wakes a re-arming sleeper without incrementing its woken count.
+    WakeDoesntCountRearmable => [
+        "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken",
+        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken"];
 }

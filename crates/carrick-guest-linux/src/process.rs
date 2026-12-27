@@ -5,6 +5,7 @@
 use crate::{
     Arg, LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
     about::{EVERYBODY, Memory},
+    args::{CloneAsked, PlaceOfCloneRecord},
     arguments,
     family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
@@ -12,7 +13,7 @@ use crate::{
     signal::{self, Cut, waits},
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, Maker};
+use carrick_kernel::{Cx, ForkReady, Maker};
 use carrick_linux_abi::{
     Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
     ParentTid, Pid, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus,
@@ -95,6 +96,7 @@ impl From<NotAsked> for Early {
     fn from(why: NotAsked) -> Self {
         match why {
             NotAsked::Refused => Errno::EINVAL.into(),
+            NotAsked::NoSuchCgroup => Errno::EBADF.into(),
             NotAsked::Unwritten => Early::Unwritten,
         }
     }
@@ -125,36 +127,75 @@ pub(crate) fn clone<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    let asked = CloneAsked {
+        asked: args.flags.read().asked()?,
+        stack: args.stack.read(),
+        parent_tid: args.parent_tid.read(),
+        child_tid: args.child_tid.read(),
+        tls: args.tls.read(),
+    };
+    makes_one(cx, me, asked)
+}
+arguments! {
+    pub(crate) struct Clone3Args {
+        record(at, len): PlaceOfCloneRecord,
+    }
+}
+/// `clone3`, on clone(2)'s page. What it makes is the same.
+pub(crate) fn clone3<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Clone3Args,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let asked = args.record.read().get(cx)?;
+    makes_one(cx, me, asked)
+}
+/// A process or a thread, as `clone` or `clone3` has asked.
+fn makes_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    asked: CloneAsked,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let CloneAsked {
+        asked,
+        stack,
+        parent_tid,
+        child_tid,
+        tls,
+    } = asked;
     let Asked {
         makes,
         tells_the_parent,
         tells_the_child,
         clears_the_number,
         sets_the_thread_pointer,
-    } = args.flags.read().asked()?;
+        loses_its_handlers,
+    } = asked;
     let mut regs = cx.regs().clone();
-    let child_tid = args.child_tid.read();
     let ends = child_tid.to_clear().filter(|_| clears_the_number);
     let mut told = Told {
-        to_its_parent: tells_the_parent.then(|| args.parent_tid.read()),
+        to_its_parent: tells_the_parent.then_some(parent_tid),
         to_itself: tells_the_child.then_some(child_tid),
         as_it_ends: ends,
     };
     if wrong!(TheParentHearsNoNumber) {
         told.to_its_parent = None
     }
-    let pointer = sets_the_thread_pointer.then(|| args.tls.read());
+    let pointer = sets_the_thread_pointer.then_some(tls);
+    if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
+        told.as_it_ends = None
+    }
     let (memory, maker, at_its_end) = match makes {
         Makes::Thread => {
-            regs.moves_to(args.stack.read());
+            regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
         }
-        // Slice 4: a child with a thread pointer of its own, and one whose number goes into a memory that it shares.
-        Makes::Process { .. } if pointer.is_some() => return Err(Early::Unwritten),
-        Makes::Process {
-            shares_memory: true,
-            ..
-        } if !told.is_nowhere() => return Err(Early::Unwritten),
         Makes::Process {
             shares_memory,
             waits,
@@ -173,7 +214,7 @@ where
             (memory, maker, at_its_end)
         }
     };
-    regs.moves_to(args.stack.read());
+    regs.moves_to(stack);
     let at_its_end = if wrong!(EveryCloneIsAFork) {
         Some(Signal::SIGCHLD)
     } else {
@@ -183,17 +224,18 @@ where
         memory,
         maker,
         at_its_end,
+        loses_its_handlers,
     };
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
         let its_own = told.to_itself.take();
-        let child = new_process(cx, me, regs, as_a, told)?;
+        let child = new_process(cx, me, regs, pointer, as_a, told)?;
         if let Some(place) = its_own {
             let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
         }
         return Ok(Tid::first_of(child));
     }
-    new_process(cx, me, regs, as_a, told).map(Tid::first_of)
+    new_process(cx, me, regs, pointer, as_a, told).map(Tid::first_of)
 }
 /// Another thread of this process. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is `pointer`, or its maker's.
 ///
@@ -299,12 +341,9 @@ impl Told {
         to_itself: None,
         as_it_ends: None,
     };
-    fn is_nowhere(&self) -> bool {
-        self.to_its_parent.is_none() && self.to_itself.is_none() && self.as_it_ends.is_none()
-    }
 }
 /// The first thing that a child or a new thread does, before its program's first instruction, if somebody wants its number. A child waits
-/// until its parent has that. Then it writes its own: it has a copy of its parent's memory by now, and only it writes there.
+/// until its parent has that. Then it writes its own, into whatever memory it has: a copy, or its parent's own.
 ///
 /// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the process has been ended.
 pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
@@ -328,7 +367,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, AsAChild::OF_FORK, Told::NOWHERE)
+    new_process(cx, me, regs, None, AsAChild::OF_FORK, Told::NOWHERE)
 }
 /// vfork(2)
 pub(crate) fn vfork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
@@ -336,7 +375,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, AsAChild::OF_VFORK, Told::NOWHERE)
+    new_process(cx, me, regs, None, AsAChild::OF_VFORK, Told::NOWHERE)
 }
 /// What a new process has of its parent, and what the two owe each other: clone(2).
 #[derive(Clone, Copy)]
@@ -348,12 +387,15 @@ pub(crate) struct AsAChild {
     maker: Maker,
     /// What its parent gets when it ends.
     at_its_end: Option<Signal>,
+    /// `CLONE_CLEAR_SIGHAND`
+    loses_its_handlers: bool,
 }
 impl AsAChild {
     const OF_FORK: Self = AsAChild {
         memory: Memory::Copied,
         maker: Maker::GoesOn,
         at_its_end: Some(Signal::SIGCHLD),
+        loses_its_handlers: false,
     };
     const OF_VFORK: Self = AsAChild {
         memory: Memory::Shared,
@@ -364,11 +406,67 @@ impl AsAChild {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }
 }
-/// Another process, `as_a` says what kind of child. It goes on with `regs`, and the call answers 0 to it.
+/// The child's thread and its memory, which nobody can find yet.
+fn gets_ready<'a, S: Sys>(
+    cx: &mut Cx<'a, S>,
+    me: &LinuxThread<S>,
+    child: &Unborn<S>,
+    its: OfThread<S>,
+    regs: <S::A as Arch>::Regs,
+    pointer: Option<Arg>,
+    as_a: AsAChild,
+) -> Result<ForkReady<'a, S>, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let roles = me.copy(cx, child.member(), its, &as_a);
+    let goes = memory::goes_to_a_child::<S>;
+    let mut has_a_pointer = Ok(());
+    let change = |copy: &mut _, extra: &mut _| {
+        *copy = regs;
+        if let Some(to) = pointer
+            && !wrong!(AChildHasItsParentsThreadPointer)
+        {
+            has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
+        }
+    };
+    let ready = roles.and_then(|roles| {
+        #[cfg(carrick_planted)]
+        let mut signal_came = false;
+        let maker = as_a.maker;
+        let ready = match as_a.memory {
+            Memory::Shared if !wrong!(AVforkPromisesTwice) => cx.lend(roles, maker, change)?,
+            Memory::Shared | Memory::Copied => cx.fork_with(roles, goes, maker, change, |at| {
+                if !wrong!(ForkCopiesAboutBeforeChange) {
+                    me.about().copy_memory_to(at, &child.member().about);
+                }
+                #[cfg(carrick_planted)]
+                {
+                    signal_came = after_memory_mistakes(at, me, child);
+                }
+            })?,
+        };
+        #[cfg(carrick_planted)]
+        if signal_came {
+            drop(ready);
+            return Err(signal::comes_first(cx, me));
+        }
+        Ok(ready)
+    });
+    if wrong!(ARefusedPointerIsForgotten) {
+        has_a_pointer = Ok(())
+    }
+    let ready = ready?;
+    has_a_pointer?;
+    Ok(ready)
+}
+/// Another process, `as_a` says what kind of child. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is
+/// `pointer`, or its parent's.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
+    pointer: Option<Arg>,
     as_a: AsAChild,
     told: Told,
 ) -> Result<Pid, Early>
@@ -388,36 +486,13 @@ where
         to_itself,
         as_it_ends,
     );
-    let roles = me.copy(cx, child.member(), its, &as_a);
-    let goes = memory::goes_to_a_child::<S>;
-    let change = |copy: &mut _| *copy = regs;
-    let ready = roles.and_then(|roles| {
-        #[cfg(carrick_planted)]
-        let mut signal_came = false;
-        let maker = as_a.maker;
-        let ready = match as_a.memory {
-            Memory::Shared if !wrong!(AVforkPromisesTwice) => cx.lend(roles, maker, change)?,
-            Memory::Shared | Memory::Copied => cx.fork_with(roles, goes, maker, change, |at| {
-                if !wrong!(ForkCopiesAboutBeforeChange) {
-                    me.about().copy_memory_to(at, &child.member().about);
-                }
-                #[cfg(carrick_planted)]
-                {
-                    signal_came = after_memory_mistakes(at, me, &child);
-                }
-            })?,
-        };
-        #[cfg(carrick_planted)]
-        if signal_came {
-            drop(ready);
-            return Err(signal::comes_first(cx, me));
-        }
-        Ok(ready)
-    });
+    let ready = gets_ready(cx, me, &child, its, regs, pointer, as_a);
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
-            if !wrong!(FailedForkKeepsTheNumber) {
+            let is_refused = matches!(why, Early::Refused(_));
+            let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
+            if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
             if wrong!(RefusedForkEndsItsCaller) {
@@ -450,6 +525,9 @@ where
     // the number before the call is back.
     if let Some(place) = to_its_parent {
         tell_parent(cx, place, child, &its_member)?;
+    }
+    if as_a.loses_its_handlers && wrong!(TheHandlersGoAfterwards) {
+        its_member.signals.loses_its_handlers(&mut cx.at)
     }
     if as_a.maker == Maker::Waits && !wrong!(TheLenderGoesOn) {
         cx.has_it_back()?
@@ -489,6 +567,17 @@ fn expects<S: Sys>(
     let nth = me.family.called.nth();
     let child = member.expects(&mut cx.at, nth, as_a.at_its_end, as_a.memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
+    // Before anybody can find the child, on its own copy. A signal that came to it before that would run its parent's handler, maybe in
+    // its parent's memory.
+    if as_a.loses_its_handlers {
+        if wrong!(TheParentsHandlersGo) {
+            member.signals.loses_its_handlers(&mut cx.at)
+        }
+        let stay = [wrong!(HandlersComeAlong), wrong!(TheHandlersGoAfterwards)];
+        if !stay.contains(&true) {
+            child.member().signals.loses_its_handlers(&mut cx.at)
+        }
+    }
     if told.to_itself.is_some() {
         child.begins_with_an_alert()
     }

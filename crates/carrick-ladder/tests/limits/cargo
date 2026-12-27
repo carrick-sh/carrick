@@ -1,11 +1,20 @@
 #!/bin/sh
 # Instead of cargo, for a test that asks what a script wants of it: `cargo`, the variable that counts, and each word on a line of its
-# own. With CARGO_IS_RED it fails, as it does after a red test. For `--list` it prints a model test unless NO_MODEL_TEST is set.
+# own. With CARGO_IS_RED it fails, as it does after a red test. For `--list` it prints a test unless NO_MODEL_TEST (or
+# NO_NON_MODEL_TEST with `--skip`) is set.
+list=
+skip=
 for word in "$@"; do
-    if [ "$word" = "--list" ]; then
-        [ -z "${NO_MODEL_TEST-}" ] && echo "model::one::test: test"
-        exit 0
-    fi
+    [ "$word" = "--list" ] && list=1
+    [ "$word" = "--skip" ] && skip=1
 done
+if [ -n "$list" ]; then
+    if [ -n "$skip" ]; then
+        [ -z "${NO_NON_MODEL_TEST-}" ] && echo "model::other::test: test"
+    else
+        [ -z "${NO_MODEL_TEST-}" ] && echo "model::one::test: test"
+    fi
+    exit 0
+fi
 printf '%s\n' cargo "RUSTC_BOOTSTRAP=${RUSTC_BOOTSTRAP-}" "$@"
 [ -z "${CARGO_IS_RED-}" ]

@@ -179,7 +179,8 @@ fn a_waiting_parent_has_the_number_of_a_copy() {
     all.comes_to(FIRST);
     all.ends();
     let begins = all.here();
-    all.asks_for_the_number(VFORK_ALONE[1] as u32, child, 2, [GIVES, CHILDS]);
+    let flags = VFORK_ALONE[1] as u32 | CLEARS | TELLS_CHILD;
+    all.asks_for_the_number(flags, child, 2, [GIVES, CHILDS]);
     all.comes_to(SECOND);
     all.finds_at(WORD, 2);
     all.finds_at(CHILDS.into(), 0);
@@ -188,6 +189,121 @@ fn a_waiting_parent_has_the_number_of_a_copy() {
     alone("vfork::a_waiting_parent_has_the_number_of_a_copy", || {
         both_are_at(all, begins, &[FIRST], &[(FIRST, &[SECOND]), (SECOND, &[])])
     })
+}
+/// There is only one memory, so both places are in it. The child finds both numbers at its first look, and so does its parent at its own,
+/// whether it has waited or not (`lent numbers`).
+#[test]
+fn both_find_the_numbers_in_one_memory() {
+    alone("vfork::both_find_the_numbers_in_one_memory", || {
+        both_find_the_numbers(VM_ALONE, &[FIRST, SECOND])
+    })
+}
+/// Two that run in one memory meet at a number there: one sleeps until the other wakes it, and then the other way round. It's the same with
+/// `FUTEX_PRIVATE_FLAG` (`lent wakes`).
+#[test]
+fn two_in_one_memory_wake_each_other() {
+    alone("vfork::two_in_one_memory_wake_each_other", || {
+        wake_each_other(FUTEX_PRIVATELY)
+    })
+}
+#[test]
+fn two_in_one_memory_wake_each_other_without_the_flag() {
+    alone(
+        "vfork::two_in_one_memory_wake_each_other_without_the_flag",
+        || wake_each_other(0),
+    )
+}
+const FUTEX_PRIVATELY: u32 = 128;
+fn wake_each_other(flag: u32) {
+    const FUTEX: u64 = 202;
+    const WAKE: u32 = 1;
+    let sleeps = [FUTEX, WORD, with_a_fourth(flag, 0)];
+    let wakes = [FUTEX, with_a_third(GIVES, 1), with_a_fourth(WAKE | flag, 0)];
+    let woken = |n| carrick_linux_abi::FutexFound(n).into();
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(sleeps, woken(0));
+    all.comes_to(FIRST);
+    all.asks(wakes, woken(1));
+    all.ends();
+    let begins = all.here();
+    all.lends(VM_ALONE, child, 2);
+    all.comes_to(SECOND);
+    all.asks(wakes, woken(1));
+    all.asks(sleeps, woken(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    // Whoever is at no place sleeps at the number.
+    both_are_at(all, begins, &[SECOND], &[(SECOND, &[FIRST]), (FIRST, &[])])
+}
+#[test]
+fn both_find_the_numbers_of_a_vfork() {
+    alone("vfork::both_find_the_numbers_of_a_vfork", || {
+        both_find_the_numbers(LIKE_POSIX_SPAWN, &[FIRST])
+    })
+}
+/// The child's number becomes 0 as it ends, in the memory of both. A parent that has waited finds that at its first look (`lent zero`).
+#[test]
+fn a_waiting_parent_finds_the_zero() {
+    alone("vfork::a_waiting_parent_finds_the_zero", || {
+        finds_the_zero(LIKE_POSIX_SPAWN, false)
+    })
+}
+/// One that has gone on sleeps at the number, and is woken.
+#[test]
+fn a_parent_is_woken_at_the_number() {
+    alone("vfork::a_parent_is_woken_at_the_number", || {
+        finds_the_zero(VM_ALONE, true)
+    })
+}
+fn finds_the_zero([_, flags, _]: [u64; 3], sleeps_there: bool) {
+    const FUTEX: u64 = 202;
+    /// Beside the parent's word.
+    const CHILDS: u32 = GIVES + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.finds_at(CHILDS.into(), 2);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    let flags = flags as u32 | TELLS_CHILD | CLEARS;
+    all.asks_for_the_number(flags, child, 2, [GIVES, CHILDS]);
+    if sleeps_there {
+        // The child has written its number before it's held.
+        all.comes_to(THIRD);
+        let woken = carrick_linux_abi::FutexFound(0).into();
+        all.asks([FUTEX, with_a_third(CHILDS, 2), 0], woken)
+    }
+    all.finds_at(CHILDS.into(), 0);
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    if sleeps_there {
+        let then: [(u64, &[u64]); 3] = [(THIRD, &[FIRST]), (FIRST, &[SECOND]), (SECOND, &[])];
+        both_are_at(all, begins, &[FIRST, THIRD], &then)
+    } else {
+        both_are_at(all, begins, &[FIRST], &[(FIRST, &[SECOND]), (SECOND, &[])])
+    }
+}
+/// These are somewhere while the child is held.
+fn both_find_the_numbers([_, flags, _]: [u64; 3], meanwhile: &[u64]) {
+    /// Beside the parent's word.
+    const CHILDS: u32 = GIVES + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.finds_at(WORD, 2);
+    all.finds_at(CHILDS.into(), 2);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.asks_for_the_number(flags as u32 | TELLS_CHILD, child, 2, [GIVES, CHILDS]);
+    all.finds_at(WORD, 2);
+    all.comes_to(SECOND);
+    all.finds_at(CHILDS.into(), 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let then: [(u64, &[u64]); 2] = [(FIRST, &[SECOND]), (SECOND, &[])];
+    both_are_at(all, begins, meanwhile, &then)
 }
 /// Who is where once everybody has done what they can. Then one after the other goes on alone, and these are somewhere after that.
 fn both_are_at(all: Family, begins: Begin, first: &[u64], then: &[(u64, &[u64])]) {
@@ -398,14 +514,33 @@ fn two_go_on_in_one_memory() {
 /// A process forks in its parent's memory and wants its child's number there: `CLONE_PARENT_SETTID`. It's killed while it stands at that
 /// word. Its parent goes on, and finds the number, and there is a child. Real Linux has never left a number without one: 1,455 numbers
 /// after 3,300 kills in the middle of a `clone`, each of somebody who was there (6.12, x86-64).
+///
+/// It's the same if the child is in that memory too, and if it's to wait for the child: nobody waits for that one any more, and it runs.
 #[test]
 fn a_number_is_of_somebody_who_is_there() {
+    alone("vfork::a_number_is_of_somebody_who_is_there", || {
+        is_there_after_a_kill(SIGCHLD as u32 | CLEARS | TELLS_CHILD)
+    })
+}
+#[test]
+fn a_number_is_of_somebody_in_this_memory() {
+    alone("vfork::a_number_is_of_somebody_in_this_memory", || {
+        is_there_after_a_kill(VM_ALONE[1] as u32)
+    })
+}
+#[test]
+fn a_child_begins_though_its_lender_is_killed() {
+    alone("vfork::a_child_begins_though_its_lender_is_killed", || {
+        is_there_after_a_kill(LIKE_POSIX_SPAWN[1] as u32)
+    })
+}
+fn is_there_after_a_kill(flags: u32) {
     let mut all = Family::new();
     let child = all.here();
     all.comes_to(FOURTH);
     all.ends();
     let borrower = all.here();
-    all.forks_like_glibc(child, 4, [GIVES, 0]);
+    all.asks_for_the_number(flags, child, 4, [GIVES, 0]);
     all.ends();
     let killer = all.here();
     all.comes_to(SECOND);
@@ -421,29 +556,27 @@ fn a_number_is_of_somebody_who_is_there() {
     all.waits_for_a_good_one(4);
     all.waits_for_nobody();
     all.ends();
-    alone("vfork::a_number_is_of_somebody_who_is_there", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        let places = [SECOND, THIRD, FOURTH, WORD];
-        places.into_iter().for_each(|at| host.hold(at));
-        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, WORD);
-        host.let_go(WORD);
-        slow.serve(&mut host, |_, _| ());
-        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        held.sort();
-        assert_eq!(
-            held,
-            [THIRD, FOURTH],
-            "its parent finds a number, and nobody has it"
-        );
-        host.let_go(FOURTH);
-        host.let_go(THIRD);
-        slow.serve_until(&mut host, 1, EXITED);
-        stop(host)
-    })
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    let places = [SECOND, THIRD, FOURTH, WORD];
+    places.into_iter().for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    host.let_go(SECOND);
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, WORD);
+    host.let_go(WORD);
+    slow.serve(&mut host, |_, _| ());
+    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [THIRD, FOURTH],
+        "its parent finds a number, and nobody has it"
+    );
+    host.let_go(FOURTH);
+    host.let_go(THIRD);
+    slow.serve_until(&mut host, 1, EXITED);
+    stop(host)
 }
 /// The host kills a container whose three processes are in one memory: two of them sleep, and the last one computes for ever. Nothing is
 /// left: the machine looks.
