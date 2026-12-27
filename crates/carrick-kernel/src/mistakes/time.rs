@@ -6,6 +6,10 @@ carrick_wire::mistakes! {
     WallIsForgotten => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
         "carrick-ladder the_wall_clock_is_the_hosts" says "the host's wall clock says"];
+    /// A clock that goes on in steps shows its next one. A program looks at a fine clock behind it, and that says it's earlier.
+    ACoarseClockIsAhead => [
+        "carrick-ladder a_coarse_clock_stands_still_between_two_steps" says "a tick behind a step: how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "clocks: not as on Linux"];
     /// The kernel takes the counter for twice as fast as it is. All its clocks still agree.
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",

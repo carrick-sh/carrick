@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, signal, sockets, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, sleep, sockets, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -139,8 +139,10 @@ where
         | Call::Mincore => to_memory(cx, me, call, passed),
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
-        Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
-        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
+        Call::Tkill => passed.to(|args| signal::tkill(&mut cx.at, &me.process.family.member, args)),
+        Call::Tgkill => {
+            passed.to(|args| signal::tgkill(&mut cx.at, &me.process.family.member, args))
+        }
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
         Call::RtSigreturn => Err(signal::rt_sigreturn(cx, me)),
@@ -175,6 +177,9 @@ where
         Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
         Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
         Call::Time => passed.to(|args| clock::time(cx, me, args)),
+        Call::Nanosleep => passed.to(|args| sleep::nanosleep(cx, me, args)),
+        Call::ClockNanosleep => passed.to(|args| sleep::clock_nanosleep(cx, me, args)),
+        Call::RestartSyscall => answer(sleep::restart_syscall()),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),

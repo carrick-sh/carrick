@@ -39,10 +39,6 @@ carrick_wire::mistakes! {
     ItBeganWithTheHost => [
         "carrick-machine a_counter_begins_with_its_machine" says "it began earlier",
         "carrick-ladder a_machines_clock_begins_with_it" says "it began earlier"];
-    /// The machine begins at 0, and its wall clock is as late as the host has been running before.
-    TheWallGoesByTheHosts => [
-        "carrick-machine the_wall_clock_of_a_counter" says "the wall clock said",
-        "carrick-ladder the_wall_clock_is_the_hosts" says "the host's wall clock says"];
     /// This process may write into an image, and then all containers of that image see it.
     AnImageTakesWrites => ["carrick-machine an_image_takes_no_write" says "somebody wrote into it"];
     /// A soft CPU finds only what lies in the first image.

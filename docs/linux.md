@@ -238,13 +238,19 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
-- **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none.
+- **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
 - **`gettimeofday`:** All of it. For the time zone it says 0 minutes west and no summer time. On Linux that is a setting of the machine, and usually the same.
 
 - **`time`, only on x86-64:** All of it.
+
+- **`nanosleep`:** All of it.
+
+- **`clock_nanosleep`:** By the wall clock, the monotonic one, the one since the machine began, and by atomic time. By the raw clock, a coarse one or the one for a thread's work it's EOPNOTSUPP, as on Linux. By the clock of a process's work, or of another thread's, it's ENOSYS. The two alarm clocks are EPERM. Linux says so to whoever hasn't got `CAP_WAKE_ALARM`, as in Docker, if the machine has a clock that can wake it.
+
+- **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
 - **`execve`:** It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
@@ -318,12 +324,14 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
+| `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
 - A `poll` that is ended writes its list back all the same, and it says that nothing was found.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
-- A signal without a handler that does nothing ends no wait.
+- A signal without a handler that does nothing ends no wait. A sleep doesn't begin anew then.
+- A sleep that was to last for so long says how much of it is left. One until a time says nothing.
 - `fork`, `vfork` and `clone` never answer EINTR. If a signal has come to a whole group meanwhile, its handler runs first, and then the call is made once more. A parent that sleeps in `vfork` hears only what ends it.
 - Every other call goes on until it's done, however long it takes, and only a signal that ends the process cuts it short. The handler runs behind it.
 
@@ -608,17 +616,13 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It is if the host's own are, and by as much: about 75 ticks, or 30 ns, on some virtual machines. A program that reads the counter itself (`rdtsc`) on two CPUs can then see it go back, as it can on that host without carrick. With `clock_gettime` nobody has seen that ([#5028](https://github.com/carrick-sh/carrick/issues/5028)).
   *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
 
-- **The wall clock is as right as it was at the start.**
-  It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices.
-  *Why:* Reading the time stays inside of the machine, and the host's clock can't make it go back. A page that corrects it is planned.
-
-- **Coarse clocks are as fine as the others.**
-  `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step.
-  *Why:* Nothing here ticks every 4 ms.
+- **The wall clock follows the host's, once a second.**
+  If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second. So it doesn't go back, and no program sees an earlier time than before. If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. If it jumps back while a program sleeps until a wall-clock time, the sleeper looks at the clock again when its timer ends and sleeps on until the new time. If it jumps ahead, a sleeper is not woken early: it still waits for its original tick. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.
+  *Why:* On Linux a program such as `ntpd` corrects the clock, and says how: adjtimex(2). Here nobody in the machine can do that. How often it's looked at, the tenth, the 1 ms and the 100 ms are our own choice.
 
 - **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's.**
   On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead.
-  *Why:* Nobody here can correct a clock. A Linux where nobody has says the same.
+  *Why:* No program can correct a clock here, and the host's corrections are only for the wall clock. A Linux where nobody has corrected one says the same.
 
 - **A robust list at one of the last 4,095 addresses.**
   `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own.
@@ -900,7 +904,7 @@ Nobody has chosen these for good. Don't rely on them.
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
 
-- **Time.** A program can ask what time it is, but not how long it has worked, and it can't
-  sleep.
+- **Time.** A program can ask what time it is and sleep, but it can't ask how long it has worked. There
+  are no timers that send a signal.
 
 - **The network, and terminals.**

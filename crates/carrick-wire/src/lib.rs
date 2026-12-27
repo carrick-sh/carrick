@@ -23,6 +23,7 @@ mod slot;
 mod stop;
 mod stumble;
 mod ticks;
+mod wall;
 pub mod x86;
 
 pub use boot::*;
@@ -38,3 +39,4 @@ pub use slot::*;
 pub use stop::*;
 pub use stumble::*;
 pub use ticks::*;
+pub use wall::*;

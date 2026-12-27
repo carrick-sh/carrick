@@ -59,7 +59,7 @@ pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
     x86_64,
 };
-pub use clock::{ClockId, Seconds, TimeVal, TimeZone};
+pub use clock::{ClockId, Seconds, SleepTime, TimeVal, TimeZone};
 pub use errno::{Errno, Refusal, or};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,

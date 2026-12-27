@@ -268,6 +268,31 @@ pub(crate) enum Stays {
     /// It's a thread, and not its process's first: EINVAL.
     IsAThread,
 }
+/// Which process and which thread a number names, in the hold of the family's lock that has found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Who {
+    pub(crate) process: Pid,
+    pub(crate) thread: Tid,
+}
+impl Who {
+    /// Whether this is its process's first thread, which has the process's own number.
+    fn is_first(self) -> bool {
+        self.thread == Tid::first_of(self.process)
+    }
+}
+/// What [`Member::finds`] brings back: the process's [`About`], and whether the number named this process or another one, decided in
+/// the same hold of the family's lock.
+pub(crate) enum FoundAbout<S: Sys> {
+    Mine(Ref<About<S>>),
+    Another(Ref<About<S>>),
+}
+impl<S: Sys> FoundAbout<S> {
+    pub(crate) fn about(self) -> Ref<About<S>> {
+        match self {
+            FoundAbout::Mine(about) | FoundAbout::Another(about) => about,
+        }
+    }
+}
 /// One of those whom a call means, in the hold of the family's lock that has found it.
 pub(crate) enum Found<'a, S: Sys> {
     /// It can't leave in this hold.
@@ -348,15 +373,32 @@ impl<S: Sys> Known<S> {
         self.one_more(belongs);
         belongs
     }
-    /// The process that a thread belongs to, dead or alive. `None` if no thread has this number. Every call that takes the number of a
-    /// process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
-    fn process_of(&self, thread: Tid) -> Option<Pid> {
-        let number = Pid::new(thread.get())?;
-        match self.people.get(&number)?.person {
-            Person::Thread { .. } if wrong!(NobodyHasASecondThread) => None,
-            Person::Thread { of, .. } => Some(of),
-            Person::Lives { .. } | Person::Left { .. } => Some(number),
-            Person::Comes | Person::OnlyAName(_) => None,
+    /// Which process and which thread this number names, dead or alive. `None` if no thread has this number. Every call that takes the
+    /// number of a process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
+    fn find(&self, number: Tid) -> Option<Who> {
+        let pid = Pid::new(number.get())?;
+        let process = match self.people.get(&pid)?.person {
+            Person::Thread { .. } if wrong!(NobodyHasASecondThread) => return None,
+            Person::Thread { of, .. } => of,
+            Person::Lives { .. } | Person::Left { .. } => pid,
+            Person::Comes | Person::OnlyAName(_) => return None,
+        };
+        Some(Who {
+            process,
+            thread: number,
+        })
+    }
+    /// One process as a signal call sees it, in the hold of the family's lock.
+    fn found_one(&self, process: Pid) -> Option<Found<'_, S>> {
+        match &self.people.get(&process)?.person {
+            Person::Lives { member, runs, .. } => Some(Found::Lives {
+                member,
+                runs: runs.as_ref(),
+            }),
+            Person::Left { .. } if !wrong!(WhoeverIsOverIsNobody) => Some(Found::Over),
+            Person::Left { .. } | Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => {
+                None
+            }
         }
     }
     fn living(&self, who: Pid) -> Option<&Ref<Member<S>>> {
@@ -1093,23 +1135,47 @@ impl<S: Sys> Member<S> {
             }
         }
     }
-    /// What there is to know about whoever has this number, dead or alive. `who` is `None` for this process. `None` comes back if nobody
-    /// is called so.
+    /// What there is to know about whoever has this number, dead or alive, and whether it is this process. `who` is `None` for this
+    /// process. `None` comes back if nobody is called so.
     ///
-    /// Somebody may wait for it before the caller has looked. Then that was still true when it asked, as on Linux.
-    pub(crate) fn finds(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> Option<Ref<About<S>>> {
+    /// Both answers come from one hold of the family's lock, so a thread that leaves in between can't turn its own process into another
+    /// one for `get_robust_list`, nor let a reused number pass another process for this one. Somebody may wait for it before the caller
+    /// has looked. Then that was still true when it asked, as on Linux.
+    pub(crate) fn finds(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> Option<FoundAbout<S>> {
         let who = match who {
             Some(who) if !wrong!(EverybodyIsTheCaller) => who,
-            _ => return Some(self.about.clone()),
+            _ => return Some(FoundAbout::Mine(self.about.clone())),
         };
+        #[cfg(carrick_planted)]
+        if wrong!(AboutIsCheckedTwice) {
+            let about = (self.family.known).with(at, |known, _| {
+                let found = known.find(who)?;
+                known.people.get(&found.process)?.person.about().cloned()
+            })?;
+            let is_mine = (self.family.known).with(at, |known, _| {
+                known
+                    .find(who)
+                    .is_some_and(|found| found.process == self.pid)
+            });
+            return Some(if is_mine && !wrong!(ItsNumberIsAnother) {
+                FoundAbout::Mine(about)
+            } else {
+                FoundAbout::Another(about)
+            });
+        }
         (self.family.known).with(at, |known, _| {
-            let process = known.process_of(who)?;
-            known.people.get(&process)?.person.about().cloned()
+            let found = known.find(who)?;
+            let about = known.people.get(&found.process)?.person.about()?.clone();
+            if found.process == self.pid && !wrong!(ItsNumberIsAnother) {
+                Some(FoundAbout::Mine(about))
+            } else {
+                Some(FoundAbout::Another(about))
+            }
         })
     }
-    /// The process that this thread belongs to, dead or alive. `None` if nobody is called so.
-    pub(crate) fn process_of(&self, at: &mut At<'_, Top>, thread: Tid) -> Option<Pid> {
-        (self.family.known).with(at, |known, _| known.process_of(thread))
+    /// Which process and which thread this number names, dead or alive. `None` if nobody is called so.
+    pub(crate) fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
+        (self.family.known).with(at, |known, _| known.find(who))
     }
     fn group_now(&self, known: &Known<S>) -> Group {
         must(known.belongs(self.pid), ASKS).group
@@ -1118,8 +1184,11 @@ impl<S: Sys> Member<S> {
     /// `None` comes back if nobody is called so.
     pub(crate) fn belongs(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> Option<Belongs> {
         (self.family.known).with(at, |known, _| {
-            let who = who.map_or(Some(self.pid), |who| known.process_of(who));
-            known.belongs(who?)
+            let who = match who {
+                Some(who) => known.find(who)?.process,
+                None => self.pid,
+            };
+            known.belongs(who)
         })
     }
     /// setpgid(2). A process moves itself or a child, also one that has ended. Both are in one session, and so is the group. That is
@@ -1133,12 +1202,16 @@ impl<S: Sys> Member<S> {
     /// that it is another program, and then the group. The number of a thread that isn't its process's first is EINVAL, whoever has it.
     pub(crate) fn moves(&self, at: &mut At<'_, Top>, to: ToGroup) -> Result<(), Stays> {
         self.family.known.with(at, |known, at| {
-            let process_of = |thread| {
-                let process = known.process_of(thread).ok_or(Stays::NotMine)?;
-                let is_first = Tid::first_of(process) == thread;
-                is_first.then_some(process).ok_or(Stays::IsAThread)
+            let who = match to.who {
+                None => self.pid,
+                Some(thread) => {
+                    let found = known.find(thread).ok_or(Stays::NotMine)?;
+                    if !found.is_first() && !wrong!(AThreadsNumberIsAProcess) {
+                        return Err(Stays::IsAThread);
+                    }
+                    found.process
+                }
             };
-            let who = to.who.map_or(Ok(self.pid), process_of)?;
             let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.one(who, Sees::All).copied();
             let child = self.children.with(at, child);
             let parent = if who == self.pid {
@@ -1213,6 +1286,44 @@ impl<S: Sys> Member<S> {
             Ok(own.session)
         })
     }
+    /// The one thread with this number, if it belongs to `process` (when given). Found and acted on in one hold of the family's lock, so
+    /// the thread can't leave or its process's number can't go to another in between.
+    ///
+    /// Says whether that thread was there. If not, it's ESRCH.
+    pub(crate) fn reaches(
+        &self,
+        at: &mut At<'_, Top>,
+        process: Option<Tid>,
+        thread: Tid,
+        act: impl FnOnce(&mut At<'_, FamilyL>, Who, Found<'_, S>),
+    ) -> bool {
+        let matches = |who: Who| process.is_none_or(|first| Tid::first_of(who.process) == first);
+        #[cfg(carrick_planted)]
+        if wrong!(TkillLooksTwice) {
+            let Some(who) = (self.family.known).with(at, |known, _| {
+                known.find(thread).filter(|who| matches(*who))
+            }) else {
+                return false;
+            };
+            return (self.family.known).with(at, |known, at| {
+                let Some(found) = known.found_one(who.process) else {
+                    return false;
+                };
+                act(at, who, found);
+                true
+            });
+        }
+        (self.family.known).with(at, |known, at| {
+            let Some(who) = known.find(thread).filter(|who| matches(*who)) else {
+                return false;
+            };
+            let Some(found) = known.found_one(who.process) else {
+                return false;
+            };
+            act(at, who, found);
+            true
+        })
+    }
     /// Everybody whom this process means by `whom`, as kill(2) has it. All of them are found in one hold of the family's lock, and
     /// `each` is called in that hold. So a process that forks meanwhile does so before it or after it: its child is among them,
     /// or its [`commit`](Member::commit) finds what `each` has left with the parent. Whoever is still to come isn't there yet.
@@ -1240,7 +1351,9 @@ impl<S: Sys> Member<S> {
             let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
                 // Any of its threads stands for it.
                 Means::One(one) => {
-                    let one = known.process_of(Tid::first_of(one)).unwrap_or(one);
+                    let one = known
+                        .find(Tid::first_of(one))
+                        .map_or(one, |who| who.process);
                     (one, one, None)
                 }
                 Means::Group(group) => (Pid::FIRST, highest, Some(group)),

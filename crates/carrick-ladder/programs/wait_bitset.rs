@@ -74,7 +74,11 @@ fn check(words: &[u8], wait_op: u64, wake_op: u64) {
 
 fn main(_: Start) {
     check(b"WAIT_BITSET", WAIT_BITSET, WAKE);
-    check(b"WAIT_BITSET | PRIVATE", WAIT_BITSET | PRIVATE, WAKE | PRIVATE);
+    check(
+        b"WAIT_BITSET | PRIVATE",
+        WAIT_BITSET | PRIVATE,
+        WAKE | PRIVATE,
+    );
     check(
         b"WAIT_BITSET | CLOCK_REALTIME",
         WAIT_BITSET | CLOCK_REALTIME,

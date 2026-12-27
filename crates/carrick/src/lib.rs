@@ -31,6 +31,7 @@
 
 mod api;
 mod backend;
+mod clock;
 mod images;
 mod input;
 mod jobs;

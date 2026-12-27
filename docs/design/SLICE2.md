@@ -1175,15 +1175,14 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 
 All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. If the container is ending, `CpuL` is the fourth, because the parent is killed right there (`Census::tell`).
 
-**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `FrontL` 70, `TablesL` 80, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
+**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
 
 | Held | Taken under it | By whom | For what |
 |---|---|---|---|
 | `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
 | `PositionL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever lists a folder (slice 3) | it copies up to 256 names to its program, and nobody else moves the folder's place meanwhile |
 | `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
-| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages and their entries. A fork and an unmapping also take memory for their lists |
-| `FrontL` | `TablesL` | every change of a page | the page and its entry change in one hold. With #4710 (2.2) `FrontL` goes, and `LayoutL` alone guards the pages |
+| `LayoutL` | `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | memory for the lists. The pages and their entries need no lock of their own: they belong to the list, the pages since #4710 and the page tables since #5146 |
 | `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 
 **Five orders that would be wrong, and what is done instead:**

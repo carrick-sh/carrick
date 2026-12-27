@@ -3,9 +3,10 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
-    about::{About, Stays},
+    about::Stays,
     args::not_copied,
     arguments,
+    family::FoundAbout,
     linux::{Early, LinuxThread},
     process, signal,
     write::split,
@@ -16,7 +17,7 @@ use carrick_linux_abi::{
     ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
     UtsText, Utsname, Word,
 };
-use carrick_mem::{AccessError, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_wire::{Racy, must, wrong};
 use core::ffi::CStr;
 
@@ -158,14 +159,14 @@ arguments! {
 /// place for the old one is bad, it's EFAULT, and the new one holds all the same.
 ///
 /// Every program in the container may ask about every other one, and set its limits: they have the same user. That goes for one that
-/// has ended too, until its parent has waited for it. [`About::limits`] has which limits aren't written.
+/// has ended too, until its parent has waited for it. [`About::limits`](crate::about::About::limits) has which limits aren't written.
 pub(crate) fn prlimit64<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    let its = about(cx, me, args.who.read()?)?;
+    let its = about(cx, me, args.who.read()?)?.about();
     let what = args.what.read()?;
     let old = match new {
         Some(new) => its.limits(&mut cx.at, what, new)?,
@@ -177,11 +178,11 @@ pub(crate) fn prlimit64<S: Sys>(
     Ok(())
 }
 /// Of whoever has this number, dead or alive, or of the caller. ESRCH if nobody is called so.
-pub(crate) fn about<S: Sys>(
+fn about<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     who: Option<Tid>,
-) -> Result<Ref<About<S>>, Errno> {
+) -> Result<FoundAbout<S>, Errno> {
     let its = me.process.family.member.finds(&mut cx.at, who);
     its.ok_or(Errno::ESRCH)
 }

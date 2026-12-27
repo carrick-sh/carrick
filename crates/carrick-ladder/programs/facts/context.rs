@@ -11,7 +11,8 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("context"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            may_never_end: Some("it waits in `read` or `nanosleep` for a signal from a child"),
             ..Facts::of(Case {
                 name: "context-calls",
                 args: &["calls"],

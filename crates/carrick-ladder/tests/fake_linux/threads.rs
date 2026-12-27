@@ -3,7 +3,10 @@
 use super::*;
 
 const EXIT: u64 = 60;
+const GETPGID: u64 = 121;
+const GETSID: u64 = 124;
 const GETTID: u64 = 186;
+const TKILL: u64 = 200;
 const FUTEX: u64 = 202;
 const SET_TID_ADDRESS: u64 = 218;
 const TGKILL: u64 = 234;
@@ -15,6 +18,11 @@ const WAIT: u32 = 0;
 const WAKE: u32 = 1;
 const PRIVATELY: u32 = 128;
 const THIRD: u64 = SECOND + 8;
+const FOURTH: u64 = THIRD + 8;
+const FIFTH: u64 = FOURTH + 8;
+const SIXTH: u64 = FIFTH + 8;
+const SEVENTH: u64 = SIXTH + 8;
+const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
 const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
@@ -588,4 +596,172 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
         );
         stop(host)
     })
+}
+/// A second thread's number names its process for `kill`, `tkill`, `tgkill` (with the right process), `getpgid`, `getsid`,
+/// `prlimit64`, `get_robust_list` (including non-dumpable self vs another process), and `sched_getaffinity`. For `setpgid` it is
+/// `EINVAL` (even when the process is not a session leader), and for `wait4` and `waitid` it is `ECHILD`. Once that thread leaves,
+/// every one of those calls says `ESRCH` even while its process lives on.
+#[test]
+fn a_threads_number_names_its_process() {
+    const CPUS: u32 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const P_PID: u32 = 1;
+    const WNOHANG: u32 = 1;
+    const WEXITED: u32 = 4;
+    const ROBUST: u64 = 0x5678;
+    const AFFINITY_LEN: u64 = 8;
+    // Separate from `NUMBER = GIVES`, so the child's thread-exit word never collides with `GIVES`.
+    let out = GIVES + 0x80;
+    let prlimit =
+        |who: u32, new: u32| [PRLIMIT64, with_a_third(who, new), with_a_fourth(CORE, out)];
+    let robust_list = |who: u32| [GET_ROBUST_LIST, with_a_third(who, out + 8), out.into()];
+    let affinity = |who: u32| [SCHED_GETAFFINITY, with_a_third(who, out), AFFINITY_LEN];
+    let pid_ans = |n: u32| Answer::from(Pid::new(n).expect("a pid"));
+    let bytes_ans = Answer::from(ByteCount::capped(AFFINITY_LEN as usize));
+    let mut all = Family::new();
+    // Child's second thread (`tid = 3` of child process `pid = 2`).
+    let second = all.here();
+    all.comes_to(FIRST);
+    // On Linux each thread has its own robust list (per-thread storage comes in L10 / 4.6); set the same list here too.
+    all.does([SET_ROBUST_LIST, ROBUST, 24]);
+    all.asks([SETPGID, 3, 0], Errno::EINVAL.into());
+    all.does([SETPGID, 0, 0]);
+    all.asks([GETPGID, 3, 0], pid_ans(2));
+    all.asks([GETPGID, 0, 0], pid_ans(2));
+    all.asks([GETSID, 3, 0], pid_ans(1));
+    all.comes_to(FOURTH);
+    // Child is non-dumpable now; own threads still read its robust list by either thread's number.
+    for who in [2, 3] {
+        all.does(robust_list(who));
+        all.finds_at(out.into(), ROBUST);
+        all.finds_at((out + 8).into(), 24);
+    }
+    all.comes_to(SEVENTH);
+    all.leaves();
+
+    // Child's first thread (`pid = 2`, `tid = 2`).
+    let child = all.here();
+    all.puts(&[3, 9]);
+    all.does(prlimit(0, TAKES));
+    all.does([SET_ROBUST_LIST, ROBUST, 24]);
+    all.adds(second, 3, NUMBER);
+    // While `tid = 3` is held at `FIRST`, child is still in pgid 1 (not a session leader).
+    all.asks([SETPGID, 3, 0], Errno::EINVAL.into());
+    all.asks([SETPGID, 0, 3], Errno::EPERM.into());
+    all.asks([GETPGID, 3, 0], pid_ans(1));
+    all.asks([GETSID, 3, 0], pid_ans(1));
+    all.comes_to(THIRD);
+    // Make child non-dumpable, then check own sibling's robust list.
+    all.does([PRCTL, PR_SET_DUMPABLE, 0]);
+    all.does(robust_list(3));
+    all.finds_at(out.into(), ROBUST);
+    all.finds_at((out + 8).into(), 24);
+    all.comes_to(SIXTH);
+    all.finds_at(NUMBER.into(), 0);
+    all.ends();
+
+    // Parent (`pid = 1`).
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    // Child's `tid = 3` is alive, in pgid 2, dumpable = 1.
+    all.asks([GETPGID, 3, 0], pid_ans(2));
+    all.asks([GETSID, 3, 0], pid_ans(1));
+    all.asks([SETPGID, 3, 0], Errno::EINVAL.into());
+    all.asks([WAIT4, with_a_third(3, WNOHANG), 0], Errno::ECHILD.into());
+    all.asks(
+        [
+            WAITID,
+            with_a_third(P_PID, 0),
+            with_a_fourth(3, WEXITED | WNOHANG),
+        ],
+        Errno::ECHILD.into(),
+    );
+    all.puts(&[4, 8]);
+    all.does(prlimit(3, TAKES));
+    all.finds_at(out.into(), 3);
+    all.finds_at((out + 8).into(), 9);
+    all.does(prlimit(2, 0));
+    all.finds_at(out.into(), 4);
+    all.finds_at((out + 8).into(), 8);
+    all.does(robust_list(3));
+    all.finds_at(out.into(), ROBUST);
+    all.finds_at((out + 8).into(), 24);
+    all.asks(affinity(3), bytes_ans);
+    all.finds_at(out.into(), (1 << CPUS) - 1);
+    all.does([KILL, 3, 0]);
+    all.does([TKILL, 3, 0]);
+    all.asks([TKILL, 3, 65], Errno::EINVAL.into());
+    all.does([TGKILL, with_a_third(2, 0), 3]);
+    all.asks([TGKILL, with_a_third(2, 65), 3], Errno::EINVAL.into());
+    all.asks([TGKILL, with_a_third(3, 0), 3], Errno::ESRCH.into());
+    all.asks([TGKILL, with_a_third(3, 65), 3], Errno::ESRCH.into());
+    all.asks([TGKILL, with_a_third(3, 0), 2], Errno::ESRCH.into());
+    all.asks([TGKILL, with_a_third(1, 0), 3], Errno::ESRCH.into());
+    all.comes_to(FIFTH);
+    // Child is now non-dumpable; parent hears EPERM for child's second thread.
+    all.asks(robust_list(3), Errno::EPERM.into());
+    all.comes_to(EIGHTH);
+    // Child's `tid = 3` has exited while process 2 still lives; every call says ESRCH.
+    for call in [
+        [GETPGID, 3, 0],
+        [GETSID, 3, 0],
+        [SETPGID, 3, 0],
+        prlimit(3, 0),
+        robust_list(3),
+        affinity(3),
+        [KILL, 3, 0],
+        [TKILL, 3, 0],
+        [TKILL, 3, 65],
+        [TGKILL, with_a_third(2, 0), 3],
+    ] {
+        all.asks(call, Errno::ESRCH.into());
+    }
+    all.waits_for_a_good_one(2);
+    all.ends();
+
+    alone("threads::a_threads_number_names_its_process", || {
+        let order = [FIRST, SECOND, THIRD, FOURTH, FIFTH, SEVENTH, EIGHTH, SIXTH];
+        let mut one = OneByOne::on(linux_with(CPUS));
+        let (end, gaps) = one.goes_through(&all, begins, &order);
+        assert_eq!(end, EXITED, "what a second thread's number names");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// `kill`, `tkill`, and `tgkill` with a child's second thread's number each end that process with the signal (`SLICE4.md` 4.8).
+#[test]
+fn a_signal_to_a_second_thread_ends_its_process() {
+    alone(
+        "threads::a_signal_to_a_second_thread_ends_its_process",
+        || {
+            let calls = [
+                ("kill", [KILL, 3, SIGTERM]),
+                ("tkill", [TKILL, 3, SIGTERM]),
+                ("tgkill", [TGKILL, with_a_third(2, SIGTERM as u32), 3]),
+            ];
+            let mut one = OneByOne::on(linux_with(2));
+            for (name, send_sig) in calls {
+                let mut all = Family::new();
+                let second = all.here();
+                all.does(futex(WORD, WAIT, 0));
+                all.leaves();
+                let child = all.here();
+                all.0.push(Step::Store(WORD.into(), 0));
+                all.adds(second, 3, NUMBER);
+                all.joins(3, NUMBER);
+                all.ends();
+                let begins = all.here();
+                all.forks(child, 2);
+                all.comes_to(FIRST);
+                all.does(send_sig);
+                all.waits_for_one_that(2, SIGTERM);
+                all.ends();
+                let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+                assert_eq!(end, EXITED, "{name} to a second thread ends its process");
+                assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten ({name})");
+            }
+            stop(one.host);
+        },
+    )
 }
