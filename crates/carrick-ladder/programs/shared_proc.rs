@@ -46,3 +46,39 @@ pub fn sleeps_in(process: u64, thread: u64) -> Result<Option<u64>, i64> {
     let digits = digits.map(|digit| u64::from(digit - b'0'));
     Ok(digits.fold(None, |number, digit| Some(number.unwrap_or(0) * 10 + digit)))
 }
+
+/// What a thread does just now, as a letter: proc_pid_stat(5). `T` is one that has stopped. Whoever has gone is an error.
+///
+/// [`sleeps_in`] makes its path itself, so that no line of the programs that have it already moves.
+pub fn state_of(process: u64, thread: u64) -> Result<u8, i64> {
+    let mut path = [0u8; 64];
+    let mut from = path.len() - 1;
+    let mut before = |words: &[u8]| {
+        from -= words.len();
+        path[from..][..words.len()].copy_from_slice(words);
+        from
+    };
+    before(b"/stat");
+    for (number, words) in [(thread, &b"/task/"[..]), (process, b"/proc/")] {
+        let mut rest = number;
+        while rest != 0 {
+            before(&[b'0' + (rest % 10) as u8]);
+            rest /= 10;
+        }
+        before(words);
+    }
+    let file = call(OPENAT, [0, path[from..].as_ptr() as u64, 0]);
+    if file < 0 {
+        return Err(file);
+    }
+    let mut line = [0u8; 128];
+    let args = [file as u64, line.as_mut_ptr() as u64, line.len() as u64];
+    let len = call(READ, args);
+    call(CLOSE, [file as u64]);
+    if len < 0 {
+        return Err(len);
+    }
+    // The name before it may have anything in it, but it ends with the last bracket.
+    let name = line.iter().rposition(|byte| *byte == b')');
+    Ok(name.and_then(|at| line.get(at + 2)).copied().unwrap_or(0))
+}

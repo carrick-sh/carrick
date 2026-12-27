@@ -345,7 +345,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | `words` | `futex`, `futex_pages`, `futex_requeue`, `futex_times`, `futex_ends` | 4.5 |
 | `robust` | `robust_ends`, `robust_list`, `set_tid_address` | 4.6 |
 | `replaced` | `execve_threads` | 4.9 |
-| `lent` | `vforks`, `clone vfork`, `threads_fork vfork`, `vforkexecthread`, `vforkvmshare` | 4.10 |
+| `lent` | `lent`, `vforks`, `clone vfork`, `clone lends`, `clone clears`, `clone stack`, `threads_fork vfork`, `vforkexecthread`, `vforkvmshare` | 4.10 |
 | `spins` | `too_few_cpus` | 4.7 |
 | `sleeps` | `nanosleep`, `clock_nanosleep`, `clocks` | 4.12 |
 | `touches` | `touches_beside`, because slice 1 has a `touches` of its own | 4.11 |
@@ -914,7 +914,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 | `vfork` | `CLONE_VM`, `CLONE_VFORK`, SIGCHLD | the parent's memory *and stack*, and the parent waits |
 | glibc's `posix_spawn`, `system`, `popen` | `clone3` with those two, `CLONE_CLEAR_SIGHAND`, and a stack of its own *(traced)* | the same, and no handler of the parent's |
 | musl's `posix_spawn` | `clone` with `CLONE_VM`, `CLONE_VFORK`, SIGCHLD, and a stack *(source)* | the same |
-| `vforkvmshare` | also `CLONE_VM` alone | both run in one memory, and are two processes |
+| `lent`, `clone lends` | `CLONE_VM` alone | both run in one memory, and are two processes |
 | – | `CLONE_VFORK` alone | a copy, and the parent waits all the same |
 
 - **`clone3`** reads its record like any other argument of a program's: its size says how much is there. What it can refuse, and in which order, is in 4.0's list. A thread made by `clone3` may not name a signal for its end.
@@ -922,9 +922,9 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 - **Its other stack:** kept with `CLONE_VFORK`, none with `CLONE_VM` alone (sigaltstack(2)).
 - **ENOSYS to `clone3` isn't a way out.** glibc then uses `clone`, and works *(asked)*, but the call would be counted each time.
 
-*Tests:* `lent`, `clone3args`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkCopies`, `TheParentRunsBeside`, `AChildClosesItsParentsFiles`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
+*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AChildClosesItsParentsFiles`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
 
-*Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`.
+*Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`, and `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. No C library starts a program with one of them, as the table above shows *(decided 27 December, #5247)*. So `clone shares`, `clone parent` and `clone3 pidfd` wait for slice 5: `DESIGN.md`, section 7, says what it has to bring together.
 
 *Done when* those pass, and 100 threads that all call `posix_spawn` at once leave nothing behind.
 

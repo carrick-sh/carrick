@@ -922,6 +922,8 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 
 **Slice 5. Signals.**
 - *Built:* the rest of handlers and restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
+- *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
+- *Left over from slice 4* (#5247): `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. `clone parent` and `clone shares` ask for them.
 - *Faked:* `/proc` has only what row 22 reads. No terminal, no sockets.
 - *Must pass:* rows 14 to 17, 21, 22; `killpgz`; S3, S9, S10; N1, N2, N9; a fork storm under a 1 ms profiling timer. Then row 24 without sockets, 30 minutes, twice as many threads as CPUs.
 - *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.

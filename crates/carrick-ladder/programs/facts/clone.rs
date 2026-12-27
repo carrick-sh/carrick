@@ -36,6 +36,26 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::With(Slice(4)),
             ..Facts::of(Case {
+                name: "clone-clears",
+                args: &["clears"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-lends",
+                args: &["lends"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it asks for `CLONE_PARENT`, and no C library starts a program with that",
+            },
+            ..Facts::of(Case {
                 name: "clone-parent",
                 args: &["parent"],
                 ..Case::plain("clone")
@@ -50,7 +70,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it asks for `CLONE_FILES`, `CLONE_FS` and `CLONE_SIGHAND` for a process, and no C library starts a program with those",
+            },
             ..Facts::of(Case {
                 name: "clone-shares",
                 args: &["shares"],
@@ -62,6 +86,14 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "clone-signals",
                 args: &["signals"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-stack",
+                args: &["stack"],
                 ..Case::plain("clone")
             })
         },
