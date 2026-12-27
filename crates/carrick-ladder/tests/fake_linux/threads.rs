@@ -328,6 +328,49 @@ fn a_thread_hears_what_it_has_used() {
         stop(host)
     })
 }
+/// The clock goes on for a second while one thread is in the middle of its program and another one in the middle of a call. For the first
+/// that was its program's time, and for the second the kernel's. The process has one of each.
+#[test]
+fn a_programs_second_and_the_kernels() {
+    let used = |program, kernel| [(SECONDS[0], program), (SECONDS[1], kernel)];
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.has_used(ITSELF, &used(1, 0));
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.comes_to(SECOND);
+    all.joins(2, NUMBER);
+    all.has_used(ITSELF, &used(0, 1));
+    all.has_used(EVERYBODY, &used(1, 1));
+    all.ends();
+    alone("threads::a_programs_second_and_the_kernels", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        host.hold(Host::LEAVES);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        assert_eq!(
+            places,
+            [FIRST, Host::LEAVES],
+            "one computes, and one is in a call"
+        );
+        host.time_passes(Ticks(FakeCpu::HZ));
+        for at in [Host::LEAVES, FIRST] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 /// A new thread has had no fault. Then it touches a page that nobody has touched, and that is one.
 #[test]
 fn a_touch_of_a_new_page_is_counted() {

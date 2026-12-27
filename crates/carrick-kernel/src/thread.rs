@@ -561,11 +561,15 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             let now = S::A::now();
             trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
-            self.thread.share.goes_in(now);
+            if !wrong!(NobodySaysThatItGoesIn) {
+                self.thread.share.goes_in(now)
+            }
             let trap = S::A::enter_user(self.regs);
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
-            self.thread.share.comes_out(now);
+            if !wrong!(NobodySaysThatItComesOut) {
+                self.thread.share.comes_out(now)
+            }
             left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
