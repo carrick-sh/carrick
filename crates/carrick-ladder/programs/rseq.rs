@@ -10,7 +10,8 @@
 //! of whoever describes a sequence that is none. Real Linux has answered that.
 //!
 //! - `rseq` asks what may be registered, and what the kernel writes there.
-//! - `rseq sequence` asks when a sequence is left. It's an endless loop, so nothing else ends it.
+//! - `rseq sequence` asks when a sequence is left. It's an endless loop, so nothing else ends it. In `rseq moved` another thread moves this
+//!   one to another CPU meanwhile.
 //! - `rseq signal` asks what a handler makes of a sequence.
 //! - `rseq vfork` and `rseq vm` ask what a child has of it that shares its parent's memory.
 //! - `rseq wrong` asks how a program ends that has broken its record or its sequence.
@@ -634,12 +635,11 @@ fn as_seven(words: &[u8], is: u32, seven: u32, six: u32) {
     let fits = is == seven || version() < 7 && is == six;
     say(words, if fits { 1 } else { is.into() })
 }
-fn sequences() {
-    no_core_dumps();
+/// Somebody else moves the thread in the middle of a sequence.
+fn is_moved() {
     let (cpus, _) = two_cpus();
     goes_to(0, cpus[0]);
     let sequence = Sequence::new();
-
     title(b"another thread moves this one to another CPU");
     static WHO: AtomicU64 = AtomicU64::new(0);
     static WHERE: AtomicU32 = AtomicU32::new(0);
@@ -660,7 +660,15 @@ fn sequences() {
     say_ended(is_so, &AREA);
     AREA.say(b"  it runs on the second one now", cpus[1]);
     thread.join();
+    must(AREA.unregisters());
+}
+fn sequences() {
+    no_core_dumps();
+    let (cpus, _) = two_cpus();
+    goes_to(0, cpus[0]);
+    let sequence = Sequence::new();
 
+    must(AREA.registers());
     title(b"another thread wants the same CPU");
     // It never ends, and is on the CPU where this thread is now.
     Thread::new(computes, 0);
@@ -890,10 +898,12 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
             By::ALostCpu => goes_round(&raw const left.rounds, place, which, &raw const LIMIT),
             By::ASignal | By::ASignalOrThat => {
                 let who = must(call(GETPID, []));
-                // From here on it mustn't lose its CPU. Its parent looks whether it has.
-                let mut usage = [0u64; 18];
-                must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
-                left.switches.store(switches(&usage), Ordering::SeqCst);
+                if by == By::ASignal {
+                    // From here on it mustn't lose its CPU. Its parent looks whether it has.
+                    let mut usage = [0u64; 18];
+                    must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
+                    left.switches.store(switches(&usage), Ordering::SeqCst);
+                }
                 sends_itself(place, which, who, SIGUSR1 as u64)
             }
         }
@@ -915,11 +925,14 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
             is_a_victim(wrong, segv, by, left)
         }
         goes_to(0, cpus[1]);
+        if by != By::ASignal {
+            break end_of(child);
+        }
         let (mut status, mut usage) = (0u32, [0u64; 18]);
         let places = [&raw mut status as u64, usage.as_mut_ptr() as u64];
         must(call(WAIT4, [child, places[0], 0, places[1]]));
         // Somebody else on this machine may have wanted its CPU. Then nobody knows whether that or the signal has ended it.
-        if by != By::ASignal || switches(&usage) == left.switches.load(Ordering::SeqCst) {
+        if switches(&usage) == left.switches.load(Ordering::SeqCst) {
             break status;
         }
         if time_by(MONOTONIC) > end {
@@ -1156,6 +1169,7 @@ fn main(start: Start) {
         }
         b"after" => say(b"  that one can register a place ", AREA.registers()),
         b"sequence" => sequences(),
+        b"moved" => is_moved(),
         b"signal" => signals(),
         b"vfork" => {
             title(b"a child in the same memory, and its parent waits for it");

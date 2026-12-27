@@ -14,7 +14,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
-            cpus: Cpus::Two("somebody moves it from one to the other"),
+            cpus: Cpus::Two("its children go from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
@@ -22,6 +22,19 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "rseq-sequence",
                 args: &["sequence"],
+                ..Case::plain("rseq")
+            })
+        },
+        Facts {
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::AProgramNeedsIt,
+                why: "nobody has written `sched_setaffinity` for another thread yet",
+            },
+            cpus: Cpus::Two("somebody moves it from one to the other"),
+            ..Facts::of(Case {
+                name: "rseq-moved",
+                args: &["moved"],
                 ..Case::plain("rseq")
             })
         },
