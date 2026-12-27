@@ -151,6 +151,12 @@ fn make_pipe() -> [i32; 2] {
     fds
 }
 
+fn close_fd(fd: i32) {
+    if call(CLOSE, [fd as u64]) != 0 {
+        exit(4);
+    }
+}
+
 extern "C" fn main() -> ! {
     let good = [0x42u8; 4097];
     // Two pages: first readable/writable, second PROT_NONE, so `half_end - 4` has 4 valid bytes before a hole.
@@ -193,8 +199,8 @@ extern "C" fn main() -> ! {
         b"empty.setpipe4k",
         call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]),
     );
-    let _ = call(CLOSE, [r as u64]);
-    let _ = call(CLOSE, [w as u64]);
+    close_fd(r);
+    close_fd(w);
 
     // 2. Empty 1-page pipe: EFAULT write, then valid write(4097).
     let [r, w] = make_pipe();
@@ -207,15 +213,15 @@ extern "C" fn main() -> ! {
         b"onepage.write4097",
         call(WRITE, [w as u64, good.as_ptr() as u64, 4097]),
     );
-    let _ = call(CLOSE, [r as u64]);
-    let _ = call(CLOSE, [w as u64]);
+    close_fd(r);
+    close_fd(w);
 
     // 3. Empty default pipe: EFAULT write, then write(HALF4, 4097).
     let [r, w] = make_pipe();
     label(b"half.efault", call(WRITE, [w as u64, NOWHERE, 4096]));
     label(b"half.write4097", call(WRITE, [w as u64, half4, 4097]));
-    let _ = call(CLOSE, [r as u64]);
-    let _ = call(CLOSE, [w as u64]);
+    close_fd(r);
+    close_fd(w);
 
     // 4. Non-empty pipe (5 bytes): EFAULT write (> 1 page), then F_SETPIPE_SZ(4096).
     let [r, w] = make_pipe();
@@ -228,8 +234,8 @@ extern "C" fn main() -> ! {
         b"nonempty.setpipe4k",
         call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]),
     );
-    let _ = call(CLOSE, [r as u64]);
-    let _ = call(CLOSE, [w as u64]);
+    close_fd(r);
+    close_fd(w);
 
     exit(0)
 }

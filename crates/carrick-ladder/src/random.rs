@@ -1379,10 +1379,7 @@ fn replay_pipe_state(
                         if p.bytes == 0 {
                             p.efault_while_empty = true;
                         }
-                    } else if p.had_efault_write
-                        && ret == 1
-                        && matches!(c_ret, Some(4096 | -14))
-                    {
+                    } else if p.had_efault_write && ret == 1 && matches!(c_ret, Some(4096 | -14)) {
                         p.diverged_on_linux6 = true;
                     }
                 }
