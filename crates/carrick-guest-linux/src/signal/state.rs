@@ -3,7 +3,7 @@
 //! It knows nothing of registers, of calls or of a program's memory: `signal.rs` and `signal/deliver.rs` have those. So the loom
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
-use super::{Remains, tests_beside, wrong};
+use super::{Remains, fewer_in_the_model, tests_beside, wrong};
 use carrick_kernel::{Kill, Process, Thread};
 use carrick_linux_abi::{
     ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal,
@@ -14,10 +14,10 @@ use carrick_sync::{Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, Signal
 use carrick_wire::{Count, InARow, check, must};
 use core::mem;
 
-/// How many threads of a process one hold of `SignalsL` scans, so no spinlock hold exceeds 6,000 steps.
-const PORTION: usize = 64;
+/// How many threads (or processes) one hold of `SignalsL` / `FamilyL` visits, so no spinlock hold exceeds 6,000 steps.
+const PORTION: usize = fewer_in_the_model!(64);
 
-/// How many thread visits remain in one spinlock hold before releasing `SignalsL` / `FamilyL`.
+/// How many thread or process visits remain in one spinlock hold before releasing `SignalsL` / `FamilyL`.
 pub(crate) struct Budget(usize);
 impl Budget {
     pub(crate) const ONE_HOLD: Budget = Budget(PORTION);
@@ -27,6 +27,98 @@ impl Budget {
     pub(crate) fn spend_one(&mut self) {
         self.0 = self.0.saturating_sub(1);
     }
+}
+
+/// Identity of the [`OfProcess`] that a [`Walk`] belongs to.
+///
+/// Paired with a live [`Ref<Member<S>>`] across lock releases so neither a reused `Pid` nor a reused
+/// allocation can ever inherit an old walk's cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner(usize);
+
+/// Monotonic counter bumped whenever a stop signal or `SIGCONT` is delivered, so any in-flight
+/// portioned clear of `for_thread` stops immediately if a newer stop/continue arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StopContEpoch(u64);
+
+/// Whether a thread can currently run a signal handler, or is in a wait that only a fatal signal cuts short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanTake {
+    Any,
+    OnlyFatal,
+}
+
+/// One portioned walk over a single process's `Signals::each` map.
+///
+/// Remembers whose [`OfProcess`] it belongs to (`owner`), where it paused (`after`, private), and
+/// why it continues (`why`). Every later hold checks both `owner` and that `why` still holds, and
+/// every thread visit spends from [`Budget`]. Nobody can resume a walk with a bare [`Tid`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Walk {
+    owner: Owner,
+    after: Option<Tid>,
+    why: Why,
+}
+impl Walk {
+    /// Starts a walk to deliver `signal` to `to` in `target`.
+    pub(crate) fn deliver<S: Sys>(target: &OfProcess<S>, signal: Signal, to: To) -> Self {
+        Walk {
+            owner: target.owner(),
+            after: None,
+            why: Why::Deliver(Deliver {
+                signal,
+                to,
+                queued: Queued::NotYet,
+            }),
+        }
+    }
+    fn ignore(owner: Owner, signal: Signal, after: Option<Tid>) -> Self {
+        Walk {
+            owner,
+            after,
+            why: Why::Ignore(signal),
+        }
+    }
+    fn pass_on(owner: Owner, signals: SignalSet, skip: Tid) -> Self {
+        Walk {
+            owner,
+            after: None,
+            why: Why::PassOn { signals, skip },
+        }
+    }
+    /// Whether this walk belongs to `target` (never true for another process, even if a `Pid` was reused).
+    pub(crate) fn is_for<S: Sys>(&self, target: &OfProcess<S>) -> bool {
+        self.owner == target.owner()
+    }
+    fn next_tid(&self) -> Option<Tid> {
+        match self.after {
+            Some(prev) => prev.after(),
+            None => Some(Tid::FIRST),
+        }
+    }
+}
+/// Why a [`Walk`] continues across holds of `SignalsL`.
+#[derive(Clone, Copy, Debug)]
+enum Why {
+    /// Clearing `clear` from `for_thread` because `SIGCONT` or a stop signal arrived at `epoch`,
+    /// followed by delivering `then` once clearing finishes.
+    ClearAndThen {
+        clear: SignalSet,
+        epoch: StopContEpoch,
+        then: Option<Deliver>,
+    },
+    /// Delivering a process-wide (or directed) signal.
+    Deliver(Deliver),
+    /// Clearing `signal` from `for_thread` because its action became ignore / default-ignore.
+    Ignore(Signal),
+    /// Passing on pending `for_process` signals after `skip` blocked them, entered `OnlyFatal`, or exited.
+    PassOn { signals: SignalSet, skip: Tid },
+}
+#[derive(Clone, Copy, Debug)]
+struct Deliver {
+    signal: Signal,
+    to: To,
+    queued: Queued,
 }
 
 /// Room for one thread's signal state in [`OfProcess`], reserved before taking `FamilyL` or `SignalsL`.
@@ -92,11 +184,16 @@ impl<'a, S: Sys> ForThread<'a, S> {
     ) -> Option<Signal> {
         self.process.takes_fatal(at, self.tid, process)
     }
-    pub(crate) fn repost_if_any<H: Level>(self, at: &mut At<'_, H>, thread: &Thread<S>) {
-        self.process.repost_if_any(at, self.tid, thread)
+    pub(crate) fn takes_fatal_or_only_fatal<H: Level>(
+        self,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+    ) -> Result<bool, Signal> {
+        self.process
+            .takes_fatal_or_only_fatal(at, self.tid, process)
     }
-    pub(crate) fn pass_on_for_wait<H: Level>(self, at: &mut At<'_, H>) {
-        self.process.pass_on_for_wait(at, self.tid)
+    pub(crate) fn leave_only_fatal<H: Level>(self, at: &mut At<'_, H>, thread: &Thread<S>) {
+        self.process.leave_only_fatal(at, self.tid, thread)
     }
     pub(crate) fn apply_handler_mask(
         self,
@@ -195,6 +292,8 @@ pub(crate) struct OfOne<S: Sys> {
     before: Option<SignalSet>,
     /// The kernel thread to alert when a signal arrives for this thread. `None` only before the first thread begins or in unit tests.
     runs: Option<Ref<Thread<S>>>,
+    /// Whether this thread can currently run a signal handler, or is sleeping in an uninterruptible wait.
+    can_take: CanTake,
 }
 impl<S: Sys> OfOne<S> {
     fn empty(held_back: SignalSet, runs: Option<Ref<Thread<S>>>) -> Self {
@@ -204,6 +303,7 @@ impl<S: Sys> OfOne<S> {
             taken: None,
             before: None,
             runs,
+            can_take: CanTake::Any,
         }
     }
     /// Whether this thread has any pending unblocked signal.
@@ -236,6 +336,8 @@ struct Signals<S: Sys> {
     child: Option<ChildNews>,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
     is_over: bool,
+    /// Bumped whenever `SIGCONT` or a stop signal is delivered so stale `ClearAndThen` walks stop.
+    stop_cont_epoch: StopContEpoch,
     /// One entry per live thread of this process, keyed by its [`Tid`].
     each: Map<Tid, OfOne<S>, S>,
 }
@@ -313,19 +415,6 @@ enum Now<S: Sys> {
     /// It would stop the process, and nobody has written that.
     Stops,
 }
-/// What one 64-thread portion of [`OfProcess::gets_portion`] accomplished.
-pub(crate) enum Delivered {
-    /// Finished delivering (or queueing) the signal for this process.
-    Done {
-        /// If `SIGCONT` or a stop signal also needs to clear `for_thread` in remaining threads beyond the first portion.
-        clear: Option<(SignalSet, Tid)>,
-    },
-    /// All threads scanned so far blocked the signal, and more threads remain after `after`.
-    More {
-        after: Tid,
-        clear: Option<(SignalSet, Tid)>,
-    },
-}
 /// What a thread has taken on the way out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
@@ -396,7 +485,7 @@ fn takes_back_set(signal: Signal) -> SignalSet {
     }
 }
 /// Whether a process-wide signal was already queued in `for_process` by an earlier portion.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Queued {
     NotYet,
     Already,
@@ -410,6 +499,7 @@ impl<S: Sys> Signals<S> {
             sent_to_many: SentToMany(0),
             child: None,
             is_over: false,
+            stop_cont_epoch: StopContEpoch(0),
             each: Map::new(),
         })
     }
@@ -457,30 +547,39 @@ impl<S: Sys> Signals<S> {
         }
         signal.does()
     }
-    /// Clears `gone` from up to [`PORTION`] threads' `for_thread` starting after `after`.
-    /// Returns the last `Tid` visited if more threads remain.
-    fn clear_for_thread_portion(&mut self, gone: SignalSet, after: Option<Tid>) -> Option<Tid> {
+    /// Whether this signal currently does nothing (explicitly ignored, or default-ignore).
+    fn is_ignored(&self, signal: Signal) -> bool {
+        match self.actions.get(signal).handler {
+            SigAction::IGNORE => true,
+            SigAction::DEFAULT => signal.does() == Does::Nothing,
+            _ => false,
+        }
+    }
+    /// Clears `gone` from threads' `for_thread` starting from `start`, spending from `budget`.
+    /// Returns `Some(last)` if `budget` ran out with more threads remaining.
+    fn clear_for_thread_budgeted(
+        &mut self,
+        gone: SignalSet,
+        start: Tid,
+        budget: &mut Budget,
+    ) -> Option<Tid> {
         if gone.is_empty() {
             return None;
         }
-        let mut cursor = match after {
-            Some(prev) => prev.after()?,
-            None => Tid::FIRST,
-        };
-        let mut seen = 0usize;
-        while seen < PORTION {
+        let mut cursor = start;
+        let mut last = None;
+        while !budget.is_empty() {
             let (&tid, _) = self.each.starting_at(&cursor)?;
             if let Some(one) = self.each.get_mut(&tid) {
                 one.for_thread = one.for_thread.without(gone);
             }
-            seen = seen.saturating_add(1);
-            let next = tid.after()?;
-            if seen == PORTION {
-                return self.each.starting_at(&next).map(|_| tid);
+            last = Some(tid);
+            if !wrong!(ClearIsFreeInBudget) {
+                budget.spend_one();
             }
-            cursor = next;
+            cursor = tid.after()?;
         }
-        None
+        self.each.starting_at(&cursor).and(last)
     }
     /// Decides what an unblocked `signal` does right now, queueing into `for_process` or `for_thread` as needed.
     fn decide_unblocked(
@@ -519,6 +618,9 @@ impl<S: Sys> Signals<S> {
         if !matches!(now, Now::TakeIt(_)) {
             if queued == Queued::Already {
                 self.for_process = self.for_process.without(signal.into());
+                if signal == Signal::SIGCHLD {
+                    self.child = None;
+                }
             }
             return now;
         }
@@ -538,29 +640,144 @@ impl<S: Sys> Signals<S> {
         }
         now
     }
-    /// One portion of sending `signal` to `to`, spending at most `budget` thread visits.
-    ///
-    /// On the initial call (`after == None`), handles `is_over`, `takes_back`, and directed `To::Thread`.
-    /// For process-wide signals (`To::Process` / `To::Many`), scans up to `budget` threads for one that does
-    /// not hold `signal` back. Returns `(now, delivered)`.
-    fn gets_portion(
+    fn step_ignore(
         &mut self,
+        owner: Owner,
+        walk: Walk,
         signal: Signal,
-        to: To,
-        after: Option<Tid>,
         budget: &mut Budget,
-    ) -> (Now<S>, Delivered) {
-        if self.is_over && !wrong!(TheDeadStillHear) {
-            return (Now::Nothing, Delivered::Done { clear: None });
+    ) -> Option<Walk> {
+        // If the signal was un-ignored and then ignored again between holds, clearing is
+        // still right because the newer SIG_IGN also discards pending signals.
+        if !self.is_ignored(signal) && !wrong!(IgnoreClearRunsOnAfterHandler) {
+            return None;
         }
-        let clear = if after.is_none() {
-            let gone = takes_back_set(signal);
-            self.for_process = self.for_process.without(gone);
-            self.clear_for_thread_portion(gone, None)
-                .map(|last| (gone, last))
-        } else {
-            None
+        let start = walk.next_tid()?;
+        self.clear_for_thread_budgeted(signal.into(), start, budget)
+            .map(|last| Walk::ignore(owner, signal, Some(last)))
+    }
+    fn step_clear_and_then(
+        &mut self,
+        owner: Owner,
+        walk: Walk,
+        clear: SignalSet,
+        epoch: StopContEpoch,
+        then: Option<Deliver>,
+        budget: &mut Budget,
+    ) -> (Now<S>, Option<Walk>) {
+        if self.is_over && !wrong!(TheDeadStillHear) {
+            return (Now::Nothing, None);
+        }
+        if self.stop_cont_epoch != epoch && !wrong!(StopContClearRunsOnAfterNew) {
+            return (Now::Nothing, None);
+        }
+        if let Some(start) = walk.next_tid()
+            && let Some(last) = self.clear_for_thread_budgeted(clear, start, budget)
+        {
+            return (
+                Now::Nothing,
+                Some(Walk {
+                    owner,
+                    after: Some(last),
+                    why: Why::ClearAndThen { clear, epoch, then },
+                }),
+            );
+        }
+        let Some(deliver) = then else {
+            return (Now::Nothing, None);
         };
+        if budget.is_empty() {
+            return (
+                Now::Nothing,
+                Some(Walk {
+                    owner,
+                    after: None,
+                    why: Why::Deliver(deliver),
+                }),
+            );
+        }
+        self.step_deliver(owner, None, deliver, budget)
+    }
+    fn step_deliver_entry(
+        &mut self,
+        owner: Owner,
+        walk: Walk,
+        deliver: Deliver,
+        budget: &mut Budget,
+    ) -> (Now<S>, Option<Walk>) {
+        if self.is_over && !wrong!(TheDeadStillHear) {
+            return (Now::Nothing, None);
+        }
+        // On the first hold of a signal that cancels opposite signals (SIGCONT vs stops),
+        // bump stop_cont_epoch and clear them within the same budget before delivering.
+        if walk.after.is_none() && deliver.queued == Queued::NotYet {
+            let gone = takes_back_set(deliver.signal);
+            if !gone.is_empty() {
+                self.stop_cont_epoch.0 = self.stop_cont_epoch.0.wrapping_add(1);
+                let epoch = self.stop_cont_epoch;
+                self.for_process = self.for_process.without(gone);
+                if let Some(last) = self.clear_for_thread_budgeted(gone, Tid::FIRST, budget) {
+                    return (
+                        Now::Nothing,
+                        Some(Walk {
+                            owner,
+                            after: Some(last),
+                            why: Why::ClearAndThen {
+                                clear: gone,
+                                epoch,
+                                then: Some(deliver),
+                            },
+                        }),
+                    );
+                }
+                if budget.is_empty() {
+                    return (
+                        Now::Nothing,
+                        Some(Walk {
+                            owner,
+                            after: None,
+                            why: Why::Deliver(deliver),
+                        }),
+                    );
+                }
+            }
+        }
+        self.step_deliver(owner, walk.after, deliver, budget)
+    }
+    /// Advances a [`Walk`] by at most `budget` thread visits inside `SignalsL`.
+    ///
+    /// Checks both `walk.owner == owner` and that `walk.why` still holds before resuming.
+    /// Returns `(now, next)` where `next` is `Some(walk)` if more threads remain for a later hold.
+    fn step_walk(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        owner: Owner,
+        walk: Walk,
+        budget: &mut Budget,
+    ) -> (Now<S>, Option<Walk>) {
+        if walk.owner != owner && !wrong!(WalkForgetsItsProcess) {
+            return (Now::Nothing, None);
+        }
+        match walk.why {
+            Why::Ignore(signal) => (Now::Nothing, self.step_ignore(owner, walk, signal, budget)),
+            Why::ClearAndThen { clear, epoch, then } => {
+                self.step_clear_and_then(owner, walk, clear, epoch, then, budget)
+            }
+            Why::Deliver(deliver) => self.step_deliver_entry(owner, walk, deliver, budget),
+            Why::PassOn { signals, skip } => {
+                let more = self.step_pass_on(at, owner, walk.after, signals, skip, budget);
+                (Now::Nothing, more)
+            }
+        }
+    }
+    fn step_deliver(
+        &mut self,
+        owner: Owner,
+        after: Option<Tid>,
+        deliver: Deliver,
+        budget: &mut Budget,
+    ) -> (Now<S>, Option<Walk>) {
+        let Deliver { signal, to, queued } = deliver;
         let effective_to = match to {
             To::Thread(_) if wrong!(ASignalGoesWithTheWrongThread) => To::Process,
             To::Process => To::Process,
@@ -570,82 +787,172 @@ impl<S: Sys> Signals<S> {
         if let To::Thread(target) = effective_to {
             budget.spend_one();
             let key = self.key_of(target);
+            let is_caught = self.is_caught(signal);
             let Some(one) = self.each.get_mut(&key) else {
-                return (Now::Nothing, Delivered::Done { clear });
+                return (Now::Nothing, None);
             };
             if one.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
                 one.for_thread = one.for_thread.with(signal.into());
-                return (Now::Nothing, Delivered::Done { clear });
+                return (Now::Nothing, None);
+            }
+            if is_caught
+                && one.can_take == CanTake::OnlyFatal
+                && !wrong!(OnlyFatalTakesCaughtSignal)
+            {
+                one.for_thread = one.for_thread.with(signal.into());
+                return (Now::Nothing, None);
             }
             let recipient = one.runs.clone();
             let now = self.decide_unblocked(signal, To::Thread(key), recipient, Queued::NotYet);
-            return (now, Delivered::Done { clear });
+            return (now, None);
         }
-        // Process-wide delivery: on continuation, stop if another thread already took or cleared it.
-        let queued = if after.is_some() {
-            Queued::Already
-        } else {
-            Queued::NotYet
-        };
         if queued == Queued::Already && !self.for_process.has(signal) {
-            return (Now::Nothing, Delivered::Done { clear });
+            return (Now::Nothing, None);
         }
         let mut cursor = match after {
             Some(prev) => match prev.after() {
                 Some(next) => next,
-                None => return (Now::Nothing, Delivered::Done { clear }),
+                None => return (Now::Nothing, None),
             },
+            None => Tid::FIRST,
+        };
+        let is_caught = self.is_caught(signal);
+        let mut last = None;
+        while !budget.is_empty() {
+            let Some((&tid, one)) = self.each.starting_at(&cursor) else {
+                if last.is_none() {
+                    budget.spend_one();
+                }
+                self.for_process = self.for_process.with(signal.into());
+                return (Now::Nothing, None);
+            };
+            last = Some(tid);
+            budget.spend_one();
+            let blocked = one.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack);
+            let only_fatal = is_caught
+                && one.can_take == CanTake::OnlyFatal
+                && !wrong!(OnlyFatalTakesCaughtSignal);
+            if !blocked && !only_fatal {
+                let recipient = one.runs.clone();
+                let now = self.decide_unblocked(signal, effective_to, recipient, queued);
+                return (now, None);
+            }
+            let Some(next) = tid.after() else {
+                self.for_process = self.for_process.with(signal.into());
+                return (Now::Nothing, None);
+            };
+            cursor = next;
+        }
+        if self.each.starting_at(&cursor).is_some() {
+            self.for_process = self.for_process.with(signal.into());
+            let after = must(last, "scanned at least one thread");
+            let next = Walk {
+                owner,
+                after: Some(after),
+                why: Why::Deliver(Deliver {
+                    signal,
+                    to,
+                    queued: Queued::Already,
+                }),
+            };
+            (Now::Nothing, Some(next))
+        } else {
+            self.for_process = self.for_process.with(signal.into());
+            (Now::Nothing, None)
+        }
+    }
+    fn step_pass_on(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        owner: Owner,
+        after: Option<Tid>,
+        signals: SignalSet,
+        skip: Tid,
+        budget: &mut Budget,
+    ) -> Option<Walk> {
+        let mut signals = signals.and(self.for_process);
+        if signals.is_empty() {
+            return None;
+        }
+        let mut cursor = match after {
+            Some(prev) => prev.after()?,
             None => Tid::FIRST,
         };
         let mut last = None;
         while !budget.is_empty() {
-            let Some((&tid, one)) = self.each.starting_at(&cursor) else {
-                // Reached the end of `each`: every live thread blocks `signal`.
-                self.for_process = self.for_process.with(signal.into());
-                return (Now::Nothing, Delivered::Done { clear });
-            };
+            let (&tid, one) = self.each.starting_at(&cursor)?;
             last = Some(tid);
             budget.spend_one();
-            if !one.held_back.has(signal) || wrong!(IgnoredBeforeHeldBack) {
-                let recipient = one.runs.clone();
-                let now = self.decide_unblocked(signal, effective_to, recipient, queued);
-                return (now, Delivered::Done { clear });
+            if tid != skip {
+                let open = signals.without(one.held_back);
+                if !open.is_empty() {
+                    let only_fatal =
+                        one.can_take == CanTake::OnlyFatal && !wrong!(OnlyFatalTakesCaughtSignal);
+                    let mut useful = SignalSet::EMPTY;
+                    let mut rest = open;
+                    while let Some(sig) = rest.lowest() {
+                        rest = rest.without(sig.into());
+                        let caught = self.is_caught(sig);
+                        if only_fatal && caught {
+                            continue;
+                        }
+                        if caught || self.does(sig) != Does::Nothing {
+                            useful = useful.with(sig.into());
+                        }
+                    }
+                    if !useful.is_empty() {
+                        if let Some(thread) = &one.runs {
+                            thread.post(at, SIGNAL);
+                        }
+                        signals = signals.without(useful);
+                        if signals.is_empty() {
+                            return None;
+                        }
+                    }
+                }
             }
-            let Some(next) = tid.after() else {
-                self.for_process = self.for_process.with(signal.into());
-                return (Now::Nothing, Delivered::Done { clear });
-            };
-            cursor = next;
+            cursor = tid.after()?;
         }
-        // Budget exhausted without finding an unblocked thread. Check if more threads exist.
-        if self.each.starting_at(&cursor).is_some() {
-            // Queue into `for_process` now so any thread that unblocks it before the next portion sees it.
-            self.for_process = self.for_process.with(signal.into());
-            let after = must(last, "scanned at least one thread");
-            (Now::Nothing, Delivered::More { after, clear })
-        } else {
-            self.for_process = self.for_process.with(signal.into());
-            (Now::Nothing, Delivered::Done { clear })
-        }
+        self.each.starting_at(&cursor)?;
+        let after = must(last, "scanned at least one thread");
+        Some(Walk {
+            owner,
+            after: Some(after),
+            why: Why::PassOn { signals, skip },
+        })
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
     /// Otherwise it goes as any other signal. If one waits already, that one stays, and with it which child it's about.
-    fn child_has_ended_portion(&mut self, child: Option<ChildNews>) -> (Now<S>, Delivered) {
+    fn child_has_ended_portion(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        owner: Owner,
+        child: Option<ChildNews>,
+        budget: &mut Budget,
+    ) -> (Now<S>, Option<Walk>) {
         if wrong!(ChildrenEndUnheard) {
-            return (Now::Nothing, Delivered::Done { clear: None });
+            return (Now::Nothing, None);
         }
         if self.actions.of(Signal::SIGCHLD).handler == SigAction::IGNORE
             && !wrong!(IgnoredSigchldWaits)
         {
-            return (Now::Nothing, Delivered::Done { clear: None });
+            return (Now::Nothing, None);
         }
         let is_first = !self.for_process.has(Signal::SIGCHLD) || wrong!(TheLastChildCounts);
-        let mut budget = Budget::ONE_HOLD;
-        let (now, delivered) = self.gets_portion(Signal::SIGCHLD, To::Process, None, &mut budget);
+        let walk = Walk {
+            owner,
+            after: None,
+            why: Why::Deliver(Deliver {
+                signal: Signal::SIGCHLD,
+                to: To::Process,
+                queued: Queued::NotYet,
+            }),
+        };
+        let (now, more) = self.step_walk(at, owner, walk, budget);
         if is_first && self.for_process.has(Signal::SIGCHLD) {
             self.child = child
         }
-        (now, delivered)
+        (now, more)
     }
     /// What a child leaves behind that ends now and sends SIGCHLD.
     fn what_remains(&mut self) -> Remains {
@@ -762,19 +1069,23 @@ impl<S: Sys> Signals<S> {
         !self.one(tid).held_back.has(signal) && self.is_caught(signal)
     }
     /// If the signal does nothing from now on, one that waits is gone, also one that is held back: sigaction(2), "POSIX.1-2001
-    /// specifies", and #4698, fact 5. Returns `(old, next_clear)` where `next_clear` is `Some(last)` if >64 threads still need
-    /// `signal` cleared from their `for_thread`.
-    fn wants_first(&mut self, signal: Signal, new: SigAction) -> (SigAction, Option<Tid>) {
+    /// specifies", and #4698, fact 5. Returns `(old, more)` where `more` is a [`Walk`] to finish clearing
+    /// `signal` from remaining threads' `for_thread` in later holds.
+    fn wants_first(
+        &mut self,
+        owner: Owner,
+        signal: Signal,
+        new: SigAction,
+    ) -> (SigAction, Option<Walk>) {
         let old = mem::replace(self.actions.of(signal), new);
-        let nothing = match new.handler {
-            SigAction::IGNORE => true,
-            SigAction::DEFAULT => signal.does() == Does::Nothing,
-            _ => false,
-        };
+        let nothing = self.is_ignored(signal);
         let mut more = None;
         if nothing && !wrong!(AnIgnoredOneStillWaits) {
             self.for_process = self.for_process.without(signal.into());
-            more = self.clear_for_thread_portion(signal.into(), None);
+            let mut budget = Budget::ONE_HOLD;
+            more = self
+                .clear_for_thread_budgeted(signal.into(), Tid::FIRST, &mut budget)
+                .map(|last| Walk::ignore(owner, signal, Some(last)));
             let is_news = signal == Signal::SIGCHLD && !wrong!(AnIgnoredChildIsStillNews);
             self.child.take_if(|_| is_news);
         }
@@ -782,13 +1093,14 @@ impl<S: Sys> Signals<S> {
     }
 }
 /// Remaining work to finish delivering a signal to a process with >64 threads after `FamilyL` is released.
-pub(crate) struct PendingDelivery<S: Sys> {
+pub(crate) struct PendingWalk<S: Sys> {
     process: Ref<Process<S>>,
-    signal: Signal,
-    to: To,
-    after: Tid,
+    walk: Walk,
 }
 impl<S: Sys> OfProcess<S> {
+    fn owner(&self) -> Owner {
+        Owner(core::ptr::from_ref(self) as usize)
+    }
     pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose, first: Tid) -> Result<Self, NoMemory> {
         let all = Locked::new(Signals::new(at, whose, first)?);
         Ok(OfProcess { all })
@@ -797,6 +1109,25 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn runs_on<H: Level>(&self, at: &mut At<'_, H>, tid: Tid, thread: Ref<Thread<S>>) {
         self.all
             .with(at, |all, _| all.one_mut(tid).runs = Some(thread))
+    }
+    /// Adds another thread's entry for tests.
+    #[cfg(test)]
+    pub(crate) fn adds_an_entry(&self, at: &mut At<'_, Top>, tid: Tid, held_back: SignalSet) {
+        self.adds_an_entry_on(at, tid, held_back, None);
+    }
+    /// Adds another thread's entry with a kernel thread handle for tests.
+    #[cfg(test)]
+    pub(crate) fn adds_an_entry_on(
+        &self,
+        at: &mut At<'_, Top>,
+        tid: Tid,
+        held_back: SignalSet,
+        runs: Option<Ref<Thread<S>>>,
+    ) {
+        let place = Vacant::new(at).expect("memory");
+        self.all.with(at, |all, _| {
+            all.each.insert(place, tid, OfOne::empty(held_back, runs));
+        })
     }
     /// Returns the first live thread's kernel handle, if any (used by the loom model).
     #[cfg(test)]
@@ -839,85 +1170,29 @@ impl<S: Sys> OfProcess<S> {
         drop(gone);
         self.pass_on_signals(at, tid, orphan);
     }
-    /// Clears `gone` from remaining threads' `for_thread` in 64-thread portions (N9).
-    pub(crate) fn finish_clear<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        gone: SignalSet,
-        mut after: Option<Tid>,
-    ) {
-        while let Some(last) = after {
-            after = self
-                .all
-                .with(at, |all, _| all.clear_for_thread_portion(gone, Some(last)));
+    /// Finishes a [`Walk`] that does not need a kernel [`Process`] handle (`Why::Ignore` or `Why::PassOn`).
+    pub(crate) fn finish_local_walk<H: Level>(&self, at: &mut At<'_, H>, mut walk: Option<Walk>) {
+        let owner = self.owner();
+        while let Some(next) = walk {
+            walk = self.all.with(at, |all, at| {
+                let mut budget = Budget::ONE_HOLD;
+                let (now, more) = all.step_walk(at, owner, next, &mut budget);
+                check(
+                    matches!(now, Now::Nothing),
+                    "local walk never ends a process",
+                );
+                more
+            });
         }
     }
     /// Passes on any still-pending `for_process` signals in `signals` to another thread that does not block them,
-    /// scanning `each` in 64-thread portions so no `SignalsL` hold exceeds 6,000 steps.
-    fn pass_on_signals<H: Level>(&self, at: &mut At<'_, H>, skip: Tid, mut signals: SignalSet) {
+    /// using [`Walk`] in 64-thread portions so no `SignalsL` hold exceeds 6,000 steps.
+    fn pass_on_signals<H: Level>(&self, at: &mut At<'_, H>, skip: Tid, signals: SignalSet) {
         if signals.is_empty() || wrong!(NobodyPassesItOn) {
             return;
         }
-        let mut after: Option<Tid> = None;
-        while !signals.is_empty() {
-            let next = self.all.with(at, |all, at| {
-                signals = signals.and(all.for_process);
-                if signals.is_empty() {
-                    return None;
-                }
-                let mut cursor = match after {
-                    Some(prev) => prev.after()?,
-                    None => Tid::FIRST,
-                };
-                let mut seen = 0usize;
-                let mut last = None;
-                while seen < PORTION {
-                    let (&tid, one) = all.each.starting_at(&cursor)?;
-                    last = Some(tid);
-                    seen = seen.saturating_add(1);
-                    if tid != skip {
-                        let open = signals.without(one.held_back);
-                        if !open.is_empty() {
-                            // Only alert if at least one signal in `open` does something.
-                            let mut useful = SignalSet::EMPTY;
-                            let mut rest = open;
-                            while let Some(sig) = rest.lowest() {
-                                rest = rest.without(sig.into());
-                                if all.is_caught(sig) || all.does(sig) != Does::Nothing {
-                                    useful = useful.with(sig.into());
-                                }
-                            }
-                            if !useful.is_empty() {
-                                if let Some(thread) = &one.runs {
-                                    thread.post(at, SIGNAL);
-                                }
-                                signals = signals.without(useful);
-                                if signals.is_empty() {
-                                    return None;
-                                }
-                            }
-                        }
-                    }
-                    cursor = tid.after()?;
-                }
-                if all.each.starting_at(&cursor).is_some() {
-                    last
-                } else {
-                    None
-                }
-            });
-            match next {
-                Some(tid) => after = Some(tid),
-                None => break,
-            }
-        }
-    }
-    /// Passes on any unblocked `for_process` signals when a thread in `wait_until_fatal` ignores a non-fatal alert (N8).
-    pub(crate) fn pass_on_for_wait<H: Level>(&self, at: &mut At<'_, H>, tid: Tid) {
-        let open = self
-            .all
-            .with(at, |all, _| all.for_process.without(all.one(tid).held_back));
-        self.pass_on_signals(at, tid, open);
+        let walk = Walk::pass_on(self.owner(), signals, skip);
+        self.finish_local_walk(at, Some(walk));
     }
     /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
     /// flags and its mask. No man page says that, but real Linux does it. What is held back stays so, and what waits goes on
@@ -1019,41 +1294,61 @@ impl<S: Sys> OfProcess<S> {
     /// `sent`. That is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the
     /// signal finds the child too (#4694, fact 12). A SIGCHLD among them is about the child that `sent` has with it.
     ///
-    /// If the process has >64 threads and all of the first 64 block a signal, returns a [`PendingDelivery`] to finish once `FamilyL` opens.
+    /// If the process has >64 threads and all of the first 64 block a signal (or `SIGCONT`/stop needs
+    /// further clearing), returns up to two [`PendingWalk`]s to finish once `FamilyL` opens (P1.5).
     pub(crate) fn hears_of_a_child<T>(
         &self,
         at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
         (sent, about): (SignalSet, Option<ChildNews>),
         enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
-    ) -> (T, Option<PendingDelivery<S>>) {
+    ) -> (T, [Option<PendingWalk<S>>; 2]) {
+        let owner = self.owner();
         self.all.with(at, |all, at| {
             let remains = all.what_remains();
-            let mut pending = None;
+            let mut pending: [Option<PendingWalk<S>>; 2] = [None, None];
+            let mut slot = 0usize;
             let mut tells = |at: &mut At<'_, SignalsL>| {
                 let mut rest = sent;
                 while let Some(signal) = rest.lowest() {
                     rest = rest.without(signal.into());
-                    let (now, delivered) = match signal {
-                        Signal::SIGCHLD => all.child_has_ended_portion(about),
-                        _ if wrong!(AnotherLastSignalIsUnheard) => {
-                            (Now::Nothing, Delivered::Done { clear: None })
+                    let mut budget = Budget::ONE_HOLD;
+                    let (now, more) = match signal {
+                        Signal::SIGCHLD => {
+                            all.child_has_ended_portion(at, owner, about, &mut budget)
                         }
+                        _ if wrong!(AnotherLastSignalIsUnheard) => (Now::Nothing, None),
                         _ => {
-                            let mut budget = Budget::ONE_HOLD;
-                            all.gets_portion(signal, To::Process, None, &mut budget)
+                            let walk = Walk {
+                                owner,
+                                after: None,
+                                why: Why::Deliver(Deliver {
+                                    signal,
+                                    to: To::Process,
+                                    queued: Queued::NotYet,
+                                }),
+                            };
+                            all.step_walk(at, owner, walk, &mut budget)
                         }
                     };
                     now.happens_in_the_family(at, process);
-                    if let Delivered::More { after, .. } = delivered
+                    if let Some(walk) = more
                         && let Some(process) = process
                     {
-                        pending = Some(PendingDelivery {
+                        let target = if wrong!(SecondChildSignalIsDropped) {
+                            0
+                        } else {
+                            slot
+                        };
+                        let entry = must(
+                            pending.get_mut(target),
+                            "at most two signals from a child's end",
+                        );
+                        *entry = Some(PendingWalk {
                             process: process.clone(),
-                            signal,
-                            to: To::Process,
-                            after,
+                            walk,
                         });
+                        slot = slot.saturating_add(1);
                     }
                 }
             };
@@ -1072,60 +1367,45 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
         signal: Signal,
-    ) -> Option<PendingDelivery<S>> {
+    ) -> Option<PendingWalk<S>> {
+        let owner = self.owner();
         self.all.with(at, |all, at| {
             let mut budget = Budget::ONE_HOLD;
-            let (now, delivered) = all.gets_portion(signal, To::Process, None, &mut budget);
-            now.happens_in_the_family(at, process);
-            if let Delivered::More { after, .. } = delivered
-                && let Some(process) = process
-            {
-                return Some(PendingDelivery {
-                    process: process.clone(),
+            let walk = Walk {
+                owner,
+                after: None,
+                why: Why::Deliver(Deliver {
                     signal,
                     to: To::Process,
-                    after,
-                });
-            }
-            None
+                    queued: Queued::NotYet,
+                }),
+            };
+            let (now, more) = all.step_walk(at, owner, walk, &mut budget);
+            now.happens_in_the_family(at, process);
+            let walk = more?;
+            let process = process?;
+            Some(PendingWalk {
+                process: process.clone(),
+                walk,
+            })
         })
     }
-    /// Finishes a >64-thread signal delivery once `FamilyL` has been released.
-    pub(crate) fn finish_delivery<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        pending: PendingDelivery<S>,
-    ) {
-        let PendingDelivery {
-            process,
-            signal,
-            to,
-            mut after,
-        } = pending;
+    /// Finishes a [`PendingWalk`] once `FamilyL` has been released.
+    pub(crate) fn finish_walk<H: Level>(&self, at: &mut At<'_, H>, pending: PendingWalk<S>) {
+        let PendingWalk { process, mut walk } = pending;
+        let owner = self.owner();
         loop {
-            let delivered = self.all.with(at, |all, at| {
+            let more = self.all.with(at, |all, at| {
                 let mut budget = Budget::ONE_HOLD;
-                let (now, delivered) = all.gets_portion(signal, to, Some(after), &mut budget);
+                let (now, more) = all.step_walk(at, owner, walk, &mut budget);
                 if now.happens_to(at, &process).is_err() {
                     S::count(Count::UnknownCall);
                 }
-                delivered
+                more
             });
-            match delivered {
-                Delivered::Done { clear } => {
-                    if let Some((gone, last)) = clear {
-                        self.finish_clear(at, gone, Some(last));
-                    }
-                    return;
-                }
-                Delivered::More {
-                    after: next, clear, ..
-                } => {
-                    if let Some((gone, last)) = clear {
-                        self.finish_clear(at, gone, Some(last));
-                    }
-                    after = next;
-                }
+            match more {
+                Some(next) => walk = next,
+                None => return,
             }
         }
     }
@@ -1152,8 +1432,11 @@ impl<S: Sys> OfProcess<S> {
     }
     /// The process wants this done with the signal from now on. Gives back what it wanted before.
     pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
-        let (old, more) = self.all.with(at, |all, _| all.wants_first(signal, new));
-        self.finish_clear(at, signal.into(), more);
+        let owner = self.owner();
+        let (old, more) = self
+            .all
+            .with(at, |all, _| all.wants_first(owner, signal, new));
+        self.finish_local_walk(at, more);
         old
     }
     pub(crate) fn sent_to_many<H: Level>(&self, at: &mut At<'_, H>) -> SentToMany {
@@ -1305,11 +1588,59 @@ impl<S: Sys> OfProcess<S> {
             Some(signal)
         })
     }
-    /// Re-posts `SIGNAL` if a caught or deliverable signal still waits for `tid`.
-    pub(crate) fn repost_if_any<H: Level>(&self, at: &mut At<'_, H>, tid: Tid, thread: &Thread<S>) {
+    /// Checks for a pending unblocked fatal signal; if found, ends `process` and returns `Err(sig)`.
+    /// Otherwise marks `tid` as [`CanTake::OnlyFatal`] and takes the first portion of passing on any
+    /// unblocked `for_process` signals in the same `SignalsL` hold, returning `Ok(changed)` (`true` if
+    /// `can_take` changed from `Any` to `OnlyFatal`). Finishes any >64-thread pass-on after releasing
+    /// `SignalsL`.
+    pub(crate) fn takes_fatal_or_only_fatal<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        tid: Tid,
+        process: &Process<S>,
+    ) -> Result<bool, Signal> {
+        let owner = self.owner();
+        let result = self.all.with(at, |all, at| {
+            if let Some(signal) = all.takes_fatal(tid) {
+                process.end_as(at, Status::Signalled(signal).into());
+                return Err(signal);
+            }
+            let for_process = all.for_process;
+            let (changed, open) = {
+                let one = all.one_mut(tid);
+                let changed = one.can_take == CanTake::Any;
+                one.can_take = CanTake::OnlyFatal;
+                (changed, for_process.without(one.held_back))
+            };
+            let more = if open.is_empty() || wrong!(NobodyPassesItOn) {
+                None
+            } else {
+                let mut budget = Budget::ONE_HOLD;
+                all.step_pass_on(at, owner, None, open, tid, &mut budget)
+            };
+            Ok((changed, more))
+        });
+        match result {
+            Err(signal) => Err(signal),
+            Ok((changed, more)) => {
+                self.finish_local_walk(at, more);
+                Ok(changed)
+            }
+        }
+    }
+    /// Restores `tid` to [`CanTake::Any`] after an uninterruptible wait and re-posts `SIGNAL` if
+    /// any unblocked signal waits, all in one `SignalsL` hold.
+    pub(crate) fn leave_only_fatal<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        tid: Tid,
+        thread: &Thread<S>,
+    ) {
         self.all.with(at, |all, at| {
-            let one = all.one(tid);
-            if one.taken.is_some() || one.has_any(all.for_process) {
+            let for_process = all.for_process;
+            let one = all.one_mut(tid);
+            one.can_take = CanTake::Any;
+            if one.taken.is_some() || one.has_any(for_process) {
                 thread.post(at, SIGNAL);
             }
         })
@@ -1452,23 +1783,22 @@ impl<S: Sys> OfProcess<S> {
         self.pass_on_signals(at, tid, orphan);
         old
     }
-    /// One portion of sending a signal to this process (or one of its threads), spending at most `budget` thread visits.
-    pub(crate) fn gets_portion<H: Level>(
+    /// Advances a [`Walk`] for this process by at most `budget` thread visits.
+    pub(crate) fn step_walk<H: Level>(
         &self,
         at: &mut At<'_, H>,
         process: &Process<S>,
-        signal: Signal,
-        to: To,
-        after: Option<Tid>,
+        walk: Walk,
         budget: &mut Budget,
-    ) -> Result<Delivered, Unwritten> {
+    ) -> Result<Option<Walk>, Unwritten> {
+        let owner = self.owner();
         self.all.with(at, |all, at| {
-            let (now, delivered) = all.gets_portion(signal, to, after, budget);
+            let (now, more) = all.step_walk(at, owner, walk, budget);
             now.happens_to(at, process)?;
-            Ok(delivered)
+            Ok(more)
         })
     }
-    /// Sends a signal to one thread or to a whole process, finishing any >64-thread scan in portions.
+    /// Sends a signal to one thread or to a whole process, finishing any >64-thread walk in portions.
     pub(crate) fn gets<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1476,24 +1806,12 @@ impl<S: Sys> OfProcess<S> {
         signal: Signal,
         to: To,
     ) -> Result<(), Unwritten> {
-        let mut after = None;
+        let mut walk = Walk::deliver(self, signal, to);
         loop {
             let mut budget = Budget::ONE_HOLD;
-            match self.gets_portion(at, process, signal, to, after, &mut budget)? {
-                Delivered::Done { clear } => {
-                    if let Some((gone, last)) = clear {
-                        self.finish_clear(at, gone, Some(last));
-                    }
-                    return Ok(());
-                }
-                Delivered::More {
-                    after: next, clear, ..
-                } => {
-                    if let Some((gone, last)) = clear {
-                        self.finish_clear(at, gone, Some(last));
-                    }
-                    after = Some(next);
-                }
+            match self.step_walk(at, process, walk, &mut budget)? {
+                Some(next) => walk = next,
+                None => return Ok(()),
             }
         }
     }

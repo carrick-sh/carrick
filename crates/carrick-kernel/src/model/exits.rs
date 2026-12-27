@@ -40,6 +40,7 @@ scenarios! {
     a_child_that_wants_no_signal_any_more = a_child_that_wants_none::<ONE>, Some(2), Some(2);
     one_begins_to_want_orphans = one_begins_to_want_orphans::<ONE>, Some(2), Some(2);
     one_wishes_and_another_one_no_more = one_wishes_and_another_one_no_more::<ONE>, Some(2), Some(2);
+    a_group_signal_beside_an_end = a_group_signal_beside_an_end::<ONE>, Some(2), Some(2);
     the_parent_and_the_heir_are_two_and_the_parent_waits = the_parent_and_the_heir_are_two::<true, ONE>, Some(2), Some(2);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, ONE>, Some(2), Some(2);
 }
@@ -655,6 +656,59 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
         drop((rest, two, four));
         drop([second, fourth, fifth].map(leaves));
         while its.waits(cx, Whom::Everybody, at_once()) != Got::Nobody {}
+        leaves_with(cx, 0)
+    })
+}
+
+/// 2 has two threads that hold the signal back, one more than a portion. It leaves the group while `kill` goes through it.
+fn a_group_signal_beside_an_end<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        for code in [2, 3] {
+            let program: Program<Loom<ONE>> = if code == 2 {
+                |cx, its| {
+                    holds_back(cx, its, IT);
+                    leaves_with(cx, 2)
+                }
+            } else {
+                |cx, its| {
+                    holds_back(cx, its, IT);
+                    leaves_with(cx, 3)
+                }
+            };
+            its.forks(cx, program);
+        }
+        let mut children = all_but_leave::<ONE>();
+        let [two, three] = [2, 3].map(|number| who_is(its.member(), pid(number)));
+        two.signals
+            .adds_an_entry(&mut cx.at, Tid::new(100).expect("a number"), IT.into());
+        let ignores = SigAction {
+            handler: SigAction::IGNORE,
+            ..SigAction::NONE
+        };
+        its.member()
+            .signals
+            .wants(&mut cx.at, Signal::SIGCHLD, ignores);
+        let goes = children.remove(0);
+        let rest = leaves_beside::<ONE>(goes);
+        let sent = its.member().send_to(
+            &mut cx.at,
+            Whom::OwnGroup,
+            Some(IT),
+            super::signal::To::Many,
+        );
+        assert!(matches!(sent, Ok(true)), "somebody is there");
+        let has_it = three
+            .signals
+            .waiting(&mut cx.at, Tid::first_of(three.pid()))
+            .has(IT);
+        assert!(
+            has_it,
+            "3 was in the group all the time, and the signal passed it by"
+        );
+        join_all::<ONE>();
+        drop((two, three, rest));
+        drop(children.pop().map(leaves));
+        everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
 }

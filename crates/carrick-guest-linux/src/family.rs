@@ -519,6 +519,15 @@ impl<S: Sys> Known<S> {
         {
             planted::stays(&gone)
         }
+        let push_pending = |pending: &mut PendingPair<S>,
+                            member: &Ref<Member<S>>,
+                            walks: [Option<signal::PendingWalk<S>>; 2]| {
+            for walk in walks.into_iter().flatten() {
+                if let Some(slot) = pending.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some((member.clone(), walk));
+                }
+            }
+        };
         if has_heirs
             && !parent.is_some_and(|parent| is_the_heir(parent))
             && let Some(heir) = heir
@@ -531,7 +540,7 @@ impl<S: Sys> Known<S> {
             let ((), more) = heir.signals.hears_of_a_child(at, process, sent, |at, _| {
                 (heir.children).pulse(at, Children::orphans_are_here, Children::all_is_told)
             });
-            pending[0] = more.map(|more| (heir.clone(), more));
+            push_pending(pending, heir, more);
         }
         let stays = parent.is_some_and(|parent| {
             let with_heirs = has_heirs && is_the_heir(parent);
@@ -568,7 +577,7 @@ impl<S: Sys> Known<S> {
                     stays
                 },
             );
-            pending[1] = more.map(|more| (parent.clone(), more));
+            push_pending(pending, parent, more);
             stays
         });
         if !stays {
@@ -586,7 +595,7 @@ impl<S: Sys> Known<S> {
         &self,
         at: &mut At<'_, FamilyL>,
         who: Pid,
-    ) -> Option<(Ref<Member<S>>, signal::PendingDelivery<S>)> {
+    ) -> Option<(Ref<Member<S>>, signal::PendingWalk<S>)> {
         let child = self.living(who)?;
         let AtItsParentsEnd(signal) = (child.about).itself(at, |itself| itself.at_its_parents_end);
         let signal = signal.filter(|_| !wrong!(ADeathIsNoSignal))?;
@@ -666,8 +675,8 @@ impl<S: Sys> Known<S> {
 }
 
 /// What one hold of [`Known::leaves`] has done.
-/// Up to two >64-thread signal deliveries deferred until `FamilyL` is released.
-type PendingPair<S> = [Option<(Ref<Member<S>>, signal::PendingDelivery<S>)>; 2];
+/// Up to two >64-thread signal walks deferred until `FamilyL` is released.
+type PendingPair<S> = [Option<(Ref<Member<S>>, signal::PendingWalk<S>)>; 2];
 
 #[must_use]
 struct AHold<S: Sys> {
@@ -676,14 +685,14 @@ struct AHold<S: Sys> {
     /// Drop them once the lock is open.
     #[expect(dead_code, reason = "they only have to go")]
     gone: (Option<Person<S>>, Option<Leaving<S>>),
-    /// Any >64-thread signal deliveries to finish once `FamilyL` is open.
+    /// Any >64-thread signal walks to finish once `FamilyL` is open.
     pending: PendingPair<S>,
 }
 impl<S: Sys> AHold<S> {
     fn finish<H: Level>(&mut self, at: &mut At<'_, H>) {
         for slot in &mut self.pending {
             if let Some((member, pending)) = slot.take() {
-                member.signals.finish_delivery(at, pending);
+                member.signals.finish_walk(at, pending);
             }
         }
     }
@@ -1285,7 +1294,7 @@ impl<S: Sys> Member<S> {
     }
     /// Sends `signal` to everybody whom this process means by `whom`, as `kill(2)` has it.
     ///
-    /// Scans threads in 64-thread portions across all matching processes so no `FamilyL` or `SignalsL` hold
+    /// Scans processes and threads in budgeted portions (64 visits per hold) so no `FamilyL` or `SignalsL` hold
     /// exceeds 6,000 steps (N7). Returns `Ok(anybody)` (`false` -> `ESRCH`), or `Err(Unwritten)` if a signal would stop a process.
     pub(crate) fn send_to(
         &self,
@@ -1305,9 +1314,8 @@ impl<S: Sys> Member<S> {
         let mut group_filter: Option<Option<Group>> = None;
         let mut cursor_pid: Option<Pid> = None;
         let mut last_pid = highest;
-        let mut after_tid: Option<Tid> = None;
+        let mut resume: Option<(Ref<Member<S>>, signal::Walk)> = None;
         loop {
-            let mut pending_clear: Option<(Ref<Member<S>>, SignalSet, Tid)> = None;
             let next_step = self.family.known.with(at, |known, at| {
                 let group = *group_filter.get_or_insert_with(|| {
                     let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
@@ -1324,13 +1332,20 @@ impl<S: Sys> Member<S> {
                 });
                 let start = cursor_pid?;
                 let mut budget = signal::Budget::ONE_HOLD;
+                let mut used_resume = false;
                 for (pid, person) in known.between(start, last_pid) {
+                    if budget.is_empty() {
+                        return Some((pid, None));
+                    }
                     let its = person.belongs().map(|its| its.group);
                     let found = match person {
                         Person::Lives {
                             parent: Some(Pid::FIRST),
                             ..
                         } if known.leaving.is_some() && wrong!(OrphansOnTheirWayAreMissed) => {
+                            if !wrong!(ClearIsFreeInBudget) {
+                                budget.spend_one();
+                            }
                             continue;
                         }
                         Person::Lives {
@@ -1343,38 +1358,46 @@ impl<S: Sys> Member<S> {
                         Person::Left { .. }
                         | Person::Comes
                         | Person::Thread { .. }
-                        | Person::OnlyAName(_) => continue,
+                        | Person::OnlyAName(_) => {
+                            if !wrong!(ClearIsFreeInBudget) {
+                                budget.spend_one();
+                            }
+                            continue;
+                        }
                     };
                     if (group.is_some() && its != group) || left_out(pid) {
+                        if !wrong!(ClearIsFreeInBudget) {
+                            budget.spend_one();
+                        }
                         continue;
                     }
                     anybody = true;
-                    let resume_tid = after_tid.take();
+                    let saved = if used_resume {
+                        None
+                    } else {
+                        used_resume = true;
+                        resume.as_ref()
+                    };
                     if let (Some(sig), Found::Lives { member, process }) = (signal, found) {
                         let process = must(
                             process,
                             "somebody runs before the first process has a thread",
                         );
-                        match member.signals.gets_portion(
-                            at,
-                            process,
-                            sig,
-                            to,
-                            resume_tid,
-                            &mut budget,
-                        ) {
-                            Ok(signal::Delivered::Done { clear }) => {
-                                if let Some((gone, last_tid)) = clear {
-                                    pending_clear = Some((member.clone(), gone, last_tid));
-                                    return pid.after().map(|next| (next, None));
-                                }
+                        let walk = match saved {
+                            Some((prev, walk))
+                                if (ptr::eq(&raw const **prev, &raw const **member)
+                                    && walk.is_for(&member.signals))
+                                    || wrong!(WalkForgetsItsProcess) =>
+                            {
+                                *walk
                             }
-                            Ok(signal::Delivered::More { after, clear }) => {
-                                if let Some((gone, last_tid)) = clear {
-                                    pending_clear = Some((member.clone(), gone, last_tid));
-                                }
-                                return Some((pid, Some(after)));
+                            _ => signal::Walk::deliver(&member.signals, sig, to),
+                        };
+                        match member.signals.step_walk(at, process, walk, &mut budget) {
+                            Ok(Some(more)) => {
+                                return Some((pid, Some((member.clone(), more))));
                             }
+                            Ok(None) => {}
                             Err(why) => sent = Err(why),
                         }
                     } else {
@@ -1386,13 +1409,10 @@ impl<S: Sys> Member<S> {
                 }
                 None
             });
-            if let Some((member, gone, last_tid)) = pending_clear {
-                member.signals.finish_clear(at, gone, Some(last_tid));
-            }
             match next_step {
-                Some((next_pid, next_tid)) => {
+                Some((next_pid, next_resume)) => {
                     cursor_pid = Some(next_pid);
-                    after_tid = next_tid;
+                    resume = next_resume;
                 }
                 None => break,
             }

@@ -2033,3 +2033,45 @@ fn whoever_leaves_hears_nothing() {
         })
     })
 }
+
+/// `kill` to a group counts skipped processes in its hold budget so scanning past 2,000 others stays short.
+#[test]
+fn kill_past_others_stays_within_hold_budget() {
+    const LIMIT: u64 = 2_000;
+    alone(
+        "family::tests::kill_past_others_stays_within_hold_budget",
+        || {
+            static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+            let setup = Setup {
+                cpus: 1,
+                ram: 256 << 20,
+                drain: own_errands,
+            };
+            Fake::run(setup, |_, at, _| {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let taken: Vec<_> = (0..2000)
+                    .map(|_| {
+                        first
+                            .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                            .ok()
+                            .expect("a number")
+                    })
+                    .collect();
+                let (_, steps) = Fake::longest_hold(|| {
+                    let _ = first.send_to(at, Whom::OwnGroup, None, signal::To::Many);
+                });
+                taken
+                    .into_iter()
+                    .for_each(|child| first.never_comes(at, child));
+                Member::never_ran(&first, &mut at.lend());
+                drop(first);
+                own_errands(&mut at.lend());
+                assert!(
+                    steps < LIMIT,
+                    "kill hold exceeded budget: {steps} steps (limit {LIMIT})"
+                );
+            });
+        },
+    )
+}

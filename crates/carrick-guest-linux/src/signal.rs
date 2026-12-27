@@ -7,6 +7,7 @@
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
     family::Remains,
+    fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
 };
@@ -29,8 +30,8 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, Delivered, ForThread, OfProcess, PendingDelivery, SentToMany, ThreadPlace, To,
-    Unwritten, Whose, until_a_signal,
+    Budget, ForThread, OfProcess, PendingWalk, SentToMany, ThreadPlace, To, Unwritten, Walk, Whose,
+    until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
@@ -200,6 +201,7 @@ pub(crate) fn waits<S: Sys, T>(
 }
 
 /// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.
+#[cfg(carrick_planted)]
 fn take_fatal_at<S: Sys, H: Level>(
     at: &mut At<'_, H>,
     me: &LinuxThread<S>,
@@ -226,7 +228,7 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
     me: &LinuxThread<S>,
     mut once: impl FnMut(&mut W, Fatal) -> Result<T, Ended>,
 ) -> Result<T, Early> {
-    let mut saw_attention = false;
+    let mut changed_only_fatal = false;
     let done = loop {
         match once(at, Fatal(until_a_signal())) {
             Ok(got) => break Ok(got),
@@ -234,24 +236,27 @@ pub(crate) fn wait_until_fatal<S: Sys, W: AtWait<S>, T>(
             Err(Ended::TimedOut) => stop("a turn wait has no time limit"),
             Err(Ended::Attention(_)) => {
                 // Clear before inspecting so the next wait sleeps if only a caught signal waits,
-                // while any subsequent fatal signal posts a fresh alert.
-                let fatal = at.with_wait(|tok, current, process, _| {
+                // while any subsequent fatal signal posts a fresh alert. Marking `OnlyFatal` and
+                // passing on caught `for_process` signals happen in one `SignalsL` hold.
+                let outcome = at.with_wait(|tok, current, process, _| {
                     current.word().take_attention();
-                    let fatal = take_fatal_at(tok, me, process);
-                    if fatal.is_none() {
-                        me.signals().pass_on_for_wait(tok);
+                    match me.signals().takes_fatal_or_only_fatal(tok, process) {
+                        Err(signal) => {
+                            leaves_no_core_at(tok, me, signal);
+                            Err(signal)
+                        }
+                        Ok(changed) => Ok(changed),
                     }
-                    fatal
                 });
-                if fatal.is_some() {
-                    break Err(Early::Dying);
+                match outcome {
+                    Err(_) => break Err(Early::Dying),
+                    Ok(changed) => changed_only_fatal |= changed,
                 }
-                saw_attention = true;
             }
         }
     };
-    if saw_attention && done.is_ok() {
-        at.with_wait(|tok, _, _, thread| me.signals().repost_if_any(tok, thread));
+    if changed_only_fatal {
+        at.with_wait(|tok, _, _, thread| me.signals().leave_only_fatal(tok, thread));
     }
     done
 }

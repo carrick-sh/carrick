@@ -248,7 +248,6 @@ const WRITE: u64 = 1;
 #[cfg(target_arch = "x86_64")]
 const EXIT_GROUP: u64 = 231;
 #[cfg(target_arch = "x86_64")]
-#[cfg(target_arch = "x86_64")]
 const RT_SIGPROCMASK: u64 = 14;
 #[cfg(target_arch = "x86_64")]
 const CLONE: u64 = 56;

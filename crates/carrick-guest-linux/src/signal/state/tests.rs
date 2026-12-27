@@ -42,7 +42,8 @@ fn set(hex: &str) -> SignalSet {
 }
 /// What of this ends the process.
 fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<Signal> {
-    it.all.with(at, |all, _| {
+    let owner = it.owner();
+    it.all.with(at, |all, at| {
         let mut budget = Budget::ONE_HOLD;
         let now = match step.does {
             '=' | '+' | '-' => {
@@ -69,11 +70,17 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
                     handler,
                     ..SigAction::NONE
                 };
-                let _ = all.wants_first(step.signal(), new);
+                let _ = all.wants_first(owner, step.signal(), new);
                 Now::Nothing
             }
-            'k' => all.gets_portion(step.signal(), To::Process, None, &mut budget).0,
-            't' => all.gets_portion(step.signal(), To::Thread(Tid::FIRST), None, &mut budget).0,
+            'k' => {
+                let walk = Walk::deliver(it, step.signal(), To::Process);
+                all.step_walk(at, owner, walk, &mut budget).0
+            }
+            't' => {
+                let walk = Walk::deliver(it, step.signal(), To::Thread(Tid::FIRST));
+                all.step_walk(at, owner, walk, &mut budget).0
+            }
             ' ' => Now::Nothing,
             other => panic!("nobody does {other}"),
         };
@@ -123,9 +130,11 @@ fn a_fork_looks_for_signals_to_many() {
                     })
                 };
                 let gets = |at: &mut At<'_, Top>| {
-                    it.all.with(at, |all, _| {
+                    let owner = it.owner();
+                    it.all.with(at, |all, at| {
                         let mut budget = Budget::ONE_HOLD;
-                        let (now, _) = all.gets_portion(IT, to, None, &mut budget);
+                        let walk = Walk::deliver(&it, IT, to);
+                        let (now, _) = all.step_walk(at, owner, walk, &mut budget);
                         matches!(now, Now::TakeIt(_))
                     })
                 };
@@ -236,9 +245,11 @@ fn random_steps_do_what_linux_says() {
                     "what has ended it in line {n}: {line}"
                 );
                 ends += u32::from(end.is_some());
-                first
-                    .all
-                    .with(at, |all, _| all.child_has_ended_portion(None));
+                let owner = first.owner();
+                first.all.with(at, |all, at| {
+                    let mut budget = Budget::ONE_HOLD;
+                    all.child_has_ended_portion(at, owner, None, &mut budget)
+                });
                 assert_eq!(goes(at, &first, after), None, "process 1 has ended");
                 drop(child);
                 own_errands(&mut at.lend())
@@ -292,18 +303,19 @@ fn portioned_delivery_keeps_holds_short() {
                 });
             }
             // 1. Portioned process-wide delivery of SIGUSR1 across 200 threads.
+            let owner = it.owner();
             let (portions, steps) = Fake::longest_hold(|| {
-                let mut after = None;
+                let mut walk = Walk::deliver(&it, usr1, To::Process);
                 let mut portions = 0u32;
                 loop {
                     portions += 1;
-                    let delivered = it.all.with(at, |all, _| {
+                    let more = it.all.with(at, |all, at| {
                         let mut budget = Budget::ONE_HOLD;
-                        all.gets_portion(usr1, To::Process, after, &mut budget).1
+                        all.step_walk(at, owner, walk, &mut budget).1
                     });
-                    match delivered {
-                        Delivered::Done { .. } => break portions,
-                        Delivered::More { after: next, .. } => after = Some(next),
+                    match more {
+                        Some(next) => walk = next,
+                        None => break portions,
                     }
                 }
             });
@@ -346,4 +358,239 @@ fn portioned_delivery_keeps_holds_short() {
             own_errands(&mut at.lend())
         });
     })
+}
+
+/// SIG_IGN is still clearing the threads behind the 64th, and another thread sets a handler and sends one.
+#[test]
+fn a_signal_after_a_later_handler_stays() {
+    alone(
+        "signal::state::tests::a_signal_after_a_later_handler_stays",
+        || {
+            Fake::run(SETUP, |_, at, _| {
+                let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+                let owner = it.owner();
+                let usr2 = Signal::SIGUSR2;
+                for n in 2..=70 {
+                    it.adds_an_entry(at, Tid::new(n).expect("a tid"), usr2.into());
+                }
+                let last = Tid::new(70).expect("a tid");
+                let ignores = SigAction {
+                    handler: SigAction::IGNORE,
+                    ..SigAction::NONE
+                };
+                let catches = SigAction {
+                    handler: 0x1000.into(),
+                    ..SigAction::NONE
+                };
+                // Thread 1: the first hold of `wants`.
+                let (_, more) = it
+                    .all
+                    .with(at, |all, _| all.wants_first(owner, usr2, ignores));
+                // Thread 2: sigaction, which already sees SIG_IGN, and then tgkill.
+                assert_eq!(it.wants(at, usr2, catches).handler, SigAction::IGNORE);
+                it.all.with(at, |all, at| {
+                    let mut budget = Budget::ONE_HOLD;
+                    let walk = Walk::deliver(&it, usr2, To::Thread(last));
+                    let _ = all.step_walk(at, owner, walk, &mut budget);
+                });
+                assert!(it.waiting(at, last).has(usr2));
+                // Thread 1: the rest of `wants`.
+                it.finish_local_walk(at, more);
+                let has = it.waiting(at, last).has(usr2);
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(has, "a signal sent after the handler was set is gone");
+            });
+        },
+    )
+}
+
+/// SIGCONT is still clearing stop signals behind the 64th thread when a new stop signal arrives for thread 70.
+/// The stale SIGCONT walk stops on its next hold instead of deleting the newer stop signal.
+#[test]
+fn a_stop_after_sigcont_stays() {
+    alone("signal::state::tests::a_stop_after_sigcont_stays", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+            let owner = it.owner();
+            let stop = Signal::SIGTSTP;
+            for n in 2..=70 {
+                it.adds_an_entry(at, Tid::new(n).expect("a tid"), stop.into());
+            }
+            let last = Tid::new(70).expect("a tid");
+            // Thread 1: first hold of SIGCONT, pauses after 64 threads of clearing stop signals.
+            let more = it.all.with(at, |all, at| {
+                let mut budget = Budget::ONE_HOLD;
+                let walk = Walk::deliver(&it, Signal::SIGCONT, To::Process);
+                all.step_walk(at, owner, walk, &mut budget).1
+            });
+            assert!(more.is_some(), "SIGCONT clearing spans more than 64 threads");
+            // Thread 2: sends SIGTSTP to thread 70 (blocked), bumping stop_cont_epoch.
+            let mut stop_walk = Some(Walk::deliver(&it, stop, To::Thread(last)));
+            while let Some(walk) = stop_walk {
+                stop_walk = it.all.with(at, |all, at| {
+                    let mut budget = Budget::ONE_HOLD;
+                    all.step_walk(at, owner, walk, &mut budget).1
+                });
+            }
+            assert!(it.waiting(at, last).has(stop));
+            // Thread 1: resumes its stale SIGCONT walk.
+            it.finish_local_walk(at, more);
+            let has = it.waiting(at, last).has(stop);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(has, "a stop sent after SIGCONT is gone");
+        });
+    })
+}
+
+/// SIGCONT clearing counts in the spinlock hold budget, so a single hold never runs away across processes.
+#[test]
+fn sigcont_stays_within_hold_budget() {
+    const LIMIT: u64 = 2_000;
+    alone(
+        "signal::state::tests::sigcont_stays_within_hold_budget",
+        || {
+            Fake::run(SETUP, |_, at, _| {
+                let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+                let owner = it.owner();
+                for n in 2..=64 {
+                    it.adds_an_entry(at, Tid::new(n).expect("a tid"), SignalSet::EMPTY);
+                }
+                let (_, steps) = Fake::longest_hold(|| {
+                    it.all.with(at, |all, at| {
+                        let mut budget = Budget::ONE_HOLD;
+                        for _ in 0..8 {
+                            if budget.is_empty() {
+                                break;
+                            }
+                            let walk = Walk::deliver(&it, Signal::SIGCONT, To::Many);
+                            let _ = all.step_walk(at, owner, walk, &mut budget);
+                        }
+                    })
+                });
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(
+                    steps < LIMIT,
+                    "SIGCONT hold exceeded budget: {steps} steps (limit {LIMIT})"
+                );
+            });
+        },
+    )
+}
+
+/// When a child's end sends both orphan SIGCHLD and a custom exit signal past the first 64 blocked threads,
+/// both unfinished walks are kept and finish.
+#[test]
+fn both_child_signals_continue_past_portion() {
+    alone(
+        "signal::state::tests::both_child_signals_continue_past_portion",
+        || {
+            Fake::run(SETUP, |_, at, _| {
+                let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+                let chld = Signal::SIGCHLD;
+                let usr1 = Signal::SIGUSR1;
+                let both = SignalSet::from(chld).with(usr1.into());
+                it.wants(
+                    at,
+                    chld,
+                    SigAction {
+                        handler: 0x1000.into(),
+                        ..SigAction::NONE
+                    },
+                );
+                it.wants(
+                    at,
+                    usr1,
+                    SigAction {
+                        handler: 0x2000.into(),
+                        ..SigAction::NONE
+                    },
+                );
+                it.all.with(at, |all, _| {
+                    all.one_mut(Tid::FIRST).held_back = both;
+                });
+                for n in 2..=70 {
+                    let mask = if n == 70 { SignalSet::EMPTY } else { both };
+                    it.adds_an_entry(at, Tid::new(n).expect("a tid"), mask);
+                }
+                let owner = it.owner();
+                let mut walks: [Option<Walk>; 2] = [None, None];
+                let mut slot = 0usize;
+                it.all.with(at, |all, at| {
+                    let mut rest = both;
+                    while let Some(signal) = rest.lowest() {
+                        rest = rest.without(signal.into());
+                        let mut budget = Budget::ONE_HOLD;
+                        let (_, more) = match signal {
+                            Signal::SIGCHLD => {
+                                all.child_has_ended_portion(at, owner, None, &mut budget)
+                            }
+                            _ => {
+                                let walk = Walk::deliver(&it, signal, To::Process);
+                                all.step_walk(at, owner, walk, &mut budget)
+                            }
+                        };
+                        if let Some(w) = more {
+                            let target = if wrong!(SecondChildSignalIsDropped) {
+                                0
+                            } else {
+                                slot
+                            };
+                            walks[target] = Some(w);
+                            slot += 1;
+                        }
+                    }
+                });
+                let both_kept = walks[0].is_some() && walks[1].is_some();
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(both_kept, "both unfinished child signals continued");
+            });
+        },
+    )
+}
+
+/// If a default-ignored SIGCHLD is queued in portion 1 and then dropped in portion 2 when an unblocked thread
+/// is reached, `Signals::child` is cleared too so a later manual SIGCHLD does not carry stale child news.
+/// No mistake: checks P2 cleanup of `Signals::child` in `decide_unblocked`.
+#[test]
+fn default_ignored_sigchld_clears_child_news_in_later_portion() {
+    alone(
+        "signal::state::tests::default_ignored_sigchld_clears_child_news_in_later_portion",
+        || {
+            Fake::run(SETUP, |_, at, _| {
+                let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+                let chld = Signal::SIGCHLD;
+                let owner = it.owner();
+                it.all.with(at, |all, _| {
+                    all.one_mut(Tid::FIRST).held_back = chld.into();
+                });
+                for n in 2..=70 {
+                    let mask = if n == 70 {
+                        SignalSet::EMPTY
+                    } else {
+                        chld.into()
+                    };
+                    it.adds_an_entry(at, Tid::new(n).expect("a tid"), mask);
+                }
+                let news = ChildNews::new(Pid::FIRST, Uid(0), Status::Signalled(Signal::SIGTERM));
+                let more = it.all.with(at, |all, at| {
+                    let mut budget = Budget::ONE_HOLD;
+                    all.child_has_ended_portion(at, owner, Some(news), &mut budget)
+                        .1
+                });
+                assert!(more.is_some());
+                it.finish_local_walk(at, more);
+                let (has_chld, has_news) = it
+                    .all
+                    .with(at, |all, _| (all.for_process.has(chld), all.child.is_some()));
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(!has_chld, "default-ignored SIGCHLD was dropped in portion 2");
+                assert!(!has_news, "child news was cleared when SIGCHLD was dropped");
+            });
+        },
+    )
 }

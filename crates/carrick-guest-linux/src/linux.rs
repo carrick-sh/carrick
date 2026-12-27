@@ -341,7 +341,7 @@ where
     }
     #[cfg(carrick_planted)]
     fn repost_signals(&self, at: &mut At<'_, Drain>, thread: &carrick_kernel::Thread<S>) {
-        self.signals().repost_if_any(at, thread);
+        self.signals().leave_only_fatal(at, thread);
     }
 }
 /// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
