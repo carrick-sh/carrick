@@ -45,6 +45,12 @@ carrick_wire::mistakes! {
     TheKernelWaitsForNobody => [
         "carrick-kernel model::picks::many::nobody_is_left_to_pick" says "a thread sleeps for ever",
         "carrick-kernel model::picks::one::nobody_is_left_to_pick" says "a thread sleeps for ever"];
+    /// Somebody kills a thread that stands in line, and doesn't tell the line.
+    AKillForgetsTheLine => [
+        "carrick-kernel model::picks::many::whoever_is_killed_in_line_leaves" says "the line hears nothing of the kill",
+        "carrick-kernel model::picks::one::whoever_is_killed_in_line_leaves" says "the line hears nothing of the kill",
+        "carrick-kernel model::picks::many::whoever_is_killed_behind_another_leaves" says "the line hears nothing of the kill",
+        "carrick-kernel model::picks::one::whoever_is_killed_behind_another_leaves" says "the line hears nothing of the kill"];
     /// Only the thread that closes a process says that its CPU gives something. Nobody waits for the stack of another one.
     OnlyTheLastOneSaysThatItGives => [
         "carrick-kernel model::picks::many::a_stack_after_the_close" says "no memory, and a stack was on its way back",

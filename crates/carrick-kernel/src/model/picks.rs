@@ -16,7 +16,7 @@
 //! 4. If somebody has killed each program of a memory, it's marked without the picker.
 //! 5. The hold in which the last program of a memory closes says that what it had is on its way. The frames come in a later hold: in the
 //!    kernel they go through a CPU's list. Whoever is first in line stood there before, so nobody but the close can tell it.
-//! 6. Whoever needs no page any more leaves the line. A thread that is killed alone needs one only for its last word: its partner may sleep
+//! 6. Whoever needs no page any more leaves the line. For that, whoever kills a thread tells the line in the same step. A thread that is killed alone needs one only for its last word: its partner may sleep
 //!    on that.
 //! 7. If no program is left and nothing is on its way, a wish of the kernel's own hears that there is no memory.
 //!
@@ -30,7 +30,7 @@
 //!
 //! **What this leaves out.** Each program of the circle has one thread, so no sibling stands in line too. There are two memories at most. No page is
 //! there that nobody has used, and no CPU has a small stock. How the picker chooses is only "the largest". Loom switches threads by force
-//! twice at most, and once where three programs stand in line.
+//! twice at most, and once where three programs take part.
 use super::{
     machine::beside,
     memory::{Frame, over, take, with_free},
@@ -46,6 +46,8 @@ scenarios! {
     whoever_is_first_in_line_ends = the_first_ends::<ONE>, Some(1), Some(1);
     another_memory_ends_meanwhile = another_ends::<ONE>, Some(2), Some(2);
     whoever_needs_no_page_leaves = nobody_needs_it::<ONE>, Some(2), Some(2);
+    whoever_is_killed_in_line_leaves = killed_in_line::<ONE>, Some(2), Some(2);
+    whoever_is_killed_behind_another_leaves = killed_behind::<ONE>, Some(1), Some(1);
     nobody_is_left_to_pick = nobody_is_left::<ONE>, Some(2), Some(2);
     whoever_changes_the_memory_ends = the_circle::<ONE>, Some(2), Some(2);
     a_child_joins_a_memory_that_ends = a_child_joins::<ONE>, Some(2), Some(2);
@@ -274,7 +276,10 @@ impl<const ONE: bool> Machine<ONE> {
     }
     fn is_killed(&self, who: Who, whose: Whose) {
         self.line.with(&mut top(), |line, _| {
-            line.of_mut(whose).hears_of_a_kill(who)
+            let is_forgotten = wrong!(AKillForgetsTheLine) && line.stand.contains(&who);
+            if !is_forgotten {
+                line.of_mut(whose).hears_of_a_kill(who)
+            }
         });
         self.words[who as usize].kill(&mut top())
     }
@@ -456,6 +461,41 @@ fn nobody_needs_it<const ONE: bool>() {
     it.is_killed(Who::B, Whose::Bs);
     [b, picker].into_iter().for_each(join);
     is_over(&it, 4, &[])
+}
+/// The same, but the kill comes before C stands in line or while it does. The picker begins only then, so no time decides who has to end.
+fn killed_in_line<const ONE: bool>() {
+    let it = Machine::<ONE>::new(Some(3), 1);
+    let b = go!([it] it.computes(Who::B, Whose::Bs));
+    let c = go!([it] {
+        let got = it.stands_in_line(&mut top(), Who::C, Whose::Theirs, Need::Itself);
+        assert_eq!(got, Got::NotNeeded, "the line hears nothing of the kill");
+        it.closes(Who::C, Whose::Theirs);
+        it.closes(Who::D, Whose::Theirs);
+        it.is_killed(Who::B, Whose::Bs)
+    });
+    it.is_killed(Who::C, Whose::Theirs);
+    it.picks();
+    [b, c].into_iter().for_each(join);
+    is_over(&it, 4, &[])
+}
+/// D stands in line too, and needs its page. So B ends for D, and C leaves without a page, also from behind D.
+fn killed_behind<const ONE: bool>() {
+    let it = Machine::<ONE>::new(Some(3), 1);
+    let b = go!([it] it.computes(Who::B, Whose::Bs));
+    let d = go!([it] {
+        let got = it.stands_in_line(&mut top(), Who::D, Whose::Theirs, Need::Itself);
+        assert_eq!(got, Got::AFrame, "D goes on");
+        it.closes(Who::D, Whose::Theirs)
+    });
+    let c = go!([it] {
+        let got = it.stands_in_line(&mut top(), Who::C, Whose::Theirs, Need::Itself);
+        assert_ne!(got, Got::AFrame, "the line hears nothing of the kill");
+        it.closes(Who::C, Whose::Theirs)
+    });
+    it.is_killed(Who::C, Whose::Theirs);
+    it.picks();
+    [b, c, d].into_iter().for_each(join);
+    is_over(&it, 4, &[Whose::Bs])
 }
 /// The kernel wants two frames, and B has one. B goes for the first. For the second nobody is left.
 fn nobody_is_left<const ONE: bool>() {
