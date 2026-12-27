@@ -1,7 +1,7 @@
 {
   "program": "futex_locks",
   "arch": "x86_64",
-  "program_sha256": "a5151d324a33e6180e27cfc693b9642cb75fe697b951f1605f38d66e86b6da8a",
+  "program_sha256": "72c68a9551c00bf54dcf782a0642871f25db81cd181a0cf672311b5e086c834b",
   "args": [
     "processes"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8adfdb4eedfa7861147b2bce07da31f0234ee274014e4682c2c4a7afbd3afcd1",
+    "by_sha256": "1e55bd5555884e360f8a1478ee9f79a26a0fbd32aa2b35c39e1703bd61fd68ae",
     "noticed": [
       1,
       9,
