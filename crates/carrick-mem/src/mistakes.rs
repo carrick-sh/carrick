@@ -868,7 +868,7 @@ carrick_wire::mistakes! {
     RepairForgetsTheRest => [
         "carrick-ladder rows::a_copy_into_another_space" says "a new page is empty",
         "carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap" says "nobody has come to place 3",
-        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "nobody has come to place 2"];
+        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change"];
     /// A program that only reads a file takes a page of memory for each page of it.
     AReadTakesACopy => [
         "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
