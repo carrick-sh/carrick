@@ -2014,7 +2014,7 @@ impl<A: Arch> Desk<A> {
             self.asks.set(true);
             may = self.queue.with(at, |queue, _| {
                 let may = !(looks_again && self.checker.at_work());
-                if may {
+                if may && !wrong!(AnAwakeCpuCountsAsAsleep) {
                     queue.awake(self.cpu.id())
                 }
                 may

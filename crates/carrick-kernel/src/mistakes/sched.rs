@@ -17,6 +17,9 @@ carrick_wire::mistakes! {
     /// A thread is ready and no CPU sleeps. One is told all the same, though each looks for itself before it sleeps.
     WakesABusyCpu => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "1 wakes for one thread, and no CPU slept"];
+    /// A CPU's own alarm ends its sleep, and nobody hears of that. So whoever makes a thread ready tells it once more.
+    AnAwakeCpuCountsAsAsleep => ["carrick-ladder a_sleeping_cpu_is_woken_once"
+        says "1 wakes for one thread, and no CPU slept"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
