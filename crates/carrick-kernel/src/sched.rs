@@ -199,7 +199,8 @@ impl<S: Sys> ThisCpu<S> {
             if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
-            if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
+            let stays_set = wrong!(AnOldAlarmStaysSet);
+            if came & CpuHead::ALARM != 0 && !stays_set && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
             if !wrong!(LooksThenClears) {

@@ -416,6 +416,8 @@ fn who_leaves_owes_nothing() {
 }
 /// The first thread lends its memory to a child, and sleeps until that one has ended. It has shown that it sleeps soon and may be kept, but
 /// its child is new. So neither the child's first run nor the end of the loan is put off.
+/// No mistake: two rules forbid each of them, so one mistake alone doesn't show. Whoever is new hasn't shown anything and has saved nothing,
+/// and whoever leaves owes nothing.
 #[test]
 fn a_loan_begins_and_ends_at_once() {
     alone("debts::a_loan_begins_and_ends_at_once", || {
