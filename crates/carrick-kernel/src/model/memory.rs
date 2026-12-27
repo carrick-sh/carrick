@@ -67,12 +67,12 @@ scenarios! {
     a_long_run_asks_pockets = pocket_long_run::<ONE>, Some(2), Some(2);
     a_program_ends_with_pockets = pocket_program_ends::<ONE>, Some(2), Some(2);
 }
-type Frame<const ONE: bool> = Counted<Loom<ONE>>;
-fn take<const ONE: bool>() -> Option<Frame<ONE>> {
+pub(super) type Frame<const ONE: bool> = Counted<Loom<ONE>>;
+pub(super) fn take<const ONE: bool>() -> Option<Frame<ONE>> {
     Loom::<ONE>::memory().frames.take(&mut top()).ok()
 }
 /// So many CPUs with a thread each. `n` frames are free, and somebody has all others. This CPU is the first.
-fn with_free<const ONE: bool>(n: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>) {
+pub(super) fn with_free<const ONE: bool>(n: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>) {
     start_with::<ONE>(FEW, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
     let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
@@ -83,7 +83,7 @@ fn with_free<const ONE: bool>(n: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>
     drain_here::<Loom<ONE>>(&mut top().lend());
     (world, all)
 }
-fn over<const ONE: bool>(all: Vec<Frame<ONE>>) {
+pub(super) fn over<const ONE: bool>(all: Vec<Frame<ONE>>) {
     drain_here::<Loom<ONE>>(&mut top().lend());
     join_all::<ONE>();
     drop(all);
