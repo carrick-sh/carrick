@@ -16,11 +16,8 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it chooses the CPUs of another thread or process, which slice 5 brings",
-            },
+            due: Due::AlreadyIn(Slice(5)),
+            cpus: Cpus::Two("it takes one away from another thread, which has two"),
             ..Facts::of(Case {
                 name: "sched_setaffinity-others",
                 args: &["others"],
@@ -28,11 +25,8 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it chooses the CPUs of another thread or process, which slice 5 brings",
-            },
+            due: Due::AlreadyIn(Slice(5)),
+            cpus: Cpus::Two("it takes one away from another thread, which has two"),
             ..Facts::of(Case {
                 name: "sched_setaffinity-threads",
                 args: &["threads"],
@@ -40,7 +34,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             cpus: Cpus::Two("it moves threads from one to the other"),
             ..Facts::of(Case {
                 name: "sched_setaffinity-moves",
@@ -49,7 +43,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             cpus: Cpus::Two("it takes one away from a process that has two"),
             ..Facts::of(Case {
                 name: "sched_setaffinity-ended",

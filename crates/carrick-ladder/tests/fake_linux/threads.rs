@@ -1609,6 +1609,120 @@ fn a_childs_affinity_is_read_by_its_parent() {
         stop(host)
     })
 }
+/// A child computes on CPU 1, and its parent, which may only have CPU 0, sends it there. The child is held in its own code, so its CPU
+/// can't put it down yet. The parent's call returns only once it has, and both are on CPU 0 then.
+#[test]
+fn whoever_moves_another_one_waits_until_it_has_gone() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.may_run_on(0, 0b10);
+    all.comes_to(FIRST);
+    all.is_on(0);
+    all.ends();
+    let begins = all.here();
+    all.may_run_on(0, 0b01);
+    all.forks(child, 2);
+    // The child may wait for this CPU, and we hold that at the next place. So it goes first, and to the other CPU.
+    all.does([SCHED_YIELD, 0, 0]);
+    all.comes_to(SECOND);
+    all.may_run_on(2, 0b01);
+    all.comes_to(THIRD);
+    all.is_on(0);
+    all.runs_where(0, 0b01);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone(
+        "threads::whoever_moves_another_one_waits_until_it_has_gone",
+        || {
+            let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+            [FIRST, SECOND, THIRD]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let mut places: Vec<_> = host.held().iter().map(|(_, at)| *at).collect();
+            places.sort();
+            assert_eq!(places, [FIRST, SECOND], "both compute");
+            let before = host.counts();
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                host.held(),
+                [(CpuId(1), FIRST)],
+                "the call is over, and the other one is still there"
+            );
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let after = host.counts();
+            let left = after[Count::LeftCpu as usize] - before[Count::LeftCpu as usize];
+            assert_eq!(left, 3, "it leaves, and the caller goes there and back");
+            host.let_go(THIRD);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+            stop(host)
+        },
+    )
+}
+/// A child that may only have CPU 0 has ended, and nobody has waited for it. It still may, and gets another CPU instead.
+#[test]
+fn whoever_has_ended_keeps_its_cpus() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.may_run_on(0, 0b01);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.runs_where(2, 0b01);
+    all.may_run_on(2, 0b10);
+    all.runs_where(2, 0b10);
+    all.runs_where(0, 0b11);
+    all.waits_for_a_good_one(2);
+    all.0.push(Step::Store(OWN, 0b01));
+    all.asks(
+        [SET_AFFINITY, with_a_third(2, OWN as u32), 8],
+        Errno::ESRCH.into(),
+    );
+    all.ends();
+    alone("threads::whoever_has_ended_keeps_its_cpus", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        host.hold(FIRST);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        // Everything else is over now, and so is the child.
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "it has other CPUs than before"
+        );
+        stop(host)
+    })
+}
+const SET_AFFINITY: u64 = 203;
+const GET_AFFINITY: u64 = 204;
+const GET_CPU: u64 = 309;
+impl Family {
+    /// This thread, or the caller if it's 0, may run on these CPUs from now on.
+    fn may_run_on(&mut self, who: u32, cpus: u64) {
+        self.0.push(Step::Store(OWN, cpus));
+        self.asks([SET_AFFINITY, with_a_third(who, OWN as u32), 8], ().into())
+    }
+    /// It hears that this thread may run on these.
+    fn runs_where(&mut self, who: u32, cpus: u64) {
+        self.0.push(Step::Store(OWN, 0));
+        let get = [GET_AFFINITY, with_a_third(who, OWN as u32), 8];
+        self.0.push(Step::Call(get));
+        self.finds_at(OWN, cpus)
+    }
+    fn is_on(&mut self, cpu: u64) {
+        self.0.push(Step::Store(OWN, u64::MAX << 32));
+        self.asks([GET_CPU, OWN, 0], ().into());
+        self.finds_at(OWN, cpu | u64::MAX << 32)
+    }
+}
 /// One CPU, clock moved by hand: one thread yields just before its slice ends, beside one that computes.
 /// Each turn gets a whole slice, so both threads receive comparable CPU time.
 #[test]

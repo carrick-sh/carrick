@@ -2255,6 +2255,12 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
     });
     tid
 }
+impl Member<Fake> {
+    /// Which process and which thread this number names, dead or alive. `None` if nobody is called so.
+    fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
+        (self.family.known).with(at, |known, _| known.find(who))
+    }
+}
 /// As that thread's end. A test doesn't keep which one it is, so its number says that.
 fn a_thread_goes(at: &mut At<'_, Top>, of: &Member<Fake>, tid: Tid) {
     let nth = of.find(at, tid).expect("it's there").nth;
@@ -2748,7 +2754,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             let rest = signal::Rest::of(None, walk).expect("100 threads take more than a hold");
             let mut leaves = Some(Nth::FIRST);
             while let Some(one) = leaves.filter(|one| *one < nth) {
-                child.signals.thread_goes(&mut at.lend(), one);
+                child.signals.thread_goes(&mut at.lend(), one, Numbered::ByItself);
                 leaves = one.after()
             }
             let its = Called::new(pid(tid.get()), nth);

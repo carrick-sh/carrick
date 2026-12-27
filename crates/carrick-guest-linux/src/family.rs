@@ -6,11 +6,11 @@
 use super::{
     about::{About, EVERYBODY, Memory, OfTheMemory},
     fewer_in_the_model,
-    signal::{self, FromAChild, Nth},
+    signal::{self, FromAChild, Nth, Numbered, Sent},
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{ForkReady, Forked, Process, SiblingReady, Sole};
+use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Errno, Group, Itself, Orphans, Pid, Sees, Session, Signal, Status,
     Tid, ToGroup, WaitOptions, Whom, Word,
@@ -196,6 +196,8 @@ enum Person<S: Sys> {
     Left {
         belongs: Belongs,
         about: Ref<About<S>>,
+        /// Its first thread could run there: sched_getaffinity(2).
+        ran_on: Option<CpuSet>,
         #[cfg(carrick_planted)]
         robust_list: Word,
     },
@@ -287,7 +289,14 @@ pub(crate) struct Who {
 impl Who {
     /// Whether this is its process's first thread, which has the process's own number.
     fn is_first(self) -> bool {
-        self.thread == Tid::first_of(self.process)
+        self.numbered() == Numbered::AsItsProcess
+    }
+    fn numbered(self) -> Numbered {
+        if self.thread == Tid::first_of(self.process) {
+            Numbered::AsItsProcess
+        } else {
+            Numbered::ByItself
+        }
     }
 }
 /// What [`Member::finds`] brings back: the process's [`About`], and whether the number named this process or another one, decided in
@@ -571,7 +580,7 @@ impl<S: Sys> Known<S> {
         (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, the_rest, _kept_list) = match person {
+        let (parent, belongs, about, the_rest, ran_on, _kept_list) = match person {
             Person::Lives {
                 parent,
                 belongs,
@@ -586,6 +595,7 @@ impl<S: Sys> Known<S> {
                     *belongs,
                     member.about.clone(),
                     the_rest,
+                    member.signals.the_first_ran_on(at),
                     *robust_list,
                 )
             }
@@ -597,6 +607,7 @@ impl<S: Sys> Known<S> {
         let left = Person::Left {
             belongs,
             about,
+            ran_on,
             #[cfg(carrick_planted)]
             robust_list: if wrong!(TheDeadKeepTheirList) {
                 _kept_list
@@ -1321,26 +1332,54 @@ impl<S: Sys> Member<S> {
             }
         })
     }
-    /// Which process and which thread this number names, dead or alive. `None` if nobody is called so.
-    pub(crate) fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
-        (self.family.known).with(at, |known, _| known.find(who))
-    }
-    /// The kernel thread for `who` if it is a living process or a sibling thread, `Some(None)` if
-    /// it has ended without being waited for, or `None` if nobody has that number.
-    pub(crate) fn thread(
-        &self,
-        at: &mut At<'_, Top>,
-        who: Tid,
-    ) -> Option<Option<Ref<carrick_kernel::Thread<S>>>> {
+    /// Where the thread with this number may run: sched_getaffinity(2). Whoever has ended still counts, until its parent has waited for
+    /// it. `None` if nobody is called so. `Some(None)` if it's only about to begin, and nobody has kept it from any CPU.
+    pub(crate) fn runs_where(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Option<CpuSet>> {
         (self.family.known).with(at, |known, at| {
             let found = known.find(who)?;
             match &known.people.get(&found.process)?.person {
                 Person::Lives { member, .. } => {
-                    let nth = found.nth?;
-                    Some(member.signals.thread_of(at, nth))
+                    let its = member.signals.runs_where(at, found.nth?);
+                    if its.is_some() || !found.is_first() {
+                        return its.map(Some);
+                    }
+                    Some(member.signals.the_first_ran_on(at))
                 }
-                Person::Left { .. } => Some(None),
+                Person::Left { ran_on, .. } => Some(*ran_on),
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+    /// The thread with this number may only run there from now on: sched_setaffinity(2). The machine has some of these CPUs.
+    ///
+    /// Everybody finds only those of its own container. In there each program is root and may do this to everybody.
+    ///
+    /// This is one hold of the family's lock. So whoever ends keeps either what it had before, or this.
+    pub(crate) fn sends(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Tid,
+        to: CpuSet,
+    ) -> Result<Sent<S>, Errno> {
+        (self.family.known).with(at, |known, at| {
+            let found = known.find(who).ok_or(Errno::ESRCH)?;
+            if to.is_empty() {
+                return Err(Errno::EINVAL);
+            }
+            let numbered = found.numbered();
+            let its = known.people.get_mut(&found.process);
+            match &mut must(its, ASKS).person {
+                Person::Lives { member, .. } => {
+                    let sent = found
+                        .nth
+                        .and_then(|nth| member.signals.sends(at, nth, numbered, to));
+                    sent.ok_or(Errno::ESRCH)
+                }
+                Person::Left { ran_on, .. } => {
+                    *ran_on = Some(to);
+                    Ok(Sent::IsOver)
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }
         })
     }
@@ -2038,8 +2077,13 @@ impl<S: Sys> Member<S> {
     /// It's on its way out, and nobody finds it any more. Its signal state goes (passing on any process signals), and its
     /// number is free again. The first thread's number stays with the process.
     pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
-        self.signals.thread_goes(at, its.nth);
         let number = its.number();
+        let numbered = if number == self.pid {
+            Numbered::AsItsProcess
+        } else {
+            Numbered::ByItself
+        };
+        self.signals.thread_goes(at, its.nth, numbered);
         if number == self.pid || wrong!(AThreadsNumberStaysTaken) {
             return;
         }
