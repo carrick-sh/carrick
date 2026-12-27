@@ -86,6 +86,8 @@ struct OneCpu {
     /// What `steps` was when it last opened one, and the most of them from one such moment to the next.
     opened: AtomicU64,
     longest_way: AtomicU64,
+    #[cfg(not(target_os = "none"))]
+    pocket: UnsafeCell<carrick_mem::Pocket<OneEach>>,
 }
 /// More spinlocks than anybody holds at once. Each has a level of its own.
 const DEEPEST: usize = 16;
@@ -96,7 +98,7 @@ struct All {
     drain: UnsafeCell<Errands>,
     cpus: [OneCpu; MAX_CPUS],
 }
-// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list, clock and `then` are its own.
+// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list, clock, pocket and `then` are its own.
 unsafe impl Sync for All {}
 static ALL: All = All {
     ready: AtomicBool::new(false),
@@ -117,6 +119,8 @@ static ALL: All = All {
             exclusive_touches: AtomicU64::new(0),
             opened: AtomicU64::new(0),
             longest_way: AtomicU64::new(0),
+            #[cfg(not(target_os = "none"))]
+            pocket: UnsafeCell::new(carrick_mem::Pocket::empty()),
         }
     }; MAX_CPUS],
 };
@@ -310,10 +314,18 @@ pub(crate) fn errands(at: &mut At<'_, Drain>) {
 
 /// See [`OneEach::brings`].
 static AT_ONCE: AtomicUsize = AtomicUsize::new(1);
+/// See [`OneEach::set_pocket_limit`].
+#[cfg(not(target_os = "none"))]
+static POCKET_LIMIT: AtomicUsize = AtomicUsize::new(0);
 impl OneEach {
     /// From now on, one fault may bring so many pages of an image.
     pub fn brings(pages: Pages) {
         AT_ONCE.store(pages.0, Relaxed)
+    }
+    /// Sets how many frames a CPU's pocket may refill on host tests. `0` leaves pockets disabled.
+    #[cfg(not(target_os = "none"))]
+    pub fn set_pocket_limit(pages: Pages) {
+        POCKET_LIMIT.store(pages.0, Relaxed)
     }
 }
 impl Sys for OneEach {
@@ -357,6 +369,18 @@ impl Sys for OneEach {
         let touches = &here().exclusive_touches;
         touches.store(touches.load(Relaxed) + 1, Relaxed);
         OneEach::here_is(Place::ExclusiveTouch);
+    }
+    #[cfg(not(target_os = "none"))]
+    fn with_pocket<R>(f: impl FnOnce(&mut carrick_mem::Pocket<OneEach>) -> R) -> Option<R> {
+        if POCKET_LIMIT.load(Relaxed) == 0 {
+            return None;
+        }
+        // SAFETY: each CPU owns its own pocket, and `f` never sleeps or switches CPUs.
+        Some(f(unsafe { &mut *here().pocket.get() }))
+    }
+    #[cfg(not(target_os = "none"))]
+    fn pocket_limit(_all: Pages) -> Pages {
+        Pages(POCKET_LIMIT.load(Relaxed))
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
