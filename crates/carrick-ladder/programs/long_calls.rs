@@ -126,7 +126,11 @@ fn few() {
     if child == 0 {
         exit(if own == 0x5a { 3 } else { 4 })
     }
-    say(b"  its child's end ", end_of(child).into());
+    let end = end_of(child);
+    say(b"  its child's end ", end.into());
+    if end != 3 << 8 {
+        stop(b"  that is another end than it should have: ", end.into())
+    }
     title(b"`close_range` with 300 descriptors");
     let (many, ends) = Many::pipes();
     let from = Many::has(ends, FEW);

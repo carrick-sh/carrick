@@ -277,11 +277,26 @@ fn processes() {
         KEPT.iter().for_each(Place::begins);
         READY.store(0, Ordering::SeqCst);
         let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], has_two_more, how));
-        if how == 1 {
-            until(|| READY.load(Ordering::SeqCst) == 1);
+        let expected = if how == 1 {
+            // A child that has got no thread ends by itself, and is never ready.
+            const WNOHANG: u64 = 1;
+            until(|| {
+                let has_ended = must(call(WAIT4, [child, 0, WNOHANG])) != 0;
+                if has_ended {
+                    stop(b"  it has ended before its parent kills it: ", child as i64)
+                }
+                READY.load(Ordering::SeqCst) == 1
+            });
             must(call(KILL, [child, SIGKILL]));
+            SIGKILL as u32
+        } else {
+            0
+        };
+        let end = end_of(child);
+        say(b"    its end ", end.into());
+        if end != expected {
+            stop(b"  that is another end than it should have: ", end.into())
         }
-        say(b"    its end ", end_of(child).into());
         for place in &KEPT {
             say(b"    there ", place.get());
         }
