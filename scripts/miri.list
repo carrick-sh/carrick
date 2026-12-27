@@ -87,6 +87,7 @@ carrick-ladder images each_image_has_another_number
 
 # The fake CPU, in 32 different orders.
 [threads] -Zmiri-ignore-leaks -Zmiri-many-seeds=0..32
+carrick-ladder fake_cpu a_clock_that_stops_never_goes_back
 carrick-ladder fake_cpu a_cpu_is_told_nothing_that_nobody_promised
 carrick-ladder fake_cpu a_seat_may_go_before_queue_returns
 carrick-ladder fake_cpu a_thread_sleeps_until_it_is_queued

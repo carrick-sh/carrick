@@ -43,7 +43,7 @@ use std::{
     panic, process,
     ptr::{self, NonNull},
     sync::{
-        Condvar, Mutex, MutexGuard, OnceLock,
+        Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -89,8 +89,12 @@ pub struct Machine {
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
-    /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
-    stands: AtomicU64,
+    /// What time it is, once the [`Host`] has stopped the clock. Whoever looks at the clock has this lock from the first step to the last,
+    /// and so has the host while it stops it. Without that a CPU could look in between, and time would go back for it.
+    stands: RwLock<Option<Ticks>>,
+    /// The latest time that anybody has seen on the running clock.
+    #[cfg(carrick_planted)]
+    seen: AtomicU64,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -194,7 +198,9 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
-            stands: AtomicU64::new(0),
+            stands: RwLock::new(None),
+            #[cfg(carrick_planted)]
+            seen: AtomicU64::new(0),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
@@ -306,17 +312,20 @@ impl Machine {
     }
     /// What time it is, if the [`Host`] has stopped the clock. Then no alarm rings.
     fn stands(&self) -> Option<Ticks> {
-        // Whoever sees the time sees nothing else by that.
-        let stands = self.stands.load(Relaxed);
-        (stands != 0).then_some(Ticks(stands))
+        *self.stands.read().expect("a panic ends the process")
     }
     fn now(&self) -> Ticks {
-        if let Some(stands) = self.stands() {
-            return stands;
-        }
+        let stands = self.stands.read().expect("a panic ends the process");
+        stands.unwrap_or_else(|| self.runs())
+    }
+    /// What the running clock says. Whoever asks has the lock of [`stands`](Machine::stands).
+    fn runs(&self) -> Ticks {
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
-        Ticks(since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed))
+        let now = since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed);
+        #[cfg(carrick_planted)]
+        self.seen.fetch_max(now, Relaxed);
+        Ticks(now)
     }
 
     fn wake(&self, cpu: CpuId) {
