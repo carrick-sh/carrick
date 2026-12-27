@@ -122,6 +122,11 @@ impl Machine {
     pub fn counts(&self) -> [u64; Count::ALL] {
         self.0.link.counts()
     }
+    /// Per-CPU lock, clear, fault, flush, and shared-touch counters (measurement branch).
+    #[doc(hidden)]
+    pub fn lock_stats(&self) -> (u64, Vec<carrick_machine::CpuLockStats>) {
+        self.0.link.lock_stats()
+    }
     /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
     /// kernel tells nobody: that would never come, and nobody would wake the test.
     #[doc(hidden)]

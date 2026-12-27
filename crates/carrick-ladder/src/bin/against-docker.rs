@@ -175,11 +175,15 @@ got some of them, the timed one had fewer, and nobody can tell."
     let time = |timed: &Timed| {
         let right = images.right(timed);
         println!("\n{}, {TURNS} times each, by turns:", said_as(timed));
-        by_turns(
+        let row_stats =
+            std::sync::Mutex::new(LockRow::default());
+        let turns = by_turns(
             || images.run(timed, &right),
-            || on_carrick(&kernel, timed, &right, &side, has_been),
+            || on_carrick(&kernel, timed, &right, &side, has_been, &row_stats),
             |turn| println!("  {turn}"),
-        )
+        );
+        row_stats.into_inner().expect("stats lock").says(timed.name);
+        turns
     };
     let mut answers = Vec::new();
     for timed in asked.programs() {
@@ -316,12 +320,14 @@ fn on_carrick(
     right: &Right,
     side: &SideCpus,
     has_been: HasBeen,
+    row_stats: &std::sync::Mutex<LockRow>,
 ) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
         let look = || (side.known != Known::Virtual).then(counted);
         let (before, busy) = (look(), cpu_time());
-        let runs = (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, side, has_been));
+        let runs =
+            (0..timed.starts.0).map(|_| once_on_carrick(kernel, timed, side, has_been, row_stats));
         let runs: Vec<_> = runs.collect();
         let (after, busy) = (look(), cpu_time() - busy);
         for once in &runs {
@@ -357,7 +363,13 @@ struct Once {
     refused: u64,
     calls: Calls,
 }
-fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: HasBeen) -> Once {
+fn once_on_carrick(
+    kernel: &System,
+    timed: &Timed,
+    side: &SideCpus,
+    has_been: HasBeen,
+    row_stats: &std::sync::Mutex<LockRow>,
+) -> Once {
     let machine = machine(kernel, side).start(LIMIT).expect("a machine");
     if side.known != Known::Virtual {
         // The one that watches for a machine that hangs is among them.
@@ -376,12 +388,17 @@ fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: Ha
         ..launch_timed(timed).expect("its image")
     };
     let before = machine.count_so_far(Count::Call);
+    let locks_before = machine.lock_stats();
     let (start, busy) = (Instant::now(), cpu_time());
     let output = machine.run(launch).and_then(Running::wait_with_output);
     let (took, cpu) = (start.elapsed(), cpu_time() - busy);
     let output = output.expect("it runs");
     let refused = machine.entry_refusals();
     let calls = Calls(machine.count_so_far(Count::Call) - before);
+    let after = machine.lock_stats();
+    let mut row = row_stats.lock().expect("stats lock");
+    row.adds(&locks_before, &after, took, cpu);
+    drop(row);
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Once {
         took,
@@ -537,4 +554,54 @@ fn cpu() -> String {
         .find_map(|line| line.strip_prefix("model name"));
     let name = name.map(|name| name.trim_start_matches([' ', '\t', ':']));
     name.unwrap_or("a CPU without a name").to_owned()
+}
+
+type LockLook = (u64, Vec<carrick_machine::CpuLockStats>);
+/// For measuring only: what the kernel's lock took of one row, over all its runs on carrick.
+#[derive(Default)]
+struct LockRow {
+    hz: f64,
+    runs: f64,
+    cpus: f64,
+    took: f64,
+    busy: f64,
+    /// Holds, waits and held time in seconds, and the longest wait.
+    levels: [(f64, f64, f64, f64); carrick_wire::LOCK_KINDS],
+}
+impl LockRow {
+    fn adds(&mut self, before: &LockLook, after: &LockLook, took: Duration, cpu: Duration) {
+        self.hz = after.0 as f64;
+        self.runs += 1.0;
+        self.cpus = after.1.len() as f64;
+        self.took += took.as_secs_f64();
+        self.busy += cpu.as_secs_f64();
+        for (old, new) in before.1.iter().zip(&after.1) {
+            for ((old, new), sum) in old.locks.iter().zip(&new.locks).zip(&mut self.levels) {
+                sum.0 += (new.holds - old.holds) as f64;
+                sum.1 += (new.wait_ticks - old.wait_ticks) as f64 / self.hz;
+                sum.2 += (new.hold_ticks - old.hold_ticks) as f64 / self.hz;
+                sum.3 = sum.3.max(new.max_wait as f64 / self.hz);
+            }
+        }
+    }
+    fn says(&self, name: &str) {
+        if self.runs == 0.0 {
+            return;
+        }
+        let inside = |i: usize| carrick_wire::LOCK_NAMES[i].ends_with("inside");
+        let outer = || self.levels.iter().enumerate().filter(|(i, _)| !inside(*i));
+        let waits: f64 = outer().map(|(_, l)| l.1).sum();
+        let held: f64 = outer().map(|(_, l)| l.2).sum();
+        let share = |part: f64| 100.0 * part / self.busy;
+        println!(
+            "  LOCK {name}: a run took {:.0} ms and {:.0} ms of CPU time on {} CPUs. Waiting for the lock {:.1}% of the CPU time, holding it {:.1}%. It was held {:.1}% of the time",
+            1e3 * self.took / self.runs, 1e3 * self.busy / self.runs, self.cpus, share(waits), share(held), 100.0 * held / self.took
+        );
+        for (i, l) in self.levels.iter().enumerate().filter(|(_, l)| l.0 > 0.0) {
+            println!(
+                "  LOCK   {:<13} {:>9.0} holds, waits {:>5.1}%, holds {:>5.1}%, {:>5.0} ns each, longest wait {:>7.1} us",
+                carrick_wire::LOCK_NAMES[i], l.0 / self.runs, share(l.1), share(l.2), 1e9 * l.2 / l.0, 1e6 * l.3
+            );
+        }
+    }
 }

@@ -73,6 +73,12 @@ pub unsafe trait Platform: Sized + 'static {
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
     fn try_again(tries: u32) -> bool;
+    /// Current CPU counter in raw ticks (cntvct_el0 / tsc), for lock measurement.
+    fn now_ticks() -> u64 {
+        0
+    }
+    /// Records one lock acquire/release on this CPU's lock-free stats block.
+    fn record_lock(_rank: u8, _shared: bool, _wait: u64, _hold: u64) {}
     /// Does this happen here, because a test wants it? Every call is one of the places that the test tries. Only a machine
     /// with planted mistakes ever says yes.
     fn stumbles(_: Stumble) -> bool {
