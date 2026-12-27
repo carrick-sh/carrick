@@ -1138,6 +1138,12 @@ impl<S: Sys> OfProcess<S> {
             all.each.insert(place, tid, OfOne::empty(held_back, runs));
         })
     }
+    /// The kernel thread for `tid`, if it still lives.
+    pub(crate) fn thread_of(&self, at: &mut At<'_, FamilyL>, tid: Tid) -> Option<Ref<Thread<S>>> {
+        self.all.with(at, |all, _| {
+            all.each.get(&tid).and_then(|one| one.runs.clone())
+        })
+    }
     /// Returns the first live thread's kernel handle, if any (used by the loom model).
     #[cfg(test)]
     pub(crate) fn first_thread<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Thread<S>>> {
