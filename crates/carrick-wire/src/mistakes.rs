@@ -36,6 +36,9 @@ crate::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
         "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
+    /// A test wants no time slice to end, and they do. Then a program with one CPU runs another way each time, and a kill may miss its
+    /// place by chance.
+    ATestCantStopSlices => ["carrick-ladder a_kill_ends_file_and_page_waits" says "time slices ended, and none should"];
     /// "At every place" is the same word as "there, and its thread is late". So it happens nowhere.
     OftenIsLate => ["carrick-ladder every_wait_may_take_a_while" says "nobody has queued for what was there"];
     /// A kernel says more than there is room for, and its record says that all of it is there.

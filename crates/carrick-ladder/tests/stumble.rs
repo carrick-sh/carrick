@@ -297,13 +297,6 @@ impl Stumbles {
         let counts = self.machine.counts();
         counts[Count::Call as usize] + counts[Count::Fault as usize]
     }
-    /// How often a thread has lost its CPU in the middle of its program. Another one goes on then, so from there on the order may be new.
-    ///
-    /// Bare: a count of turns.
-    fn turns_cut(&self) -> u64 {
-        let counts = self.machine.counts();
-        counts[Count::SliceEnd as usize] + counts[Count::Preempted as usize]
-    }
     /// Whoever waits for this machine begins to do so now.
     fn gets_on(&self) -> GetsOn {
         GetsOn::new(HANGS, Instant::now(), Work(self.work()))
@@ -367,9 +360,8 @@ impl Stumbles {
         }
     }
     /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
-    /// if a multi-process race ended before reaching `place`.
-    fn kills_at(&mut self, program: &Program, place: Place) -> Result<KillAt, String> {
-        let before = self.turns_cut();
+    /// if a multi-process race ended before reaching `place`. Returns `Ok(true)` if killed there.
+    fn kills_at(&mut self, program: &Program, place: Place) -> Result<bool, String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
         let running = program.runs_in(&self.machine).map_err(last_words)?;
         let next = self.launches + 1;
@@ -393,7 +385,7 @@ impl Stumbles {
                     }
                     let next = self.greets(Stumble::WaitOnce);
                     next.map_err(|why| format!("the next program: {why}"))?;
-                    Ok(KillAt::ItsPlace)
+                    Ok(true)
                 }
                 end => Err(format!("it was killed there, and its end is {end:?}")),
             }
@@ -401,7 +393,7 @@ impl Stumbles {
             let ran = self.ends(Ok(running), false)?;
             ran.is_as_on_linux(program)?;
             self.leaves_nothing()?;
-            Ok(KillAt::Nowhere(Order::of(self.turns_cut() - before)))
+            Ok(false)
         }
     }
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
@@ -954,126 +946,6 @@ impl Together {
             missed > tried / Self::ONE_IN
         }
     }
-}
-/// Whether a thread lost its CPU in the middle of its program during a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Order {
-    /// On one CPU each such run goes the same way.
-    Always,
-    /// A slice ended, or something else took the CPU away. The threads may have come in another order than in any other run.
-    Cut,
-}
-impl Order {
-    /// Bare: `cuts` is a count of turns.
-    fn of(cuts: u64) -> Order {
-        if cuts == 0 { Order::Always } else { Order::Cut }
-    }
-}
-/// What has come of a kill that waits for one place.
-enum KillAt {
-    ItsPlace,
-    /// The program never got there, and ended as on Linux.
-    Nowhere(Order),
-}
-/// The kills of one program, each at a place of its own.
-struct Kills {
-    its_runs: Runs,
-    /// Bare: `tried` and the next two are counts of runs.
-    tried: u32,
-    missed: u32,
-    /// So many of the missed ones, and no slice ended in those.
-    missed_uncut: u32,
-}
-impl Kills {
-    fn new(its_runs: Runs) -> Kills {
-        Kills {
-            its_runs,
-            tried: 0,
-            missed: 0,
-            missed_uncut: 0,
-        }
-    }
-    fn has_tried(&mut self, came: KillAt) {
-        self.tried += 1;
-        if let KillAt::Nowhere(order) = came {
-            self.missed += 1;
-            self.missed_uncut += u32::from(order == Order::Always);
-        }
-    }
-    /// If each run goes its own way, a few may miss their place, and nobody has to say why. If they all go the same way, only a thread
-    /// that loses its CPU changes that, and the kernel counts it. The places come from a run without such a cut: [`names_places`]. So
-    /// whoever misses one without a cut is wrong, even if it's only one.
-    fn are_right(&self) -> Result<(), String> {
-        let Kills {
-            tried,
-            missed,
-            missed_uncut,
-            ..
-        } = *self;
-        if missed == tried {
-            return Err("never reached any wait to kill".into());
-        }
-        if self.its_runs == Runs::TheSameWay && missed_uncut > 0 && !wrong!(AMissNeedsNoCut) {
-            return Err(format!(
-                "missed {missed_uncut} of {tried} waits on one CPU, and no slice ended there"
-            ));
-        }
-        let most = tried / Together::ONE_IN;
-        if missed > most && !wrong!(ACutExcusesAll) {
-            return Err(format!(
-                "missed {missed} of {tried} waits (allowed at most {most})"
-            ));
-        }
-        Ok(())
-    }
-}
-/// How a program's threads come after each other in one run, compared with the next one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Runs {
-    /// In the same order, as long as nobody loses its CPU in between.
-    TheSameWay,
-    /// One CPU is faster than the other, or time decides in [another way](NEVER_THE_SAME).
-    EachItsOwn,
-}
-/// Of the programs in [`kill_at_each_wait`] that have one CPU, only these don't always run the same way:
-/// - Each of the two processes of the first one gives up its turn until the other has read something. So it counts how long the host
-///   takes for an answer, with no slice that ends.
-/// - The others are shells with many children. They take longer than a slice, so one ends in every run.
-const NEVER_THE_SAME: [&str; 5] = [
-    "one_position-together",
-    "debian-one_by_one",
-    "debian-demonstration",
-    "alpine-one_by_one",
-    "alpine-demonstration",
-];
-impl Runs {
-    fn of(name: &str, cpus: u32) -> Runs {
-        if cpus > 1 || NEVER_THE_SAME.contains(&name) {
-            Runs::EachItsOwn
-        } else {
-            Runs::TheSameWay
-        }
-    }
-}
-/// So many runs may name the places, until one of them has no cut. Beside 16 busy processes, 4 of 420 had one.
-const LOOKS: u32 = 20;
-/// What `look` has found in the first run that may name places, and how many runs that took.
-///
-/// Bare: a count of runs.
-fn names_places<T>(
-    its_runs: Runs,
-    mut look: impl FnMut() -> Result<(T, Order), String>,
-) -> Result<(T, u32), String> {
-    for run in 1..=LOOKS {
-        let (its, order) = look()?;
-        let is_as_all = its_runs == Runs::EachItsOwn || order == Order::Always;
-        if is_as_all || wrong!(ACutRunNamesThePlaces) {
-            return Ok((its, run));
-        }
-    }
-    Err(format!(
-        "a slice ended in each of the {LOOKS} runs that were to name its places"
-    ))
 }
 /// One program, which stumbles at one place after another.
 struct Trial<'a> {
@@ -1744,61 +1616,6 @@ fn a_program_alone_may_miss_many_places() {
     assert_eq!(says(None, most), Ok(()));
     says(None, most + 1).expect_err("the names are no good");
 }
-/// On one CPU the threads come in the same order each time, unless one of them loses its CPU. The kernel counts that.
-#[test]
-fn a_kill_may_miss_its_place_only_after_a_cut() {
-    const ALL: u32 = 100;
-    let says = |its_runs, missed: u32, order| {
-        let mut kills = Kills::new(its_runs);
-        for run in 0..ALL {
-            kills.has_tried(if run < missed {
-                KillAt::Nowhere(order)
-            } else {
-                KillAt::ItsPlace
-            })
-        }
-        kills.are_right()
-    };
-    use Order::{Always, Cut};
-    use Runs::{EachItsOwn, TheSameWay};
-    let most = ALL / Together::ONE_IN;
-    assert_eq!(says(TheSameWay, 0, Always), Ok(()));
-    says(TheSameWay, 1, Always).expect_err("one CPU misses a place, and nobody cut its order");
-    assert_eq!(says(TheSameWay, most, Cut), Ok(()), "a slice ended there");
-    says(TheSameWay, most + 1, Cut).expect_err("a cut excuses more than a few");
-    assert_eq!(
-        says(EachItsOwn, most, Always),
-        Ok(()),
-        "each run is another"
-    );
-    says(EachItsOwn, most + 1, Cut).expect_err("a cut excuses more than a few");
-}
-/// Only a run without a cut goes the way that all others go. So on one CPU no other may name the places.
-#[test]
-fn a_run_with_a_cut_names_no_places() {
-    use Order::{Always, Cut};
-    use Runs::{EachItsOwn, TheSameWay};
-    let names = |its_runs, cuts: u32| {
-        let mut run = 0;
-        names_places(its_runs, || {
-            run += 1;
-            Ok((run, if run <= cuts { Cut } else { Always }))
-        })
-    };
-    assert_eq!(names(TheSameWay, 0), Ok((1, 1)));
-    assert_eq!(
-        names(TheSameWay, 2),
-        Ok((3, 3)),
-        "the places are those of a run with a cut"
-    );
-    assert_eq!(names(TheSameWay, LOOKS - 1), Ok((LOOKS, LOOKS)));
-    names(TheSameWay, LOOKS).expect_err("it looks for ever, or takes a run with a cut");
-    assert_eq!(
-        names(EachItsOwn, 1),
-        Ok((1, 1)),
-        "no run is like another anyway"
-    );
-}
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
 #[test]
 #[cfg_attr(
@@ -1852,8 +1669,7 @@ fn a_kill_ends_an_exec_at_each_wait() {
 /// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
 /// lets the next program run cleanly.
 ///
-/// If a slice ends at a rare moment in the run that names the places, many of them are in no other run: once it was 44 of 136. So where
-/// all go the same way, a run without that names them. Each place is tried.
+/// With one CPU no time slice ends here. So each run of a program goes the same way, and none may miss its place.
 fn kill_at_each_wait(programs: &[Program]) {
     let only = env::var("CARRICK_ONLY").ok();
     let wrong = side_by_side(programs, |_, program| {
@@ -1862,14 +1678,13 @@ fn kill_at_each_wait(programs: &[Program]) {
         }
         let cpus = if ON_TWO.contains(&program.name) { 2 } else { 1 };
         let mut test = Stumbles::new(cpus);
-        let its_runs = Runs::of(program.name, cpus);
-        let named = names_places(its_runs, || {
-            let before = test.turns_cut();
-            let its = test.looks_at(program, Stumble::WaitOnce, 0)?;
-            Ok((its, Order::of(test.turns_cut() - before)))
-        });
-        let (its, looks) = match named {
-            Ok(named) => named,
+        if cpus == 1 {
+            test.test().no_slice_ends()
+        }
+        let slices = |test: &Stumbles| test.machine.counts()[Count::SliceEnd as usize];
+        let before = slices(&test);
+        let its = match test.looks_at(program, Stumble::WaitOnce, 0) {
+            Ok(its) => its,
             Err(why) => return vec![format!("{}: nothing happens to it: {why}", program.name)],
         };
         let places: Vec<_> = its
@@ -1899,24 +1714,49 @@ fn kill_at_each_wait(programs: &[Program]) {
         {
             return vec!["one_position has no object-page waits".into()];
         }
-        let mut kills = Kills::new(its_runs);
+        let (mut killed, mut missed, mut wrong) = (0u32, 0u32, Vec::new());
         for &place in &places {
             match test.kills_at(program, place) {
-                Ok(came) => kills.has_tried(came),
+                Ok(true) => killed += 1,
+                Ok(false) => missed += 1,
                 Err(why) => {
-                    let place = its.name(Spots::Late(place));
-                    return vec![format!("{} at {place}: {why}", program.name)];
+                    wrong.push(format!(
+                        "{} at {}: {why}",
+                        program.name,
+                        its.name(Spots::Late(place))
+                    ));
+                    break;
                 }
             }
         }
-        println!(
-            "{} on {cpus} CPUs: missed {} of {} wait kinds, {} of them without a cut. Run {looks} named them",
-            program.name, kills.missed, kills.tried, kills.missed_uncut
-        );
-        match kills.are_right() {
-            Ok(()) => Vec::new(),
-            Err(why) => vec![format!("{}: {why}", program.name)],
+        if wrong.is_empty() && killed == 0 {
+            wrong.push(format!("{}: never reached any wait to kill", program.name));
         }
+        let max_missed = if cpus == 1 {
+            0
+        } else {
+            places.len() as u32 / Together::ONE_IN
+        };
+        if wrong.is_empty() && missed > max_missed {
+            wrong.push(format!(
+                "{}: missed {missed} of {} waits (allowed at most {max_missed})",
+                program.name,
+                places.len()
+            ));
+        }
+        let ended = slices(&test) - before;
+        if cpus == 1 && ended > 0 {
+            wrong.push(format!(
+                "{}: {ended} time slices ended, and none should",
+                program.name
+            ))
+        }
+        println!(
+            "{} on {cpus} CPUs: killed at {killed}/{} wait kinds (missed {missed})",
+            program.name,
+            places.len()
+        );
+        wrong
     });
     let wrong = wrong.concat();
     assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
