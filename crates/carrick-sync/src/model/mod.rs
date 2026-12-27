@@ -3,6 +3,7 @@
 mod locks;
 mod objects;
 mod platform;
+mod stock;
 mod threads;
 use crate as sync;
 use std::sync::atomic::Ordering;
