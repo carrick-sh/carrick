@@ -181,6 +181,15 @@ jobs:
           | tee /dev/stderr | grep 'test result: ok. 2 passed'
         env:
           RUSTFLAGS: --cfg carrick_planted
+      # A kernel without debug checks is so fast that a long call may be over before a test has done its part. These three make
+      # their situation themselves, so they hold in a release build too: #5303.
+      - if: matrix.part == '2/4'
+        run: >-
+          cargo test --locked --release -p carrick-ladder --test fake_linux -- --exact
+          a_long_fork_gives_way a_kill_ends_a_long_fork whoever_closes_many_gives_way
+          | tee /dev/stderr | grep 'test result: ok. 3 passed'
+        env:
+          RUSTFLAGS: --cfg carrick_planted
 
   # Undefined behaviour that no ordinary run can see. `scripts/miri.list` says which tests Miri looks at, in which part and how.
   miri:
