@@ -13,7 +13,7 @@ use carrick_sync::{Alerts, Current, Ended, Until, Word};
 use carrick_wire::Ticks;
 use core::convert::Infallible;
 use loom::sync::atomic::{
-    AtomicU32,
+    AtomicU32, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::{boxed::Box, sync::Arc, vec::Vec};
@@ -25,6 +25,7 @@ mod table;
 
 scenarios! {
     a_store_then_a_wake = a_store_then_a_wake::<ONE>, None;
+    a_store_to_a_new_page = a_store_to_a_new_page::<ONE>, None;
     one_held_up_sees_the_change = one_held_up_sees_the_change::<ONE>, None;
     a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<ONE>, Some(3);
     a_wake_is_a_moment = a_wake_is_a_moment::<ONE>, None;
@@ -227,6 +228,47 @@ fn a_store_then_a_wake<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     it.stores(1);
+    let woken = it.wakes(HERE, FutexBits::ANY, 1);
+    let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
+    assert_eq!(join(sleeper), want, "{woken} woken");
+}
+/// Row 14 of `SLICE4.md` section 5: a futex word moves to a second home (as on a copy-on-write
+/// fault), and the writer flushes the sleeper's CPU translation before calling the real futex wake.
+/// The sleeper reads through its CPU's translation and either sees `1` (`AnotherNumber`) or is
+/// woken (`Woken`).
+fn a_store_to_a_new_page<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let homes = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+    let tlb = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let (h, t) = (homes.clone(), tlb.clone());
+    let sleeper = go!([it] {
+        let me = it.me(0);
+        let look = || {
+            let home = t[0].load(Acquire);
+            Ok::<_, Refused>(FutexNumber(h[home].load(Relaxed)))
+        };
+        let whom = Want {
+            key: HERE,
+            bits: FutexBits::ANY,
+        };
+        match it
+            .table
+            .sleep(&mut top(), &me, whom, FOREVER, FutexNumber(0), look)
+        {
+            Ok(Ok(())) => Slept::Woken,
+            Ok(Err(Ended::TimedOut)) => Slept::TooLong,
+            Ok(Err(Ended::Killed(_))) => Slept::Killed,
+            Err(Awake::AnotherNumber) => Slept::AnotherNumber,
+            other => panic!("{other:?}"),
+        }
+    });
+    let old = homes[0].load(Relaxed);
+    homes[1].store(old, Relaxed);
+    homes[1].store(1, Release);
+    tlb[1].store(1, Release);
+    if !wrong!(AStoreToANewPageSkipsFlush) {
+        tlb[0].store(1, Release);
+    }
     let woken = it.wakes(HERE, FutexBits::ANY, 1);
     let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
     assert_eq!(join(sleeper), want, "{woken} woken");

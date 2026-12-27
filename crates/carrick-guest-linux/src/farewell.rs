@@ -335,6 +335,11 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
         return;
     }
     wake_one(me, leaves, place);
+    S::after_clear_tid();
+    #[cfg(carrick_planted)]
+    if wrong!(AThreadTouchesItsStackAfterClearing) {
+        let _ignored = clears(leaves, place).is_ok();
+    }
 }
 
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it

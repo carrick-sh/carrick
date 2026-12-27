@@ -635,7 +635,7 @@ impl<S: Sys> Process<S> {
 - **A new thread is `Begin::Copy` with its maker's registers,** as a forked one is. It needs no other path.
 - **The idle check** looks at each thread of each process: known there, told if the process ends, and `told` is right.
 
-*Tests:* `ends` on the ladder with 2 and 4 CPUs. On the fake CPU: `each_one_is_told` (1,000 threads, counting how many in one hold), `the_last_one_brings_its_status`, `a_thread_comes_beside_an_end`, `the_first_one_goes_first`, `nothing_is_left_after_many_threads`. **Loom, in the kernel's own model, both with one lock and with many:** section 5 names the scenarios. *Planted:* `AnEndTellsTheFirstOnly`, `WhoLeavesTellsNobody`, `TwoAreTheLast`, `NobodyIsTheLast`, `AThreadJoinsAnEnd`, `TheFirstNumberGoesWithItsThread`, `AMakerCountsTooLate`, `APlainEndWins` (over an `exit_group`), `TheLoneOneIsForgotten`.
+*Tests:* `ends` on the ladder with 2 and 4 CPUs. On the fake CPU: `each_one_is_told` (34 threads — 33 workers plus thread 1, crossing `AT_ONCE = 16` twice while counting threads told in each hold; 999 workers hit the debug-only `audit -> Members::forgotten()` single-hold walk limit when `WhoLeavesTellsNobody` is planted), `the_last_one_brings_its_status`, `a_thread_comes_beside_an_end`, `the_first_one_goes_first`, `nothing_is_left_after_many_threads`. **Loom, in the kernel's own model, both with one lock and with many:** section 5 names the scenarios. *Planted:* `AnEndTellsTheFirstOnly`, `WhoLeavesTellsNobody`, `TwoAreTheLast`, `NobodyIsTheLast`, `AThreadJoinsAnEnd`, `TheFirstNumberGoesWithItsThread`, `AMakerCountsTooLate`, `APlainEndWins` (over an `exit_group`), `TheLoneOneIsForgotten`.
 
 *Leaves out:* being alone (4.9): `Want::Sole` stays as F5 has it, and stops the test kernel if there is a second thread.
 
@@ -771,7 +771,7 @@ loop {
 | `a_wake_a_time_and_a_kill` | One waiter, all three at once. It ends for one reason. If the wake says 1, the waiter was woken and nobody else can have that wake. If it lost, the wake says 0 |
 | `a_lost_wake_goes_on` | Two waiters, a wake of one, and the first one's time runs out. If the first is gone, the second is woken |
 | `a_store_then_a_wake` | The look at the word beside "store, then wake". Never asleep with the new value there |
-| `a_store_to_a_new_page` | The same with a word that has two homes, and a flush in between which the sleeper's CPU has to answer. *This is the one that `DESIGN.md:723` is about* |
+| `a_store_to_a_new_page` | The same with a word that has two homes, and a synchronous TLB update (`tlb[0].store(1, Release)`) before the wake (the real shootdown path is covered on the fake CPU by `a_futex_in_a_page_that_a_fork_copies` and `a_futex_copy_wakes_a_sleeper`). *This is the one that `DESIGN.md:723` is about* |
 | `compare_wake_and_move` | Three threads: one waits, one changes the word, one requeues. Nobody moves by an old value, and `woken` and `moved` add up |
 | `a_moved_one_is_woken_there` | A requeue beside a wake of the second word. It's found in one of the two places, and never in both |
 | `a_time_ends_beside_a_move` | A sleeper is moved just as its time ends, and nobody wakes it. The time still ends its sleep, and it's left in neither of the two places |
@@ -1310,7 +1310,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **3** | `clone` beside another thread's `execve` | The new one is told to go, or never was. The caller of `execve` isn't alone before it has gone | **Model:** `a_thread_joins_beside_one_who_wants_to_be_alone` |
 | **4** | The last two threads leave at once, each by itself | One is the last, and the process's status is that one's | **Model:** `two_last_ones`. Real: `ends` |
 | **5** | A thread leaves by itself beside an `exit_group` | The status is `exit_group`'s, unless the process was over before | **Model:** `the_last_one_and_an_end` |
-| **6** | An end in portions beside threads that go meanwhile | Everybody is told, by the end or by somebody who goes | **Model:** `an_end_in_portions`, three threads and portions of one. Fake: `each_one_is_told` |
+| **6** | An end in portions beside threads that go meanwhile | Everybody is told, by the end or by somebody who goes | **Model:** `an_end_in_portions`, three threads and portions of one. Fake: `each_one_is_told` (34 threads, counting per hold) |
 | **7** | A kill beside a thread that waits to be alone | It hears of it, and its `execve` never returns | **Model:** `alone_and_a_kill`, before it's granted and after |
 | **8** | Two threads call `execve` at once | One goes on, and the other leaves | **Model:** `two_want_to_be_alone`. Real: `replaced` |
 | **9** | `execve` beside a sibling at each step of leaving | Alone only once that one has let go of the memory, and its CPU too | **Model:** `alone_beside_one_who_goes`. Fake: with the old space's poison |
@@ -1318,10 +1318,10 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **11** | A stack is unmapped by whoever joined, while its thread still leaves | The thread doesn't touch the program's stack after it has cleared the word. It's on the kernel's | Fake: `a_stack_goes_at_once` |
 | **12** | A wake, a time and a kill for one waiter | It ends for one reason, and nobody loses a wake | **Model:** `a_wake_a_time_and_a_kill` |
 | **13** | A look at the word beside a store from another CPU | Never asleep with the new value there | **Model:** `a_store_then_a_wake` |
-| **14** | The same while a write gives the word's page a copy | The same | **Model:** `a_store_to_a_new_page`. Fake: `a_futex_in_a_page_that_a_fork_copies` |
+| **14** | The same while a write gives the word's page a copy | The same | **Model:** `a_store_to_a_new_page`. Fake: `a_futex_in_a_page_that_a_fork_copies`, `a_futex_copy_wakes_a_sleeper` |
 | **15** | A requeue beside a wake at the second word | The moved one is in one of the two places | **Model:** `a_moved_one_is_woken_there` |
 | **16** | Two requeues between two words, in opposite directions | No deadlock, and nobody is lost | **Model:** `requeues_cross`, which is there |
-| **17** | A futex in shared memory, whose last mapping goes in one process while another waits there | The one who waits keeps the object, by its own mapping. A new object never has its number | Fake |
+| **17** | A futex in shared memory, whose last mapping goes in one process while another waits there | The one who waits keeps the object, by its own mapping. A new object never has its number | Fake: `a_shared_futex_keeps_its_object` |
 | **18** | An owner dies beside a thread that is about to wait for its mutex | It sees the mark, or it sleeps and is woken | **Model:** `two_at_a_word_that_dies`. Real: `robust` |
 | **19** | A thread is queued beside a CPU that falls asleep and may not run it | Another CPU is woken, or the one that may. Nobody waits beside a sleeping CPU that could take him | **Model:** the run queue's own, new: `put`, `take` and `sleep` with two CPUs and one restricted thread |
 | **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look | **Slice 5** for another thread or process (owner, 2026-12-27). Fake: `moved_while_it_runs` |

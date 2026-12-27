@@ -76,4 +76,8 @@ carrick_wire::mistakes! {
         "carrick-ladder robust::the_mark_comes_before_the_wake" says "woken before the mark, it sleeps for ever",
         "carrick-kernel model::futexes::many::two_at_a_word_that_dies" says "a thread sleeps for ever",
         "carrick-kernel model::futexes::one::two_at_a_word_that_dies" says "a thread sleeps for ever"];
+    /// A leaving thread writes its clear-tid word on its user stack again after waking the joiner,
+    /// overwriting whatever the joiner put on the reused stack page.
+    AThreadTouchesItsStackAfterClearing => ["carrick-ladder threads::a_stack_goes_at_once"
+        says "the leaving thread overwrote the reused stack page"];
 }
