@@ -87,12 +87,12 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
     }
 }
 
-/// Another one for each space and each new piece of shared memory. Nobody ever gets one that somebody had before, however long ago that
-/// was: at a billion in a second it would take 584 years.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Nr(pub(crate) u64);
+/// Another one for each space, container, and new piece of shared memory. Nobody ever gets one that somebody had before, however long ago
+/// that was: at a billion in a second it would take 584 years.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Nr(pub(crate) u64);
 impl Nr {
-    pub(crate) fn new<S: Sys>() -> Nr {
+    pub fn new<S: Sys>() -> Nr {
         // Nobody finds anything by it that another CPU has written.
         Nr(S::memory().numbers.fetch_add(1, Relaxed))
     }

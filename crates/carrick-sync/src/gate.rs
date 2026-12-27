@@ -315,7 +315,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         mut to: Option<&mut Self>,
         home: &Gate<T, L, P>,
         n: u32,
-        pick: impl Fn(&T::Want) -> Option<T::Want>,
+        pick: impl Fn(&T::Want, &T) -> Option<T::Want>,
     ) -> u32 {
         let (mut moved, last) = (0, self.queue.last());
         let mut next = self.queue.first();
@@ -329,7 +329,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             };
             // SAFETY: we hold the lock, and it is in our queue.
             let (who, want) = unsafe { place.waiter() };
-            let Some(want) = pick(&want) else {
+            let dest = to.as_deref().map_or(&self.state, |b| &b.state);
+            let Some(want) = pick(&want, dest) else {
                 if wrong!(TheLastWaiterMustMove) {
                     next = self.queue.after(place) // it only stops at one that has moved
                 }
@@ -514,7 +515,17 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
-        self.wait_until(at, me, want, until, Goes::here::<P>(), veto)
+        self.wait_with(at, me, until, |s, at| veto(s, at).map(|()| want))
+    }
+    /// As `wait_unless`, but `want` is built from the gate's state under the lock that enrols.
+    pub fn wait_with<H: MayWaitForever, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        until: Until,
+        want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
+    ) -> Result<Result<T::Got, Ended>, E> {
+        self.wait_until_with(at, me, until, Goes::here::<P>(), want)
     }
     /// `goes` as for `wait_for`.
     pub(crate) fn wait_until<H: MayWaitForever, E>(
@@ -526,13 +537,23 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         goes: Goes,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        self.wait_until_with(at, me, until, goes, |s, at| veto(s, at).map(|()| want))
+    }
+    fn wait_until_with<H: MayWaitForever, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        until: Until,
+        goes: Goes,
+        want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
+    ) -> Result<Result<T::Got, Ended>, E> {
         // `Mutex` is the only one who waits for its turn here.
         let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
             until.accept
         } else {
             until.accept.or(Alerts::KILL)
         };
-        self.wait_for(at, me, want, until.deadline, accept, goes, veto)
+        self.wait_for(at, me, until.deadline, accept, goes, want)
     }
     /// Sleeps until granted, even if the thread is killed.
     pub fn wait_prompt<H: MaySleep>(
@@ -578,19 +599,17 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         };
         let veto = |state: &mut T, _: &mut At<'_, L>| {
             first(state);
-            Ok::<_, Infallible>(())
+            Ok::<_, Infallible>(want)
         };
-        let Ok(r) = self.wait_for(at, me, want, None, accept, goes, veto);
+        let Ok(r) = self.wait_for(at, me, None, accept, goes, veto);
         must(r.ok(), "I8: a prompt wait ended without its result")
     }
 
     /// `goes` is about a thread that could go on.
-    #[expect(clippy::too_many_arguments, reason = "every way to wait ends here")]
     fn wait_for<H: MaySleep, E>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, P>,
-        want: T::Want,
         deadline: Option<Ticks>,
         accept: Alerts,
         #[cfg_attr(
@@ -598,7 +617,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             expect(unused_variables, reason = "no test wants anything here")
         )]
         goes: Goes,
-        veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
+        veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<T::Got, Ended>, E> {
         // Then it goes on as if it had only been slow on its way here.
         #[cfg(carrick_planted)]
@@ -608,9 +627,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         let place = pin!(Place::new());
         let place = place.as_ref();
         let who = Who::Thread(me.word(), Source::Gate);
+        #[cfg(carrick_planted)]
+        let mut saved = None;
         // 1. Look and queue, in one hold of the lock.
         let first = self.hold(at, |w, at| {
-            veto(&mut w.state, at)?;
+            let want = veto(&mut w.state, at)?;
             #[cfg(carrick_planted)]
             if killed && accept.both(Alerts::KILL).any() {
                 return Ok(First::Refused(Alerts::KILL));
@@ -634,6 +655,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             }
             #[cfg(carrick_planted)]
             if wrong!(CheckThenEnrol) {
+                saved = Some(want);
                 return Ok(First::Refused(Alerts::NONE));
             }
             if let Err(due) = me.word().arm(accept) {
@@ -644,7 +666,9 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Ok(First::Queued)
         })?;
         #[cfg(carrick_planted)]
-        let first = if wrong!(CheckThenEnrol) && matches!(first, First::Refused(_)) {
+        let first = if wrong!(CheckThenEnrol)
+            && let Some(want) = saved
+        {
             self.hold(at, |w, _| {
                 w.lawless = true;
                 #[expect(clippy::let_underscore_must_use, reason = "that's the mistake")]
@@ -707,6 +731,28 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         pick: impl Fn(&T::Want) -> Option<T::Want>,
         clear: impl FnOnce(&mut T) -> R,
     ) -> Result<(R, u32), E> {
+        self.pulse_and_requeue_with(
+            to,
+            at,
+            n,
+            |a, _| set(a),
+            |w, _| pick(w),
+            clear,
+            |_, _, _, _| (),
+        )
+    }
+    /// As [`Self::pulse_and_requeue`], giving `set` and `finish` both gates' states and `pick` the destination gate's state.
+    #[expect(clippy::too_many_arguments, reason = "two gates, each with its step")]
+    pub fn pulse_and_requeue_with<H: Level, R, E>(
+        &'static self,
+        to: &'static Self,
+        at: &mut At<'_, H>,
+        n: u32,
+        set: impl FnOnce(&mut T, Option<&mut T>) -> Result<(), E>,
+        pick: impl Fn(&T::Want, &T) -> Option<T::Want>,
+        clear: impl FnOnce(&mut T) -> R,
+        finish: impl FnOnce(&mut T, Option<&mut T>, &R, u32),
+    ) -> Result<(R, u32), E> {
         self.inner.hold_pair(&to.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
             {
@@ -715,13 +761,20 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                     b.catch_up(&to.shared, at)
                 }
             }
-            let done = set(&mut a.state).map(|()| {
+            let done = set(&mut a.state, b.as_deref_mut().map(|b| &mut b.state)).map(|()| {
                 if !wrong!(RequeueWakesWithoutLaw) {
                     a.settle(&self.shared, at);
                 }
                 a.audit(&self.shared);
                 let r = clear(&mut a.state);
-                (r, a.shift(b.as_deref_mut(), to, n, pick))
+                let moved = a.shift(b.as_deref_mut(), to, n, pick);
+                finish(
+                    &mut a.state,
+                    b.as_deref_mut().map(|b| &mut b.state),
+                    &r,
+                    moved,
+                );
+                (r, moved)
             });
             if !wrong!(RequeueMovesWithoutLaw) {
                 a.settle(&self.shared, at);
@@ -734,6 +787,53 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 b.audit(&to.shared)
             }
             done
+        })
+    }
+    /// Changes and settles `self` and optionally `other` in one hold of both gates (`FUTEX_WAKE_OP`).
+    ///
+    /// Both gates must be in a table that is never freed, and are locked in the same address order as [`Self::pulse_and_requeue`].
+    /// `prepare` runs under the lock before any wake and may refuse, releasing both gates without waking anybody.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two gates, each with set and clear"
+    )]
+    pub fn pulse_pair<H: Level, C, R1, R2, E>(
+        &'static self,
+        other: &'static Self,
+        at: &mut At<'_, H>,
+        prepare: impl FnOnce(&mut T, Option<&mut T>) -> Result<C, E>,
+        set_first: impl FnOnce(&mut T, &C),
+        clear_first: impl FnOnce(&mut T) -> R1,
+        set_second: impl FnOnce(&mut T, C) -> bool,
+        clear_second: impl FnOnce(&mut T) -> R2,
+        finish: impl FnOnce(&mut T, Option<&mut T>, &R1, &Option<R2>),
+    ) -> Result<(R1, Option<R2>), E> {
+        self.inner.hold_pair(&other.inner, at, |a, mut b, at| {
+            #[cfg(carrick_planted)]
+            {
+                a.catch_up(&self.shared, at);
+                if let Some(b) = &mut b {
+                    b.catch_up(&other.shared, at)
+                }
+            }
+            let ctx = prepare(&mut a.state, b.as_deref_mut().map(|b| &mut b.state))?;
+            set_first(&mut a.state, &ctx);
+            a.settle(&self.shared, at);
+            a.audit(&self.shared);
+            let first = clear_first(&mut a.state);
+            let (target, target_shared) = match b.as_deref_mut() {
+                Some(b) => (b, &other.shared),
+                None => (&mut *a, &self.shared),
+            };
+            let second = if set_second(&mut target.state, ctx) {
+                target.settle(target_shared, at);
+                target.audit(target_shared);
+                Some(clear_second(&mut target.state))
+            } else {
+                None
+            };
+            finish(&mut a.state, b.map(|b| &mut b.state), &first, &second);
+            Ok((first, second))
         })
     }
 

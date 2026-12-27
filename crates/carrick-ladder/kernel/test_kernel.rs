@@ -25,7 +25,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
     run::<Cpu>(record, cpu, |kinds, at| {
         kinds.add(at, Toy::new(|| ()))?;
-        kinds.add(at, Linux::default())
+        Linux::add(kinds, at)
     })
 }
 #[panic_handler]

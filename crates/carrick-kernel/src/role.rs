@@ -1,10 +1,10 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
+use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
 use carrick_arch::{Access, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
+use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -80,12 +80,22 @@ pub trait Personality<S: Sys>: Send + Sync {
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
     kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
+    random: &'static Random<S>,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(random: &'static Random<S>) -> Self {
         Kinds {
             kinds: [None; MAX_PERSONALITIES],
+            random,
         }
+    }
+    /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
+    ///
+    /// Bare: random bits.
+    pub fn random(&self, at: &mut At<'_, Top>) -> [u64; 2] {
+        let mut bytes = [0; 16];
+        self.random.fill(at, &mut bytes);
+        must(Cursor::new(&bytes).take(), "as long as both numbers")
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         self.each().find(|kind| kind.name() == name)

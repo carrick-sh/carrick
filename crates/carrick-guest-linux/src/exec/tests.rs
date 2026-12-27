@@ -183,7 +183,7 @@ fn boot() -> Host {
 fn boot_on(cpus: u32) -> Host {
     boot_with(cpus, RAM as u64, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            let (linux, threads) = (Linux::default(), Pool::new::<Fakes>());
+            let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Fakes>());
             kinds.add(at, Short { linux, threads })
         })
     })

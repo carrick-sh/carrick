@@ -26,6 +26,7 @@ jobs:
     outputs:
       code: ${{ steps.files.outputs.code }}
       miri: ${{ steps.miri.outputs.miri }}
+      checks: ${{ steps.checks.outputs.checks }}
     steps:
       # A renamed file counts under both names. No list, or one shorter than it should be, is an error.
       - id: files
@@ -47,6 +48,12 @@ jobs:
           set -euo pipefail
           parts=$(scripts/miri.sh parts)
           echo "miri=$parts" | tee -a "$GITHUB_OUTPUT"
+      # And those of the job `checks`.
+      - id: checks
+        run: |
+          set -euo pipefail
+          parts=$(scripts/checks.sh parts)
+          echo "checks=$parts" | tee -a "$GITHUB_OUTPUT"
 
   # Every test that reads a document. If you write another one, name it here too.
   documents:
@@ -84,19 +91,16 @@ jobs:
       # The bare guest has to link, not only type-check.
       - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
-  # In two parts, because one after the other they came close to the limit. The second is whatever the first leaves
-  # out, so that a new crate is always in one of them.
+  # In parts, because one after the other they came close to the limit (#5208). `scripts/checks.sh` says what is in each.
   checks:
     needs: what
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        crates:
-          - -p carrick-ladder
-          - --workspace --exclude carrick-sync --exclude carrick-ladder
+        part: ${{ fromJSON(needs.what.outputs.checks) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,17 +119,9 @@ jobs:
       - run: sudo sysctl -w kernel.core_pattern=core
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      # The job `sync` has the crate that both parts leave out.
-      # Go on after a failure: a test file may be red only because a record is missing, and a later
-      # one prints that record.
-      - run: cargo test --locked ${{ matrix.crates }} --all-targets --no-fail-fast
+      - run: scripts/checks.sh ${{ matrix.part }}
         env:
           CARRICK_PART: elsewhere
-      # Only with this variable does a stable compiler check that a `compile_fail` test fails with
-      # the error it names.
-      - run: cargo test --locked ${{ matrix.crates }} --doc
-        env:
-          RUSTC_BOOTSTRAP: 1
       # What machine this was, and what its KVM had to say.
       - if: failure()
         run: |
