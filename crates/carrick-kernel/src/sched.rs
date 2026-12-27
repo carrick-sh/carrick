@@ -404,7 +404,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
             // `b = 1` marks a nudge IPI (distinct from `do_put_action`'s `Event::Wake` with `b = 0`).
-            trace::<Real<A>>(Event::Wake, cpu.0.into(), 1);
+            trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), 1);
             A::wake(cpu)
         }
     }
