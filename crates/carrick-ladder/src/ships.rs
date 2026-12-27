@@ -123,7 +123,27 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
-        test: "carrick-ladder nothing_is_left_after_two_thousand_threads",
+        test: "carrick-ladder threads_leave_nothing::two_thousand_are_killed",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_execve",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_exit",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_exit_group",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_return",
         why: COUNTS,
         says: NOBODY_COUNTS,
     },

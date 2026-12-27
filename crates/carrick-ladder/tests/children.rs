@@ -1355,6 +1355,8 @@ impl Parent {
         BufReader::new(out)
             .read_line(&mut said)
             .expect("it says so");
+        // Its output has ended without a word, so it's over, or the whole machine is. Then that has the reason.
+        assert!(!said.is_empty(), "it says nothing: {:?}", running.wait());
         let fills = running.take_stderr().expect("a pipe");
         (Parent { running, fills }, said)
     }
@@ -1418,11 +1420,8 @@ fn nothing_is_left_after_two_thousand_children() {
         }
     })
 }
-/// How threads end in `programs/thread_ends.rs`. The first is one process that makes threads and ends them again and again, and the
-/// others are many processes with five threads each, which are in all kinds of places when the end comes.
-const THREADS_END: [&str; 5] = ["return", "exit", "exit_group", "kill", "execve"];
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
-/// `threads_that_wait_for_a_piece` says that it belongs to [`THREADS_END`] now.
+/// `threads_that_wait_for_a_piece` says that it gets its own tests in [`threads_leave_nothing`] now.
 const THREADS_WAIT: [(&str, &str); 4] = [
     (
         "execve_other",
@@ -1435,30 +1434,88 @@ const THREADS_WAIT: [(&str, &str); 4] = [
         "robust lists that are walked when a thread ends: #5197",
     ),
 ];
-/// What a process of `thread_ends` has in the kernel after so many threads have ended in each way, while it still lives. After
-/// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
-/// nor a place in a row, nor an open file.
+/// Threads that end in each way leave nothing behind: `docs/design/SLICE4.md`, section 7. Each way has a test of its own, and so a limit
+/// of its own. A pull request takes two thousand threads, and each night ten thousand.
 ///
-/// One with no threads may have less, because something is made when it is needed first, and then it stays: the test says what.
-fn nothing_is_left_of_threads(half: u32, all: u32) {
-    alone(move || {
-        for (cpus, how) in [1, 4]
-            .into_iter()
-            .flat_map(|cpus| THREADS_END.map(move |how| (cpus, how)))
-        {
+/// `return` is one process that makes threads and ends them again and again. The others are many processes with five threads each, which
+/// are in all kinds of places when the end comes: `programs/thread_ends.rs`.
+mod threads_leave_nothing {
+    use super::*;
+
+    /// The slowest way takes less than a tenth of these on KVM. Our own arm64 CPU has three times as long, and may need eight times as
+    /// long as KVM.
+    const LIMIT: HangLimit = HangLimit::secs(120);
+    const LIMIT_AT_NIGHT: HangLimit = HangLimit::secs(900);
+
+    /// What a pull request takes, and what each night does.
+    fn two_thousand(how: &'static str) {
+        carrick_bare::alone(LIMIT, move || after(how, 1_000, 2_000))
+    }
+    fn ten_thousand(how: &'static str) {
+        carrick_bare::alone(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
+    }
+
+    #[test]
+    fn two_thousand_return() {
+        two_thousand("return")
+    }
+    #[test]
+    fn two_thousand_exit() {
+        two_thousand("exit")
+    }
+    #[test]
+    fn two_thousand_exit_group() {
+        two_thousand("exit_group")
+    }
+    #[test]
+    fn two_thousand_are_killed() {
+        two_thousand("kill")
+    }
+    #[test]
+    fn two_thousand_execve() {
+        two_thousand("execve")
+    }
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_return() {
+        ten_thousand("return")
+    }
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_exit() {
+        ten_thousand("exit")
+    }
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_exit_group() {
+        ten_thousand("exit_group")
+    }
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_are_killed() {
+        ten_thousand("kill")
+    }
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_execve() {
+        ten_thousand("execve")
+    }
+
+    /// What a process of `thread_ends` has in the kernel after so many threads have ended in this way, while it still lives. After
+    /// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
+    /// nor a place in a row, nor an open file.
+    ///
+    /// One with no threads may have less, because something is made when it is needed first, and then it stays: the test says what.
+    fn after(how: &'static str, half: u32, all: u32) {
+        for cpus in [1, 4] {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
             let mut parents = Vec::new();
-            let mut had = Vec::new();
-            for threads in [0, half, all] {
-                let threads: &'static str = threads.to_string().leak();
-                let args = Box::leak(Box::new([how, threads]));
+            let had = [0, half, all].map(|threads| {
+                let args = Box::leak(Box::new([how, &*threads.to_string().leak()]));
                 let (parent, said) = Parent::of_threads(&machine, args);
-                assert_eq!(
-                    said,
-                    format!("threads that ended as they should: {threads}\n"),
-                    "{how} on {cpus} CPUs"
-                );
+                let want = format!("threads that ended as they should: {threads}\n");
+                assert_eq!(said, want, "{how} on {cpus} CPUs");
                 parents.push(parent);
                 let now = in_use(&machine);
                 // Less than before would be a process that has taken away what isn't its own.
@@ -1473,12 +1530,10 @@ fn nothing_is_left_of_threads(half: u32, all: u32) {
                 };
                 eprintln!("{how} {threads} on {cpus} CPUs: {its:?}");
                 assert_eq!(its.stacks, 1, "a process has one stack");
-                had.push((threads, its));
-                before = now
-            }
-            let [(_, none), (half, after_half), (all, after_all)] = had[..] else {
-                unreachable!("three of them")
-            };
+                before = now;
+                its
+            });
+            let [none, after_half, after_all] = had;
             if none != after_half {
                 eprintln!(
                     "{how} on {cpus} CPUs: a process without threads has {none:?}, and one after {half} has {after_half:?}"
@@ -1491,22 +1546,11 @@ fn nothing_is_left_of_threads(half: u32, all: u32) {
             parents.into_iter().for_each(Parent::ends);
             stop(machine);
         }
-    })
+    }
 }
-/// Ten thousand threads that end in each way leave nothing behind: `docs/design/SLICE4.md`, section 7. A pull request takes this
-/// much, and the whole one runs each night.
-#[test]
-fn nothing_is_left_after_two_thousand_threads() {
-    nothing_is_left_of_threads(1_000, 2_000)
-}
-/// The whole one.
-#[test]
-#[ignore = "it takes long, so it runs each night"]
-fn nothing_is_left_after_ten_thousand_threads() {
-    nothing_is_left_of_threads(5_000, 10_000)
-}
-/// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it belongs to
-/// [`THREADS_END`].
+
+/// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it gets tests
+/// of its own in [`threads_leave_nothing`].
 #[test]
 fn threads_that_wait_for_a_piece() {
     /// Four children with five threads each, or 20 threads in one process.
@@ -1527,7 +1571,7 @@ fn threads_that_wait_for_a_piece() {
         }
         assert!(
             run.is_empty(),
-            "move these to THREADS_END:\n{}",
+            "give these tests of their own in threads_leave_nothing:\n{}",
             run.join("\n")
         )
     })
