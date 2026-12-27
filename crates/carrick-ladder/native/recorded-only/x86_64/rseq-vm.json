@@ -1,0 +1,38 @@
+{
+  "program": "rseq",
+  "arch": "x86_64",
+  "program_sha256": "5e76b9b6c8f5c44922117f4c51f93abb7bc2402cccc14401df77a16db5e9388d",
+  "args": [
+    "vm"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1067,
+  "stdout_sha256": "13278ca3cdb5186fd612d288ad85a19492f2b692da445cd653cecd61075f010b",
+  "stdout": "a child in the same memory, beside its parent\n  it goes from the child -22\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\na child with a copy of the memory, and its parent waits for it\n  it goes from the child 0\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ab1ead10286fe08d6b82815d08a0652cd6078bc028ac9b4f361d5488ce6d6ce9",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      61,
+      202,
+      203,
+      204,
+      334
+    ],
+    "unnoticed": []
+  }
+}
