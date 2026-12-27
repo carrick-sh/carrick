@@ -165,6 +165,9 @@ pub unsafe trait Arch: Sized + 'static {
     fn wake(cpu: CpuId);
     fn doorbell();
     fn halt(code: HaltCode) -> !;
+    /// Called between chunks of a space copy while `layout.is_forking` is true.
+    /// Real CPUs do nothing; `FakeCpu` stops if `Host::IN_FORK` is held.
+    fn in_fork() {}
     /// Called right after a space copy completes and before `duplicate_with`'s closure runs.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_COPY` is held.
     fn after_copy() {}

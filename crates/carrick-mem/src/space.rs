@@ -1643,12 +1643,27 @@ impl<S: Sys> Pooled for Space<S> {
         );
     }
 }
+/// Whether a wait on `Space::change` ends on a kill (`End`, for normal calls) or stays until the
+/// in-progress change finishes (`Stay`, only for the kernel's leaving/`Sole` helpers).
+#[derive(Clone, Copy)]
+pub(crate) enum OnKill {
+    End,
+    Stay,
+}
+
+#[derive(Clone, Copy)]
+struct PageWant {
+    va: UserVa,
+    access: Access,
+    on_kill: OnKill,
+}
+
 impl<S: Sys> Space<S> {
     /// An empty one.
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
         Space::with_notes(at, None)
     }
-    fn with_notes<H: MayWaitForever>(
+    fn with_notes<H: MayAllocate>(
         at: &mut At<'_, H>,
         notes: Notes,
     ) -> Result<Ref<Space<S>>, NoMemory> {
@@ -1748,6 +1763,20 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         f: impl FnOnce(&mut Mappings<'_, S>, &mut At<'_, ChangeL>) -> Result<R, E>,
     ) -> Result<R, E> {
+        self.alone_on_kill(at, me, OnKill::End, f)
+    }
+    fn alone_on_kill<H: MayWaitForever, R, E: From<Killed>>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        on_kill: OnKill,
+        f: impl FnOnce(&mut Mappings<'_, S>, &mut At<'_, ChangeL>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if matches!(on_kill, OnKill::Stay) && !wrong!(LeavingWaitsEndOnKill) {
+            return self.change.with_prompt(at, me, |notes, at| {
+                f(&mut Mappings { space: self, notes }, at)
+            });
+        }
         let done = self.change.with(at, me, Until::default(), |notes, at| {
             f(&mut Mappings { space: self, notes }, at)
         });
@@ -2547,6 +2576,7 @@ impl<S: Sys> Space<S> {
             }
             // Not if it has failed: then it ends first.
             if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
+                S::in_fork();
                 gives_way(at, me)
             }
         }
@@ -2712,13 +2742,29 @@ impl<S: Sys> Space<S> {
         access: Access,
     ) -> Result<(), TouchError> {
         let mut has = Supplies::none();
-        let done = self.with_page_and(at, me, va, access, |_| {}, &mut has);
+        let want = PageWant {
+            va,
+            access,
+            on_kill: OnKill::End,
+        };
+        let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
         has.give_back(at);
         if let Some(from) = from {
             S::memory().wanted_soon(at, from.start())
         }
         done
+    }
+    /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
+    /// thread is killed. Intended only for the kernel's leaving/`Sole` helpers.
+    pub fn resolve_staying<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+    ) -> Result<(), TouchError> {
+        self.with_page_on_kill(at, me, va, access, OnKill::Stay, |_| {})
     }
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
     /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
@@ -2748,8 +2794,24 @@ impl<S: Sys> Space<S> {
         access: Access,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
+        self.with_page_on_kill(at, me, va, access, OnKill::End, f)
+    }
+    pub(crate) fn with_page_on_kill<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        on_kill: OnKill,
+        f: impl Fn(&Racy<'_>) -> R,
+    ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
-        let done = self.with_page_and(at, me, va, access, f, &mut has);
+        let want = PageWant {
+            va,
+            access,
+            on_kill,
+        };
+        let done = self.with_page_and(at, me, want, f, &mut has);
         has.give_back(at);
         done
     }
@@ -2758,11 +2820,15 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        va: UserVa,
-        access: Access,
+        want: PageWant,
         f: impl Fn(&Racy<'_>) -> R,
         has: &mut Supplies<S>,
     ) -> Result<R, TouchError> {
+        let PageWant {
+            va,
+            access,
+            on_kill,
+        } = want;
         if wrong!(AFrameJustInCase) {
             has.pages = Singles::of(S::memory().frames.take(at)?)
         }
@@ -2788,7 +2854,7 @@ impl<S: Sys> Space<S> {
             }
             #[cfg(carrick_planted)]
             while wrong!(AWaitForAChangeIsNoTurn) {
-                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?;
+                self.alone_on_kill(at, me, on_kill, |_, _| Ok::<_, Killed>(()))?;
                 if let Some(done) = self.touch(at, me, va, access, has, &f)? {
                     return Ok(done);
                 }
@@ -2797,9 +2863,11 @@ impl<S: Sys> Space<S> {
                 }
             }
             if wrong!(AWaitForAChangeIsTwo) {
-                self.alone(at, me, |_, _| Ok::<_, Killed>(()))?
+                self.alone_on_kill(at, me, on_kill, |_, _| Ok::<_, Killed>(()))?
             }
-            let done = self.alone(at, me, |_, at| self.touch(at, me, va, access, has, &f))?;
+            let done = self.alone_on_kill(at, me, on_kill, |_, at| {
+                self.touch(at, me, va, access, has, &f)
+            })?;
             #[cfg(carrick_planted)]
             if done.is_none() && has.waits_for_page(at, me)? {
                 continue;
@@ -2808,7 +2876,7 @@ impl<S: Sys> Space<S> {
         }
     }
     /// `None` if it has to wait for whoever has `change`.
-    fn touch<H: MayWaitForever, R>(
+    fn touch<H: MayAllocate, R>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -2877,12 +2945,8 @@ impl<S: Sys> Space<S> {
                         Err(Shared::Lacks { needs, exclusive }) => {
                             #[cfg(carrick_planted)]
                             if needs.object_page && !has.object_page {
-                                if wrong!(APageWaitHoldsChange) {
-                                    has.wait_for_page(at, me, needs)?;
-                                } else {
-                                    has.lacks_page = true;
-                                    return Ok(None);
-                                }
+                                has.lacks_page = true;
+                                return Ok(None);
                             }
                             let took = has.take(at, needs);
                             took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
@@ -2921,12 +2985,8 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Lacks(needs)) => {
                     #[cfg(carrick_planted)]
                     if needs.object_page && !has.object_page {
-                        if wrong!(APageWaitHoldsChange) {
-                            has.wait_for_page(at, me, needs)?;
-                        } else {
-                            has.lacks_page = true;
-                            return Ok(None);
-                        }
+                        has.lacks_page = true;
+                        return Ok(None);
                     }
                     let took = has.take(at, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
