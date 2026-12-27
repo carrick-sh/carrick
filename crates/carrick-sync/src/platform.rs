@@ -87,6 +87,10 @@ pub unsafe trait Platform: Sized + 'static {
     fn stays_until_killed<H: MaySleep>(_: &mut At<'_, H>) -> bool {
         false
     }
+    /// Called in debug builds on lock-free fast paths (such as uncontended `RwMutex` holds)
+    /// so the kernel's idle checker notices a CPU that went on without taking the kernel's lock.
+    #[inline]
+    fn fast_path_check() {}
 }
 
 /// After somebody has begun to wait for a time.

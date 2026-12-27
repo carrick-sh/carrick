@@ -270,7 +270,7 @@ carrick_wire::mistakes! {
         says "Causality violation"];
     /// Non-sole upgrade gives up its read without settling waiters.
     UpgradeGivesUpBlind => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_reader_and_writer"
-        says "a thread sleeps for ever"];
+        says "I2: somebody waits for what is there"];
     /// Slow-path `leave_hold` clears `PARKED` while waiters remain in the queue.
     ParkedClearedWithWaiters => ["carrick-sync model::locks::many::rw_mutex"
         says "a thread sleeps for ever"];
@@ -291,7 +291,7 @@ carrick_wire::mistakes! {
         says "fast writer overtook late reader"];
     /// Writer's slow release clears `WRITER` without calling `settle`.
     WriterSlowReleaseForgetsSettle => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
-        says "a thread sleeps for ever"];
+        says "I2: somebody waits for what is there"];
     /// Whoever waits for a sleeping lock can't be killed there.
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"

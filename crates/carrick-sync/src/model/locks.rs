@@ -349,18 +349,41 @@ fn rw_mutex_write_release_vs_parked<const ONE: bool>() {
     assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 2);
     assert_eq!(m.word_at_rest(), 0, "the word at the end");
 }
-/// An upgrade beside a reader and a queued writer; if the upgrader gives up its read without
-/// settling, the queued writer and upgrader both hang.
+/// An upgrade beside a reader and a queued writer; exercises non-sole upgrade dropping its read
+/// turn and settling any queued writer before re-acquiring write.
 fn rw_mutex_upgrade_beside_reader_and_writer<const ONE: bool>() {
     let w = World::<ONE>::new();
     let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
-    let r1 = go!([w, m] m.read(&mut top(), &w.me(0), |v, _| *v));
-    let w1 = go!([w, m] m.write(&mut top(), &w.me(1), |v, _| *v += 1));
+    let sync = Arc::new((loom::sync::Mutex::new(0u8), loom::sync::Condvar::new()));
+    let mut handles = None;
     m.read_or_write(
         &mut top(),
         &w.me(2),
-        &mut (),
-        |v, _, _| Err(*v),
+        &mut handles,
+        |v, _, slot| {
+            let s = sync.clone();
+            let r1 = go!([w, m, s] {
+                m.read(&mut top(), &w.me(0), |v, _| {
+                    let mut g = s.0.lock().unwrap();
+                    *g = 1;
+                    s.1.notify_one();
+                    while *g < 2 {
+                        g = s.1.wait(g).unwrap();
+                    }
+                    *v
+                })
+            });
+            let mut g = sync.0.lock().unwrap();
+            while *g < 1 {
+                g = sync.1.wait(g).unwrap();
+            }
+            let w1 = go!([w, m] m.write(&mut top(), &w.me(1), |v, _| *v += 1));
+            *g = 2;
+            sync.1.notify_one();
+            drop(g);
+            *slot = Some((r1, w1));
+            Err(*v)
+        },
         |v, _, _, how| {
             if let Upgrade::Kept(seen) = how {
                 assert_eq!(*v, seen, "Kept saw a stale value");
@@ -368,6 +391,7 @@ fn rw_mutex_upgrade_beside_reader_and_writer<const ONE: bool>() {
             *v += 1;
         },
     );
+    let (r1, w1) = handles.unwrap();
     let _ = join(r1);
     join(w1);
     assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 2);

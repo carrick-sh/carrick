@@ -5,6 +5,7 @@ use crate::{
     order, wrong,
 };
 use core::{
+    cell::Cell,
     convert::Infallible,
     marker::PhantomData,
     ptr,
@@ -247,12 +248,35 @@ impl<P: Platform> Default for RwWord<P> {
     }
 }
 
-/// Zero-sized marker for [`RwMutex`]'s gate: all lock state lives in [`RwWord`].
-struct RwTurn<P: Platform>(PhantomData<fn() -> P>);
+/// Marker for [`RwMutex`]'s gate: all lock state lives in [`RwWord`].
+/// `last_seen` is a debug-only snapshot of what this gate last observed under its lock, so `audit`
+/// can still check `I2` without racing against a fast-path reader release in flight.
+struct RwTurn<P: Platform> {
+    last_seen: Cell<u64>,
+    platform: PhantomData<fn() -> P>,
+}
 
 impl<P: Platform> Default for RwTurn<P> {
     fn default() -> Self {
-        RwTurn(PhantomData)
+        RwTurn {
+            last_seen: Cell::new(0),
+            platform: PhantomData,
+        }
+    }
+}
+
+impl<P: Platform> RwTurn<P> {
+    fn is_ready(s: u64, want: &Share) -> bool {
+        match want {
+            Share::Read => (s & RW_WRITER) == 0,
+            Share::Write => (s & (RW_WRITER | RW_READERS)) == 0,
+        }
+    }
+    fn note_word(&self, s: u64) {
+        self.last_seen.set(s);
+    }
+    fn note_writer_cleared(&self) {
+        self.last_seen.set(self.last_seen.get() & !RW_WRITER);
     }
 }
 
@@ -271,10 +295,12 @@ impl<P: Platform> State for RwTurn<P> {
             Acquire
         };
         let s = word.0.load(ord);
-        match want {
-            Share::Read => (s & RW_WRITER) == 0,
-            Share::Write => (s & (RW_WRITER | RW_READERS)) == 0,
-        }
+        self.last_seen.set(s);
+        Self::is_ready(s, want)
+    }
+
+    fn ready_for_audit(&self, _word: &RwWord<P>, want: &Share) -> bool {
+        Self::is_ready(self.last_seen.get(), want)
     }
 
     fn take(&mut self, word: &RwWord<P>, want: &Share) {
@@ -285,13 +311,15 @@ impl<P: Platform> State for RwTurn<P> {
         if wrong!(GrantLoadsAndStores) {
             let s = word.0.load(Acquire);
             word.0.store(s + add, Release);
+            self.last_seen.set(s + add);
         } else {
             let ord = if wrong!(ReadyReadsRelaxed) {
                 Relaxed
             } else {
                 AcqRel
             };
-            word.0.add(add, ord);
+            let prev = word.0.add(add, ord);
+            self.last_seen.set(prev.wrapping_add(add));
         }
     }
 
@@ -323,6 +351,23 @@ unsafe impl<T: Send, L: MaySleep, P: Platform> Send for RwMutex<T, L, P> {}
 // SAFETY: as above.
 unsafe impl<T: Send + Sync, L: MaySleep, P: Platform> Sync for RwMutex<T, L, P> {}
 
+impl<T, L: MaySleep, P: Platform> Drop for RwMutex<T, L, P> {
+    fn drop(&mut self) {
+        if ![
+            wrong!(ParkedNeverCleared),
+            wrong!(GrantLoadsAndStores),
+            wrong!(UpgradeForgetsToWake),
+        ]
+        .contains(&true)
+        {
+            check(
+                self.turn.shared().0.load(Acquire) == 0,
+                "O4: a reader-writer lock went away while held or parked",
+            );
+        }
+    }
+}
+
 /// Whether [`RwMutex::read_or_write`] upgraded to a write turn without releasing the lock.
 ///
 /// Only `Kept(seen)` carries the value observed under the read turn; `Again` drops it so the caller
@@ -345,6 +390,9 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
 
     /// Attempts an uncontended acquire on `RwWord` without taking the gate's spinlock.
     fn fast_acquire(&self, share: Share) -> bool {
+        if cfg!(debug_assertions) {
+            P::fast_path_check();
+        }
         let word = &self.turn.shared().0;
         match share {
             Share::Write => word.cas(0, RW_WRITER, Acquire, Relaxed).is_ok(),
@@ -379,6 +427,9 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     }
 
     fn release_read<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        if cfg!(debug_assertions) {
+            P::fast_path_check();
+        }
         let ord = if wrong!(ReadReleaseRelaxed) {
             Relaxed
         } else {
@@ -391,6 +442,9 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     }
 
     fn release_write<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        if cfg!(debug_assertions) {
+            P::fast_path_check();
+        }
         let word = &self.turn.shared().0;
         if wrong!(FastWriteReleaseClearsParked) {
             word.store(0, Release);
@@ -398,11 +452,15 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         }
         if word.cas(RW_WRITER, 0, Release, Relaxed).is_err() {
             if wrong!(WriterSlowReleaseForgetsSettle) {
-                self.turn
-                    .hold_raw(at, |_, _| word.clear_bits(RW_WRITER, AcqRel));
+                self.turn.hold_raw(at, |w, _| {
+                    word.clear_bits(RW_WRITER, AcqRel);
+                    w.state.note_writer_cleared();
+                });
             } else {
-                self.turn
-                    .hold(at, |_, _| word.clear_bits(RW_WRITER, AcqRel));
+                self.turn.hold(at, |w, _| {
+                    word.clear_bits(RW_WRITER, AcqRel);
+                    w.state.note_writer_cleared();
+                });
             }
         }
     }
@@ -433,6 +491,9 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             Err(e) => e,
         };
         let word = &self.turn.shared().0;
+        if cfg!(debug_assertions) {
+            P::fast_path_check();
+        }
         let upgraded = if !wrong!(UpgradeLooksWithoutParked)
             && !wrong!(UpgradesWithTwoReaders)
             && word.cas(1, RW_WRITER, AcqRel, Relaxed).is_ok()
@@ -452,6 +513,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
                     .cas(RW_PARKED | 1, RW_PARKED | RW_WRITER, AcqRel, Relaxed)
                     .is_ok()
                 {
+                    w.state.note_word(RW_PARKED | RW_WRITER);
                     return true;
                 }
                 if wrong!(UpgradesWithTwoReaders) && (word.load(Acquire) & RW_WRITER) == 0 {
@@ -459,7 +521,8 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
                     word.set_bits(RW_WRITER, AcqRel);
                     return true;
                 }
-                word.sub(1, Release);
+                let prev = word.sub(1, Release);
+                w.state.note_word(prev.saturating_sub(1));
                 if !wrong!(UpgradeGivesUpBlind) {
                     w.settle(self.turn.shared(), at);
                 }

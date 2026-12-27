@@ -41,6 +41,11 @@ pub trait State: Send + 'static {
     fn enter_hold(&self, _shared: &Self::Shared) {}
     /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue is empty.
     fn leave_hold(&self, _shared: &Self::Shared, _queue_empty: bool) {}
+    /// For `audit` when `EXTERNAL_RELEASE` is true: checks readiness using what the gate last observed
+    /// under its lock, ignoring fast-path reader releases in flight.
+    fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
+        self.ready(shared, want)
+    }
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
     fn is_over(&self) -> bool {
@@ -64,7 +69,7 @@ pub struct Gate<T: State, L: Spin, P: Platform> {
 }
 
 pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
-    state: T,
+    pub(crate) state: T,
     queue: Queue<T, L, P>,
     /// Somebody queues here who could go on, because a test wants it: [`Stumble::WaitOnce`]. Whoever has the lock next,
     /// lets them go first.
@@ -98,7 +103,7 @@ fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
 impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// It is there, and nobody else is first in line.
     pub(crate) fn may_go(&self, shared: &T::Shared, want: &T::Want) -> bool {
-        self.state.ready(shared, want) && (!T::FIFO || self.queue.is_empty() || wrong!(Barge))
+        (!T::FIFO || self.queue.is_empty() || wrong!(Barge)) && self.state.ready(shared, want)
     }
     /// True if `place` is the head of a FIFO queue (so removing it may unblock whoever follows).
     pub(crate) fn is_fifo_head(&self, place: &Place<T, L, P>) -> bool {
@@ -277,10 +282,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
-            if !T::EXTERNAL_RELEASE {
-                let overlooked = self.could_go(shared, place, &want);
-                check(!overlooked, "I2: somebody waits for what is there");
-            }
+            let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+            let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
+            check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
