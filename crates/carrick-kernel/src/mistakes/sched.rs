@@ -216,4 +216,34 @@ carrick_wire::mistakes! {
     /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
     EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
         says "pipe rounds write at most two alarms"];
+    /// A CPU puts off a wake, and its thread stands with all others. Whoever comes for another one takes this one.
+    TheOwedOneWaitsWithAllOthers => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
+        says "a CPU sleeps, and a thread waits that nobody comes for or owes"];
+    /// The CPU that owes a wake takes another thread, and still counts on the one that it had.
+    ADebtStaysBehindAnother => ["carrick-kernel model::turns::a_bound_one_goes_before_the_owed_one"
+        says "a CPU has another thread, and still owes the last one's wake"];
+    /// The one that is owed is killed and goes first. The CPU that comes takes it, and nobody comes for the one that this CPU was woken for.
+    AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
+        says "a CPU comes for the other one, and this one needs its own"];
+    /// A program wakes another one, and leaves its CPU for that one at the next interrupt.
+    APaidDebtTakesTheCpu => ["carrick-kernel model::turns::an_interrupt_beside_a_debt"
+        says "a program leaves its CPU for the one that it has woken"];
+    /// A CPU puts off a second wake.
+    ACpuOwesTwice => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
+        says "a CPU owes two wakes"];
+    /// A CPU keeps a thread that may not run there.
+    ADebtForWhomItMayNotRun => ["carrick-kernel model::turns::a_waker_sleeps_and_the_other_may_not_run_there"
+        says "a CPU takes a thread that may not run there"];
+    /// A CPU owes a wake, and its program goes on for good.
+    ADebtIsForgotten => ["carrick-ladder debts::a_waker_that_goes_on_pays"
+        says "wakes for one that was owed"];
+    /// No CPU ever puts off a wake.
+    EachWakeCrosses => ["carrick-ladder debts::a_byte_there_and_back_needs_one_cpu"
+        says "wakes in the rounds"];
+    /// The host's reply comes in the middle of a program's call. The wake that it makes is put off as if the call had made it.
+    TheHostsWakesAreOwedToo => ["carrick-ladder debts::the_hosts_reply_is_never_owed"
+        says "wakes for the host's reply"];
+    /// A program becomes another one and gives back the memory that it had from its parent. Its CPU puts off the parent's wake.
+    ALoansEndIsOwedToo => ["carrick-ladder debts::a_lender_goes_on_at_once"
+        says "wakes for the lender"];
 }

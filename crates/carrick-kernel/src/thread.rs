@@ -61,6 +61,8 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// 1 while it is in a call of its program that may [owe](Cx::owes_no_more) a wake. Only the thread itself uses it.
+    pub(crate) in_call: S::U64,
     /// Whether its program ends because it was refused a page.
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
@@ -167,6 +169,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            in_call: S::U64::new(0),
             note: Note::default(),
             errand: Errand::new(),
         }
@@ -417,6 +420,13 @@ impl<'a, S: Sys> Cx<'a, S> {
         cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
     }
+    /// Until its call is over, each wake that this thread makes crosses to another CPU at once. Otherwise its CPU may put one off until the
+    /// call sleeps or is over ([owes](ThisCpu::owes) it). For a call that does something long after such a wake.
+    pub fn owes_no_more(&self) {
+        if !wrong!(ALoansEndIsOwedToo) {
+            self.thread.in_call.store(0, Relaxed)
+        }
+    }
     /// The CPU that runs this thread just now.
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
@@ -560,7 +570,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if !ThisCpu::<S>::mine().came.take() {
+            if !ThisCpu::<S>::mine().has_to_look() {
                 return true;
             }
             (self.kernel().sched.give_way)(&mut self.at.lend())
@@ -571,7 +581,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         match trap {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
-                role.syscall(self, imm)
+                self.thread.in_call.store(1, Relaxed);
+                role.syscall(self, imm);
+                self.thread.in_call.store(0, Relaxed)
             }
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);

@@ -115,6 +115,7 @@ where
     if wrong!(AnExecGivesBackTooEarly)
         && let Some(lent) = lent.take()
     {
+        cx.owes_no_more(); // the new program is still to be loaded
         lent.release(&mut cx.at)
     }
     // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
@@ -124,6 +125,7 @@ where
         if !wrong!(AnExecDoesntDrainBeforeItsParent) {
             carrick_kernel::drain_here::<S>(&mut cx.at.lend())
         }
+        cx.owes_no_more(); // the new program is still to be loaded
         lent.release(&mut cx.at)
     }
     closed
