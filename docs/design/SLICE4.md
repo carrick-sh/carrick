@@ -750,6 +750,7 @@ loop {
 | `a_store_to_a_new_page` | The same with a word that has two homes, and a flush in between which the sleeper's CPU has to answer. *This is the one that `DESIGN.md:723` is about* |
 | `compare_wake_and_move` | Three threads: one waits, one changes the word, one requeues. Nobody moves by an old value, and `woken` and `moved` add up |
 | `a_moved_one_is_woken_there` | A requeue beside a wake of the second word. It's found in one of the two places, and never in both |
+| `a_time_ends_beside_a_move` | A sleeper is moved just as its time ends, and nobody wakes it. The time still ends its sleep, and it's left in neither of the two places |
 | `two_at_a_word_that_dies` | 4.6: a word that is marked as its owner's end, beside a waiter that has just looked |
 
 *Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
@@ -1068,8 +1069,8 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Files:* the ladder.
 
-- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed.
-- **The same as `sort --parallel=4 -S 600M < input`,** once slice 3's standard input is there.
+- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed. `carrick-ladder/src/lines.rs` makes it, 98 MB. Real Linux gives the same digest. The test is `four_million_lines_are_sorted_a_thousand_times` in `tests/images/closing.rs`, and each night runs a shorter one. It also counts the threads: a `sort` that gets none does all the work alone and says nothing.
+- **The same as `sort --parallel=4 -S 600M < input`.** The embedder writes the lines there. The same tests do both.
 - **All 36 programs and ours,** also as a second container beside one that ends.
 - **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
 
@@ -1086,7 +1087,16 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages.
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each turn also pays for the first read of the file, as somebody who starts a container does.
+
+**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
+
+| CPUs | Times Docker's median | The same with the image in large pages, an experiment |
+|---|---|---|
+| 2 | 1.88 | 1.21 |
+| 4 | 2.36 | 1.71 |
+
+The largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 
@@ -1194,7 +1204,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 
 | | They meet | What must hold | Test |
 |---|---|---|---|
-| **1** | `clone` beside another thread's `exit_group` | The new thread is among the members before the end, and is told. Or it never was | **Model:** `a_thread_joins_beside_an_end`. Real: `ends` |
+| **1** | `clone` beside another thread's `exit_group` | The new thread is among the members before the end, and is told. Or it never was | **Model:** `a_thread_joins_beside_an_end`, and `a_thread_joins_beside_a_siblings_end` with a maker that nobody has told yet. Real: `ends` |
 | **2** | `clone` beside a kill of the whole container | The same, by the same hold: the container's end comes to each process, and there to each thread | **Model:** `a_thread_joins_beside_the_containers_end` |
 | **3** | `clone` beside another thread's `execve` | The new one is told to go, or never was. The caller of `execve` isn't alone before it has gone | **Model:** `a_thread_joins_beside_one_who_wants_to_be_alone` |
 | **4** | The last two threads leave at once, each by itself | One is the last, and the process's status is that one's | **Model:** `two_last_ones`. Real: `ends` |
@@ -1226,6 +1236,9 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **30** | A thread with `rseq` goes to another CPU as its page is missing | The number that it finds is that of the CPU that it's on | Real: `restarts` |
 | **31** | One thread closes a descriptor, another's call has it, a third opens a file that gets its number | The call ends on the old one (S8) | Real: with a pipe |
 | **32** | A write to a full pipe beside a sibling's fork | The writer has the pipe's turn and waits for the list of mappings. The fork has the list and never wants a turn. So both go on | Fake: with the pipe's reader waiting too |
+| **33** | `fork` beside another thread's `exit_group` | The child is there before the end and goes with its container, or it never was. The one that forks hears of the end by asking | **Model:** `forks::a_siblings_end` |
+| **34** | `fork` beside another thread's `execve` | The child lives on, or it never was. Nobody is alone while the one that forks is still there | **Model:** `forks::a_sibling_that_wants_to_be_alone` |
+| **35** | `exit_group` beside another thread's `execve` | One of them has its way: the new program goes on alone, or the process ends with `exit_group`'s code | **Model:** `alone_beside_an_end` |
 
 **Where `DESIGN.md:882`'s list is.** S2: rows 3, 7, 8, 9 and 4.9. S5 and N3: 12, 15, 16, and the scenarios with times that `carrick-sync` has. S6, S7, N7: 23, 24 and 4.11. S8: 31. S9: 27, 28 and 4.10. N5: 32. N8: 1 and 3. Of the rows in `lessons.md`: 11 is 4.4, 12 is 4.5 and `crowd`, 13 is 4.11, 18 and 19 are `ends`, 20 is `replaced`, 21 is 4.10. Row 10, every CPU in a program at once, is `touches` with as many threads as CPUs.
 

@@ -474,6 +474,14 @@ pub struct Timed {
     /// What its children come beside, and only `forks_busy` hears of it.
     pub beside: Option<Beside>,
     pub starts: Starts,
+    pub finds: Finds,
+}
+/// What is in the image of a [`Runs::Line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finds {
+    OnlyItsOwn,
+    /// `/lines` too: [`lines`](crate::lines).
+    TheLines,
 }
 /// A process with one more thread, which is busy with its memory for as long as children come and go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,6 +643,7 @@ impl Timed {
             pairs: None,
             beside: None,
             starts: Starts(1),
+            finds: Finds::OnlyItsOwn,
         }
     }
     const fn line(
@@ -653,6 +662,7 @@ impl Timed {
             pairs: None,
             beside: None,
             starts: Starts(1),
+            finds: Finds::OnlyItsOwn,
         }
     }
     const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
@@ -867,6 +877,18 @@ pub const TIMED: &[Timed] = &[
         Busy::Writes,
         Rounds(60_000),
     ),
+    // What slice 4 is about: four threads. Each start is on a machine of its own, so each of them reads the file for the first time.
+    Timed {
+        takes: 460,
+        finds: Finds::TheLines,
+        starts: Starts(1),
+        ..Timed::line(
+            "debian-sort",
+            Official::Debian,
+            "sort --parallel=4 -S 600M /lines >/dev/null",
+            Rounds(1),
+        )
+    },
 ];
 /// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
 /// whether a slice may close, because no program only touches pages. `docs/design/SLICE4.md`, section 4, says which numbers are good
