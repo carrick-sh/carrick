@@ -234,11 +234,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setgid`:** The same for the group.
 
-- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. Setting another thread's affinity waits for 4.8.
+- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. The CPUs of another thread or process can't be chosen yet: ENOSYS, or ESRCH if nobody has that number.
 
 - **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
+
+- **`rseq`:** All of it, but its feature is off unless somebody switches it on: see below.
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
@@ -598,6 +600,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does.
   *Why:* Both files get their numbers in one step.
 
+- **A thread makes another one while a third is in the middle of an `execve`.**
+  Here the call does what it always does: there is a new thread, or the caller has to go before it hears an answer. Linux may answer EAGAIN for a moment (seen on 6.12 and 7.0, x86-64, and never without an `execve`). If that `execve` then fails, the caller is still there and has the error.
+  *Why:* EAGAIN says that there are too many threads, and there aren't. `execve_crowd` takes either answer.
+
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
@@ -778,8 +784,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **How much all pipes hold together.**
   Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others.
 
-- **No time slices.**
-  A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4.
+- **A long call that changes memory makes others wait for that memory.**
+  A program gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits until that call is done, and is the next one after it. Linux gives each of them a turn.
 
 - **Code from a pipe.**
   An `mmap` that wants to run what a pipe has says ENODEV, because a pipe has no pages. So does Linux 6.12. Linux 7.0 says EPERM. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
@@ -788,7 +794,7 @@ Nobody has chosen these for good. Don't rely on them.
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **No memory left.**
-  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. Nobody has asked Linux what comes there. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone.
+  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. Nobody has asked Linux what comes there. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone. When memory is full and a program with several threads is refused, another program may be refused too, although memory is on its way back.
 
 - **A signal with a handler.**
   Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
@@ -840,9 +846,15 @@ Nobody has chosen these for good. Don't rely on them.
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.
 
 - **`rseq`.**
-  A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it.
+  A C library asks for it at the start of each program, and goes on without it. Its feature is off for now, so the call answers ENOSYS, as on a Linux that was built without it. It's switched on once `restarts` has passed on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU. With it on, these differ:
 
-  Linux 6.12 and 7.0 differ here, and carrick will do as 7.0 does, although `uname` says 6.12. 6.12 takes a record longer than 32 bytes at any multiple of 32, and 7.0 only at a multiple of 64. 6.12 ends a program whose sequence has another version than 0, has flags, or goes over the end of the user half. 7.0 looks at none of these. When a signal finds a sequence that can't be left, 6.12 ends the program, and 7.0 runs both handlers and lets it go on. 6.12 ends a sequence whose thread has lost its CPU in a call. 7.0 lets it go on, and only ends one whose thread was in its own code. A page fault counts as its own code, also if the thread sleeps until somebody has fetched the page.
+  - *A broken sequence ends the program at once with SIGSEGV,* also if the program has a handler for that, or a signal was about to be delivered. A sequence is broken if it can't be read, if it goes on where the signature is missing or no program can be, or if the record itself has gone. That is a mistake in the program, nobody can say where it should go on, and it mustn't go round for ever. Linux ends the program too, but its handler for SIGSEGV often runs once before that. If it's a signal that finds the sequence, Linux 7.0 even runs both handlers and lets the program go on *(record: `rseq-otherwise`)*.
+  - *The numbers are written after a move to another CPU,* and not each time that the thread gets a CPU. So if the program itself has written something else there, Linux corrects it sooner *(record: `rseq-otherwise`)*. The same goes for a record whose memory has gone, or may only be read. Linux finds out at the next loss of the CPU, wherever the thread is then, and ends the program. Here that comes with the next move, the next loss of the CPU in the program's own code, or the next handler.
+  - *`mm_cid` is the CPU's number.* Linux keeps it as small as it can. Two threads that run at the same time never have the same one here either.
+  - *There is no flag for more time in the middle of something.* Linux 7.0 has one, and here it's EINVAL.
+  - *The auxiliary vector says nothing about it,* so a C library registers 32 bytes. And there is no `membarrier`, with which one thread can send back others.
+
+  Where Linux 6.12 and 7.0 differ, carrick does as 7.0 does, although `uname` says 6.12. 6.12 takes a record longer than 32 bytes at any multiple of 32, and 7.0 only at a multiple of 64. 6.12 ends a program whose sequence has another version than 0, has flags, or goes over the end of the user half. 7.0 looks at none of these. 6.12 answers EFAULT to a program that gives up a record and may only read it, and 7.0 ends it with SIGSEGV. 6.12 ends a sequence whose thread has lost its CPU in a call. 7.0 lets it go on, and only ends one whose thread was in its own code. A page fault counts as its own code, also if the thread sleeps until somebody has fetched the page.
 
 - **How many processes there may be.**
   The machine's memory is a limit. There are also 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. And each process that runs needs a stack in the kernel. There are 32,704 places for those, for all containers of a machine together. Without one `fork` answers ENOMEM. Linux has settings for how many processes there may be, and Docker can set a limit for each container. Here nobody can. So one program that forks without end can use up the memory of the others.
@@ -926,6 +938,14 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
   can't have an owner.
+
+- **Go programs.** They don't run yet. Go's runtime ends itself if it can't have `epoll`, and there is none.
+
+- **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
+  sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a
+  handler, and ends the waits in the table under "What a handler does to a call that waits", and a sleep at a futex.
+  But the handler doesn't hear who has sent it: `siginfo_t` says `SI_USER` and process 1, and on Linux it says
+  `SI_TKILL` and the program's own number. A library that checks this may take the signal for a stranger's.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.

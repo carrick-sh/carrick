@@ -24,6 +24,10 @@ carrick_wire::mistakes! {
     /// A thread becomes another program, and whoever still has its old memory hears nothing of that.
     AnExecSaysNoFarewell => ["carrick-ladder execs::an_exec_says_farewell_to_whoever_has_the_memory"
         says "whose word it clears, by TheFirst"];
+    /// A thread that isn't its process's first becomes another program, and its list is read before it has the process's number. So the
+    /// wrong locks are marked.
+    AFarewellUnderTheOldNumber => ["carrick-ladder robust::another_ones_exec_reads_its_list_under_the_new_name"
+        says "whose locks are marked"];
     /// All threads of a process share one robust list head instead of each thread having its own.
     OneRobustListForAll => ["carrick-ladder robust::each_thread_has_its_own_robust_list"
         says "nobody has come to place"];
@@ -51,7 +55,21 @@ carrick_wire::mistakes! {
     /// During `execve`, walking the robust list ends on a kill instead of staying through an
     /// in-progress `Space::change`.
     ExecveWalkEndsOnKill => ["carrick-ladder robust::an_execve_marks_its_lock_beside_a_vfork_child"
-        says "execve beside vfork child marked the lock"];
+        says "execve beside vfork child marked the lock, by TheFirst",
+        "carrick-ladder robust::a_kill_between_the_new_name_and_the_new_memory"
+        says "execve beside vfork child marked the lock, by Another"];
+    /// Reading `entry.next` before handling the entry's own lock word leaves the entry unmarked
+    /// when `next` is unreadable.
+    UnreadableNextSkipsEntry => ["carrick-ladder robust::an_entry_with_unreadable_next_marks_its_lock_and_stops"
+        says "entry lock with unreadable next is marked FUTEX_OWNER_DIED"];
+    /// A fault reading `entry.next` breaks out of the loop and still handles `pending` instead of
+    /// stopping the walk immediately.
+    UnreadableNextStillMarksPending => ["carrick-ladder robust::an_entry_with_unreadable_next_marks_its_lock_and_stops"
+        says "pending lock after unreadable next stays unmarked"];
+    /// Marking an entry's lock and waking its sleeper before reading `entry.next` lets the woken
+    /// owner relink the entry into its own list so later locks of the dead thread stay unmarked.
+    MarksEntryBeforeReadingNext => ["carrick-ladder robust::the_next_owner_relinks_the_entry"
+        says "lock B was never marked: its waiter sleeps for ever"];
     /// Marking a dead owner's futex word `FUTEX_OWNER_DIED` after waking sleepers lets a waiter
     /// that just checked the word miss the wake and sleep forever.
     MarkAfterWake => [

@@ -7,7 +7,7 @@
 //! It remembers what the kernel has asked for, and a request that breaks a rule of the protocol ends the test.
 use super::{Machine, Power, Setup, book::Book, here, machine, place, threads};
 use carrick_arch::*;
-use carrick_machine::{counts, crashes};
+use carrick_machine::{Noted, counts, crashes, trace};
 use carrick_wire::{
     BootRecord, Command, Count, CpuRings, HostError, MAX_CPUS, Out, Reply, Request, Slot, SlotId,
     SlotTable, Span, StreamId, bytes_of,
@@ -199,6 +199,10 @@ impl Host {
         self.has_not_given_up(&power);
         let first = first(&power)?;
         Some((power, first))
+    }
+    /// The latest trace notes of each CPU, oldest first.
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        trace(&self.machine.ram, self.machine.record())
     }
     /// If the idle check finds something, the kernel says so in its crash record, and sends nothing more.
     fn has_not_given_up(&self, power: &Power) {
