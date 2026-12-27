@@ -64,6 +64,11 @@ impl Moments {
         self.all.0.push(Step::Call(futex(number, WAIT, id)));
         self.all.0.push(Step::Until { back: 5, n: NEVER })
     }
+    /// The very next thing that both do after a fork, as in `programs/costs.rs`: they write to their stack. All that they write is on
+    /// that page. So are the places where the test holds them, and a child that came to one first would read there before it writes.
+    fn writes_its_stack(&mut self) {
+        self.all.0.push(Step::Store(OWN + 0x10, 1))
+    }
     fn sends(&mut self, pipe: u32) {
         self.moment();
         let byte = [WRITE, with_a_third(pipe, 1), OWN];
@@ -140,8 +145,19 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
     alone(test, move || {
         let mut host = linux_then(1);
         let mut jobs = 1..;
+        // So often was the child first, at most.
+        let mut child_first = 0;
         let mut run = |all: &(Moments, Begin), at: &[u64]| {
-            runs(&mut host, jobs.next().expect("a number"), all, at)
+            let did = runs(&mut host, jobs.next().expect("a number"), all, at);
+            // The fake CPU tells nobody of a right. None comes back in these programs but by a cut.
+            let (fair, first) = rounds::as_if_the_parent_was_first(&did.0, 0, false);
+            let cuts = did.did(Count::Flush).cuts;
+            assert!(
+                first as i64 <= cuts,
+                "{first} rights came back, with {cuts} cuts at {at:x?}"
+            );
+            child_first = first.max(child_first);
+            Counted(fair)
         };
         let (some, twice) = (of(ROUNDS), of(2 * ROUNDS));
         // The kernel's own thread begins in the first one.
@@ -183,6 +199,14 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
                 }
             }
         }
+        let forks = want
+            .iter()
+            .any(|(what, _)| matches!(what, Count::RightBack));
+        assert_eq!(
+            child_first > 0,
+            forks,
+            "whether a cut lets a child be first"
+        );
         let allowed: Vec<_> = cuts.iter().map(|(_, cut)| [cut.less, cut.more]).collect();
         let needed: Vec<_> = needs.iter().map(|(_, each)| *each).collect();
         assert_eq!(
@@ -309,6 +333,7 @@ fn a_cut_in_a_fork() {
             .clone()
             .map(|_| {
                 let here = all.all.here();
+                all.writes_its_stack();
                 all.takes(3, 1);
                 all.moment();
                 all.all.ends();
@@ -319,6 +344,8 @@ fn a_cut_in_a_fork() {
         all.all.pipes(OWN, 0, [3, 4]);
         for (id, child) in ids.zip(children) {
             all.all.forks(child, id);
+            all.moment();
+            all.writes_its_stack();
             all.sends(4);
             all.collects(id)
         }
@@ -328,7 +355,12 @@ fn a_cut_in_a_fork() {
     the_clock_changes(
         "clocks::a_cut_in_a_fork",
         forks,
-        &[(Count::Call, 5), (Count::Switch, 2)],
+        &[
+            (Count::Call, 5),
+            (Count::Switch, 2),
+            (Count::Flush, 1 + 1),
+            (Count::RightBack, 0),
+        ],
         rounds::OF_A_FORK,
     )
 }
@@ -342,6 +374,7 @@ fn a_cut_in_a_start() {
             .clone()
             .map(|_| {
                 let here = all.all.here();
+                all.writes_its_stack();
                 all.sends(4);
                 all.moment();
                 all.all.ends();
@@ -352,6 +385,8 @@ fn a_cut_in_a_start() {
         for (id, child) in ids.zip(children) {
             all.all.pipes(OWN, 0, [3, 4]);
             all.all.forks(child, id);
+            all.moment();
+            all.writes_its_stack();
             all.moment();
             all.closes(4);
             all.takes(3, 1);
@@ -366,7 +401,12 @@ fn a_cut_in_a_start() {
         "clocks::a_cut_in_a_start",
         starts,
         // `dup3` and `execve` aren't here.
-        &[(Count::Call, 11 - 2), (Count::Switch, 2)],
+        &[
+            (Count::Call, 11 - 2),
+            (Count::Switch, 2),
+            (Count::Flush, 1 + 1),
+            (Count::RightBack, 0),
+        ],
         rounds::OF_A_START,
     )
 }
@@ -375,6 +415,7 @@ fn a_cut_in_a_pipe() {
     fn passes(rounds: u32) -> (Moments, Begin) {
         let mut all = Moments::new();
         let child = all.all.here();
+        all.writes_its_stack();
         all.closes(4);
         for _ in 0..rounds {
             all.takes(3, 1);
@@ -386,6 +427,8 @@ fn a_cut_in_a_pipe() {
         all.all.pipes(OWN, 0, [3, 4]);
         all.all.pipes(OWN, 0, [5, 6]);
         all.all.forks(child, 2);
+        all.moment();
+        all.writes_its_stack();
         all.moment();
         all.closes(6);
         for _ in 0..rounds {
@@ -401,7 +444,12 @@ fn a_cut_in_a_pipe() {
     the_clock_changes(
         "clocks::a_cut_in_a_pipe",
         passes,
-        &[(Count::Call, 4), (Count::Switch, 2)],
+        &[
+            (Count::Call, 4),
+            (Count::Switch, 2),
+            (Count::Flush, 0),
+            (Count::RightBack, 0),
+        ],
         rounds::OF_A_PIPE,
     )
 }
@@ -451,6 +499,7 @@ fn a_cut_after_a_first_child() {
             (Count::Fault, 1 + 3),
             // All the parent's entries at once, and then the one that lets it write again.
             (Count::Flush, 1 + 1),
+            (Count::RightBack, 0),
             (Count::PageCopied, 1),
         ],
         rounds::OF_A_FIRST_CHILD,

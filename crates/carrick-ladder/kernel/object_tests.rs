@@ -2,7 +2,7 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    shared_tests::{Cost, ORDERS, alone, cost, dares, fork, read, write},
+    shared_tests::{Cost, FOR_A_RIGHT, ORDERS, alone, cost, dares, fork, read, write},
     space_tests::{
         ALL, Active, READ, RUN, Space, WRITE, first_in, from_the_first, get, map, map_again,
         map_at, protect, put, range, relocate, unmap, va,
@@ -257,7 +257,9 @@ fn one_list_has_both(cx: &mut Cx) {
                     has_its_list |= lists > 0;
                     let want: Cost = match page {
                         OLD_SHARED => [u64::from(!had), 0, 0, lists],
-                        OLD => [1, u64::from(had), u64::from(!is_last), lists],
+                        // The last one only gets its right back.
+                        OLD if is_last => [1, u64::from(had) * FOR_A_RIGHT, 0, lists],
+                        OLD => [1, u64::from(had), 1, lists],
                         _ => [1, 0, 0, lists],
                     };
                     let was = Active::with(cx, &all[who], |cx, space| {

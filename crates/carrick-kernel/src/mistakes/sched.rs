@@ -228,5 +228,9 @@ carrick_wire::mistakes! {
         says "each turn gets a fair share"];
     /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
     EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
-        says "pipe rounds write at most two alarms"];
+        says "pipe rounds write one alarm"];
+    /// A CPU has nothing to do, and turns off the alarm that nobody waits for any more. The next thread sets it again.
+    AnIdleCpuTakesItsAlarmBack => [
+        "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",
+        "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
 }

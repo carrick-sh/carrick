@@ -676,6 +676,9 @@ unsafe impl Arch for Cpu {
     unsafe fn activate((): &()) {}
     fn activate_kernel() {}
     fn publish_entries() {}
+    fn may_write_now((): &(), _: UserVa) -> Told {
+        Told::Nobody
+    }
     fn flush((): &(), _: VaRange) -> Nobody {
         Nobody
     }

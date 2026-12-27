@@ -1,19 +1,22 @@
-//! What a thread does last in its memory, for those who still have that: set_tid_address(2). It does so if it ends, and if it becomes another
-//! program.
-//!
-//! The list of the mutexes that it holds comes before this, and nobody has written that yet: `start.rs` only keeps where the list is.
+//! What a thread leaves behind when it exits or runs another program: its robust futex list
+//! (set_robust_list(2)) and, if another process still shares this memory, its
+//! `CLONE_CHILD_CLEARTID` / `set_tid_address(2)` word.
 use crate::{futex::Key, linux::LinuxThread};
 use carrick_arch::{Rights, UserOp, UserVa};
 use carrick_kernel::{ContainerNr, Cx, Exiting, Kill, Sole};
-use carrick_linux_abi::FutexBits;
-use carrick_mem::{AccessError, SpaceNr, Sys, Whose};
+use carrick_linux_abi::{FutexBits, RobustEntry, RobustList, RobustOffset, Word};
+use carrick_mem::{AccessError, SpaceNr, Sys, UserRange, Whose};
 use carrick_sync::{At, Drain};
-use carrick_wire::wrong;
+use carrick_wire::{Racy, Record, received, wrong};
 
-/// How a thread goes from its memory.
+/// How many robust list entries are walked before pausing to drain and check the clock.
+const PAUSE_EVERY: usize = 64;
+
+/// How a thread is leaving its current address space.
 pub(crate) enum Leaves<'a, 'b, S: Sys> {
+    /// The thread is exiting for good (`ThreadRole::ending`).
     ForGood(&'a mut Exiting<'b, S>),
-    /// It's the only one left in its process.
+    /// The sole remaining thread is replacing its memory with a new program (`execve`).
     ForAnotherProgram(&'a mut Cx<'b, S>, &'a Sole),
 }
 impl<S: Sys> Leaves<'_, '_, S> {
@@ -47,6 +50,18 @@ impl<S: Sys> Leaves<'_, '_, S> {
             Leaves::ForAnotherProgram(cx, _) => cx.space.whose(&mut cx.at, &cx.me, at),
         }
     }
+    fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
+        match self {
+            Leaves::ForGood(exiting) => exiting.read_user(range, to),
+            Leaves::ForAnotherProgram(cx, sole) => {
+                if wrong!(ExecveWalkEndsOnKill) {
+                    carrick_mem::Transfer::new(&cx.space, range).get(&mut cx.at, &cx.me, to)
+                } else {
+                    cx.read_user_sole(sole, range, to)
+                }
+            }
+        }
+    }
     /// Bare: a word of the program's, that means something only to its personality.
     fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
         match self {
@@ -60,15 +75,208 @@ impl<S: Sys> Leaves<'_, '_, S> {
             Leaves::ForAnotherProgram(cx, _) => cx.process().end(&mut cx.at, Kill::OutOfMemory),
         }
     }
+    fn pauses(&mut self) {
+        match self {
+            Leaves::ForGood(exiting) => exiting.pauses(),
+            Leaves::ForAnotherProgram(cx, _) => S::pauses(&mut cx.at.lend()),
+        }
+    }
+}
+
+/// Walks the thread's robust list and then (if anybody else shares this memory) clears
+/// `CLONE_CHILD_CLEARTID` / `set_tid_address` and wakes one non-private sleeper.
+///
+/// The robust list always runs before the clear-tid word is zeroed, so a thread joining via
+/// `pthread_join` never observes the thread as exited while its robust locks are still unmarked.
+pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
+    if wrong!(TheWordFirst) {
+        clear_tid(me, how);
+    }
+    walk_robust_list(me, how);
+    if !wrong!(TheWordFirst) {
+        clear_tid(me, how);
+    }
+}
+
+/// Walks this thread's robust futex list (up to [`RobustList::LIMIT`] entries plus `pending`).
+///
+/// Each record (`RobustList` head and each entry's `next` pointer) is copied from user memory
+/// once. Any fault on the head, an entry's `next` pointer, or a lock word ends the walk
+/// immediately (without handling `pending`, matching Linux `robust_ends-lists`). On
+/// [`AccessError::NoMemory`] at an entry or lock word, the process is marked out-of-memory and
+/// the walk continues (to the next entry or to `pending`) so shared-memory waiters on
+/// already-mapped pages are still woken.
+fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
+    let keep = match how {
+        Leaves::ForAnotherProgram(_, _) => wrong!(ARobustListStays),
+        Leaves::ForGood(_) => wrong!(TheDeadKeepTheirList),
+    };
+    let after = if keep {
+        crate::family::ClearHead::Keep
+    } else {
+        crate::family::ClearHead::Clear
+    };
+    let head =
+        me.process
+            .family
+            .member
+            .take_robust_list(&mut how.at(), me.family.called.tid(), after);
+    if head == Word::ZERO {
+        return;
+    }
+    let Some(head_va) = head.user_va() else {
+        return;
+    };
+    let list: RobustList = match read_record(how, head_va) {
+        Ok(list) => list,
+        Err(AccessError::NoMemory) => {
+            how.has_no_memory();
+            return;
+        }
+        Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
+    };
+    let offset = list.offset();
+    let pending = list.pending();
+    let pending_va = pending.and_then(RobustEntry::address);
+    let mut entry = list.first();
+    let limit = if wrong!(ALoopForEver) {
+        RobustList::LIMIT + 1
+    } else {
+        RobustList::LIMIT
+    };
+    for walked in 0..limit {
+        let Some(entry_va) = entry.address() else {
+            return;
+        };
+        if entry_va == head_va {
+            break;
+        }
+        if walked > 0 && walked.is_multiple_of(PAUSE_EVERY) {
+            how.pauses();
+        }
+        let next: RobustEntry = match read_record(how, entry_va) {
+            Ok(next) => next,
+            Err(AccessError::NoMemory) => {
+                how.has_no_memory();
+                break;
+            }
+            Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
+        };
+        if Some(entry_va) != pending_va {
+            match handle_futex_death(me, how, entry, offset, EntryKind::Listed) {
+                Ok(()) => {}
+                Err(AccessError::NoMemory) => {
+                    how.has_no_memory();
+                    if wrong!(NoMemoryEndsTheWalk) {
+                        return;
+                    }
+                }
+                Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
+            }
+        }
+        entry = next;
+    }
+    if let Some(pending) = pending
+        && !wrong!(PendingIsForgotten)
+        && let Err(AccessError::NoMemory) =
+            handle_futex_death(me, how, pending, offset, EntryKind::Pending)
+    {
+        how.has_no_memory();
+    }
+}
+
+/// Whether a robust entry came from the linked list or from `list_op_pending`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Listed,
+    Pending,
+}
+
+/// Marks one robust futex word as `FUTEX_OWNER_DIED` (preserving `FUTEX_WAITERS`) if owned by
+/// this thread, and wakes one non-private sleeper when waiters are present (or for a `pending`
+/// lock that was already unlocked without setting `FUTEX_WAITERS`).
+fn handle_futex_death<S: Sys>(
+    me: &LinuxThread<S>,
+    how: &mut Leaves<'_, '_, S>,
+    entry: RobustEntry,
+    offset: RobustOffset,
+    kind: EntryKind,
+) -> Result<(), AccessError> {
+    let at = entry
+        .futex_at(offset)
+        .ok_or(AccessError::Fault { done: 0 })?;
+    let pi = entry.is_pi();
+    let tid = me.family.called.tid().get();
+    let mut uval = how.user_u32(at, UserOp::Load)?;
+    loop {
+        if (uval & RobustList::FUTEX_TID_MASK) == tid || wrong!(AStrangersMutexDies) {
+            let waiters = if wrong!(WaitersAreForgotten) {
+                0
+            } else {
+                uval & RobustList::FUTEX_WAITERS
+            };
+            let nval = waiters | RobustList::FUTEX_OWNER_DIED;
+            let was = how.user_u32(
+                at,
+                UserOp::CompareAndSwap {
+                    old: uval,
+                    new: nval,
+                },
+            )?;
+            if was != uval {
+                uval = was;
+                continue;
+            }
+            if !pi && waiters != 0 {
+                wake_one(me, how, at);
+            }
+            return Ok(());
+        }
+        // The thread unlocked this pending lock and died before waking a sleeper.
+        if kind == EntryKind::Pending && !pi && (uval & RobustList::FUTEX_WAITERS) == 0 {
+            wake_one(me, how, at);
+        }
+        return Ok(());
+    }
+}
+
+/// Copies one ABI record (`RobustList` or `RobustEntry`) from user memory in a single transfer.
+fn read_record<S: Sys, T: Record>(
+    how: &mut Leaves<'_, '_, S>,
+    at: UserVa,
+) -> Result<T, AccessError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "robust list pointers are followed from user memory, not passed as syscall arguments"
+    )]
+    let range = UserRange::new(at.get(), size_of::<T>()).ok_or(AccessError::Fault { done: 0 })?;
+    received(|to| how.read_user(range, to))
+}
+
+/// Wakes one sleeper at `at` without `FUTEX_PRIVATE_FLAG`.
+fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa) {
+    let key = if wrong!(AFarewellWakePrivate) {
+        Key::Private {
+            space: how.space(),
+            at,
+        }
+    } else if let Some((whose, rights)) = how.whose(at)
+        && let Some(key) = Key::from_whose(how.container(), how.space(), at, whose, rights)
+    {
+        key
+    } else {
+        return;
+    };
+    let _nobody_asks = me.futexes().wake(&mut how.at(), key, FutexBits::ANY);
 }
 
 /// A 0 goes where the thread's number was, and one of those who sleep there is woken. That is how `pthread_join` hears of it.
 ///
-/// Only if somebody else has this memory. It's no error if the place is bad: nobody is there who could hear of that. If there is no memory
-/// for the page, the process ends, as it would if a program wrote there. Then nobody sleeps for ever.
+/// Only if somebody else has this memory. It's no error if the place is bad: nobody is there who could hear of that. If
+/// there is no memory for the page, the process ends, as it would if a program wrote there. Then nobody sleeps for ever.
 ///
 /// Whoever sleeps there is found as without `FUTEX_PRIVATE_FLAG`, and no other sleeper is.
-pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
+fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
     let Some(place) = me.family.clears_at_its_end(&mut leaves.at()) else {
         return;
     };
@@ -89,12 +297,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_,
     if !place.get().is_multiple_of(4) {
         return;
     }
-    if let Some((whose, rights)) = leaves.whose(place)
-        && let Some(key) = Key::from_whose(leaves.container(), leaves.space(), place, whose, rights)
-    {
-        let _nobody_asks = me.futexes().wake(&mut leaves.at(), key, FutexBits::ANY);
-    }
+    wake_one(me, leaves, place);
 }
+
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it
 /// finds the 0, so nobody writes a second time.
 ///

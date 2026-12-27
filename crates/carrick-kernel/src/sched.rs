@@ -320,6 +320,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn in_fork() {
+        A::in_fork()
+    }
     fn after_copy() {
         A::after_copy()
     }
@@ -2009,16 +2012,13 @@ impl<A: Arch> Desk<A> {
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
-            // Before going idle, replace any leftover early alarm so this CPU sleeps until `first`
-            // (or indefinitely if `first` is `None`) instead of waking on a stale slice alarm.
-            if self.cpu.alarm.get() != first
-                && (self.cpu.alarm.get().is_none() || !wrong!(KeepsTheLaterAlarm))
-            {
+            // An alarm that is still set for nobody stays. It rings at most once for nothing, and until then the next slice or
+            // time here needs no other. Taking it back is a trip out of the guest, and so is setting the next one (#5236).
+            #[cfg(carrick_planted)]
+            if wrong!(AnIdleCpuTakesItsAlarmBack) && self.cpu.alarm.get() != first {
                 self.cpu.alarm.set(first);
-                if !wrong!(AnEarlierAlarmIsOnlyNoted) {
-                    count::<Real<A>>(Count::Alarm);
-                    A::alarm(first);
-                }
+                count::<Real<A>>(Count::Alarm);
+                A::alarm(first);
             }
             // Nobody could name that later: whoever waits for a time waits rightly, until it comes.
             let rings_at = self.cpu.alarm.get();

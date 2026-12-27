@@ -109,6 +109,12 @@ pub unsafe trait Arch: Sized + 'static {
     /// **Change the entries first:** a CPU may look at them again at once, and then keep what it finds, whatever is written
     /// there afterwards.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
+    /// A program may write to this page now, and before it could only read there. **It's the same page, nothing else about it has
+    /// changed, and the new entry is written already.** Another CPU may still have the old entry. Reading through that is right.
+    /// If it refuses a write, that CPU looks at the tables again at the next one.
+    ///
+    /// Where a refusal alone doesn't make a CPU forget its entry, this tells all of them, and waits until they have.
+    fn may_write_now(root: &Self::Root, page: UserVa) -> Told;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
     /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
@@ -165,9 +171,22 @@ pub unsafe trait Arch: Sized + 'static {
     fn wake(cpu: CpuId);
     fn doorbell();
     fn halt(code: HaltCode) -> !;
+    /// Called between chunks of a space copy while `layout.is_forking` is true.
+    /// Real CPUs do nothing; `FakeCpu` stops if `Host::IN_FORK` is held.
+    fn in_fork() {}
     /// Called right after a space copy completes and before `duplicate_with`'s closure runs.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_COPY` is held.
     fn after_copy() {}
+}
+
+/// Who has heard of a new right: [`Arch::may_write_now`].
+#[must_use = "whoever counts flushes counts this one"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// Each CPU finds out by itself, by a fault at most.
+    Nobody,
+    /// Every CPU has flushed.
+    Everybody,
 }
 
 /// Whether there is any use in [`Arch::wanted_soon`].
