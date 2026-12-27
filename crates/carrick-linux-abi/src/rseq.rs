@@ -11,10 +11,10 @@ record! {
         pub cpus: RseqCpus,
         /// Where the [`RseqSequence`] is that the thread is in, or 0.
         pub sequence: Word,
-        /// Bare: Linux has flags here that nobody uses any more, and doesn't look at them.
+        /// Linux has flags here that nobody uses any more, and doesn't look at them.
         _flags: u32,
         pub place: RseqPlace,
-        /// Bare: only fills the record.
+        /// Only fills the record.
         _rest: u32,
     }
     /// `cpu_id_start` and `cpu_id`. The first is always the number of a CPU, so that a program can use it without a look.
@@ -30,9 +30,9 @@ record! {
     /// `struct rseq_cs`: a few instructions that a thread does in one go, or begins again somewhere else. Linux 7.0 doesn't look at its
     /// version and its flags. 6.12 ends a program for them.
     pub struct RseqSequence {
-        /// Bare: nobody looks at it.
+        /// Nobody looks at it.
         _version: u32,
-        /// Bare: nobody looks at them.
+        /// Nobody looks at them.
         _flags: u32,
         from: Word,
         /// Bare: a count of bytes, and any number at all.

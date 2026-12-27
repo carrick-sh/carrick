@@ -43,10 +43,12 @@ struct Registered {
 }
 impl<S: Sys> OfThread<S> {
     pub(crate) fn none() -> Self {
-        OfThread::new(0, 0, 0)
+        OfThread::new(None)
     }
     /// The record says nothing yet.
-    fn new(at: u64, len: u64, signature: u64) -> Self {
+    fn new(what: Option<Registered>) -> Self {
+        let (at, len, signature) =
+            what.map_or((0, 0, 0), |its| (its.at.get(), its.len, its.signature));
         OfThread {
             at: S::U64::new(at),
             len: S::U64::new(len),
@@ -56,11 +58,7 @@ impl<S: Sys> OfThread<S> {
     }
     /// For a child that has a copy of the memory. It writes its own CPU there before its program begins.
     pub(crate) fn copy(&self) -> Self {
-        OfThread::new(
-            self.at.load(Relaxed),
-            self.len.load(Relaxed),
-            self.signature.load(Relaxed),
-        )
+        OfThread::new(self.registered())
     }
     /// The memory where it was has gone.
     pub(crate) fn begin_again(&self) {

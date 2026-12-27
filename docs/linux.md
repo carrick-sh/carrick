@@ -239,6 +239,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
+
 - **`rseq`:** All of it, but its feature is off unless somebody switches it on: see below.
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
