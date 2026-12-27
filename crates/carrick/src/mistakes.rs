@@ -272,6 +272,12 @@ carrick_wire::mistakes! {
         says "a machine started without its clock thread"];
     /// Somebody sets the host's clock, or a laptop sleeps, and the machine never hears of it.
     NobodySetsTheClock => ["carrick-ladder a_program_sees_that_somebody_has_set_the_clock" says "the clock was set an hour ahead"];
+    /// The host writes a new wall-clock setting, and never tells the kernel to wake its sleepers.
+    HostTellsNobodyOfWallJump => ["carrick-ladder a_wall_sleeper_wakes_when_the_host_moves_the_clock"
+        says "a wall sleeper did not wake after the host moved the clock"];
+    /// The host moves the wall clock while another command is on its way, and the board forgets it.
+    BoardForgetsWallJump => ["carrick jobs::tests::wall_clock_change_waits_for_next_command"
+        says "board forgot a pending wall-clock change"];
     /// The embedder gives up on a kernel that says nothing, and then waits for it.
     GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"] only_waits 0;
     /// Two give up at once, and the second goes on while threads of the machine are still there.

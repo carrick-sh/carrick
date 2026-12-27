@@ -166,7 +166,8 @@ const STACK: usize = 4096;
 /// One for each child that lives at the same time in this memory.
 #[repr(C, align(16))]
 struct Stacks([[AtomicU64; STACK / 8]; AT_ONCE as usize]);
-static STACKS: Stacks = Stacks([const { [const { AtomicU64::new(0) }; STACK / 8] }; AT_ONCE as usize]);
+static STACKS: Stacks =
+    Stacks([const { [const { AtomicU64::new(0) }; STACK / 8] }; AT_ONCE as usize]);
 /// So a child finds its stack's memory there, and this process has it before anybody counts.
 fn touch_the_stacks() {
     let all = STACKS.0.iter().flatten();
