@@ -197,24 +197,40 @@ struct Alone {
     doorbells: u64,
 }
 impl Work {
-    /// Compared with what it should be, `want`.
-    fn of(counts: &Counts, cpus: u32, want: &Work) -> Work {
+    /// Compared with what it should be, `want`. What a cut may have changed is as it should be: see [`rounds`].
+    fn of(counts: &Counts, cpus: u32, want: &Work, cuts: Cuts) -> Work {
         let copied = [want.pages_copied, want.lists_copied];
         let counts = &without_who_was_first(counts, cpus, copied, want.both_write);
         let count = |what: Count| counts.kernel[what as usize];
+        let but_for_cuts = |what: Count, want: u64| {
+            let whole = [Did::default(), did(counts, what)];
+            match cut_of(cuts, what).each_did(1, whole, want as i64) {
+                Ok(()) => want,
+                Err(_) => count(what),
+            }
+        };
         Work {
             calls: count(Count::Call),
             pages_copied: count(Count::PageCopied),
             lists_copied: count(Count::ListCopied),
             frames: count(Count::FrameOut),
             both_write: want.both_write,
-            alone: (cpus == 1).then(|| Alone {
-                faults: count(Count::Fault),
-                flushes: count(Count::Flush),
+            alone: want.alone.as_ref().filter(|_| cpus == 1).map(|want| Alone {
+                faults: but_for_cuts(Count::Fault, want.faults),
+                flushes: but_for_cuts(Count::Flush, want.flushes),
                 requests: count(Count::Request),
                 doorbells: counts.doorbells,
             }),
         }
+    }
+}
+/// How often this machine has done that, and how often it has cut a thread meanwhile.
+fn did(counts: &Counts, what: Count) -> Did {
+    let [times, slices, others] =
+        [what, Count::SliceEnd, Count::Preempted].map(|what| counts.kernel[what as usize]);
+    Did {
+        times: times as i64,
+        cuts: (slices + others) as i64,
     }
 }
 /// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages and so many lists have
@@ -263,6 +279,8 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: [u64; 2], both_writ
 ///
 /// All parts of the program are in one list, and the stack is in another. Both processes change a page in each, so whoever comes
 /// first needs a list of its own. In `first_child-child` that goes for both forks.
+///
+/// On arm64 no cut changes any of these: there `clone` returns without its stack, and the next access is a write in both processes.
 #[test]
 fn the_first_child() {
     const X86: bool = cfg!(target_arch = "x86_64");
@@ -302,7 +320,8 @@ fn the_first_child() {
                 ),
             ] {
                 let counts = as_on_linux(cpus, case(name));
-                let did = Work::of(&counts, cpus, &work);
+                let cuts = if X86 { rounds::OF_A_FIRST_CHILD } else { &[] };
+                let did = Work::of(&counts, cpus, &work, cuts);
                 assert_eq!(did, work, "{name} on {cpus} CPUs: {counts:?}")
             }
         }
@@ -1541,20 +1560,12 @@ impl Rounds {
             cuts,
         }
     }
-    fn did(counts: &Counts, what: Count) -> Did {
-        let [times, slices, others] =
-            [what, Count::SliceEnd, Count::Preempted].map(|what| counts.kernel[what as usize]);
-        Did {
-            times: times as i64,
-            cuts: (slices + others) as i64,
-        }
-    }
     /// Each round has cost this. If not, this says so for every number that isn't right. What the clock may change here is in
     /// [`rounds`], and nothing if nobody was cut.
     #[track_caller]
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
         let wrong = want.iter().filter_map(|&(what, want)| {
-            let did = [&self.some, &self.whole].map(|counts| Self::did(counts, what));
+            let did = [&self.some, &self.whole].map(|counts| did(counts, what));
             let each = cut_of(self.cuts, what).each_did(self.rounds, did, want);
             let (each, cuts) = (each.err()?, did.map(|did| did.cuts));
             Some(format!(
@@ -1606,7 +1617,7 @@ impl Rounds {
         let rounds = 2 * self.rounds;
         let most_of_all = rounds * most + once;
         let wrong = each.iter().filter_map(|&what| {
-            let Did { times: did, cuts } = Self::did(&self.whole, what);
+            let Did { times: did, cuts } = did(&self.whole, what);
             let changes = if matches!(what, Count::Wake) { Count::Switch } else { what };
             let for_cuts = cut_of(self.cuts, changes).allows(cuts);
             eprintln!("{rounds} rounds of {name}: {did} times {what:?}, and at most {most_of_all}, and {for_cuts} for {cuts} cuts");

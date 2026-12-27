@@ -138,9 +138,9 @@ fn up_to_three(places: &[u64]) -> Vec<Vec<u64>> {
     }
     all
 }
-/// Without a cut each round costs exactly this. With up to three, wherever they come, each count is at most as far from that as `cuts` says, and
+/// Without a cut each round costs exactly this: calls, switches, and whatever else a cut is to be asked about. With up to three, wherever they come, each count is at most as far from that as `cuts` says, and
 /// no smaller whole number would do.
-fn the_clock_changes(test: &'static str, of: Program, want: [(Count, i64); 2], cuts: Cuts) {
+fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i64)], cuts: Cuts) {
     const ROUNDS: u32 = 2;
     alone(test, move || {
         let mut host = linux_then(1);
@@ -151,7 +151,7 @@ fn the_clock_changes(test: &'static str, of: Program, want: [(Count, i64); 2], c
         let (some, twice) = (of(ROUNDS), of(2 * ROUNDS));
         // The kernel's own thread begins in the first one.
         let [_, quiet, more] = [&some, &some, &twice].map(|all| run(all, &[]));
-        for (what, want) in want {
+        for &(what, want) in want {
             let runs = [quiet, more].map(|run| run.did(what));
             assert_eq!(runs.map(|did| did.cuts), [0; 2], "nobody was cut");
             let each = Cut::CHANGES_NOTHING.each_did(ROUNDS.into(), runs, want);
@@ -163,7 +163,11 @@ fn the_clock_changes(test: &'static str, of: Program, want: [(Count, i64); 2], c
             .collect::<Vec<_>>();
         for at in up_to_three(&some.0.places) {
             let cut = run(&some, &at);
-            for what in [Count::Switch, Count::Call, Count::Wake, Count::GaveWay] {
+            let always = [Count::Switch, Count::Call, Count::Wake, Count::GaveWay];
+            for what in always
+                .into_iter()
+                .chain(want.iter().skip(2).map(|(what, _)| *what))
+            {
                 let (did, usual) = (cut.did(what), quiet.did(what));
                 let further = did.times - usual.times;
                 let by = rounds::cut_of(cuts, what);
@@ -219,7 +223,7 @@ fn a_cut_in_a_threads_life() {
     the_clock_changes(
         "clocks::a_cut_in_a_threads_life",
         lives,
-        [(Count::Call, 3), (Count::Switch, 2)],
+        &[(Count::Call, 3), (Count::Switch, 2)],
         rounds::OF_A_THREADS_LIFE,
     )
 }
@@ -247,7 +251,7 @@ fn a_cut_there_and_back() {
     the_clock_changes(
         "clocks::a_cut_there_and_back",
         passes,
-        [(Count::Call, 4), (Count::Switch, 2)],
+        &[(Count::Call, 4), (Count::Switch, 2)],
         rounds::OF_THERE_AND_BACK,
     )
 }
@@ -297,7 +301,7 @@ fn a_cut_beside_sleepers() {
     the_clock_changes(
         "clocks::a_cut_beside_sleepers",
         sleepers,
-        [(Count::Call, 0), (Count::Switch, 0)],
+        &[(Count::Call, 0), (Count::Switch, 0)],
         rounds::OF_SLEEPERS,
     )
 }
@@ -329,7 +333,7 @@ fn a_cut_in_a_fork() {
     the_clock_changes(
         "clocks::a_cut_in_a_fork",
         forks,
-        [(Count::Call, 5), (Count::Switch, 2)],
+        &[(Count::Call, 5), (Count::Switch, 2)],
         rounds::OF_A_FORK,
     )
 }
@@ -367,7 +371,7 @@ fn a_cut_in_a_start() {
         "clocks::a_cut_in_a_start",
         starts,
         // `dup3` and `execve` aren't here.
-        [(Count::Call, 11 - 2), (Count::Switch, 2)],
+        &[(Count::Call, 11 - 2), (Count::Switch, 2)],
         rounds::OF_A_START,
     )
 }
@@ -402,7 +406,58 @@ fn a_cut_in_a_pipe() {
     the_clock_changes(
         "clocks::a_cut_in_a_pipe",
         passes,
-        [(Count::Call, 4), (Count::Switch, 2)],
+        &[(Count::Call, 4), (Count::Switch, 2)],
         rounds::OF_A_PIPE,
+    )
+}
+/// `programs/first_child.rs` on x86-64. Both read their stack and then write to it, and here that is a page at [`FAR`].
+#[test]
+fn a_cut_after_a_first_child() {
+    fn forks(rounds: u32) -> (Moments, Begin) {
+        fn uses_its_stack(all: &mut Moments) {
+            all.all.0.push(Step::Load(FAR));
+            all.all.0.push(Step::Store(FAR, 1))
+        }
+        let mut all = Moments::new();
+        let ids = 2..2 + rounds;
+        let children: Vec<_> = ids
+            .clone()
+            .map(|_| {
+                let here = all.all.here();
+                all.moment();
+                uses_its_stack(&mut all);
+                all.moment();
+                all.all.ends();
+                here
+            })
+            .collect();
+        let begins = all.begins();
+        all.all.0.push(Step::Store(FAR, 1));
+        for (id, child) in ids.zip(children) {
+            all.all.forks(child, id);
+            all.moment();
+            uses_its_stack(&mut all);
+            // How the child ended goes onto the stack too.
+            all.moment();
+            all.all.0.push(Step::Call([WAIT4, id.into(), FAR + 8]));
+            all.all.back(WRONG, id)
+        }
+        all.all.ends();
+        (all, begins)
+    }
+    the_clock_changes(
+        "clocks::a_cut_after_a_first_child",
+        forks,
+        &[
+            // `clone`, `wait4`, and the child's end.
+            (Count::Call, 3),
+            (Count::Switch, 2),
+            // The parent writes to its stack. The child has no entry for its code, for the page where the test holds it, and for its stack.
+            (Count::Fault, 1 + 3),
+            // All the parent's entries at once, and then the one that lets it write again.
+            (Count::Flush, 1 + 1),
+            (Count::PageCopied, 1),
+        ],
+        rounds::OF_A_FIRST_CHILD,
     )
 }

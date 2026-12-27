@@ -82,6 +82,15 @@ pub fn cut_of(cuts: Cuts, what: Count) -> Cut {
 pub const NOBODY_ELSE: Cuts = &[];
 /// If the parent is cut before it has sent the byte, its child has to sleep for that. All calls are made, whoever comes first.
 pub const OF_A_FORK: Cuts = &[switches(2)];
+/// On x86-64 the first thing after `clone` in `first_child` is a `ret`, which only reads the stack. The parent has an entry for that still, and
+/// its child has none. If the parent is cut before it has written there, the child finds a page that both have. It gets an entry to read, and
+/// then the write is a second fault, and that entry has to go. If the parent was first, the page is the child's alone, and one fault is
+/// enough. `costs` writes there first, so none of its forks can cost this.
+pub const OF_A_FIRST_CHILD: Cuts = &[switches(1), READS_FIRST[0], READS_FIRST[1]];
+const READS_FIRST: [(Count, Cut); 2] = [
+    (Count::Fault, Cut { less: 0, more: 1 }),
+    (Count::Flush, Cut { less: 0, more: 1 }),
+];
 /// If the child is cut after its byte, the parent takes that and sleeps once more, for the end of the pipe. All calls are made here too.
 pub const OF_A_START: Cuts = &[switches(2)];
 /// If the parent is cut before its first byte, its child has to sleep for that, as after any fork. Later each of the two sleeps once at most
