@@ -1303,6 +1303,9 @@ impl RunQueue {
         this.hurried.set(joins == Joins::CommonFront);
         let allowed = this.allowed.get().0 & self.all;
         let best = this.cpu.last();
+        let is_new = wrong!(AFirstRunIsPutOff)
+            && this.shown.get() == Shown::Nothing
+            && this.saves_since.get().is_none();
         if let Some(OwnWake {
             on: cpu,
             at,
@@ -1310,12 +1313,12 @@ impl RunQueue {
             brake,
         }) = own
             && joins == Joins::AtTheEnd
-            && (this.shown.get() == Shown::Twice || wrong!(OneIsEnough))
+            && (this.shown.get() == Shown::Twice || wrong!(OneIsEnough) || is_new)
             && (allowed & bit(cpu) != 0 || wrong!(ADebtForWhomItMayNotRun))
             && (!self.has_work_for(cpu) || wrong!(ACpuOwesTwice))
             && self.asleep & allowed != 0
             && self.knows_a_crossing(at, brake)
-            && self.may_lose(this, at, brake)
+            && (is_new || self.may_lose(this, at, brake))
         {
             let owes = PutAction::Owes {
                 until: Ticks(at.0.saturating_add(brake.0)),
@@ -2194,6 +2197,19 @@ extern "C" fn begin<A: Arch>(_: usize) -> ! {
     stop("a thread came back that had left for good")
 }
 
+/// How long a turn is, and how long a CPU may owe a wake, on this machine's clock. Two fields, because `ASliceIsNothing` only takes the
+/// slices away: a debt that is over as it begins says nothing about a slice.
+#[derive(Clone, Copy)]
+pub(crate) struct Lengths {
+    pub(crate) slice: Ticks,
+    brake: Ticks,
+}
+impl Lengths {
+    pub(crate) fn of(slice: Ticks) -> Lengths {
+        let brake = Ticks(slice.0 / BRAKES_IN_A_SLICE);
+        Lengths { slice, brake }
+    }
+}
 /// What the scheduler keeps for one CPU.
 #[repr(C)]
 pub(crate) struct Desk<A: Arch> {
@@ -2230,10 +2246,10 @@ impl<A: Arch> Desk<A> {
         queue: &'static Locked<RunQueue, CpuL, Real<A>>,
         checker: &'static Checker,
         crash: &'static CrashRecord,
-        slice_ticks: Ticks,
+        lengths: Lengths,
     ) -> &'static Desk<A> {
         let desk = Desk {
-            cpu: ThisCpu::new(A::now(), ground, Ticks(slice_ticks.0 / BRAKES_IN_A_SLICE)),
+            cpu: ThisCpu::new(A::now(), ground, lengths.brake),
             queue,
             checker,
             asks: Cell::new(false),
@@ -2243,7 +2259,7 @@ impl<A: Arch> Desk<A> {
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
             steps: Cell::new(0),
-            slice_ticks,
+            slice_ticks: lengths.slice,
         };
         // SAFETY: the caller's.
         unsafe {
@@ -2266,7 +2282,8 @@ impl<A: Arch> Desk<A> {
     ///
     /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then.
     fn own_wake(&self) -> Option<OwnWake> {
-        if !self.cpu.calls.get() || self.cpu.came.get() {
+        let leaves = !self.cpu.calls.get();
+        if leaves && !wrong!(TheEndOfALoanIsPutOff) || self.cpu.came.get() {
             return None;
         }
         // SAFETY: the thread runs here, so it is there.
@@ -2282,7 +2299,9 @@ impl<A: Arch> Desk<A> {
                 self.cpu.woke.set(Woke::InThisCall(at))
             }
         }
-        let has_shown = this.shown.get() == Shown::Twice || wrong!(EverybodyMayOwe);
+        let has_shown = this.shown.get() == Shown::Twice
+            || wrong!(EverybodyMayOwe)
+            || leaves && wrong!(TheEndOfALoanIsPutOff);
         Some(OwnWake {
             on: self.cpu.id(),
             at,

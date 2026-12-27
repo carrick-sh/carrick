@@ -236,8 +236,10 @@ carrick_wire::mistakes! {
     AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
         says "a CPU comes for the other one, and this one needs its own"];
     /// A program wakes another one, and leaves its CPU for that one at the next interrupt.
-    APaidDebtTakesTheCpu => ["carrick-kernel model::turns::an_interrupt_beside_a_debt"
-        says "a program leaves its CPU for the one that it has woken"];
+    APaidDebtTakesTheCpu => [
+        "carrick-kernel model::turns::an_interrupt_beside_a_debt"
+            says "a program leaves its CPU for the one that it has woken",
+        "carrick-ladder debts::a_slice_ends_in_the_middle_of_a_debt" says "wakes at the end of a slice"];
     /// A CPU puts off a second wake.
     ACpuOwesTwice => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
         says "a CPU owes two wakes"];
@@ -300,6 +302,13 @@ carrick_wire::mistakes! {
     /// A thread ends and wakes the one that waits for that. Its CPU puts this off, though a thread's end may take long.
     WhoLeavesOwesToo => ["carrick-ladder debts::who_leaves_owes_nothing"
         says "wakes by the one that leaves"];
+    /// A new thread waits for its first run until its maker sleeps, though it has shown nothing and saved nothing.
+    AFirstRunIsPutOff => ["carrick-ladder debts::a_loan_begins_and_ends_at_once"
+        says "wakes for a child's first run"];
+    /// A child gives back the memory that it had on loan, and its CPU puts off the wake of the one that lent it, though the child leaves
+    /// and has shown nothing.
+    TheEndOfALoanIsPutOff => ["carrick-ladder debts::a_loan_begins_and_ends_at_once"
+        says "wakes at the end of a loan"];
     /// The host's answer comes in the middle of a program's call. The wake that it makes counts as the program's, which goes on then.
     TheHostsWakeIsTheProgramsOwn => ["carrick-ladder debts::the_hosts_wake_isnt_the_programs"
         says "wakes by one that has shown it"];

@@ -1,6 +1,7 @@
 //! When a CPU puts off a wake, and for how long: `Desk::own_wake` in `sched.rs`. The clock stands still unless the test moves it, and each
 //! program is held before and after its wakes, so nothing here hangs on who is faster. The orders between the CPUs are in `model/turns.rs`.
 use super::{threads::*, *};
+use carrick_kernel::CpuSet;
 
 /// How long a CPU may owe a wake: a tenth of a slice of 3 ms.
 const BRAKE: Ticks = Ticks(3 * FakeCpu::HZ / 1000 / 10);
@@ -39,6 +40,8 @@ struct Others {
     child: Begin,
     /// It may only run on the second CPU. It sleeps for half a brake, and is held there then.
     sleeper: Begin,
+    /// It sleeps for two brakes on the first CPU's clock. Then it lets others run, may go on anywhere, and is held there too.
+    wanderer: Begin,
 }
 impl Two {
     /// So many rounds. Then the first one wakes the second once more, makes this call, and ends the program.
@@ -77,9 +80,15 @@ impl Two {
         all.comes_to(ITS_BEFORE);
         all.ends();
         let sleeper = all.here();
-        all.runs_only_on(CpuId(1));
-        all.puts(&[0, HALF_IN_NANOS]);
-        all.does([super::sleeping::NANOSLEEP, TAKES.into(), 0]);
+        all.runs_only_on(CpuSet::only(CpuId(1)));
+        all.sleeps_for(HALF_IN_NANOS);
+        all.comes_to(BUSY);
+        all.leaves();
+        let wanderer = all.here();
+        all.runs_only_on(CpuSet::only(CpuId(0)));
+        all.runs_only_on([0, 1].map(CpuId).into_iter().collect());
+        all.sleeps_for(4 * HALF_IN_NANOS);
+        all.does([SCHED_YIELD, 0, 0]);
         all.comes_to(BUSY);
         all.leaves();
         let begins = all.here();
@@ -116,7 +125,14 @@ impl Two {
         all.waits_for_its_turn(turn(0));
         all.again(round, rounds);
         all.wakes_the_second();
-        first(&mut all, Others { child, sleeper });
+        first(
+            &mut all,
+            Others {
+                child,
+                sleeper,
+                wanderer,
+            },
+        );
         all.comes_to(LATER);
         all.ends();
         let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
@@ -215,9 +231,14 @@ impl Family {
         self.does(futex(at, WAIT | PRIVATELY, 0));
         self.0.push(Step::Store(at.into(), 0))
     }
-    fn runs_only_on(&mut self, cpu: CpuId) {
+    fn sleeps_for(&mut self, nanos: u64) {
+        self.puts(&[0, nanos]);
+        self.does([super::sleeping::NANOSLEEP, TAKES.into(), 0])
+    }
+    fn runs_only_on(&mut self, cpus: CpuSet) {
         const SET_AFFINITY: u64 = 203;
-        self.0.push(Step::Store(OWN + 64, 1 << cpu.0));
+        let mask = cpus.each().fold(0, |mask, cpu| mask | 1 << cpu.0);
+        self.0.push(Step::Store(OWN + 64, mask));
         self.does([SET_AFFINITY, with_a_third(0, (OWN + 64) as u32), 8])
     }
     /// So many more rounds, in which the second one lets others run before it wakes the first.
@@ -415,21 +436,29 @@ fn who_leaves_owes_nothing() {
     })
 }
 /// The first thread lends its memory to a child, and sleeps until that one has ended. It has shown that it sleeps soon and may be kept, but
-/// its child is new. So neither the child's first run nor the end of the loan is put off.
-/// No mistake: two rules forbid each of them, so one mistake alone doesn't show. Whoever is new hasn't shown anything and has saved nothing,
-/// and whoever leaves owes nothing.
+/// its child is new and leaves for good. So neither the child's first run nor the end of the loan is put off. Two rules forbid each: whoever
+/// is new hasn't shown anything and has saved nothing, and whoever leaves is in no call and hasn't shown anything.
 #[test]
 fn a_loan_begins_and_ends_at_once() {
     alone("debts::a_loan_begins_and_ends_at_once", || {
-        let lends = |all: &mut Family, others: Others| all.lends(VFORK, others.child, 3);
-        let mut two = Two::with_wakers(1, 3, lends, Family::leaves);
+        let lends = |all: &mut Family, others: Others| {
+            all.comes_to(LATER);
+            all.waits_for_its_turn(TURNS);
+            all.comes_to(MIDDLE);
+            all.lends(VFORK, others.child, 3)
+        };
+        let wakes_and_leaves = |all: &mut Family| {
+            all.comes_to(ITS_BEFORE);
+            all.wakes(TURNS);
+            all.leaves()
+        };
+        let mut two = Two::with_wakers(1, 3, lends, wakes_and_leaves);
         two.is_ready();
-        assert_eq!(
-            two.goes_on_from(BEFORE),
-            0,
-            "wakes while it may still sleep"
-        );
-        assert_eq!(two.goes_on_from(AFTER), 1, "wakes for a child's first run");
+        assert_eq!(two.there(NOW), 0, "wakes while it may still sleep");
+        // The second thread is gone after this. So its CPU has nobody, and nobody owes a wake.
+        let _wakes = two.goes_on_from(ITS_BEFORE);
+        two.is_at(MIDDLE);
+        assert_eq!(two.goes_on_from(MIDDLE), 1, "wakes for a child's first run");
         assert_eq!(
             two.goes_on_from(ITS_BEFORE),
             1,
@@ -662,7 +691,7 @@ fn a_call_without_a_pause_is_paid_for() {
 fn a_debt_that_nobody_can_pay_costs_a_slice() {
     alone("debts::a_debt_that_nobody_can_pay_costs_a_slice", || {
         let first = |all: &mut Family, others: Others| {
-            all.runs_only_on(CpuId(0));
+            all.runs_only_on(CpuSet::only(CpuId(0)));
             all.comes_to(LATER);
             all.waits_for_its_turn(TURNS);
             all.adds(others.sleeper, 3, NUMBER + 8);
@@ -691,6 +720,64 @@ fn a_debt_that_nobody_can_pay_costs_a_slice() {
         let _other = two.goes_on_from(BUSY);
         let _back = two.back();
         two.has_paid_for(Ticks(BRAKE.0 + SLICE.0));
+        two.end()
+    })
+}
+/// A slice ends in the middle of a debt. It began when another thread wanted a CPU, and that one has had the other CPU since. So the
+/// debt is paid then, long before the brake, and the program keeps its CPU, because nobody else wants that.
+#[test]
+fn a_slice_ends_in_the_middle_of_a_debt() {
+    const SOON: Ticks = Ticks(100);
+    alone("debts::a_slice_ends_in_the_middle_of_a_debt", || {
+        let first = |all: &mut Family, others: Others| {
+            all.runs_only_on(CpuSet::only(CpuId(0)));
+            all.comes_to(LATER);
+            all.waits_for_its_turn(TURNS);
+            all.adds(others.sleeper, 3, NUMBER + 8);
+            all.adds(others.wanderer, 4, NUMBER + 16);
+            all.more_rounds(2);
+            all.comes_to(MIDDLE);
+            all.more_rounds(2)
+        };
+        let mut two = Two::with_wakers(1, 3, first, |all| all.is_woken_more(5));
+        two.is_ready();
+        // After these both have shown again that they sleep soon. The first one may only run on its own CPU, so each wake crosses.
+        for _ in 0..2 {
+            let _wakes = two.round(NOW);
+        }
+        let _wakes = two.there(NOW);
+        let _wakes = two.goes_on_from(ITS_BEFORE) + two.goes_on_from(ITS_AFTER);
+        two.passes(HALF);
+        assert!(
+            two.stands_at(MIDDLE) && two.stands_at(BUSY),
+            "the second one sleeps, and another has its CPU"
+        );
+        // Now the fourth one's time comes. It takes the first one's CPU and gives it back at once, while it still wants one. So the first
+        // one's slice begins. Then the other CPU is free, and takes the fourth.
+        two.passes(ALL);
+        for at in [MIDDLE, BUSY, BUSY] {
+            let _wakes = two.goes_on_from(at);
+        }
+        two.passes(Ticks(SLICE.0 - SOON.0));
+        assert_eq!(
+            two.goes_on_from(BEFORE),
+            0,
+            "wakes while it may still sleep"
+        );
+        let turns = |two: &Two| two.host.counts()[Count::Switch as usize];
+        let before = turns(&two);
+        two.host.time_passes(SOON);
+        assert_eq!(two.host.ring_due(), 1, "alarms at the end of a slice");
+        assert_eq!(two.goes_on_from(AFTER), 1, "wakes at the end of a slice");
+        assert!(
+            two.stands_at(LATER) && two.stands_at(ITS_BEFORE),
+            "both go on"
+        );
+        assert_eq!(
+            turns(&two) - before,
+            1,
+            "a CPU has another thread: only the woken one's"
+        );
         two.end()
     })
 }

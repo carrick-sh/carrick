@@ -10,8 +10,8 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, PinnedQueues, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry, may_run,
-        out_if_alone, prepare, restrict, runs_here,
+        CpuSet, Desk, Lengths, PinnedQueues, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry,
+        may_run, out_if_alone, prepare, restrict, runs_here,
     },
     time::Times,
 };
@@ -434,11 +434,12 @@ impl<A: Arch> Home<A> {
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
             );
-            let mut slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            let slice = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            let mut lengths = Lengths::of(slice);
             if wrong!(ASliceIsNothing) {
-                slice_ticks = Ticks(1)
+                lengths.slice = Ticks(1)
             }
-            Desk::install(desk, ground, queue, checker, crash.as_ref(), slice_ticks)
+            Desk::install(desk, ground, queue, checker, crash.as_ref(), lengths)
         }
     }
 }
