@@ -1,7 +1,7 @@
 {
   "program": "clone3",
   "arch": "aarch64",
-  "program_sha256": "6d7b194f939b48bb2fc0bca5a87ce311b3246b5770b896bcce4b77a7520d2212",
+  "program_sha256": "4bb47f213c35a29128773b4d521c37d0ae0e1a0f1eb1e62fbefba3e9bd9c86ed",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "55f02d013954bf884215794ab0df0509b12f8e7597e3451c015f0527b3d38b3e",
+    "by_sha256": "9b8bad23a034df25e22cb4c6ff172198363f2324a98240e69d98f5106ab25935",
     "noticed": [
       23,
       57,

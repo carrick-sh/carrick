@@ -10,6 +10,9 @@
 //! - `costs yield ROUNDS`: a child and its parent live at once, and each gives way to the other.
 //! - `costs exec ROUNDS`: what a shell does for `$(program)`. Its child becomes a program that writes a byte into a pipe and ends. The
 //!   parent reads up to the end of the pipe, and collects the child. The program is this one: `costs says`.
+//! - `costs vfork ROUNDS`: a child has its parent's memory and a stack of its own there. It ends, and only then its parent goes on, and
+//!   collects it.
+//! - `costs clone3 ROUNDS`: the same as glibc asks for it when it starts a program, with a record.
 //!
 //! The parent waits for no more than its child's end, and the child for a byte. So nothing in a round depends on who is faster,
 //! but for one page: both write to their stack as soon as they go on after the fork, and one of them needs a copy.
@@ -38,6 +41,40 @@ core::arch::global_asm!(
     main = sym main,
 );
 
+// `clone` or `clone3`, whichever number it is, for a child in this memory that ends at once with 7. It never uses its stack.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl child_that_ends",
+    "child_that_ends:",
+    "mov rax, rdx",
+    "syscall",
+    "test rax, rax",
+    "jz 2f",
+    "ret",
+    "2:",
+    "mov edi, 7",
+    "mov eax, 231",
+    "syscall",
+    "ud2",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl child_that_ends",
+    "child_that_ends:",
+    "mov x8, x2",
+    "svc #0",
+    "cbz x0, 2f",
+    "ret",
+    "2:",
+    "mov x0, #7",
+    "mov x8, #94",
+    "svc #0",
+    "brk #1",
+);
+unsafe extern "C" {
+    fn child_that_ends(first: u64, second: u64, call: u64) -> i64;
+}
+
 /// The number of each call on x86-64 and on arm64: syscalls(2).
 const fn number(x86: u64, arm: u64) -> u64 {
     if cfg!(target_arch = "x86_64") {
@@ -51,6 +88,7 @@ const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
 const SCHED_YIELD: u64 = number(24, 124);
 const CLONE: u64 = number(56, 220);
+const CLONE3: u64 = 435;
 const WAIT4: u64 = number(61, 260);
 const EXECVE: u64 = number(59, 221);
 const EXIT_GROUP: u64 = number(231, 94);
@@ -195,6 +233,42 @@ fn forks(rounds: u64, [parent, child, read, after]: [usize; 4]) {
         write(Kind::After, after)
     }
 }
+/// What makes a child that its parent lends its memory to, and waits for.
+const LENDS: u64 = 0x4100;
+fn lends(rounds: u64, clone3: bool) {
+    /// The child has none of its parent's handlers.
+    const CLEAR_SIGHAND: u64 = 1 << 32;
+    let stack = page(Kind::Child, 0) as u64;
+    let len = 4096;
+    write(Kind::Child, 1);
+    let record = [
+        LENDS | CLEAR_SIGHAND,
+        0,
+        0,
+        0,
+        SIGCHLD,
+        stack,
+        len,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let record_at = record.as_ptr() as u64;
+    for _ in 0..rounds {
+        // SAFETY: the stack is the child's alone, and the record stays here until it has gone.
+        let it = must(unsafe {
+            if clone3 {
+                child_that_ends(record_at, size_of_val(&record) as u64, CLONE3)
+            } else {
+                child_that_ends(LENDS | SIGCHLD, stack + len, CLONE)
+            }
+        });
+        if end_of(it) != 7 << 8 {
+            exit(1)
+        }
+    }
+}
 fn passes(rounds: u64) {
     let (there, back) = (pipe(), pipe());
     let it = fork();
@@ -292,6 +366,8 @@ extern "C" fn main(stack: *const u64) -> ! {
     match (what.to_bytes(), count) {
         (b"fork", ARGS) if pages.iter().all(|n| *n <= MOST) => forks(rounds, pages),
         (b"pipe", 3..) => passes(rounds),
+        (b"vfork", 3..) => lends(rounds, false),
+        (b"clone3", 3..) => lends(rounds, true),
         (b"yield", 3..) => yields(rounds),
         // SAFETY: as above, and the first one is the path that it was started by.
         (b"exec", 3..) => starts(rounds, unsafe { *stack.add(1) }),

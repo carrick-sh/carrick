@@ -28,5 +28,15 @@ pub const PROGRAM: Program = Program::ours(
             args: &["exec", "100"],
             ..Case::plain("costs")
         }),
+        Facts::of(Case {
+            name: "costs-vfork",
+            args: &["vfork", "100"],
+            ..Case::plain("costs")
+        }),
+        Facts::of(Case {
+            name: "costs-clone3",
+            args: &["clone3", "100"],
+            ..Case::plain("costs")
+        }),
     ],
 );

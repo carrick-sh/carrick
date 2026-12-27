@@ -897,7 +897,7 @@ struct Together {
     deepest: Mutex<(u64, String)>,
 }
 impl Together {
-    /// So many runs say something.
+    /// So many runs say something, but only if they are of all programs: [`says_of_all`](Together::says_of_all).
     const SOME: u32 = 100;
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
@@ -930,7 +930,21 @@ impl Together {
         let its = went.entry(cpus).or_default();
         its.tried += 1;
         its.missed += u32::from(came == Came::Missed);
-        let Went { tried, missed } = *its;
+        let its = *its;
+        // Until all have run, these may be of the first program alone, and its names say nothing about the others'. A Mac has one
+        // machine at a time, and there it was 27 of 106 (#5284).
+        if its.missed == its.tried || wrong!(TheFirstSpeaksForAll) {
+            self.is_right(its)
+        } else {
+            Ok(())
+        }
+    }
+    /// Once all programs have run.
+    fn says_of_all(&self) -> Result<(), String> {
+        let went = self.went.lock().expect("nobody panics with it");
+        went.values().try_for_each(|its| self.is_right(*its))
+    }
+    fn is_right(&self, Went { tried, missed }: Went) -> Result<(), String> {
         if tried < Self::SOME || !self.is_too_much(missed, tried) {
             return Ok(());
         }
@@ -1264,7 +1278,11 @@ fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static)
         }
         let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
         println!("the deepest stack: {deepest} bytes, in {who}");
-        let wrong = wrong.concat();
+        let mut wrong = wrong.concat();
+        // If somebody has gone wrong, the others have stopped, and then these aren't all.
+        if wrong.is_empty() {
+            wrong.extend(together.says_of_all().err())
+        }
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
     })
 }
@@ -1601,7 +1619,8 @@ fn a_program_alone_may_miss_many_places() {
             false => Came::Queued,
         });
         runs.try_for_each(|came| together.has_tried(2, came))?;
-        gets_there()
+        gets_there()?;
+        together.says_of_all()
     };
     const ALL: u32 = Together::SOME;
     let most = ALL / Together::ONE_IN;
@@ -1615,6 +1634,30 @@ fn a_program_alone_may_miss_many_places() {
     none.expect_err("on two CPUs nobody gets to any place, and one CPU hides it");
     assert_eq!(says(None, most), Ok(()));
     says(None, most + 1).expect_err("the names are no good");
+}
+/// Whoever comes first may have names from a rare run. That says nothing about all.
+#[test]
+fn the_first_program_does_not_speak_for_all() {
+    const FIRST: u32 = Together::SOME;
+    let says = |missed_by_the_first, missed_by_others| {
+        let together = Together::default();
+        for (runs, missed) in [(FIRST, missed_by_the_first), (3 * FIRST, missed_by_others)] {
+            for run in 0..runs {
+                let came = if run < missed {
+                    Came::Missed
+                } else {
+                    Came::Queued
+                };
+                together.has_tried(2, came)?
+            }
+        }
+        together.says_of_all()
+    };
+    let most = 4 * FIRST / Together::ONE_IN;
+    assert_eq!(says(FIRST - 1, 0), Ok(()), "only the first one missed any");
+    assert_eq!(says(FIRST - 1, most + 1 - FIRST), Ok(()));
+    says(FIRST - 1, most + 2 - FIRST).expect_err("the names are no good");
+    says(FIRST, 0).expect_err("nobody has got to any place by now");
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
 #[test]

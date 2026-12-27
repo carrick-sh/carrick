@@ -11,10 +11,12 @@ const LEN: u64 = size_of::<Cpus>() as u64;
 /// The CPUs that this process may use, and at which place among them its first thread was. All of that is from before any thread had one of
 /// its own.
 static ALL: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
-static FIRST: AtomicUsize = AtomicUsize::new(0);
+static FIRST: AtomicUsize = AtomicUsize::new(NOBODY_KNOWS);
+const NOBODY_KNOWS: usize = usize::MAX;
 static ARE_KNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// Whoever looks first may still use them all. So it doesn't matter if several look at once.
+/// Whoever looks first may still use them all. Several may look at once, each on another CPU. Then the first to say where it is counts for
+/// all of them. If each went by its own, two threads could take the same CPU, and things that have to meet there never would.
 #[track_caller]
 fn all() -> impl Iterator<Item = usize> {
     const GETAFFINITY: u64 = number(204, 123);
@@ -32,7 +34,8 @@ fn all() -> impl Iterator<Item = usize> {
         let mut here = 0u32;
         must(call(GETCPU, [&raw mut here as u64, 0]));
         let before = all().take_while(|cpu| *cpu != here as usize).count();
-        FIRST.store(before, Ordering::SeqCst);
+        // An error is no loss: somebody has said it before, and that counts.
+        let _ = FIRST.compare_exchange(NOBODY_KNOWS, before, Ordering::SeqCst, Ordering::SeqCst);
         ARE_KNOWN.store(1, Ordering::SeqCst);
     }
     all()
