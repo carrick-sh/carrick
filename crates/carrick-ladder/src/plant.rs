@@ -1283,8 +1283,8 @@ pub fn share(all: Vec<Planted>, part: Part, slow: &[Slow]) -> Vec<Planted> {
 
 /// How a job tries every mistake, in as many parts as it likes.
 const ALL_OF_THEM: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
-/// How a pull request tries those that it can reach, and a batch all of them. `HEAD^1` is what `main` has: GitHub checks a merge out.
-const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}";
+/// How a quick run tries those that the change is about, a full one those that it can reach, and a batch all of them. `HEAD^1` is what `main` has: GitHub checks a merge out.
+const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}";
 /// What is wrong with the job that plants the mistakes in `checks`, which is `checks.yml`. If a pull request leaves some out there,
 /// `night`, which is `night.yml`, has to try them all.
 pub fn parts_missing(checks: &str, night: &str) -> Vec<String> {

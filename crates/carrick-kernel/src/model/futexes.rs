@@ -5,7 +5,7 @@
 //! that finds out, and programs in the ladder ask about that.
 use super::{
     instead::{fewer_in_the_model, wrong},
-    platform::{Loom, Seat, World, cpu, go, join, top, whole},
+    platform::{Loom, Seat, World, cpu, go, join, set_wait_once, top, whole},
 };
 use carrick_arch::Refused;
 use carrick_linux_abi::{FromArg, FutexBits, FutexNumber, RobustList};
@@ -25,6 +25,7 @@ mod table;
 
 scenarios! {
     a_store_then_a_wake = a_store_then_a_wake::<ONE>, None;
+    one_held_up_sees_the_change = one_held_up_sees_the_change::<ONE>, None;
     a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<ONE>, Some(3);
     a_wake_is_a_moment = a_wake_is_a_moment::<ONE>, None;
     a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<ONE>, None;
@@ -229,6 +230,18 @@ fn a_store_then_a_wake<const ONE: bool>() {
     let woken = it.wakes(HERE, FutexBits::ANY, 1);
     let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
     assert_eq!(join(sleeper), want, "{woken} woken");
+}
+/// The same if the sleeper is held up once, as `every_wait_may_take_a_while` does it. That is no reason to sleep at the old number.
+fn one_held_up_sees_the_change<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        set_wait_once();
+        it.sleeps(0, 0, FutexBits::ANY, FOREVER)
+    });
+    it.stores(1);
+    let woken = it.wakes(HERE, FutexBits::ANY, 1);
+    let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
+    assert_eq!(join(sleeper), want, "held up, and {woken} woken");
 }
 /// Two sleep, and one is woken. Meanwhile the time of the one is over, and somebody kills the other. As many are awake as the wake says, and
 /// never more than one.

@@ -65,8 +65,10 @@ commit.
 12. **At most twice as slow as Docker.** On KVM and on a Mac, a program takes at
     most twice as long as it does on native Linux in Docker, on the same host.
     Work counts, such as trips to the host for each call, are exact and block
-    every change. The comparison with Docker runs at the end of each slice, and
-    a slice that misses the target can't close. A shared host folder is compared
+    every change. The comparison with Docker runs at the end of each slice. Twice
+    Docker's time stays the goal. A program that takes between two and four times
+    as long goes on a list with its number, and only more than four times keeps a
+    slice from closing (owner, 2026-12-27). A shared host folder is compared
     with the same folder shared into Docker. On x86-64, carrick and Docker run in
     the same virtual machine, like for like. Nothing waits for a run on bare metal.
     (Owner, 2026-12-26)
