@@ -486,7 +486,7 @@ fn an_answer_without_an_interrupt() {
 fn a_program_kills_another_one() {
     alone("a_program_kills_another_one", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
-        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting before the kill.
+        // Kept stopped under short-slices.sh / CARRICK_FAKE_CLOCK=run.
         host.stop_the_clock();
         let first = [
             STUCK_CHILD,
@@ -521,7 +521,7 @@ fn a_killer_keeps_its_cpu() {
     const TIMES: u64 = if cfg!(miri) { 2 } else { 100 };
     alone("a_killer_keeps_its_cpu", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting the killer.
+        // Kept stopped under short-slices.sh / CARRICK_FAKE_CLOCK=run.
         host.stop_the_clock();
         let again = Step::Repeat {
             back: 4,
@@ -576,7 +576,7 @@ fn a_kill_while_every_cpu_computes() {
     alone("a_kill_while_every_cpu_computes", || {
         let killer = [STUCK_CHILD, KILL_IT, Step::Load(HERE), LEAVE];
         let (mut host, mut slow) = apart(&code(&[&APART[..], &killer].concat()));
-        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting before both CPUs hold.
+        // Kept stopped under short-slices.sh / CARRICK_FAKE_CLOCK=run.
         host.stop_the_clock();
         host.hold(THERE);
         launch(&mut host, 2, [0; 3], &code(&[Step::Load(THERE), LEAVE]));
@@ -1846,4 +1846,19 @@ fn no_memory_for_a_page_ends_the_program() {
         }
         stop(host)
     })
+}
+
+/// Once a running clock has been stopped, its threads are gone and `let_the_clock_run` refuses to restart it.
+#[test]
+fn a_stopped_clock_cannot_run_again() {
+    stops(
+        "a_stopped_clock_cannot_run_again",
+        "a clock that was stopped cannot run again",
+        || {
+            let mut host = boot(1);
+            host.let_the_clock_run();
+            host.stop_the_clock();
+            host.let_the_clock_run();
+        },
+    )
 }

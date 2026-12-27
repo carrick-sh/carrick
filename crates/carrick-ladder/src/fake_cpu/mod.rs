@@ -90,8 +90,12 @@ pub struct Machine {
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
-    /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
+    /// What time it is, while the clock stands still. 1 from the start unless `CARRICK_FAKE_CLOCK=run`, or 0 while the clock runs.
     stands: AtomicU64,
+    /// Whether the clock started running because `CARRICK_FAKE_CLOCK=run` was set.
+    clock_from_env: bool,
+    /// Whether a clock thread rang an alarm while `clock_from_env` was set.
+    env_alarm_rang: AtomicBool,
     /// Whether clock threads have been spawned for this machine yet.
     ticking: AtomicBool,
     cpus: Vec<One>,
@@ -204,6 +208,8 @@ impl Machine {
                     1
                 },
             ),
+            clock_from_env: env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run"),
+            env_alarm_rang: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -252,6 +258,10 @@ impl Machine {
         machine()
     }
     fn let_the_clock_run(&self) {
+        assert!(
+            self.stands().is_none() || !self.ticking.load(Acquire),
+            "a clock that was stopped cannot run again"
+        );
         self.stands.store(0, Release);
         if !self.ticking.swap(true, AcqRel) {
             for one in &machine().cpus {
@@ -399,7 +409,7 @@ impl Machine {
     fn look_around(&self, power: &Power) {
         // The alarms come first. A clock takes its alarm away and says so in `pending` in one step, so
         // whoever finds no alarm here finds that there.
-        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        let alarm = self.stands().is_none() && self.cpus.iter().any(|one| one.alarm().is_some());
         if self.is_over(power) || self.hosted.get().is_some() {
             self.over.notify_one()
         } else if self.all_rest(power) {
@@ -543,7 +553,10 @@ impl Machine {
                     self.too_late()
                 }
                 self.ring(one, alarm);
-                note_clock_rang();
+                if self.clock_from_env {
+                    self.env_alarm_rang.store(true, Relaxed);
+                    self.note_slice_ended();
+                }
                 alarm = one.alarm();
                 continue;
             }
@@ -558,15 +571,29 @@ impl Machine {
         }
     }
 }
-/// Records once per test process when a running clock rings an alarm, so `scripts/short-slices.sh`
-/// fails if the clock never ran.
-fn note_clock_rang() {
-    static RANG: AtomicBool = AtomicBool::new(false);
-    if RANG.load(Relaxed) || RANG.swap(true, Relaxed) {
-        return;
-    }
-    if let Some(path) = env::var_os("CARRICK_FAKE_CLOCK_LOG") {
-        let _written = std::fs::write(path, b"1").is_ok();
+/// Records once per test process when a slice ends under `CARRICK_FAKE_CLOCK=run`, so
+/// `scripts/short-slices.sh` fails if no running clock ended a slice.
+impl Machine {
+    fn note_slice_ended(&self) {
+        static ENDED: AtomicBool = AtomicBool::new(false);
+        if !self.clock_from_env
+            || self.stands.load(Acquire) != 0
+            || !self.env_alarm_rang.load(Relaxed)
+            || ENDED.load(Relaxed)
+        {
+            return;
+        }
+        let Some(record) = self.hosted.get() else {
+            return;
+        };
+        if carrick_machine::counts(&self.ram, record)[carrick_wire::Count::SliceEnd as usize] == 0 {
+            return;
+        }
+        if !ENDED.swap(true, Relaxed)
+            && let Some(path) = env::var_os("CARRICK_FAKE_CLOCK_LOG")
+        {
+            let _written = std::fs::write(path, b"1").is_ok();
+        }
     }
 }
 

@@ -628,6 +628,21 @@ fn everybody_asleep_for_ever_is_a_stop() {
     )
 }
 
+/// An alarm on the default standing clock never rings, so sleeping with one stops at once.
+#[test]
+fn an_alarm_on_a_standing_clock_is_a_stop() {
+    stops(
+        "an_alarm_on_a_standing_clock_is_a_stop",
+        "every CPU is idle, and nothing will wake one",
+        || {
+            Fake::run(setup(1), |_, _, _| {
+                FakeCpu::alarm(Some(FakeCpu::now()));
+                FakeCpu::idle()
+            });
+        },
+    )
+}
+
 // ---- the process for each test ------------------------------------------------------------------
 
 const STOP: &str = "CPU 1 has had enough";

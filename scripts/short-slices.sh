@@ -59,7 +59,7 @@ while [ "$round" -lt "$rounds" ]; do
         { echo "round $round of $rounds is red" >&2; red=1; }
 done
 if [ ! -s "$clock_log" ]; then
-    echo "no fake-CPU alarm fired during short-slices.sh; the clock never ran" >&2
+    echo "no slice ended under CARRICK_FAKE_CLOCK=run during short-slices.sh" >&2
     red=1
 fi
 # In this file this test fails, and says this.

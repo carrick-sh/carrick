@@ -272,9 +272,10 @@ impl Host {
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
+        self.machine.note_slice_ended();
         let Ticks(now) = self.machine.now();
         let stands = now.max(1);
-        self.machine.stands.store(stands, Relaxed);
+        self.machine.stands.store(stands, Release);
         Ticks(stands)
     }
     /// Lets the clock run (spawning per-CPU clock threads once). By default the clock stands still.
@@ -404,6 +405,7 @@ impl Host {
         let power = self
             .machine
             .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
+        self.machine.note_slice_ended();
         self.has_not_given_up(&power);
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
