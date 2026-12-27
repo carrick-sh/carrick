@@ -817,6 +817,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 - When a thread is queued and no CPU sleeps that could take it, the CPU that queued it sets its own alarm, unless it has one for this already. If the thread may not run there, one that is allowed is interrupted instead.
 - At the end of a slice the running thread goes behind the others by `give_way`, as it does today when something has come. If still more wait, this CPU gives the next one a new slice, and interrupts *one* other CPU that has no end yet. So after a few slices every busy CPU takes turns, and nobody is interrupted by each new thread.
 - The alarm is the earlier of the slice's end and the CPU's next time. `catch_up` already sets one alarm for all (`sched.rs:115–131`).
+- An alarm that nobody waits for any more stays, also when the CPU goes to sleep. It rings at most once for nothing. Taking it back and setting the next one would be two trips out of the guest for each sleep (#5236).
 - `give_way` also leaves a CPU that the thread may no longer run on, even if nobody waits.
 
 **Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.
