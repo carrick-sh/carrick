@@ -34,6 +34,46 @@ pub(crate) fn count<S: Sys>(what: Count) {
     let counts = &ring(ThisCpu::<S>::mine()).counts;
     must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
 }
+#[inline]
+fn bump(cell: &core::sync::atomic::AtomicU64, by: u64) {
+    cell.store(cell.load(Relaxed).wrapping_add(by), Relaxed);
+}
+pub(crate) fn record_lock<S: Sys>(rank: u8, shared: bool, wait: u64, hold: u64) {
+    let stats = &ring(ThisCpu::<S>::mine()).stats;
+    let slot = carrick_wire::rank_slot(rank, shared);
+    if let Some(stat) = stats.locks.get(slot) {
+        bump(&stat.holds, 1);
+        bump(&stat.wait_ticks, wait);
+        bump(&stat.hold_ticks, hold);
+        if wait > stat.max_wait.load(Relaxed) {
+            stat.max_wait.store(wait, Relaxed);
+        }
+    }
+}
+pub(crate) fn record_clear<S: Sys>(ticks: u64) {
+    let stats = &ring(ThisCpu::<S>::mine()).stats;
+    bump(&stats.clear_count, 1);
+    bump(&stats.clear_ticks, ticks);
+}
+pub(crate) fn record_fault<S: Sys>(ticks: u64) {
+    let stats = &ring(ThisCpu::<S>::mine()).stats;
+    bump(&stats.fault_count, 1);
+    bump(&stats.fault_ticks, ticks);
+}
+pub(crate) fn record_flush<S: Sys>(ticks: u64) {
+    let stats = &ring(ThisCpu::<S>::mine()).stats;
+    bump(&stats.flush_count, 1);
+    bump(&stats.flush_ticks, ticks);
+}
+pub(crate) fn record_shared_touch<S: Sys>(outcome: carrick_wire::SharedOutcome) {
+    let stats = &ring(ThisCpu::<S>::mine()).stats;
+    match outcome {
+        carrick_wire::SharedOutcome::Ok => bump(&stats.shared_ok, 1),
+        carrick_wire::SharedOutcome::LostCas => bump(&stats.shared_lost_cas, 1),
+        carrick_wire::SharedOutcome::TryReadBusy => bump(&stats.shared_try_read_busy, 1),
+        carrick_wire::SharedOutcome::FallbackWrite => bump(&stats.shared_fallback_write, 1),
+    }
+}
 /// What is out, over all of these CPUs. Only right while none of them takes anything or gives it back.
 pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
     let rings = ThisCpu::<S>::mine().ground.rings;

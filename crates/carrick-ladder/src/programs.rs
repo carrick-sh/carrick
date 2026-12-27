@@ -1040,6 +1040,26 @@ pub const MEASURED: &[Timed] = &[
     Timed::touches("touches-8-processes-apart", 8, Who::Processes, Way::Apart),
     Timed::pairs("pairs-1", 1),
     Timed::pairs("pairs-4", 4),
+    Timed {
+        name: "bytes-1-pair",
+        pairs: Some(1),
+        ..Timed::plain("pingpong", Some(Rounds(300000)))
+    },
+    Timed {
+        name: "bytes-4-pairs",
+        pairs: Some(4),
+        ..Timed::plain("pingpong", Some(Rounds(300000)))
+    },
+    Timed {
+        name: "bytes-1-alone",
+        pairs: Some(101),
+        ..Timed::plain("pingpong", Some(Rounds(3000000)))
+    },
+    Timed {
+        name: "bytes-8-alone",
+        pairs: Some(108),
+        ..Timed::plain("pingpong", Some(Rounds(3000000)))
+    },
 ];
 /// What `pairs` writes if all of its pairs have finished these rounds.
 pub fn pairs_says(Rounds(rounds): Rounds, pairs: u32) -> String {

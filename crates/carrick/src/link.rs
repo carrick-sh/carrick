@@ -149,6 +149,13 @@ impl Link {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
     }
+    /// Per-CPU lock and fault timing stats from each CPU's `TraceRing`.
+    pub fn lock_stats(&self) -> (u64, Vec<carrick_machine::CpuLockStats>) {
+        let wire = self.wire.get();
+        wire.map_or((0, Vec::new()), |wire| {
+            carrick_machine::lock_stats(&wire.ram, &wire.record)
+        })
+    }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
     pub fn stumbling(&self) -> Option<&Stumbling> {

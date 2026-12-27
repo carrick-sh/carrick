@@ -83,7 +83,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, L, P, R>(raw, || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -117,8 +117,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, L, P, R>(&first.raw, || {
+            shut::<L, L, P, R>(&second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -169,13 +169,31 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+    // For measuring only. Each hold belongs to the level that took the lock first. Of what is inside another hold, only the heap's
+    // time is kept, in a row of its own.
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
-        f()
+        if L::RANK != crate::HeapL::RANK {
+            return f();
+        }
+        let begin = P::now_ticks();
+        let r = f();
+        P::record_lock(L::RANK, true, 0, P::now_ticks().saturating_sub(begin));
+        r
     } else {
+        let asked = P::now_ticks();
+        let mut got = 0;
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
         // sleep, or take an earlier lock.
-        unsafe { raw.hold(f) }
+        let (r, done) = unsafe {
+            raw.hold(|| {
+                got = P::now_ticks();
+                let r = f();
+                (r, P::now_ticks())
+            })
+        };
+        P::record_lock(L::RANK, false, got.saturating_sub(asked), done.saturating_sub(got));
+        r
     }
 }
 
