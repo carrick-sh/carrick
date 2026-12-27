@@ -10,10 +10,17 @@
 //! - `exec`: it becomes another program, which is this one with another argument, and that one ends.
 //! - `kill`: process 1 kills it. Every second one says before that that it's there, so it has begun, and it sleeps by then or will
 //!   soon. The others are killed right after the `fork`, and on one CPU none of those has begun.
+//! - `beside-exit` and `beside-exec`: a child runs beside process 1 in the same memory (`CLONE_VM`), and goes like the first and the third.
+//! - `waits-exit` and `waits-exec`: it has a copy, and process 1 waits until it has gone, or has become another program (`CLONE_VFORK`).
 //!
 //! Every second child begins a session of its own, and so a group.
 
-use core::{arch::asm, ffi::CStr, panic::PanicInfo};
+use core::{
+    arch::asm,
+    ffi::CStr,
+    panic::PanicInfo,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -36,6 +43,39 @@ core::arch::global_asm!(
     "bl {main}",
     main = sym main,
 );
+
+// `clone` for a child in this memory, whose stack ends there. What it does lies at that end, and what it does that with.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl clone_beside",
+    "clone_beside:",
+    "mov eax, 56",
+    "syscall",
+    "test rax, rax",
+    "jz 2f",
+    "ret",
+    "2:",
+    "pop rax",
+    "pop rdi",
+    "call rax",
+    "ud2",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl clone_beside",
+    "clone_beside:",
+    "mov x8, #220",
+    "svc #0",
+    "cbz x0, 2f",
+    "ret",
+    "2:",
+    "ldp x9, x0, [sp], #16",
+    "blr x9",
+    "brk #1",
+);
+unsafe extern "C" {
+    fn clone_beside(flags: u64, stack: u64) -> i64;
+}
 
 /// The number of each call on x86-64 and on arm64: syscalls(2).
 const fn number(x86: u64, arm: u64) -> u64 {
@@ -114,9 +154,24 @@ fn say(words: &[u8], number: i64) {
 }
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
+/// The child has its parent's memory.
+const CLONE_VM: u64 = 0x100;
+/// The parent waits until the child has gone, or has become another program.
+const CLONE_VFORK: u64 = 0x4000;
 /// 0 in the child, and the child's number in its parent.
 fn fork() -> u64 {
     must(call(CLONE, [SIGCHLD]))
+}
+const STACK: usize = 4096;
+/// One for each child that lives at the same time in this memory.
+#[repr(C, align(16))]
+struct Stacks([[AtomicU64; STACK / 8]; AT_ONCE as usize]);
+static STACKS: Stacks =
+    Stacks([const { [const { AtomicU64::new(0) }; STACK / 8] }; AT_ONCE as usize]);
+/// So a child finds its stack's memory there, and this process has it before anybody counts.
+fn touch_the_stacks() {
+    let all = STACKS.0.iter().flatten();
+    all.for_each(|word| word.store(0, Ordering::Relaxed))
 }
 /// Its reading end, and its writing end.
 fn pipe() -> [u64; 2] {
@@ -154,17 +209,30 @@ enum How {
     Becomes,
     IsKilled,
 }
+/// How it ends, and what else `clone` is asked for.
+#[derive(Clone, Copy, PartialEq)]
+struct Way {
+    how: How,
+    flags: u64,
+}
 use How::*;
-impl How {
-    fn of(word: &[u8]) -> How {
-        match word {
-            b"exit" => Exits,
-            b"orphan" => LeavesAnOrphan,
-            b"exec" => Becomes,
-            b"kill" => IsKilled,
+impl Way {
+    fn of(word: &[u8]) -> Way {
+        let (how, flags) = match word {
+            b"exit" => (Exits, 0),
+            b"orphan" => (LeavesAnOrphan, 0),
+            b"exec" => (Becomes, 0),
+            b"kill" => (IsKilled, 0),
+            b"beside-exit" => (Exits, CLONE_VM),
+            b"beside-exec" => (Becomes, CLONE_VM),
+            b"waits-exit" => (Exits, CLONE_VFORK),
+            b"waits-exec" => (Becomes, CLONE_VFORK),
             _ => exit(2),
-        }
+        };
+        Way { how, flags }
     }
+}
+impl How {
     /// So many processes end for each child.
     fn ends(self) -> u64 {
         if self == LeavesAnOrphan { 2 } else { 1 }
@@ -183,9 +251,12 @@ const SIGKILL: u64 = 9;
 const CODE: u32 = 7;
 
 /// One child, which ends as it was told. It's the one with this number.
-fn child(how: How, number: u64) {
+fn child(Way { how, flags }: Way, number: u64) {
+    if flags == CLONE_VM {
+        return child_beside(how, number);
+    }
     let says = (how == IsKilled && number % 2 == 1).then(pipe);
-    let child = fork();
+    let child = must(call(CLONE, [flags | SIGCHLD]));
     if child != 0 {
         if let Some([from, to]) = says {
             must(call(CLOSE, [to]));
@@ -197,6 +268,24 @@ fn child(how: How, number: u64) {
         }
         return;
     }
+    goes(how, number, says)
+}
+/// The same in this memory. The child with the same stack before this one has gone: `main` waits for all of them together.
+fn child_beside(how: How, number: u64) {
+    extern "C" fn first(with: u64) {
+        let how = if with % 2 == 0 { Exits } else { Becomes };
+        goes(how, with / 2, None)
+    }
+    let Some([.., does, with]) = STACKS.0.get((number % AT_ONCE) as usize) else {
+        exit(1)
+    };
+    does.store(first as *const () as u64, Ordering::Relaxed);
+    with.store(number * 2 + u64::from(how == Becomes), Ordering::Relaxed);
+    // SAFETY: the stack is the child's alone until that ends, and it never returns from `first`.
+    must(unsafe { clone_beside(CLONE_VM | SIGCHLD, &raw const *does as u64) });
+}
+/// What a child does. `says` is where one says that it's there.
+fn goes(how: How, number: u64, says: Option<[u64; 2]>) -> ! {
     if number % 2 == 1 {
         must(call(SETSID, []));
     }
@@ -239,7 +328,8 @@ extern "C" fn main(stack: *const u64) -> ! {
         [2, 3].map(|n| CStr::from_ptr(*stack.add(n) as *const _).to_bytes())
     };
     let [how, all] = args;
-    let how = How::of(how);
+    let way = Way::of(how);
+    let how = way.how;
     let digits = all.iter();
     let all = digits.fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
 
@@ -249,6 +339,11 @@ extern "C" fn main(stack: *const u64) -> ! {
     must(call(CLOSE, [from]));
     must(call(CLOSE, [to]));
 
+    // Only then. Pages that come along with a touch and stay unused go back at a `fork`, so whoever forks would have fewer afterwards.
+    if way.flags == CLONE_VM {
+        touch_the_stacks()
+    }
+
     let mut well = 0;
     let mut wait_for = |children: u64| {
         for _ in 0..children * how.ends() {
@@ -256,12 +351,21 @@ extern "C" fn main(stack: *const u64) -> ! {
         }
     };
     for n in 0..all {
-        if n >= AT_ONCE {
+        if way.flags == CLONE_VM {
+            // A stack is free once its child has gone, and nobody knows who goes first.
+            if n > 0 && n % AT_ONCE == 0 {
+                wait_for(AT_ONCE)
+            }
+        } else if n >= AT_ONCE {
             wait_for(1)
         }
-        child(how, n);
+        child(way, n);
     }
-    wait_for(all.min(AT_ONCE));
+    wait_for(match all {
+        0 => 0,
+        _ if way.flags == CLONE_VM => (all - 1) % AT_ONCE + 1,
+        _ => all.min(AT_ONCE),
+    });
     say(b"processes that ended as they should: ", well);
     let dots = [b'.'; 1024];
     let mut left = FILL;
