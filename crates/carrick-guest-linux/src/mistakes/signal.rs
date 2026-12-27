@@ -142,8 +142,8 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_signal_beside_a_new_thread" says "new thread inherited mask and took the signal"];
     /// A caught signal alerts a thread in an uninterruptible wait instead of passing over it to a sibling that can take it.
     OnlyFatalTakesCaughtSignal => [
-        "carrick-kernel model::sleeps::many::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever",
-        "carrick-kernel model::sleeps::one::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever"];
+        "carrick-kernel model::sleeps::many::two_wait_only_fatal_and_one_pauses_once" says "a thread sleeps for ever",
+        "carrick-kernel model::sleeps::one::two_wait_only_fatal_and_one_pauses_once" says "a thread sleeps for ever"];
     /// `kill` hasn't finished one process of a group when its hold ends. It finishes that one, and forgets everybody behind it.
     AKillEndsWithALongOne => [
         "carrick-kernel model::exits::many::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by",
