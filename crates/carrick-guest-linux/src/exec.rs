@@ -85,6 +85,10 @@ where
         }
         Early::Dying
     })?;
+    if wrong!(AloneNeedsMemory) && S::memory().frames.take(&mut cx.at).is_err() {
+        cx.reopen(sole);
+        return Err(Errno::ENOMEM.into());
+    }
     // Nothing has changed so far, and from here on nothing fails.
     let member = &me.process.family.member;
     let is_another = me.family.called.tid() != Tid::first_of(member.pid());
