@@ -133,7 +133,10 @@ carrick_wire::mistakes! {
     GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
         says "it has lost its number"];
     /// Nobody waits for the CPU, and each interrupt costs a trip to the scheduler and back all the same.
-    GivesWayToNobody => ["carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody"];
+    GivesWayToNobody => [
+        "carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody",
+        "carrick-ladder debts::a_slice_ends_in_the_middle_of_a_debt"
+            says "a CPU has another thread: only the woken one's"];
     /// A program is killed while it waits for a CPU, and it leaves when all before it have had theirs.
     KilledWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "a command waits for programs that compute"];
@@ -236,10 +239,8 @@ carrick_wire::mistakes! {
     AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
         says "a CPU comes for the other one, and this one needs its own"];
     /// A program wakes another one, and leaves its CPU for that one at the next interrupt.
-    APaidDebtTakesTheCpu => [
-        "carrick-kernel model::turns::an_interrupt_beside_a_debt"
-            says "a program leaves its CPU for the one that it has woken",
-        "carrick-ladder debts::a_slice_ends_in_the_middle_of_a_debt" says "wakes at the end of a slice"];
+    APaidDebtTakesTheCpu => ["carrick-kernel model::turns::an_interrupt_beside_a_debt"
+        says "a program leaves its CPU for the one that it has woken"];
     /// A CPU puts off a second wake.
     ACpuOwesTwice => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
         says "a CPU owes two wakes"];
