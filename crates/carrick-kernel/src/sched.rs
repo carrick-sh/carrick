@@ -406,10 +406,15 @@ unsafe impl<A: Arch> Platform for Real<A> {
         &ThisCpu::<Self>::mine().timers
     }
     fn now_ticks() -> u64 {
+        if option_env!("NO_COUNTS").is_some() {
+            return 0;
+        }
         A::now().0
     }
     fn record_lock(rank: u8, shared: bool, wait: u64, hold: u64) {
-        crate::trace::record_lock::<Self>(rank, shared, wait, hold)
+        if option_env!("NO_COUNTS").is_none() {
+            crate::trace::record_lock::<Self>(rank, shared, wait, hold)
+        }
     }
     fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(
@@ -461,11 +466,20 @@ unsafe impl<A: Arch> Platform for Real<A> {
 }
 
 /// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
-pub struct KernelLock<A: Arch>(PhantomData<fn() -> A>);
+pub struct KernelLock<A: Arch>(SpinLock<Real<A>>);
 impl<A: Arch> RawLock for KernelLock<A> {
     const ONE: bool = true;
+    const OWN_FROM: u8 = if option_env!("HEAP_APART").is_some() {
+        95
+    } else {
+        u8::MAX
+    };
+    unsafe fn hold_its_own<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe { self.0.hold_with(|_| spin_loop(), f) }
+    }
     fn new() -> Self {
-        KernelLock(PhantomData)
+        KernelLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let desk = Desk::<A>::here();

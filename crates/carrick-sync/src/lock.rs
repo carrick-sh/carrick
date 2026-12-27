@@ -154,7 +154,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ) -> R {
         const {
             check(
-                P::Lock::ONE,
+                P::Lock::ONE && L::RANK < P::Lock::OWN_FROM,
                 "whoever holds another lock doesn't hold this one",
             )
         };
@@ -170,6 +170,22 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
 fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+    let own = P::Lock::OWN_FROM;
+    if L::RANK >= own {
+        // For measuring only: a lock of its own, whatever else is held. All that is taken under it has one too.
+        let asked = P::now_ticks();
+        let mut got = 0;
+        // SAFETY: as below.
+        let (r, done) = unsafe {
+            raw.hold_its_own(|| {
+                got = P::now_ticks();
+                let r = f();
+                (r, P::now_ticks())
+            })
+        };
+        P::record_lock(L::RANK, false, got.saturating_sub(asked), done.saturating_sub(got));
+        return r;
+    }
     // For measuring only. Each hold belongs to the level that took the lock first. Of what is inside another hold, only the heap's
     // time is kept, in a row of its own.
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
