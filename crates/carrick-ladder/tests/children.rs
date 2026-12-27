@@ -1404,11 +1404,7 @@ fn nothing_is_left_after_two_thousand_children() {
 }
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
 /// `threads_that_wait_for_a_piece` says that it gets its own tests in [`threads_leave_nothing`] now.
-const THREADS_WAIT: [(&str, &str); 4] = [
-    (
-        "execve_other",
-        "execve from a thread that isn't the first: the last part of #5230",
-    ),
+const THREADS_WAIT: [(&str, &str); 3] = [
     ("clone3", "clone3: 4.10"),
     ("rseq", "rseq: #5238"),
     (
@@ -1457,6 +1453,10 @@ mod threads_leave_nothing {
     fn two_thousand_execve() {
         two_thousand("execve")
     }
+    #[test]
+    fn two_thousand_execve_other() {
+        two_thousand("execve_other")
+    }
     /// No mistake: it is the short one with more threads.
     #[test]
     #[ignore = "it takes long, so it runs each night"]
@@ -1486,6 +1486,12 @@ mod threads_leave_nothing {
     #[ignore = "it takes long, so it runs each night"]
     fn ten_thousand_execve() {
         ten_thousand("execve")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_execve_other() {
+        ten_thousand("execve_other")
     }
 
     /// What a process of `thread_ends` has in the kernel after so many threads have ended in this way, while it still lives. After

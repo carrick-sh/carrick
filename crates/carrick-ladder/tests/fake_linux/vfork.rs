@@ -5,6 +5,9 @@ use super::*;
 
 /// `CLONE_VM`, `CLONE_VFORK` and SIGCHLD: vfork(2). glibc's `posix_spawn` asks for it so.
 const LIKE_POSIX_SPAWN: [u64; 3] = [CLONE, 0x4100 | SIGCHLD, 0];
+/// Each of the two flags alone, and SIGCHLD.
+const VM_ALONE: [u64; 3] = [CLONE, CLONE_VM | SIGCHLD, 0];
+const VFORK_ALONE: [u64; 3] = [CLONE, 0x4000 | SIGCHLD, 0];
 const THIRD: u64 = SECOND + 8;
 const FOURTH: u64 = SECOND + 16;
 /// A word that everybody in this memory has.
@@ -79,6 +82,133 @@ fn are_at(host: &Host) -> Vec<u64> {
     let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
     places.sort();
     places
+}
+/// `CLONE_VM` alone: the child is in its parent's memory, and the two run beside each other. The child is held at a place, and its parent
+/// comes to the next one all the same. Each finds what the other one has written meanwhile (`clone lends`, `lent`).
+#[test]
+fn two_run_in_one_memory() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(WORD, 1);
+    all.0.push(Step::Store(WORD, 2));
+    all.comes_to(THIRD);
+    all.finds_at(WORD, 3);
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(WORD, 1));
+    all.lends(VM_ALONE, child, 2);
+    all.comes_to(SECOND);
+    all.finds_at(WORD, 2);
+    all.0.push(Step::Store(WORD, 3));
+    all.waits_for_a_good_one(2);
+    all.waits_for_nobody();
+    all.ends();
+    alone("vfork::two_run_in_one_memory", || {
+        both_are_at(
+            all,
+            begins,
+            &[FIRST, SECOND],
+            &[(FIRST, &[SECOND, THIRD]), (SECOND, &[THIRD]), (THIRD, &[])],
+        )
+    })
+}
+/// The same two, and the parent's program ends first. It isn't the container's first process, so the child goes on, and finds what was
+/// there last (`lent`).
+#[test]
+fn a_memory_outlives_whoever_made_the_child() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(WORD, 3);
+    all.is_told(GETPPID, 1);
+    all.ends();
+    let parent = all.here();
+    all.0.push(Step::Store(WORD, 1));
+    all.lends(VM_ALONE, child, 3);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(WORD, 3));
+    all.ends();
+    let begins = all.here();
+    all.forks(parent, 2);
+    all.waits_for_a_good_one(2);
+    all.comes_to(THIRD);
+    all.waits_for_a_good_one(3);
+    all.waits_for_nobody();
+    all.ends();
+    alone("vfork::a_memory_outlives_whoever_made_the_child", || {
+        both_are_at(
+            all,
+            begins,
+            &[FIRST, SECOND],
+            &[(SECOND, &[FIRST, THIRD]), (FIRST, &[THIRD]), (THIRD, &[])],
+        )
+    })
+}
+/// `CLONE_VFORK` alone: the child has a copy, and its parent waits all the same, though it would disturb nobody. Neither finds what the
+/// other one writes (`clone lends`, `clone vfork`).
+#[test]
+fn a_parent_waits_for_a_copy() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(WORD, 1);
+    all.0.push(Step::Store(WORD, 2));
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(WORD, 1));
+    all.lends(VFORK_ALONE, child, 2);
+    all.comes_to(SECOND);
+    all.finds_at(WORD, 1);
+    all.waits_for_a_good_one(2);
+    all.waits_for_nobody();
+    all.ends();
+    alone("vfork::a_parent_waits_for_a_copy", || {
+        both_are_at(all, begins, &[FIRST], &[(FIRST, &[SECOND]), (SECOND, &[])])
+    })
+}
+/// The same, and both want the child's number. The parent has it before the child runs, and only then goes to sleep. So neither waits for
+/// the other. Each has it in its own memory.
+#[test]
+fn a_waiting_parent_has_the_number_of_a_copy() {
+    /// Beside the parent's word.
+    const CHILDS: u32 = GIVES + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.finds_at(CHILDS.into(), 2);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.asks_for_the_number(VFORK_ALONE[1] as u32, child, 2, [GIVES, CHILDS]);
+    all.comes_to(SECOND);
+    all.finds_at(WORD, 2);
+    all.finds_at(CHILDS.into(), 0);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("vfork::a_waiting_parent_has_the_number_of_a_copy", || {
+        both_are_at(all, begins, &[FIRST], &[(FIRST, &[SECOND]), (SECOND, &[])])
+    })
+}
+/// Who is where once everybody has done what they can. Then one after the other goes on alone, and these are somewhere after that.
+fn both_are_at(all: Family, begins: Begin, first: &[u64], then: &[(u64, &[u64])]) {
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    [FIRST, SECOND, THIRD]
+        .into_iter()
+        .for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(are_at(&host), first, "who runs beside whom");
+    for (goes, rest) in then {
+        host.let_go(*goes);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(are_at(&host), *rest, "who is where after {goes:#x}")
+    }
+    assert_eq!(
+        slow.news.last(),
+        Some(&(1, EXITED)),
+        "how the first one ended"
+    );
+    stop(host)
 }
 /// The child has a second thread, and each of the two stops at a place. Whoever is at `goes` goes on alone, and then these are where.
 fn one_of_a_borrowers_threads_leaves(goes: u64, then: &[u64], rest: &[u64]) {
@@ -531,22 +661,40 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
 /// enough. It needs less than a fork's child, because nobody copies a mapping or a page table.
 #[test]
 fn a_vfork_without_memory_is_refused() {
+    alone("vfork::a_vfork_without_memory_is_refused", || {
+        refused_without_memory(LIKE_POSIX_SPAWN)
+    })
+}
+/// The same if the parent goes on beside the child.
+#[test]
+fn a_child_beside_its_parent_without_memory_is_refused() {
+    alone(
+        "vfork::a_child_beside_its_parent_without_memory_is_refused",
+        || refused_without_memory(VM_ALONE),
+    )
+}
+/// And if it waits for a child that needs a copy.
+#[test]
+fn a_copy_without_memory_leaves_nobody_waiting() {
+    alone("vfork::a_copy_without_memory_leaves_nobody_waiting", || {
+        refused_without_memory(VFORK_ALONE)
+    })
+}
+fn refused_without_memory(call: [u64; 3]) {
     let mut all = Family::new();
     let child = all.here();
     all.ends();
     let begins = all.here();
-    all.lends(LIKE_POSIX_SPAWN, child, 2);
+    all.lends(call, child, 2);
     all.waits(ANY, 2);
     all.waits_for_nobody();
     all.ends();
-    alone("vfork::a_vfork_without_memory_is_refused", || {
-        let mut host = short::<false>();
-        let mut slow = Slow::new(PAGE);
-        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
-        stop(host)
-    })
+    let mut host = short::<false>();
+    let mut slow = Slow::new(PAGE);
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+    stop(host)
 }
 
 /// What each of two programs does again and again in the one memory that they have, while the other one does something else there.

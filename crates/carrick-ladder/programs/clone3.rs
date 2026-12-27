@@ -7,6 +7,7 @@
 //!
 //! - `clone3` asks for processes and threads.
 //! - `clone3 order` asks which of two mistakes the call finds first, and where some limits are.
+//! - `clone3 by-clone` asks `clone` instead whether it takes a stack that ends at an odd place.
 //! - `clone3 signals` asks what CLONE_CLEAR_SIGHAND makes of a signal that is held back, or that already waits.
 //! - `clone3 pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
 //!
@@ -403,6 +404,24 @@ fn order() {
                 ..into
             },
         ),
+        (
+            b"  that list, and the descriptor is -1 ",
+            CloneArgs {
+                set_tid: NOWHERE,
+                set_tid_size: 1,
+                cgroup: u64::MAX,
+                ..into
+            },
+        ),
+        (
+            b"  that list, and it is 2^31 ",
+            CloneArgs {
+                set_tid: NOWHERE,
+                set_tid_size: 1,
+                cgroup: 1 << 31,
+                ..into
+            },
+        ),
     ] {
         say(words, asks(args));
     }
@@ -506,12 +525,20 @@ fn order() {
         );
     }
 
+    odd_stacks(|less, leaves| FORK.does_lower(less, leaves, 0))
+}
+/// `clone` with the same stack. Its page says for arm64 that it's EINVAL, and also that this was so up to Linux 4.6.
+fn by_clone() {
+    odd_stacks(|less, leaves| clone_does_lower(SIGCHLD, less, leaves, 0))
+}
+/// A child whose stack ends so many bytes lower, and what becomes of it.
+fn odd_stacks(begins: impl Fn(u64, extern "C" fn(u64)) -> i64) {
     title(b"a stack whose end isn't a multiple of 16");
     extern "C" fn leaves(_: u64) {
         exit(0)
     }
     for (words, less) in [(&b"  it is "[..], 0), (b"  8 bytes less ", 8)] {
-        let child = FORK.does_lower(less, leaves, 0);
+        let child = begins(less, leaves);
         if child < 0 {
             say(words, child);
             continue;
@@ -752,6 +779,7 @@ fn main(start: Start) {
             handlers();
         }
         b"order" => without_children(order),
+        b"by-clone" => by_clone(),
         b"signals" => signals(),
         b"pidfd" => pidfd(),
         _ => no_such_part(),

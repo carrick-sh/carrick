@@ -1,11 +1,11 @@
-//! A thread that isn't the first gets its process's name, as `execve` will do it, and signals come from another CPU at that moment
+//! A thread that isn't the first gets its process's name, as `execve` does it, and signals come from another CPU at that moment
 //! (`SLICE4.md`, 4.9). A hold of a signal's walk looks at one thread here. So the walk can stop between the first thread and the other one,
 //! and the first can go and the name change before it goes on.
 //!
 //! The first thread's end is only what the signals see of it. How a thread waits until it's the only one is in `threads.rs`.
 use super::{
     exits::{holds_back, runs},
-    family::{Its, leaves},
+    family::{Its, leaves, who_is},
     linux_family::{Begins, Called, Found, Member},
     machine::{beside, join_all, run_the_last},
     platform::{Loom, top, whole},
@@ -14,12 +14,16 @@ use super::{
 use crate::Cx;
 use carrick_linux_abi::{ExitCode, Pid, SigAction, Signal, SignalSet, Status, Tid, Whom};
 use carrick_sync::Alerts;
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 scenarios! {
     a_name_beside_sigcont = a_name_beside_sigcont::<ONE>, None;
     a_name_beside_a_signal_for_all = a_name_beside_a_signal_for_all::<ONE>, None;
     a_name_beside_a_signal_for_it = a_name_beside_a_signal_for_it::<ONE>, None;
+    a_name_beside_a_fork_elsewhere = a_name_beside_a_fork_elsewhere::<ONE>, None;
 }
 
 type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
@@ -59,7 +63,7 @@ fn has_the_name_beside<const ONE: bool>(
     let its_process = member.clone();
     beside::<ONE>(move || sends(&its_process, tid));
     (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
-    let named = member.gives_its_name_to(&mut cx.at, &other);
+    let named = member.gives_its_name_unproven(&mut cx.at, &other);
     assert_eq!(named, Ok(()), "it's another thread of this process");
     join_all::<ONE>();
     let waits = member.signals.first_waits_for(&mut cx.at);
@@ -136,6 +140,36 @@ fn a_name_beside_a_signal_for_it<const ONE: bool>() {
             let new = SignalSet::from(NEW);
             assert_eq!(waits, new, "the process's own number, and what waits");
         }
+    })
+}
+/// Another process takes a number, and the old one of the thread with the new name would be the next. That one goes, and gives back no
+/// number that belongs to somebody else by then.
+fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let elsewhere = its.forks(cx, leaves);
+        let member = its.member();
+        let elsewhere = who_is(member, elsewhere);
+        let other = has_another(cx, its);
+        let old = other.tid();
+        member.gave_out_last(&mut cx.at, elsewhere.pid());
+        let new = Rc::new(RefCell::new(None));
+        let (takes, has) = (elsewhere.clone(), new.clone());
+        beside::<ONE>(move || {
+            let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
+            *has.borrow_mut() = expects.ok()
+        });
+        (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
+        let named = member.gives_its_name_unproven(&mut cx.at, &other);
+        assert_eq!(named, Ok(()), "it's another thread of this process");
+        member.thread_goes(&mut cx.at.lend(), &other);
+        join_all::<ONE>();
+        let new = new.take().expect("there is memory");
+        assert!(new.tid() >= old, "the next number that is free");
+        // Somebody has to have that number still, or this stops.
+        elsewhere.never_comes_a_thread(&mut cx.at, new);
+        drop(elsewhere);
+        run_the_last::<ONE>();
+        leaves(cx, its)
     })
 }
 fn has_handlers<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
