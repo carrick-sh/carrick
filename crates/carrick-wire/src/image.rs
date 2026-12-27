@@ -191,7 +191,7 @@ impl OwnerBytes {
 }
 
 /// So many bytes at a place inside the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Piece {
     at: u64,
     len: u64,
@@ -226,7 +226,7 @@ impl Piece {
 /// fn a_program_maps(_: FileBytes) {}
 /// a_program_maps(Piece::HEAD)
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileBytes(Piece);
 impl FileBytes {
     pub fn piece(self) -> Piece {

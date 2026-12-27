@@ -51,6 +51,8 @@ pub enum Place {
     Refused,
     /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
     Copies,
+    /// This CPU entered `Space::repair` under `LayoutLock::write`.
+    ExclusiveTouch,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -79,6 +81,8 @@ struct OneCpu {
     longest_hold: AtomicU64,
     /// How many spinlocks this CPU has taken.
     taken: AtomicU64,
+    /// How many times a page fault entered the exclusive `LayoutLock::write` repair path.
+    exclusive_touches: AtomicU64,
     /// What `steps` was when it last opened one, and the most of them from one such moment to the next.
     opened: AtomicU64,
     longest_way: AtomicU64,
@@ -110,6 +114,7 @@ static ALL: All = All {
             steps: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            exclusive_touches: AtomicU64::new(0),
             opened: AtomicU64::new(0),
             longest_way: AtomicU64::new(0),
         }
@@ -272,6 +277,15 @@ impl OneEach {
         let done = body();
         (done, taken() - before)
     }
+    /// How many times the fault path entered `Space::repair` (exclusive `LayoutLock::write`) across all CPUs so far.
+    ///
+    /// Bare: a count of exclusive fault holds.
+    pub fn exclusive_touches() -> u64 {
+        ALL.cpus
+            .iter()
+            .map(|c| c.exclusive_touches.load(Relaxed))
+            .sum()
+    }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
         let sum = |what: usize| {
@@ -338,6 +352,11 @@ impl Sys for OneEach {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
         let steps = &here().steps;
         steps.store(steps.load(Relaxed) + 1, Relaxed)
+    }
+    fn exclusive_touch() {
+        let touches = &here().exclusive_touches;
+        touches.store(touches.load(Relaxed) + 1, Relaxed);
+        OneEach::here_is(Place::ExclusiveTouch);
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
