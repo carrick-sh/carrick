@@ -120,10 +120,44 @@ pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
         if FakeCpu::cpu().pending.load(SeqCst) != 0 {
             return Trap::Pending;
         }
-        if let Err(why) = step(regs) {
-            return why;
+        match step(regs) {
+            Ok(()) => SAME_FAULT.set((u64::MAX, 0)),
+            Err(why) => {
+                let (last, count) = SAME_FAULT.get();
+                let count = if last == regs.pc { count + 1 } else { 1 };
+                match why {
+                    Trap::Syscall { imm } => {
+                        SAME_FAULT.set((u64::MAX, 0));
+                        return Trap::Syscall { imm };
+                    }
+                    Trap::PageFault { va, access } => {
+                        assert!(
+                            count < 100,
+                            "a fault that never ends: page {:#x} ({access:?}) at pc {:#x}",
+                            va.get() & !(PAGE as u64 - 1),
+                            regs.pc,
+                        );
+                        SAME_FAULT.set((regs.pc, count));
+                        return why;
+                    }
+                    Trap::Fault(fault) => {
+                        assert!(
+                            count < 100,
+                            "a fault that never ends: {fault:?} at pc {:#x}",
+                            regs.pc,
+                        );
+                        SAME_FAULT.set((regs.pc, count));
+                        return why;
+                    }
+                    Trap::Pending => return why,
+                }
+            }
         }
     }
+}
+std::thread_local! {
+    /// Tracks consecutive faults at the same `pc` on this CPU so a skipped TLB flush stops fast.
+    static SAME_FAULT: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
 }
 /// One step. `Err` if it needs the kernel. After a fault, `pc` is still at the step.
 fn step(regs: &mut FakeRegs) -> Result<(), Trap> {

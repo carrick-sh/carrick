@@ -52,4 +52,8 @@ carrick_wire::mistakes! {
     /// in-progress `Space::change`.
     ExecveWalkEndsOnKill => ["carrick-ladder robust::an_execve_marks_its_lock_beside_a_vfork_child"
         says "execve beside vfork child marked the lock"];
+    /// A leaving thread reads its clear-tid word on its user stack after waking the joiner,
+    /// which may already have unmapped the stack.
+    AThreadTouchesItsStackAfterClearing => ["carrick-ladder threads::a_stack_goes_at_once"
+        says "the leaving thread touched its stack after clearing the word"];
 }

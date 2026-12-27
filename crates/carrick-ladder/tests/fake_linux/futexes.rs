@@ -74,6 +74,139 @@ fn a_sleep_with_a_time_doesnt_begin_again() {
     })
 }
 
+/// Row 14 of `SLICE4.md` section 5: a futex word lives on a private page that `fork` marked
+/// copy-on-write. Thread 2 loads the page into its CPU's TLB, thread 1 stores a new value (COW copy
+/// plus TLB flush) and wakes, and only then does thread 2 enter `futex(WAIT, 0)`. It must read the
+/// new page (`EAGAIN`) rather than sleep on the stale read-only translation.
+#[test]
+fn a_futex_in_a_page_that_a_fork_copies() {
+    use super::threads::PRIVATELY;
+    const WORD: u32 = (OWN + 0x400) as u32;
+    let mut all = Family::new();
+
+    let keeper = all.here();
+    all.moves(READ, [3, 1], FAR, bytes(1));
+    all.ends();
+
+    let waiter = all.here();
+    all.0.push(Step::Load(WORD.into()));
+    all.comes_to(SECOND);
+    all.asks(
+        [
+            FUTEX,
+            with_a_third(WORD, 0),
+            with_a_fourth(WAIT | PRIVATELY, 0),
+        ],
+        Errno::EAGAIN.into(),
+    );
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(keeper, 2);
+    all.adds(waiter, 3, super::threads::NUMBER);
+    all.comes_to(FIRST);
+    all.0.push(Step::Store(WORD.into(), 1));
+    all.asks(
+        [
+            FUTEX,
+            with_a_third(WORD, 1),
+            with_a_fourth(WAKE | PRIVATELY, 0),
+        ],
+        FutexFound(0).into(),
+    );
+    all.joins(3, super::threads::NUMBER);
+    all.moves(WRITE, [4, 1], WORD.into(), bytes(1));
+    all.waits_for_a_good_one(2);
+    all.ends();
+
+    alone("futexes::a_futex_in_a_page_that_a_fork_copies", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        stop(one.host)
+    })
+}
+
+/// Row 17 of `SLICE4.md` section 5: a waiter sleeps on a shared anonymous futex while its own
+/// sibling and the parent both unmap the mapping, so the old `MemObject` is freed and its pool slot
+/// is reused by a new shared anonymous mapping. Waking the new object must wake 0 waiters.
+#[test]
+fn a_shared_futex_keeps_its_object() {
+    const MUNMAP: u64 = 11;
+    let mut all = Family::new();
+
+    let unmapper = all.here();
+    all.comes_to(SECOND);
+    all.asks([MUNMAP, NUMBER.into(), PAGE as u64], ().into());
+    all.leaves();
+
+    let child = all.here();
+    all.adds(unmapper, 3, super::threads::NUMBER);
+    all.sleeps(0, ().into());
+    all.leaves();
+
+    let begins = all.here();
+    all.shares_a_number();
+    all.0.push(Step::Store(NUMBER.into(), 0));
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.asks([MUNMAP, NUMBER.into(), PAGE as u64], ().into());
+    // With a LIFO 128-byte slab, unmapping A pushes A's Mapping node on top of A's MemObject slot,
+    // so the first remap gives A's slot to the new Mapping rather than to MemObject. Unmapping that
+    // pair and mapping B swaps the order so B's MemObject gets A's exact slot (asserted below before
+    // the wake).
+    all.shares_a_number();
+    all.asks([MUNMAP, NUMBER.into(), PAGE as u64], ().into());
+    all.shares_a_number();
+    all.0.push(Step::Store(NUMBER.into(), 1));
+    all.comes_to(THIRD);
+    all.asks(
+        [FUTEX, with_a_third(NUMBER, 1), with_a_fourth(WAKE, 0)],
+        FutexFound(0).into(),
+    );
+    all.asks([MUNMAP, NUMBER.into(), PAGE as u64], ().into());
+    all.asks([KILL, 2, 9], ().into());
+    all.0.push(Step::Call([WAIT4, 2, 0]));
+    all.ends();
+
+    alone("futexes::a_shared_futex_keeps_its_object", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| one.host.hold(at));
+        one.ran += 1;
+        let program = program(&all.0, begins.0);
+        launch_linux(&mut one.host, one.ran, [0; 3], &program);
+        one.slow.serve(&mut one.host, |_, _| ());
+        // Let child's unmapper drop child's mapping while child's main thread sleeps on A.
+        one.host.let_go(SECOND);
+        one.slow.serve(&mut one.host, |_, _| ());
+        // Let parent unmap A (last owner), cycle once to swap the slab order, map B, and stop at
+        // THIRD right before futex(WAKE).
+        one.host.let_go(FIRST);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let objects = one.host.zero_objects();
+        assert_eq!(objects.len(), 3, "expected A, swap, and B: {objects:x?}");
+        assert_eq!(
+            objects[2], objects[0],
+            "B did not reuse A's MemObject address before the wake: {objects:x?}"
+        );
+        one.host.let_go(THIRD);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let &(whose, news) = one.slow.news.last().expect("the launch");
+        assert_eq!(
+            (whose, news),
+            (one.ran, EXITED),
+            "a new shared futex woke a waiter on a freed object"
+        );
+        stop(one.host)
+    })
+}
+
 /// A key of a file's page also has its container.
 #[test]
 fn a_file_key_has_its_container() {

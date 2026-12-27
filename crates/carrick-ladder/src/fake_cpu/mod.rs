@@ -136,6 +136,8 @@ struct Power {
     halted: Vec<(CpuId, HaltCode)>,
     /// Without a [`Host`], nothing ever comes here.
     inbox: host::Inbox,
+    /// Pool addresses of anonymous shared `MemObject`s created so far, for reuse assertions.
+    zero_objects: Vec<usize>,
 }
 impl Power {
     fn has_halted(&self, one: &One) -> bool {
@@ -216,6 +218,7 @@ impl Machine {
                 held: [None; MAX_CPUS],
                 halted: Vec::new(),
                 inbox: host::Inbox::default(),
+                zero_objects: Vec::new(),
             }),
             over: Condvar::new(),
             threads: threads::Threads::new(setup.cpus),
@@ -1037,5 +1040,8 @@ unsafe impl Arch for FakeCpu {
     }
     fn after_copy() {
         machine().stop_if_held(Host::AFTER_COPY, 1)
+    }
+    fn zero_object_at(addr: usize) {
+        machine().power().zero_objects.push(addr)
     }
 }

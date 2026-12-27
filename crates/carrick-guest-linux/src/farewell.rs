@@ -303,6 +303,16 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
         return;
     }
     wake_one(me, leaves, place);
+    #[cfg(carrick_planted)]
+    if wrong!(AThreadTouchesItsStackAfterClearing) {
+        while leaves.user_u32(place, UserOp::Load).is_ok() {
+            leaves.pauses();
+        }
+        carrick_wire::check(
+            false,
+            "the leaving thread touched its stack after clearing the word",
+        );
+    }
 }
 
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it

@@ -103,6 +103,9 @@ pub trait Sys: Platform {
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.
     fn after_copy() {}
+    /// Called when [`MemObject::zeros`] allocates an object, with its pool address, so tests on a
+    /// fake CPU can assert slot reuse.
+    fn zero_object_at(_addr: usize) {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

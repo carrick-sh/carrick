@@ -1936,3 +1936,128 @@ fn sigcont_comes_back_with_64_threads() {
 fn sigcont_comes_back_with_65_threads() {
     cont_comes_back_with("threads::sigcont_comes_back_with_65_threads", 65)
 }
+
+/// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
+/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
+/// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
+/// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
+#[test]
+fn each_one_is_told() {
+    const WORKERS: u32 = 33;
+    let mut all = Family::new();
+    let worker = all.here();
+    all.does(futex(WORD, WAIT | PRIVATELY, 0));
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    let last_spawned = WORD + 8;
+    let spawn_loop = all.here();
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(A_THREAD | TELLS_PARENT, last_spawned),
+        0,
+    ]));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - worker.0,
+        n: 1,
+    });
+    all.0.push(Step::Load(last_spawned.into()));
+    all.0.push(Step::Until {
+        back: all.here().0 - spawn_loop.0,
+        n: u64::from(1 + WORKERS),
+    });
+    all.ends();
+
+    alone("threads::each_one_is_told", || {
+        let host = boot_with(2, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, Linux::add)
+        });
+        let mut one = OneByOne::on(host);
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        stop(one.host)
+    })
+}
+
+/// Row 11 of `SLICE4.md` section 5: a leaving thread's user stack (holding its clear-tid word) is
+/// unmapped by the joiner right after `clear_tid` wakes it, while the leaving thread is still inside
+/// `clear_tid` with the old translation cached on its CPU.
+#[test]
+fn a_stack_goes_at_once() {
+    const STACK: u32 = 0x3100_0000;
+    const MUNMAP: u64 = 11;
+    let mut all = Family::new();
+
+    let child = all.here();
+    all.0.push(Step::Load(STACK.into()));
+    all.comes_to(SECOND);
+    all.leaves();
+
+    let begins = all.here();
+    let here = UserVa::new(STACK.into()).expect("a user address").into();
+    let mmap_flags = with_a_fourth(PAGE as u32, PRIVATE | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(STACK, 3), mmap_flags], here);
+    all.0.push(Step::Store(STACK.into(), 2));
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(A_THREAD | CLEARS, STACK),
+        with_a_fourth(STACK, STACK),
+    ]));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - child.0,
+        n: 1,
+    });
+    all.comes_to(FIRST);
+    all.does(futex(STACK, WAIT, 2));
+    all.asks([MUNMAP, STACK.into(), PAGE as u64], ().into());
+    all.comes_to(THIRD);
+    all.ends();
+
+    alone("threads::a_stack_goes_at_once", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| one.host.hold(at));
+        one.ran += 1;
+        let program = program(&all.0, begins.0);
+        launch_linux(&mut one.host, one.ran, [0; 3], &program);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let held = one.host.held();
+        assert!(
+            held.iter().any(|&(_, at)| at == SECOND),
+            "thread 2 is held at SECOND: {held:x?}"
+        );
+        assert!(
+            held.iter().any(|&(_, at)| at == FIRST),
+            "thread 1 is held at FIRST: {held:x?}"
+        );
+        // Let thread 1 enter futex(STACK, WAIT, 2) and sleep.
+        one.host.let_go(FIRST);
+        one.slow.serve(&mut one.host, |_, _| ());
+        // Hold Host::LEAVES so thread 2 is still leaving (has not retired its CPU yet) when thread 1
+        // unmaps STACK and hits THIRD.
+        one.host.hold(Host::LEAVES);
+        one.host.let_go(SECOND);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let held = one.host.held();
+        assert!(
+            held.iter().any(|&(_, at)| at == THIRD),
+            "thread 1 did not unmap STACK and reach THIRD: {held:x?}"
+        );
+        assert!(
+            held.iter().any(|&(_, at)| at == Host::LEAVES),
+            "thread 2 had already left before thread 1 unmapped STACK: {held:x?}"
+        );
+        one.host.let_go(Host::LEAVES);
+        one.host.let_go(THIRD);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let &(whose, news) = one.slow.news.last().expect("the launch");
+        assert_eq!((whose, news), (one.ran, EXITED));
+        stop(one.host)
+    })
+}

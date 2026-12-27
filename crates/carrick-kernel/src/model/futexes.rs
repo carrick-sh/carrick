@@ -221,6 +221,10 @@ impl<const ONE: bool> Memory<ONE> {
 }
 
 /// Somebody stores another number, and then wakes one. The sleeper either sees that number, or it's woken. It never sleeps on.
+///
+/// Row 14 of `SLICE4.md` section 5 (`a_store_to_a_new_page`) cannot run `carrick-mem`'s real COW
+/// `Shootdown` flush under loom because `carrick-mem`'s tables and flush are not loom-instrumented;
+/// `futexes::a_futex_in_a_page_that_a_fork_copies` carries row 14 on the real COW+flush path.
 fn a_store_then_a_wake<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));

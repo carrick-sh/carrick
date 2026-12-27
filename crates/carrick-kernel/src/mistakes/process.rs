@@ -159,8 +159,11 @@ carrick_wire::mistakes! {
     EverybodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
         says "LEAVE: the last thread left a process that hadn't ended"];
     /// An end tells only a few threads, and nobody tells the others.
-    WhoLeavesTellsNobody => ["carrick-kernel model::threads::one::an_end_in_portions"
-        says "a process ends, and its thread goes on"];
+    WhoLeavesTellsNobody => [
+        "carrick-kernel model::threads::one::an_end_in_portions"
+            says "a process ends, and its thread goes on",
+        "carrick-ladder threads::each_one_is_told"
+            says "a process ends, and its thread hasn't heard of it"];
     /// A thread ends its process, and nobody has told it by the time it goes back to its program.
     WhoeverEndsItGoesOn => ["carrick-kernel model::threads::one::an_end_in_portions"
         says "a process was ended, and its thread hasn't heard of it"];

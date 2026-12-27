@@ -841,8 +841,9 @@ carrick_wire::mistakes! {
         says "copies of one page"];
     /// A page is another one from now on, and the CPUs aren't told. Whoever wrote to it finds out first, because its own
     /// CPU goes on refusing.
-    BreakDoesntFlush => ["carrick-ladder rows::a_reader_never_sees_the_old_page"
-        says "a fault that never ends"];
+    BreakDoesntFlush => [
+        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "a fault that never ends",
+        "carrick-ladder futexes::a_futex_in_a_page_that_a_fork_copies" says "a fault that never ends"];
     /// Somebody lets go of a page before every CPU has flushed it. So the other owner takes it for its own.
     CountGoesBeforeTheFlush => ["carrick-ladder rows::an_old_page_goes_after_the_flush"
         says "the parent reads what its child wrote"];
@@ -1023,7 +1024,9 @@ carrick_wire::mistakes! {
     /// Shared memory has ended, and the next piece gets its address. Whoever still means the old one finds the new one.
     AnObjectsAddressIsItsName => [
         "carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects",
-        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects"];
+        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects",
+        "carrick-ladder futexes::a_shared_futex_keeps_its_object"
+            says "a new shared futex woke a waiter on a freed object"];
     /// The same for a program's memory.
     ASpacesAddressIsItsNumber => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one number for two spaces"];
     /// Two programs have mapped other parts of the same memory, and whoever asks counts from where each mapping begins. So they don't

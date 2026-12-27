@@ -292,6 +292,9 @@ impl<A: Arch> Sys for Real<A> {
     fn after_copy() {
         A::after_copy()
     }
+    fn zero_object_at(addr: usize) {
+        A::zero_object_at(addr)
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,

@@ -381,6 +381,10 @@ impl Host {
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
     }
+    /// Pool addresses of anonymous shared `MemObject`s allocated since boot, in order.
+    pub fn zero_objects(&self) -> Vec<usize> {
+        self.machine.power().zero_objects.clone()
+    }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
