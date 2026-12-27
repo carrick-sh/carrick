@@ -339,11 +339,11 @@ impl<S: Sys> Process<S> {
                 };
                 let then = match is_silent {
                     true => Then::GoesOn,
-                    false => self.asks.then(&mut at),
+                    false => self.asks.then(),
                 };
                 space.lets_go(&mut at, then);
                 if wrong!(TheNoteGoesWithTheSpace) {
-                    self.asks.has_one_less(&mut at)
+                    self.asks.has_one_less()
                 }
             }
             if let Some(loan) = loan {
@@ -375,7 +375,7 @@ impl<S: Sys> Process<S> {
         }
         self.container.leave(&mut at, number, end);
         if wrong!(TheNoteGoesBeforeTheStack) {
-            self.asks.has_one_less(&mut at);
+            self.asks.has_one_less();
             drain_quietly::<S>(&mut at.lend())
         }
     }

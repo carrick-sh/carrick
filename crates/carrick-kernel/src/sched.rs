@@ -2108,7 +2108,7 @@ impl<A: Arch> Desk<A> {
         if let Some(program) = program
             && wrong!(AThreadGoesBeforeItsStack)
         {
-            program.has_one_less(at)
+            program.has_one_less()
         }
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
@@ -2116,7 +2116,7 @@ impl<A: Arch> Desk<A> {
         if let Some(program) = program
             && !wrong!(AThreadGoesBeforeItsStack)
         {
-            program.has_one_less(at)
+            program.has_one_less()
         }
         drop(thread);
     }

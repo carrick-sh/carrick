@@ -1261,7 +1261,9 @@ impl<S: Sys> Frames<S> {
             if wrong!(OwnPocketEmptiedBeforeFirstTry) {
                 self.empty_pocket(at);
             }
-            found = (self.free).with(at, |free, _| free.there_now(lengths, owners));
+            if !wrong!(EveryRequestTakesTheTurn) {
+                found = (self.free).with(at, |free, _| free.there_now(lengths, owners))
+            }
             if found.is_none() && !wrong!(NobodyWaitsForMemory) {
                 found = self.asks(at, Wants { lengths, owners }, &mut |at| {
                     other = looks(at);

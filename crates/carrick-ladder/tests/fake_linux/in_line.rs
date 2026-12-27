@@ -15,7 +15,9 @@ const FILLS: u64 = SECOND;
 const BEGINS: u64 = SECOND + 8;
 const ANOTHER_WANTS: u64 = BEGINS + 8;
 const ITS_SECOND_WANTS: u64 = ANOTHER_WANTS + 8;
-const MINE: u64 = ITS_SECOND_WANTS + 8;
+/// Here all are there, and nobody has anything on its way back yet.
+const ALL_ARE_THERE: u64 = ITS_SECOND_WANTS + 8;
+const MINE: u64 = ALL_ARE_THERE + 8;
 /// The programs' numbers: one that is gone at once, the other one, the first one, and the first one's second thread.
 const GONE: u32 = 2;
 const OTHER: u32 = 3;
@@ -66,6 +68,9 @@ fn everybody_wants(
     all.forks(fills, ITS);
     // From here on that page is its own, and the wait needs no memory for it.
     all.0.push(Step::Store(MINE, 0));
+    // By the end of a call its CPU has given the old page back.
+    all.0.push(Step::Call([GETPID, 0, 0]));
+    all.comes_to(ALL_ARE_THERE);
     all.asks([WAIT4, GONE.into(), IN_THE_MIDDLE], Pid::new(GONE).into());
     all.waits_for_one_that(ITS, SIGKILL);
     all.waits_for_one_that(OTHER, end_of_the_other);
@@ -75,28 +80,39 @@ fn everybody_wants(
         let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
         host.stop_the_clock();
         let is_late = takes == Takes::Late;
-        let steps = match takes {
-            Takes::AtFirst => vec![Step::Call([TAKE_AWAY, FRAMES, 0])],
-            Takes::Late => vec![Step::Load(HERE), Step::Call([TAKE_AWAY, LEFT, 0])],
-        };
-        if is_late {
-            host.hold(HERE)
+        if !is_late {
+            launch(
+                &mut host,
+                1,
+                [0; 3],
+                &code(&[Step::Call([TAKE_AWAY, FRAMES, 0])]),
+            );
+            slow.serve(&mut host, |_, _| ());
         }
-        launch(&mut host, 1, [0; 3], &code(&steps));
-        slow.serve(&mut host, |_, _| ());
         let before = host.out();
-        let holds = [BEGINS, IN_THE_MIDDLE]
+        let holds = [BEGINS, ALL_ARE_THERE, IN_THE_MIDDLE, HERE]
             .into_iter()
             .chain(wants.iter().copied());
         holds.for_each(|at| host.hold(at));
         launch_linux(&mut host, 2, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
+        if is_late {
+            // It comes after the program has. While it's held, nobody hears of another job.
+            let steps = [Step::Load(HERE), Step::Call([TAKE_AWAY, LEFT, 0])];
+            launch(&mut host, 1, [0; 3], &code(&steps));
+            slow.serve(&mut host, |_, _| ());
+        }
         host.let_go(BEGINS);
         slow.serve(&mut host, |_, _| ());
         if is_late {
+            let stacks = host.out().stacks;
             host.let_go(HERE);
-            slow.serve(&mut host, |_, _| ())
+            slow.serve(&mut host, |_, _| ());
+            // Its end may not be told yet: a CPU that is held may be the one that has to hear of the report before.
+            assert_eq!(host.out().stacks + 1, stacks, "the thief has gone")
         }
+        host.let_go(ALL_ARE_THERE);
+        slow.serve(&mut host, |_, _| ());
         let all = wants.len() + 1;
         assert_eq!(host.held().len(), all, "all are there: {:x?}", host.held());
         // One after the other, and each stands in line before the next one comes.
@@ -174,6 +190,42 @@ fn a_program_that_ends_at_a_page_ends_before_anybody_else() {
 #[test]
 fn its_memory_goes_with_a_sibling() {
     a_cpu_still_has_the_space("in_line::its_memory_goes_with_a_sibling", Goes::ASibling)
+}
+/// A thousand threads of one program want a page. One of them stands in line for all, and behind it another program does. All thousand
+/// have to go before anybody else is refused. No hold of a lock may be too long for the kernel meanwhile.
+#[test]
+fn a_thousand_threads_have_one_place_in_line() {
+    const THREADS: u32 = 1_000;
+    /// They sleep here, and beside it is the number of the newest one.
+    const GATE: u32 = MINE as u32 + 8;
+    const NEWEST: u32 = GATE + 8;
+    everybody_wants(
+        "in_line::a_thousand_threads_have_one_place_in_line",
+        Takes::Late,
+        &[FILLS, ANOTHER_WANTS],
+        0,
+        |all| {
+            let thread = all.here();
+            all.does(futex(GATE, WAIT | PRIVATELY, 0));
+            touches(all, 0..MANY);
+            all.ends();
+            let fills = all.here();
+            all.0.push(Step::Store(GATE.into(), 0));
+            let adds = all.here();
+            let makes = with_a_third(A_THREAD | TELLS_PARENT, NEWEST);
+            all.0.push(Step::Call([CLONE, makes, 0]));
+            all.0.push(Step::Call([GETTID, 0, 0]));
+            all.back(thread, ITS);
+            all.0.push(Step::Load(NEWEST.into()));
+            all.back(adds, ITS + THREADS);
+            all.comes_to(FILLS);
+            all.0.push(Step::Store(GATE.into(), 1));
+            all.asks(futex(GATE, WAKE | PRIVATELY, THREADS), so_many(THREADS));
+            all.does(futex(NEWEST, WAIT | PRIVATELY, ITS + THREADS));
+            all.ends();
+            fills
+        },
+    )
 }
 /// A child has the first program's memory. So when all threads of that have gone, only their stacks are back, and that isn't enough for the
 /// other program. It is refused then, and nobody waits for the memory that stays.

@@ -196,7 +196,7 @@ fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Asks<Loom<
 }
 /// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
 fn has_gone<const ONE: bool>(program: &Asks<Loom<ONE>>) {
-    program.has_one_less(&mut top());
+    program.has_one_less();
     drain_here::<Loom<ONE>>(&mut top().lend());
     one_that_faults::<ONE>();
 }
@@ -208,7 +208,7 @@ fn one_that_faults<const ONE: bool>() -> &'static Asking<ONE> {
 }
 /// Whether this thread was refused a page, and its program ends of it.
 fn ends<const ONE: bool>(its: &Asking<ONE>) -> bool {
-    let ends = its.program.then(&mut top()) == Then::Ends;
+    let ends = its.program.then() == Then::Ends;
     assert_eq!(its.refused.is_so(), ends, "the thread and its program");
     ends
 }
@@ -241,11 +241,11 @@ fn wants_and_goes<const ONE: bool>(program: &'static Asks<Loom<ONE>>) {
         "it was refused, and has one"
     );
     assert!(
-        has_one || program.then(&mut top()) == Then::Ends,
+        has_one || program.then() == Then::Ends,
         "no memory, and its program goes on"
     );
     drop(frame);
-    program.has_one_less(&mut top());
+    program.has_one_less();
     drain_here::<Loom<ONE>>(&mut top().lend())
 }
 /// A call of one thread hears that there is no memory, and its program goes on. Then a frame is on its way back, and a sibling has a page
@@ -276,7 +276,7 @@ fn goes_before_a_sibling_gives<const ONE: bool>() {
         runs(world.me(1));
         // It says that it has gone only once this is on its list. The list is emptied later.
         drop(of_the_sibling);
-        program.has_one_less(&mut top());
+        program.has_one_less();
         reach::<ONE>(1);
         drain_here::<Loom<ONE>>(&mut top().lend())
     });
@@ -1331,7 +1331,7 @@ fn pocket_program_ends<const ONE: bool>() {
     assert!(ends(refused), "refused program doesn't end");
 
     // End the refused program cleanly and verify the next waiter succeeds.
-    refused.program.has_one_less(&mut top());
+    refused.program.has_one_less();
     drop((first_saved, second_saved, third_saved));
     drain_here::<Loom<ONE>>(&mut top().lend());
     one_that_faults::<ONE>();

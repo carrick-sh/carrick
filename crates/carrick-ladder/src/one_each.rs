@@ -8,7 +8,7 @@ use carrick_arch::{Arch, CpuId, Gpa, Pages};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Asker, Memory, Sys};
+use carrick_mem::{Asker, Asks, Memory, Sys};
 use carrick_sync::{
     AlarmIs, AskL, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
     Timers, Top, Word,
@@ -66,6 +66,8 @@ struct Then {
 struct OneCpu {
     /// Its thread's, once that has said so. Null until then.
     word: AtomicPtr<Word<OneEach>>,
+    /// On whose behalf its thread asks for memory, inside [`for_a_program`](OneEach::for_a_program). Null otherwise.
+    program: AtomicPtr<Asks<OneEach>>,
     list: DrainList,
     /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here, and there may be one inside
     /// another.
@@ -107,6 +109,7 @@ static ALL: All = All {
     cpus: [const {
         OneCpu {
             word: AtomicPtr::new(null_mut()),
+            program: AtomicPtr::new(null_mut()),
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
@@ -281,6 +284,14 @@ impl OneEach {
         let done = body();
         (done, taken() - before)
     }
+    /// This CPU's thread is one of a program while it does `body`, and asks for memory on its behalf. A call that is refused would go on.
+    pub fn for_a_program<R>(program: &Asks<OneEach>, body: impl FnOnce() -> R) -> R {
+        let program = from_ref(program).cast_mut();
+        let before = here().program.swap(program, Relaxed);
+        let done = body();
+        here().program.store(before, Relaxed);
+        done
+    }
     /// How many times the fault path entered `Space::repair` (exclusive `LayoutLock::write`) across all CPUs so far.
     ///
     /// Bare: a count of exclusive fault holds.
@@ -349,8 +360,14 @@ impl Sys for OneEach {
     fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>, Asker<'_, OneEach>) -> R) -> Option<R> {
         // SAFETY: `runs` got it from this CPU's thread, for ever.
         let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
+        let program = here().program.load(Relaxed);
+        let asker = Asker {
+            // SAFETY: `for_a_program` has borrowed it, and isn't done.
+            program: unsafe { program.as_ref() },
+            ..Asker::NOBODY
+        };
         // SAFETY: the same thread is running.
-        Some(f(&unsafe { Current::new(word) }, Asker::NOBODY))
+        Some(f(&unsafe { Current::new(word) }, asker))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {

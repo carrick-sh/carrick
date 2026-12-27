@@ -11,7 +11,7 @@ use crate::{
 use carrick_arch::{PAGE, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
-use carrick_mem::{Array, Counted, Leaves, MapError, Ref, Sys, TouchError};
+use carrick_mem::{Array, Asks, Counted, Leaves, MapError, Ref, Sys, TouchError};
 use carrick_wire::Count;
 use core::mem;
 
@@ -166,6 +166,7 @@ fn new_pages_here_and_there_come_alone(cx: &mut Cx) {
 /// - 1 for that frame.
 /// - None for the page tables: whoever has the list alone has them too.
 /// - None at the next drain point: nothing has left its place, so nothing is on its way back.
+/// - None for the turn of the thread's program: there is memory.
 fn a_new_page_takes_few_holds(cx: &mut Cx) {
     const HOLDS: u64 = 1;
     let space = Active::own(cx);
@@ -174,11 +175,14 @@ fn a_new_page_takes_few_holds(cx: &mut Cx) {
     // Going down, so each comes alone. The first of them may still have something to do for what was before.
     touch(cx, &space, 400);
     cx.drain();
+    let program = Asks::default();
     for page in (300..400).rev() {
-        let (took, holds) = OneEach::holds_of(|| {
-            let took = touch(cx, &space, page);
-            cx.drain();
-            took
+        let (took, holds) = OneEach::for_a_program(&program, || {
+            OneEach::holds_of(|| {
+                let took = touch(cx, &space, page);
+                cx.drain();
+                took
+            })
         });
         assert_eq!(took, [1, 1, 0, 0], "page {page}");
         assert_eq!(holds, HOLDS, "holds of a spinlock for the new page {page}")

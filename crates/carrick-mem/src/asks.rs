@@ -21,42 +21,31 @@
 use crate::{Sys, frames::a_refused_program_is_gone};
 use carrick_sync::{AskL, At, AtomU64, Current, Gate, Level, MayAllocate, ObjectL, Prompt, State};
 use carrick_wire::{check, wrong};
-use core::sync::atomic::Ordering::{AcqRel, Relaxed};
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 /// One for each program: the turn of its threads, and how many of them there are.
 pub struct Asks<S: Sys> {
     turn: Gate<Turn, ObjectL, S>,
+    /// 1 once a thread of this program was refused a page, and the program ends of it. Only whoever has the turn writes it. Each end of a
+    /// program reads it without the turn's lock.
+    ends: S::U64,
     /// So many threads have a stack that isn't on a CPU's list yet.
-    ///
-    /// Bare: a count of threads.
     threads: S::U64,
 }
 struct Turn {
     is_taken: bool,
-    /// A thread of this program was refused a page, and the program ends of it. Only whoever has the turn says so.
-    then: Then,
-}
-/// What whoever gets the turn hears with it.
-enum Now {
-    ItMayAsk,
-    /// Its program ends already, because there was no memory.
-    ItEnds,
 }
 impl State for Turn {
     type Shared = ();
     type Want = ();
-    type Got = Now;
+    type Got = ();
     const NAME: &'static str = "its program's turn to ask for memory";
     const FIFO: bool = true;
     fn ready(&self, _: &(), _: &()) -> bool {
         !self.is_taken
     }
-    fn take(&mut self, _: &(), _: &()) -> Now {
-        self.is_taken = true;
-        match self.then {
-            Then::GoesOn => Now::ItMayAsk,
-            Then::Ends => Now::ItEnds,
-        }
+    fn take(&mut self, _: &(), _: &()) {
+        self.is_taken = true
     }
 }
 impl Prompt for Turn {}
@@ -73,10 +62,8 @@ impl<S: Sys> Default for Asks<S> {
     /// Of a program without a thread.
     fn default() -> Self {
         Asks {
-            turn: Gate::new(Turn {
-                is_taken: false,
-                then: Then::GoesOn,
-            }),
+            turn: Gate::new(Turn { is_taken: false }),
+            ends: S::U64::new(0),
             threads: S::U64::new(0),
         }
     }
@@ -88,20 +75,23 @@ impl<S: Sys> Asks<S> {
     }
     /// All that a thread had is on this CPU's list, and its stack too. If it was the last one of a program that ends for want of memory,
     /// the first in line for memory hears of it once this CPU's list is empty.
-    pub fn has_one_less<H: Level>(&self, at: &mut At<'_, H>) {
+    pub fn has_one_less(&self) {
         // Its CPU said that it gives something before this, and the last one sees that.
         let before = self.threads.sub(1, AcqRel);
         check(
             before > 0,
             "PAGE: a stack comes back that its program doesn't know",
         );
-        if before == 1 && self.then(at) == Then::Ends {
+        if before == 1 && self.then() == Then::Ends {
             a_refused_program_is_gone::<S>()
         }
     }
-    /// Once it ends, that stays so.
-    pub fn then<H: Level>(&self, at: &mut At<'_, H>) -> Then {
-        self.turn.with(at, |turn, _| turn.then)
+    /// Once it ends, that stays so. Whoever gets the turn, and the last thread that goes, sees what each thread before it has heard.
+    pub fn then(&self) -> Then {
+        match self.ends.load(Acquire) {
+            0 => Then::GoesOn,
+            _ => Then::Ends,
+        }
     }
     /// Does it for the whole program, once no other thread of it does. `None` if the program ends already.
     pub(crate) fn in_turn<H: MayAllocate, R>(
@@ -125,9 +115,10 @@ impl<S: Sys> Asks<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
     ) -> bool {
-        match self.turn.wait_prompt(at, me, ()) {
-            Now::ItMayAsk => true,
-            Now::ItEnds => {
+        self.turn.wait_prompt(at, me, ());
+        match self.then() {
+            Then::GoesOn => true,
+            Then::Ends => {
                 check(
                     !wrong!(NoSiblingMayAsk),
                     "PAGE: a program that ends for want of memory asks for more",
@@ -137,12 +128,10 @@ impl<S: Sys> Asks<S> {
         }
     }
     pub(crate) fn gives_back<H: Level>(&self, at: &mut At<'_, H>, then: Then) {
-        self.turn.with(at, |turn, _| {
-            turn.is_taken = false;
-            if then == Then::Ends {
-                turn.then = then
-            }
-        })
+        if then == Then::Ends {
+            self.ends.store(1, Release)
+        }
+        self.turn.with(at, |turn, _| turn.is_taken = false)
     }
 }
 
