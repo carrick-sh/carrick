@@ -44,7 +44,12 @@ const LIMIT: HangLimit = HangLimit::secs(120);
 const HANGS: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
-    carrick_bare::alone(LIMIT, test)
+    alone_for(LIMIT, test)
+}
+fn alone_for(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
 }
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
@@ -1373,7 +1378,7 @@ impl Parent {
     fn says(
         machine: &Machine,
         program: &'static str,
-        args: &'static [&'static str; 2],
+        args: &'static [&'static str],
     ) -> (Parent, String) {
         let brings: &'static [&'static str] = Box::leak(Box::new([program]));
         let case = Case {
@@ -1482,9 +1487,6 @@ fn nothing_is_left_after_two_thousand_children() {
         }
     })
 }
-/// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
-/// `threads_that_wait_for_a_piece` says that it gets its own tests in [`threads_leave_nothing`] now.
-const THREADS_WAIT: [(&str, &str); 1] = [("rseq", "rseq: #5238")];
 /// Threads that end in each way leave nothing behind: `docs/design/SLICE4.md`, section 7. Each way has a test of its own, and so a limit
 /// of its own. A pull request takes two thousand threads, and each night ten thousand.
 ///
@@ -1500,10 +1502,10 @@ mod threads_leave_nothing {
 
     /// What a pull request takes, and what each night does.
     fn two_thousand(how: &'static str) {
-        carrick_bare::alone(LIMIT, move || after(how, 1_000, 2_000))
+        alone_for(LIMIT, move || after(how, 1_000, 2_000))
     }
     fn ten_thousand(how: &'static str) {
-        carrick_bare::alone(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
+        alone_for(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
     }
 
     #[test]
@@ -1537,6 +1539,10 @@ mod threads_leave_nothing {
     #[test]
     fn two_thousand_robust() {
         two_thousand("robust")
+    }
+    #[test]
+    fn two_thousand_rseq() {
+        two_thousand("rseq")
     }
     /// No mistake: it is the short one with more threads.
     #[test]
@@ -1585,6 +1591,12 @@ mod threads_leave_nothing {
     #[ignore = "it takes long, so it runs each night"]
     fn ten_thousand_robust() {
         ten_thousand("robust")
+    }
+    /// No mistake: it is the short one with more threads.
+    #[test]
+    #[ignore = "it takes long, so it runs each night"]
+    fn ten_thousand_rseq() {
+        ten_thousand("rseq")
     }
 
     /// What a process of `thread_ends` has in the kernel after so many threads have ended in this way, while it still lives. After
@@ -1708,6 +1720,60 @@ fn reads_much(machine: &Machine, how: &'static str) -> (Running, PipeWriter) {
     input.write_all(&[0; 256 << 10]).expect("it reads");
     (a, input)
 }
+/// A program becomes itself again and again, and each time a hundred other threads begin, end, compute and sleep:
+/// `programs/execve_crowd.rs`. After half of these times its process has as much in the kernel as after all, while it still lives.
+///
+/// Such a machine has room for two crowds and little more. So what stayed of each until the process ends would fill it, too.
+fn nothing_is_left_of_a_crowd(limit: HangLimit, cpus: &'static [u32], half: u32, all: u32) {
+    alone_for(limit, move || {
+        for &cpus in cpus {
+            let machine = machine(cpus, 24 << 20);
+            let mut before = in_use(&machine);
+            let mut parents = Vec::new();
+            let had = [half, all].map(|times| {
+                let args = vec![&*times.to_string().leak()].leak();
+                let since = Instant::now();
+                let (parent, said) = Parent::says(&machine, "execve_crowd", args);
+                eprintln!("{times} times on {cpus} CPUs: {:?}", since.elapsed());
+                assert_eq!(
+                    said,
+                    format!("programs that came one after the other: {times}\n"),
+                    "what it said after {times} times beside a crowd, on {cpus} CPUs"
+                );
+                parents.push(parent);
+                let now = in_use(&machine);
+                let more = |now: u64, before: u64| {
+                    let more = now.checked_sub(before);
+                    more.expect("a process more, and less is in use")
+                };
+                let its = Out {
+                    frames: more(now.frames, before.frames),
+                    pieces: more(now.pieces, before.pieces),
+                    stacks: more(now.stacks, before.stacks),
+                };
+                before = now;
+                its
+            });
+            assert_eq!(had[0].stacks, 1, "a process has one stack");
+            assert_eq!(
+                had[0], had[1],
+                "what a process has after {half} times beside a crowd, and after {all}, on {cpus} CPUs"
+            );
+            parents.into_iter().for_each(Parent::ends);
+            stop(machine);
+        }
+    })
+}
+#[test]
+fn nothing_is_left_of_a_crowd_beside_an_exec() {
+    nothing_is_left_of_a_crowd(LIMIT, &[1, 4], 100, 200)
+}
+/// The whole one: `docs/design/SLICE4.md`, 4.9.
+#[test]
+#[ignore = "it takes many minutes, so it's for the night"]
+fn a_hundred_thousand_execs_beside_a_crowd() {
+    nothing_is_left_of_a_crowd(HangLimit::secs(3 * 60 * 60), &[4], 1_000, 100_000)
+}
 /// The same as container B, once it has said that all of its threads are there.
 fn waits_for_its_input(machine: &Machine, how: &'static str) -> (Running, BufReader<PipeReader>) {
     let launch = LaunchSpec {
@@ -1720,33 +1786,6 @@ fn waits_for_its_input(machine: &Machine, how: &'static str) -> (Running, BufRea
     says.read_line(&mut said).expect("a pipe");
     assert!(said.starts_with("all are there: "), "{said:?}");
     (running, says)
-}
-/// Each way that waits for a piece still doesn't do what it should. Once it does, its piece is there, and it gets tests
-/// of its own in [`threads_leave_nothing`].
-#[test]
-fn threads_that_wait_for_a_piece() {
-    /// Four children with five threads each, or 20 threads in one process.
-    const SOME: &str = "20";
-    alone(|| {
-        let mut run = Vec::new();
-        for (how, piece) in THREADS_WAIT {
-            let machine = machine(2, 64 << 20);
-            let args = Box::leak(Box::new([how, SOME]));
-            let (parent, said) = Parent::of_threads(&machine, args);
-            parent.ends();
-            let unknown = machine.count_so_far(Count::UnknownCall);
-            stop(machine);
-            eprintln!("{how}: {said:?}, {unknown} calls that nobody has written");
-            if said == format!("threads that ended as they should: {SOME}\n") && unknown == 0 {
-                run.push(format!("`{how}` runs, so this is there: {piece}"))
-            }
-        }
-        assert!(
-            run.is_empty(),
-            "give these tests of their own in threads_leave_nothing:\n{}",
-            run.join("\n")
-        )
-    })
 }
 /// Kernel memory comes back after a program has ended. One program after the other takes all that its machine has, once with
 /// children alone and once with as many pipes as it may have too, and the host kills it. Each time as many frames are free again

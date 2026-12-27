@@ -128,6 +128,9 @@ impl Link {
     pub fn entry_refusals(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.says().refused)
     }
+    pub fn image_misses(&self) -> u64 {
+        self.wire.get().map_or(0, |wire| wire.says().misses)
+    }
     /// How often a CPU came back from the guest.
     pub fn exits(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.says().exits)
@@ -320,6 +323,8 @@ struct Says {
     /// How often a CPU couldn't go to the guest, and how often one came back from there.
     refused: u64,
     exits: u64,
+    /// How often the host couldn't read what the kernel will want of an image.
+    misses: u64,
     /// The machine's counter.
     now: Ticks,
 }
@@ -466,6 +471,7 @@ impl Wire {
             Hypervisor::Here(vm) => Says {
                 refused: vm.entry_refusals(),
                 exits: vm.exits(),
+                misses: vm.image_misses(),
                 now: vm.now(),
             },
             Hypervisor::Gone(says) => *says,
@@ -847,6 +853,7 @@ pub(crate) mod fake {
             vm: RwLock::new(Hypervisor::Gone(Says {
                 refused: 0,
                 exits: 0,
+                misses: 0,
                 now: Ticks(0),
             })),
             ram: Arc::new(ram),

@@ -61,13 +61,13 @@ fn says_of(name: &str, workflow: &str, times: &str) -> (String, bool) {
 #[test]
 fn a_job_close_to_its_limit_is_named() {
     let to = |times: &str| says_of("limits-close.yml", WORKFLOW, times);
-    // 70% of 30 minutes are 1260 seconds. The step's own limit doesn't count.
-    let below = "21.0 of 30 minutes, 70%: miri\n";
-    assert_eq!(to("1260 miri\n"), (below.to_owned(), true));
-    let above = "21.0 of 30 minutes, 70%";
+    // 60% of 30 minutes are 1080 seconds. The step's own limit doesn't count.
+    let below = "18.0 of 30 minutes, 60%: miri\n";
+    assert_eq!(to("1080 miri\n"), (below.to_owned(), true));
+    let above = "18.0 of 30 minutes, 60%";
     let warning = "::warning title=Split this job::";
     assert_eq!(
-        to("1261 miri\n"),
+        to("1081 miri\n"),
         (
             format!("{above}: miri\n{warning}miri has used {above}\n"),
             true
@@ -212,6 +212,102 @@ fn a_job_that_didnt_end_well_is_an_error() {
     assert!(!good && said.contains(unknown), "{said}");
     let (said, good) = with_results(&results(well).replace('\n', " "));
     assert!(!good && said.contains(unknown), "{said}")
+}
+
+/// The same with a job that only the full set has, in a run that says this of itself.
+fn with_tier(outputs: &str, results: &str) -> (String, bool) {
+    let ours =
+        "  ships:\n    if: needs.what.outputs.full == 'true'\n    timeout-minutes: 5\n  limits:";
+    let workflow = WORKFLOW.replacen("  limits:", ours, 1);
+    let workflow = workflow.replacen("[miri,", "[what, ships, miri,", 1);
+    let what = "jobs:\n  what:\n    timeout-minutes: 5\n";
+    let workflow = workflow.replacen("jobs:\n", what, 1);
+    let name = format!(
+        "limits-tier-{}.yml",
+        outputs.replace([' ', '"', ':', ',', '\n'], "")
+    );
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    fs::write(&file, workflow).expect("our own directory");
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = format!("{}:{}", stand_in.display(), env::var("PATH").expect("PATH"));
+    let mut sh = limits(&[Path::new("17"), &file]);
+    let sh = sh.env("PATH", path).env("GITHUB_JOB", "limits");
+    let what = format!(
+        "{{\n  \"what\": {{\n    \"result\": \"success\",\n    \"outputs\": {{\n{outputs}\n    }}\n  }},\n"
+    );
+    let results = results.replacen("{\n", &what, 1);
+    let out = sh.env("RESULTS", results).output().expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    (said, out.status.success())
+}
+/// A quick run leaves jobs out, and says so in its last line. In a full run a job that is left out has checked nothing, and all the other
+/// lines are green.
+///
+/// No mistake: the script does it, and nothing can be planted there.
+#[test]
+fn only_a_quick_run_leaves_jobs_out() {
+    let ends = |ships| {
+        results([
+            ("ships", ships),
+            ("miri", "success"),
+            ("miri-jobs", "success"),
+        ])
+    };
+    let of = |full: &str, later: &str| {
+        format!(
+            "      \"code\": \"true\",\n      \"full\": \"{full}\",\n      \"later\": \"{later}\""
+        )
+    };
+    let last = |said: &str| said.lines().last().unwrap_or_default().to_owned();
+    let skipped = "::error::ships did not pass: skipped\n";
+
+    let (said, good) = with_tier(&of("false", "false"), &ends("skipped"));
+    assert!(good && !said.contains("::error::"), "{said}");
+    let quick = "This was a QUICK run, and not the full set: nobody ran ships.";
+    assert!(last(&said).contains(quick), "{said}");
+    let mistakes = "Most planted mistakes were left out too";
+    assert!(last(&said).contains(mistakes), "{said}");
+    assert!(!said.contains("before it joins a batch"), "{said}");
+
+    let (said, good) = with_tier(&of("false", "true"), &ends("skipped"));
+    assert!(good && last(&said).contains(quick), "{said}");
+    let then = "needs the full set before it joins a batch";
+    assert!(last(&said).contains(then), "{said}");
+
+    let (said, good) = with_tier(&of("true", "false"), &ends("skipped"));
+    assert!(!good && said.contains(skipped), "it passes: {said}");
+    assert!(!said.contains("QUICK"), "{said}");
+    let (said, good) = with_tier(&of("true", "false"), &ends("success"));
+    assert!(
+        good && last(&said).starts_with("This was the full set for this branch."),
+        "{said}"
+    );
+
+    // A quick run excuses only what it left out.
+    for result in ["failure", "cancelled"] {
+        let (said, good) = with_tier(&of("false", "false"), &ends(result));
+        let error = format!("::error::ships did not pass: {result}\n");
+        assert!(!good && said.contains(&error), "{result} passes: {said}");
+    }
+    let lost = ends("skipped").replace(
+        "\"miri\": {\n    \"result\": \"success\"",
+        "\"miri\": {\n    \"result\": \"skipped\"",
+    );
+    let (said, good) = with_tier(&of("false", "false"), &lost);
+    assert!(
+        !good && said.contains("::error::miri did not pass: skipped\n"),
+        "{said}"
+    );
+
+    // Nobody says which of the two it was, or in a word that we don't know. Another job's word doesn't count either.
+    for outputs in ["      \"code\": \"true\"", &of("", ""), &of("no", "false")] {
+        let (said, good) = with_tier(outputs, &ends("skipped"));
+        let error = "::error::nobody says whether this was the full set\n";
+        assert!(
+            !good && said.contains(error) && said.contains(skipped),
+            "{outputs}: {said}"
+        );
+    }
 }
 
 /// `scripts/checks.sh` in this folder. Here `cargo` runs nothing, and says what it was asked for.

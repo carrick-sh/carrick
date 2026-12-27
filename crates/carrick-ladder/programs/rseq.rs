@@ -1175,13 +1175,16 @@ fn a_child_of(flags: u64, cpus: [u32; 2]) {
     }
     ended(child, 0);
     title(b"  the child has ended");
+    if flags & CLONE_VFORK != 0 {
+        // Its child may have written its own CPU there, in the same memory.
+        AREA.say(b"  the record of the parent says at once", cpus[0]);
+    }
     say(b"  the parent still has it ", AREA.registers());
     goes_to(0, cpus[1]);
     goes_to(0, cpus[0]);
     AREA.say(b"  the parent has been on another CPU", cpus[0]);
 }
-/// Somebody has overwritten the numbers. Are they right again once the thread has slept, or its child in the same memory has written its
-/// own there?
+/// Somebody has overwritten the numbers. Are they right again once the thread has slept?
 fn again_on_the_same_cpu(cpus: [u32; 2]) {
     goes_to(0, cpus[0]);
     must(AREA.registers());
@@ -1190,18 +1193,6 @@ fn again_on_the_same_cpu(cpus: [u32; 2]) {
     let millisecond = [0u64, 1_000_000];
     must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
     AREA.say(b"  after a sleep", cpus[0]);
-    extern "C" fn registers_too(other_cpu: u64) {
-        goes_to(0, other_cpu as u32);
-        must(AREA.registers());
-        exit(0)
-    }
-    let flags = CLONE_VM | CLONE_VFORK | SIGCHLD;
-    let child = must(clone_does(flags, [0; 3], registers_too, cpus[1].into()));
-    ended(child, 0);
-    AREA.say(
-        b"  after a child of vfork that has registered the same place",
-        cpus[0],
-    );
 }
 
 static IN_HANDLER: AtomicI64 = AtomicI64::new(-1);
@@ -1393,6 +1384,7 @@ fn main(start: Start) {
         b"wrong" => {
             no_core_dumps();
             let (cpus, _) = two_cpus();
+            gives_up_what_it_cant_write_to();
             title(b"it loses its CPU, and the kernel looks at the record");
             wrong_ones(cpus);
             title(b"a signal with a handler comes, and SIGSEGV has none");
@@ -1420,7 +1412,6 @@ fn main(start: Start) {
             touches();
             waits_for_a_page(cpus);
             no_core_dumps();
-            gives_up_what_it_cant_write_to();
             // Since 7.0 it also asks for a little more time in the middle of something, and that flag switches this on at once.
             const MORE_TIME: u64 = 2;
             let answer = rseq(AREA.at(), LEN, MORE_TIME, SIGNATURE);

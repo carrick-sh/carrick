@@ -10,7 +10,7 @@ use crate::{
     yardstick::{self, Entry},
 };
 use carrick::{LaunchSpec, Stdin};
-use carrick_linux::{About, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_oci::{Kind, Step, TreeLimits};
 use std::{
     collections::BTreeMap,
@@ -59,7 +59,12 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
-            ..crate::run::by_its_name(Features::default(), self.image.clone(), &args, &env)
+            ..crate::run::by_its_name(
+                carrick_linux::Features::default(),
+                self.image.clone(),
+                &args,
+                &env,
+            )
         })
     }
 }

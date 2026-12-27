@@ -64,6 +64,10 @@ carrick_wire::mistakes! {
         says "a call that this CPU hasn't got"];
     /// The list names the place, and the test goes wherever chance wants all the same.
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
+    /// The budget of a program ends before all kinds of its places have had their turn, and chance decides which ones have.
+    AKindIsLeftToChance => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "chance decides about these"];
+    /// No run was sent to some kind of place, and the test is green.
+    NobodyMissesAKind => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "nobody hears of a kind"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -685,4 +689,10 @@ carrick_wire::mistakes! {
     /// `agrees` (`native::ask_case`) calls `record_of` directly instead of `record_of_on_linux`, ignoring older-Linux records.
     AgreesIgnoresOlderLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "agrees must use the 6.12 record"];
+    /// A test takes nearly all of its time. Nobody hears of that before a slower machine needs more, and then it's red.
+    NobodyIsClose => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
+        "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
+        "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
+    /// A test has a limit of its own and says that it came close. The runner keeps what a test says, so nobody hears of it.
+    NobodyHearsTheTest => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "what a test says itself"];
 }

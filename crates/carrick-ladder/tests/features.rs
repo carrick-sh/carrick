@@ -80,16 +80,11 @@ fn a_call_that_is_off_is_no_gap() {
             0,
             "the written ones off"
         );
-        let rseq = calls_of(Feature::Rseq).count() as u64;
-        let at_first = count(Features::default(), &open);
-        assert_eq!(at_first, every - rseq, "`rseq` is off at first");
         for &feature in Feature::ALL {
             // The internet needs sockets, so it goes with them.
             let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
             let mut off = vec![feature];
             off.extend(Feature::ALL.iter().filter(needs_it));
-            // `rseq` is off anyway.
-            off.push(Feature::Rseq);
             let gone = |feature: &Feature| off.contains(feature);
             let own = Feature::ALL.iter().filter(|one| gone(one));
             let own: Vec<_> = own.flat_map(|one| calls_of(*one)).collect();

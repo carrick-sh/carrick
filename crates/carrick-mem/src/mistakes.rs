@@ -510,9 +510,8 @@ carrick_wire::mistakes! {
         "carrick-ladder unused::a_fork_leaves_no_unused_page" says "PAGE: maybe nobody has used this page, and two spaces have it",
         "carrick-ladder unused::a_fork_never_meets_its_own_half" says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// A fork settles all of its space, lets go of the list, and doesn't ask again when it shares. Pages have come along in between.
-    AForkSettlesTooEarly => [
-        "carrick-kernel model::memory::many::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it",
-        "carrick-kernel model::memory::one::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    AForkSettlesTooEarly => ["carrick-kernel model::memory::one::a_touch_beside_a_fork"
+        says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// They come along, and nobody notes in which part of the 2 MiB. So a fork takes that for settled.
     ABlockForgetsWhatCameAlong => ["carrick-ladder unused::a_fork_leaves_no_unused_page"
         says "PAGE: maybe nobody has used this page, and two spaces have it"];
@@ -770,17 +769,25 @@ carrick_wire::mistakes! {
     /// A fork keeps the list from its first mapping to its last page, and never gives way.
     AForkIsOnePiece => [
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
-        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_fork" says "a long fork on one CPU"];
     /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
     AForkKeepsItsCpu => [
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_fork" says "a long fork on one CPU",
         "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
     ATouchGoesOnBesideAFork => [
         "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
         "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after",
         "carrick-ladder unused::a_touch_waits_for_a_fork_that_settles"
-            says "a child has a page that came in the middle of its fork"];
+            says "a child has a page that came in the middle of its fork",
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "a writer or reader went past a fork in progress"];
+    /// A fork waits for a pipe's turn while holding `layout.is_forking`, deadlocking with a writer.
+    AForkTakesAPipesTurn => [
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "the fork waited for the pipe's turn"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
@@ -1127,7 +1134,11 @@ carrick_wire::mistakes! {
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
-            says "the other process still waits for the lock"];
+            says "the other process still waits for the lock",
+        "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
+            says "killed owner did not finish behind computing programs",
+        "carrick-ladder robust::a_killed_owner_ends_with_many_siblings"
+            says "the fork had to finish through all three stops while the killed owner waited"];
     /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
     APageWaitKeepsSupplies => [
         "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"

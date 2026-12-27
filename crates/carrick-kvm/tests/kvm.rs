@@ -1,6 +1,7 @@
 //! The adapter, against the host's KVM. The guest is a few instructions for each test, and writes
 //! its numbers out, so it also checks the ones in `carrick_wire::x86`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod held;
 mod refused;
 
 use carrick_kvm::{Kvm, KvmCpu, KvmOptions};
@@ -10,6 +11,7 @@ use carrick_wire::{
     image::Soon,
     x86::{BRINGS_IMAGES, FLUSHES_PARKED, NEVER_BRINGS, StealTime},
 };
+use held::is_held;
 use refused::{PRE_FAULT_MEMORY, is_refused};
 use std::{
     arch::{
@@ -893,7 +895,7 @@ fn a_kvm_that_never_brings_images_says_so() {
 /// Every other answer means that something is wrong, and so does a stretch where there is no image.
 #[test]
 fn a_request_that_goes_wrong_ends_the_machine() {
-    for why in [libc::EFAULT, libc::EINVAL, libc::ENOENT, libc::EIO] {
+    for why in [libc::EINVAL, libc::ENOENT, libc::EIO] {
         let (stop, ..) = wants(1, Some(why));
         let Stop::Broken(BackendFault(said)) = stop else {
             panic!("{why}: nobody hears of it")
@@ -906,6 +908,61 @@ fn a_request_that_goes_wrong_ends_the_machine() {
         panic!("the host takes a place where there is no image")
     };
     assert!(said.contains("no image is there"), "{said}");
+}
+
+/// The end of an image is gone. A guest says that it will want what was there, and then uses only a page that still is. So it goes on, and the
+/// embedder hears of it. A host whose KVM brings nothing gives the same answers itself.
+#[test]
+fn a_bad_page_that_nobody_uses_ends_nothing() {
+    let own = if brings() { None } else { Some(libc::EFAULT) };
+    for refused in [own, Some(libc::EFAULT), Some(libc::EHWPOISON)] {
+        let runs = || {
+            let m = Machine::new(1);
+            let (image, file) = image(WORD);
+            m.set(DATA, m.kvm.map_image(image).unwrap().0);
+            m.set(DATA + 8, 1);
+            file.set_len(Soon::LEN).unwrap();
+            if let Some(why) = refused {
+                is_refused(PRE_FAULT_MEMORY, why)
+            }
+            let (mut cpu, all) = m.bind(at!(want_image));
+            let stop = cpu.run(&all);
+            assert!(
+                matches!(stop, Stop::Halted(_)),
+                "a page that nobody uses ends the machine: {refused:?}, {stop:?}"
+            );
+            assert_eq!(m.get(DATA + 24), WORD, "what the guest reads");
+            assert_eq!(m.kvm.image_misses(), 1, "what the embedder hears of it")
+        };
+        thread::scope(|scope| scope.spawn(runs).join()).unwrap_or_else(|why| resume_unwind(why))
+    }
+}
+/// KVM is in the middle of a call for the kernel when somebody stops the machine. The stop doesn't end that call. But once it is over, the
+/// guest does nothing more.
+#[test]
+fn a_stop_waits_until_kvm_has_brought_the_pages() {
+    let m = Machine::new(1);
+    let (image, _file) = image(WORD);
+    m.set(DATA, m.kvm.map_image(image).unwrap().0);
+    m.set(DATA + 8, 1);
+    let (says, hears) = channel();
+    thread::scope(|scope| {
+        let runs = scope.spawn(|| {
+            says.send(is_held(PRE_FAULT_MEMORY)).unwrap();
+            let (mut cpu, all) = m.bind(at!(want_image));
+            cpu.run(&all)
+        });
+        let calls = hears.recv().unwrap();
+        let call = calls.next();
+        m.kvm.kick(CpuId(0));
+        assert!(calls.still_has(&call), "the stop has ended KVM's call");
+        calls.answers(call);
+        let stop = runs.join().unwrap();
+        assert!(
+            matches!(stop, Stop::Kicked) && m.get(DATA + 16) == 0,
+            "the guest goes on after it was stopped: {stop:?}"
+        )
+    })
 }
 
 /// Nobody may do that. If somebody does, the machine ends, and says what may be the reason. This process goes on, though a

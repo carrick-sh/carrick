@@ -39,6 +39,7 @@ pub const RUN: [Part; 9] = [
             ladder("kernel_exec"),
             ladder("line"),
             ladder("load"),
+            ladder("often"),
             ladder("slice3"),
             ladder("stacks"),
         ],
@@ -60,7 +61,11 @@ pub const RUN: [Part; 9] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("random_calls"), ladder("shared")],
+        files: &[
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("shared"),
+        ],
         long: &[],
         libraries: &[],
     },
@@ -145,6 +150,10 @@ pub const RUN: [Part; 9] = [
             (
                 ladder("children"),
                 "threads_leave_nothing::two_thousand_robust",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_rseq",
             ),
         ],
         libraries: &[],
@@ -316,5 +325,6 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("soft_x86"),
     ladder("streams"),
     ladder("to_facts"),
+    ladder("tiers"),
     ladder("workflows"),
 ];

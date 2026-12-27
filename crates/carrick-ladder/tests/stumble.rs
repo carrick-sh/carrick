@@ -10,6 +10,9 @@
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
+//! **Threads have brought new places.** [`EACH_KIND`] has the programs for them. Of each kind of place in these, the first one is a must,
+//! whatever the budget says. The test lists the kinds by itself, and names any that no run has tried alone.
+//!
 //! **A program that runs alone stumbles at every place too.** So does each case of a new one in the pull request that brings it, or that
 //! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
 //! `CARRICK_ALONE=1` too.
@@ -128,6 +131,9 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take.
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
+/// The programs that brought the places of threads. A run without memory, or with a wait that takes a while, goes to each kind of place
+/// in them, and nothing happens to it anywhere else. The cases of a program share this: a kind that one of them has tried is done.
+const EACH_KIND: [&str; 4] = ["first_thread", "first_mutex", "lent", "execve_threads"];
 /// Two of slice 3's programs. `paths` makes every mistake that a path can have.
 const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
 /// Programs of Debian and Alpine. The last four are shells. Two start one program after another, with `vfork`, and two start three that write
@@ -156,6 +162,8 @@ static NOT_YET: LazyLock<Vec<&str>> = LazyLock::new(|| unfinished(host(), Form::
 /// A program, and all that each run of it needs.
 struct Program {
     name: &'static str,
+    /// Whose case this is.
+    of: &'static str,
     has_a_library: bool,
     launch: LaunchSpec,
     linux: NativeRecord,
@@ -164,6 +172,7 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
+            of: case.program,
             has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             // Its image is an open file, and there are more programs than a Mac lets a process have files.
             launch: launch_case_once(case),
@@ -186,6 +195,7 @@ impl Program {
             all.extend(its.into_iter().map(|case| {
                 Who::InAnImage(Box::new(Program {
                     name: case.name,
+                    of: case.program,
                     has_a_library: false,
                     launch: image.launch(case),
                     linux: early_record_of(case, host(), &now).expect("its record"),
@@ -588,6 +598,8 @@ impl Ran {
             }
             // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
             Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            // Its last word needs a page of its own. A sibling may sleep there, so the process ends, and nothing else will do.
+            Doing::Leaves if is_ended => Came::Ended,
             Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
@@ -882,6 +894,12 @@ struct Went {
     tried: u32,
     missed: u32,
 }
+/// A kind of place that some case of a program has. Has a run been sent to one of them, and nowhere else?
+struct Known {
+    of: &'static str,
+    kind: Kind,
+    is_tried: bool,
+}
 /// What all programs of a test have in common.
 #[derive(Default)]
 struct Together {
@@ -891,6 +909,8 @@ struct Together {
     is_wrong: Arc<AtomicBool>,
     /// One for each number of CPUs. On one CPU hardly any run misses its place, and that would hide it if on two all of them did.
     went: Mutex<BTreeMap<u32, Went>>,
+    /// Of the programs in [`EACH_KIND`].
+    kinds: Mutex<Vec<Known>>,
     /// How deep any thread went on its stack, and in the machine of which program.
     ///
     /// Bare: a count of bytes.
@@ -902,8 +922,8 @@ impl Together {
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
     /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
-    /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
-    /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
+    /// did. Each run goes the same way there, unless a slice ends in it, because this test captures what a program writes: the host
+    /// then answers inside the doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
     /// most. With Alpine's shell and the three programs that it starts, it was 1 in 14 at most. And if all names are out of date,
     /// it's every one (#4759).
     const ONE_IN: u32 = 4;
@@ -923,6 +943,37 @@ impl Together {
         if deepest > most.0 {
             *most = (deepest, who())
         }
+    }
+    /// A case of this program has these kinds of places.
+    fn knows(&self, of: &'static str, its: &Places) {
+        let mut kinds = self.kinds.lock().expect("nobody panics with it");
+        for Turns { kind, .. } in &its.kinds {
+            if !kinds.iter().any(|it| (it.of, it.kind) == (of, *kind)) {
+                kinds.push(Known {
+                    of,
+                    kind: *kind,
+                    is_tried: false,
+                })
+            }
+        }
+    }
+    /// Whoever hears yes goes there. All others hear no.
+    fn is_mine(&self, of: &'static str, kind: Kind) -> bool {
+        let mut kinds = self.kinds.lock().expect("nobody panics with it");
+        let mut its = kinds.iter_mut();
+        let its = its.find(|it| (it.of, it.kind) == (of, kind));
+        its.is_some_and(|it| !std::mem::replace(&mut it.is_tried, true))
+    }
+    /// The kinds that no run was sent to, each with its name.
+    fn leaves_out(&self) -> Vec<String> {
+        let kinds = self.kinds.lock().expect("nobody panics with it");
+        let left = (kinds.iter()).filter(|it| !it.is_tried && !wrong!(NobodyMissesAKind));
+        let name = |Known { of, kind, .. }: &Known| {
+            let Kind { who, doing, step } = kind;
+            let doing = named(*doing);
+            format!("{of} at {doing}: no run has tried step {step} of thread {who} alone")
+        };
+        left.map(name).collect()
     }
     fn has_tried(&self, cpus: u32, came: Came) -> Result<(), String> {
         let mut went = self.went.lock().expect("nobody panics with it");
@@ -1043,6 +1094,9 @@ impl<'a> Trial<'a> {
         let has_all = its.list.is_some();
         let alone = has_time_for_all(self.together.only.as_deref());
         let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
+        if !must {
+            self.goes_to_each_kind(its)?
+        }
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
         loop {
@@ -1065,6 +1119,26 @@ impl<'a> Trial<'a> {
             self.budget.spend(others.work);
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
+    }
+    /// To the first place of each kind that no other case of its program has tried, if it's one of [`EACH_KIND`].
+    ///
+    /// Only on one CPU. There a run gets to its place, unless a time slice ends somewhere else than when the places were listed: on KVM 8 of
+    /// 1,308 runs of all programs didn't. With two CPUs the threads come in another order more often, and half of the runs of
+    /// `execve_threads` missed theirs. A run that never got there counts as one that was sent, or luck would decide whether this test is
+    /// green. [`ONE_IN`](Together::ONE_IN) says how many these may be.
+    fn goes_to_each_kind(&mut self, its: &Places) -> ControlFlow<()> {
+        let of = self.program.of;
+        if self.cpus != 1 || !EACH_KIND.contains(&of) {
+            return ControlFlow::Continue(());
+        }
+        self.together.knows(of, its);
+        for Turns { kind, first, .. } in &its.kinds {
+            let has_room = self.budget.has_room() || !wrong!(AKindIsLeftToChance);
+            if has_room && self.together.is_mine(of, *kind) {
+                self.stumbles(its, Spots::At(*first))?
+            }
+        }
+        ControlFlow::Continue(())
     }
     /// The places that nobody has tried.
     fn leaves_out(&self, its: &Places) -> String {
@@ -1200,6 +1274,10 @@ fn everywhere(what: Stumble) {
             cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
         cases.sort_by_key(|case| case.name != AGAIN);
+        for name in EACH_KIND {
+            let is_here = cases.iter().any(|case| case.program == name);
+            assert!(is_here, "no case of {name} stumbles")
+        }
         cases.into_iter().map(Who::Ours).collect()
     })
 }
@@ -1281,7 +1359,8 @@ fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static)
         let mut wrong = wrong.concat();
         // If somebody has gone wrong, the others have stopped, and then these aren't all.
         if wrong.is_empty() {
-            wrong.extend(together.says_of_all().err())
+            wrong.extend(together.says_of_all().err());
+            wrong.extend(together.leaves_out())
         }
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
     })
@@ -1407,6 +1486,35 @@ fn a_named_place_is_the_only_one() {
         // It never waits for a signal.
         let (_, wrong) = goes("again at RtSigsuspend", 0);
         assert_eq!(wrong, ["again at RtSigsuspend: it never comes there"])
+    })
+}
+/// The programs of threads have more kinds of places than their budget has room for. Each is tried all the same, and if one weren't, the
+/// test would say which.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn no_kind_of_place_is_left_to_chance() {
+    carrick_bare::alone(LIMIT, || {
+        let one = cases(|name| name == "lent-wakes");
+        let program = Program::new(one.first().expect("there is one"));
+        for what in [Stumble::NoMemory, Stumble::WaitOnce] {
+            let together = Together::default();
+            let nothing = Budget(0);
+            let mut trial = Trial::new(&program, what, 1, nothing, Chance(0), &together);
+            let ControlFlow::Continue(its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            together.knows(program.of, &its);
+            let left = together.leaves_out();
+            assert_eq!(left.len(), its.kinds.len(), "nobody hears of a kind");
+            let is_named = |line: &String| line.starts_with("lent at ") && line.contains("alone");
+            assert!(left.iter().all(is_named), "{left:#?}");
+            let is_on = trial.goes(&its, None).is_continue();
+            assert!(is_on && trial.wrong.is_empty(), "{:?}", trial.wrong);
+            assert_eq!(together.leaves_out(), [""; 0], "chance decides about these")
+        }
     })
 }
 /// Once a program has gone wrong, nobody waits long for the others. A mistake can let one run for ever, and then this test would
@@ -1711,6 +1819,8 @@ fn a_kill_ends_an_exec_at_each_wait() {
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
 /// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
 /// lets the next program run cleanly.
+///
+/// With one CPU no time slice ends here. So each run of a program goes the same way, and none may miss its place.
 fn kill_at_each_wait(programs: &[Program]) {
     let only = env::var("CARRICK_ONLY").ok();
     let wrong = side_by_side(programs, |_, program| {
@@ -1719,6 +1829,11 @@ fn kill_at_each_wait(programs: &[Program]) {
         }
         let cpus = if ON_TWO.contains(&program.name) { 2 } else { 1 };
         let mut test = Stumbles::new(cpus);
+        if cpus == 1 {
+            test.test().no_slice_ends()
+        }
+        let slices = |test: &Stumbles| test.machine.counts()[Count::SliceEnd as usize];
+        let before = slices(&test);
         let its = match test.looks_at(program, Stumble::WaitOnce, 0) {
             Ok(its) => its,
             Err(why) => return vec![format!("{}: nothing happens to it: {why}", program.name)],
@@ -1779,6 +1894,13 @@ fn kill_at_each_wait(programs: &[Program]) {
                 program.name,
                 places.len()
             ));
+        }
+        let ended = slices(&test) - before;
+        if cpus == 1 && ended > 0 {
+            wrong.push(format!(
+                "{}: {ended} time slices ended, and none should",
+                program.name
+            ))
         }
         println!(
             "{} on {cpus} CPUs: killed at {killed}/{} wait kinds (missed {missed})",

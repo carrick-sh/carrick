@@ -1,15 +1,15 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
-    RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
-    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG,
+    RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
+    rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
 use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
-use carrick_wire::{Event, How, StartError};
+use carrick_wire::{Event, How, StartError, WakeKind};
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 
 /// Whether `test` is one of these. Then it has passed.
@@ -96,7 +96,6 @@ impl Row<'_, '_, '_> {
             loop {
                 shared().out[1].fetch_add(1, Relaxed);
                 let keeper = self.keep_a_cpu();
-                spin_until(|| IS_KEPT.load(Acquire));
                 // Or it would end at its first call, and nothing would run while we sleep.
                 self.give_turn_to(NOBODYS);
                 let process = self.launch(Does::Calls);
@@ -195,6 +194,9 @@ impl Row<'_, '_, '_> {
     /// it enters user mode.
     ///
     /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
+    ///
+    /// An alarm of the other CPU may bring the program back too, whether the kill finds it or not: a CPU that goes to sleep keeps its
+    /// alarm (#5275). So its end proves nothing, and only the look at the kill does.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
         for n in 0..rounds() {
             let keeper = self.keep_a_cpu();
@@ -212,7 +214,6 @@ impl Row<'_, '_, '_> {
             spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
             assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
             if n % 2 == 0 {
-                self.end_of(&keeper);
                 the_other_cpu_computes();
                 let other = 1 - Cpu::cpu().id.0;
                 self.kill_and_check_rung(
@@ -223,8 +224,8 @@ impl Row<'_, '_, '_> {
                 );
             } else {
                 self.kill_it_computes(&process, n);
-                self.end_of(&keeper);
             }
+            self.end_of(&keeper);
             self.give_turn_to(NOBODYS);
             round_done();
         }
@@ -338,7 +339,7 @@ fn trace_heads() -> [u64; 2] {
     ]
 }
 
-/// True if `nudge` wrote `Event::Wake(cpu, 1)` on either CPU's trace ring between `before` and `after`.
+/// True if `nudge` wrote `Event::Wake(cpu, WakeKind::Nudge)` on either CPU's trace ring between `before` and `after`.
 fn rung_between(before: [u64; 2], after: [u64; 2], cpu: u32) -> bool {
     for src in 0..2u32 {
         let ring = trace_of(src);
@@ -349,7 +350,7 @@ fn rung_between(before: [u64; 2], after: [u64; 2], cpu: u32) -> bool {
             let entry = &ring.entries[idx as usize % len];
             if entry.event.load(Relaxed) == Event::Wake as u32
                 && entry.a.load(Relaxed) == cpu as u64
-                && entry.b.load(Relaxed) == 1
+                && entry.b.load(Relaxed) == WakeKind::Nudge as u64
             {
                 return true;
             }

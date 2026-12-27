@@ -28,6 +28,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
   never hopes for it or for a quiet machine. A new or changed test that needs two
   things to meet passes 10 times beside 16 busy processes before its review
   (owner, 2026-12-25).
+- **A new test's pull request says how long the test takes.** Whoever needs more
+  than 60% of a limit is named in a warning, before it's red (owner, 2026-12-27).
 - **No counts by hand in a document.** A number that every change moves, such as
   how many programs there are, comes from a test or stays out (owner,
   2026-12-25).
@@ -71,10 +73,36 @@ commit messages and the dated documents in `docs/design` still say it that way.
   production-ready.
 - **Never force-push `main`.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
-- **A pull request never starts from another one.** Bring this branch in by
-  merging. Never use `git stash`, `git add -A` or `--no-verify`.
-- **Before each push,** run the steps of `.github/workflows/checks.yml` that
-  apply. `scripts/lint.sh` always does.
+- **A change that needs another open one goes on top of it, as a stack** (owner,
+  2026-12-27). `gh stack` makes and mends it, as its own skill says
+  (`gh skill install github/gh-stack`).
+  - At most three layers, and each is right by itself. Changes that don't need each
+    other never share a stack: one red layer holds up all above it.
+  - Inside a stack a branch is rebased, with `gh stack rebase` and `gh stack push`,
+    and never takes `main` in by merging. After a rebase its checks run again, and
+    the reviewer looks at what differs. Any other branch still takes `main` in by
+    merging.
+  - A stack lands through a `batch/` branch like everything else, from the bottom
+    up, and never with `gh stack merge`: that would go past the batch's checks.
+- Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
+- **Before each push,** run `scripts/lint.sh` and the tests that your change is
+  about. GitHub runs the rest.
+- **Checks come in tiers** (owner, 2026-12-27).
+  - Each push to a draft gets the quick set, about ten minutes: the lints, the
+    tests, and the planted mistakes that the change is about.
+  - A change of locks, memory, signals, CPU code or the checks gets the full set
+    and a Mac's run too, before it joins a batch. So does all else that
+    `scripts/quick.list` doesn't name, but for text. Mark the pull request as
+    ready, and run all jobs again. From then on each push gets the full set.
+  - A `batch/` branch gets everything, with every planted mistake. `main` moves
+    only from there, after a Mac's run and a review. The night runs stay.
+    Text alone has a job of its own, `documents`.
+  - The last line of the job `limits` says which set it was. Quick and green is
+    never enough to land.
+- **The third mend of one rule is a decision first:** keep the rule, or change it
+  (owner, 2026-12-27).
+- **A second review round that finds a new P0 means stop and redesign** (owner,
+  2026-12-27).
 - **A problem in something we depend on** goes to the director, who keeps a
   list. Nobody reports it to its authors without the owner's yes.
 - **This repository is public.** No local paths, machine names, keys or personal

@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
         check_healthy, check_scheduled, every_mistake, forgotten, left_to_nobody, listed,
-        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch,
+        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -173,7 +173,11 @@ fn main() -> ExitCode {
                     Some(name) => cargo.env("CARRICK_PLANTED", name),
                     None => cargo.env_remove("CARRICK_PLANTED"),
                 };
-                watch(cargo, LIMIT.time()).under_miri()
+                let ran = watch(cargo, LIMIT.time());
+                for line in who_is_close(test, &ran, LIMIT.time()) {
+                    println!("{line}")
+                }
+                ran.under_miri()
             };
             return outcome(all.len(), None, &check(&all, "miri", &run));
         }
@@ -208,7 +212,7 @@ fn main() -> ExitCode {
                 println!("All {could} mistakes are tried: {why}.")
             }
             _ if try_all => println!(
-                "All {could} mistakes are tried. A pull request would leave {} out.",
+                "All {could} mistakes are tried. A full run of a pull request would leave {} out, and a quick one more.",
                 reached.values().filter(|why| why.is_none()).count()
             ),
             _ if left == 0 && left_to_others > 0 => {}
@@ -221,8 +225,8 @@ fn main() -> ExitCode {
     }
     if left_to_others > 0 {
         println!(
-            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. GitHub \
-             tries them"
+            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. The \
+             full set tries them"
         )
     }
     let ours = part.unwrap_or(Part::All);

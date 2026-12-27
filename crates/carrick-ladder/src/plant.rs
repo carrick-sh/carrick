@@ -186,6 +186,22 @@ pub fn watch(command: Command, limit: Duration) -> Ran {
     }
 }
 
+/// How a line begins that GitHub shows as a warning. This one makes nothing red.
+const CLOSE: &str = "::warning title=Close to its limit::";
+/// The warnings about one run: those that the test has given itself, and one more if the run has used more than 60% of its `limit`. On a
+/// slower machine it would soon be over that, and then somebody else's change is red (owner, 2026-12-27).
+pub fn who_is_close(name: &str, ran: &Ran, limit: Duration) -> Vec<String> {
+    let passed_on = |line: &&str| line.starts_with(CLOSE) && !wrong!(NobodyHearsTheTest);
+    let mut all: Vec<String> = ran.said.lines().filter(passed_on).map(Into::into).collect();
+    if ran.took * 10 > limit * 6 && !wrong!(NobodyIsClose) {
+        let (took, limit) = (ran.took.as_secs_f64(), limit.as_secs_f64());
+        all.push(format!(
+            "{CLOSE}{name} took {took:.1} s, and its limit is {limit} s"
+        ))
+    }
+    all
+}
+
 /// One built test executable and the tests it contains.
 #[derive(Clone, Debug)]
 pub struct TestBinary {
@@ -464,7 +480,7 @@ pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
 }
 
 /// Runs a single witness directly against its built test binary (or binaries, if more than one matches). With a `case` it runs only that
-/// one of its cases.
+/// one of its cases. If it comes close to its limit, it says so at once.
 pub fn run_built(
     binaries: &[TestBinary],
     test: &str,
@@ -508,7 +524,12 @@ pub fn run_built(
             Some(_) => cmd.env(ALONE, "yes"),
             None => cmd.env_remove(ALONE),
         };
-        watch(cmd, limit)
+        let ran = watch(cmd, limit);
+        let with = plant.map_or_else(String::new, |name| format!(" with {name} planted"));
+        for line in who_is_close(&format!("{test}{with}"), &ran, limit) {
+            println!("{line}")
+        }
+        ran
     };
     if let [only] = matches.as_slice() {
         return run_one(only);
@@ -1283,8 +1304,8 @@ pub fn share(all: Vec<Planted>, part: Part, slow: &[Slow]) -> Vec<Planted> {
 
 /// How a job tries every mistake, in as many parts as it likes.
 const ALL_OF_THEM: &str = "- run: scripts/mistakes.sh ${{ matrix.part }}";
-/// How a pull request tries those that it can reach, and a batch all of them. `HEAD^1` is what `main` has: GitHub checks a merge out.
-const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}";
+/// How a quick run tries those that the change is about, a full one those that it can reach, and a batch all of them. `HEAD^1` is what `main` has: GitHub checks a merge out.
+const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}";
 /// What is wrong with the job that plants the mistakes in `checks`, which is `checks.yml`. If a pull request leaves some out there,
 /// `night`, which is `night.yml`, has to try them all.
 pub fn parts_missing(checks: &str, night: &str) -> Vec<String> {

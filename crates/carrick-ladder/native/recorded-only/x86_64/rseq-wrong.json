@@ -1,7 +1,7 @@
 {
   "program": "rseq",
   "arch": "x86_64",
-  "program_sha256": "220d856b58b1eb17f6fda9c8aa34ced8d4e84c0ee4c7c1b9458c6d14c3af421d",
+  "program_sha256": "80f3e41d314dc158d5b28825c56cd972949a23ff1542e1faeee0800c99bb7ee0",
   "args": [
     "wrong"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1278,
-  "stdout_sha256": "d8102a6ef2f42504347cd6e141dff53dc80912886e78ebedfe0ad009dfc6fe08",
-  "stdout": "it loses its CPU, and the kernel looks at the record\n  the sequence goes on where no signature is\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on behind the last page, and a signature is there\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on at an odd address, behind a signature\n    SIGSEGV has no handler. The end 256\n    it has one 256\n    it has one, and is blocked 256\n  the sequence is nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it is in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  the record has gone\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  one may only read the record\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\na signal with a handler comes, and SIGSEGV has none\n  the end 11\n  the handler has run so often 0\n",
+  "stdout_bytes": 1347,
+  "stdout_sha256": "74635dd893a975ff3f394880a79d56ee2346557400af81c0bb367b4eb3502950",
+  "stdout": "the end of a program that gives up a record, and may only read it 11\nit loses its CPU, and the kernel looks at the record\n  the sequence goes on where no signature is\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on behind the last page, and a signature is there\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on at an odd address, behind a signature\n    SIGSEGV has no handler. The end 256\n    it has one 256\n    it has one, and is blocked 256\n  the sequence is nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it is in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  the record has gone\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  one may only read the record\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\na signal with a handler comes, and SIGSEGV has none\n  the end 11\n  the handler has run so often 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2fededacadd6fe59fa46c0e140e1eefc99a27aa537362dae66dc7b71ea3f27ad",
+    "by_sha256": "7017c26ff64afa4b31e7059f057fd688343ef6b908f6ddb90918b30b477d5986",
     "noticed": [
       1,
       9,

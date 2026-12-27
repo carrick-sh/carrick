@@ -1,6 +1,6 @@
 //! Two threads of one process that meet at the worst moment. Each of these situations went wrong in the old carrick (#5204). Here a test
 //! holds a thread at that moment, so it happens each time.
-use super::threads::{FIFTH, FOURTH, GETTID, NUMBER, TGKILL, THIRD};
+use super::threads::{FIFTH, FOURTH, GETTID, NUMBER, TGKILL, THIRD, WAIT, futex};
 use super::*;
 
 impl OneByOne {
@@ -285,4 +285,220 @@ fn a_read_of_the_input_goes_on_beside_a_signal() {
             stop(host)
         },
     )
+}
+
+/// Row 31 of `SLICE4.md` section 5 (S8): one thread sleeps in `read(3, ...)` on pipe A, another
+/// closes fd 3, a third opens pipe B and reuses fd 3, then writes to B and finally to A. Writing to
+/// B must not wake the reader, and the reader must finish on A with A's byte while B keeps its own.
+#[test]
+fn a_call_keeps_its_file_after_close_and_reuse() {
+    const PAIR: u64 = OWN + 0x100;
+    const MSG_A: u64 = OWN + 0x120;
+    const MSG_B: u64 = OWN + 0x130;
+    const GOT_A: u64 = OWN + 0x140;
+    const GOT_B: u64 = OWN + 0x150;
+    const BYTE_A: u64 = 0x11;
+    const BYTE_B: u64 = 0x22;
+    let mut all = Family::new();
+
+    // Thread 2 (reader): blocks on pipe A (fd 3), then checks it received BYTE_A.
+    let reader = all.here();
+    all.moves(READ, [OUT_OF, 1], GOT_A, bytes(1));
+    all.comes_to(THIRD);
+    all.finds_at(GOT_A, BYTE_A);
+    all.leaves();
+
+    // Thread 3 (opener): waits until fd 3 is closed, opens pipe B reusing fd 3 (and getting fd 5),
+    // writes BYTE_B to pipe B, pauses at FOURTH, then reads BYTE_B back from fd 3.
+    let opener = all.here();
+    all.comes_to(SECOND);
+    all.pipes(PAIR, 0, [OUT_OF, 5]);
+    all.moves(WRITE, [5, 1], MSG_B, bytes(1));
+    all.comes_to(FOURTH);
+    all.moves(READ, [OUT_OF, 1], GOT_B, bytes(1));
+    all.finds_at(GOT_B, BYTE_B);
+    all.leaves();
+
+    // Thread 1 (closer): creates pipe A, spawns reader and opener, closes fd 3, waits at FIFTH,
+    // writes BYTE_A to pipe A (fd 4), and exits once both siblings finish.
+    let begins = all.here();
+    all.0.push(Step::Store(MSG_A, BYTE_A));
+    all.0.push(Step::Store(MSG_B, BYTE_B));
+    all.pipes(PAIR, 0, [OUT_OF, INTO]);
+    all.adds(reader, 2, NUMBER);
+    all.adds(opener, 3, NUMBER + 8);
+    all.comes_to(FIRST);
+    all.asks([CLOSE, OUT_OF.into(), 0], ().into());
+    all.comes_to(FIFTH);
+    all.moves(WRITE, [INTO, 1], MSG_A, bytes(1));
+    all.0.push(Step::Call(futex(NUMBER, WAIT, 2)));
+    all.finds_at(NUMBER.into(), 0);
+    all.0.push(Step::Call(futex(NUMBER + 8, WAIT, 3)));
+    all.finds_at((NUMBER + 8).into(), 0);
+    all.ends();
+
+    alone(
+        "meetings::a_call_keeps_its_file_after_close_and_reuse",
+        || {
+            let mut one = OneByOne::on(linux_with(3));
+            one.host.stop_the_clock();
+            [FIRST, SECOND, THIRD, FOURTH, FIFTH]
+                .into_iter()
+                .for_each(|at| one.host.hold(at));
+            one.begins(&all, begins);
+            // Reader is sleeping in read(3, ...) on pipe A; thread 1 is at FIRST; opener is at SECOND.
+            assert_eq!(one.held(), [FIRST, SECOND]);
+            // Thread 1 closes fd 3 and stops at FIFTH before writing to A.
+            one.lets_go(FIRST);
+            assert_eq!(one.held(), [SECOND, FIFTH]);
+            // Opener creates pipe B (reusing fd 3), writes BYTE_B to B, and stops at FOURTH.
+            // Reader must still be sleeping on A (not at THIRD).
+            one.lets_go(SECOND);
+            assert_eq!(
+                one.held(),
+                [FOURTH, FIFTH],
+                "writing to the reused fd woke the old read"
+            );
+            // Thread 1 writes BYTE_A to A; reader must wake with BYTE_A and reach THIRD.
+            one.lets_go(FIFTH);
+            assert_eq!(
+                one.held(),
+                [THIRD, FOURTH],
+                "reader did not finish on pipe A"
+            );
+            // Verify GOT_A == BYTE_A (and fails if ReadLooksUpFdAgain read B).
+            one.lets_go(THIRD);
+            assert_eq!(
+                one.held(),
+                [FOURTH],
+                "reader did not reach exit after reading A"
+            );
+            one.lets_go(FOURTH);
+            one.ends_well("the read got a byte from the new pipe");
+            stop(one.host)
+        },
+    )
+}
+
+/// Row 32 of `SLICE4.md` section 5 (N5): a writer holds the pipe's turn while copying from an
+/// untouched page and waits for a sibling's fork (`layout.is_forking`), while the fork never wants
+/// the pipe's turn and a reader waits on the pipe's turn too. The reader uses a pre-written
+/// `MAP_SHARED` page so only the pipe's turn (not the fork) can hold it up. Once the fork goes on,
+/// the writer fills the pipe to 16 pages, sleeps for the reader, and all 17 pages arrive in order
+/// with their expected values.
+#[test]
+fn a_write_to_a_full_pipe_beside_a_fork() {
+    const FRESH: u32 = 0x3100_0000;
+    const FILL: u32 = 0x3110_0000;
+    const OUT: u32 = 0x3120_0000;
+    const FIFTEEN_PAGES: usize = 15 * PAGE;
+    const TWO_PAGES: usize = 2 * PAGE;
+    let mut all = Family::new();
+
+    // Thread 2 (reader): waits at SECOND, then reads the first page (reaching FOURTH) and the
+    // remaining 16 pages, verifying each read's length and leading word (0x100..=0x10e for FILL,
+    // 0 for the two untouched FRESH pages).
+    let reader = all.here();
+    all.comes_to(SECOND);
+    all.moves(READ, [OUT_OF, PAGE as u32], OUT.into(), bytes(PAGE));
+    all.finds_at(OUT.into(), 0x100);
+    all.comes_to(FOURTH);
+    for i in 1..17u64 {
+        let want = if i < 15 { 0x100 + i } else { 0 };
+        all.moves(READ, [OUT_OF, PAGE as u32], OUT.into(), bytes(PAGE));
+        all.finds_at(OUT.into(), want);
+    }
+    all.leaves();
+
+    // Thread 3 (forker): waits at FIRST, then forks (paused at Host::IN_FORK).
+    let child = all.here();
+    all.ends();
+    let forker = all.here();
+    all.comes_to(FIRST);
+    all.forks(child, 4);
+    all.waits(4, 4);
+    all.leaves();
+
+    // Thread 1 (writer): maps a pre-written MAP_SHARED buffer for the reader, maps untouched FRESH
+    // and FILL with a distinct word on each of FILL's 15 pages, fills the pipe to 15 pages, spawns
+    // reader and forker, waits at THIRD, then writes 2 untouched pages from FRESH (taking pipe.turn
+    // and blocking on layout.is_forking).
+    let begins = all.here();
+    all.pipes(OWN, 0, [OUT_OF, INTO]);
+    let shared_page = UserVa::new(OUT.into()).expect("a user address").into();
+    all.asks(
+        [
+            MMAP,
+            with_a_third(OUT, 3),
+            with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS),
+        ],
+        shared_page,
+    );
+    all.0.push(Step::Store(OUT.into(), 0));
+    all.maps([FRESH, TWO_PAGES as u32], 3, 0, true);
+    all.maps([FILL, FIFTEEN_PAGES as u32], 3, 0, true);
+    for i in 0..15u64 {
+        all.0
+            .push(Step::Store(u64::from(FILL) + i * PAGE as u64, 0x100 + i));
+    }
+    all.moves(
+        WRITE,
+        [INTO, FIFTEEN_PAGES as u32],
+        FILL.into(),
+        bytes(FIFTEEN_PAGES),
+    );
+    all.adds(reader, 2, NUMBER);
+    all.adds(forker, 3, NUMBER + 8);
+    all.comes_to(THIRD);
+    all.moves(
+        WRITE,
+        [INTO, TWO_PAGES as u32],
+        FRESH.into(),
+        bytes(TWO_PAGES),
+    );
+    all.0.push(Step::Call(futex(NUMBER, WAIT, 2)));
+    all.finds_at(NUMBER.into(), 0);
+    all.0.push(Step::Call(futex(NUMBER + 8, WAIT, 3)));
+    all.finds_at((NUMBER + 8).into(), 0);
+    all.ends();
+
+    alone("meetings::a_write_to_a_full_pipe_beside_a_fork", || {
+        let mut one = OneByOne::on(linux_with(3));
+        one.host.stop_the_clock();
+        [FIRST, SECOND, THIRD, FOURTH]
+            .into_iter()
+            .for_each(|at| one.host.hold(at));
+        one.begins(&all, begins);
+        assert_eq!(one.held(), [FIRST, SECOND, THIRD]);
+        // Pause the sibling's fork at Host::IN_FORK (layout.is_forking = true).
+        one.host.hold(Host::IN_FORK);
+        one.lets_go(FIRST);
+        assert_eq!(one.held(), [SECOND, THIRD, Host::IN_FORK]);
+        // Let the writer start writing from untouched FRESH: it takes pipe.turn and waits on
+        // layout.is_forking.
+        one.lets_go(THIRD);
+        assert_eq!(
+            one.held(),
+            [SECOND, Host::IN_FORK],
+            "writer did not stay behind the fork"
+        );
+        // Let the reader enter read(3, ...) into its pre-written MAP_SHARED page: only pipe.turn
+        // can hold it up while the writer waits on the fork.
+        one.lets_go(SECOND);
+        assert_eq!(
+            one.held(),
+            [Host::IN_FORK],
+            "a writer or reader went past a fork in progress"
+        );
+        // Release the fork: it never wants pipe.turn, so fork, writer, and reader all finish.
+        one.lets_go(Host::IN_FORK);
+        assert_eq!(
+            one.held(),
+            [FOURTH],
+            "the fork waited for the pipe's turn, so nobody reached FOURTH"
+        );
+        one.lets_go(FOURTH);
+        one.ends_well("how the process ended beside a fork");
+        stop(one.host)
+    })
 }
