@@ -189,7 +189,7 @@ impl<S: Sys> Its<S> {
     }
     pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
-        self.member.commit(at, ready, child)
+        self.member.commit(at, ready, child, Nth::FIRST)
     }
     /// Both at once, for whoever is alone.
     pub fn forks(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Pid {
@@ -229,7 +229,15 @@ impl<S: Sys> Its<S> {
 }
 /// The same for another process of the family. The thread that asks does it for that one.
 pub fn waits_as<S: Sys>(who: &Member<S>, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
-    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how });
+    let got = who.waits(
+        &mut cx.at,
+        &cx.me,
+        Wants {
+            whom,
+            how,
+            by: Nth::FIRST,
+        },
+    );
     got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
 }
 /// Kills everybody in the family that `member` is in, in one hold.

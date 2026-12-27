@@ -65,7 +65,15 @@ fn waits<const ONE: bool>(
     how: WaitOptions,
 ) -> Result<Got, Ended> {
     let whom = Whom::One(CHILD);
-    its.member().waits(&mut cx.at, &cx.me, Wants { whom, how })
+    its.member().waits(
+        &mut cx.at,
+        &cx.me,
+        Wants {
+            whom,
+            how,
+            by: Nth::FIRST,
+        },
+    )
 }
 /// Process 1 holds SIGCHLD back and sleeps as `rt_sigsuspend` does, which lets it through. Its child ends before that, in the middle of it, or
 /// once it sleeps. Each time the handler runs, and the child is there for whoever asks behind it.
