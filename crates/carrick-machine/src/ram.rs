@@ -241,6 +241,19 @@ fn map_file(file: &File, len: usize) -> io::Result<NonNull<u8>> {
     } else {
         libc::PROT_READ
     };
+    // Scratch, an experiment: a copy in memory that the host backs with large pages.
+    if std::env::var_os("ZZ_COPY").is_some() {
+        use std::os::unix::fs::FileExt;
+        let anonymous = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let all = map(len + (2 << 20), libc::PROT_READ | libc::PROT_WRITE, anonymous, -1)?;
+        // SAFETY: inside the mapping just made, which stays for ever and which nobody else knows.
+        let at = unsafe { all.add(all.as_ptr().align_offset(2 << 20)) };
+        // SAFETY: as above.
+        unsafe { libc::madvise(at.as_ptr().cast(), len, 14) };
+        // SAFETY: as above.
+        file.read_exact_at(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), len) }, 0)?;
+        return Ok(at);
+    }
     map(len, protection, libc::MAP_PRIVATE, file.as_raw_fd())
 }
 #[cfg(not(miri))]
