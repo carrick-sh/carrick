@@ -9,7 +9,7 @@ use super::{
     signal::To,
 };
 use crate::*;
-use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
+use carrick_linux_abi::{ExitCode, Pid, Signal, Status, Tid, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
@@ -66,13 +66,14 @@ pub struct Kin<S: Sys> {
 }
 struct Nothing;
 impl State for Nothing {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "what never comes";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         false
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 impl Law for Nothing {
     /// Nobody waits for it.
@@ -83,10 +84,21 @@ pub struct Its<S: Sys> {
     kin: &'static Kin<S>,
     member: Ref<Member<S>>,
     program: Program<S>,
+    of: Of,
+}
+/// Whose roles these are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// Of a process and its first thread.
+    AProcess,
+    /// Of one more thread, which may go long before its process.
+    ASibling,
 }
 impl<S: Sys> Pooled for Its<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        Member::never_ran(&self.member, at)
+        if self.of == Of::AProcess {
+            Member::never_ran(&self.member, at)
+        }
     }
 }
 
@@ -126,9 +138,12 @@ impl<S: Sys> Its<S> {
     }
     /// As `fork` asks.
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let child = self
-            .member
-            .expects(&mut cx.at, Some(Signal::SIGCHLD), Memory::Copied);
+        let child = self.member.expects(
+            &mut cx.at,
+            Tid::first_of(self.member.pid()),
+            Some(Signal::SIGCHLD),
+            Memory::Copied,
+        );
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx
@@ -139,9 +154,12 @@ impl<S: Sys> Its<S> {
     }
     /// As `vfork` asks.
     pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let child = self
-            .member
-            .expects(&mut cx.at, Some(Signal::SIGCHLD), Memory::Lent);
+        let child = self.member.expects(
+            &mut cx.at,
+            Tid::first_of(self.member.pid()),
+            Some(Signal::SIGCHLD),
+            Memory::Lent,
+        );
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx.lend(roles.expect("there is memory"), |_| ()).ok();
@@ -159,7 +177,7 @@ impl<S: Sys> Its<S> {
     }
     /// Another thread with all that its commit needs.
     pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
-        let roles = self.kin.roles(&mut cx.at, self.member.clone(), program);
+        let roles = (self.kin).roles_of(&mut cx.at, self.member.clone(), program, Of::ASibling);
         let role = roles.expect("there is memory").thread;
         let ready = cx.sibling(role, |_, _| ());
         ready.expect("there is memory")
@@ -196,18 +214,17 @@ pub fn waits_as<S: Sys>(who: &Member<S>, cx: &mut Cx<'_, S>, whom: Whom, how: Wa
 /// Kills everybody in the family that `member` is in, in one hold.
 pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
     member.means(at, Whom::OwnGroup, |at, _, found| {
-        if let Found::Lives { runs, .. } = found {
-            runs.expect("it has a thread").process.end(at, Kill::Asked)
+        if let Found::Lives { process, .. } = found {
+            process.expect("it has a thread").end(at, Kill::Asked)
         }
     });
 }
 /// As `kill` sends SIGQUIT to everybody in the group that `member` is in, in one hold. Each takes it itself.
 pub fn quit_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
     member.means(at, Whom::OwnGroup, |at, _, found| {
-        if let Found::Lives { member, runs } = found {
-            let its = runs.expect("it has a thread");
-            let its = (&*its.process, &*its.thread);
-            let sent = (member.signals).gets(at, its, Signal::SIGQUIT, To::Many);
+        if let Found::Lives { member, process } = found {
+            let process = process.expect("it has a thread");
+            let sent = (member.signals).gets(at, process, Signal::SIGQUIT, To::Many);
             assert!(sent.is_ok(), "SIGQUIT stops nobody")
         }
     });
@@ -225,12 +242,14 @@ pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {
 /// Where the one with this number runs, which lives.
 pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
     let mut its = None;
-    member.means(&mut top(), Whom::One(pid), |_, _, found| {
-        if let Found::Lives { runs, .. } = found {
-            its = runs.map(|Forked { process, thread }| Forked {
+    member.means(&mut top(), Whom::One(pid), |at, _, found| {
+        if let Found::Lives { member, process } = found
+            && let (Some(process), Some(thread)) = (process, member.signals.first_thread(at))
+        {
+            its = Some(Forked {
                 process: process.clone(),
-                thread: thread.clone(),
-            })
+                thread,
+            });
         }
     });
     its.expect("it lives, and has a thread")
@@ -242,10 +261,20 @@ impl<S: Sys> Kin<S> {
         member: Ref<Member<S>>,
         program: Program<S>,
     ) -> Result<Roles<S>, NoMemory> {
+        self.roles_of(at, member, program, Of::AProcess)
+    }
+    fn roles_of(
+        &'static self,
+        at: &mut At<'_, Top>,
+        member: Ref<Member<S>>,
+        program: Program<S>,
+        of: Of,
+    ) -> Result<Roles<S>, NoMemory> {
         let its = Its {
             kin: self,
             member,
             program,
+            of,
         };
         let its = Ref::new(at, &self.roles, its)?;
         Ok(Roles {
@@ -289,7 +318,9 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     /// As `look` in `signal.rs`.
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
         let process = cx.process();
-        self.member.signals.takes(&mut cx.at, process);
+        self.member
+            .signals
+            .takes(&mut cx.at, Tid::first_of(self.member.pid()), process);
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }

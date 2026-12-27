@@ -21,8 +21,9 @@ carrick_wire::mistakes! {
         "carrick-ladder every_wait_may_take_a_while"
             says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
-    TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"
-        says "I3: the result doesn't match the winner"];
+    TimeoutAlwaysWins => [
+        "carrick-sync model::threads::many::timeout" says "I3: the result doesn't match the winner",
+        "carrick-kernel model::futexes::one::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
     RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
         says "I9: a waiter that had timed out was moved"];
     /// The look at the alerts and the arming are two steps.
@@ -139,8 +140,11 @@ carrick_wire::mistakes! {
     PromptTakesKill => ["carrick-sync model::threads::many::prompt"
         says "I8: a prompt wait ended without its result"];
     /// After a requeue, unlinked under the old gate's lock.
-    StaleHome => ["carrick-sync model::threads::many::requeue_deadline"
-        says "Causality violation: Concurrent write accesses"];
+    StaleHome => [
+        "carrick-sync model::threads::many::requeue_deadline"
+            says "Causality violation: Concurrent write accesses",
+        "carrick-kernel model::futexes::many::a_time_ends_beside_a_move"
+            says "I6: a waiter left a queue that it wasn't in"];
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
@@ -183,7 +187,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::a_wake_that_is_over"
             says "I2: somebody waits for what is there"];
     /// A wake has found all that it wanted, and still looks at everybody else.
-    OverIsNeverAsked => ["carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1"];
+    OverIsNeverAsked => [
+        "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
+        "carrick-sync gate::looks::a_new_sleeper_walks_past_nobody" says "idle hold walks past nobody"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
@@ -247,6 +253,54 @@ carrick_wire::mistakes! {
     /// `RwMutex::read_or_write` forgets to release and wake waiters after an in-place upgrade.
     UpgradeForgetsToWake => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_writer"
         says "a thread sleeps for ever"];
+    /// Fast-path read release ignores `PARKED` and fails to wake queued waiters.
+    ReadReleaseIgnoresParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Fast-path write release stores 0 instead of CAS, losing `PARKED`.
+    FastWriteReleaseClearsParked => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
+        says "Causality violation"];
+    /// Slow path checks readiness before setting `PARKED`, opening a lost-wakeup race.
+    SlowPathChecksBeforeSettingParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Fast-path read ignores `PARKED`, letting a reader enter while a writer is queued/entering.
+    FastReadIgnoresParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "Causality violation"];
+    /// Slow-path grant loads and stores `RwWord` instead of an atomic RMW, losing a concurrent fast reader leave.
+    GrantLoadsAndStores => ["carrick-sync model::locks::many::rw_mutex_readers_granted_beside_fast_leave"
+        says "the word at the end"];
+    /// Slow-path `ready` and `take` use `Relaxed` instead of `Acquire`/`AcqRel` on `RwWord`.
+    ReadyReadsRelaxed => ["carrick-sync model::locks::many::rw_mutex_try_write_beside_reader"
+        says "Causality violation"];
+    /// Fast-path read release uses `Relaxed` instead of `Release`.
+    ReadReleaseRelaxed => ["carrick-sync model::locks::many::rw_mutex"
+        says "Causality violation"];
+    /// Non-sole upgrade gives up its read without settling waiters.
+    UpgradeGivesUpBlind => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_reader_and_writer"
+        says "I2: somebody waits for what is there"];
+    /// Slow-path `leave_hold` clears `PARKED` while waiters remain in the queue.
+    ParkedClearedWithWaiters => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Slow-path `leave_hold` never clears `PARKED` when the queue becomes empty.
+    ParkedNeverCleared => ["carrick-sync model::locks::many::rw_mutex"
+        says "the word at the end"];
+    /// Gate hold looks and takes without setting `PARKED` first.
+    HoldLooksWithoutParked => ["carrick-sync model::locks::many::rw_mutex_try_write_beside_reader"
+        says "Causality violation"];
+    /// Upgrade checks sole-reader status without `PARKED` set.
+    UpgradeLooksWithoutParked => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_reader"
+        says "Causality violation"];
+    /// `PARKED` is cleared before the last queued waiter is granted.
+    ParkedClearedBeforeLastGrant => ["carrick-sync model::locks::many::rw_mutex_late_beside_fast_writer"
+        says "Causality violation"];
+    /// A `Goes::Late` waiter queues without keeping `PARKED` set.
+    LateForgetsParked => ["carrick-sync model::locks::many::rw_mutex_late_beside_fast_writer"
+        says "fast writer overtook late reader"];
+    /// Writer's slow release clears `WRITER` without calling `settle`.
+    WriterSlowReleaseForgetsSettle => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
+        says "I2: somebody waits for what is there"];
+    /// `RwMutex` fast paths skip `Platform::fast_path_check` for the debug idle `Checker`.
+    FastPathSkipsChecker => ["carrick-sync model::locks::many::rw_mutex_fast_path_checks_checker"
+        says "fast path did not call fast_path_check"];
     /// Whoever waits for a sleeping lock can't be killed there.
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"

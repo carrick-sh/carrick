@@ -943,13 +943,14 @@ impl<S: Sys> Default for Sleeper<S> {
 }
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "what never comes";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         false
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 impl<S: Sys> Loads<S> for Sleeper<S>
 where

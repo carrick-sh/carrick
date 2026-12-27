@@ -1,8 +1,9 @@
 //! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that. And
 //! `scripts/checks.sh` keeps one of them short, in parts.
 #![cfg(unix)]
-use carrick_ladder::part::{checks_not_started, not_in_one};
+use carrick_ladder::part::{checks_not_started, nobody_compiles, not_in_one};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -213,28 +214,43 @@ fn a_job_that_didnt_end_well_is_an_error() {
     assert!(!good && said.contains(unknown), "{said}")
 }
 
-/// What `scripts/checks.sh` says in this folder, a word on each line. Here `cargo` runs nothing, and says what it was asked for.
-fn asked_in(folder: &Path, part: &str) -> Option<Vec<String>> {
+/// `scripts/checks.sh` in this folder. Here `cargo` runs nothing, and says what it was asked for.
+fn checks(folder: &Path, part: &str) -> Command {
     let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
     let path = env::var("PATH").expect("where programs are");
     let mut sh = Command::new("sh");
     sh.arg(folder.join("scripts/checks.sh")).arg(part);
     sh.env("PATH", format!("{}:{path}", stand_in.display()));
-    let out = sh.output().expect("sh");
-    let asked = String::from_utf8(out.stdout).expect("text");
-    let asked = asked.lines().map(str::to_owned).collect();
-    out.status.success().then_some(asked)
+    sh.env_remove("RUSTC_BOOTSTRAP");
+    sh
 }
-/// What each part of the script asks for. The script itself says which there are, and so CI starts them.
-fn all_parts(folder: &Path) -> Vec<(String, Vec<String>)> {
-    let names = asked_in(folder, "parts").expect("the names of the parts");
-    let [names] = &names[..] else {
-        panic!("CI wants one line: {names:?}")
-    };
-    let names: Vec<String> = serde_json::from_str(names).expect("a list for CI");
-    let parts = names.into_iter().map(|name| {
-        let asked = asked_in(folder, &name).unwrap_or_else(|| panic!("{name} fails"));
-        (name, asked)
+/// Each call of cargo with its words, and whether the script was content. The first word is the variable that the documentation needs.
+fn calls(mut script: Command) -> (Vec<Vec<String>>, bool) {
+    let out = script.output().expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    for line in said.lines() {
+        match calls.last_mut() {
+            _ if line == "cargo" => calls.push(Vec::new()),
+            Some(call) => call.push(line.to_owned()),
+            None => panic!("cargo comes first: {said}"),
+        }
+    }
+    (calls, out.status.success())
+}
+/// The names of the parts. The script itself says which there are, and so CI starts them.
+fn names(folder: &Path) -> Vec<String> {
+    let out = checks(folder, "parts").output().expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert_eq!(said.lines().count(), 1, "CI wants one line: {said}");
+    serde_json::from_str(&said).expect("a list for CI")
+}
+/// What each part asks cargo for, in one call or two.
+fn all_parts(folder: &Path) -> Vec<Vec<String>> {
+    let parts = names(folder).into_iter().map(|name| {
+        let (calls, good) = calls(checks(folder, &name));
+        assert!(good && !calls.is_empty(), "{name} fails");
+        calls.concat()
     });
     parts.collect()
 }
@@ -243,28 +259,112 @@ fn behind(asked: &[String], flag: &str) -> Vec<String> {
     let pairs = asked.windows(2).filter(|pair| pair[0] == flag);
     pairs.map(|pair| pair[1].clone()).collect()
 }
-/// The files of the ladder's tests in this folder, as cargo calls them.
-fn files_of_tests(folder: &Path) -> Vec<String> {
-    let files = fs::read_dir(folder.join("crates/carrick-ladder/tests")).expect("the tests");
-    let files = files.map(|file| file.expect("a file").path());
-    let files = files.filter(|file| file.extension().is_some_and(|is| is == "rs"));
-    let name = |file: PathBuf| file.file_stem().expect("a name").to_string_lossy().into();
-    files.map(name).collect()
+/// What cargo knows of our packages.
+fn packages() -> Vec<serde_json::Value> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cargo = Command::new(cargo);
+    cargo.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    let out = cargo.current_dir(root()).output().expect("cargo");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "cargo metadata fails: {why}");
+    let mut all: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    serde_json::from_value(all["packages"].take()).expect("packages")
+}
+/// A package's programs. Each is a library, a build script, or a file of tests.
+fn programs_of(package: &serde_json::Value) -> &Vec<serde_json::Value> {
+    package["targets"].as_array().expect("its programs")
+}
+fn is_of_tests(program: &serde_json::Value) -> bool {
+    let kinds = program["kind"].as_array().expect("its kinds");
+    kinds.iter().any(|kind| kind == "test")
+}
+/// The ladder's test programs. Only cargo knows them all: they are in `NAME.rs`, in `NAME/main.rs`, or wherever the manifest says.
+fn programs_of_tests() -> Vec<String> {
+    let all = packages();
+    let ladder = all.iter().find(|it| it["name"] == "carrick-ladder");
+    let tests = programs_of(ladder.expect("the ladder")).iter();
+    let names = tests.filter(|it| is_of_tests(it));
+    let names = names.map(|it| it["name"].as_str().expect("a name").to_owned());
+    names.collect()
+}
+/// All files below here with such a name, and what is in them. Their names begin at the root, with `/` between two folders.
+fn files_that_end(with: &str) -> BTreeMap<String, String> {
+    let mut all = BTreeMap::new();
+    let mut folders = vec![root()];
+    while let Some(folder) = folders.pop() {
+        for it in fs::read_dir(&folder).expect("our folder") {
+            let path = it.expect("a file").path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            // Git's own, and what cargo builds: that is no source.
+            let is_ours = name.is_some_and(|name| !name.starts_with('.') && name != "target");
+            if path.is_dir() && !path.is_symlink() {
+                if is_ours {
+                    folders.push(path)
+                }
+            } else if name.is_some_and(|name| name.ends_with(with)) {
+                let text = fs::read_to_string(&path).expect("text");
+                all.insert(from_the_root(&path), text);
+            }
+        }
+    }
+    all
+}
+fn from_the_root(path: &Path) -> String {
+    let root = root().canonicalize().expect("our root");
+    let path = path.canonicalize().expect("a file of ours");
+    let path = path.strip_prefix(root).expect("a file of ours");
+    path.to_str().expect("UTF-8").to_owned()
+}
+/// `cargo test` runs what cargo knows, and says nothing about the rest. So a file can look like tests, and nobody ever runs them.
+///
+/// No mistake: `a_file_of_tests_that_nobody_compiles_is_noticed` has it, with files of its own.
+#[test]
+fn no_file_of_tests_is_lost() {
+    let all = packages();
+    let place = |it: &serde_json::Value, key: &str| {
+        from_the_root(Path::new(it[key].as_str().expect("a path")))
+    };
+    let programs = all.iter().flat_map(programs_of);
+    let programs: Vec<_> = programs.map(|it| place(it, "src_path")).collect();
+    let lost = nobody_compiles(&files_that_end(".rs"), &programs);
+    // `bare.rs` and `habits.rs` read these two themselves, because they are full of what our own files mustn't have.
+    let read = ["bare", "habits"].map(|by| format!("crates/carrick-ladder/tests/{by}/examples.rs"));
+    assert_eq!(
+        lost, read,
+        "nobody compiles these, and that's right only for two"
+    );
+
+    // Cargo leaves these out, and only somebody who reads the manifest knows it.
+    let tests = all.iter().flat_map(programs_of);
+    let tests = tests.filter(|it| is_of_tests(it));
+    let left_out = tests.filter(|it| it["test"] == false || !it["required-features"].is_null());
+    let left_out: Vec<_> = left_out.map(|it| place(it, "src_path")).collect();
+    assert_eq!(left_out, [""; 0], "cargo runs these only if asked");
+
+    // The programs that a guest runs are built by themselves, and the ladder runs them.
+    let guests = "crates/carrick-ladder/programs/std/Cargo.toml";
+    let known: Vec<_> = all.iter().map(|it| place(it, "manifest_path")).collect();
+    let manifests = files_that_end("Cargo.toml").into_keys();
+    let nobodys = manifests.filter(|it| !known.contains(it) && it != "Cargo.toml" && it != guests);
+    assert_eq!(
+        Vec::from_iter(nobodys),
+        [""; 0],
+        "crates outside of the workspace"
+    );
 }
 /// CI runs the job `checks` on several machines. Each file of the ladder's tests has to be in exactly one of its parts, and so has each
 /// crate, and each kind of test that isn't in a file of its own.
 #[test]
 fn every_test_is_in_one_part() {
-    assert!(asked_in(&root(), "all").is_none(), "it has no such part");
-    let parts = all_parts(&root());
-    let is_ladders = |asked: &[String]| behind(asked, "-p") == ["carrick-ladder"];
-    let (ladder, crates): (Vec<_>, Vec<_>) = parts
-        .into_iter()
-        .map(|(_, asked)| asked)
-        .partition(|asked| is_ladders(asked));
+    let (_, good) = calls(checks(&root(), "all"));
+    assert!(!good, "it has no such part");
+    let is_ladders = |asked: &Vec<String>| behind(asked, "-p") == ["carrick-ladder"];
+    let (ladder, crates): (Vec<_>, Vec<_>) = all_parts(&root()).into_iter().partition(is_ladders);
 
     let files: Vec<_> = ladder.iter().map(|asked| behind(asked, "--test")).collect();
-    assert_eq!(not_in_one(&files_of_tests(&root()), &files), [""; 0]);
+    let ours = programs_of_tests();
+    assert!(!ours.is_empty(), "cargo knows none");
+    assert_eq!(not_in_one(&ours, &files), [""; 0]);
     // What `--all-targets` has beside the files.
     let kinds = ["--lib", "--bins", "--examples", "--benches"].map(str::to_owned);
     assert_eq!(not_in_one(&kinds, &ladder), [""; 0]);
@@ -301,23 +401,73 @@ fn every_test_is_in_one_part() {
     assert_eq!(not_in_one(&made_up, &parts), wrong);
 }
 
+/// A folder with our script, and with files of tests that have these names.
+fn with_files(folder: &str, files: &[String]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("our own directory");
+    }
+    let tests = folder.join("crates/carrick-ladder/tests");
+    for file in files {
+        let file = tests.join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("our own directory");
+        fs::write(file, "").expect("our own directory");
+    }
+    fs::create_dir_all(folder.join("scripts")).expect("our own directory");
+    let script = "scripts/checks.sh";
+    fs::copy(root().join(script), folder.join(script)).expect("the script");
+    folder
+}
 /// Whoever writes a new file of tests need not know that there are parts.
 ///
 /// No mistake: the parts are in the script, and nothing can be planted there.
 #[test]
 fn a_new_file_of_tests_is_in_a_part_by_itself() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("limits-new-file");
-    let tests = folder.join("crates/carrick-ladder/tests");
-    fs::create_dir_all(&tests).expect("our own directory");
-    fs::create_dir_all(folder.join("scripts")).expect("our own directory");
-    let script = "scripts/checks.sh";
-    fs::copy(root().join(script), folder.join(script)).expect("the script");
-    for name in ["native", "nobody_has_heard_of_it"] {
-        fs::write(tests.join(name).with_extension("rs"), "").expect("our own directory");
+    let mut names = programs_of_tests();
+    let mut files: Vec<_> = names.iter().map(|name| format!("{name}.rs")).collect();
+    // The folder of a module has no `main.rs`, and is no file of tests.
+    files.extend(["new.rs", "in_a_folder/main.rs", "module/mod.rs"].map(str::to_owned));
+    names.extend(["new", "in_a_folder"].map(str::to_owned));
+    let parts = all_parts(&with_files("limits-new-file", &files));
+    let asked: Vec<_> = parts.iter().map(|asked| behind(asked, "--test")).collect();
+    assert_eq!(not_in_one(&names, &asked), [""; 0]);
+    assert_eq!(asked.concat().len(), names.len(), "and nothing else");
+}
+/// Somebody renames a file that the script names. If a part had only such names, cargo would run all of the ladder there.
+///
+/// No mistake: the parts are in the script, and nothing can be planted there.
+#[test]
+fn a_part_doesnt_name_a_file_that_is_gone() {
+    let names = programs_of_tests().into_iter();
+    let files: Vec<_> = names
+        .filter(|name| name != "native")
+        .map(|name| format!("{name}.rs"))
+        .collect();
+    let out = checks(&with_files("limits-gone-file", &files), "native").output();
+    let out = out.expect("sh");
+    let said = String::from_utf8(out.stderr).expect("text");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{said}");
+    assert!(said.contains("\"native\""), "{said}")
+}
+/// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.
+///
+/// No mistake: the script does it, and nothing can be planted there.
+#[test]
+fn a_part_goes_on_after_a_red_test() {
+    for name in names(&root()) {
+        let (well, good) = calls(checks(&root(), &name));
+        assert!(good, "{name} fails");
+        let mut red = checks(&root(), &name);
+        red.env("CARGO_IS_RED", "yes");
+        assert_eq!(calls(red), (well.clone(), false), "{name}, once it's red");
+        for call in &well {
+            let has = |word: &str| call.iter().any(|it| it == word);
+            assert!(has("--no-fail-fast"), "{name}: {call:?}");
+            if has("--doc") {
+                assert!(has("RUSTC_BOOTSTRAP=1"), "{name}: {call:?}")
+            }
+        }
     }
-    let parts = all_parts(&folder).into_iter();
-    let files: Vec<_> = parts.map(|(_, asked)| behind(&asked, "--test")).collect();
-    assert_eq!(not_in_one(&files_of_tests(&folder), &files), [""; 0]);
 }
 
 /// The script knows the parts, and the workflow only asks it.

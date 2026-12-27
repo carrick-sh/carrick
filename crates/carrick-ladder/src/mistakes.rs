@@ -347,6 +347,12 @@ carrick_wire::mistakes! {
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
+    /// The workflow starts the parts of the tests, but for one that another line takes away.
+    APartOfTheChecksIsLeftOut => ["carrick-ladder part::tests::a_workflow_that_leaves_a_part_out_is_noticed"
+        says "left out"];
+    /// A file looks like tests, and no program has it. Nobody says so.
+    AFileOfTestsIsLost => ["carrick-ladder part::tests::a_file_of_tests_that_nobody_compiles_is_noticed"
+        says "nobody compiles these"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.
@@ -491,6 +497,17 @@ carrick_wire::mistakes! {
     /// stand in line.
     ThreadsAreTimedAsProcesses => ["carrick-ladder programs::tests::whoever_touches_is_told_all"
         says "what they are told"];
+    /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
+    OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
+        says "what the threads are told"];
+    /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
+    ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
+        only_on "x86_64";
+    /// One thread runs through before the next has begun, and the lock seems to be fast. Nobody sees that it had no work.
+    NobodyHearsOfTheCalls => ["carrick-ladder times::tests::a_turn_says_what_was_taken" says "5000 calls"];
+    /// The tree that each thread keeps is forgotten, so what is right looks wrong.
+    TheKeptTreeIsForgotten => ["carrick-ladder trees_writes_what_its_record_says" says "not what trees asks for",
+        "carrick-ladder each_timed_program_runs" says "trees"];
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];
@@ -584,6 +601,8 @@ carrick_wire::mistakes! {
     /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
     ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
         says "nobody saw the new call"];
+    /// The file that slice 4 sorts has a line fewer than it says, and nobody compares it with anything.
+    ALineIsForgotten => ["carrick-ladder lines::tests::they_are_always_the_same" says "how many lines there are"];
     /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
     AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it went on"] only_on "x86_64";

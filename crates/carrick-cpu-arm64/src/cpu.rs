@@ -605,8 +605,14 @@ unsafe impl Arch for Arm64 {
         }
     }
     fn doorbell() {
+        // What lies in X0 by chance may be a call that never gets to our host.
+        let says = if wrong!(ABellSaysAnything) {
+            0xc18c_66cf
+        } else {
+            arm64::BELL_X0
+        };
         // SAFETY: leaves for the host, which comes back past the HVC.
-        unsafe { asm!("dsb ishst; hvc #{}", const arm64::HVC_BELL) }
+        unsafe { asm!("dsb ishst; hvc #{}", const arm64::HVC_BELL, inout("x0") says => _) }
     }
     fn halt(code: HaltCode) -> ! {
         loop {

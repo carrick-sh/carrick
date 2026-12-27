@@ -572,13 +572,14 @@ impl<S: Sys> Law for MidSlots<S> {
 }
 struct WakeFlag(bool);
 impl State for WakeFlag {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "mid gate";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         self.0
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 struct MidPersonality<S: Sys> {
     processes: Pool<MidProcess<S>>,
