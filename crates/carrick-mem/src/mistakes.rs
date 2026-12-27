@@ -841,6 +841,8 @@ carrick_wire::mistakes! {
             says "a frame stayed behind",
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit)",
     ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"

@@ -62,6 +62,12 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         why: IDLE,
         says: "one is too late each time",
     },
+    // That one waits for the other in such a kernel too: `sleepers_hear_that_one_wants_to_be_alone` runs there.
+    NeedsChecks {
+        test: "carrick-ladder one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone",
+        why: IDLE,
+        says: "stuck: the pot after 2 rounds",
+    },
     NeedsChecks {
         test: "carrick-ladder the_idle_check_asks_each_process",
         why: IDLE,
@@ -119,6 +125,11 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
     },
     NeedsChecks {
         test: "carrick-ladder nothing_is_left_after_two_thousand_children",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder nothing_is_left_after_two_thousand_threads",
         why: COUNTS,
         says: NOBODY_COUNTS,
     },
