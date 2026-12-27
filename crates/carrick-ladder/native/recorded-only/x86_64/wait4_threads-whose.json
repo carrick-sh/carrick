@@ -1,0 +1,44 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "b8a94e577f7cf0d40d219c13f8fd649d44784f5e5b3835bd733ee618fd1e5f2c",
+  "args": [
+    "whose"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2716,
+  "stdout_sha256": "7891126a622ce115dc4a4cb86b9177972beaf53cc2a090e7dfacef104d230ae1",
+  "stdout": "five threads, and who sees a child with __WNOTHREAD\n  the fourth thread's child\n    the first thread -10\n    the third -10\n    the fourth 0\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\n  and the fifth one's child\n    the first thread -10\n    the third -10\n    the fifth 0\n    the second, which asks -10\n  the first one has gone too, and this was its own\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  this it had from the fourth one\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  the fourth thread's child has left an orphan\n    the first thread 0\n    the third -10\n    the fourth -10\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\nin which order\n  children of the fourth thread, the first, the fourth, the third, the first\n  the first one waits for any of them\n    it gets number 2\n    it gets number 5\n    it gets number 4\n    it gets number 1\n    it gets number 3\n  the fourth one waits for any of them\n    it gets number 1\n    it gets number 3\n    it gets number 2\n    it gets number 5\n    it gets number 4\n  the fourth one goes, and the first one waits for its own\n    it gets number 2\n    it gets number 5\n    it gets number 1\n    it gets number 3\n    then -10\n  children of the fifth, the fourth, the third, the first, the second. The fourth waits\n    it gets number 2\n    it gets number 1\n    it gets number 4\n    it gets number 5\n    it gets number 3\n  children of the third and the first. The third goes. The first makes one more, and waits\n    it gets number 2\n    it gets number 1\n    it gets number 3\n  children of the fifth, the first and the second. The first two go, and the second waits\n    it gets number 3\n    it gets number 2\n    it gets number 1\n  the first one has gone. The child of the fourth thread leaves an orphan\n    the fourth -10\n    the second, which asks 0\nwho sleeps with __WNOTHREAD\n  the third one sleeps, and the first one takes its last child\n    have got it 1\n    heard that there is none 1\n  the third one sleeps, and another one's child ends\n    it has heard of that 0\n    it gets its own 1\n    the fifth one gets the other 1\n  the first one sleeps, and the fourth one goes, whose child has ended\n    it gets 1\n    and 2\n    and then -10\n  the first one sleeps, and the fifth one goes, whose child ends after that\n    it gets one of the two 1\n    and then the other 1\neach of the others has a child, and the second one, which has none, runs another program\n  the new program has with __WNOTHREAD 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "49c27beb3c08214cab96c27ea43c7b125a1478fc94eb2602fa9b80a2a3365797",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      59,
+      61,
+      157,
+      202,
+      228,
+      234,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}
