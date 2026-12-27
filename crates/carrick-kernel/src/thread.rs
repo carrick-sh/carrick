@@ -392,9 +392,12 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// beyond `version`. Caller must call [`withdraw_wall_wait`](Self::withdraw_wall_wait) before
     /// returning from the wait.
     pub fn enrol_wall_wait(&mut self, version: WallVersion) {
-        self.kernel()
-            .wall_waiters()
-            .enrol(&mut self.at, self.thread, |t: &Thread<S>| &t.wall_node, version);
+        self.kernel().wall_waiters().enrol(
+            &mut self.at,
+            self.thread,
+            |t: &Thread<S>| &t.wall_node,
+            version,
+        );
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).
