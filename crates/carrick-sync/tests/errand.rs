@@ -58,6 +58,12 @@ impl AtomU64 for Slow {
     fn clear_bits(&self, bits: u64, o: Ordering) {
         self.0.fetch_and(!bits, o);
     }
+    fn add(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_add(v, o)
+    }
+    fn sub(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_sub(v, o)
+    }
 }
 struct Lock(SpinLock<Os>);
 impl RawLock for Lock {
@@ -114,13 +120,14 @@ fn drain() {
 struct Wide;
 struct Tokens(u32);
 impl State for Tokens {
+    type Shared = ();
     type Want = ();
     type Got = Wide;
     const NAME: &'static str = "tokens";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0 > 0
     }
-    fn take(&mut self, _: &()) -> Wide {
+    fn take(&mut self, _: &(), _: &()) -> Wide {
         self.0 -= 1;
         Wide
     }

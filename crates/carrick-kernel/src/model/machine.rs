@@ -84,8 +84,8 @@ std::thread_local! {
     static PAGES_OF: RefCell<[Option<[Frame; KernelStack::PAGES]>; STACKS]> = const { RefCell::new([None; STACKS]) };
     /// Each new thread's stack, by its seat.
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
-    /// Threads that have started, the oldest first. Each is a count on a [`Thread`].
-    static STARTED: RefCell<VecDeque<NonNull<()>>> = const { RefCell::new(VecDeque::new()) };
+    /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
+    static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
@@ -283,19 +283,29 @@ pub fn wait_for<const ONE: bool>(step: u32) {
 
 /// All threads that have started, and those that they start, run here to their end.
 pub fn run_all<const ONE: bool>() {
-    while let Some(next) = STARTED.with_borrow_mut(VecDeque::pop_front) {
+    while let Some((_, next)) = STARTED.with_borrow_mut(VecDeque::pop_front) {
         run::<ONE>(next)
     }
 }
 /// Only the one that has started first.
 pub fn run_the_first<const ONE: bool>() {
     let first = STARTED.with_borrow_mut(VecDeque::pop_front);
-    run::<ONE>(first.expect("somebody has started"))
+    run::<ONE>(first.expect("somebody has started").1)
+}
+/// The one that this CPU has started last gets a CPU of its own. Unlike [`run_the_last`], that is right beside others that start threads.
+pub fn runs_beside<const ONE: bool>() {
+    let here = HERE.with(Cell::get);
+    let mine = STARTED.with_borrow_mut(|all| {
+        let place = all.iter().rposition(|(cpu, _)| *cpu == here)?;
+        all.remove(place)
+    });
+    let (_, mine) = mine.expect("this CPU has started one");
+    beside::<ONE>(move || run::<ONE>(mine))
 }
 /// Only the one that has started last.
 pub fn run_the_last<const ONE: bool>() {
     let last = STARTED.with_borrow_mut(VecDeque::pop_back);
-    run::<ONE>(last.expect("somebody has started"))
+    run::<ONE>(last.expect("somebody has started").1)
 }
 fn run<const ONE: bool>(thread: NonNull<()>) {
     // SAFETY: `may_run` left it there, with its count.
@@ -392,7 +402,8 @@ fn may_run<const ONE: bool>(thread: Ref<Thread<Loom<ONE>>>) {
     // SAFETY: nobody has it yet, and loom checks that.
     (thread.seat().saved).with_mut(|saved| unsafe { *saved = Some(current()) });
     let thread = thread.into_raw().cast();
-    STARTED.with_borrow_mut(|all| all.push_back(thread))
+    let here = HERE.with(Cell::get);
+    STARTED.with_borrow_mut(|all| all.push_back((here, thread)))
 }
 /// The order of the run queue is `sched.rs`'s own, and its tests have that.
 fn hurry<const ONE: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}

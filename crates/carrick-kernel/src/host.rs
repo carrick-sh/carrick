@@ -174,16 +174,17 @@ pub(crate) enum Commands {
     ),
 }
 impl State for Commands {
+    type Shared = ();
     type Want = ();
     /// How many bytes the host has written.
     ///
     /// Bare: a count of bytes, as the host has sent it.
     type Got = u64;
     const NAME: &'static str = "the embedder's next command";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         matches!(self, Commands::Come(..))
     }
-    fn take(&mut self, (): &()) -> u64 {
+    fn take(&mut self, _: &(), (): &()) -> u64 {
         let Commands::Come(slot, len) = replace(self, Commands::Asked) else {
             stop("`ready` said so")
         };
@@ -199,14 +200,15 @@ impl Reports {
     }
 }
 impl State for Reports {
+    type Shared = ();
     type Want = News;
     type Got = (OwnedSlot, News);
     const NAME: &'static str = "the slot for reports";
     const FIFO: bool = true;
-    fn ready(&self, _: &News) -> bool {
+    fn ready(&self, _: &(), _: &News) -> bool {
         self.is_here()
     }
-    fn take(&mut self, news: &News) -> (OwnedSlot, News) {
+    fn take(&mut self, _: &(), news: &News) -> (OwnedSlot, News) {
         (must(self.0.take(), "`ready` said so"), *news)
     }
 }

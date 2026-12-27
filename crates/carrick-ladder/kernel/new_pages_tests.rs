@@ -162,13 +162,12 @@ fn new_pages_here_and_there_come_alone(cx: &mut Cx) {
 /// How many spinlocks the first touch of a new page takes. At each of them it may meet the other CPUs (#5146). Its block and
 /// its page table are there, and nothing comes along with it.
 ///
-/// - 4 for the list of what is mapped, a sleeping lock that has a spinlock for its turn. The touch takes the list and lets go of it
-///   twice: first it hears that it needs a frame, and then it has one.
+/// - None for the list of what is mapped: an uncontended `RwMutex` takes and releases its word without a spinlock hold.
 /// - 1 for that frame.
 /// - None for the page tables: whoever has the list alone has them too.
 /// - None at the next drain point: nothing has left its place, so nothing is on its way back.
 fn a_new_page_takes_few_holds(cx: &mut Cx) {
-    const HOLDS: u64 = 4 + 1;
+    const HOLDS: u64 = 1;
     let space = Active::own(cx);
     map(cx, &space, Some(place(0)), BLOCK, WRITE).expect("room");
     touch(cx, &space, 500);

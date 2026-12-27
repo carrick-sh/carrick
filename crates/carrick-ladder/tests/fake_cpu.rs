@@ -299,13 +299,14 @@ fn run_returns_once_nothing_is_left() {
 
 struct Open(bool);
 impl State for Open {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "a door";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 /// Nothing but `queue` wakes the thread.
