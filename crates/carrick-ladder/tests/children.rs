@@ -1711,6 +1711,20 @@ fn a_fork_costs_exactly_this() {
         }
     })
 }
+/// A hundred threads that all start a program at the same moment, each in a child that has its parent's memory for so long. Nothing is
+/// left of any of them once they have ended, or the machine doesn't stop, and nobody has asked for anything that isn't there.
+#[test]
+fn nothing_is_left_of_a_hundred_who_start_programs() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            let machine = machine(cpus, 64 << 20);
+            let (_, case, linux) = early("spawns");
+            does_as(&linux, &machine, case, &[], || ());
+            let unknown = stop(machine).kernel[Count::UnknownCall as usize];
+            assert_eq!(unknown, 0, "calls that nobody has written")
+        }
+    })
+}
 /// What a child costs that its parent lends its memory to, with the child's whole life. As above, no number comes from a run.
 ///
 /// Nothing here depends on how much memory the parent has: that is what `vfork` is for.
