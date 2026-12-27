@@ -19,6 +19,9 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
             ),
+            stumbles: Stumbles::AtNight(
+                "a child for each of its questions: all of its places took 9 minutes, 6 of them without memory",
+            ),
             ..Facts::of(Case {
                 name: "rseq-sequence",
                 args: &["sequence"],
@@ -62,6 +65,9 @@ pub const PROGRAM: Program = Program::manual(
             ),
             otherwise_on_arm64: Some(
                 "no instruction is at an odd address there, so that is SIGBUS",
+            ),
+            stumbles: Stumbles::AtNight(
+                "a child for each of its questions: all of its places took 12 minutes, 7 of them without memory",
             ),
             ..Facts::of(Case {
                 name: "rseq-wrong",
