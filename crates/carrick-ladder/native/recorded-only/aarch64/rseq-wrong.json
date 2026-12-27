@@ -1,0 +1,48 @@
+{
+  "program": "rseq",
+  "arch": "aarch64",
+  "program_sha256": "72e15ff12d42bbc96f310cc0e121f66d12473112a2c4b4093546444c9feb051f",
+  "args": [
+    "wrong"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1272,
+  "stdout_sha256": "7ebf9444fc4fb929d28a5558cf76e4b6b272f3afdec1f8192d748e5fc50b065e",
+  "stdout": "it loses its CPU, and the kernel looks at the record\n  the sequence goes on where no signature is\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on behind the last page, and a signature is there\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it goes on at an odd address, behind a signature\n    SIGSEGV has no handler. The end 7\n    it has one 7\n    it has one, and is blocked 7\n  the sequence is nowhere\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  it is in the kernel\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  the record has gone\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\n  one may only read the record\n    SIGSEGV has no handler. The end 11\n    it has one 11\n    it has one, and is blocked 11\na signal with a handler comes, and SIGSEGV has none\n  the end 11\n  the handler has run so often 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7a4875c99dd6c2f3caa6c4833f748d2b96d1e4255ab519603fe9b96dbd7ee4fc",
+    "noticed": [
+      64,
+      98,
+      113,
+      122,
+      123,
+      129,
+      134,
+      135,
+      136,
+      165,
+      167,
+      172,
+      215,
+      216,
+      220,
+      222,
+      226,
+      260,
+      293
+    ],
+    "unnoticed": []
+  }
+}
