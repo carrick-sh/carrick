@@ -22,13 +22,15 @@ its() {
 if [ "$(uname -s)" = Darwin ]; then
     echo "a Mac doesn't ask real Linux, so nobody looks at the records here" >&2
 else
-    its native early::the_official_images_say_what_their_records_say
+    its native early::the_official_images_say_what_their_records_say linux_puts_the_lines_in_this_order
 fi
 its slice3 programs_of_an_official_image
 # What has to hold before slice 3 closes.
 its images closing::debians_line_a_thousand_times closing::alpines_line_a_thousand_times
 its images closing::debians_line_on_a_busy_host closing::alpines_line_on_a_busy_host closing::lines_that_need_a_handler
 its images closing::debians_sort_with_threads
+# What has to hold before slice 4 closes.
+its images closing::four_million_lines_are_sorted closing::four_million_lines_are_sorted_on_a_busy_host
 its images closing::a_loop_reads_all_of_a_pipeline closing::a_loop_waits_for_the_embedder
 its images closing::a_megabyte_is_sorted closing::a_neighbour_is_killed closing::nothing_is_left_of_two_thousand_starts
 its images closing::what_a_start_costs closing::each_timed_line_runs

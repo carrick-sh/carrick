@@ -356,6 +356,36 @@ mod tests {
         assert_eq!(count(), 3);
     }
 
+    /// The hypervisor looks at X0 before we do. A number for a service of the CPU (Arm DEN 0028) never gets out to us, and the
+    /// guest goes on behind its `HVC`. That's why a bell says [`BELL_X0`](carrick_wire::arm64::BELL_X0). If the second half
+    /// fails, macOS has changed, and only the reason is gone.
+    #[test]
+    fn a_bell_gets_out_whatever_the_hypervisor_keeps() {
+        let _alone = alone();
+        let first_out = |x0| {
+            let cpus = CpuCount::new(1).unwrap();
+            let cfg = VmConfig { cpus, ram: 4 << 20 };
+            let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
+            let hvf = Arc::new(hvf);
+            // `hvc #0; hvc #1`
+            write_code(hvf.ram(), bytes_of(&[0xd400_0002u32, 0xd400_0022]));
+            let entry = EntryState {
+                pc: RAM_BASE.0,
+                record: x0,
+                registers: vec![],
+            };
+            let (_, mut seats) = Roster::new(cpus);
+            let cpu = hvf.bind(seats.remove(0), &entry).unwrap();
+            // SAFETY: `cpu` belongs to this thread and is not running.
+            check(unsafe { hv_vcpu_run(cpu.cpu) }).unwrap();
+            cpu.left()
+        };
+        let bell = first_out(carrick_wire::arm64::BELL_X0);
+        assert!(matches!(bell, Ok(Call::Ring)), "nobody hears a bell");
+        let kept = first_out(0xc18c_66cf);
+        assert!(matches!(kept, Ok(Call::Halt)), "it has kept nothing");
+    }
+
     /// A refused duplicate bind on the same seat must not unregister the live CPU's kick handle.
     #[test]
     fn failed_second_bind_keeps_first_listener() {
