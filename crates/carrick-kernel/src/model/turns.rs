@@ -224,11 +224,11 @@ impl<const CPUS: usize> Machine<CPUS> {
                         let moved = self.memory.lock().unwrap().moved;
                         if moved {
                             let cpu = CpuId(id as u32);
-                            if self.pending[id].swap(false, SeqCst) {
-                                if self.queue.lock().unwrap().goes(cpu, &program.seat) {
-                                    self.memory.lock().unwrap().spurious_yields += 1;
-                                    break true;
-                                }
+                            if self.pending[id].swap(false, SeqCst)
+                                && self.queue.lock().unwrap().goes(cpu, &program.seat)
+                            {
+                                self.memory.lock().unwrap().spurious_yields += 1;
+                                break true;
                             }
                             true
                         } else {

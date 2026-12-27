@@ -1100,3 +1100,29 @@ fn a_failed_start_doesnt_stand_in_line_behind_other_streams() {
         assert!(extra.is_empty(), "unexpected trailing output: {extra:?}");
     })
 }
+
+/// Five programs that only compute share two CPUs by 3 ms time slices, so a sixth program launched beside them
+/// still runs and finishes cleanly.
+///
+/// No mistake: `ASliceNeverEnds` is already caught by `carrick-kernel model::turns::two_bound_threads_share_their_cpu`.
+#[test]
+fn a_program_runs_beside_five_spinners_on_two_cpus() {
+    alone(|| {
+        let machine = with_cpus(2);
+        let spinners: Vec<_> = (0..5)
+            .map(|_| {
+                let s = machine.run(program("toy_spins")).expect("a launch");
+                s.loaded().expect("it runs");
+                s
+            })
+            .collect();
+        for _ in 0..5 {
+            says_hello(&machine);
+        }
+        for s in spinners {
+            s.kill().expect("the kernel hears it");
+            assert_eq!(s.wait().expect("it was running"), KILLED);
+        }
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}

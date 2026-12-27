@@ -129,7 +129,7 @@ impl<S: Sys> ThisCpu<S> {
             }
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
-            if came != 0 {
+            if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
             if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
@@ -139,12 +139,11 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
             }
             let now = S::A::now();
-            let due = self.alarm.get().is_some_and(|alarm| alarm <= now);
-            if due && !wrong!(LateAlarmsDontCount) {
-                self.came.set(true) // it hasn't rung yet, and now it won't
-            }
             let timer_first = self.timers.tick(at, now);
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
+                if !wrong!(LateAlarmsDontCount) {
+                    self.came.set(true);
+                }
                 continue; // it was an object's time
             }
             let slice = self.slice_end.get().and_then(|end| {
@@ -705,7 +704,7 @@ pub(crate) enum Joins {
     /// Prompt, keeping its affinity mask (e.g. waited for memory: point 7).
     AtTheFront,
     /// Killed or kernel thread: goes first in the common line regardless of mask (point 7).
-    AtTheFrontCommon,
+    CommonFront,
 }
 /// Some of the machine's CPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -939,7 +938,7 @@ impl RunQueue {
             "a thread was queued before it was saved",
         );
         let order = match joins {
-            Joins::AtTheFront | Joins::AtTheFrontCommon => {
+            Joins::AtTheFront | Joins::CommonFront => {
                 let o = self.front_order;
                 self.front_order.0 = self.front_order.0.saturating_sub(1);
                 o
@@ -954,7 +953,7 @@ impl RunQueue {
         let allowed = this.allowed.get().0 & self.all;
         let best = this.cpu.last();
         // Point 7: killed and kernel threads go to the common line regardless of mask.
-        let force_common = joins == Joins::AtTheFrontCommon;
+        let force_common = joins == Joins::CommonFront;
         let queue_of = if force_common || allowed == self.all || wrong!(TakesWhomItMayNot) {
             QueueOf::Common
         } else {
@@ -963,7 +962,7 @@ impl RunQueue {
         this.in_queue.set(Some(queue_of));
         let q = self.queue_mut(queue_of);
         match joins {
-            Joins::AtTheFront | Joins::AtTheFrontCommon => q.push_front(seat),
+            Joins::AtTheFront | Joins::CommonFront => q.push_front(seat),
             Joins::AtTheEnd => q.push_back(seat),
         }
         self.notify_for(queue_of, best, me)
@@ -1508,9 +1507,14 @@ unsafe fn leave<A: Arch>(seat: *const Seat, left: Left) {
 ///
 /// # Safety
 /// As for [`RunQueue::put`]. From here on the thread may end at any time, and take `seat` with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceIn {
+    ByRole,
+    AtEnd,
+}
 unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     // SAFETY: the caller's.
-    unsafe { enqueue::<A>(seat, at, false) }
+    unsafe { enqueue::<A>(seat, at, PlaceIn::ByRole) }
 }
 /// Queues a thread that gave way: goes to the end even if prompt (point 8 / N21).
 ///
@@ -1518,21 +1522,21 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 /// As for [`ready`].
 unsafe fn ready_at_end<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     // SAFETY: the caller's.
-    unsafe { enqueue::<A>(seat, at, true) }
+    unsafe { enqueue::<A>(seat, at, PlaceIn::AtEnd) }
 }
 /// # Safety
 /// As for [`RunQueue::put_from`].
-unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, to_end: bool) {
+unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, place: PlaceIn) {
     let desk = Desk::<A>::here();
     let me = desk.cpu.id();
     // SAFETY: the caller's.
     let (action, looks) = desk.queue.with(at, |queue, _| unsafe {
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
         let thread = seat.as_ref().thread::<A>().as_ref();
-        let joins = if to_end {
+        let joins = if place == PlaceIn::AtEnd {
             Joins::AtTheEnd
         } else if thread.is_prompt_common() {
-            Joins::AtTheFrontCommon
+            Joins::CommonFront
         } else if thread.is_prompt() {
             Joins::AtTheFront
         } else {
@@ -1540,7 +1544,7 @@ unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, to_end: 
         };
         let action = queue.put_from(seat, joins, Some(me));
         let forgotten = thread.program.is_none() && wrong!(CallerForgetsTheKernel);
-        let looks = matches!(joins, Joins::AtTheFront | Joins::AtTheFrontCommon)
+        let looks = matches!(joins, Joins::AtTheFront | Joins::CommonFront)
             && !forgotten
             && queue.nobody_comes();
         (action, looks)
@@ -1713,6 +1717,7 @@ impl<A: Arch> Desk<A> {
                     unsafe { seat.as_ref() }.state.set(SeatState::Saved);
                     // Clear `taken_by` before parking so `restrict` treats a sleeping thread as off-CPU.
                     self.queue.with(&mut at, |queue, _| {
+                        // SAFETY: `seat` is still ours until `park` returns true.
                         queue.clear_taken(unsafe { seat.as_ref() })
                     });
                     // If that says yes, the thread may be gone.
@@ -1720,8 +1725,8 @@ impl<A: Arch> Desk<A> {
                     let sleeps = unsafe { park(what) };
                     if !sleeps {
                         let me = self.cpu.id();
-                        // SAFETY: didn't sleep, still owned by this CPU.
                         self.queue.with(&mut at, |_, _| {
+                            // SAFETY: didn't sleep, still owned by this CPU.
                             unsafe { seat.as_ref() }.taken_by.set(Some(me))
                         });
                     }
@@ -1799,6 +1804,9 @@ impl<A: Arch> Desk<A> {
                 count::<Real<A>>(Count::Switch);
                 if needs_alarm {
                     self.cpu.arm_slice_if_unset(self.slice_ticks);
+                } else {
+                    // Nobody else waits for this CPU; drop the slice deadline without a hardware alarm exit.
+                    self.cpu.slice_end.set(None);
                 }
                 return Ok(seat);
             }

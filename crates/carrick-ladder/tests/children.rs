@@ -720,7 +720,15 @@ fn storm() {
 fn programs_from_the_manuals() {
     alone(|| {
         for case in named::asked(named::from_the_manuals(host())) {
-            for cpus in [1, 2] {
+            let cpus_of = carrick_ladder::facts::cases()
+                .find(|its| its.case.name == case.name)
+                .map_or(carrick_ladder::facts::Cpus::Any, |its| its.cpus);
+            let counts_of_cpus: &[u32] = match cpus_of {
+                carrick_ladder::facts::Cpus::Any => &[1, 2],
+                carrick_ladder::facts::Cpus::One(_) => &[1],
+                carrick_ladder::facts::Cpus::Two(_) => &[2],
+            };
+            for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
                 assert_eq!(gaps(&counts), [without, 0], "what {name} does without")

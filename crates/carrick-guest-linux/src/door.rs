@@ -7,7 +7,8 @@ use crate::{
     args::Passed,
     attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, signal, sleep, sockets, start, users, write,
+    machine, memory, open, pipe, prctl, process, read, signal, sleep, sockets, start, turns, users,
+    write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -168,7 +169,9 @@ where
         | Call::Getgroups
         | Call::Socket
         | Call::Getpeername
+        | Call::SchedSetaffinity
         | Call::SchedGetaffinity
+        | Call::Getcpu
         | Call::Sysinfo => who_and_where(cx, me, call, passed),
 
         Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
@@ -316,7 +319,9 @@ fn who_and_where<S: Sys>(
         Call::Getgroups => passed.to(|args| users::getgroups(cx, args)),
         Call::Socket => passed.to(sockets::socket),
         Call::Getpeername => passed.to(|args| sockets::getpeername(cx, me, args)),
-        Call::SchedGetaffinity => passed.to(|args| machine::sched_getaffinity(cx, me, args)),
+        Call::SchedSetaffinity => passed.to(|args| turns::sched_setaffinity(cx, me, args)),
+        Call::SchedGetaffinity => passed.to(|args| turns::sched_getaffinity(cx, me, args)),
+        Call::Getcpu => passed.to(|args| turns::getcpu(cx, me, args)),
         Call::Sysinfo => passed.to(|args| machine::sysinfo(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
