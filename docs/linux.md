@@ -581,7 +581,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* No program can know how they were written.
 
 - **A pipe after a `write` that failed with EFAULT.**
-  If a `write` into a pipe answered EFAULT, the pipe has no extra slot from that call: on an empty pipe `poll` and `ppoll` say that nothing is readable, a later `write` of 4,097 bytes into a 4 KiB pipe writes 4,096 bytes (or answers EFAULT if the buffer ends in an unmapped page), and on a pipe with 5 bytes in it `F_SETPIPE_SZ` to 4 KiB answers 4,096. Linux 6.12 leaves an empty slot behind, so `poll` says readable (and `read` finds nothing), `write` of 4,097 bytes answers 1, and `F_SETPIPE_SZ` to 4 KiB answers EBUSY. Linux 7.0 answers as carrick does on all three (`pipe_efault`), although `uname` says 6.12 here.
+  If a `write` into a pipe answered EFAULT, the pipe has no extra slot from that call: on an empty pipe `poll` and `ppoll` say that nothing is readable (and on a 4 KiB pipe the write end is still writable, `POLLOUT`), a later `write` into a 4 KiB pipe writes up to 4,096 bytes (or answers EFAULT if the buffer is bad), and `F_SETPIPE_SZ` to the pipe's current used pages succeeds. Linux 6.12 leaves an empty slot behind, so `poll` says readable (and `read` finds nothing), on a 4 KiB pipe `poll` omits `POLLOUT` and a later `write` answers EAGAIN (or `1` for 4,097 bytes), and `F_SETPIPE_SZ` to the current used pages answers EBUSY. Linux 7.0 answers as carrick does (`pipe_efault`), although `uname` says 6.12 here.
   *Why:* A failed `write` puts nothing into a pipe.
 
 - **An answer whose end is in a bad address, on arm64.**

@@ -602,4 +602,7 @@ carrick_wire::mistakes! {
     /// Two players that both exit early with a non-zero error code count as agreement.
     InvalidOutcomeCountsAsEqual => ["carrick-ladder invalid_outcomes_never_count_as_agreement"
         says "both exited 12 must not count as agreement"];
+    /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
+    StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
+        says "stopped early must not count as equal"];
 }

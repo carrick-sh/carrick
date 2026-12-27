@@ -58,6 +58,12 @@ pub fn exceeds_discard_limit(discarded: u64, total: u64) -> bool {
     total > 0 && discarded * 100 > total
 }
 
+/// Returns true when more than 1 in 100 sequences stopped early on Linux < 7.0 due to a known
+/// pre-7.0 pipe habit (`docs/linux.md`: "A pipe after a `write` that failed with EFAULT").
+pub fn exceeds_stopped_early_limit(stopped: u64, total: u64) -> bool {
+    total > 0 && stopped * 100 > total
+}
+
 /// Planted descriptor and pipe mistakes in `carrick-guest-linux` that `random-calls` must catch
 /// within [`PLANTED_BUDGET`] seeds, with their own tests switched off.
 pub const PLANTED_MISTAKES: &[&str] = &[
@@ -1031,35 +1037,67 @@ fn generate_pipes_inner(seed: u64, arch: TargetArch, wants_hang: bool) -> Sequen
     Sequence { steps }
 }
 
-/// Documented differences on purpose between Linux and carrick.
-/// Every rule names its entry in `docs/linux.md` and is counted in [`RuleCounts`].
+/// Typed reason why comparison of a sequence stopped early on a host Linux before 7.0
+/// (`docs/linux.md`: "A pipe after a `write` that failed with EFAULT").
+/// Never returned on Linux 7.0 or later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum KnownRule {
-    /// `docs/linux.md` ("`poll` after a `write` that failed"):
-    /// If a `write` into an empty pipe answered EFAULT, Linux 6.12 `poll`/`ppoll` reports
-    /// `POLLIN` (and `POLLRDNORM`), whereas Linux 7.0 and carrick report `0`.
-    PollAfterFailedPipeWrite,
-    /// `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
-    /// On arm64 Linux, byte-copied answers whose end lies in an unmapped page (`pipe2`, `read`,
-    /// `readv`, `fstat`, `fstatfs`) leave some prefix bytes unwritten on EFAULT, whereas x86-64
-    /// Linux and carrick copy byte-by-byte. `play.rs` omits those unspecified prefix bytes on
-    /// `aarch64`, and [`RuleCounts::arm64_partial_write_before_hole_bytes`] counts them.
-    Arm64PartialWriteBeforeHole,
+pub enum StoppedReason {
+    /// `poll`/`ppoll` on a pipe after an EFAULT write (Linux 6.12 reports `POLLIN` on an empty
+    /// pipe, or omits `POLLOUT` on a 1-page pipe whose single slot holds the empty EFAULT slot).
+    Poll,
+    /// `fcntl(F_SETPIPE_SZ)` to the pipe's current used pages returns `-EBUSY` on Linux 6.12
+    /// because the empty EFAULT slot occupies an extra ring slot.
+    SetPipeSz,
+    /// `write` into a pipe after an EFAULT write returns `1` (on 4097 bytes) or `-EAGAIN`
+    /// (on a 1-page pipe whose single slot holds the empty EFAULT slot) on Linux 6.12.
+    Write,
+}
+
+/// Result of comparing one sequence between real Linux and carrick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareResult {
+    /// Every step matched and both outcomes are valid.
+    Equal,
+    /// Stopped comparing at the first step explained by a pre-7.0 Linux habit (`docs/linux.md`).
+    /// Steps after `step` are NOT compared; the sequence is counted as "not compared to its end"
+    /// by reason and never as `Equal`.
+    StoppedEarly { step: usize, reason: StoppedReason },
+    /// A real difference or invalid player outcome.
+    Diff(DiffKind),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RuleCounts {
-    pub poll_after_failed_pipe_write: u64,
+    pub stopped_linux6_poll: u64,
+    pub stopped_linux6_setpipe_sz: u64,
+    pub stopped_linux6_write: u64,
     pub arm64_partial_write_before_hole_steps: u64,
     pub arm64_partial_write_before_hole_bytes: u64,
+}
+
+impl RuleCounts {
+    pub fn record_stopped(&mut self, reason: StoppedReason) {
+        match reason {
+            StoppedReason::Poll => self.stopped_linux6_poll += 1,
+            StoppedReason::SetPipeSz => self.stopped_linux6_setpipe_sz += 1,
+            StoppedReason::Write => self.stopped_linux6_write += 1,
+        }
+    }
+
+    pub fn total_stopped_early(&self) -> u64 {
+        self.stopped_linux6_poll + self.stopped_linux6_setpipe_sz + self.stopped_linux6_write
+    }
 }
 
 impl fmt::Display for RuleCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PollAfterFailedPipeWrite={}, Arm64PartialWriteBeforeHole={} ({} bytes)",
-            self.poll_after_failed_pipe_write,
+            "not_compared_to_end={} (linux6_poll={}, linux6_setpipe_sz={}, linux6_write={}), Arm64PartialWriteBeforeHole={} ({} bytes)",
+            self.total_stopped_early(),
+            self.stopped_linux6_poll,
+            self.stopped_linux6_setpipe_sz,
+            self.stopped_linux6_write,
             self.arm64_partial_write_before_hole_steps,
             self.arm64_partial_write_before_hole_bytes,
         )
@@ -1067,9 +1105,8 @@ impl fmt::Display for RuleCounts {
 }
 
 /// Counts how many prefix bytes before an unmapped page `play.rs` actually omitted on `aarch64`
-/// under [`KnownRule::Arm64PartialWriteBeforeHole`] (`docs/linux.md`: "An answer whose end is in
-/// a bad address, on arm64"), by parsing `half=omitted(<n>)` markers from the player's output.
-/// Returns `(steps, bytes)`.
+/// (`docs/linux.md`: "An answer whose end is in a bad address, on arm64"), by parsing
+/// `half=omitted(<n>)` markers from the player's output. Returns `(steps, bytes)`.
 pub fn count_arm64_omitted_half_bytes(stdout: &str) -> (u64, u64) {
     let mut steps = 0u64;
     let mut bytes = 0u64;
@@ -1233,47 +1270,57 @@ pub fn validate_outcome(seq: &Sequence, outcome: &RunOutcome) -> Result<(), Stri
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct TrackedPipe {
     bytes: usize,
-    efault_while_empty: bool,
+    capacity_pages: usize,
     had_efault_write: bool,
-    /// Set ONLY on Linux < 7.0 when this specific pipe's state diverged due to the Linux 6.12
-    /// empty-slot bug (`F_SETPIPE_SZ` EBUSY vs 4096, or `write(4097)` 1 vs 4096/-14).
-    diverged_on_linux6: bool,
 }
 
-/// Replays the executed prefix `0..up_to` from the sequence and its trace lines to track
-/// which open descriptors belong to which pipe, how many bytes are in each pipe, and
-/// whether an `-EFAULT` write occurred while that specific pipe was empty.
+impl Default for TrackedPipe {
+    fn default() -> Self {
+        TrackedPipe {
+            bytes: 0,
+            capacity_pages: 16,
+            had_efault_write: false,
+        }
+    }
+}
+
 fn le_i32(b: &[u8]) -> i32 {
     (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16) | (u32::from(b[3]) << 24))
         as i32
 }
 
+fn resolve_tracked_fd(slot: u8, raw: u64, slots: &[i32; SLOTS]) -> i32 {
+    let fd = if (slot as usize) < SLOTS {
+        slots[slot as usize]
+    } else {
+        raw as i32
+    };
+    if fd as u64 == TRACE_FD {
+        (TRACE_FD + 1) as i32
+    } else {
+        fd
+    }
+}
+
+/// Replays the agreed prefix `0..up_to` from the sequence and its trace lines to track slot->fd,
+/// fd->pipe, byte count, capacity in pages, and whether an `-EFAULT` write happened on each pipe.
 fn replay_pipe_state(
     seq: &Sequence,
     l_lines: &[&str],
     c_lines: &[&str],
     up_to: usize,
-) -> (BTreeMap<i32, usize>, BTreeMap<usize, TrackedPipe>) {
+) -> (
+    [i32; SLOTS],
+    BTreeMap<i32, usize>,
+    BTreeMap<usize, TrackedPipe>,
+) {
     let mut slots = [-1i32; SLOTS];
     let mut fd_to_pipe: BTreeMap<i32, usize> = BTreeMap::new();
     let mut pipes: BTreeMap<usize, TrackedPipe> = BTreeMap::new();
     let mut next_pipe_id = 1usize;
-
-    let resolve = |slot: u8, raw: u64, slots: &[i32; SLOTS]| -> i32 {
-        let fd = if (slot as usize) < SLOTS {
-            slots[slot as usize]
-        } else {
-            raw as i32
-        };
-        if fd as u64 == TRACE_FD {
-            (TRACE_FD + 1) as i32
-        } else {
-            fd
-        }
-    };
 
     for j in 0..up_to {
         let Some(step) = seq.steps.get(j) else {
@@ -1320,7 +1367,7 @@ fn replay_pipe_state(
             }
             OP_DUP | OP_DUP2 | OP_DUP3 => {
                 if ret >= 0 {
-                    let src = resolve(step.slot_a, step.arg0, &slots);
+                    let src = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                     let dst = ret as i32;
                     if let Some(&pid) = fd_to_pipe.get(&src) {
                         fd_to_pipe.insert(dst, pid);
@@ -1332,7 +1379,7 @@ fn replay_pipe_state(
             }
             OP_FCNTL => {
                 if ret >= 0 && (step.arg1 == F_DUPFD || step.arg1 == F_DUPFD_CLOEXEC) {
-                    let src = resolve(step.slot_a, step.arg0, &slots);
+                    let src = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                     let dst = ret as i32;
                     if let Some(&pid) = fd_to_pipe.get(&src) {
                         fd_to_pipe.insert(dst, pid);
@@ -1340,19 +1387,18 @@ fn replay_pipe_state(
                     if (step.slot_out as usize) < SLOTS {
                         slots[step.slot_out as usize] = dst;
                     }
-                } else if step.arg1 == F_SETPIPE_SZ && ret == -16 && c_ret == Some(4096) {
-                    let fd = resolve(step.slot_a, step.arg0, &slots);
+                } else if step.arg1 == F_SETPIPE_SZ && ret > 0 && c_ret == Some(ret) {
+                    let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                     if let Some(&pid) = fd_to_pipe.get(&fd)
                         && let Some(p) = pipes.get_mut(&pid)
-                        && p.had_efault_write
                     {
-                        p.diverged_on_linux6 = true;
+                        p.capacity_pages = ((ret as usize) / 4096).max(1);
                     }
                 }
             }
             OP_CLOSE => {
                 if ret == 0 {
-                    let fd = resolve(step.slot_a, step.arg0, &slots);
+                    let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                     fd_to_pipe.remove(&fd);
                 }
             }
@@ -1367,25 +1413,19 @@ fn replay_pipe_state(
                 }
             }
             OP_WRITE | OP_WRITEV => {
-                let fd = resolve(step.slot_a, step.arg0, &slots);
+                let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                 if let Some(&pid) = fd_to_pipe.get(&fd)
                     && let Some(p) = pipes.get_mut(&pid)
                 {
                     if ret > 0 && c_ret == Some(ret) {
                         p.bytes = p.bytes.saturating_add(ret as usize);
-                        p.efault_while_empty = false;
                     } else if ret == -14 && c_ret == Some(-14) {
                         p.had_efault_write = true;
-                        if p.bytes == 0 {
-                            p.efault_while_empty = true;
-                        }
-                    } else if p.had_efault_write && ret == 1 && matches!(c_ret, Some(4096 | -14)) {
-                        p.diverged_on_linux6 = true;
                     }
                 }
             }
             OP_READ | OP_READV => {
-                let fd = resolve(step.slot_a, step.arg0, &slots);
+                let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
                 if ret > 0
                     && let Some(&pid) = fd_to_pipe.get(&fd)
                     && let Some(p) = pipes.get_mut(&pid)
@@ -1396,224 +1436,145 @@ fn replay_pipe_state(
             _ => {}
         }
     }
-    (fd_to_pipe, pipes)
+    (slots, fd_to_pipe, pipes)
 }
 
-/// Checks if a single differing `poll`/`ppoll` line is strictly explained by
-/// [`KnownRule::PollAfterFailedPipeWrite`] (`docs/linux.md`: "`poll` after a `write` that failed").
-///
-/// Holds ONLY when `linux_is_before_7` is true (never on Linux 7.0+), ONLY for the exact polled
-/// pipe that had an earlier `-EFAULT` write while empty, and ONLY while that pipe is still empty.
-fn matches_poll_after_failed_write(
+/// Checks if the FIRST differing step `step_idx` is strictly explained by the Linux 6.12
+/// empty-slot-after-EFAULT-write habit (`docs/linux.md`: "A pipe after a `write` that failed
+/// with EFAULT"). Never matches on Linux 7.0 or later.
+fn match_linux6_stop_reason(
     seq: &Sequence,
     step_idx: usize,
     l_lines: &[&str],
     c_lines: &[&str],
     linux_is_before_7: bool,
-) -> bool {
+) -> Option<StoppedReason> {
     if !linux_is_before_7 {
-        return false;
+        return None;
     }
-    let Some(step) = seq.steps.get(step_idx) else {
-        return false;
-    };
-    if (step.op != OP_POLL && step.op != OP_PPOLL) || step.flags != PTR_VALID {
-        return false;
-    }
-    let (fd_to_pipe, pipes) = replay_pipe_state(seq, l_lines, c_lines, step_idx);
-    let (Some(l_line), Some(c_line)) = (l_lines.get(step_idx), c_lines.get(step_idx)) else {
-        return false;
-    };
-    let mut l_tok = l_line.split_whitespace();
-    let mut c_tok = c_line.split_whitespace();
-    if l_tok.next() != c_tok.next() {
-        return false;
-    }
-    let (Ok(l_ret), Ok(c_ret)) = (
-        l_tok.next().unwrap_or("").parse::<i64>(),
-        c_tok.next().unwrap_or("").parse::<i64>(),
-    ) else {
-        return false;
-    };
-    let Some(l_hex) = l_tok.next().and_then(|t| t.strip_prefix("buf=")) else {
-        return false;
-    };
-    let Some(c_hex) = c_tok.next().and_then(|t| t.strip_prefix("buf=")) else {
-        return false;
-    };
-    let (Some(lb), Some(cb)) = (parse_hex_bytes(l_hex), parse_hex_bytes(c_hex)) else {
-        return false;
-    };
-    if lb.len() != cb.len() || lb.len() != 16 {
-        return false;
-    }
-    // Each `PollFd` is 8 bytes: fd (4) + events (2) + revents (2).
-    const POLLIN_RDNORM: u16 = 0x0001 | 0x0040;
-    let mut dropped_ready = 0i64;
-    for entry in 0..2 {
-        let base = entry * 8;
-        if lb[base..base + 6] != cb[base..base + 6] {
-            return false;
-        }
-        let l_rev = u16::from(lb[base + 6]) | (u16::from(lb[base + 7]) << 8);
-        let c_rev = u16::from(cb[base + 6]) | (u16::from(cb[base + 7]) << 8);
-        if l_rev != c_rev {
-            if wrong!(KnownRuleExcusesAnyPollDiff) {
-                if l_rev != 0 && c_rev == 0 {
-                    dropped_ready += 1;
-                }
-                continue;
-            }
-            let fd = le_i32(&lb[base..base + 4]);
-            let Some(&pid) = fd_to_pipe.get(&fd) else {
-                return false;
-            };
-            let Some(pipe) = pipes.get(&pid) else {
-                return false;
-            };
-            // Must be THIS pipe, still empty, and after an EFAULT write into it while empty
-            // (or THIS pipe already diverged earlier on Linux 6.12 after a failed write).
-            if !(pipe.diverged_on_linux6 || (pipe.bytes == 0 && pipe.efault_while_empty)) {
-                return false;
-            }
-            // Only POLLIN / POLLRDNORM may be present on Linux 6.12 and absent on carrick.
-            if (l_rev & !POLLIN_RDNORM) != (c_rev & !POLLIN_RDNORM) {
-                return false;
-            }
-            if (c_rev & POLLIN_RDNORM) != 0 {
-                return false;
-            }
-            if l_rev != 0 && c_rev == 0 {
-                dropped_ready += 1;
-            }
-        }
-    }
-    l_ret == c_ret + dropped_ready
-}
+    let step = seq.steps.get(step_idx)?;
+    let (l_line, c_line) = (l_lines.get(step_idx)?, c_lines.get(step_idx)?);
+    let (slots, fd_to_pipe, pipes) = replay_pipe_state(seq, l_lines, c_lines, step_idx);
 
-/// Checks if a differing `fcntl(F_SETPIPE_SZ)` or `write(4097)` line is strictly explained by
-/// `docs/linux.md` ("A pipe after a `write` that failed with EFAULT", verified by `pipe_efault`):
-/// on Linux 6.12 (`linux_is_before_7`), a failed EFAULT write leaves an empty 0-byte slot in that
-/// pipe's ring, so `F_SETPIPE_SZ` to 4096 returns `-EBUSY` (`-16`) instead of `4096`, and
-/// `write(4097)` returns `1` instead of `4096` or `-EFAULT` (`-14`). Never applies on Linux 7.0+.
-fn matches_pipe_slot_after_failed_write(
-    seq: &Sequence,
-    step_idx: usize,
-    l_lines: &[&str],
-    c_lines: &[&str],
-    linux_is_before_7: bool,
-) -> bool {
-    if !linux_is_before_7 {
-        return false;
-    }
-    let Some(step) = seq.steps.get(step_idx) else {
-        return false;
-    };
-    let (Some(l_line), Some(c_line)) = (l_lines.get(step_idx), c_lines.get(step_idx)) else {
-        return false;
-    };
-    let l_ret = l_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|t| t.parse::<i64>().ok());
-    let c_ret = c_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|t| t.parse::<i64>().ok());
-    let (fd_to_pipe, pipes) = replay_pipe_state(seq, l_lines, c_lines, step_idx);
-    let mut slots = [-1i32; SLOTS];
-    for j in 0..step_idx {
-        let Some(s) = seq.steps.get(j) else {
-            break;
-        };
-        let l = l_lines.get(j).copied().unwrap_or("");
-        let r = l
-            .split_whitespace()
-            .nth(1)
-            .and_then(|t| t.parse::<i64>().ok());
-        match s.op {
-            OP_PIPE2 | OP_PIPE if r == Some(0) && s.flags == PTR_VALID => {
-                if let Some(hex) = l.split_whitespace().find_map(|t| t.strip_prefix("buf="))
-                    && let Some(bytes) = parse_hex_bytes(hex)
-                    && bytes.len() == 8
-                {
-                    if (s.slot_out as usize) < SLOTS {
-                        slots[s.slot_out as usize] = le_i32(&bytes[0..4]);
-                    }
-                    if (s.slot_out2 as usize) < SLOTS {
-                        slots[s.slot_out2 as usize] = le_i32(&bytes[4..8]);
-                    }
-                }
-            }
-            OP_DUP | OP_DUP2 | OP_DUP3 => {
-                if let Some(fd) = r
-                    && fd >= 0
-                    && (s.slot_out as usize) < SLOTS
-                {
-                    slots[s.slot_out as usize] = fd as i32;
-                }
-            }
-            OP_FCNTL if s.arg1 == F_DUPFD || s.arg1 == F_DUPFD_CLOEXEC => {
-                if let Some(fd) = r
-                    && fd >= 0
-                    && (s.slot_out as usize) < SLOTS
-                {
-                    slots[s.slot_out as usize] = fd as i32;
-                }
-            }
-            _ => {}
-        }
-    }
-    let fd = if (step.slot_a as usize) < SLOTS {
-        slots[step.slot_a as usize]
-    } else {
-        step.arg0 as i32
-    };
-    let Some(&pid) = fd_to_pipe.get(&fd) else {
-        return false;
-    };
-    let Some(pipe) = pipes.get(&pid) else {
-        return false;
-    };
-    if pipe.diverged_on_linux6 {
-        return true;
-    }
-    if !pipe.had_efault_write {
-        return false;
-    }
     match step.op {
+        OP_POLL | OP_PPOLL if step.flags == PTR_VALID => {
+            let mut l_tok = l_line.split_whitespace();
+            let mut c_tok = c_line.split_whitespace();
+            if l_tok.next() != c_tok.next() {
+                return None;
+            }
+            let l_ret: i64 = l_tok.next()?.parse().ok()?;
+            let c_ret: i64 = c_tok.next()?.parse().ok()?;
+            let l_hex = l_tok.next()?.strip_prefix("buf=")?;
+            let c_hex = c_tok.next()?.strip_prefix("buf=")?;
+            let (lb, cb) = (parse_hex_bytes(l_hex)?, parse_hex_bytes(c_hex)?);
+            if lb.len() != cb.len() || lb.len() != 16 {
+                return None;
+            }
+            const POLLIN_RDNORM: u16 = 0x0001 | 0x0040;
+            const POLLOUT_WRNORM: u16 = 0x0004 | 0x0100;
+            let mut l_minus_c_ready = 0i64;
+            for entry in 0..2 {
+                let base = entry * 8;
+                if lb[base..base + 6] != cb[base..base + 6] {
+                    return None;
+                }
+                let l_rev = u16::from(lb[base + 6]) | (u16::from(lb[base + 7]) << 8);
+                let c_rev = u16::from(cb[base + 6]) | (u16::from(cb[base + 7]) << 8);
+                if l_rev != c_rev {
+                    if wrong!(KnownRuleExcusesAnyPollDiff) {
+                        if l_rev != 0 && c_rev == 0 {
+                            l_minus_c_ready += 1;
+                        }
+                        continue;
+                    }
+                    let fd = le_i32(&lb[base..base + 4]);
+                    let &pid = fd_to_pipe.get(&fd)?;
+                    let pipe = pipes.get(&pid)?;
+                    // Case 1: empty pipe after an EFAULT write -> Linux 6.12 has extra POLLIN/POLLRDNORM.
+                    let extra_pollin = pipe.bytes == 0
+                        && pipe.had_efault_write
+                        && (l_rev & !POLLIN_RDNORM) == (c_rev & !POLLIN_RDNORM)
+                        && (c_rev & POLLIN_RDNORM) == 0
+                        && (l_rev & POLLIN_RDNORM) != 0;
+                    // Case 2: pipe with only 1 free page left after an EFAULT write -> Linux 6.12 omits POLLOUT/POLLWRNORM.
+                    let missing_pollout = pipe.had_efault_write
+                        && pipe.bytes.div_ceil(4096) + 1 >= pipe.capacity_pages
+                        && (l_rev & !POLLOUT_WRNORM) == (c_rev & !POLLOUT_WRNORM)
+                        && (l_rev & POLLOUT_WRNORM) == 0
+                        && (c_rev & POLLOUT_WRNORM) != 0;
+                    if !extra_pollin && !missing_pollout {
+                        return None;
+                    }
+                    if l_rev != 0 && c_rev == 0 {
+                        l_minus_c_ready += 1;
+                    } else if l_rev == 0 && c_rev != 0 {
+                        l_minus_c_ready -= 1;
+                    }
+                }
+            }
+            (l_ret == c_ret + l_minus_c_ready).then_some(StoppedReason::Poll)
+        }
         OP_FCNTL if step.arg1 == F_SETPIPE_SZ => {
-            pipe.bytes <= 4096 && l_ret == Some(-16) && c_ret == Some(4096)
+            let l_ret: i64 = l_line.split_whitespace().nth(1)?.parse().ok()?;
+            let c_ret: i64 = c_line.split_whitespace().nth(1)?.parse().ok()?;
+            let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
+            let &pid = fd_to_pipe.get(&fd)?;
+            let pipe = pipes.get(&pid)?;
+            let fits_in_carrick = c_ret > 0 && c_ret % 4096 == 0 && pipe.bytes <= c_ret as usize;
+            (pipe.had_efault_write && l_ret == -16 && fits_in_carrick)
+                .then_some(StoppedReason::SetPipeSz)
         }
-        OP_WRITE if step.arg1 == 4097 => {
-            pipe.bytes == 0 && l_ret == Some(1) && matches!(c_ret, Some(4096 | -14))
+        OP_WRITE | OP_WRITEV => {
+            let l_ret: i64 = l_line.split_whitespace().nth(1)?.parse().ok()?;
+            let c_ret: i64 = c_line.split_whitespace().nth(1)?.parse().ok()?;
+            let fd = resolve_tracked_fd(step.slot_a, step.arg0, &slots);
+            let &pid = fd_to_pipe.get(&fd)?;
+            let pipe = pipes.get(&pid)?;
+            if !pipe.had_efault_write {
+                return None;
+            }
+            let partial_4097 = step.op == OP_WRITE
+                && step.arg1 == 4097
+                && pipe.bytes == 0
+                && l_ret == 1
+                && matches!(c_ret, 4096 | -14);
+            let one_page_short = l_ret > 0
+                && c_ret == l_ret + 4096
+                && pipe.bytes + c_ret as usize >= pipe.capacity_pages * 4096;
+            let full_by_efault_slot = pipe.bytes.div_ceil(4096) + 1 >= pipe.capacity_pages
+                && l_ret == -11
+                && (c_ret > 0 || c_ret == -14);
+            (partial_4097 || one_page_short || full_by_efault_slot).then_some(StoppedReason::Write)
         }
-        OP_WRITE => pipe.bytes == 0 && l_ret == Some(-11) && c_ret == Some(-14),
-        _ => false,
+        _ => None,
     }
 }
 
-/// Compares Linux and carrick outcomes using the host's Linux version, applying typed
-/// [`KnownRule`]s and counting every hit.
-pub fn classify_diff(
+/// Compares Linux and carrick outcomes using the host's Linux version.
+pub fn compare_outcomes(
     seq: &Sequence,
     linux: &RunOutcome,
     carrick: &Result<RunOutcome, String>,
     rules: &mut RuleCounts,
-) -> Option<DiffKind> {
-    classify_diff_for_linux(seq, linux, carrick, rules, host_linux_is_before_7())
+) -> CompareResult {
+    compare_outcomes_for_linux(seq, linux, carrick, rules, host_linux_is_before_7())
 }
 
 /// Compares Linux and carrick outcomes with an explicit `linux_is_before_7` flag (for unit tests).
-pub fn classify_diff_for_linux(
+///
+/// On Linux < 7.0, stops at the FIRST step strictly explained by the pre-7.0 empty-slot habit
+/// (`docs/linux.md`) and returns [`CompareResult::StoppedEarly`] without comparing later steps.
+/// On Linux 7.0+, nothing is ever stopped early or excused.
+pub fn compare_outcomes_for_linux(
     seq: &Sequence,
     linux: &RunOutcome,
     carrick: &Result<RunOutcome, String>,
     rules: &mut RuleCounts,
     linux_is_before_7: bool,
-) -> Option<DiffKind> {
+) -> CompareResult {
     let Ok(c) = carrick else {
-        return Some(DiffKind {
+        return CompareResult::Diff(DiffKind {
             op: None,
             kind: MismatchKind::CarrickError,
         });
@@ -1621,41 +1582,29 @@ pub fn classify_diff_for_linux(
     if !wrong!(InvalidOutcomeCountsAsEqual)
         && (validate_outcome(seq, linux).is_err() || validate_outcome(seq, c).is_err())
     {
-        return Some(DiffKind {
+        return CompareResult::Diff(DiffKind {
             op: None,
             kind: MismatchKind::InvalidOutcome,
         });
     }
     if *c == *linux {
-        return None;
-    }
-    if linux.status != c.status
-        && (linux.status == OutcomeStatus::DidNotEnd || c.status == OutcomeStatus::DidNotEnd)
-    {
-        return Some(DiffKind {
-            op: None,
-            kind: MismatchKind::Hang,
-        });
+        return CompareResult::Equal;
     }
     let l_lines: Vec<&str> = linux.stdout.lines().collect();
     let c_lines: Vec<&str> = c.stdout.lines().collect();
     let max = l_lines.len().max(c_lines.len());
-    let mut excused_poll = 0u64;
     for i in 0..max {
         let l = l_lines.get(i).copied().unwrap_or("");
         let r = c_lines.get(i).copied().unwrap_or("");
         if l != r {
-            if matches_poll_after_failed_write(seq, i, &l_lines, &c_lines, linux_is_before_7)
-                || matches_pipe_slot_after_failed_write(
-                    seq,
-                    i,
-                    &l_lines,
-                    &c_lines,
-                    linux_is_before_7,
-                )
+            if let Some(reason) =
+                match_linux6_stop_reason(seq, i, &l_lines, &c_lines, linux_is_before_7)
             {
-                excused_poll += 1;
-                continue;
+                if wrong!(StoppedEarlyCountsAsEqual) {
+                    return CompareResult::Equal;
+                }
+                rules.record_stopped(reason);
+                return CompareResult::StoppedEarly { step: i, reason };
             }
             let op = seq.steps.get(i).map(|s| s.op);
             let l_ret = l.split_whitespace().nth(1);
@@ -1665,17 +1614,32 @@ pub fn classify_diff_for_linux(
             } else {
                 MismatchKind::OutputBytes
             };
-            return Some(DiffKind { op, kind });
+            return CompareResult::Diff(DiffKind { op, kind });
         }
     }
     if linux.status != c.status {
-        return Some(DiffKind {
-            op: None,
-            kind: MismatchKind::Status,
-        });
+        let kind =
+            if linux.status == OutcomeStatus::DidNotEnd || c.status == OutcomeStatus::DidNotEnd {
+                MismatchKind::Hang
+            } else {
+                MismatchKind::Status
+            };
+        return CompareResult::Diff(DiffKind { op: None, kind });
     }
-    rules.poll_after_failed_pipe_write += excused_poll;
-    None
+    CompareResult::Equal
+}
+
+/// Convenience wrapper returning `Some(DiffKind)` only on a real difference.
+pub fn classify_diff(
+    seq: &Sequence,
+    linux: &RunOutcome,
+    carrick: &Result<RunOutcome, String>,
+    rules: &mut RuleCounts,
+) -> Option<DiffKind> {
+    match compare_outcomes(seq, linux, carrick, rules) {
+        CompareResult::Diff(kind) => Some(kind),
+        CompareResult::Equal | CompareResult::StoppedEarly { .. } => None,
+    }
 }
 
 #[cfg(target_os = "linux")]

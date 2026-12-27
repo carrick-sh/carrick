@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
                     let has_mismatch = stdout.contains("=== MISMATCH seed=");
                     if out.status.success() || diffs == 0 || !has_mismatch {
                         eprintln!(
-                            "FAIL: {mistake} did NOT report a difference within {PLANTED_BUDGET} seeds (status={:?}, diffs={diffs}, has_mismatch={has_mismatch})!\n{stdout}\n{stderr}",
+                            "FAIL: {mistake} did NOT report a difference within {PLANTED_BUDGET} seeds (status={:?}, diffs={diffs}, has_mismatch={has_mismatch})! (Note: --prove-planted requires a planted build: CARGO_TARGET_DIR=$PWD/target/planted RUSTFLAGS=\"--cfg carrick_planted\")\n{stdout}\n{stderr}",
                             out.status
                         );
                         return ExitCode::FAILURE;
@@ -209,16 +209,24 @@ fn main() -> std::process::ExitCode {
     }
 
     let linux_nondet = discarded_seeds.len() as u64;
+    let stopped_early = rules.total_stopped_early();
     eprintln!(
-        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}, seeds={discarded_seeds:?}) known_rules=({rules})",
+        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}, seeds={discarded_seeds:?}) {rules}",
         started.elapsed(),
         distinct.len()
     );
     let too_many_discarded = carrick_ladder::random::exceeds_discard_limit(linux_nondet, total);
     if too_many_discarded {
-        eprintln!("ERROR: discarded {linux_nondet}/{total} (> 1%) — generator defect");
+        eprintln!(
+            "ERROR: discarded {linux_nondet}/{total} (> 1%, seeds={discarded_seeds:?}) — generator defect"
+        );
     }
-    if total_diffs > 0 || too_many_discarded || runner_errors > 0 {
+    let too_many_stopped =
+        carrick_ladder::random::exceeds_stopped_early_limit(stopped_early, total);
+    if too_many_stopped {
+        eprintln!("ERROR: not compared to end {stopped_early}/{total} (> 1%)");
+    }
+    if total_diffs > 0 || too_many_discarded || too_many_stopped || runner_errors > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
