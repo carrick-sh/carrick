@@ -1,7 +1,7 @@
 {
   "program": "long_calls",
   "arch": "aarch64",
-  "program_sha256": "e0cb2b88605feea16703821e360c3ce416d46515d60411b306abfb76b3ac9479",
+  "program_sha256": "b5b2be3afca77c15b1c4e0101e531b11eba79c96a7cbb6438dc9442b7776a709",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d1c1633dc7592ced067533f1591005ffbdcabdef0356215a30fc84c21765dacd",
+    "by_sha256": "c97e673f8000c253197041a3f84e3dd9d4d84ebcc96e0b3049aa32b51afe473c",
     "noticed": [
       25,
       57,
