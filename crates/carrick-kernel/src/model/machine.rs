@@ -102,6 +102,9 @@ impl WakeLines {
         }
     }
     fn wake(&self, cpu: usize) {
+        if let Some(head) = HEADS.get(cpu) {
+            head.pending.fetch_or(1, SeqCst);
+        }
         let Some(flag) = self.pending.get(cpu) else {
             return;
         };
@@ -132,8 +135,6 @@ struct Home<S: Sys> {
     lock: SpinLock<S>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
-    /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
-    pockets: [UnsafeCell<Pocket<S>>; CPUS],
     pocket_limit: Cell<Pages>,
     kernel: OnceCell<&'static Kernel<S>>,
     program: OnceCell<Program<S>>,
@@ -171,6 +172,9 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
     HAVE_PAGES.store(false, Relaxed);
+    for head in &HEADS {
+        head.pending.store(0, SeqCst);
+    }
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
     if HOST_USED.swap(false, Relaxed) {
@@ -192,7 +196,6 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         // SAFETY: zeros are what `Owners` begins with.
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
         cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
-        pockets: [(); CPUS].map(|_| UnsafeCell::new(Pocket::empty())),
         pocket_limit: Cell::new(Pages(0)),
         kernel: OnceCell::new(),
         program: OnceCell::new(),
@@ -318,6 +321,10 @@ pub fn idle_until_wake() {
 /// Sends a simulated `Arch::wake` to `cpu`.
 pub fn wake_cpu(cpu: usize) {
     Cpu::wake(CpuId(cpu as u32));
+}
+/// Runs the real [`ThisCpu::catch_up`] on the current CPU.
+pub fn catch_up_here<const ONE: bool>() {
+    let _ = ThisCpu::<Loom<ONE>>::mine().catch_up(&mut top().lend());
 }
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
@@ -500,9 +507,9 @@ impl<const ONE: bool> Sys for Loom<ONE> {
             f(what);
         }
     }
-    /// Drains this CPU's list, as `Real::pauses` does. Whoever is ready runs whenever Loom wants that.
+    /// Runs the real `ThisCpu::catch_up`, as `Real::pauses` does. Whoever is ready runs whenever Loom wants that.
     fn pauses(at: &mut At<'_, ChangeL>) {
-        drain_here::<Self>(&mut at.lend());
+        let _ = ThisCpu::<Self>::mine().catch_up(&mut at.lend());
         if let Some(f) = ON_PAUSE.with(Cell::get) {
             f();
         }
@@ -533,10 +540,8 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         }
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
-        let cpu = HERE.with(Cell::get);
-        let pocket = home::<Self>().pockets.get(cpu)?;
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps.
-        Some(f(unsafe { &mut *pocket.get() }))
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
     fn pocket_limit(_all: Pages) -> Pages {
         home::<Self>().pocket_limit.get()

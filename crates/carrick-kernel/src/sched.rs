@@ -66,7 +66,7 @@ pub struct ThisCpu<S: Sys> {
     pub(crate) voluntary_yield: Cell<bool>,
     drain_list: DrainList,
     /// This CPU's take-only pocket of neighbouring free frames. Only this CPU ever touches it.
-    pocket: UnsafeCell<carrick_mem::Pocket<S>>,
+    pub(crate) pocket: UnsafeCell<carrick_mem::Pocket<S>>,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
