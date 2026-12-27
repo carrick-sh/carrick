@@ -6,6 +6,10 @@
 //! A process has one sum. It grows when one of its threads leaves a CPU, and whoever asks adds those that run just now. So a thread
 //! that ends is never missed, and never counted twice.
 #![deny(clippy::todo)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "a share's partner is a reader with the run queue's lock. The only writer is the thread itself, on its CPU"
+)]
 use crate::CpuSet;
 use carrick_sync::AtomU64;
 use carrick_wire::{CpuId, Ticks, check, must, wrong};
