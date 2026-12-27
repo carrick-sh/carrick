@@ -155,6 +155,10 @@ carrick_wire::mistakes! {
     /// A CPU that has found nothing sees at once what another one has published.
     NobodyNeedsABarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published"
         says "CPU 1 has had no barrier"];
+    /// A CPU that is refused looks at the page table no more, though the refusal was an exception. So a kernel that has seen that the page
+    /// is there, and only asks again, does so for ever.
+    ARefusalIsNoBarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published" says "CPU 1 finds nothing",
+        "carrick-ladder threads::a_word_that_comes_after_the_cpu_has_refused_it" says "the word was there"];
     /// A CPU never sees a new page before somebody has published it.
     NothingIsThereTooEarly => ["carrick-ladder a_new_page_may_be_there_too_early"
         says "never saw a page too early"];
