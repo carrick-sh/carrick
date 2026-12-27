@@ -39,7 +39,7 @@ fn make() -> Vec<u8> {
                 // Twelve letters come from one number.
                 (bits, left) = (next(&mut state), 12);
             }
-            let letter = LETTERS.iter().nth((bits % 32) as usize);
+            let letter = LETTERS.get((bits % 32) as usize);
             all.push(*letter.expect("one of 32"));
             (bits, left) = (bits / 32, left - 1)
         }

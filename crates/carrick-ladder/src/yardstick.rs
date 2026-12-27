@@ -67,7 +67,7 @@ pub(crate) fn link(path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Entr
     entry(path, 0o777, What::Link(target.into()))
 }
 
-/// The [`lines`](crate::lines) that slice 4 sorts.
+/// The [`lines`] that slice 4 sorts.
 pub fn four_million_lines() -> Entry {
     file(lines::PATH, lines::in_no_order())
 }
