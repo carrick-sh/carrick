@@ -1233,6 +1233,7 @@ impl<S: Sys> Frames<S> {
         };
         let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
         let is_looking = Cell::new(false);
+        let has_pockets = Cell::new(false);
         let tries = |at: &mut At<'_, H>| {
             self.free.with(at, |free, _| {
                 if !may_allocate {
@@ -1248,6 +1249,7 @@ impl<S: Sys> Frames<S> {
                     _ => (),
                 }
                 is_looking.set(found.is_none() && may_wait);
+                has_pockets.set(!free.pockets.is_empty());
                 found
             })
         };
@@ -1310,11 +1312,9 @@ impl<S: Sys> Frames<S> {
         let mut pockets_checked = false;
         while found.is_none() && may_wait {
             // Reclaim other CPUs' pockets before dropping unused program pages, so no program loses
-            // pages while free frames still sit idle in pockets.
-            if !pockets_checked
-                && !wrong!(LooksUnusedBeforePockets)
-                && self.free.with(at, |free, _| !free.pockets.is_empty())
-            {
+            // pages while free frames still sit idle in pockets. `has_pockets` from `tries` stays
+            // sound because `free.looking` is raised and blocks any new pocket refill.
+            if !pockets_checked && !wrong!(LooksUnusedBeforePockets) && has_pockets.get() {
                 match wait_for(at, true, None, &mut other, &mut looks) {
                     Some(Answer::Has(has)) => found = Some(has),
                     Some(Answer::CheckUnused) => {
