@@ -584,6 +584,8 @@ carrick_wire::mistakes! {
     /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
     ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
         says "nobody saw the new call"];
+    /// The file that slice 4 sorts has a line fewer than it says, and nobody compares it with anything.
+    ALineIsForgotten => ["carrick-ladder lines::tests::they_are_always_the_same" says "how many lines there are"];
     /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
     AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it went on"] only_on "x86_64";

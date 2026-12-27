@@ -4,6 +4,7 @@
 //!
 //! [`entries`] is the whole image. A folder on the host can't hold all of it: see [`into_folder`]. An [`archive`] can, and so can [`layers`].
 
+use crate::lines;
 use crate::programs::{self, INTERPRETS, NOTHING, Spec, TargetArch};
 use carrick_elf::{
     Address, FileHeader, FileKind, FileOffset, Ident, Machine, Segment, SegmentFlags, SegmentKind,
@@ -64,6 +65,11 @@ pub(crate) fn runs(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry
 }
 pub(crate) fn link(path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Entry {
     entry(path, 0o777, What::Link(target.into()))
+}
+
+/// The [`lines`](crate::lines) that slice 4 sorts.
+pub fn four_million_lines() -> Entry {
+    file(lines::PATH, lines::in_no_order())
 }
 
 /// One of our programs, at the root.

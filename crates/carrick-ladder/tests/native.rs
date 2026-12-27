@@ -725,7 +725,7 @@ fn each_measured_program_does_its_share() {
 fn three_rounds(line: &'static str) -> (Option<i32>, String) {
     use carrick_ladder::{
         images::Official,
-        programs::{Rounds, Runs, Starts, Timed},
+        programs::{Finds, Rounds, Runs, Starts, Timed},
     };
     let words = Timed {
         name: "three-rounds",
@@ -736,6 +736,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         touches: None,
         pairs: None,
         starts: Starts(1),
+        finds: Finds::OnlyItsOwn,
     }
     .words();
     let (path, args) = words.split_first().expect("a program");
@@ -754,9 +755,11 @@ fn a_timed_line_that_fails_ends_the_shell() {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn a_timed_line_does_all_its_rounds() {
-    use carrick_ladder::programs::{Runs, TIMED};
+    use carrick_ladder::programs::{Finds, Runs, TIMED, Timed};
     let mut lines = 0;
-    for timed in TIMED {
+    // This host has no `/lines`. `closing::each_timed_line_runs` has that one.
+    let here = |timed: &&Timed| timed.finds == Finds::OnlyItsOwn;
+    for timed in TIMED.iter().filter(here) {
         let Runs::Line(_, line) = timed.runs else {
             continue;
         };
@@ -770,6 +773,37 @@ fn a_timed_line_does_all_its_rounds() {
         lines += 1;
     }
     assert_eq!(lines, 3, "the timed lines");
+}
+
+/// Debian's `sort` in Docker says the same digest as our own sort. So does carrick: `closing::four_million_lines_are_sorted`.
+/// No mistake: it asks real Linux about a digest that `ALineIsForgotten` is about.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn linux_puts_the_lines_in_this_order() {
+    use carrick_ladder::{
+        images::Official,
+        lines,
+        native::Linux,
+        programs::{Finds, TargetArch},
+    };
+    let arch = TargetArch::host().expect("one of our two CPUs");
+    let image = Linux::to_time(arch, Some(Official::Debian), Finds::TheLines, &[]);
+    let image = image.unwrap_or_else(|why| panic!("{why}"));
+    let line = format!("sort --parallel=4 -S 600M /{} | sha256sum", lines::PATH);
+    let mut docker = std::process::Command::new("docker");
+    let run = [
+        "run",
+        "--rm",
+        "--network=none",
+        image.image(),
+        "sh",
+        "-c",
+        &line,
+    ];
+    let output = docker.args(run).output().expect("Docker");
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stdout).expect("text");
+    assert_eq!(said, lines::said_in_order(), "what Linux says")
 }
 
 #[test]
