@@ -1,0 +1,28 @@
+{
+  "program": "thread_costs",
+  "arch": "x86_64",
+  "program_sha256": "47193a1366657f9fb9c1b8107541917f6538cca7e2fc60b07374e285dd4cb1c3",
+  "args": [
+    "stack 100"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 22,
+  "stdout_sha256": "8eb725304389e99e8d2d65c23595709ff0322be643e034fade49323b6d6bc840",
+  "stdout": "every round went well\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dada7c38df819d7539fae7134d2ff49aa01d9556829027be498f09d821ccb52a",
+    "noticed": [
+      1,
+      9,
+      11
+    ],
+    "unnoticed": []
+  }
+}

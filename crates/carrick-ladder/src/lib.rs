@@ -69,6 +69,8 @@ pub mod ready;
 #[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]
+pub mod rounds;
+#[cfg(not(target_os = "none"))]
 pub mod run;
 #[cfg(not(target_os = "none"))]
 pub mod ships;
