@@ -1115,14 +1115,15 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
 
-**How it was built (2026-12-27).** `replaced` is called `execve_threads`. Two tests in `stumble.rs` do nothing else: on one CPU they go to each place that these programs come to, once without memory and once with a wait that takes a while. No time slice ends there, so a program runs the same way each time, and a run that misses its place is an error. The facts of a program say that it is one of them (`Stumbles::EachPlaceToo`). Two of its cases are too long for that, and shorter ones stand in for them:
+**How it was built (2026-12-27).** `replaced` is called `execve_threads`. Two tests in `stumble.rs` do nothing else: on one CPU they go to each place that these programs come to, once without memory and once with a wait that takes a while. No time slice ends there, so a program runs the same way each time, and a run that misses its place is an error. The facts of a program say that it is one of them (`Stumbles::EachPlaceToo`). Those cases that wait for slice 5 aren't among them. Two others are too long for that, and shorter ones stand in for them:
 
-- `execve_threads together` has about 60,000 places. Each of its six pairs is also a case of its own with one round.
+- `execve_threads together` has about 60,000 places. Each of its six pairs is also a case of its own with one round. In two of them the other thread kills the process or ends it. `another_thread_ends_an_exec_at_its_waits` makes that come in the middle of the `execve`, at each place where that waits.
 - `first_mutex` waits at the same few places hundreds of times. `first_mutex briefly` has the same threads and the same lock, and adds 4,004 times.
 
 **What isn't tried for certain:**
 
-- *A place of `execve_threads` or `execve_threads fails` that a run doesn't get to.* They have a thread that computes, so slices have to end, and one may end somewhere else. The list may come from a rare order too. So if places are missed, another list is made, and runs go to what is left of both, up to three times. What is left then is named, and the test is green.
+- *An `execve` that lacks memory at the moment when another thread ends the process.* Each is tried alone, and for a `fork` both at once.
+- *A place of `execve_threads` or `execve_threads fails` that a run doesn't get to.* They have a thread that computes, so slices have to end, and one may end somewhere else. The list may come from a rare order too. So if places are missed, another list is made, and runs go to what is left of both, up to three times. What is left then is named. The test is red only if more than a tenth is left of every list.
 - *A place that comes up only with two CPUs, or only if the threads come in a rare order.* The list is made by one run on one CPU, so nobody names these. With two CPUs, chance picks a few places among them: `memory_may_run_out_anywhere` and `every_wait_may_take_a_while`. The models and `tests/fake_linux` make some of these meetings happen.
 - *Memory that is missing for good from one place on.* The same two tests try that as time allows.
 

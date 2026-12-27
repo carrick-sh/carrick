@@ -4,7 +4,9 @@ const AFTER: Option<After> = After::ends(
     &[exits(0), exits(1)],
     "it says how its children have ended, and goes on. Without a pipe or a child it gives up",
 );
-// Either thread may end the process, and which one was first is luck. So such a pair says the same if there is never a new program.
+// Either thread may end the process, and on several CPUs which one was first is luck. So such a pair says the same if there is never a new
+// program. On one CPU the `execve` begins first, and each wait in it lets the other thread go on. There
+// `another_thread_ends_an_exec_at_its_waits` has seen the process end in the middle of its `execve` at every wait but the last one.
 const MAY_NEVER_BEGIN: &[Miss] = &[
     Miss {
         name: "execve",

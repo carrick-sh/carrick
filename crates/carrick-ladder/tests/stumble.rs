@@ -276,6 +276,8 @@ struct Stumbles {
     is_wrong: Arc<AtomicBool>,
     /// What the thread was about that has stumbled first in the last [`run`](Stumbles::run). `None` if none has.
     about: Option<Doing>,
+    /// All places that the program came to in that run. `None` if it's too many.
+    went: Option<Vec<Place>>,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -302,6 +304,7 @@ impl Stumbles {
             hello: Program::new(&Case::plain("hello")),
             is_wrong: Arc::default(),
             about: None,
+            went: None,
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -347,6 +350,7 @@ impl Stumbles {
         // Also if it has never ended.
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
+        self.went = self.test().list().map(Iterator::collect);
         Ok(Ran {
             unused: self.unused() - before,
             ..ran?
@@ -1120,12 +1124,13 @@ impl<'a> Trial<'a> {
     }
     /// To each of its places, whatever the budget says, and says which of them no run got to. If no slice ends, each run has to get there.
     /// Otherwise a run that never got there says nothing about its place, and the list itself may come from a rare order. So then there is
-    /// another list, and runs go to whatever is left of both. Each of those has to do what it does on Linux too.
+    /// another list, and runs go to whatever is left of all. Each of those has to do what it does on Linux too.
     fn goes_to_each(&mut self, its: &Places) -> ControlFlow<(), Vec<Place>> {
         /// So many lists. With slices, about one of 100 runs misses its place.
-        const LISTS: u32 = 3;
-        let mut left = self.lists(its)?;
-        for more in (0..LISTS).rev() {
+        const LISTS: usize = 3;
+        let mut lists = vec![self.lists(its)?];
+        loop {
+            let left = self.not_tried(&lists);
             for &place in &left {
                 if wrong!(APlaceIsLeftToChance) && !self.budget.has_room() {
                     break;
@@ -1138,17 +1143,37 @@ impl<'a> Trial<'a> {
                     return ControlFlow::Break(());
                 }
             }
-            left.retain(|place| !self.got_to.contains(place));
-            if left.is_empty() {
+            let is_all = self.not_tried(&lists).is_empty();
+            if is_all || lists.len() == LISTS || wrong!(ARareListIsTheOnlyOne) {
                 break;
             }
-            if more > 0 && !wrong!(ARareListIsTheOnlyOne) {
-                let again = self.looks()?;
-                left.extend(self.lists(&again)?);
-                left.retain(|place| !self.got_to.contains(place))
-            }
+            let again = self.looks()?;
+            lists.push(self.lists(&again)?)
         }
-        ControlFlow::Continue(left.into_iter().collect())
+        self.has_tried_most(&lists)?;
+        ControlFlow::Continue(self.not_tried(&lists))
+    }
+    /// Of all these, those that no run got to.
+    fn not_tried(&self, lists: &[BTreeSet<Place>]) -> Vec<Place> {
+        let all: BTreeSet<_> = lists.iter().flatten().copied().collect();
+        all.difference(&self.got_to).copied().collect()
+    }
+    /// The places of a list from a rare order may never come again. But one of the lists is of an order that does, and hardly any of its
+    /// places may be left.
+    fn has_tried_most(&mut self, lists: &[BTreeSet<Place>]) -> ControlFlow<()> {
+        /// One in so many may be left. Beside 16 busy processes it was 1 in 18 once, of a rare list, and mostly none.
+        const ONE_IN: usize = 10;
+        let left = |list: &BTreeSet<Place>| list.difference(&self.got_to).count();
+        let is_enough = |list: &BTreeSet<Place>| left(list) * ONE_IN <= list.len();
+        if lists.iter().any(is_enough) || wrong!(ManyPlacesMayBeLeft) {
+            return ControlFlow::Continue(());
+        }
+        let each: Vec<_> = (lists.iter())
+            .map(|list| format!("{} of {}", left(list), list.len()))
+            .collect();
+        let why = format!("too many places are left: {}", each.join(", "));
+        self.goes_wrong(&self.who(), &why);
+        ControlFlow::Break(())
     }
     /// All places, or it's a mistake.
     fn lists(&mut self, its: &Places) -> ControlFlow<(), BTreeSet<Place>> {
@@ -1275,7 +1300,9 @@ fn stumbles(
             return trial.wrong;
         }
         // Either way it has said what is wrong.
-        let left = match together.goes {
+        // Whoever names a place wants to go there and nowhere else.
+        let goes = spot.map_or(together.goes, |_| Goes::AsTimeAllows);
+        let left = match goes {
             Goes::AsTimeAllows => {
                 let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes(&its, spot);
                 Vec::new()
@@ -1292,7 +1319,7 @@ fn stumbles(
             trial.all,
             begin.elapsed()
         );
-        if together.goes == Goes::ToEachPlace {
+        if goes == Goes::ToEachPlace {
             for place in left {
                 let place = its.name(Spots::At(place));
                 writeln!(io::stderr(), "{LEFT_OUT}{name}, {what:?}, at {place}")
@@ -1590,6 +1617,19 @@ fn a_place_that_nobody_got_to_is_named() {
             let is_tried = |place| trial.got_to.contains(place) || is_missed(place);
             let is_all = real.iter().all(is_tried);
             assert!(is_all, "a rare order has made the only list");
+            // If every list is like that, hardly anything was tried.
+            let is_enough = |lists: &[BTreeSet<Place>]| {
+                let together = Together::default();
+                let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
+                trial.got_to = real.iter().copied().collect();
+                trial.has_tried_most(lists).is_continue()
+            };
+            let rare = || BTreeSet::from([nobodys]);
+            assert!(is_enough(&[rare(), real.iter().copied().collect()]));
+            assert!(
+                !is_enough(&[rare(), rare()]),
+                "nobody minds how many are left"
+            );
             // If no slice ends, that is no luck, and something is wrong.
             let together = Together::default();
             let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
@@ -1942,6 +1982,65 @@ fn a_kill_ends_an_exec_at_each_wait() {
         }
         println!("it was killed at {kills} places");
         assert!(kills > 1, "an `execve` waits for more than its `narrow`")
+    })
+}
+/// A thread calls `execve`, and each wait in there lets another thread go on, which kills the process or ends it. So either the old program
+/// ends in the middle of its `execve`, or the new one is there and the other thread is gone. The program can't tell which, and says the same.
+/// The kernel's list of places does: the new program comes to some of its own.
+///
+/// With one CPU and no slices, only a wait lets the other thread go on. So no time decides about that.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn another_thread_ends_an_exec_at_its_waits() {
+    /// The first thread of the program's child calls `execve`.
+    const WHO: u32 = 2;
+    carrick_bare::alone(LIMIT, || {
+        for name in ["execve_threads-pair-kills", "execve_threads-pair-ends-all"] {
+            let all = Program::all(|one| one == name);
+            let [program] = &all[..] else {
+                panic!("there is one `{name}`")
+            };
+            let mut test = Stumbles::new(1);
+            test.test().no_slice_ends();
+            let its = test.looks_at(program, Stumble::WaitOnce, 0);
+            let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+            let mut kinds = its.kinds.iter();
+            let exec = kinds.find(|turns| turns.first.who == WHO && is_an_execve(turns.kind.doing));
+            let exec = exec
+                .unwrap_or_else(|| panic!("{name}: no `execve` begins"))
+                .first
+                .errand;
+            let list = its.list.as_ref().expect("it has few places");
+            // What it's about after its `execve`, and it leaves once, however it ends.
+            let new_ones = |list: &[Place]| {
+                let after = list.iter().filter(|it| it.who == WHO && it.errand > exec);
+                after.map(|it| it.errand).collect::<BTreeSet<_>>().len()
+            };
+            assert!(new_ones(list) > 1, "{name}: there is no new program");
+            let (mut cut, mut late) = (0, 0);
+            for &place in list
+                .iter()
+                .filter(|place| (place.who, place.errand) == (WHO, exec))
+            {
+                let budget = &mut Budget::of_one_in(1);
+                let came = test.stumble(program, Stumble::WaitOnce, Spots::At(place), budget);
+                let came = came.unwrap_or_else(|why| panic!("{name}, {place}: {why}"));
+                assert_ne!(came, Came::Missed, "{name}, {place}");
+                let went = test.went.as_ref().expect("it has few places");
+                if new_ones(went) > 1 {
+                    late += 1
+                } else {
+                    cut += 1
+                }
+            }
+            println!(
+                "{name}: {cut} times in the middle of its `execve`, and {late} times too late"
+            );
+            assert!(cut > 1, "{name}: nobody ends an `execve` that has begun")
+        }
     })
 }
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),

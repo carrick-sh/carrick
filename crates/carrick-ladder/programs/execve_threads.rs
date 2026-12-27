@@ -429,12 +429,18 @@ fn beside_processes(rounds: usize) {
 extern "C" fn ends(_: u64) {
     at_once(2)
 }
-extern "C" fn ends_all(_: u64) {
+/// With one CPU, whoever comes to the line last goes on at once, and the other one would never begin its `execve`. So this lets it go first.
+/// Then the two meet only if the `execve` has to wait for something, and a test can make it do that at each place.
+fn once_it_has_begun() {
     at_once(2);
+    must(call(SCHED_YIELD, []));
+}
+extern "C" fn ends_all(_: u64) {
+    once_it_has_begun();
     exit(7)
 }
 extern "C" fn kills(_: u64) {
-    at_once(2);
+    once_it_has_begun();
     send(SIGKILL)
 }
 extern "C" fn makes_threads(_: u64) {
