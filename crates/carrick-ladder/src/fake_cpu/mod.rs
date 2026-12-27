@@ -197,11 +197,13 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
-            stands: AtomicU64::new(if env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run") {
-                0
-            } else {
-                1
-            }),
+            stands: AtomicU64::new(
+                if env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run") {
+                    0
+                } else {
+                    1
+                },
+            ),
             ticking: AtomicBool::new(false),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -541,6 +543,7 @@ impl Machine {
                     self.too_late()
                 }
                 self.ring(one, alarm);
+                note_clock_rang();
                 alarm = one.alarm();
                 continue;
             }
@@ -553,6 +556,17 @@ impl Machine {
             let next = one.clock.wait_timeout(alarm, wait);
             alarm = next.expect("a panic ends the process").0;
         }
+    }
+}
+/// Records once per test process when a running clock rings an alarm, so `scripts/short-slices.sh`
+/// fails if the clock never ran.
+fn note_clock_rang() {
+    static RANG: AtomicBool = AtomicBool::new(false);
+    if RANG.load(Relaxed) || RANG.swap(true, Relaxed) {
+        return;
+    }
+    if let Some(path) = env::var_os("CARRICK_FAKE_CLOCK_LOG") {
+        let _written = std::fs::write(path, b"1").is_ok();
     }
 }
 

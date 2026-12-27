@@ -2315,6 +2315,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
             })
         });
         let mut slow = Slow::new(PAGE);
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run advancing time before the test asks.
         host.stop_the_clock();
         launch_as(&mut host, SLEEPER, 1, [0; 3], &code(&[LEAVE]));
         host.hold(FIRST);

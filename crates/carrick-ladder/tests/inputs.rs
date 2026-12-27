@@ -1075,6 +1075,7 @@ fn copy_killed_in_the_middle(name: &str, mode: u64) {
         *LAST_OUTCOME.lock().expect("outcome lock") = None;
         let input: Vec<u8> = (0..=250).cycle().take(1 + MID_PAGES).collect();
         let (mut host, mut slow) = (boot_mid(1), Slow::new(ROOM));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting at MID_HOLD.
         host.stop_the_clock();
         host.hold(MID_HOLD);
         if mode == 0 {

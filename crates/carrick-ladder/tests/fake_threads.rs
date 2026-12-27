@@ -235,6 +235,7 @@ fn a_finding_waits_for_nobody() {
         if cpu == CpuId(0) {
             FakeCpu::halt(HaltCode(9))
         }
+        FakeCpu::let_the_clock_run();
         // The process ends long before.
         let too_late = FakeCpu::now().0 + 10 * FakeCpu::HZ;
         while FakeCpu::now().0 < too_late {

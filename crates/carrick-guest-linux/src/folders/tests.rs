@@ -397,6 +397,7 @@ fn a_child_seeks_back(when: When) {
         When::InThePause => 1,
     });
     if matches!(when, When::InThePause) {
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run interrupting the pause.
         host.stop_the_clock();
     }
     let image = tree((0..600).map(|n| format!("{n}")));

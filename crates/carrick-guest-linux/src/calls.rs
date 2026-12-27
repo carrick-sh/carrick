@@ -705,6 +705,7 @@ fn a_closed_output_is_heard_before_the_cpu_sleeps() {
 /// for that alone, as it must if the program's container goes on.
 fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
     let mut host = boot_on(1);
+    // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run interrupting between steps.
     host.stop_the_clock();
     let here = u64::from(DATA);
     let there = here + 1024;

@@ -104,6 +104,7 @@ fn no_wake_falls_between_the_last_look_and_the_sleep() {
     alone("no_wake_falls_between_the_last_look_and_the_sleep", || {
         static TURN: AtomicU32 = AtomicU32::new(0);
         Fake::run(setup(2), |cpu, _, _| {
+            FakeCpu::let_the_clock_run();
             for turn in (0..TURNS).filter(|turn| turn % 2 == cpu.0) {
                 if turn % 64 < 2 {
                     FakeCpu::alarm(Some(after(Duration::from_secs(10))))

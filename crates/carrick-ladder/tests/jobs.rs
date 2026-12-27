@@ -325,6 +325,7 @@ struct Busy {
 impl Busy {
     fn new() -> Busy {
         let mut host = boot(1);
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting between busy steps.
         host.stop_the_clock();
         Busy {
             host,
@@ -447,6 +448,7 @@ fn a_command_without_an_interrupt() {
 fn an_answer_without_an_interrupt() {
     alone("an_answer_without_an_interrupt", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting the writer.
         host.stop_the_clock();
         // The stream is full, so the last byte waits until the host has taken the first page.
         let full = Step::Repeat {
@@ -484,6 +486,7 @@ fn an_answer_without_an_interrupt() {
 fn a_program_kills_another_one() {
     alone("a_program_kills_another_one", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting before the kill.
         host.stop_the_clock();
         let first = [
             STUCK_CHILD,
@@ -518,6 +521,7 @@ fn a_killer_keeps_its_cpu() {
     const TIMES: u64 = if cfg!(miri) { 2 } else { 100 };
     alone("a_killer_keeps_its_cpu", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting the killer.
         host.stop_the_clock();
         let again = Step::Repeat {
             back: 4,
@@ -572,6 +576,7 @@ fn a_kill_while_every_cpu_computes() {
     alone("a_kill_while_every_cpu_computes", || {
         let killer = [STUCK_CHILD, KILL_IT, Step::Load(HERE), LEAVE];
         let (mut host, mut slow) = apart(&code(&[&APART[..], &killer].concat()));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run preempting before both CPUs hold.
         host.stop_the_clock();
         host.hold(THERE);
         launch(&mut host, 2, [0; 3], &code(&[Step::Load(THERE), LEAVE]));
@@ -635,6 +640,7 @@ fn a_time_comes_before_its_alarm() {
             })
         });
         let mut slow = Slow::new(PAGE);
+        // Stopped so the test can advance time with host.time_passes(HOUR) and hold off slice alarms.
         host.stop_the_clock();
         launch_as(&mut host, SLEEPER, 1, [0; 3], &code(&[LEAVE]));
         about_to_call(&mut host, &mut slow, 2);
@@ -670,6 +676,7 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
     ];
     alone("a_slice_ends_each_three_ms_and_never_alone", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Stopped so the test advances time by hand to measure the 3 ms slice alarm.
         host.stop_the_clock();
         host.hold(THERE);
         launch(&mut host, 1, [0; 3], &code(&spin));
@@ -879,6 +886,7 @@ fn a_machine_stops_before_an_old_alarm() {
             })
         });
         let mut slow = Slow::new(PAGE);
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run advancing time before the test asks.
         host.stop_the_clock();
         launch_as(&mut host, LEAVER, 1, [0; 3], &code(&[LEAVE]));
         serve(&mut host, &mut slow);
@@ -925,6 +933,7 @@ fn an_interrupt_for_nobody_is_no_switch() {
 fn a_switch_for_three_passes() {
     alone("a_switch_for_three_passes", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run adding slice-end switches to the count.
         host.stop_the_clock();
         // The control thread's first switch isn't one of theirs.
         serve(&mut host, &mut slow);
