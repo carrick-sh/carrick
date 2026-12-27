@@ -11,6 +11,7 @@ use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
 
 mod pauses;
 mod random;
+mod soon;
 
 /// The bytes of a file whose name is one letter. No two files begin alike, and neither do two of its pages that are close together or a few
 /// times 2 MiB apart.
@@ -44,11 +45,14 @@ impl Files {
         let root = Node::root_of(FakeCpu::image(image.file())).expect("a good image");
         Files { image, root }
     }
-    fn object(&self, cx: &mut Cx, name: char) -> Ref<MemObject<Fake>> {
+    fn node(&self, cx: &mut Cx, name: char) -> Node<Fake> {
         let mut text = [0; 4];
         let name = Name::new(name.encode_utf8(&mut text).as_bytes()).expect("a name");
         let file = (self.root).lookup(&mut cx.at, &cx.me, name, Until::default());
-        let file = file.expect("it isn't damaged").expect("it's there");
+        file.expect("it isn't damaged").expect("it's there")
+    }
+    fn object(&self, cx: &mut Cx, name: char) -> Ref<MemObject<Fake>> {
+        let file = self.node(cx, name);
         file.object(&mut cx.at).expect("it's a file")
     }
     /// All that is in the host's file.

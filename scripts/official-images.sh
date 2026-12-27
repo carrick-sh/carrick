@@ -33,7 +33,7 @@ its images closing::debians_sort_with_threads
 its images closing::four_million_lines_are_sorted closing::four_million_lines_are_sorted_on_a_busy_host
 its images closing::a_loop_reads_all_of_a_pipeline closing::a_loop_waits_for_the_embedder
 its images closing::a_megabyte_is_sorted closing::a_neighbour_is_killed closing::nothing_is_left_of_two_thousand_starts
-its images closing::what_a_start_costs closing::each_timed_line_runs
+its images closing::what_a_start_costs closing::what_a_first_use_asks_of_the_host closing::each_timed_line_runs
 # Only a build with planted mistakes has the places where memory runs out. `RUSTFLAGS` replaces what `.cargo/config.toml` says for the
 # arm64 kernel, so that is here too.
 planted="--cfg carrick_planted"
