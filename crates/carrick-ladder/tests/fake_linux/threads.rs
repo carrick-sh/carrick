@@ -7,15 +7,15 @@ const GETPGID: u64 = 121;
 const GETSID: u64 = 124;
 const GETTID: u64 = 186;
 const TKILL: u64 = 200;
-const FUTEX: u64 = 202;
+pub(super) const FUTEX: u64 = 202;
 const SET_TID_ADDRESS: u64 = 218;
 pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
 const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
 /// Operations of futex(2), and the flag for a number that only this process means.
-const WAIT: u32 = 0;
-const WAKE: u32 = 1;
+pub(super) const WAIT: u32 = 0;
+pub(super) const WAKE: u32 = 1;
 const PRIVATELY: u32 = 128;
 pub(super) const THIRD: u64 = SECOND + 8;
 pub(super) const FOURTH: u64 = THIRD + 8;
@@ -26,10 +26,10 @@ pub(super) const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
 pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
-const WORD: u32 = GIVES + 0x40;
+pub(super) const WORD: u32 = GIVES + 0x40;
 const BESIDE: u32 = WORD + 8;
 
-fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
+pub(super) fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
     let time = 0;
     [
         FUTEX,
@@ -62,7 +62,7 @@ pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
 pub(super) const PLACES: u32 = 6;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
-fn so_many(woken: u32) -> Answer {
+pub(super) fn so_many(woken: u32) -> Answer {
     ByteCount::capped(woken as usize).into()
 }
 impl Family {

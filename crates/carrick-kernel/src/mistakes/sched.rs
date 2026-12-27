@@ -174,7 +174,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
-        says "alone on CPU must set no alarm"];
+        says "alone on CPU must set no alarm",
+        "carrick-ladder what_nobody_waits_for_costs_exactly_this" says "Alarm: "];
     /// Each queued thread interrupts a busy CPU instead of waiting for slices.
     EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
         says "no interrupt"];

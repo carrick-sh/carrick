@@ -1098,7 +1098,9 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-Two of these were predicted lower for two CPUs. A number is new before anybody is woken for it. So a wake may come late, find somebody who sleeps for the next one already, and make it ask once more. **No count shows an alarm.** The test sees only that nobody else gets the CPU.
+Two of these were predicted lower for two CPUs. A number is new before anybody is woken for it. So a wake may come late, find somebody who sleeps for the next one already, and make it ask once more. **No alarm** is a count too since #5195: `Count::Alarm` is 0 over the machine's whole life.
+
+**The clock may change three of them on one CPU:** calls, switches and `GaveWay`. If others wait, a thread loses its CPU after 3 ms, wherever it is, and on a busy host that comes at any moment. Without such a cut the numbers are exact. `carrick-ladder/src/rounds.rs` has the one rule for how far each cut may move one, with the reason, and every test in `children.rs` that asks for exact numbers goes through it. `fake_linux/clocks.rs` stops the clock and cuts each of these programs at every moment, at every two and at every three. So these bounds aren't guessed, and none is too large.
 
 **Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each of carrick's turns pays for the first read of the file, as somebody who starts a machine does. Docker's turns don't, but for the first one: they share one host, and it keeps the file in its memory. That counts against us, and we leave it so. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
 
@@ -1120,7 +1122,7 @@ On KVM the largest part of the difference is no thread and no lock. It's the fir
 - **Futexes:** 799 to 1,010 calls, and the number hardly grows with the lines. At 50 µs each, all of them would be about 4% of the time.
 - **Flushes:** none. Nothing that several threads have touched is unmapped before the end, but for a stack at each thread's end.
 
-*Planted:* `ACountIsRounded`.
+*Planted:* `ACountIsRounded`, `ACutExcusesEverything`, `ACutIsNoExcuse`, `AnAlarmForNobody`, `AWakeTakesTwoMore`, `AThreadTakesTwoMore`, `WhatNobodyTouchedIsFlushed`.
 
 *Done when* all of it holds on both hosts.
 
