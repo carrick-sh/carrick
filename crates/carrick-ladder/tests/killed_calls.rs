@@ -22,7 +22,7 @@ const MEMORY: u64 = 512 << 20;
 /// how long anything took, and only prints that. Once killed, a process with 60,000 mappings takes 10 ms to go, and its CPU doesn't give way
 /// in between (#5306). No limit here may be so short.
 #[track_caller]
-fn ends_in_the_middle(call: &'static str) {
+fn ends_in_the_middle(call: &'static str, besides: &'static [&'static str]) {
     alone(LIMIT, move || {
         let kernel = System::from_kernel_file(build_kernel("carrick-ladder", "kernel-test"));
         let machine = Machine::builder(kernel).cpus(1).memory(MEMORY);
@@ -33,15 +33,16 @@ fn ends_in_the_middle(call: &'static str) {
         let said = String::from_utf8_lossy(&output.stdout.bytes);
         println!("{call}:\n{said}");
         assert_eq!(status(output.end), RecordStatus::Exited(0), "{output:?}");
-        for line in [
+        let all = [
             "its end 9",
             "another process had a turn in the middle 1",
             "the call came back 0",
             "its child has run 0",
             "another child is there -10",
-        ] {
+        ];
+        for line in all.iter().chain(besides) {
             assert!(
-                said.lines().any(|said| said == line),
+                said.lines().any(|said| said == *line),
                 "a long {call} on one CPU: not {line:?}, but\n{said}"
             )
         }
@@ -51,15 +52,15 @@ fn ends_in_the_middle(call: &'static str) {
 }
 #[test]
 fn a_kill_comes_in_the_middle_of_a_long_fork() {
-    ends_in_the_middle("fork")
+    ends_in_the_middle("fork", &[])
 }
 #[test]
 fn a_kill_comes_in_the_middle_of_a_long_close() {
-    ends_in_the_middle("close")
+    ends_in_the_middle("close", &["the end of the process closed the last one 1"])
 }
 /// The program that only computes loses its CPU after each slice. If this one is red, the two above say nothing about calls.
 /// No mistake: every test with two programs on one CPU notices a slice that never ends. This one shows what a wait is like without a call.
 #[test]
 fn a_kill_ends_whoever_computes() {
-    ends_in_the_middle("computes")
+    ends_in_the_middle("computes", &[])
 }

@@ -244,7 +244,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
-- **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
+- **`clock_gettime`:** Every clock but those that say how long another process or thread has worked, by its number: ENOSYS. How long the own process and thread have worked is there. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
@@ -645,6 +645,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **On x86-64 the counter of one CPU may be a little ahead of another's.**
   It is if the host's own are, and by as much: about 75 ticks, or 30 ns, on some virtual machines. A program that reads the counter itself (`rdtsc`) on two CPUs can then see it go back, as it can on that host without carrick. With `clock_gettime` nobody has seen that ([#5028](https://github.com/carrick-sh/carrick/issues/5028)).
   *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
+
+- **CPU time is the time that a thread has a CPU, to the tick.**
+  What a CPU does between two threads counts for nobody. If the host takes the CPU away for a while, that counts for the thread that had it.
+  *Why:* The first is the kernel's own work, and short. Of the second, nobody tells the machine.
 
 - **The wall clock follows the host's, once a second.**
   If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second, so it doesn't go back unless the host pauses the clock thread for more than half a second between reading the counter and writing the new setting (in which case it can go back once by at most a tenth of what is over, at most 100 ms). If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. When the wall clock moves ahead (by a jump or a faster correction), the host tells the kernel and sleepers waiting on a wall-clock time wake and re-check against the new setting; when it moves back, they re-check when their timer expires and sleep on until the new time. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.

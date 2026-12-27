@@ -855,8 +855,13 @@ const CHANGED: &[Count] = if rounds::TELLS_OF_A_RIGHT {
 /// So often is each line done, and then twice as often.
 const LINES: u64 = 100;
 /// So many rounds, in the shell, on one CPU, and twice as many. Nothing depends on who is faster there. What the clock may change is what
-/// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`]. Says what each round costs, and that's what is `listed` if it can be.
-fn each_round(image: &Image, does_it: &str) -> impl Fn(&[Count], Option<u64>, Cut) -> u64 {
+/// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`].
+struct TwoRuns {
+    does_it: &'static str,
+    some: Counts,
+    twice: Counts,
+}
+fn each_round(image: &Image, does_it: &'static str) -> TwoRuns {
     let [some, twice] = [LINES, 2 * LINES].map(|rounds| {
         let machine = machine(1);
         // Both numbers have as many digits, and so have all that the shell counts with.
@@ -868,16 +873,27 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(&[Count], Option<u64>, Cu
         assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
         stop(machine)
     });
-    let does_it = does_it.to_owned();
-    move |what, listed, cut| {
-        let runs = [&some, &twice].map(|all| {
+    TwoRuns {
+        does_it,
+        some,
+        twice,
+    }
+}
+impl TwoRuns {
+    /// How often both runs did one of these.
+    fn did(&self, what: &[Count]) -> [Did; 2] {
+        [&self.some, &self.twice].map(|all| {
             let each = what.iter().map(|&what| Did::of(&all.kernel, what));
             each.reduce(|one, other| Did {
                 times: one.times + other.times,
                 ..one
             })
             .expect("something to count")
-        });
+        })
+    }
+    /// What each round costs, and that's what is `listed` if it can be.
+    fn each(&self, what: &[Count], listed: Option<u64>, cut: Cut) -> u64 {
+        let (runs, does_it) = (self.did(what), self.does_it);
         let is_right = |each: &u64| cut.each_did(LINES as i64, runs, *each as i64).is_ok();
         if let Some(listed) = listed.filter(is_right) {
             return listed;
@@ -899,7 +915,8 @@ fn what_a_start_costs() {
         let debian = packed(Official::Debian);
         let mut wrong = Vec::new();
         for line in COSTS {
-            let each = each_round(&debian, line.does);
+            let rounds = each_round(&debian, line.does);
+            let each = |what: &[Count], listed, cut| rounds.each(what, listed, cut);
             for nothing in [
                 Count::Request,
                 Count::Doorbell,
@@ -939,16 +956,43 @@ fn what_a_start_costs() {
                 "{}",
                 line.does
             );
-            let changed = each(
-                CHANGED,
-                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
-                reads_first,
-            );
             let asked = listed.is_none_or(|listed| listed.rights.is_some());
             let rights = asked.then(|| each(&[Count::RightBack], of(rights), whose_right));
+            let cuts = rounds.did(CHANGED).map(|run| run.cuts);
+            println!("`{}`: {cuts:?} cuts", line.does);
+            let wants = [
+                of(|cost| cost.faults),
+                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
+            ];
+            let does = [&[Count::Fault][..], CHANGED];
+            let [faults, changed] = match (line.does, wants) {
+                (A_FORK, [Some(faults), Some(entries)]) => {
+                    if reads_first.allows(cuts[0] + cuts[1]) >= LINES as i64 {
+                        println!("  with so many, one page more in each round wouldn't show here")
+                    }
+                    let runs = does.map(|what| rounds.did(what));
+                    let listed = [faults, entries].map(|n| n as i64);
+                    let costs = rounds::faults_and_entries(LINES as i64, runs, listed, reads_first);
+                    costs.map_or_else(
+                        |more| {
+                            wrong.push(format!(
+                                "`{}`: faults and entries, more by {more:?} in {LINES} rounds, and {cuts:?} cuts can't explain that",
+                                line.does
+                            ));
+                            // Of each round to the nearest whole number, for the comparison below.
+                            [0, 1].map(|n| {
+                                let further = (more[n] as f64 / LINES as f64).round();
+                                (listed[n] + further as i64) as u64
+                            })
+                        },
+                        |costs| costs.map(|n| n as u64),
+                    )
+                }
+                _ => [0, 1].map(|n| each(does[n], wants[n], reads_first)),
+            };
             let mut costs = Cost {
                 calls: exact(Count::Call, of(|cost| cost.calls)),
-                faults: each(&[Count::Fault], of(|cost| cost.faults), reads_first),
+                faults,
                 flushes: changed,
                 rights,
                 copied: exact(Count::PageCopied, of(|cost| cost.copied)),

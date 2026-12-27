@@ -33,6 +33,7 @@ jobs:
           - contended contended-long trees
           - forks-beside-maps forks-beside-writes writes-beside-forks
           - vforks-beside-maps vforks-beside-writes
+          - phases-20 phases-100 phases-500 phases-change
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |

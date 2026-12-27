@@ -241,6 +241,40 @@ fn a_threads_number_goes_last() {
         stop(host)
     })
 }
+/// Two threads work for a second. One of them ends, and the other works for another one. So the process has worked for three.
+#[test]
+fn a_thread_that_has_gone_has_worked() {
+    let [of_the_process, of_the_thread] = CPU_TIMES;
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.sees(of_the_thread, [1, 0]);
+    all.sees(of_the_process, [2, 0]);
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.comes_to(SECOND);
+    all.sees(of_the_thread, [2, 0]);
+    all.sees(of_the_process, [3, 0]);
+    all.ends();
+    alone("threads::a_thread_that_has_gone_has_worked", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 2, "both work");
+        for place in [FIRST, SECOND] {
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(place);
+            slow.serve(&mut host, |_, _| ())
+        }
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        stop(host)
+    })
+}
 /// sigaltstack(2): a new thread has none, and its maker keeps its own.
 #[test]
 fn a_new_thread_has_no_other_stack() {
@@ -1705,6 +1739,44 @@ fn an_idle_cpu_keeps_its_alarm() {
         host.time_passes(Ticks(10 * SLICE.0));
         assert_eq!(host.ring_due(), 0, "it rings once");
         assert_eq!(alarms(&host), 1, "an idle CPU sets no alarm");
+        stop(host)
+    })
+}
+/// One CPU, and its old alarm rings after 3 ms. Meanwhile a program sleeps for 10 ms. The old alarm comes first and wakes nobody, the CPU
+/// sets another one then, and the program goes on in time.
+#[test]
+fn an_old_alarm_before_a_sleepers_time() {
+    const MS: u64 = FakeCpu::HZ / 1000;
+    let mut forks = Family::new();
+    let child = forks.here();
+    forks.ends();
+    let forks_begins = forks.here();
+    forks.forks(child, 2);
+    forks.waits_for_a_good_one(2);
+    forks.ends();
+    let mut sleeps = Family::new();
+    let sleeps_begins = sleeps.here();
+    sleeps.puts(&[0, 10_000_000]);
+    sleeps.does([super::sleeping::NANOSLEEP, TAKES.into(), 0]);
+    sleeps.ends();
+    alone("threads::an_old_alarm_before_a_sleepers_time", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&forks.0, forks_begins.0));
+        slow.serve(&mut host, |_, _| ());
+        launch_linux(&mut host, 2, [0; 3], &program(&sleeps.0, sleeps_begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let mut rang = Vec::new();
+        for ms in 1..=12 {
+            host.time_passes(Ticks(MS));
+            if host.ring_due() == 1 {
+                rang.push(ms)
+            }
+            slow.serve(&mut host, |_, _| ());
+            let is_over = slow.news.contains(&(2, EXITED));
+            assert_eq!(is_over, ms >= 10, "whether it's over after {ms} ms");
+        }
+        assert_eq!(rang, [3, 10], "when an alarm rang");
+        assert_eq!(host.counts()[Count::Alarm as usize], 2, "alarms");
         stop(host)
     })
 }
