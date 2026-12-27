@@ -5,9 +5,12 @@
 //! after. nanosleep(2) and clock_nanosleep(2): a sleep lasts at least as long as somebody has asked for, and one with TIMER_ABSTIME ends
 //! no earlier than that time.
 //!
+//! If one ends too early, the program also says which one was the first: how often its thread had slept before, how long it should have
+//! been and how long it was. A sleep for a time has an even number, and one until a time an odd one.
+//!
 //! How much longer it takes is no part of the answer: nobody knows.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 mod shared;
 mod shared_signals;
@@ -21,9 +24,10 @@ const THREADS: u64 = 4;
 
 static SLEPT: AtomicU64 = AtomicU64::new(0);
 static TOO_EARLY: AtomicU64 = AtomicU64::new(0);
+/// The first of those: its number, how long it should have been, and how long it was.
+static FIRST: [AtomicI64; 3] = [const { AtomicI64::new(0) }; 3];
 
 extern "C" fn sleeps(times: u64) {
-    let mut too_early = 0;
     for n in 0..times as i64 {
         // 1 to 64,999 nanoseconds, in no order.
         let long = 1 + n * 7_919 % 64_999;
@@ -39,10 +43,14 @@ extern "C" fn sleeps(times: u64) {
             )
         };
         must(answer);
-        too_early += u64::from(time_by(MONOTONIC) - begin < long);
+        let was = time_by(MONOTONIC) - begin;
+        if was < long && TOO_EARLY.fetch_add(1, Ordering::SeqCst) == 0 {
+            for (place, what) in FIRST.iter().zip([n, long, was]) {
+                place.store(what, Ordering::SeqCst)
+            }
+        }
     }
     SLEPT.fetch_add(times, Ordering::SeqCst);
-    TOO_EARLY.fetch_add(too_early, Ordering::SeqCst);
 }
 
 fn main(start: Start) {
@@ -56,8 +64,12 @@ fn main(start: Start) {
         thread.join()
     }
     say(b"so many sleeps ", SLEPT.load(Ordering::SeqCst) as i64);
-    say(
-        b"  ended too early ",
-        TOO_EARLY.load(Ordering::SeqCst) as i64,
-    );
+    let too_early = TOO_EARLY.load(Ordering::SeqCst) as i64;
+    say(b"  ended too early ", too_early);
+    if too_early > 0 {
+        let [n, long, was] = FIRST.each_ref().map(|what| what.load(Ordering::SeqCst));
+        say(b"  the first one's number ", n);
+        say(b"  nanoseconds that it should have been ", long);
+        say(b"  nanoseconds that it was ", was)
+    }
 }
