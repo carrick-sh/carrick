@@ -61,5 +61,16 @@ pub const PROGRAM: Program = Program::ours(
                 ..Case::plain("thread_ends")
             })
         },
+        Facts {
+            after: After::ends(
+                &[exits(1), exits(7)],
+                "it ends with 7 when its input ends, and with 1 when a call says what it shouldn't",
+            ),
+            ..Facts::of(Case {
+                name: "thread_ends-sleeps",
+                args: &["sleeps", "0"],
+                ..Case::plain("thread_ends")
+            })
+        },
     ],
 );
