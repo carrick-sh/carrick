@@ -718,7 +718,7 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
 }
 impl Family {
     /// Another thread with its own stack so its signal frames never overlap its maker's.
-    fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
+    pub(super) fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
         let flags = A_THREAD | TELLS_PARENT | CLEARS;
         self.0.push(Step::Call([
             CLONE,
