@@ -192,7 +192,7 @@ impl<S: Sys> ThisCpu<S> {
     }
     /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
     pub(crate) fn arm_slice_if_unset(&self, now: Ticks, slice_ticks: Ticks) {
-        if self.slice_end.get().is_some() {
+        if self.slice_end.get().is_some() || stumbling().is_some_and(|test| !test.slices_end()) {
             return;
         }
         let end = Ticks(now.0.saturating_add(slice_ticks.0));

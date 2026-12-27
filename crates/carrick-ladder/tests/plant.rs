@@ -2115,7 +2115,7 @@ jobs:
 
     // A pull request leaves some out. So a batch tries them all, and the night does.
     let runs = "scripts/mistakes.sh ${{ matrix.part }}";
-    let since = " --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || '' }}";
+    let since = " --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}";
     let some = good.replace(runs, &format!("{runs}{since}"));
     let some = some.replace(
         "    steps:\n      - run: scripts",
@@ -2131,6 +2131,8 @@ jobs:
         ("&& '--all' ", "&& '' "),
         ("'batch/'", "'main'"),
         ("HEAD^1", "HEAD"),
+        // A full run would leave out what it can reach.
+        ("full == 'false' && '--near'", "code == 'true' && '--near'"),
         ("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]"),
     ] {
         let bad = some.replace(part, instead);

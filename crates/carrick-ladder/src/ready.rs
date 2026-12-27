@@ -321,8 +321,8 @@ pub fn left_out(said: &[String]) -> Vec<String> {
     some.retain(|_| !wrong!(AllOfItWasTried));
     some.into_iter().map(str::to_owned).collect()
 }
-/// More planted mistakes than this take longer than anybody waits for. Then only those are tried here that the change is about, and GitHub's
-/// machines share the others.
+/// More planted mistakes than this take longer than anybody waits for. Then only those are tried here that the change is about, and the
+/// others in the full set on GitHub.
 ///
 /// Bare: a count of mistakes.
 pub const MANY: usize = 300;

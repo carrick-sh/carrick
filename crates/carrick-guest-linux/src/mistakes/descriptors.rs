@@ -98,7 +98,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
         "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
     /// Whoever closes half a million descriptors keeps the CPU until all are closed, and doesn't hear a kill.
-    ClosingIsOneStretch => ["carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
+    ClosingIsOneStretch => [
+        "carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_close" says "a long close on one CPU"];
     /// It gives way after each stretch, but goes on when it has been killed.
     ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "the order in which files close after a kill"];
     /// After its first stretch it has given way, and forgets the rest.
