@@ -1523,17 +1523,16 @@ const TELLS_PARENT: u32 = 0x10_0000;
 impl Family {
     /// Its first two arguments and its last two.
     fn forks_like_glibc(&mut self, child: Begin, number: u32, places: [u32; 2]) {
-        self.asks_for_the_number(SIGCHLD as u32, child, number, places)
+        self.asks_for_the_number(SIGCHLD as u32 | CLEARS | TELLS_CHILD, child, number, places)
     }
-    /// The same with these flags beside that.
+    /// A child with these flags. Its parent wants its number too, if it has a place for that.
     fn asks_for_the_number(
         &mut self,
-        beside: u32,
+        mut flags: u32,
         child: Begin,
         number: u32,
         [parents, childs]: [u32; 2],
     ) {
-        let mut flags = beside | CLEARS | TELLS_CHILD;
         if parents != 0 {
             flags |= TELLS_PARENT
         }

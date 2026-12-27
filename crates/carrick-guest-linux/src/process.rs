@@ -149,12 +149,11 @@ where
             regs.moves_to(args.stack.read());
             return new_thread(cx, me, regs, pointer, told);
         }
-        // Slice 4: a child with a thread pointer of its own, and one whose number goes into a memory that it shares.
-        Makes::Process { .. } if pointer.is_some() => return Err(Early::Unwritten),
+        // Slice 4: a 0 in a shared memory. An `execve` has to write it too, and doesn't yet (4.9).
         Makes::Process {
             shares_memory: true,
             ..
-        } if !told.is_nowhere() => return Err(Early::Unwritten),
+        } if told.as_it_ends.is_some() => return Err(Early::Unwritten),
         Makes::Process {
             shares_memory,
             waits,
@@ -187,13 +186,13 @@ where
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
         let its_own = told.to_itself.take();
-        let child = new_process(cx, me, regs, as_a, told)?;
+        let child = new_process(cx, me, regs, pointer, as_a, told)?;
         if let Some(place) = its_own {
             let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
         }
         return Ok(Tid::first_of(child));
     }
-    new_process(cx, me, regs, as_a, told).map(Tid::first_of)
+    new_process(cx, me, regs, pointer, as_a, told).map(Tid::first_of)
 }
 /// Another thread of this process. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is `pointer`, or its maker's.
 ///
@@ -295,12 +294,9 @@ impl Told {
         to_itself: None,
         as_it_ends: None,
     };
-    fn is_nowhere(&self) -> bool {
-        self.to_its_parent.is_none() && self.to_itself.is_none() && self.as_it_ends.is_none()
-    }
 }
 /// The first thing that a child or a new thread does, before its program's first instruction, if somebody wants its number. A child waits
-/// until its parent has that. Then it writes its own: it has a copy of its parent's memory by now, and only it writes there.
+/// until its parent has that. Then it writes its own, into whatever memory it has: a copy, or its parent's own.
 ///
 /// If the place is bad, the program goes on, and nobody hears of it. If there is no memory for the page, the process has been ended.
 pub(crate) fn begins<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
@@ -324,7 +320,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, AsAChild::OF_FORK, Told::NOWHERE)
+    new_process(cx, me, regs, None, AsAChild::OF_FORK, Told::NOWHERE)
 }
 /// vfork(2)
 pub(crate) fn vfork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
@@ -332,7 +328,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, AsAChild::OF_VFORK, Told::NOWHERE)
+    new_process(cx, me, regs, None, AsAChild::OF_VFORK, Told::NOWHERE)
 }
 /// What a new process has of its parent, and what the two owe each other: clone(2).
 #[derive(Clone, Copy)]
@@ -360,11 +356,13 @@ impl AsAChild {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }
 }
-/// Another process, `as_a` says what kind of child. It goes on with `regs`, and the call answers 0 to it.
+/// Another process, `as_a` says what kind of child. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is
+/// `pointer`, or its parent's.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
+    pointer: Option<Arg>,
     as_a: AsAChild,
     told: Told,
 ) -> Result<Pid, Early>
@@ -386,7 +384,15 @@ where
     );
     let roles = me.copy(cx, child.member(), its, &as_a);
     let goes = memory::goes_to_a_child::<S>;
-    let change = |copy: &mut _| *copy = regs;
+    let mut has_a_pointer = Ok(());
+    let change = |copy: &mut _, extra: &mut _| {
+        *copy = regs;
+        if let Some(to) = pointer
+            && !wrong!(AChildHasItsParentsThreadPointer)
+        {
+            has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
+        }
+    };
     let ready = roles.and_then(|roles| {
         #[cfg(carrick_planted)]
         let mut signal_came = false;
@@ -410,6 +416,10 @@ where
         }
         Ok(ready)
     });
+    if wrong!(ARefusedPointerIsForgotten) {
+        has_a_pointer = Ok(())
+    }
+    let ready = ready.and_then(|ready| has_a_pointer.map(|()| ready).map_err(Early::from));
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
