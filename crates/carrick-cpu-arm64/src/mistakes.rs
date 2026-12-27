@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     /// word before the invalidation completes (#4457).
     FlushSkipsBarrier => ["carrick-bare flush_waits_for_readers"
         says "saw stale word"] only_on "aarch64";
+    /// A program may write to a page again, and the CPU that finds that out tells no other.
+    ANewRightTellsNoOther => ["carrick-ladder the_last_one_keeps_the_page"
+        says "flushes for a right that comes back"] only_on "aarch64";
     /// A stack is unmapped, and no CPU is told.
     StacksAreNotFlushed => ["carrick-bare a_stack_takes_anothers_place"
         says "it still sees the stack that was there before"] only_on "aarch64";
