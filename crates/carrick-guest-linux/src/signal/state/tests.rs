@@ -52,7 +52,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
                     _ => MaskChange::Unblock,
                 };
                 let for_process = all.for_process;
-                let one = all.one_mut(Tid::FIRST);
+                let one = all.one_mut(Nth::FIRST);
                 one.held_back = how.of(one.held_back, set(step.number));
                 if one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook) {
                     Now::TakeIt(None)
@@ -74,7 +74,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
             }
             'k' => all.is_told(at, step.signal(), To::Process, &mut budget).0,
             't' => {
-                let to = To::Thread(Tid::FIRST);
+                let to = To::Thread(Nth::FIRST);
                 all.is_told(at, step.signal(), to, &mut budget).0
             }
             ' ' => Now::Nothing,
@@ -83,7 +83,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
         match now {
             Now::Nothing => None,
             Now::Ends(signal) => Some(signal),
-            Now::TakeIt(_) => match all.takes(Tid::FIRST) {
+            Now::TakeIt(_) => match all.takes(Nth::FIRST) {
                 Next::Ends(signal) => Some(signal),
                 Next::Nothing => None,
                 Next::Runs { .. } => panic!("nobody has a handler"),
@@ -106,22 +106,22 @@ fn a_fork_looks_for_signals_to_many() {
             for (to, stops) in [
                 (To::Many, true),
                 (To::Process, false),
-                (To::Thread(Tid::FIRST), false),
+                (To::Thread(Nth::FIRST), false),
             ] {
-                let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
+                let it = OfProcess::<Fake>::new(at, Whose::Another).expect("memory");
                 assert!(it.first_thread(at).is_none());
                 let begins = |at: &mut At<'_, Top>| {
-                    it.copy(at, Tid::FIRST)
+                    it.copy(at, Nth::FIRST)
                         .expect("memory")
                         .map(|(child, mask, since)| {
                             let place = Vacant::new(at).expect("memory");
-                            child.seed_first(at, place, Tid::FIRST, mask);
+                            child.seed_first(at, place, mask);
                             (child, since)
                         })
                 };
                 let hold = |at: &mut At<'_, Top>, how: MaskChange| {
                     it.all.with(at, |all, _| {
-                        let one = all.one_mut(Tid::FIRST);
+                        let one = all.one_mut(Nth::FIRST);
                         one.held_back = how.of(one.held_back, IT.into());
                     })
                 };
@@ -163,7 +163,7 @@ impl OfProcess<Fake> {
         (self.all).with(at, |all, _| {
             let first = *all
                 .each
-                .starting_at(&Tid::FIRST)
+                .starting_at(&Nth::FIRST)
                 .expect("a process has a thread")
                 .0;
             let one = all.one_mut(first);
@@ -175,7 +175,7 @@ impl OfProcess<Fake> {
         self.all.with(at, |all, _| {
             let first = *all
                 .each
-                .starting_at(&Tid::FIRST)
+                .starting_at(&Nth::FIRST)
                 .expect("a process has a thread")
                 .0;
             let one = all.one_mut(first);
@@ -198,7 +198,7 @@ fn random_steps_do_what_linux_says() {
         let record = record_of(case.expect("one of ours"), arch);
         let said = record.expect("its record").stdout.expect("text");
         Fake::run(SETUP, |_, at, _| {
-            let first = OfProcess::<Fake>::new(at, Whose::First, Tid::FIRST).expect("memory");
+            let first = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
             let stops = Step::read("i20");
             assert_eq!(does(at, &first, &stops), None);
             let (mut steps, mut ends) = (0, 0);
@@ -207,7 +207,7 @@ fn random_steps_do_what_linux_says() {
                 let mut goes = |at: &mut At<'_, Top>, it: &OfProcess<Fake>, word| {
                     let step = Step::read(word);
                     let end = does(at, it, &step);
-                    let waits = it.waiting(at, Tid::FIRST);
+                    let waits = it.waiting(at, Nth::FIRST);
                     let waits = end.is_none().then_some(waits);
                     assert_eq!(
                         waits, step.waits,
@@ -217,10 +217,10 @@ fn random_steps_do_what_linux_says() {
                     end
                 };
                 assert_eq!(goes(at, &first, own.trim()), None, "process 1 has ended");
-                let child = first.copy(at, Tid::FIRST).expect("memory");
+                let child = first.copy(at, Nth::FIRST).expect("memory");
                 let (child, mask, _) = child.expect("process 1 has none to take");
                 let place = Vacant::new(at).expect("memory");
-                child.seed_first(at, place, Tid::FIRST, mask);
+                child.seed_first(at, place, mask);
                 // Its last two words are process 1's again: how the child ended, and what waits then.
                 let words: Vec<_> = childs.split_whitespace().collect();
                 let [words @ .., by, after] = &words[..] else {
@@ -257,8 +257,8 @@ fn random_steps_do_what_linux_says() {
 /// What a test says of a process by hand.
 impl OfProcess<Fake> {
     /// This thread holds back these, and nothing else.
-    pub(crate) fn holds_back_only(&self, at: &mut At<'_, Top>, tid: Tid, these: SignalSet) {
-        (self.all).with(at, |all, _| all.one_mut(tid).held_back = these)
+    pub(crate) fn holds_back_only(&self, at: &mut At<'_, Top>, nth: Nth, these: SignalSet) {
+        (self.all).with(at, |all, _| all.one_mut(nth).held_back = these)
     }
     /// The first hold of a call that sends this. It does nothing yet that a process has to be there for.
     fn is_sent_one(&self, at: &mut At<'_, Top>, signal: Signal, to: To) -> Walk {
@@ -278,22 +278,22 @@ impl OfProcess<Fake> {
         self.all.with(at, |all, _| {
             all.for_process = SignalSet::EMPTY;
             all.child = None;
-            let mut next = Some(Tid::FIRST);
+            let mut next = Some(all.everybody());
             while let Some(from) = next {
                 next = all.clears_one(from, Signal::all().collect())
             }
         })
     }
 }
-fn tid(n: u32) -> Tid {
-    Tid::new(n).expect("a tid")
+fn nth(n: u64) -> Nth {
+    Nth(n)
 }
 /// A process with threads 1 to `threads`, and all of them hold back these.
-fn with_threads(at: &mut At<'_, Top>, threads: u32, these: SignalSet) -> OfProcess<Fake> {
-    let it = OfProcess::<Fake>::new(at, Whose::Another, Tid::FIRST).expect("memory");
-    it.holds_back_only(at, Tid::FIRST, these);
+fn with_threads(at: &mut At<'_, Top>, threads: u64, these: SignalSet) -> OfProcess<Fake> {
+    let it = OfProcess::<Fake>::new(at, Whose::Another).expect("memory");
+    it.holds_back_only(at, Nth::FIRST, these);
     for n in 2..=threads {
-        it.adds_an_entry(at, tid(n), these)
+        assert_eq!(it.adds_an_entry(at, these), nth(n))
     }
     it
 }
@@ -315,7 +315,7 @@ fn ignores() -> SigAction {
 /// Once a SIGCONT for a process with exactly 64 threads began again and again.
 #[test]
 fn each_walk_comes_to_its_end() {
-    const THREADS: u32 = 200;
+    const THREADS: u64 = 200;
     #[derive(Clone, Copy, Debug)]
     enum What {
         Sends(Signal, To),
@@ -329,14 +329,15 @@ fn each_walk_comes_to_its_end() {
             let all: SignalSet = Signal::all().collect();
             let it = with_threads(at, 1, all);
             // Without a thread there is nobody to look at. A process is like that while its last one goes.
-            let first = it.all.with(at, |all, _| all.each.remove(&Tid::FIRST));
+            let first = it.all.with(at, |all, _| all.each.remove(&Nth::FIRST));
             assert!(first.is_some());
             drop(first);
             for threads in 0..=THREADS {
+                // The first one has gone, so the count is one more.
+                let last = nth(threads + 1);
                 if threads > 0 {
-                    it.adds_an_entry(at, tid(threads), all)
+                    assert_eq!(it.adds_an_entry(at, all), last)
                 }
-                let last = tid(threads.max(1));
                 let sends = [Signal::SIGUSR1, Signal::SIGCONT, Signal::SIGTSTP, Signal::SIGCHLD]
                     .into_iter()
                     .flat_map(|signal| {
@@ -361,12 +362,8 @@ fn each_walk_comes_to_its_end() {
                         }),
                         What::PassesOn(signal) => {
                             it.all.with(at, |all, _| all.for_process = signal.into());
-                            let begins = it.walk(Phase::PassesOn {
-                                next: Tid::FIRST,
-                                signals: signal.into(),
-                                not: Tid::FIRST,
-                            });
-                            it.has_a_hold(at, begins)
+                            let budget = &mut Budget::of_one_hold();
+                            it.begins_to_pass_on(at, Nth::FIRST, signal.into(), budget)
                         }
                     };
                     let mut holds = 1;
@@ -380,15 +377,15 @@ fn each_walk_comes_to_its_end() {
                         walk = it.has_a_hold(at, walk)
                     }
                     let (sent, waits_for) = match what {
-                        What::Sends(signal, To::Thread(tid)) => (signal, Some(tid)),
+                        What::Sends(signal, To::Thread(nth)) => (signal, Some(nth)),
                         What::Sends(signal, _) | What::PassesOn(signal) => (signal, None),
                         What::Child => (Signal::SIGCHLD, None),
                         What::Ignores(_) => continue,
                     };
                     let waits = it.all.with(at, |all, _| match waits_for {
                         None => all.for_process,
-                        Some(tid) => {
-                            (all.each.get(&tid)).map_or(sent.into(), |one| one.for_thread)
+                        Some(nth) => {
+                            (all.each.get(&nth)).map_or(sent.into(), |one| one.for_thread)
                         }
                     });
                     assert_eq!(waits, sent.into(), "what waits after {what:?}, {threads} threads");
@@ -405,7 +402,7 @@ fn each_walk_comes_to_its_end() {
 /// newer one is there. Two stop signals both wait, and so do two SIGCONT.
 #[test]
 fn what_crosses_is_as_on_linux() {
-    const THREADS: u32 = 150;
+    const THREADS: u64 = 150;
     const STOP: Signal = Signal::SIGTSTP;
     const INPUT: Signal = Signal::SIGTTIN;
     const CONT: Signal = Signal::SIGCONT;
@@ -413,10 +410,10 @@ fn what_crosses_is_as_on_linux() {
         Fake::run(SETUP, |_, at, _| {
             let three = SignalSet::from(STOP).with(INPUT.into()).with(CONT.into());
             let it = with_threads(at, THREADS, three);
-            let places = [To::Process, To::Thread(tid(70)), To::Thread(tid(THREADS))];
+            let places = [To::Process, To::Thread(nth(70)), To::Thread(nth(THREADS))];
             let waits_at = |at: &mut At<'_, Top>, to| {
                 it.all.with(at, |all, _| match to {
-                    To::Thread(tid) => all.one(tid).for_thread,
+                    To::Thread(nth) => all.one(nth).for_thread,
                     To::Process | To::Many => all.for_process,
                 })
             };
@@ -471,7 +468,7 @@ fn what_crosses_is_as_on_linux() {
 /// No mistake: `each_walk_comes_to_its_end` notices if a walk takes another number of holds.
 #[test]
 fn portioned_delivery_keeps_holds_short() {
-    const THREADS: u32 = 200;
+    const THREADS: u64 = 200;
     const LIMIT: u64 = 2_000;
     alone("signal::state::tests::portioned_delivery_keeps_holds_short", || {
         Fake::run(SETUP, |_, at, _| {
@@ -480,9 +477,9 @@ fn portioned_delivery_keeps_holds_short() {
             let it = with_threads(at, THREADS, both);
             it.wants(at, usr1, catches());
             // Only the last one lets SIGUSR1 through, and a SIGUSR2 waits for each.
-            it.holds_back_only(at, tid(THREADS), usr2.into());
+            it.holds_back_only(at, nth(THREADS), usr2.into());
             for n in 1..=THREADS {
-                let it_waits = it.is_sent_one(at, usr2, To::Thread(tid(n)));
+                let it_waits = it.is_sent_one(at, usr2, To::Thread(nth(n)));
                 assert!(it_waits.is_over())
             }
             let (holds, steps) = Fake::longest_hold(|| {
@@ -496,13 +493,13 @@ fn portioned_delivery_keeps_holds_short() {
             assert_eq!(holds, 4, "200 threads, and 64 looks in a hold");
             assert!(steps < LIMIT, "a hold that sends has {steps} steps, and {LIMIT} is the limit");
             let ((), steps) = Fake::longest_hold(|| {
-                it.pass_on_signals(at, Tid::FIRST, usr1.into(), others_go_first::<Fake>)
+                it.pass_on_signals(at, Nth::FIRST, usr1.into(), others_go_first::<Fake>)
             });
             assert!(steps < LIMIT, "a hold that passes on has {steps} steps, and {LIMIT} is the limit");
             let (_, steps) = Fake::longest_hold(|| it.wants(at, usr2, ignores()));
             assert!(steps < LIMIT, "a hold that ignores has {steps} steps, and {LIMIT} is the limit");
             for n in 1..=THREADS {
-                assert!(!it.waiting(at, tid(n)).has(usr2), "SIGUSR2 still waits for thread {n}")
+                assert!(!it.waiting(at, nth(n)).has(usr2), "SIGUSR2 still waits for thread {n}")
             }
             drop(it);
             own_errands(&mut at.lend())
@@ -514,7 +511,7 @@ fn portioned_delivery_keeps_holds_short() {
 fn a_signal_after_a_later_handler_stays() {
     alone("signal::state::tests::a_signal_after_a_later_handler_stays", || {
         Fake::run(SETUP, |_, at, _| {
-            let (usr2, last) = (Signal::SIGUSR2, tid(70));
+            let (usr2, last) = (Signal::SIGUSR2, nth(70));
             let it = with_threads(at, 70, usr2.into());
             // Thread 1: the first hold of `wants`.
             let more = it.all.with(at, |all, at| {
@@ -541,7 +538,7 @@ fn a_signal_after_a_later_handler_stays() {
 fn a_stop_after_sigcont_stays() {
     alone("signal::state::tests::a_stop_after_sigcont_stays", || {
         Fake::run(SETUP, |_, at, _| {
-            let (stop, last) = (Signal::SIGTSTP, tid(70));
+            let (stop, last) = (Signal::SIGTSTP, nth(70));
             let it = with_threads(at, 70, stop.into());
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
@@ -626,7 +623,7 @@ fn default_ignored_sigchld_clears_child_news_in_later_portion() {
             Fake::run(SETUP, |_, at, _| {
                 let chld = Signal::SIGCHLD;
                 let it = with_threads(at, 70, chld.into());
-                it.holds_back_only(at, tid(70), SignalSet::EMPTY);
+                it.holds_back_only(at, nth(70), SignalSet::EMPTY);
                 let news = ChildNews::new(Pid::FIRST, Uid(0), Status::Signalled(Signal::SIGTERM));
                 let more = it.all.with(at, |all, at| {
                     let budget = &mut Budget::of_one_hold();
@@ -645,4 +642,29 @@ fn default_ignored_sigchld_clears_child_news_in_later_portion() {
             });
         },
     )
+}
+/// A program makes 64 more threads whenever a signal's walk pauses. That is as many as one hold looks at, and the walk ends all the same.
+/// Otherwise it might never end.
+#[test]
+fn new_threads_hold_no_walk_up() {
+    alone("signal::state::tests::new_threads_hold_no_walk_up", || {
+        Fake::run(SETUP, |_, at, _| {
+            let usr1 = Signal::SIGUSR1;
+            for signal in [usr1, Signal::SIGCONT] {
+                let it = with_threads(at, 100, signal.into());
+                let (mut walk, mut holds) = (it.is_sent_one(at, signal, To::Process), 1);
+                while !walk.is_over() && holds < 10 {
+                    for _ in 0..64 {
+                        it.adds_an_entry(at, signal.into());
+                    }
+                    walk = it.has_a_hold(at, walk);
+                    holds += 1
+                }
+                let is_over = walk.is_over();
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(is_over, "{signal:?} still goes after threads that came later")
+            }
+        });
+    })
 }

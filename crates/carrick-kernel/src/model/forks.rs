@@ -245,7 +245,7 @@ fn a_signal_is_taken<const ONE: bool>() {
         reach::<ONE>(IT_IS_SENT);
         let forks = member
             .signals
-            .copy(&mut cx.at, carrick_linux_abi::Tid::first_of(member.pid()))
+            .copy(&mut cx.at, super::signal::Nth::FIRST)
             .expect("there is memory");
         let goes_on = thread.word().alive().is_ok();
         assert!(

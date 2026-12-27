@@ -6,10 +6,10 @@ use super::{
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
     machine::first_program,
     platform::top,
-    signal::To,
+    signal::{Nth, To},
 };
 use crate::*;
-use carrick_linux_abi::{ExitCode, Pid, Signal, Status, Tid, WaitOptions, Whom};
+use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
@@ -128,7 +128,7 @@ impl<S: Sys> Its<S> {
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
         let child = self.member.expects(
             &mut cx.at,
-            Tid::first_of(self.member.pid()),
+            Nth::FIRST,
             Some(Signal::SIGCHLD),
             Memory::Copied,
         );
@@ -142,12 +142,9 @@ impl<S: Sys> Its<S> {
     }
     /// As `vfork` asks.
     pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let child = self.member.expects(
-            &mut cx.at,
-            Tid::first_of(self.member.pid()),
-            Some(Signal::SIGCHLD),
-            Memory::Lent,
-        );
+        let child =
+            self.member
+                .expects(&mut cx.at, Nth::FIRST, Some(Signal::SIGCHLD), Memory::Lent);
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let ready = cx.lend(roles.expect("there is memory"), |_| ()).ok();
@@ -291,9 +288,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     /// As `look` in `signal.rs`.
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
         let process = cx.process();
-        self.member
-            .signals
-            .takes(&mut cx.at, Tid::first_of(self.member.pid()), process);
+        self.member.signals.takes(&mut cx.at, Nth::FIRST, process);
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }

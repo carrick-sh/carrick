@@ -6,7 +6,7 @@
 use super::{
     about::{About, EVERYBODY, Memory, OfTheMemory},
     fewer_in_the_model,
-    signal::{self, FromAChild},
+    signal::{self, FromAChild, Nth},
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
@@ -52,7 +52,7 @@ impl<S: Sys> Families<S> {
             leaving: None,
         });
         let family = Ref::new(at, &self.families, Family { known })?;
-        let signals = signal::OfProcess::new(at, signal::Whose::First, Tid::first_of(Pid::FIRST))?;
+        let signals = signal::OfProcess::new(at, signal::Whose::First)?;
         let memory = OfTheMemory::new(at, &self.memories, None)?;
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
@@ -179,6 +179,8 @@ enum Person<S: Sys> {
         belongs: Belongs,
         /// The kernel process, to end it on a deadly signal. `None` for the first process until it has a thread.
         process: Option<Ref<Process<S>>>,
+        /// Which of its threads has the process's own number.
+        main: Nth,
     },
     /// It has ended, and nobody has waited for it. Its parent can still move it to another group, and everybody can still ask
     /// [about](About) it.
@@ -188,7 +190,7 @@ enum Person<S: Sys> {
     },
     /// A thread of this process that isn't its first. It has a number like anybody else, and nothing more here: whoever means it by that
     /// number means its process, or a part of that.
-    Thread { of: Pid },
+    Thread { of: Pid, nth: Nth },
     /// Nobody is called so any more, but a group or a session still is. If it's a group, that is in this session: whoever has made
     /// it couldn't leave for another one while there was somebody in it.
     OnlyAName(Session),
@@ -265,6 +267,8 @@ pub(crate) enum Stays {
 pub(crate) struct Who {
     pub(crate) process: Pid,
     pub(crate) thread: Tid,
+    /// Where that thread's signals are. `None` if its process has ended.
+    pub(crate) nth: Option<Nth>,
 }
 impl Who {
     /// Whether this is its process's first thread, which has the process's own number.
@@ -347,6 +351,7 @@ impl<S: Sys> Known<S> {
             parent,
             belongs,
             process,
+            main: Nth::FIRST,
         };
         self.one_more(belongs);
         belongs
@@ -355,15 +360,17 @@ impl<S: Sys> Known<S> {
     /// number of a process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
     fn find(&self, number: Tid) -> Option<Who> {
         let pid = Pid::new(number.get())?;
-        let process = match self.people.get(&pid)?.person {
+        let (process, nth) = match self.people.get(&pid)?.person {
             Person::Thread { .. } if wrong!(NobodyHasASecondThread) => return None,
-            Person::Thread { of } => of,
-            Person::Lives { .. } | Person::Left { .. } => pid,
+            Person::Thread { of, nth } => (of, Some(nth)),
+            Person::Lives { main, .. } => (pid, Some(main)),
+            Person::Left { .. } => (pid, None),
             Person::Comes | Person::OnlyAName(_) => return None,
         };
         Some(Who {
             process,
             thread: number,
+            nth,
         })
     }
     /// One process as a signal call sees it, in the hold of the family's lock.
@@ -1042,6 +1049,7 @@ pub(crate) struct Newcomer<S: Sys> {
     number: Pid,
     begins: Begins,
     signal_place: signal::ThreadPlace<S>,
+    nth: Nth,
 }
 /// How a new thread comes to its program's first instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1053,6 +1061,9 @@ pub(crate) enum Begins {
 impl<S: Sys> Newcomer<S> {
     pub(crate) fn tid(&self) -> Tid {
         Tid::first_of(self.number)
+    }
+    pub(crate) fn nth(&self) -> Nth {
+        self.nth
     }
 }
 /// Why a fork comes to nothing in its last step.
@@ -1542,7 +1553,7 @@ impl<S: Sys> Member<S> {
                 }) => slot.replace(process),
                 _ => stop("a process that nobody knows runs"),
             };
-            self.signals.runs_on(at, Tid::first_of(self.pid), thread);
+            self.signals.runs_on(at, thread);
             before
         });
         check(before.is_none(), "a process has two first threads")
@@ -1560,7 +1571,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn expects(
         &self,
         at: &mut At<'_, Top>,
-        caller: Tid,
+        caller: Nth,
         at_its_end: Option<Signal>,
         memory: Memory,
     ) -> Result<Unborn<S>, NoChild> {
@@ -1573,7 +1584,7 @@ impl<S: Sys> Member<S> {
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
         let pid = pid.ok_or(NoChild::NoNumber)?;
-        signals.seed_first(at, first_place, Tid::first_of(pid), held_back);
+        signals.seed_first(at, first_place, held_back);
         match (self.all).member(at, self.family.clone(), pid, signals, about) {
             Ok(member) => Ok(Unborn {
                 member,
@@ -1626,9 +1637,7 @@ impl<S: Sys> Member<S> {
             let known = &self.family.known;
             let forked = known.with(at, |_, at| ready.commit(at, look))?;
             known.with(at, |known, at| {
-                member
-                    .signals
-                    .runs_on(at, Tid::first_of(pid), forked.thread);
+                member.signals.runs_on(at, forked.thread);
                 let Belongs { group, .. } =
                     known.begins(member, Some(self.pid), Some(forked.process));
                 (self.children).with(at, |all, _| all.gets(place, pid, at_its_end, group))
@@ -1640,9 +1649,7 @@ impl<S: Sys> Member<S> {
             if has_to_begin && !wrong!(TheChildWritesTooLate) {
                 forked.thread.post(at, BEGINS)
             }
-            member
-                .signals
-                .runs_on(at, Tid::first_of(pid), forked.thread);
+            member.signals.runs_on(at, forked.thread);
             let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked.process));
             self.children
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group));
@@ -1667,6 +1674,7 @@ impl<S: Sys> Member<S> {
             number,
             begins,
             signal_place,
+            nth: self.signals.expects_a_thread(at),
         })
     }
     /// The rest of what it needs has failed.
@@ -1679,7 +1687,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn has_a_thread(
         &self,
         at: &mut At<'_, Top>,
-        maker: Tid,
+        maker: Nth,
         ready: SiblingReady<'_, S>,
         new: Newcomer<S>,
     ) -> Result<Tid, Killed> {
@@ -1688,10 +1696,11 @@ impl<S: Sys> Member<S> {
             number,
             begins,
             signal_place,
+            nth,
         } = new;
         let done = self.family.known.with(at, |known, at| {
             self.signals
-                .adds_thread_in(at, signal_place, maker, tid, |at| {
+                .adds_thread_in(at, signal_place, maker, nth, |at| {
                     let thread = ready.commit(at, |_| Ok::<_, Killed>(()))?;
                     match begins {
                         Begins::AtOnce => {}
@@ -1703,7 +1712,7 @@ impl<S: Sys> Member<S> {
                 known.people.get_mut(&number),
                 "a thread begins, and nobody has kept its number",
             );
-            its.person = Person::Thread { of: self.pid };
+            its.person = Person::Thread { of: self.pid, nth };
             Ok(())
         });
         if done.is_err() {
@@ -1711,10 +1720,36 @@ impl<S: Sys> Member<S> {
         }
         done.map(|()| tid)
     }
+    /// The process's own number means this thread from now on, and nobody has the one that it had before. The first one has gone by now, so
+    /// nobody else had it. That is what an execve(2) by another thread than the first has to do, all in one hold of the family's lock. The
+    /// signals of the thread stay where they are.
+    ///
+    /// No call does this yet (slice 4, 4.9). The models already show that a signal may come beside it.
+    #[cfg(test)]
+    pub(crate) fn gives_its_name_to(&self, at: &mut At<'_, Top>, tid: Tid, nth: Nth) {
+        let place = Vacant::new(at).expect("memory");
+        let before = self.family.known.with(at, |known, at| {
+            let number = must(Pid::new(tid.get()), IS_A_NUMBER);
+            let own = known.people.get_mut(&self.pid);
+            let own = own.map(|number| &mut number.person);
+            let Some(Person::Lives { main, .. }) = own else {
+                stop("a process that nobody knows has a new name")
+            };
+            if !wrong!(ANameStaysWithTheFirst) {
+                *main = nth
+            }
+            if wrong!(SignalsMoveWithAName) {
+                *main = Nth::FIRST;
+                self.signals.move_to_the_first(at, nth, place)
+            }
+            known.forgets(number)
+        });
+        drop(before)
+    }
     /// It's on its way out, and nobody finds it any more. Its signal state goes (passing on any process signals), and its
     /// number is free again. The first thread's number stays with the process.
-    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid) {
-        self.signals.thread_goes(at, tid);
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid, nth: Nth) {
+        self.signals.thread_goes(at, nth);
         if tid == Tid::first_of(self.pid) || wrong!(AThreadsNumberStaysTaken) {
             return;
         }
