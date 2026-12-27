@@ -1,18 +1,21 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
+    drain::catch_up,
+    drain_here,
     process::{Goes, Lent},
     trace::{count, trace},
 };
 use carrick_arch::{Access, Arch, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Whose,
+    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Transfer, UserRange,
+    Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -646,6 +649,14 @@ impl<S: Sys> Exiting<'_, S> {
         self.space
             .whose(&mut self.at, &self.me, at)
             .map(|(whose, _)| whose)
+    }
+    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
+    pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
+        Transfer::new(&self.space, range).get(&mut self.at, &self.me, to)
+    }
+    /// For long loops (such as walking a robust list): a drain point and a look at the clock.
+    pub fn pauses(&mut self) {
+        catch_up::<S>(&mut self.at)
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {

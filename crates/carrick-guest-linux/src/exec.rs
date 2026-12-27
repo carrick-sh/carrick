@@ -89,6 +89,7 @@ where
         Early::Dying
     })?;
     // Nothing has changed so far, and from here on nothing fails.
+    crate::farewell::says_farewell(me, crate::farewell::Leaves::ForAnotherProgram(cx, &sole));
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at, memory, before, name);
     if wrong!(AnExecForgetsItsAlert) {

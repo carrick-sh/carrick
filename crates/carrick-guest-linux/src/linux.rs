@@ -322,7 +322,7 @@ where
         if wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), self.family.tid)
         }
-        farewell::says_farewell(self, exiting);
+        farewell::says_farewell(self, farewell::Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), self.family.tid)
         }

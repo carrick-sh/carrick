@@ -1,0 +1,526 @@
+//! Per-thread robust lists (L10) and walking them at exit and `execve` (`SLICE4.md` 4.6).
+use super::*;
+
+const FUTEX: u64 = 202;
+const WAIT: u32 = 0;
+const WAKE: u32 = 1;
+const PRIVATELY: u32 = 128;
+
+const FUTEX_WAITERS: u64 = 1 << 31;
+const FUTEX_OWNER_DIED: u64 = 1 << 30;
+const FUTEX_ROBUST_LIST_ENTRY_PI: u64 = 1;
+const HEAD_LEN: u64 = 24;
+const WORD_OFFSET: u64 = 8;
+
+const THIRD: u64 = SECOND + 8;
+const FOURTH: u64 = THIRD + 8;
+const FIFTH: u64 = FOURTH + 8;
+
+/// Shared scratch pages for robust list heads and locks.
+const AREA: u32 = 0x3000_0000;
+const RO_PAGE: u32 = 0x3001_0000;
+const NUMBER: u32 = GIVES;
+const OUT: u32 = GIVES + 0x80;
+
+fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
+    [
+        FUTEX,
+        with_a_third(number, value),
+        with_a_fourth(operation, 0),
+    ]
+}
+fn so_many(woken: u32) -> Answer {
+    ByteCount::capped(woken as usize).into()
+}
+fn get_list_at(who: u32, out: u32) -> [u64; 3] {
+    [GET_ROBUST_LIST, with_a_third(who, out + 8), out.into()]
+}
+fn get_list(who: u32) -> [u64; 3] {
+    get_list_at(who, OUT)
+}
+
+/// Each thread in a process has its own robust list head (L10): setting one in thread 2 does not
+/// overwrite thread 1's, a new thread starts with 0, and `get_robust_list` returns the named
+/// thread's list (still subject to dumpability across processes).
+#[test]
+fn each_thread_has_its_own_robust_list() {
+    const LIST_A: u64 = 0x1000;
+    const LIST_B: u64 = 0x2000;
+    const PR_SET_DUMPABLE: u64 = 4;
+    let num3 = NUMBER + 0x20;
+    let (out1, out2, out3) = (OUT, OUT + 0x20, OUT + 0x40);
+    let mut all = Family::new();
+
+    // Third thread (`tid = 4` of child process `pid = 2`): never sets a list, must see 0.
+    let third = all.here();
+    all.does(get_list_at(0, out3));
+    all.finds_at(out3.into(), 0);
+    all.finds_at((out3 + 8).into(), HEAD_LEN);
+    all.comes_to(FOURTH);
+    all.leaves();
+
+    // Second thread (`tid = 3` of child process `pid = 2`): sets LIST_B.
+    let second = all.here();
+    all.does(get_list_at(0, out2));
+    all.finds_at(out2.into(), 0);
+    all.does([SET_ROBUST_LIST, LIST_B, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.does(get_list_at(0, out2));
+    all.finds_at(out2.into(), LIST_B);
+    all.does(get_list_at(2, out2));
+    all.finds_at(out2.into(), LIST_A);
+    all.does(get_list_at(3, out2));
+    all.finds_at(out2.into(), LIST_B);
+    all.comes_to(THIRD);
+    all.leaves();
+
+    // Child's first thread (`pid = 2`, `tid = 2`): sets LIST_A.
+    let child = all.here();
+    all.does([SET_ROBUST_LIST, LIST_A, HEAD_LEN]);
+    all.adds(second, 3, NUMBER);
+    all.comes_to(SECOND);
+    // Verify thread 1 still has LIST_A and sees thread 2's LIST_B.
+    all.does(get_list_at(0, out1));
+    all.finds_at(out1.into(), LIST_A);
+    all.does(get_list_at(3, out1));
+    all.finds_at(out1.into(), LIST_B);
+    // Spawn a third thread while both LIST_A and LIST_B are set: it must start with 0.
+    all.adds(third, 4, num3);
+    all.joins(4, num3);
+    all.finds_at(num3.into(), 0);
+    // Make process non-dumpable; own threads can still read each other.
+    all.does([PRCTL, PR_SET_DUMPABLE, 0]);
+    all.does(get_list_at(3, out1));
+    all.finds_at(out1.into(), LIST_B);
+    all.joins(3, NUMBER);
+    all.finds_at(NUMBER.into(), 0);
+    // After thread 3 leaves, its number is ESRCH and thread 2 still has LIST_A.
+    all.asks(get_list_at(3, out1), Errno::ESRCH.into());
+    all.does(get_list_at(0, out1));
+    all.finds_at(out1.into(), LIST_A);
+    all.ends();
+
+    // Parent (`pid = 1`).
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(FIFTH);
+    all.does(get_list(2));
+    all.finds_at(OUT.into(), LIST_A);
+    all.does(get_list(3));
+    all.finds_at(OUT.into(), LIST_B);
+    all.waits_for_a_good_one(2);
+    all.ends();
+
+    alone("robust::each_thread_has_its_own_robust_list", || {
+        let mut one = OneByOne::on(linux_with(3));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, FIFTH, SECOND, FOURTH, THIRD]);
+        assert_eq!(end, EXITED, "each thread keeps its own robust list");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+
+/// When a thread leaves, its robust list marks owned locks `FUTEX_OWNER_DIED` (preserving
+/// `FUTEX_WAITERS`), wakes one non-private sleeper, handles the `pending` entry (including the
+/// unlocked-before-wake case), leaves strangers' locks untouched, marks PI entries without
+/// waking, and does not wake `FUTEX_PRIVATE_FLAG` sleepers.
+#[test]
+fn a_robust_list_marks_locks_and_wakes_a_sleeper() {
+    let head = u64::from(AREA);
+    let lock = |i: u64| head + 0x40 + i * 0x10;
+    let word = |i: u64| lock(i) + WORD_OFFSET;
+
+    let mut all = Family::new();
+    // Second thread (`tid = 2`): owns lock 0 (with FUTEX_WAITERS), lock 1 (no waiters),
+    // lock 2 (pending, with FUTEX_WAITERS), lock 3 (owned by tid 99), lock 4 (PI bit + waiters).
+    let owner = all.here();
+    all.0.push(Step::Store(head, lock(0)));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, lock(2)));
+    all.0.push(Step::Store(lock(0), lock(1)));
+    all.0.push(Step::Store(word(0), 2 | FUTEX_WAITERS));
+    all.0.push(Step::Store(lock(1), lock(3)));
+    all.0.push(Step::Store(word(1), 2));
+    all.0.push(Step::Store(lock(2), head));
+    all.0.push(Step::Store(word(2), 2 | FUTEX_WAITERS));
+    all.0
+        .push(Step::Store(lock(3), lock(4) | FUTEX_ROBUST_LIST_ENTRY_PI));
+    all.0.push(Step::Store(word(3), 99));
+    all.0.push(Step::Store(lock(4), head));
+    all.0.push(Step::Store(word(4), 2 | FUTEX_WAITERS));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.leaves();
+
+    // Third thread (`tid = 3`): sleeps with FUTEX_PRIVATE_FLAG on lock 0; must NOT be woken by farewell.
+    let private_sleeper = all.here();
+    all.does(futex(
+        word(0) as u32,
+        WAIT | PRIVATELY,
+        (2 | FUTEX_WAITERS) as u32,
+    ));
+    all.comes_to(THIRD);
+    all.leaves();
+
+    // Fourth thread (`tid = 4`): unlocked pending lock 5 (word == 0) and died before waking sleeper.
+    let given_back_owner = all.here();
+    all.0.push(Step::Store(head, head));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, lock(5)));
+    all.0.push(Step::Store(word(5), 0));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FOURTH);
+    all.leaves();
+
+    // First thread (`tid = 1`): maps AREA, spawns owner and private sleeper, sleeps non-private on lock 0.
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.adds(owner, 2, NUMBER);
+    all.comes_to(SECOND);
+    let num3 = NUMBER + 0x20;
+    all.adds(private_sleeper, 3, num3);
+    all.does(futex(word(0) as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
+    // Woken by owner's robust list walk! Wait for owner to finish walking the rest of its list
+    // and clear `NUMBER` (may return 0 if still 2, or EAGAIN if already 0).
+    all.0.push(Step::Call(futex(NUMBER, WAIT, 2)));
+    all.finds_at(NUMBER.into(), 0);
+    all.finds_at(word(0), FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.finds_at(word(1), FUTEX_OWNER_DIED);
+    all.finds_at(word(2), FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.finds_at(word(3), 99);
+    all.finds_at(word(4), FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    // Private sleeper must still be asleep until we wake it privately.
+    all.asks(futex(word(0) as u32, WAKE | PRIVATELY, 1), so_many(1));
+    all.joins(3, num3);
+    all.finds_at(num3.into(), 0);
+    // Test unlocked pending lock wake (`given_back`): wait for tid 4 to set up word(5) == 0, then sleep.
+    let num4 = NUMBER + 0x40;
+    all.adds(given_back_owner, 4, num4);
+    all.comes_to(FIFTH);
+    all.does(futex(word(5) as u32, WAIT, 0));
+    all.finds_at(word(5), 0);
+    all.ends();
+
+    alone(
+        "robust::a_robust_list_marks_locks_and_wakes_a_sleeper",
+        || {
+            let mut one = OneByOne::on(linux_with(3));
+            let (end, gaps) =
+                one.goes_through(&all, begins, &[SECOND, FIRST, THIRD, FIFTH, FOURTH]);
+            assert_eq!(end, EXITED, "robust list marks locks and wakes sleeper");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+            stop(one.host)
+        },
+    )
+}
+
+/// Walking the robust list happens BEFORE `CLONE_CHILD_CLEARTID` zeroes the thread's number.
+/// Holding the exiting thread at `NUMBER` (its clear-tid write) lets thread 1 inspect the lock
+/// word at that exact moment and verify `FUTEX_OWNER_DIED` is already set.
+#[test]
+fn a_robust_list_runs_before_clear_tid() {
+    let head = u64::from(AREA);
+    let lock0 = head + 0x40;
+    let word0 = lock0 + WORD_OFFSET;
+    let mut all = Family::new();
+
+    let owner = all.here();
+    all.0.push(Step::Store(head, lock0));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock0, head));
+    all.0.push(Step::Store(word0, 2));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.leaves();
+
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.adds(owner, 2, NUMBER);
+    // Held at FIRST until owner is paused at its clear-tid write (`NUMBER`).
+    all.comes_to(FIRST);
+    all.finds_at(word0, FUTEX_OWNER_DIED);
+    all.ends();
+
+    alone("robust::a_robust_list_runs_before_clear_tid", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        let word = u64::from(NUMBER);
+        host.hold(FIRST);
+        // First hold of `NUMBER` catches `clone`'s initial store of 2.
+        host.hold(word);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, word);
+        host.let_go(word);
+        // Second hold of `NUMBER` catches `clear_tid` during `owner`'s exit.
+        host.hold(word);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [word, FIRST], "owner reached clear_tid");
+        // Release thread 1 while owner is still held at `clear_tid`: lock0 must ALREADY be marked!
+        host.let_go(FIRST);
+        host.let_go(word);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(
+            last,
+            Some(&(1, EXITED)),
+            "robust list was marked before clear-tid"
+        );
+        stop(host)
+    })
+}
+
+/// `execve` walks the robust list in the old memory before switching spaces and clears the
+/// robust list head for the new program.
+#[test]
+fn a_robust_list_walks_on_execve() {
+    let head = u64::from(AREA);
+    let lock0 = head + 0x40;
+    let word0 = lock0 + WORD_OFFSET;
+
+    let mut next = Family::new();
+    let starts = next.here();
+    next.does(get_list(0));
+    next.finds_at(OUT.into(), 0);
+    next.ends();
+
+    let mut old = Family::new();
+    let child = old.here();
+    old.0.push(Step::Store(head, lock0));
+    old.0.push(Step::Store(head + 8, WORD_OFFSET));
+    old.0.push(Step::Store(head + 16, 0));
+    old.0.push(Step::Store(lock0, head));
+    old.0.push(Step::Store(word0, 2 | FUTEX_WAITERS));
+    old.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    old.comes_to(FIRST);
+    old.does([EXECVE, FAR, 0]);
+
+    let begins = old.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    old.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    old.forks(child, 2);
+    old.comes_to(SECOND);
+    old.does(futex(word0 as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
+    old.finds_at(word0, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    old.waits_for_a_good_one(2);
+    old.ends();
+
+    let first = file(b"/other\0", &old.0, begins.0);
+    let other = file(b"", &next.0, starts.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone("robust::a_robust_list_walks_on_execve", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &image);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "execve walks robust list");
+        stop(host)
+    })
+}
+
+/// Broken, read-only, unaligned, negative-offset, duplicate-pending, and circular robust lists all
+/// terminate cleanly and match Linux's `robust_ends-lists` behavior.
+#[test]
+fn a_broken_or_looping_robust_list_ends() {
+    let head = u64::from(AREA);
+    let lock = |i: u64| head + 0x40 + i * 0x10;
+    let word = |i: u64| lock(i) + WORD_OFFSET;
+    let ro = u64::from(RO_PAGE);
+
+    let mut all = Family::new();
+    // 1. Bad head addresses (0, unmapped, kernel) exit cleanly.
+    let bad_heads = [0u64, 0x2000_0000, 0xffff_8000_0000_0000];
+    let mut bad_starts = Vec::new();
+    for bad in bad_heads {
+        let s = all.here();
+        all.does([SET_ROBUST_LIST, bad, HEAD_LEN]);
+        all.ends();
+        bad_starts.push(s);
+    }
+
+    // 2. Circular list of 3 locks: all 3 marked, terminates at 2,048 entries.
+    let circle = all.here();
+    all.0.push(Step::Store(head, lock(0)));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock(0), lock(1)));
+    all.0.push(Step::Store(word(0), 5));
+    all.0.push(Step::Store(lock(1), lock(2)));
+    all.0.push(Step::Store(word(1), 5));
+    all.0.push(Step::Store(lock(2), lock(0)));
+    all.0.push(Step::Store(word(2), 5));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.ends();
+
+    // 3. Bad `next` pointer after lock 0: marks lock 0, stops, does NOT mark pending lock 2.
+    let bad_next = all.here();
+    all.0.push(Step::Store(head, lock(0)));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, lock(2)));
+    all.0.push(Step::Store(lock(0), 0x2000_0000));
+    all.0.push(Step::Store(word(0), 6));
+    all.0.push(Step::Store(word(2), 6));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.ends();
+
+    // 4. Read-only lock page mid-list: marks lock 0, faults on ro lock, skips lock 1 and pending lock 2.
+    let ro_child = all.here();
+    all.0.push(Step::Store(head, lock(0)));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, lock(2)));
+    all.0.push(Step::Store(lock(0), ro));
+    all.0.push(Step::Store(word(0), 7));
+    all.0.push(Step::Store(ro, lock(1)));
+    all.0.push(Step::Store(ro + WORD_OFFSET, 7));
+    all.0.push(Step::Store(lock(1), head));
+    all.0.push(Step::Store(word(1), 7));
+    all.0.push(Step::Store(word(2), 7));
+    all.asks([MPROTECT, with_a_third(RO_PAGE, 1), PAGE as u64], ().into());
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.ends();
+
+    // 5. Negative offset + lock in both list and pending.
+    let neg_child = all.here();
+    all.0.push(Step::Store(head, lock(1)));
+    all.0.push(Step::Store(head + 8, (-8i64) as u64));
+    all.0.push(Step::Store(head + 16, lock(1)));
+    all.0.push(Step::Store(lock(1), head));
+    all.0.push(Step::Store(lock(1) - 8, 8));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.ends();
+
+    // 6. Unaligned offset: leaves lock untouched.
+    let odd_child = all.here();
+    all.0.push(Step::Store(head, lock(0)));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET + 1));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock(0), head));
+    all.0.push(Step::Store(word(0), 9));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.ends();
+
+    let begins = all.here();
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks(
+        [MMAP, with_a_third(AREA, 3), len],
+        UserVa::new(head).unwrap().into(),
+    );
+    all.asks(
+        [MMAP, with_a_third(RO_PAGE, 3), len],
+        UserVa::new(ro).unwrap().into(),
+    );
+    for (idx, start) in bad_starts.into_iter().enumerate() {
+        let pid = 2 + idx as u32;
+        all.forks(start, pid);
+        all.waits_for_a_good_one(pid);
+    }
+    all.forks(circle, 5);
+    all.waits_for_a_good_one(5);
+    all.finds_at(word(0), FUTEX_OWNER_DIED);
+    all.finds_at(word(1), FUTEX_OWNER_DIED);
+    all.finds_at(word(2), FUTEX_OWNER_DIED);
+
+    all.forks(bad_next, 6);
+    all.waits_for_a_good_one(6);
+    all.finds_at(word(0), FUTEX_OWNER_DIED);
+    all.finds_at(word(2), 6);
+
+    all.forks(ro_child, 7);
+    all.waits_for_a_good_one(7);
+    all.finds_at(word(0), FUTEX_OWNER_DIED);
+    all.finds_at(ro + WORD_OFFSET, 7);
+    all.finds_at(word(1), 7);
+    all.finds_at(word(2), 7);
+
+    all.forks(neg_child, 8);
+    all.waits_for_a_good_one(8);
+    all.finds_at(lock(1) - 8, FUTEX_OWNER_DIED);
+
+    all.forks(odd_child, 9);
+    all.waits_for_a_good_one(9);
+    all.finds_at(word(0), 9);
+
+    all.ends();
+
+    alone("robust::a_broken_or_looping_robust_list_ends", || {
+        let mut one = OneByOne::on(linux_with(1));
+        let copies_before = one.host.counts()[Count::Copy as usize];
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        let copies = one.host.counts()[Count::Copy as usize] - copies_before;
+        assert_eq!(end, EXITED, "broken or looping robust list ends");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        // Exact copies across the run: 1 head + 2,048 entries for the 3-lock circle, plus the
+        // other valid/broken lists, launch, and wait4 status writes (total 2,078). Walking past
+        // ROBUST_LIST_LIMIT (or copying records twice) increases this exact count.
+        assert_eq!(
+            copies, 2078,
+            "circular robust list stops at 2048 entries (one copy per record)"
+        );
+        stop(one.host)
+    })
+}
+
+/// If a lock in the robust list requires a page copy when memory is exhausted, the process is
+/// killed (`OutOfMemory`) AND the walk still continues to later locks whose pages are already
+/// mapped (such as a shared-memory lock).
+#[test]
+fn a_robust_list_goes_on_without_memory() {
+    let head = u64::from(AREA);
+    let lock1 = head + 0x40;
+    let word1 = lock1 + WORD_OFFSET;
+    // `FAR` is on a private page written by parent before fork, so child sees it as read-only COW.
+    let lock0 = FAR;
+    let word0 = lock0 + WORD_OFFSET;
+
+    let mut all = Family::new();
+    // Second thread (`tid = 3` of child `pid = 2`): holds lock0 (COW) and lock1 (shared), leaves on OOM.
+    let second = all.here();
+    all.0.push(Step::Store(head, lock0));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock1, head));
+    all.0.push(Step::Store(word1, 3));
+    all.finds_at(word0, 3);
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(SECOND);
+    all.leaves();
+
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.adds(second, 3, NUMBER);
+    all.joins(3, NUMBER);
+    all.ends();
+
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    // Prepare lock0 on parent's private COW page so tid 3 can read lock0.next without allocating,
+    // but CAS-ing lock0.word requires a COW frame.
+    all.0.push(Step::Store(lock0, lock1));
+    all.0.push(Step::Store(word0, 3));
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.finds_at(word1, FUTEX_OWNER_DIED);
+    all.ends();
+
+    alone("robust::a_robust_list_goes_on_without_memory", || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}

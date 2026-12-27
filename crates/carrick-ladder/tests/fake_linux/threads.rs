@@ -59,16 +59,16 @@ fn so_many(woken: u32) -> Answer {
 }
 impl Family {
     /// Another thread, which gets this number.
-    fn adds(&mut self, does: Begin, id: u32, number: u32) {
+    pub(super) fn adds(&mut self, does: Begin, id: u32, number: u32) {
         self.0.push(Step::Call(thread(0, number, 0)));
         self.back(does, id)
     }
     /// It sleeps until that thread has gone. It hasn't yet.
-    fn joins(&mut self, id: u32, number: u32) {
+    pub(super) fn joins(&mut self, id: u32, number: u32) {
         self.does(futex(number, WAIT, id))
     }
     /// Only this thread goes.
-    fn leaves(&mut self) {
+    pub(super) fn leaves(&mut self) {
         self.0.push(Step::Call([EXIT, 0, 0]))
     }
 }

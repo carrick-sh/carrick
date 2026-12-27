@@ -89,7 +89,10 @@ pub(crate) fn set_robust_list<S: Sys>(
 ) -> Result<(), Early> {
     args.len.read()?;
     let head = args.head.read();
-    me.about().sets_robust_list(&mut cx.at, head);
+    me.process
+        .family
+        .member
+        .sets_robust_list(&mut cx.at, me.family.tid, head);
     Ok(())
 }
 arguments! {
@@ -111,13 +114,11 @@ pub(crate) fn get_robust_list<S: Sys>(
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
     let who = args.who.read()?;
-    let its = about(cx, me, who)?;
-    let head = if me.process.family.member.is(&mut cx.at, who) {
-        its.robust_list(&mut cx.at)
-    } else {
-        let head = its.robust_list_for_another(&mut cx.at);
-        head.ok_or(Errno::EPERM)?
-    };
+    let head = me
+        .process
+        .family
+        .member
+        .robust_list(&mut cx.at, who, me.family.tid)?;
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
     args.head.read().put(cx, head)?;

@@ -10,8 +10,8 @@ use super::{
 use carrick_arch::UserVa;
 use carrick_kernel::{ForkReady, Forked, SiblingReady};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, SignalSet,
-    Status, Tid, ToGroup, WaitOptions, Whom,
+    AtItsParentsEnd, ChildNews, Errno, Group, Itself, Orphans, Pid, Sees, Session, Signal,
+    SignalSet, Status, Tid, ToGroup, WaitOptions, Whom, Word,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
@@ -74,6 +74,13 @@ impl<S: Sys> Families<S> {
         };
         Ref::new(at, &self.members, member)
     }
+}
+
+/// Whether taking a thread's robust list head clears it to zero or keeps it (for planted mistakes).
+#[derive(Clone, Copy)]
+pub(crate) enum ClearHead {
+    Clear,
+    Keep,
 }
 
 /// Who is known by which number. Everything that ties processes together changes under this one lock.
@@ -177,16 +184,19 @@ enum Person<S: Sys> {
         belongs: Belongs,
         /// What it runs on. `None` for the first process until it has a thread, and until then nobody else is there.
         runs: Option<Forked<S>>,
+        /// The first thread's robust list head (set_robust_list(2)).
+        robust_list: Word,
     },
     /// It has ended, and nobody has waited for it. Its parent can still move it to another group, and everybody can still ask
     /// [about](About) it.
     Left {
         belongs: Belongs,
         about: Ref<About<S>>,
+        #[cfg(carrick_planted)]
+        robust_list: Word,
     },
-    /// A thread of this process that isn't its first. It has a number like anybody else, and nothing more here: whoever means it by that
-    /// number means its process, or a part of that.
-    Thread { of: Pid },
+    /// A thread of this process that isn't its first. It has a number like anybody else, and its own robust list head.
+    Thread { of: Pid, robust_list: Word },
     /// Nobody is called so any more, but a group or a session still is. If it's a group, that is in this session: whoever has made
     /// it couldn't leave for another one while there was somebody in it.
     OnlyAName(Session),
@@ -309,6 +319,19 @@ impl<S: Sys> Known<S> {
             Some(parent) => must(self.belongs(parent), "a parent isn't there"),
             None => Belongs::to_itself(pid),
         };
+        let robust_list = if wrong!(AChildHasItsParentsRobustList) {
+            parent
+                .and_then(|parent| match self.people.get(&parent)?.person {
+                    Person::Lives { robust_list, .. } => Some(robust_list),
+                    Person::Comes
+                    | Person::Left { .. }
+                    | Person::Thread { .. }
+                    | Person::OnlyAName(_) => None,
+                })
+                .unwrap_or(Word::ZERO)
+        } else {
+            Word::ZERO
+        };
         let number = self.people.get_mut(&pid);
         let number = must(number, "a process begins, and nobody has kept its number");
         check(
@@ -320,6 +343,7 @@ impl<S: Sys> Known<S> {
             parent,
             belongs,
             runs,
+            robust_list,
         };
         self.one_more(belongs);
         belongs
@@ -330,7 +354,7 @@ impl<S: Sys> Known<S> {
         let number = Pid::new(thread.get())?;
         match self.people.get(&number)?.person {
             Person::Thread { .. } if wrong!(NobodyHasASecondThread) => None,
-            Person::Thread { of } => Some(of),
+            Person::Thread { of, .. } => Some(of),
             Person::Lives { .. } | Person::Left { .. } => Some(number),
             Person::Comes | Person::OnlyAName(_) => None,
         }
@@ -474,23 +498,40 @@ impl<S: Sys> Known<S> {
         heir: Option<Pid>,
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, the_rest) = match person {
+        let (parent, belongs, about, the_rest, _kept_list) = match person {
             Person::Lives {
                 parent,
                 belongs,
                 member,
+                robust_list,
                 ..
             } => {
                 // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
                 let the_rest = (member.children).with(at, |all, _| all.news_of_the_first());
-                (*parent, *belongs, member.about.clone(), the_rest)
+                (
+                    *parent,
+                    *belongs,
+                    member.about.clone(),
+                    the_rest,
+                    *robust_list,
+                )
             }
             Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
                 stop("a process leaves that isn't there")
             }
         };
         let wish = about.itself(at, |itself| itself.orphans);
-        let gone = mem::replace(person, Person::Left { belongs, about });
+        let left = Person::Left {
+            belongs,
+            about,
+            #[cfg(carrick_planted)]
+            robust_list: if wrong!(TheDeadKeepTheirList) {
+                _kept_list
+            } else {
+                Word::ZERO
+            },
+        };
+        let gone = mem::replace(person, left);
         if !wrong!(WhoHasLeftStillWants) {
             self.hears_a_wish(pid, wish, Orphans::GoOn)
         }
@@ -1066,12 +1107,6 @@ impl<S: Sys> Member<S> {
             known.people.get(&process)?.person.about().cloned()
         })
     }
-    /// Whether that is this process, by the number of any of its threads or as `None`.
-    pub(crate) fn is(&self, at: &mut At<'_, Top>, who: Option<Tid>) -> bool {
-        let Some(who) = who else { return true };
-        let process = self.process_of(at, who);
-        process == Some(self.pid) && !wrong!(ItsNumberIsAnother)
-    }
     /// The process that this thread belongs to, dead or alive. `None` if nobody is called so.
     pub(crate) fn process_of(&self, at: &mut At<'_, Top>, thread: Tid) -> Option<Pid> {
         (self.family.known).with(at, |known, _| known.process_of(thread))
@@ -1386,13 +1421,128 @@ impl<S: Sys> Member<S> {
                 known.people.get_mut(&number),
                 "a thread begins, and nobody has kept its number",
             );
-            its.person = Person::Thread { of: self.pid };
+            its.person = Person::Thread {
+                of: self.pid,
+                robust_list: Word::ZERO,
+            };
             Ok(())
         });
         if done.is_err() {
             self.never_came(at, number)
         }
         done.map(|()| tid)
+    }
+    /// Sets this thread's robust list head (set_robust_list(2)).
+    pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, tid: Tid, to: Word) {
+        let key = if wrong!(OneRobustListForAll) {
+            self.pid
+        } else {
+            must(Pid::new(tid.get()), IS_A_NUMBER)
+        };
+        (self.family.known).with(at, |known, _| {
+            if let Some(number) = known.people.get_mut(&key) {
+                match &mut number.person {
+                    Person::Lives { robust_list, .. } | Person::Thread { robust_list, .. } => {
+                        *robust_list = to
+                    }
+                    Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => {}
+                }
+            }
+        })
+    }
+    /// Reads a thread's robust list head (get_robust_list(2)) in one hold of the family's lock, checking dumpability if the target
+    /// belongs to another process.
+    pub(crate) fn robust_list(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Option<Tid>,
+        caller: Tid,
+    ) -> Result<Word, Errno> {
+        let asked = match who {
+            Some(who) if !wrong!(EverybodyIsTheCaller) => Some(who),
+            _ => None,
+        };
+        let target = asked.unwrap_or(caller);
+        let Some(key) = Pid::new(target.get()) else {
+            return Err(Errno::ESRCH);
+        };
+        (self.family.known).with(at, |known, at| {
+            let number = known.people.get(&key).ok_or(Errno::ESRCH)?;
+            let (process, about, head) = match &number.person {
+                Person::Lives {
+                    member,
+                    robust_list,
+                    ..
+                } => (member.pid, &member.about, *robust_list),
+                Person::Thread { .. } if wrong!(NobodyHasASecondThread) => {
+                    return Err(Errno::ESRCH);
+                }
+                Person::Thread { of, robust_list } => {
+                    let owner = known.people.get(of).ok_or(Errno::ESRCH)?;
+                    let about = owner.person.about().ok_or(Errno::ESRCH)?;
+                    let head = if wrong!(OneRobustListForAll) {
+                        match owner.person {
+                            Person::Lives { robust_list, .. } => robust_list,
+                            Person::Comes
+                            | Person::Left { .. }
+                            | Person::Thread { .. }
+                            | Person::OnlyAName(_) => *robust_list,
+                        }
+                    } else {
+                        *robust_list
+                    };
+                    (*of, about, head)
+                }
+                Person::Left {
+                    about,
+                    #[cfg(carrick_planted)]
+                    robust_list,
+                    ..
+                } => {
+                    if wrong!(TheDeadHaveNoLimits) {
+                        return Err(Errno::ESRCH);
+                    }
+                    #[cfg(carrick_planted)]
+                    let head = *robust_list;
+                    #[cfg(not(carrick_planted))]
+                    let head = Word::ZERO;
+                    (key, about, head)
+                }
+                Person::Comes | Person::OnlyAName(_) => return Err(Errno::ESRCH),
+            };
+            let same_process = process == self.pid && !wrong!(ItsNumberIsAnother);
+            if asked.is_some() && !same_process && !about.may_look(at) {
+                return Err(Errno::EPERM);
+            }
+            Ok(head)
+        })
+    }
+    /// Takes this thread's robust list head as it leaves or execs.
+    pub(crate) fn take_robust_list<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        tid: Tid,
+        after: ClearHead,
+    ) -> Word {
+        let key = if wrong!(OneRobustListForAll) {
+            self.pid
+        } else {
+            must(Pid::new(tid.get()), IS_A_NUMBER)
+        };
+        (self.family.known).with(at, |known, _| {
+            let Some(number) = known.people.get_mut(&key) else {
+                return Word::ZERO;
+            };
+            match &mut number.person {
+                Person::Lives { robust_list, .. } | Person::Thread { robust_list, .. } => {
+                    match after {
+                        ClearHead::Keep => *robust_list,
+                        ClearHead::Clear => mem::replace(robust_list, Word::ZERO),
+                    }
+                }
+                Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => Word::ZERO,
+            }
+        })
     }
     /// It's on its way out, and nobody finds it any more. Its number is free again. The first thread's stays with the process.
     pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid) {

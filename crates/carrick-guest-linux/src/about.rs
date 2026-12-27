@@ -9,7 +9,7 @@ use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
-    ThreadName, Uid, Word,
+    ThreadName, Uid,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
@@ -22,9 +22,6 @@ pub(crate) struct About<S: Sys> {
 struct All<S: Sys> {
     limits: Limits,
     memory: Whose<S>,
-    /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
-    /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
-    robust_list: Word,
     /// What its thread is called. So far only that itself can ask: `/proc` comes later.
     name: ThreadName,
     /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
@@ -130,7 +127,6 @@ impl<S: Sys> About<S> {
         let all = All {
             limits,
             memory: Whose::ItsMemorys(memory),
-            robust_list: Word::ZERO,
             name,
             more_rights,
             itself,
@@ -156,24 +152,17 @@ impl<S: Sys> About<S> {
         )
     }
     /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
-    /// real Linux that has its parent's too. So it has the name of whoever has forked. But it has no robust list, whatever its parent has.
-    /// No man page says so either.
+    /// real Linux that has its parent's too. So it has the name of whoever has forked.
     pub(crate) fn for_a_child(
         &self,
         at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, said, way_back, list) = self.all.with(at, |all, at| {
+        let (mut limits, its, said, way_back) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let way_back = its.way_back(at).filter(|_| !wrong!(AChildHasNoWayBack));
-            (
-                all.limits,
-                its,
-                all.memory.now(at),
-                way_back,
-                all.robust_list,
-            )
+            (all.limits, its, all.memory.now(at), way_back)
         });
         let mut copy = said.copied();
         let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
@@ -200,11 +189,7 @@ impl<S: Sys> About<S> {
             OfTheMemory::that_says(at, all, Said { its, way_back })?
         };
         let itself = self.itself(at, |itself| *itself).for_a_child();
-        let child = About::new(limits, its, name, more_rights, itself);
-        if wrong!(AChildHasItsParentsRobustList) {
-            child.sets_robust_list(at, list)
-        }
-        Ok(child)
+        Ok(About::new(limits, its, name, more_rights, itself))
     }
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
         self.all.with(at, |all, _| all.limits.of(of))
@@ -307,20 +292,12 @@ impl<S: Sys> About<S> {
             Ok(old)
         })
     }
-    pub(crate) fn robust_list(&self, at: &mut At<'_, Top>) -> Word {
-        self.all.with(at, |all, _| all.robust_list)
-    }
-    /// The same for another process. There is none for it if this one leaves no core file: ptrace(2), "Ptrace access mode checking". Who
+    /// Whether another process may inspect this process (e.g. `get_robust_list`): ptrace(2), "Ptrace access mode checking". Who
     /// has CAP_SYS_PTRACE may look on Linux, and here nobody has that.
-    pub(crate) fn robust_list_for_another(&self, at: &mut At<'_, Top>) -> Option<Word> {
-        // Both at one moment: whoever says that others may look has put away before what they shouldn't see.
+    pub(crate) fn may_look<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.all.with(at, |all, at| {
-            let may_look = all.memory.now(at).dumpable == Dumpable::Yes || wrong!(EverybodyMayLook);
-            may_look.then_some(all.robust_list)
+            all.memory.now(at).dumpable == Dumpable::Yes || wrong!(EverybodyMayLook)
         })
-    }
-    pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
-        self.all.with(at, |all, _| all.robust_list = to)
     }
     pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
         self.all.with(at, |all, _| all.name = name)
@@ -340,7 +317,6 @@ impl<S: Sys> About<S> {
         before: ItsMemory,
         name: ThreadName,
     ) {
-        // Both at once: nobody else may see the old list because the new program lets everybody look.
         let old = self.all.with(at, |all, at| {
             let old = if wrong!(TheRuleIsReadTwice) {
                 all.memory.now(at)
@@ -353,9 +329,6 @@ impl<S: Sys> About<S> {
             }
             memory.says(at, |its| *its = next);
             all.itself = all.itself.for_another_program();
-            if !wrong!(ARobustListStays) {
-                all.robust_list = Word::ZERO
-            }
             if !wrong!(ANewProgramKeepsTheOldName) {
                 all.name = name
             }
@@ -372,16 +345,13 @@ impl<S: Sys> About<S> {
         });
         drop(old)
     }
-    /// The process has ended, and leaves its memory. Whoever asks after that hears of no robust list, and nothing changes any more whether
-    /// others may look at it (Linux 6.12, x86-64: `robust_list-others`, `vforks-others`).
+    /// The process has ended, and leaves its memory. Nothing changes any more whether others may look at it (Linux 6.12, x86-64:
+    /// `robust_list-others`, `vforks-others`).
     ///
     /// Its parent may have the memory back just before this, if it was lent, and change it at once. Then this process has that. On Linux
     /// that happens too: 2,982 times in 30,000 tries.
     pub(crate) fn has_ended<H: Level>(&self, at: &mut At<'_, H>) {
         let old = self.all.with(at, |all, at| {
-            if !wrong!(TheDeadKeepTheirList) {
-                all.robust_list = Word::ZERO
-            }
             if wrong!(TheDeadFollowTheirMemory) {
                 return None;
             }

@@ -1092,12 +1092,65 @@ impl Limits {
 }
 const HAS_ONE: &str = "every resource has a limit";
 record! {
-    /// What set_robust_list(2) points to: `struct robust_list_head`, in get_robust_list(2). Nobody looks into it before
-    /// there are futexes, but its length is asked for and told.
+    /// What set_robust_list(2) points to: `struct robust_list_head`, in get_robust_list(2).
     pub struct RobustList {
         first: Word,
         futex_offset: Word,
         pending: Word,
+    }
+    /// One entry pointer in a robust futex list (`struct robust_list *`), whose lowest bit marks a
+    /// priority-inheritance lock (`FUTEX_ROBUST_LIST_ENTRY_PI`).
+    pub struct RobustEntry {
+        next: Word,
+    }
+}
+/// Signed byte offset from a [`RobustEntry`] to its 32-bit futex word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RobustOffset(Word);
+impl RobustEntry {
+    /// Whether `FUTEX_ROBUST_LIST_ENTRY_PI` (bit 0) is set.
+    pub const fn is_pi(self) -> bool {
+        (self.next.0 & 1) != 0
+    }
+    /// The entry's address with the PI flag cleared, if it is a non-null user-half address.
+    pub const fn address(self) -> Option<UserVa> {
+        let addr = self.next.0 & !1;
+        if addr == 0 { None } else { UserVa::new(addr) }
+    }
+    /// The 4-byte-aligned user address of this entry's futex word, or `None` if unaligned or out of range.
+    pub const fn futex_at(self, offset: RobustOffset) -> Option<UserVa> {
+        let Some(entry) = self.address() else {
+            return None;
+        };
+        let addr = entry.get().wrapping_add(offset.0.0);
+        if !addr.is_multiple_of(4) {
+            return None;
+        }
+        UserVa::new(addr)
+    }
+}
+impl RobustList {
+    /// Linux's `ROBUST_LIST_LIMIT`: at most so many entries are walked when a thread leaves.
+    pub const LIMIT: usize = 2048;
+    /// `FUTEX_WAITERS`: bit 31 of the futex word says another thread may be sleeping on it.
+    pub const FUTEX_WAITERS: u32 = 1 << 31;
+    /// `FUTEX_OWNER_DIED`: bit 30 of the futex word says the previous owner died while holding it.
+    pub const FUTEX_OWNER_DIED: u32 = 1 << 30;
+    /// `FUTEX_TID_MASK`: the low 30 bits hold the owning thread's TID.
+    pub const FUTEX_TID_MASK: u32 = (1 << 30) - 1;
+    pub const fn first(&self) -> RobustEntry {
+        RobustEntry { next: self.first }
+    }
+    pub const fn offset(&self) -> RobustOffset {
+        RobustOffset(self.futex_offset)
+    }
+    pub const fn pending(&self) -> Option<RobustEntry> {
+        let entry = RobustEntry { next: self.pending };
+        if entry.address().is_some() {
+            Some(entry)
+        } else {
+            None
+        }
     }
 }
 
