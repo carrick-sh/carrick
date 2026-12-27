@@ -207,15 +207,10 @@ pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
         }
     });
 }
-/// As `kill` sends SIGQUIT to everybody in the group that `member` is in, in one hold. Each takes it itself.
+/// As `kill` sends SIGQUIT to everybody in the group that `member` is in, with the kernel's own call. Each takes it itself.
 pub fn quit_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
-    member.means(at, Whom::OwnGroup, |at, _, found| {
-        if let Found::Lives { member, process } = found {
-            let process = process.expect("it has a thread");
-            let sent = (member.signals).gets(at, process, Signal::SIGQUIT, To::Many);
-            assert!(sent.is_ok(), "SIGQUIT stops nobody")
-        }
-    });
+    let sent = member.send_to(at, Whom::OwnGroup, Some(Signal::SIGQUIT), To::Many);
+    assert!(sent.is_ok(), "SIGQUIT stops nobody")
 }
 /// The one with this number, which lives.
 pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {

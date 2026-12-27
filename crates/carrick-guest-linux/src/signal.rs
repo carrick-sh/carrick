@@ -496,7 +496,6 @@ pub(crate) fn tgkill<S: Sys>(
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
     send_to_thread(at, member, process, thread, args.signal.read())
 }
-/// Whoever can be sent a signal has a thread.
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,

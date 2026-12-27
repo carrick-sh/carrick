@@ -1293,8 +1293,10 @@ impl<S: Sys> OfProcess<S> {
     /// `sent`. That is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the
     /// signal finds the child too (#4694, fact 12). A SIGCHLD among them is about the child that `sent` has with it.
     ///
-    /// All that is sent waits at the end of this hold, or has done what it does. If the process has very many threads, somebody may still
-    /// have to be told, and that is the [`Rest`].
+    /// SIGCHLD waits at the end of this hold, or has done what it does. So does any other signal that takes nothing back. SIGCONT and those
+    /// that stop first take their opposites from every thread. If the process has more threads than this hold has looks, such a signal waits
+    /// only after a later one. A parent that waits on another CPU can find its child before that, and has the signal soon after.
+    /// Whatever is still to do is the [`Rest`].
     pub(crate) fn hears_of_a_child<T>(
         &self,
         at: &mut At<'_, FamilyL>,
