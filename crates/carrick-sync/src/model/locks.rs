@@ -21,6 +21,10 @@ scenarios! {
     rw_mutex = rw_mutex(), Some(3);
     readers_share = readers_share(), None;
     readers_behind_a_writer = readers_behind_a_writer(), Some(2);
+    rw_mutex_two_upgrades = rw_mutex_two_upgrades(), Some(3);
+    rw_mutex_upgrade_beside_writer = rw_mutex_upgrade_beside_writer(), Some(2);
+    rw_mutex_upgrade_beside_reader = rw_mutex_upgrade_beside_reader(), Some(3);
+    rw_mutex_upgrade_killed = rw_mutex_upgrade_killed(), Some(3);
 }
 
 /// The lock itself.
@@ -222,6 +226,103 @@ fn readers_behind_a_writer<const ONE: bool>() {
     join(first);
     join(writer);
     assert_eq!(join(second), 1, "a reader overtook a queued writer");
+}
+/// Two readers both hold the lock and both want to upgrade to write. Neither waits while holding
+/// a read turn, at most one upgrades in place, and both writes happen cleanly.
+fn rw_mutex_two_upgrades<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let up = |w: &World<ONE>, m: &RwMutex<u32, LayoutL, Loom<ONE>>, i| {
+        m.read_or_write(
+            &mut top(),
+            &w.me(i),
+            |v, _| Err(*v),
+            |v, _, how| {
+                if let Upgrade::Kept(seen) = how {
+                    assert_eq!(*v, seen, "Kept saw a stale value");
+                }
+                *v += 1;
+            },
+        )
+    };
+    let a = go!([w, m] up(&w, &m, 0));
+    up(&w, &m, 1);
+    join(a);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 2);
+}
+/// A sole reader upgrades in place while a writer is queued; once the upgraded write finishes,
+/// the waiting writer gets its turn right after.
+fn rw_mutex_upgrade_beside_writer<const ONE: bool>() {
+    let (w, inside) = (World::<ONE>::new(), gate(Event(None)));
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let upgrader = go!([w, m, inside] {
+        m.read_or_write(
+            &mut top(),
+            &w.me(0),
+            |v, at| {
+                inside.wait_prompt(at, &w.me(0), ());
+                Err(*v)
+            },
+            |v, _, how| {
+                assert!(matches!(how, Upgrade::Kept(0)), "sole reader must upgrade in place");
+                *v += 1;
+            },
+        )
+    });
+    until_parked(1);
+    let writer = go!([w, m] m.write(&mut top(), &w.me(1), |v, _| *v += 10));
+    until_parked(2);
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(upgrader);
+    join(writer);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 11);
+}
+/// A reader upgrading via `read_or_write` races with a new reader arriving concurrently.
+fn rw_mutex_upgrade_beside_reader<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let reader = go!([w, m] m.read(&mut top(), &w.me(0), |v, _| *v));
+    m.read_or_write(
+        &mut top(),
+        &w.me(1),
+        |v, _| Err(*v),
+        |v, _, how| {
+            if let Upgrade::Kept(seen) = how {
+                assert_eq!(*v, seen, "Kept saw a stale value");
+            }
+            *v += 1;
+        },
+    );
+    let seen = join(reader);
+    assert!(seen <= 1);
+    assert_eq!(m.read(&mut top(), &w.me(1), |v, _| *v), 1);
+}
+/// A thread waiting to upgrade in `read_or_write` is killed while waiting; because `LayoutL` is
+/// prompt, the upgrade still finishes and the kill stays pending.
+fn rw_mutex_upgrade_killed<const ONE: bool>() {
+    let (w, inside) = (World::<ONE>::new(), gate(Event(None)));
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let holder = go!([w, m, inside] {
+        m.read(&mut top(), &w.me(0), |_, at| {
+            inside.wait_prompt(at, &w.me(0), ())
+        })
+    });
+    until_parked(1);
+    let upgrader = go!([w, m] {
+        m.read_or_write(
+            &mut top(),
+            &w.me(1),
+            |v, _| Err(*v),
+            |v, _, _| *v += 1,
+        )
+    });
+    w.kill(1);
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(holder);
+    join(upgrader);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), 1);
+    let killed = gate(Event(None)).wait(&mut top(), &w.me(1), (), FOREVER);
+    assert!(matches!(killed, Err(Ended::Killed(_))), "{killed:?}");
 }
 /// The lock is handed to a thread at the moment it is killed. Either way the next one gets it.
 fn mutex_kill_meets_handover<const ONE: bool>() {

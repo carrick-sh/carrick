@@ -238,6 +238,16 @@ unsafe impl<T: Send, L: MaySleep, P: Platform> Send for RwMutex<T, L, P> {}
 // SAFETY: as above.
 unsafe impl<T: Send + Sync, L: MaySleep, P: Platform> Sync for RwMutex<T, L, P> {}
 
+/// Whether [`RwMutex::read_or_write`] upgraded to a write turn without releasing the lock.
+///
+/// Only `Kept(seen)` carries the value observed under the read turn; `Again` drops it so the caller
+/// must re-read the state from scratch under the write turn.
+pub enum Upgrade<E> {
+    /// Upgraded in place while sole reader; what `read` saw still holds.
+    Kept(E),
+    /// Another reader held the lock, so the read turn was released before acquiring the write turn.
+    Again,
+}
 /// Only at `LayoutL`, the one level whose holder may sleep but can't wait for ever.
 impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     pub fn new(value: T) -> Self {
@@ -247,12 +257,71 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             level: PhantomData,
         }
     }
+    /// Acquires a shared read turn (waiting as a reader if a writer holds or waits), and runs `read`.
+    /// If `read` returns `Ok(r)`, releases the read turn and returns `r`.
+    /// If `read` returns `Err(e)`, decides in one hold of the gate: if sole reader, upgrades in place
+    /// (`Upgrade::Kept(e)`); otherwise releases the read turn, joins the line as a writer, and calls
+    /// `write` with `Upgrade::Again`. Never waits while holding a read turn.
+    pub fn read_or_write<H: MaySleep, R, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        read: impl FnOnce(&T, &mut At<'_, LayoutL>) -> Result<R, E>,
+        write: impl FnOnce(&mut T, &mut At<'_, LayoutL>, Upgrade<E>) -> R,
+    ) -> R {
+        let goes = Goes::here::<P>();
+        if goes == Goes::Late || self.turn.try_briefly(at, &Share::Read).is_none() {
+            self.turn.wait_promptly(at, me, Share::Read, goes, |_| ());
+        }
+        // SAFETY: the read turn is ours, and whoever else has one only reads.
+        let done = self
+            .value
+            .read(|v| read(unsafe { &*v }, &mut at.take::<LayoutL>()));
+        let e = match done {
+            Ok(r) => {
+                self.turn.with(at, |t, _| t.give_back(Share::Read));
+                return r;
+            }
+            Err(e) => e,
+        };
+        let upgraded = self.turn.with(at, |t, _| {
+            if (t.readers == 1 || wrong!(UpgradesWithTwoReaders)) && !t.writer {
+                t.readers = t.readers.saturating_sub(1);
+                t.writer = true;
+                true
+            } else {
+                t.give_back(Share::Read);
+                false
+            }
+        });
+        let how = if upgraded {
+            Upgrade::Kept(e)
+        } else {
+            drop(e);
+            let goes = Goes::here::<P>();
+            if goes == Goes::Late || self.turn.try_briefly(at, &Share::Write).is_none() {
+                self.turn.wait_promptly(at, me, Share::Write, goes, |_| ());
+            }
+            Upgrade::Again
+        };
+        // SAFETY: the write turn is ours alone (except under planted `UpgradesWithTwoReaders`).
+        let r = self
+            .value
+            .with(|v| write(unsafe { &mut *v }, &mut at.take::<LayoutL>(), how));
+        if !(upgraded && wrong!(UpgradeForgetsToWake)) {
+            self.turn.with(at, |t, _| t.give_back(Share::Write));
+        }
+        r
+    }
     /// Takes a shared turn only if it is available at once (no writer holds or waits ahead of it).
     pub fn try_read<H: MaySleep, R>(
         &self,
         at: &mut At<'_, H>,
         f: impl FnOnce(&T, &mut At<'_, LayoutL>) -> R,
     ) -> Option<R> {
+        if Goes::here::<P>() == Goes::Late {
+            return None;
+        }
         self.turn.try_now(at, &Share::Read)?;
         let r = self.value.read(|v| {
             // SAFETY: the turn is ours, and whoever else has one only reads.

@@ -241,6 +241,12 @@ carrick_wire::mistakes! {
     /// Or can't be told anything there.
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
         says "a thread sleeps for ever"];
+    /// `RwMutex::read_or_write` upgrades to a writer in place while another reader still holds the lock.
+    UpgradesWithTwoReaders => ["carrick-sync model::locks::many::rw_mutex_two_upgrades"
+        says "Causality violation"];
+    /// `RwMutex::read_or_write` forgets to release and wake waiters after an in-place upgrade.
+    UpgradeForgetsToWake => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_writer"
+        says "a thread sleeps for ever"];
     /// Whoever waits for a sleeping lock can't be killed there.
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
