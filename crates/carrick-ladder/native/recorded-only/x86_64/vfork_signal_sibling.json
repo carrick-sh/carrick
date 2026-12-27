@@ -1,0 +1,39 @@
+{
+  "program": "vfork_signal_sibling",
+  "arch": "x86_64",
+  "program_sha256": "987d533814db6c468fc3ee86d768e19c6fdba7b59a59f60e049d7e61d2617412",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 46,
+  "stdout_sha256": "e0532ddfcf65563416563f4439593e90f390fe74cee5b0f54f850553678294af",
+  "stdout": "during_vfork 0\nran_in_sibling 0\nran_in_main 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6e411288976c77686fb159835bcfee62c58465d6dbb82266ded7a621a4511f8a",
+    "noticed": [
+      1,
+      9,
+      13,
+      39,
+      56,
+      61,
+      62,
+      130,
+      186,
+      202,
+      234,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}

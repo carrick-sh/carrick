@@ -1,0 +1,34 @@
+{
+  "program": "default_ignore_sibling",
+  "arch": "x86_64",
+  "program_sha256": "8502459ad463bdd08e2c0471e1bfe0fe0530b88bc59378c0cc5349072e25f34b",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 127,
+  "stdout_sha256": "4c289cfab599bf3f904cc241bd84aa6a4ca91e12da50ad6a8c2eae04766dfd80",
+  "stdout": "with sibling letting SIGCHLD and SIGWINCH through\n  winch pending 0\n  chld pending 0\nalone blocking SIGWINCH\n  winch pending 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ec088980bacf627a51aa00bce1fd0622b9a2134cf56c50d9c7918cab6948a022",
+    "noticed": [
+      1,
+      9,
+      14,
+      39,
+      56,
+      62,
+      127,
+      202
+    ],
+    "unnoticed": []
+  }
+}
