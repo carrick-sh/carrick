@@ -10,4 +10,11 @@ carrick_wire::mistakes! {
     /// `prctl(PR_SET_MDWE)` updates `OfTheMemory` without taking `Space::change`, letting a concurrent fork copy old memory with the new rule.
     SetNewCodeOutsideChange => ["carrick-ladder shared::fork_copies_mdwe_with_memory"
         says "fork copied PR_SET_MDWE without word"];
+    /// `prctl(PR_SET_DUMPABLE)` or `prctl(PR_SET_THP_DISABLE)` updates `OfTheMemory` without taking `Space::change`, letting a concurrent fork copy old memory with the new value.
+    SetMemoryFlagOutsideChange => [
+        "carrick-ladder shared::fork_copies_dumpable_with_memory"
+            says "the child has the old word with the new value",
+        "carrick-ladder shared::fork_copies_thp_with_memory"
+            says "the child has the old word with the new value",
+    ];
 }

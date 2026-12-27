@@ -854,3 +854,138 @@ fn mdwe_no_inherit_is_cleared_on_fork() {
         stop(host)
     })
 }
+
+/// Runs a sibling writing a word and then setting a memory-tied `prctl` flag while a fork stands
+/// right after copying the memory (`Host::AFTER_COPY`). The child must never see the old word with
+/// the new value, and the setter must block on `Space::change`.
+fn fork_copies_memory_flag_with_memory(
+    test_name: &str,
+    what: &str,
+    set_op: u64,
+    set_val: u64,
+    get_op: u64,
+    old_val: u32,
+) {
+    const W: u64 = FREE as u64;
+    const TORN: u64 = FREE as u64 + 0x800;
+
+    let mut all = Family::new();
+    let done = all.here();
+    all.0.push(Step::Call([EXIT, 0, 0]));
+    let fine = all.here();
+    all.ends();
+    let torn = all.here();
+    all.comes_to(TORN);
+    all.ends();
+    let forker = all.here();
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+    all.back(done, 0);
+    all.0.push(Step::Load(W));
+    all.back(fine, 0);
+    all.0.push(Step::Call([PRCTL, get_op, 0]));
+    all.back(torn, old_val);
+    all.ends();
+    let sets = all.here();
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(W, 1));
+    all.asks([PRCTL, set_op, set_val], ().into());
+    all.comes_to(THIRD);
+    all.0.push(Step::Call([EXIT, 0, 0]));
+    let begins = all.here();
+    all.maps([FREE, PAGE as u32], READ_PROT | WRITE_PROT, 0, true);
+    all.0.push(Step::Store(W, 0));
+    let (a, b) = (NUMBER + 16, NUMBER + 24);
+    all.0.push(Step::Call(spawn_thread(a)));
+    all.back(forker, 2);
+    all.0.push(Step::Call(spawn_thread(b)));
+    all.back(sets, 3);
+    all.0.push(Step::Call(futex_wait(a, 2)));
+    all.0.push(Step::Call(futex_wait(b, 3)));
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    all.ends();
+
+    alone(test_name, || {
+        let where_all_are = |host: &Host| {
+            let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            held.sort();
+            held
+        };
+        let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+        for place in [FIRST, SECOND, THIRD, TORN] {
+            host.hold(place);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            where_all_are(&host),
+            vec![FIRST, SECOND],
+            "{what}: both threads ready"
+        );
+
+        host.hold(Host::AFTER_COPY);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            where_all_are(&host).contains(&Host::AFTER_COPY),
+            "{what}: fork stopped after memory copy"
+        );
+
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let setter_ran_ahead = where_all_are(&host).contains(&THIRD);
+
+        host.let_go(Host::AFTER_COPY);
+        slow.serve(&mut host, |_, _| ());
+        assert!(
+            !where_all_are(&host).contains(&TORN),
+            "{what}: the child has the old word with the new value"
+        );
+        assert!(
+            !setter_ran_ahead,
+            "{what}: setter did not wait for Space::change"
+        );
+
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "{what}: {:?}",
+            slow.news
+        );
+        stop(host);
+    });
+}
+
+/// A sibling writes a word and then calls `prctl(PR_SET_DUMPABLE, 0)` while a fork stands right
+/// after copying the memory. The child must never see the old word with the new value.
+#[test]
+fn fork_copies_dumpable_with_memory() {
+    const GET_DUMPABLE: u64 = 3;
+    const SET_DUMPABLE: u64 = 4;
+    fork_copies_memory_flag_with_memory(
+        "shared::fork_copies_dumpable_with_memory",
+        "PR_SET_DUMPABLE",
+        SET_DUMPABLE,
+        0,
+        GET_DUMPABLE,
+        1,
+    );
+}
+
+/// A sibling writes a word and then calls `prctl(PR_SET_THP_DISABLE, 1)` while a fork stands right
+/// after copying the memory. The child must never see the old word with the new value.
+#[test]
+fn fork_copies_thp_with_memory() {
+    const SET_THP_DISABLE: u64 = 41;
+    const GET_THP_DISABLE: u64 = 42;
+    fork_copies_memory_flag_with_memory(
+        "shared::fork_copies_thp_with_memory",
+        "PR_SET_THP_DISABLE",
+        SET_THP_DISABLE,
+        1,
+        GET_THP_DISABLE,
+        0,
+    );
+}

@@ -8,7 +8,7 @@ use crate::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Ambient, Answer, BrokenMemory, Capabilities, Capability, Errno, FromArg, InAnInt, IsIn,
-    KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, ThreadName, Zero,
+    ItsMemory, KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, ThreadName, Zero,
 };
 use carrick_mem::Sys;
 use carrick_sync::Killed;
@@ -67,7 +67,9 @@ pub(crate) fn prctl<S: Sys>(
         }
         Prctl::SetDumpable => {
             let may = one_of(value)?;
-            about.its_memory(at, |its| its.dumpable = may);
+            in_its_memory(cx, me, wrong!(SetMemoryFlagOutsideChange), |its| {
+                its.dumpable = may
+            })?;
             done()
         }
         Prctl::Dumpable => about.its_memory(at, |its| its.dumpable).into(),
@@ -120,7 +122,9 @@ pub(crate) fn prctl<S: Sys>(
                 return Err(unwritten::<S>());
             }
             let huge = value.any();
-            about.its_memory(at, |its| its.huge_pages = huge);
+            in_its_memory(cx, me, wrong!(SetMemoryFlagOutsideChange), |its| {
+                its.huge_pages = huge
+            })?;
             done()
         }
         Prctl::HugePages => {
@@ -207,6 +211,24 @@ fn broken_memory(does: Arg, when: Arg, others: [Arg; 2]) -> Result<BrokenMemory,
         MceKill::Set => one_of(when),
     }
 }
+/// Changes `OfTheMemory` under `Space::change` so a concurrent `fork` cannot copy the new value
+/// without writes that came before it.
+#[inline(never)]
+fn in_its_memory<S: Sys, R>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    outside: bool,
+    change: impl FnOnce(&mut ItsMemory) -> R,
+) -> Result<R, Early> {
+    let about = me.about();
+    if outside {
+        Ok(about.its_memory(&mut cx.at, change))
+    } else {
+        Ok(cx.space.change(&mut cx.at, &cx.me, |_, at| {
+            Ok::<_, Killed>(about.its_memory(at, change))
+        })?)
+    }
+}
 /// PR_SET_MDWE(2const). Takes `Space::change` so a concurrent `fork` cannot copy the new policy without writes that came before it.
 #[inline(never)]
 fn set_new_code<S: Sys>(
@@ -217,14 +239,9 @@ fn set_new_code<S: Sys>(
 ) -> Result<Answer, Early> {
     let code = one_of(value)?;
     zeros(others)?;
-    let about = me.about();
-    let went = if wrong!(SetNewCodeOutsideChange) {
-        about.its_memory(&mut cx.at, |its| its.may_get_code(code))
-    } else {
-        cx.space.change(&mut cx.at, &cx.me, |_, at| {
-            Ok::<_, Killed>(about.its_memory(at, |its| its.may_get_code(code)))
-        })?
-    };
+    let went = in_its_memory(cx, me, wrong!(SetNewCodeOutsideChange), |its| {
+        its.may_get_code(code)
+    })?;
     went.map_err(|NoWayBack| Errno::EPERM)?;
     Ok(done())
 }
