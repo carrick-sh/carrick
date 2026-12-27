@@ -850,7 +850,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | the times in `wait4` and `waitid`, `RUSAGE_CHILDREN`, and the clock of a process that has ended | slice 5: the time of children that have ended has moved there (owner, 2026-12-27) |
 | `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. By its number a program sees the clock of any living process in its container, and of each thread of its own process *(asked)* |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 
@@ -1396,7 +1396,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 It closes when
 
 - the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
-- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Three of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Some of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`,
 - the exact counts of 4.16 hold,
 - the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
