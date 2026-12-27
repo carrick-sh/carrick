@@ -414,6 +414,21 @@ core::arch::global_asm!(
     "sends_itself_to:",
     "xor eax, eax",
     "ret",
+    ".globl moves_itself",
+    "moves_itself:",
+    "mov [rdi], rsi",
+    "xor edi, edi",
+    "mov rsi, rdx",
+    "mov rdx, rcx",
+    "mov eax, 203",
+    ".globl moves_itself_from",
+    "moves_itself_from:",
+    "syscall",
+    "nop",
+    ".globl moves_itself_to",
+    "moves_itself_to:",
+    "xor eax, eax",
+    "ret",
     // This CPU's instructions may begin anywhere.
     ".p2align 2",
     "nop",
@@ -459,6 +474,21 @@ core::arch::global_asm!(
     "sends_itself_to:",
     "mov x0, #0",
     "ret",
+    ".globl moves_itself",
+    "moves_itself:",
+    "str x1, [x0]",
+    "mov x0, #0",
+    "mov x1, x2",
+    "mov x2, x3",
+    "mov x8, #122",
+    ".globl moves_itself_from",
+    "moves_itself_from:",
+    "svc #0",
+    "nop",
+    ".globl moves_itself_to",
+    "moves_itself_to:",
+    "mov x0, #0",
+    "ret",
     // And this one's may not.
     ".byte 0",
     ".long 0x5ca1ab1e",
@@ -481,6 +511,10 @@ unsafe extern "C" {
     fn sends_itself(place: *const AtomicU64, which: u64, who: u64, signal: u64) -> u64;
     fn sends_itself_from();
     fn sends_itself_to();
+    /// The same with one sched_setaffinity(2) for itself, so that it loses its CPU in a call and never in its own code.
+    fn moves_itself(place: *const AtomicU64, which: u64, len: u64, mask: *const u64) -> u64;
+    fn moves_itself_from();
+    fn moves_itself_to();
     fn goes_on_here();
     fn goes_on_at_an_odd_place();
 }
@@ -620,6 +654,8 @@ fn sequences() {
     let sequence = Sequence::new();
 
     must(AREA.registers());
+    is_moved_in_a_call(cpus);
+    goes_to(0, cpus[0]);
     title(b"another thread wants the same CPU");
     // It never ends, and is on the CPU where this thread is now.
     Thread::new(computes, 0);
@@ -1136,6 +1172,31 @@ fn signals() {
     thread.join();
 }
 
+/// A call in the middle of a sequence puts this thread on another CPU, so it hasn't lost one in its own code. Somebody else on this machine
+/// may want its CPU just before the call or behind it, but not in most of these rounds.
+fn is_moved_in_a_call(cpus: [u32; 2]) {
+    const ROUNDS: usize = 100;
+    let mut mask = [0u64; 16];
+    mask[cpus[1] as usize / 64] = 1 << (cpus[1] % 64);
+    let sequence = Sequence::of(moves_itself_from, moves_itself_to);
+    let is_ended = || {
+        goes_to(0, cpus[0]);
+        // SAFETY: both places are there, and the sequence uses only registers that a call may use.
+        let how = unsafe {
+            moves_itself(
+                &raw const AREA.sequence,
+                at(&sequence),
+                size_of_val(&mask) as u64,
+                mask.as_ptr(),
+            )
+        };
+        how == 1
+    };
+    let ended = (0..ROUNDS).filter(|_| is_ended()).count();
+    title(b"a call in the middle of a sequence moves this thread to another CPU");
+    say(b"  it was ended ", (ended > ROUNDS / 2).into());
+    AREA.say(b"  it runs on the second one now", cpus[1]);
+}
 fn main(start: Start) {
     match start.part {
         b"" => {
