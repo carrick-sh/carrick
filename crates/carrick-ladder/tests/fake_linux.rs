@@ -2891,6 +2891,8 @@ fn beside_a_refused_child(name: &str, then: Then) {
     let program = program(&all.0, begins.0);
     alone(name, || {
         let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        // Nobody's slice ends: another order on the CPUs has other frames in use when they are counted.
+        host.stop_the_clock();
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
