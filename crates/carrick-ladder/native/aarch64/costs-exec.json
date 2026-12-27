@@ -1,7 +1,7 @@
 {
   "program": "costs",
   "arch": "aarch64",
-  "program_sha256": "fae9673a221576eab969a0764944ead9341960dadffd13413c1d2076f8e9fcc6",
+  "program_sha256": "25795fe4868f2894f1f97ccbbc0cde0cfb13e5cd81fc0860cec684e3cf6ba74b",
   "args": [
     "exec",
     "100"
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1d589c5131e3f62e5c6605711333a2539d153be3ef6c46a7a96876f53a737ed8",
+    "by_sha256": "6b6fdf5114f02e29bb9202ee2a7435ac09022956c5f8f9c7f767da1cb4c5e3e0",
     "noticed": [
       24,
       57,
