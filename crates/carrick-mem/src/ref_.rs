@@ -10,7 +10,7 @@ use crate::{
     live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, MayWaitForever};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -55,7 +55,7 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for Ref<T> {}
 impl<T: Pooled> Ref<T> {
     /// Without memory, `v` is dropped here and now. Nobody calls its [`last`](Pooled::last), because it
     /// never was an object. So whatever only `last` can undo is done after this.
-    pub fn new<H: MayWaitForever>(
+    pub fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         v: T,
@@ -64,7 +64,7 @@ impl<T: Pooled> Ref<T> {
     }
     /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
     /// stays, and nobody else knows of it yet. So what it brings goes there at once, and never over this thread's stack.
-    pub fn made<H: MayWaitForever>(
+    pub fn made<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         make: impl FnOnce() -> T,

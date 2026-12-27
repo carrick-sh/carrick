@@ -286,6 +286,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn in_fork() {
+        A::in_fork()
+    }
     fn after_copy() {
         A::after_copy()
     }
