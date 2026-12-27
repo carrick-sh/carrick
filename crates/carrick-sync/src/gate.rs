@@ -14,6 +14,7 @@ use core::{
     convert::Infallible,
     fmt::{self, Debug},
     marker::PhantomData,
+    ops::ControlFlow,
     pin::{Pin, pin},
     ptr,
 };
@@ -503,6 +504,90 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<T::Got, Ended>, E> {
         self.wait_until_with(at, me, until, Goes::here::<P>(), want)
+    }
+    /// As [`Self::wait_with`], but when a wait ends by the clock or by an alert, `rearm` may
+    /// supply a new deadline so the thread sleeps on **without leaving this gate's queue**.
+    ///
+    /// Returning [`ControlFlow::Break`] ends the wait and unlinks the waiter; returning
+    /// [`ControlFlow::Continue`] re-arms the thread's word under its current home gate's lock
+    /// (following any requeue) so the initial check (`want`) is never re-run and no concurrent
+    /// wake or requeue is lost.
+    pub fn wait_with_rearm<H: MayWaitForever, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        until: Until,
+        want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
+        mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
+    ) -> Result<Result<T::Got, Ended>, E>
+    where
+        T::Got: Default,
+    {
+        let accept = until.accept.or(Alerts::KILL);
+        let place = pin!(Place::new());
+        let place = place.as_ref();
+        let who = Who::Thread(me.word(), Source::Gate);
+        let first = self.hold(at, |w, at| {
+            let want = want(&mut w.state, at)?;
+            if w.may_go(&want) {
+                return Ok(First::Go(w.state.take(&want)));
+            }
+            if let Err(due) = me.word().arm(accept) {
+                return Ok(First::Refused(due));
+            }
+            // SAFETY: it is pinned here, and we don't return before we have left the queue.
+            unsafe { w.queue_up(self, &place, who, want) };
+            Ok(First::Queued)
+        })?;
+        match first {
+            First::Go(got) => return Ok(Ok(got)),
+            First::Refused(due) => return Ok(Err(Ended::by(due))),
+            First::Queued => {}
+            #[cfg(carrick_planted)]
+            First::Late => stop("wait_with_rearm never queues late"),
+        }
+        let mut deadline = until.deadline;
+        loop {
+            sleep(at, me, deadline);
+            let (won, due) = me.word().disarm();
+            let mut ended = match won {
+                Source::Gate => {
+                    let got = leave(place, at);
+                    return Ok(Ok(must(got, "I3: a gate won, but left no result")));
+                }
+                Source::Clock => {
+                    check(deadline.is_some(), "I3: timed out without a deadline");
+                    Ended::TimedOut
+                }
+                Source::Alert => {
+                    check(due.any(), "I3: an alert won, but none is due");
+                    Ended::by(due)
+                }
+            };
+            loop {
+                match rearm(at, ended) {
+                    ControlFlow::Break(final_end) => {
+                        let got = leave(place, at);
+                        if let Some(got) = got {
+                            return Ok(Ok(got));
+                        }
+                        return Ok(Err(final_end));
+                    }
+                    ControlFlow::Continue(next_deadline) => {
+                        match rearm_in_place(place, at, me, accept) {
+                            Rearm::Armed => {
+                                deadline = next_deadline;
+                                break;
+                            }
+                            Rearm::Granted(got) => return Ok(Ok(got)),
+                            Rearm::Refused(new_due) => {
+                                ended = Ended::by(new_due);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     /// `goes` as for `wait_for`.
     pub(crate) fn wait_until<H: MayWaitForever, E>(
@@ -1045,6 +1130,54 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
         });
         if let Some(got) = left {
             return got;
+        }
+    }
+}
+
+/// Outcome of trying to re-arm a thread's word while its [`Place`] stays linked in its home gate.
+enum Rearm<G> {
+    Armed,
+    Granted(G),
+    Refused(Alerts),
+}
+
+/// Re-arms `me.word()` under `place.home()`'s lock (following any requeue) while `place` stays
+/// linked in that gate's queue.
+fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
+    place: Pin<&Place<T, L, P>>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, P>,
+    accept: Alerts,
+) -> Rearm<T::Got>
+where
+    T::Got: Default,
+{
+    loop {
+        let home = place.home();
+        // SAFETY: as in `leave`.
+        let step = unsafe { &*home }.hold_raw(at, |_, _| {
+            if place.home() != home && !wrong!(StaleHome) {
+                return None;
+            }
+            // SAFETY: we hold the lock of its home.
+            let (linked, got) = unsafe { place.inner(|i| (i.linked, i.got.take())) };
+            if let Some(got) = got {
+                return Some(Rearm::Granted(got));
+            }
+            if !linked {
+                // A concurrent wake matched this waiter while its word was Woken and unlinked it.
+                return Some(Rearm::Granted(T::Got::default()));
+            }
+            match me.word().arm(accept) {
+                Ok(()) => {
+                    me.word().remember(&place);
+                    Some(Rearm::Armed)
+                }
+                Err(due) => Some(Rearm::Refused(due)),
+            }
+        });
+        if let Some(res) = step {
+            return res;
         }
     }
 }

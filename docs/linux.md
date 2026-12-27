@@ -888,7 +888,7 @@ Nobody has chosen these for good. Don't rely on them.
   With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other.
 
 - **Sleeps by the wall clock (`CLOCK_REALTIME` with `TIMER_ABSTIME` or `FUTEX_CLOCK_REALTIME`).**
-  The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it can wake up to 1 second late (until the next host check).
+  The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it normally wakes within 1 second (until the next host check), plus another 1 second for each check whose round-trip span exceeds 200 ms and is skipped, plus whatever time a slow `Builder::wall_clock` callback itself takes.
 
 ## Missing, and often wanted
 

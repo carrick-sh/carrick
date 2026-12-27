@@ -189,7 +189,7 @@ impl Link {
             wall.set(setting);
             let advances = setting.advances_over(*last);
             *last = setting;
-            if advances && wall.has_waiters() {
+            if advances && wall.has_waiters() && !wrong!(HostTellsNobodyOfWallJump) {
                 board.wall_clock_changed();
             }
         }

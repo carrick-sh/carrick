@@ -820,7 +820,7 @@ impl Board {
         if let Some(question) = now.asking.take() {
             drop(now);
             question.wall_clock();
-        } else {
+        } else if !wrong!(BoardForgetsWallJump) {
             now.wall_changed = true;
         }
     }
@@ -1966,5 +1966,22 @@ mod tests {
             panic!("it broke")
         };
         assert_eq!(wreck.why, "the first");
+    }
+
+    /// If the host moves the wall clock while another command is in flight (nobody is asking for a command yet),
+    /// the board remembers it and replies with `Verb::WallClock` as soon as the kernel asks again.
+    #[test]
+    fn wall_clock_change_waits_for_next_command() {
+        let (board, kernel) = (board(), Kernel::new());
+        board.wall_clock_changed();
+        let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+        assert!(board.wants_command(into, reply).is_ok());
+        let got = kernel.hears_within(Duration::from_millis(200));
+        assert!(got.is_some(), "board forgot a pending wall-clock change");
+        assert_eq!(
+            kernel.command().verb,
+            Verb::WallClock as u32,
+            "board forgot a pending wall-clock change"
+        );
     }
 }

@@ -293,6 +293,42 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             }))
         })
     }
+    /// As [`Self::sleep`], but lets `rearm` update the deadline on clock or alert wakeups while
+    /// keeping the waiter linked in its current futex bucket (including after `FUTEX_REQUEUE`).
+    #[expect(clippy::too_many_arguments, reason = "futex wait with re-arm callback")]
+    pub(crate) fn sleep_rearm<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        whom: Want<K>,
+        until: Until,
+        expected: FutexNumber,
+        look: impl FnOnce() -> Result<FutexNumber, Refused>,
+        rearm: impl FnMut(
+            &mut At<'_, H>,
+            Ended,
+        ) -> core::ops::ControlFlow<Ended, Option<carrick_wire::Ticks>>,
+    ) -> Result<Result<(), Ended>, Awake> {
+        let futex = self.of(&whom.key);
+        let looks = || match look()? {
+            now if now == expected => Ok(()),
+            _ => Err(Awake::AnotherNumber),
+        };
+        futex.wait_with_rearm(
+            at,
+            me,
+            until,
+            |bucket, _| {
+                looks()?;
+                Ok(Waiter::Sleeps(Sleeps {
+                    key: whom.key,
+                    bits: whom.bits,
+                    born: bucket.epoch,
+                }))
+            },
+            rearm,
+        )
+    }
     /// Wakes at most one sleeper, usable at any lock level (for a thread's farewell).
     ///
     /// Bare: a count of sleepers (0 or 1).

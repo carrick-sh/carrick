@@ -35,7 +35,7 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
 pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     prev: *const Place<T, L, P>,
     next: *const Place<T, L, P>,
-    linked: bool,
+    pub(crate) linked: bool,
     /// Set before it is linked.
     pub waiter: Option<(Who<T, L, P>, T::Want)>,
     /// For a thread, which takes it as it leaves. An object's result is in its node.

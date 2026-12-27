@@ -338,24 +338,34 @@ fn wait<S: Sys>(
                 }
             };
             let whom = Want { key, bits };
-            let (until, wall_guard) = match time {
-                FutexTime::None => (
+            let result = match time {
+                FutexTime::None => me.futexes().0.sleep(
+                    &mut cx.at,
+                    &cx.me,
+                    whom,
                     Until {
                         deadline: None,
                         ..signal::until_a_signal()
                     },
-                    None,
+                    expected,
+                    look,
                 ),
-                FutexTime::Moment(deadline) => (
+                FutexTime::Moment(deadline) => me.futexes().0.sleep(
+                    &mut cx.at,
+                    &cx.me,
+                    whom,
                     Until {
                         deadline,
                         ..signal::until_a_signal()
                     },
-                    None,
+                    expected,
+                    look,
                 ),
                 FutexTime::Wall(wall) => {
-                    let guard = cx.kernel().enter_wall_wait();
-                    let (wall_deadline, version) = cx.kernel().wall_deadline(wall);
+                    let kernel = cx.kernel();
+                    let thread = cx.thread();
+                    let _guard = kernel.enter_wall_wait();
+                    let (wall_deadline, version) = kernel.wall_deadline(wall);
                     // Preserve EAGAIN-before-ETIMEDOUT: if already reached, still check `look()`
                     // under the bucket lock with an immediate deadline (Ticks(0)).
                     let deadline = match wall_deadline {
@@ -363,43 +373,54 @@ fn wait<S: Sys>(
                         WallDeadline::At(tick) => Some(tick),
                         WallDeadline::Never => None,
                     };
-                    cx.enrol_wall_wait(version);
+                    kernel.enrol_wall_wait(&mut cx.at, thread, version);
                     let until = Until {
                         deadline,
                         accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
                     };
-                    (until, Some((guard, wall)))
+                    let result = me.futexes().0.sleep_rearm(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        until,
+                        expected,
+                        look,
+                        |at, ended| {
+                            use core::ops::ControlFlow::{Break, Continue};
+                            let should_recheck = match &ended {
+                                Ended::TimedOut => !wrong!(AWallSleepNeverLooksAgain),
+                                Ended::Attention(attention) => {
+                                    let bits = attention.alerts();
+                                    bits.has(WALL_CLOCK_ALERT)
+                                        && bits.without(WALL_CLOCK_ALERT) == Alerts::NONE
+                                }
+                                Ended::Killed(_) => false,
+                            };
+                            if !should_recheck {
+                                return Break(ended);
+                            }
+                            kernel.withdraw_wall_wait(at, thread);
+                            let (next_deadline, next_version) = kernel.wall_deadline(wall);
+                            match next_deadline {
+                                WallDeadline::Reached => Break(Ended::TimedOut),
+                                WallDeadline::At(tick) => {
+                                    kernel.enrol_wall_wait(at, thread, next_version);
+                                    Continue(Some(tick))
+                                }
+                                WallDeadline::Never => {
+                                    kernel.enrol_wall_wait(at, thread, next_version);
+                                    Continue(None)
+                                }
+                            }
+                        },
+                    );
+                    kernel.withdraw_wall_wait(&mut cx.at, thread);
+                    result
                 }
             };
-            let result = me
-                .futexes()
-                .0
-                .sleep(&mut cx.at, &cx.me, whom, until, expected, look);
-            if wall_guard.is_some() {
-                cx.withdraw_wall_wait();
-            }
             match result {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(Ended::TimedOut)) => {
-                    if let Some((_, wall)) = wall_guard
-                        && !wrong!(AWallSleepNeverLooksAgain)
-                        && !matches!(cx.kernel().wall_deadline(wall).0, WallDeadline::Reached)
-                    {
-                        continue;
-                    }
-                    return Err(Errno::ETIMEDOUT.into());
-                }
-                Ok(Err(Ended::Attention(attention))) => {
-                    let bits = attention.alerts();
-                    if wall_guard.is_some()
-                        && bits.has(WALL_CLOCK_ALERT)
-                        && bits.without(WALL_CLOCK_ALERT) == Alerts::NONE
-                    {
-                        continue;
-                    }
-                    was_woken = !is_again;
-                    return Err(NotYet::Ended(Ended::Attention(attention)));
-                }
+                Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
                 Ok(Err(why)) => {
                     was_woken = !is_again && matches!(why, Ended::Attention(_));
                     return Err(NotYet::Ended(why));

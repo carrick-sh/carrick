@@ -214,6 +214,25 @@ impl<S: Sys> Kernel<S> {
     pub fn wall_waiters(&self) -> &Gate<WallWaiters, ObjectL, S> {
         &self.wall_waiters
     }
+    /// Enrols `thread` in [`Self::wall_waiters`] for `version`.
+    pub fn enrol_wall_wait<H: carrick_sync::Level>(
+        &self,
+        at: &mut At<'_, H>,
+        thread: &carrick_mem::Ref<crate::Thread<S>>,
+        version: WallVersion,
+    ) {
+        self.wall_waiters
+            .enrol(at, thread, |t: &crate::Thread<S>| &t.wall_node, version);
+    }
+    /// Withdraws `thread` from [`Self::wall_waiters`] and clears any pending [`crate::WALL_CLOCK_ALERT`].
+    pub fn withdraw_wall_wait<H: carrick_sync::Level>(
+        &self,
+        at: &mut At<'_, H>,
+        thread: &crate::Thread<S>,
+    ) {
+        let _ = self.wall_waiters.withdraw(at, &thread.wall_node);
+        let _ = thread.word().take_alert(crate::WALL_CLOCK_ALERT);
+    }
     /// Wakes all wall-clock sleepers in chunks of [`WallWaiters::CHUNK`] per lock hold, breathing
     /// between chunks so many sleepers never hold [`ObjectL`] for too long.
     pub(crate) fn wall_changed(&self, at: &mut At<'_, Top>) {

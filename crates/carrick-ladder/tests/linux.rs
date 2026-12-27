@@ -1964,6 +1964,96 @@ fn a_program_sees_that_somebody_has_set_the_clock() {
     })
 }
 
+/// End-to-end test through `Builder::wall_clock` -> `sets_the_clock` -> `wall.has_waiters()` ->
+/// `board.wall_clock_changed()` -> `Verb::WallClock` -> `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME)`.
+/// Waits until the guest has printed its ready byte and armed its sleep alarm before moving the clock.
+#[test]
+fn a_wall_sleeper_wakes_when_the_host_moves_the_clock() {
+    use std::io::Read;
+    const HOUR: Duration = Duration::from_secs(3_600);
+    const HALF_HOUR_SECS: u64 = 1_800;
+    const CLOCK_NANOSLEEP: u64 = if X86 { 230 } else { 115 };
+    carrick::alone(|| {
+        let is_set = Arc::new(AtomicBool::new(false));
+        let (tell, asked) = mpsc::channel();
+        let its = is_set.clone();
+        let machine = carrick::machine_with(move || {
+            let ahead = if its.load(Relaxed) {
+                HOUR
+            } else {
+                Duration::ZERO
+            };
+            let _ = tell.send(());
+            SystemTime::now() + ahead
+        });
+        let place = *TAKES;
+        let target_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs()
+            + HALF_HOUR_SECS;
+        let case = Case::asks([
+            format!("put:{place:x},{target_secs:x}"),
+            format!("put:{:x},0", place + 8),
+            format!("call:{WRITE:x},1,{place:x},1"),
+            format!("call:{CLOCK_NANOSLEEP:x},0,1,{place:x},0"),
+        ]);
+        let calls_before = machine.count_so_far(carrick_wire::Count::Call);
+        let mut spec = carrick::spec(&FILE, &case);
+        spec.stdout = ::carrick::Stdio::Piped;
+        let mut running = machine.run(spec).expect("the sleeper starts");
+        let mut stdout = running.take_stdout().expect("stdout pipe");
+        let mut ready = [0u8; 1];
+        stdout
+            .read_exact(&mut ready)
+            .expect("sleeper reached sleep");
+        drop(stdout);
+        // Wait until `clock_nanosleep` has entered the kernel (`WRITE` + `CLOCK_NANOSLEEP` = 2 calls).
+        while machine.count_so_far(carrick_wire::Count::Call) < calls_before + 2 {
+            thread::yield_now();
+        }
+        // Let one clock poll pass so the sleeper has definitely parked in `WallWaiters`, then jump +1h.
+        asked.try_iter().for_each(drop);
+        let _ = asked.recv();
+        asked.try_iter().for_each(drop);
+        is_set.store(true, Relaxed);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let end = running.wait();
+            let _ = done_tx.send(end);
+        });
+        // Wait up to 3 full host clock-check cycles (~3 s) for the sleeper to wake and exit.
+        let mut polls = 0usize;
+        let mut ended = None;
+        while polls < 3 * LOOKS {
+            if let Ok(end) = done_rx.try_recv() {
+                ended = Some(end);
+                break;
+            }
+            if asked.recv_timeout(Duration::from_millis(200)).is_ok() {
+                polls += 1;
+            }
+        }
+        if ended.is_none() {
+            ended = done_rx.try_recv().ok();
+        }
+        let Some(end) = ended else {
+            let _ = machine.give_up();
+            let _ = waiter.join();
+            panic!("a wall sleeper did not wake after the host moved the clock");
+        };
+        waiter.join().expect("waiter thread");
+        let end = end.expect("sleeper ended cleanly");
+        assert_eq!(
+            Status::try_from(end).ok(),
+            Some(exited(0)),
+            "wall sleeper exited unexpectedly: {end:?}"
+        );
+        carrick::stop(machine);
+    })
+}
+
 /// `CLOCK_MONOTONIC` is 0 when the machine starts, however long the host has been running. So it is for a second machine.
 #[test]
 fn a_machines_clock_begins_with_it() {

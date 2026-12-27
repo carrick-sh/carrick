@@ -653,3 +653,146 @@ fn a_futex_wall_sleep_wakes_at_once_on_a_jump_ahead() {
         },
     )
 }
+/// When the wall clock moves, a `FUTEX_CLOCK_REALTIME` sleeper stays in its futex queue and only
+/// updates its deadline:
+/// 1. Changing the futex word without waking it before a jump past the deadline gives `ETIMEDOUT`,
+///    never `EAGAIN`.
+/// 2. After `FUTEX_REQUEUE` to a second futex, a partial jump keeps it queued on the second futex
+///    so a subsequent `FUTEX_WAKE` on the second futex wakes it.
+#[test]
+fn a_futex_wall_sleep_stays_in_queue_on_wall_jump() {
+    const FUTEX: u64 = 202;
+    const FUTEX_WAKE: u32 = 1;
+    const FUTEX_REQUEUE: u32 = 3;
+    const FUTEX_WAIT_BITSET: u32 = 9;
+    const FUTEX_PRIVATE_FLAG: u32 = 128;
+    const FUTEX_CLOCK_REALTIME: u32 = 256;
+    const WORD_A: u32 = GIVES + 0x40;
+    const WORD_B: u32 = WORD_A + 8;
+    const NUMBER: u32 = GIVES;
+    alone(
+        "sleeping::a_futex_wall_sleep_stays_in_queue_on_wall_jump",
+        || {
+            let mut machine = InTime::new(1);
+            let second = machine.next_second();
+
+            // Case 1: word changes without wake, then wall clock jumps past deadline -> ETIMEDOUT.
+            let mut changed = Family::new();
+            let child = changed.here();
+            changed.puts(&[SECONDS_AT_ZERO + second + 10, NANOS_AT_ZERO]);
+            changed.asks(
+                [
+                    carrick_ladder::hosted::with_all_sixth(FUTEX),
+                    with_a_third(WORD_A, 0),
+                    with_a_fourth(
+                        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME,
+                        TAKES,
+                    ),
+                ],
+                Errno::ETIMEDOUT.into(),
+            );
+            changed.leaves();
+            let begins = changed.here();
+            changed.0.push(Step::Store(WORD_A.into(), 0));
+            changed.adds(child, 2, NUMBER);
+            changed.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+            changed.0.push(Step::Store(WORD_A.into(), 1));
+            changed.comes_to(FIRST);
+            changed.joins(2, NUMBER);
+            changed.ends();
+
+            machine.one.host.hold(FIRST);
+            machine.one.ran += 1;
+            let job1 = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                job1,
+                [0; 3],
+                &program(&changed.0, begins.0),
+            );
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            only_one_is_at(&machine.one.host, FIRST);
+            // Jump wall clock 1 hour ahead and notify the kernel while thread 0 is held at FIRST.
+            let ahead1 =
+                carrick_wire::Setting::always(WallTime(FakeCpu::WALL.0 + 3_600_000_000_000));
+            machine.one.host.set_wall(ahead1);
+            notify_wall_clock(&mut machine.one.host);
+            machine.one.host.let_go(FIRST);
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(
+                machine.has_ended_well(job1),
+                "changed word without wake returned EAGAIN instead of ETIMEDOUT"
+            );
+
+            // Case 2: requeue from WORD_A to WORD_B, partial wall jump (+2s of +10s), then wake WORD_B.
+            let mut requeued = Family::new();
+            let child2 = requeued.here();
+            requeued.puts(&[SECONDS_AT_ZERO + second + 3610, NANOS_AT_ZERO]);
+            requeued.asks(
+                [
+                    carrick_ladder::hosted::with_all_sixth(FUTEX),
+                    with_a_third(WORD_A, 0),
+                    with_a_fourth(
+                        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME,
+                        TAKES,
+                    ),
+                ],
+                ().into(),
+            );
+            requeued.leaves();
+            let begins2 = requeued.here();
+            requeued.0.push(Step::Store(WORD_A.into(), 0));
+            requeued.0.push(Step::Store(WORD_B.into(), 0));
+            requeued.adds(child2, 2, NUMBER);
+            requeued.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+            // Requeue 1 waiter from WORD_A to WORD_B (wakes=0, moves=1 -> returns 1).
+            requeued.asks(
+                [
+                    with_a_fifth(FUTEX, WORD_B),
+                    with_a_third(WORD_A, 0),
+                    with_a_fourth(FUTEX_REQUEUE | FUTEX_PRIVATE_FLAG, 1),
+                ],
+                ByteCount::capped(1).into(),
+            );
+            requeued.comes_to(FIRST);
+            // Let child2 process the partial wall-clock jump and re-arm in place before waking WORD_B.
+            requeued.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+            // After the partial wall jump, child2 must still be queued on WORD_B.
+            requeued.asks(
+                [
+                    FUTEX,
+                    with_a_third(WORD_B, 1),
+                    (FUTEX_WAKE | FUTEX_PRIVATE_FLAG).into(),
+                ],
+                ByteCount::capped(1).into(),
+            );
+            requeued.joins(2, NUMBER);
+            requeued.ends();
+
+            machine.one.host.hold(FIRST);
+            machine.one.ran += 1;
+            let job2 = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                job2,
+                [0; 3],
+                &program(&requeued.0, begins2.0),
+            );
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            only_one_is_at(&machine.one.host, FIRST);
+            // Jump wall clock +2s (still 8s before target) and notify kernel.
+            let ahead2 =
+                carrick_wire::Setting::always(WallTime(FakeCpu::WALL.0 + 3_602_000_000_000));
+            machine.one.host.set_wall(ahead2);
+            notify_wall_clock(&mut machine.one.host);
+            machine.one.host.let_go(FIRST);
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(
+                machine.has_ended_well(job2),
+                "requeued wall futex sleeper left WORD_B on a partial wall jump"
+            );
+
+            stop(machine.one.host)
+        },
+    )
+}
