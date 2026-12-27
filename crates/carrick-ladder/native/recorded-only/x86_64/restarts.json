@@ -1,0 +1,33 @@
+{
+  "program": "restarts",
+  "arch": "x86_64",
+  "program_sha256": "484ce475e9081a96079438a22e1d2db7b899d02f6368c9c8409ca27a8e6490d9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 143,
+  "stdout_sha256": "7999ac4f63a0b0774516bbce61edc7ae14785db741c2dabe6ff1301c3cf1d967",
+  "stdout": "four threads add to the numbers of two CPUs, until each has been sent back ten times\n  both have been used 1\n  so many additions are missing 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0b2aaad6d3bcdab1ef6f5c492f42f3082edf1fde25c237bdce78e4ce77ce5852",
+    "noticed": [
+      1,
+      9,
+      56,
+      202,
+      203,
+      204,
+      334
+    ],
+    "unnoticed": []
+  }
+}

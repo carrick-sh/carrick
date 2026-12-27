@@ -682,8 +682,8 @@ fn sequences() {
 struct Left {
     /// How often it has added one.
     rounds: AtomicU64,
-    /// How often it had been off its CPU before it began.
-    switches: AtomicU64,
+    /// How often it had been off its CPU before it began, and as its first handler began.
+    switches: [AtomicU64; 2],
     count: AtomicU64,
     /// 1 once a handler has come back, and 2 once the sequence has been left.
     far: AtomicU64,
@@ -702,8 +702,10 @@ fn shared(len: usize) -> u64 {
         [0, len as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0],
     ))
 }
-/// How often a process has been off its CPU, as getrusage(2) and wait4(2) say it: `ru_nvcsw` and `ru_nivcsw`.
-fn switches(usage: &[u64; 18]) -> u64 {
+/// How often this process has been off its CPU, as getrusage(2) says it: `ru_nvcsw` and `ru_nivcsw`.
+fn switches() -> u64 {
+    let mut usage = [0u64; 18];
+    must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
     usage[16] + usage[17]
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -717,6 +719,18 @@ enum Wrong {
     SequenceInTheKernel,
     RecordGone,
     RecordReadOnly,
+}
+impl Wrong {
+    /// The program ends, and no handler hears of that. In 6.12 one does.
+    fn is_unheard(self) -> bool {
+        matches!(
+            self,
+            Wrong::SequenceNowhere
+                | Wrong::SequenceInTheKernel
+                | Wrong::RecordGone
+                | Wrong::RecordReadOnly
+        )
+    }
 }
 /// What becomes of SIGSEGV in the child.
 #[derive(Clone, Copy, PartialEq)]
@@ -745,6 +759,9 @@ extern "C" fn keeps(signal: i32, info: *const Info, _: u64) {
     // SAFETY: the same.
     let sequence = unsafe { &*(SEEN_AT.load(Ordering::SeqCst) as *const AtomicU64) };
     let which = left.count.fetch_add(1, Ordering::SeqCst) as usize;
+    if which == 0 {
+        left.switches[1].store(switches(), Ordering::SeqCst)
+    }
     let Some(places) = left.heard.get(which) else {
         // It goes round.
         exit(9)
@@ -849,10 +866,8 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
             By::ASignal | By::ASignalOrThat => {
                 let who = must(call(GETPID, []));
                 if by == By::ASignal {
-                    // From here on it mustn't lose its CPU. Its parent looks whether it has.
-                    let mut usage = [0u64; 18];
-                    must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
-                    left.switches.store(switches(&usage), Ordering::SeqCst);
+                    // From here on it mustn't lose its CPU, until a handler begins.
+                    left.switches[0].store(switches(), Ordering::SeqCst);
                 }
                 sends_itself(place, which, who, SIGUSR1 as u64)
             }
@@ -865,7 +880,6 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
 #[track_caller]
 fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u32 {
     let end = time_by(MONOTONIC) + 60_000_000_000;
-    // Its parent waits on another CPU than its own, or its end would be one more time that it's off.
     loop {
         goes_to(0, cpus[0]);
         left.count.store(0, Ordering::SeqCst);
@@ -875,14 +889,15 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
             is_a_victim(wrong, segv, by, left)
         }
         goes_to(0, cpus[1]);
-        if by != By::ASignal {
-            break end_of(child);
-        }
-        let (mut status, mut usage) = (0u32, [0u64; 18]);
-        let places = [&raw mut status as u64, usage.as_mut_ptr() as u64];
-        must(call(WAIT4, [child, places[0], 0, places[1]]));
-        // Somebody else on this machine may have wanted its CPU. Then nobody knows whether that or the signal has ended it.
-        if switches(&usage) == left.switches.load(Ordering::SeqCst) {
+        let status = end_of(child);
+        // Somebody else on this machine may have wanted its CPU in the middle of its sequence. Then nobody knows whether that or the signal
+        // has made the kernel look. If nobody hears of it, it's all the same.
+        let [before, then] = left
+            .switches
+            .each_ref()
+            .map(|one| one.load(Ordering::SeqCst));
+        let is_sure = left.count.load(Ordering::SeqCst) != 0 && before == then;
+        if by != By::ASignal || wrong.is_unheard() || is_sure {
             break status;
         }
         if time_by(MONOTONIC) > end {
@@ -921,21 +936,19 @@ fn last_words(cpus: [u32; 2], by: By) {
     let left = left_there();
     for &(words, wrong) in WRONG_ONES {
         title(words);
-        let is_first = matches!(wrong, Wrong::SequenceNowhere | Wrong::SequenceInTheKernel);
-        let is_later = matches!(wrong, Wrong::RecordGone | Wrong::RecordReadOnly);
         let may_hear =
-            by == By::ALostCpu && !is_first && !is_later && wrong != Wrong::GoesOnAtAnOddPlace;
+            by == By::ALostCpu && !wrong.is_unheard() && wrong != Wrong::GoesOnAtAnOddPlace;
         let mut end = a_victim(cpus, wrong, Segv::Handled, by, left);
-        // Nobody promises it that. If it loses its CPU once more before its handler begins, it ends at once (6.12, x86-64, 1 of 40 on a
-        // busy machine).
+        // Nobody promises it that. On 6.12 (x86-64) some of them end before their handler has begun, or in the middle of it. So this asks
+        // until one has come back.
         for _ in 0..100 {
-            if !may_hear || left.count.load(Ordering::SeqCst) != 0 {
+            if !may_hear || left.far.load(Ordering::SeqCst) != 0 {
                 break;
             }
             end = a_victim(cpus, wrong, Segv::Handled, by, left)
         }
         let count = left.count.load(Ordering::SeqCst) as usize;
-        if by == By::ASignal && !is_first && !is_later && wrong != Wrong::GoesOnAtAnOddPlace {
+        if by == By::ASignal && !wrong.is_unheard() && wrong != Wrong::GoesOnAtAnOddPlace {
             // In 6.12 only the handler for SIGSEGV runs, and then the program ends.
             let lives = end == 0 && count == 2;
             as_seven(
@@ -947,7 +960,7 @@ fn last_words(cpus: [u32; 2], by: By) {
             continue;
         }
         say(b"    the end ", end.into());
-        if is_first || is_later {
+        if wrong.is_unheard() {
             as_seven(b"    no handler has run ", count as u32, 0, 1);
             continue;
         }
