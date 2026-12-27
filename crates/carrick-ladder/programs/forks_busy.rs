@@ -12,6 +12,9 @@
 //! - so many threads. The first one, which makes the children, isn't among them. Each gives way once in each round,
 //!   because it never sleeps: without time slices, or on a single CPU, the others would wait for ever.
 //!
+//! With `rounds` as a last word the number says how many rounds each thread does, and children come until the last thread has done them. So
+//! `against-docker` times what the threads get done, and not how fast the children come (#5243).
+//!
 //! A thread counts as busy once it has finished a round after the first child began. If one hasn't by the last child, more children come
 //! until it has, and nobody counts those. So the answer is never luck, and a thread that does nothing keeps the program from its end.
 
@@ -40,10 +43,18 @@ enum Busy {
     Writes,
 }
 struct Work {
-    children: u64,
+    /// Of whatever it [`Counts`].
+    many: u64,
     child: Child,
     busy: Busy,
     threads: usize,
+    counts: Counts,
+}
+/// What there are so many of.
+#[derive(Clone, Copy, PartialEq)]
+enum Counts {
+    Children,
+    Rounds,
 }
 impl Work {
     fn of(part: &[u8]) -> Option<Work> {
@@ -55,7 +66,7 @@ impl Work {
             word.iter().try_fold(0, add)
         };
         let mut words = part.split(|&byte| byte == b' ');
-        let children = number(words.next()?)?;
+        let many = number(words.next()?)?;
         let child = match words.next()? {
             b"fork" => Child::Fork,
             b"vfork" => Child::Vfork,
@@ -67,11 +78,17 @@ impl Work {
             _ => return None,
         };
         let threads = number(words.next()?)? as usize;
+        let counts = match words.next() {
+            None => Counts::Children,
+            Some(b"rounds") => Counts::Rounds,
+            Some(_) => return None,
+        };
         (threads <= MOST && words.next().is_none()).then_some(Work {
-            children,
+            many,
             child,
             busy,
             threads,
+            counts,
         })
     }
 }
@@ -191,20 +208,28 @@ fn main(start: Start) {
         must(call(SCHED_YIELD, []));
     }
     let before: [u64; MOST] = core::array::from_fn(finished);
-    for _ in 0..work.children {
+    let has_done = |thread: usize| finished(thread) - before[thread];
+    let (children, rounds) = match work.counts {
+        Counts::Children => (work.many, 1),
+        Counts::Rounds => (0, work.many),
+    };
+    for _ in 0..children {
         one(work.child)
     }
-    let was_busy = |thread: usize| finished(thread) != before[thread];
-    let busy = || (0..work.threads).filter(|&thread| was_busy(thread)).count();
-    while busy() < work.threads {
+    let all_have = || (0..work.threads).all(|thread| has_done(thread) >= rounds);
+    while !all_have() {
         one(work.child)
     }
-    let busy = busy();
+    let busy = (0..work.threads).filter(|&thread| has_done(thread) != 0);
+    let busy = busy.count();
     STOP.store(1, Ordering::SeqCst);
     for thread in threads.into_iter().flatten() {
         thread.join()
     }
-    say(b"children that came and went: ", work.children as i64);
+    match work.counts {
+        Counts::Children => say(b"children that came and went: ", work.many as i64),
+        Counts::Rounds => say(b"rounds that each thread did: ", work.many as i64),
+    }
     say(b"threads that were busy meanwhile: ", busy as i64);
     say(
         b"pages that had something else: ",
