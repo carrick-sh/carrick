@@ -1142,30 +1142,33 @@ extern "C" fn has_what(other_cpu: u64) {
     AREA.say(b"    and that says", other_cpu as u32);
     exit(0)
 }
-/// 1 while a child is there whose parent has to sleep by itself. The kernel writes the 0, and wakes whoever sleeps there: clone(2),
-/// CLONE_CHILD_CLEARTID.
+/// 1 while a child is there whose parent has to sleep by itself.
 static IS_THERE: AtomicU32 = AtomicU32::new(0);
 fn a_child_of(flags: u64, cpus: [u32; 2]) {
     const WAIT: u64 = 0;
     const EAGAIN: i64 = -11;
+    // The child's end wakes its parent, and then the number is another one, so futex(2) doesn't sleep again.
+    extern "C" fn has_gone(_: u64) {
+        IS_THERE.store(0, Ordering::SeqCst)
+    }
     goes_to(0, cpus[0]);
     must(AREA.registers());
-    let sleeps_by_itself = flags & CLONE_VFORK == 0;
-    IS_THERE.store(sleeps_by_itself.into(), Ordering::SeqCst);
-    let place = &raw const IS_THERE as u64;
-    let says_so = if sleeps_by_itself {
-        CLONE_CHILD_CLEARTID
-    } else {
-        0
-    };
+    if flags & CLONE_VFORK == 0 {
+        let hears = Action {
+            handler: has_gone as *const () as u64,
+            ..Action::heard(SA_RESTART)
+        };
+        hears.set(SIGCHLD);
+        IS_THERE.store(1, Ordering::SeqCst)
+    }
     let child = must(clone_does(
-        flags | SIGCHLD | says_so,
-        [0, place, 0],
+        flags | SIGCHLD,
+        [0; 3],
         has_what,
         cpus[1].into(),
     ));
     while IS_THERE.load(Ordering::SeqCst) == 1 {
-        let answer = call(FUTEX, [place, WAIT, 1]);
+        let answer = call(FUTEX, [&raw const IS_THERE as u64, WAIT, 1]);
         if answer != 0 && answer != EAGAIN {
             stop(b"  the parent can't wait for its child: ", answer)
         }
