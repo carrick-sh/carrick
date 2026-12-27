@@ -794,10 +794,11 @@ pub(crate) enum Got {
     Closed(End),
 }
 impl<S: Sys> State for Members<S> {
+    type Shared = ();
     type Want = Want;
     type Got = Got;
     const NAME: &'static str = "the members of a process";
-    fn ready(&self, want: &Want) -> bool {
+    fn ready(&self, _: &(), want: &Want) -> bool {
         match want {
             Want::Loaded => self.load.is_some(),
             Want::Sole(me) => {
@@ -807,7 +808,7 @@ impl<S: Sys> State for Members<S> {
             Want::Closed => matches!(self.phase, Phase::Closed(_)),
         }
     }
-    fn take(&mut self, want: &Want) -> Got {
+    fn take(&mut self, _: &(), want: &Want) -> Got {
         match (want, self.load, self.phase) {
             (Want::Loaded, Some(how), _) => Got::Loaded(how),
             (Want::Closed, _, Phase::Closed(end)) => Got::Closed(end),
@@ -949,13 +950,14 @@ impl<S: Sys> Loan<S> {
 /// Whether a child has this thread's space. There is one such child at most, because the thread waits for it.
 pub(crate) struct Lent(pub(crate) bool);
 impl State for Lent {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "the space that a thread has lent";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         !self.0
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 /// No real wait here is prompt, because it is for a program. Only the mistake `ADeadLenderKeepsTheChild` waits so.
 #[cfg(carrick_planted)]

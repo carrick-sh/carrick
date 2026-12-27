@@ -87,6 +87,10 @@ pub unsafe trait Platform: Sized + 'static {
     fn stays_until_killed<H: MaySleep>(_: &mut At<'_, H>) -> bool {
         false
     }
+    /// Called in debug builds on lock-free fast paths (such as uncontended `RwMutex` holds)
+    /// so the kernel's idle checker notices a CPU that went on without taking the kernel's lock.
+    #[inline]
+    fn fast_path_check() {}
 }
 
 /// After somebody has begun to wait for a time.
@@ -106,6 +110,8 @@ pub trait AtomU64: Send + Sync {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64>;
     fn set_bits(&self, bits: u64, o: Ordering);
     fn clear_bits(&self, bits: u64, o: Ordering);
+    fn add(&self, v: u64, o: Ordering) -> u64;
+    fn sub(&self, v: u64, o: Ordering) -> u64;
 }
 pub trait AtomPtr<T>: Send + Sync {
     fn new(v: *mut T) -> Self;
@@ -153,6 +159,14 @@ impl AtomU64 for AtomicU64 {
     #[inline]
     fn clear_bits(&self, bits: u64, o: Ordering) {
         self.fetch_and(!bits, o);
+    }
+    #[inline]
+    fn add(&self, v: u64, o: Ordering) -> u64 {
+        self.fetch_add(v, o)
+    }
+    #[inline]
+    fn sub(&self, v: u64, o: Ordering) -> u64 {
+        self.fetch_sub(v, o)
     }
     #[inline]
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {

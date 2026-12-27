@@ -93,14 +93,15 @@ stops! {
 /// A count. With `FIFO`, a waiter for two isn't overtaken by a waiter for one.
 pub struct Tokens<const FIFO: bool>(pub u32);
 impl<const FIFO: bool> State for Tokens<FIFO> {
+    type Shared = ();
     type Want = u32;
     type Got = u32;
     const NAME: &'static str = "tokens";
     const FIFO: bool = FIFO;
-    fn ready(&self, n: &u32) -> bool {
+    fn ready(&self, _: &(), n: &u32) -> bool {
         self.0 >= *n
     }
-    fn take(&mut self, n: &u32) -> u32 {
+    fn take(&mut self, _: &(), n: &u32) -> u32 {
         self.0 -= n;
         *n
     }
@@ -109,13 +110,14 @@ impl<const FIFO: bool> State for Tokens<FIFO> {
 /// Set once. Everybody goes.
 pub struct Event(pub Option<u32>);
 impl State for Event {
+    type Shared = ();
     type Want = ();
     type Got = u32;
     const NAME: &'static str = "an event";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0.is_some()
     }
-    fn take(&mut self, _: &()) -> u32 {
+    fn take(&mut self, _: &(), _: &()) -> u32 {
         self.0.unwrap()
     }
 }
@@ -131,13 +133,14 @@ struct Bucket {
     open: bool,
 }
 impl State for Bucket {
+    type Shared = ();
     type Want = u32;
     type Got = ();
     const NAME: &'static str = "a futex";
-    fn ready(&self, key: &u32) -> bool {
+    fn ready(&self, _: &(), key: &u32) -> bool {
         self.open || self.budget > 0 && self.key == *key
     }
-    fn take(&mut self, _: &u32) {
+    fn take(&mut self, _: &(), _: &u32) {
         self.budget -= !self.open as u32;
         self.woken += 1;
     }
@@ -188,17 +191,18 @@ pub struct Pass {
     pub flag: bool,
 }
 impl State for Pass {
+    type Shared = ();
     type Want = bool;
     type Got = ();
     const NAME: &'static str = "a pass";
-    fn ready(&self, reader: &bool) -> bool {
+    fn ready(&self, _: &(), reader: &bool) -> bool {
         if *reader {
             self.full && self.flag
         } else {
             !self.full
         }
     }
-    fn take(&mut self, reader: &bool) {
+    fn take(&mut self, _: &(), reader: &bool) {
         self.full = !*reader
     }
 }
@@ -209,13 +213,14 @@ struct Members {
     ending: bool,
 }
 impl State for Members {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "the members";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.count == 1 && !self.ending
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 /// Stop state of a process, and what its parent waits for (`core.md` 8, S10).
@@ -235,17 +240,18 @@ enum JobWant {
     News,
 }
 impl State for Job {
+    type Shared = ();
     type Want = JobWant;
     type Got = bool;
     const NAME: &'static str = "a job";
-    fn ready(&self, w: &JobWant) -> bool {
+    fn ready(&self, _: &(), w: &JobWant) -> bool {
         let all_stopped = self.stop && !self.killed && self.stopped == self.members;
         match w {
             JobWant::Go => !self.stop,
             JobWant::News => self.members == 0 || all_stopped && !self.reported,
         }
     }
-    fn take(&mut self, w: &JobWant) -> bool {
+    fn take(&mut self, _: &(), w: &JobWant) -> bool {
         match w {
             JobWant::Go => self.stopped -= 1,
             JobWant::News => self.reported = self.members != 0,
@@ -820,13 +826,14 @@ fn any_after_a_requeue<const ONE: bool>(reversed: bool) {
 /// Its `ready` looks at something that isn't its own, which is just what it may not do.
 pub struct Peeks(pub Arc<Plain>);
 impl State for Peeks {
+    type Shared = ();
     type Want = &'static str;
     type Got = ();
     const NAME: &'static str = "a peek";
-    fn ready(&self, _: &&'static str) -> bool {
+    fn ready(&self, _: &(), _: &&'static str) -> bool {
         self.0.load(SeqCst) == 1
     }
-    fn take(&mut self, _: &&'static str) {}
+    fn take(&mut self, _: &(), _: &&'static str) {}
 }
 /// Asks about a thread once it sleeps, and nobody else runs. It has waited before, and nobody may look at that
 /// place any more. Of those where it waits now, the check looks at the peek before the tokens.
@@ -1251,16 +1258,17 @@ fn one_watch_twice<const ONE: bool>() {
 /// Not ready, but it says so only when a gate has claimed the thread that asks.
 struct Slow;
 impl State for Slow {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "a slow answer";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         while !did_anyone("a gate claims a thread") {
             loom::thread::yield_now()
         }
         false
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 /// `x` is granted between its two joins, and nothing may race with that grant. The exploration ends
 /// at its first stop, so `Slow` puts the grant there in the first order. It waits under its own

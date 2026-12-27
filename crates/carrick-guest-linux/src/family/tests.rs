@@ -536,12 +536,12 @@ fn whom_a_call_means() {
             }
             first.never_comes(at, comes);
             first.forgets(at, over.pid);
-            let _ = first.children.with(at, |all, _| all.take(&just(over.pid)));
+            let _ = first.children.with(at, |all, _| all.take(&(), &just(over.pid)));
             for one in [child, parent] {
                 goes(&one, &mut at.lend(), end_of(one.pid));
             }
             for one in [4, 2] {
-                let _ = first.children.with(at, |all, _| all.take(&just(pid(one))));
+                let _ = first.children.with(at, |all, _| all.take(&(), &just(pid(one))));
                 first.forgets(at, pid(one))
             }
             assert_eq!(taken(at, first), []);
@@ -726,7 +726,7 @@ fn an_orphan_is_an_ordinary_child() {
             let row = [(); 2].map(|_| has_a_child_that_sends(at, &parent, None));
             let [before, after] = &row;
             goes(before, &mut at.lend(), end_of(before.pid));
-            let own = parent.children.with(at, |all, _| all.take(&anybody()));
+            let own = parent.children.with(at, |all, _| all.take(&(), &anybody()));
             assert!(matches!(own, Got::Nobody), "its first parent's plain wait");
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             goes(after, &mut at.lend(), end_of(after.pid));
@@ -2345,7 +2345,7 @@ fn a_threads_about_is_found_in_one_hold() {
                 });
                 a_thread_goes(at, &first, other_tid);
                 goes(&other, &mut at.lend(), end_of(other.pid));
-                let _ = first.children.with(at, |all, _| all.take(&just(other.pid)));
+                let _ = first.children.with(at, |all, _| all.take(&(), &just(other.pid)));
                 first.forgets(at, other.pid);
                 Member::never_ran(&first, &mut at.lend());
                 *first_slot.lock().unwrap() = None;
@@ -2513,7 +2513,7 @@ fn known_find_and_setpgid_for_a_thread() {
             );
             goes(&dead, &mut at.lend(), end_of(dead.pid));
             goes(&leader, &mut at.lend(), end_of(leader.pid));
-            let _ = first.children.with(at, |all, _| all.take(&just(leader.pid)));
+            let _ = first.children.with(at, |all, _| all.take(&(), &just(leader.pid)));
             first.forgets(at, leader.pid);
 
             assert_eq!(
@@ -2615,7 +2615,7 @@ fn known_find_and_setpgid_for_a_thread() {
             goes(&group_member, &mut at.lend(), end_of(group_member.pid));
             goes(&child, &mut at.lend(), end_of(child.pid));
             for one in [dead.pid, group_member.pid, child.pid] {
-                let _ = first.children.with(at, |all, _| all.take(&just(one)));
+                let _ = first.children.with(at, |all, _| all.take(&(), &just(one)));
                 first.forgets(at, one);
             }
             assert_eq!(taken(at, first), []);

@@ -168,14 +168,15 @@ unsafe impl<T: Send + Sync> Keep<T> for Shared<T> {
 type Some_ = (u32, u32);
 struct Tokens<const FIFO: bool>(u32);
 impl<const FIFO: bool> State for Tokens<FIFO> {
+    type Shared = ();
     type Want = Some_;
     type Got = Some_;
     const NAME: &'static str = "tokens";
     const FIFO: bool = FIFO;
-    fn ready(&self, want: &Some_) -> bool {
+    fn ready(&self, _: &(), want: &Some_) -> bool {
         self.0 >= want.0
     }
-    fn take(&mut self, want: &Some_) -> Some_ {
+    fn take(&mut self, _: &(), want: &Some_) -> Some_ {
         self.0 -= want.0;
         *want
     }
@@ -188,13 +189,14 @@ struct Bucket {
     woken: u32,
 }
 impl State for Bucket {
+    type Shared = ();
     type Want = u8;
     type Got = ();
     const NAME: &'static str = "a futex";
-    fn ready(&self, key: &u8) -> bool {
+    fn ready(&self, _: &(), key: &u8) -> bool {
         self.budget > 0 && self.key == *key
     }
-    fn take(&mut self, _: &u8) {
+    fn take(&mut self, _: &(), _: &u8) {
         self.budget -= 1;
         self.woken += 1
     }
@@ -204,13 +206,14 @@ impl State for Bucket {
 }
 struct Event(bool);
 impl State for Event {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "a letter";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 // ---- the objects --------------------------------------------------------------------------------

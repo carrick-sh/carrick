@@ -1,14 +1,18 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, check, drain::queue_woken, gate::Goes, level::spins,
+    Prompt, RawLock, Slot, Spin, State, Until, check,
+    drain::queue_woken,
+    gate::{Goes, Line},
+    level::spins,
     order, wrong,
 };
 use core::{
+    cell::Cell,
     convert::Infallible,
     marker::PhantomData,
     ptr,
-    sync::atomic::Ordering::{Acquire, Relaxed, Release},
+    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 /// What must hold whenever a lock opens. A lock with nothing to restore says so.
@@ -227,9 +231,128 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
     }
 }
 
+/// One atomic word that is the sole record of an [`RwMutex`]'s holders and waiters:
+/// - bit 63: `WRITER` (a writer holds the lock)
+/// - bit 62: `PARKED` (a gate hold is in progress or at least one thread is queued)
+/// - bits 0..61: active reader count
+///
+/// Ownership rule: while `PARKED` is set, only whoever holds the gate's lock lets anybody in;
+/// everybody else may only leave. `PARKED` is cleared only under the gate's lock when the queue
+/// is empty. Every update is a single atomic RMW (never a plain store).
+pub(crate) struct RwWord<P: Platform>(P::U64);
+
+const RW_WRITER: u64 = 1 << 63;
+const RW_PARKED: u64 = 1 << 62;
+const RW_READERS: u64 = RW_PARKED - 1;
+
+impl<P: Platform> Default for RwWord<P> {
+    fn default() -> Self {
+        RwWord(P::U64::new(0))
+    }
+}
+
+/// Marker for [`RwMutex`]'s gate: all lock state lives in [`RwWord`].
+/// `last_seen` is a debug-only snapshot of what this gate last observed under its lock, so `audit`
+/// can still check `I2` without racing against a fast-path reader release in flight.
+struct RwTurn<P: Platform> {
+    last_seen: Cell<u64>,
+    platform: PhantomData<fn() -> P>,
+}
+
+impl<P: Platform> Default for RwTurn<P> {
+    fn default() -> Self {
+        RwTurn {
+            last_seen: Cell::new(0),
+            platform: PhantomData,
+        }
+    }
+}
+
+impl<P: Platform> RwTurn<P> {
+    fn is_ready(s: u64, want: &Share) -> bool {
+        match want {
+            Share::Read => (s & RW_WRITER) == 0,
+            Share::Write => (s & (RW_WRITER | RW_READERS)) == 0,
+        }
+    }
+    fn note_word(&self, s: u64) {
+        self.last_seen.set(s);
+    }
+    fn note_writer_cleared(&self) {
+        self.last_seen.set(self.last_seen.get() & !RW_WRITER);
+    }
+}
+
+impl<P: Platform> State for RwTurn<P> {
+    type Shared = RwWord<P>;
+    type Want = Share;
+    type Got = ();
+    const NAME: &'static str = "a reader-writer lock";
+    const FIFO: bool = true;
+    const EXTERNAL_RELEASE: bool = true;
+
+    fn ready(&self, word: &RwWord<P>, want: &Share) -> bool {
+        let ord = if wrong!(ReadyReadsRelaxed) {
+            Relaxed
+        } else {
+            Acquire
+        };
+        let s = word.0.load(ord);
+        self.last_seen.set(s);
+        Self::is_ready(s, want)
+    }
+
+    fn ready_for_audit(&self, _word: &RwWord<P>, want: &Share) -> bool {
+        Self::is_ready(self.last_seen.get(), want)
+    }
+
+    fn take(&mut self, word: &RwWord<P>, want: &Share) {
+        let add = match want {
+            Share::Read => 1,
+            Share::Write => RW_WRITER,
+        };
+        if wrong!(GrantLoadsAndStores) {
+            let s = word.0.load(Acquire);
+            word.0.store(s + add, Release);
+            self.last_seen.set(s + add);
+        } else {
+            let ord = if wrong!(ReadyReadsRelaxed) {
+                Relaxed
+            } else {
+                AcqRel
+            };
+            let prev = word.0.add(add, ord);
+            self.last_seen.set(prev.wrapping_add(add));
+        }
+    }
+
+    fn enter_hold(&self, word: &RwWord<P>) {
+        if !wrong!(HoldLooksWithoutParked) {
+            word.0.set_bits(RW_PARKED, Release);
+        }
+    }
+
+    fn leave_hold(&self, word: &RwWord<P>, line: Line) {
+        let clear = (line == Line::Empty && !wrong!(ParkedNeverCleared))
+            || (line == Line::Waiting && wrong!(ParkedClearedWithWaiters));
+        if clear {
+            word.0.clear_bits(RW_PARKED, Release);
+        }
+    }
+}
+impl<P: Platform> Prompt for RwTurn<P> {}
+
+#[inline]
+fn fast_check<P: Platform>() {
+    if cfg!(debug_assertions) && !wrong!(FastPathSkipsChecker) {
+        P::fast_path_check();
+    }
+}
+
 /// A lock whose holder is prompt, so taking it can't fail. First come, first served.
+/// Uncontended holds take one atomic word (`RwWord`) and zero spinlock holds.
 pub struct RwMutex<T, L: MaySleep, P: Platform> {
-    turn: Gate<Turn, ObjectL, P>,
+    turn: Gate<RwTurn<P>, ObjectL, P>,
     value: P::Cell<T>,
     level: PhantomData<fn() -> L>,
 }
@@ -237,6 +360,23 @@ pub struct RwMutex<T, L: MaySleep, P: Platform> {
 unsafe impl<T: Send, L: MaySleep, P: Platform> Send for RwMutex<T, L, P> {}
 // SAFETY: as above.
 unsafe impl<T: Send + Sync, L: MaySleep, P: Platform> Sync for RwMutex<T, L, P> {}
+
+impl<T, L: MaySleep, P: Platform> Drop for RwMutex<T, L, P> {
+    fn drop(&mut self) {
+        if ![
+            wrong!(ParkedNeverCleared),
+            wrong!(GrantLoadsAndStores),
+            wrong!(UpgradeForgetsToWake),
+        ]
+        .contains(&true)
+        {
+            check(
+                self.turn.shared().0.load(Acquire) == 0,
+                "O4: a reader-writer lock went away while held or parked",
+            );
+        }
+    }
+}
 
 /// Whether [`RwMutex::read_or_write`] upgraded to a write turn without releasing the lock.
 ///
@@ -252,16 +392,88 @@ pub enum Upgrade<E> {
 impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     pub fn new(value: T) -> Self {
         RwMutex {
-            turn: Gate::new(Turn::default()),
+            turn: Gate::new(RwTurn::default()),
             value: P::Cell::new(value),
             level: PhantomData,
         }
     }
+
+    /// Attempts an uncontended acquire on `RwWord` without taking the gate's spinlock.
+    fn fast_acquire(&self, share: Share) -> bool {
+        fast_check::<P>();
+        let word = &self.turn.shared().0;
+        match share {
+            Share::Write => word.cas(0, RW_WRITER, Acquire, Relaxed).is_ok(),
+            Share::Read => {
+                let mut s = word.load(Relaxed);
+                loop {
+                    let busy = if wrong!(FastReadIgnoresParked) {
+                        (s & RW_WRITER) != 0
+                    } else {
+                        (s & (RW_WRITER | RW_PARKED)) != 0
+                    };
+                    if busy {
+                        return false;
+                    }
+                    match word.cas(s, s + 1, Acquire, Relaxed) {
+                        Ok(_) => return true,
+                        Err(now) => s = now,
+                    }
+                }
+            }
+        }
+    }
+
+    fn acquire<H: MaySleep>(&self, at: &mut At<'_, H>, me: &Current<'_, P>, share: Share) {
+        let goes = Goes::here::<P>();
+        if goes != Goes::Late && self.fast_acquire(share) {
+            return;
+        }
+        if goes == Goes::Late || self.turn.try_briefly(at, &share).is_none() {
+            self.turn.wait_promptly(at, me, share, goes, |_| ());
+        }
+    }
+
+    fn release_read<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        fast_check::<P>();
+        let ord = if wrong!(ReadReleaseRelaxed) {
+            Relaxed
+        } else {
+            Release
+        };
+        let prev = self.turn.shared().0.sub(1, ord);
+        if !wrong!(ReadReleaseIgnoresParked) && prev == (RW_PARKED | 1) {
+            self.turn.hold(at, |_, _| {});
+        }
+    }
+
+    fn release_write<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        fast_check::<P>();
+        let word = &self.turn.shared().0;
+        if wrong!(FastWriteReleaseClearsParked) {
+            word.store(0, Release);
+            return;
+        }
+        if word.cas(RW_WRITER, 0, Release, Relaxed).is_err() {
+            if wrong!(WriterSlowReleaseForgetsSettle) {
+                self.turn.hold_raw(at, |w, _| {
+                    word.clear_bits(RW_WRITER, AcqRel);
+                    w.state.note_writer_cleared();
+                });
+            } else {
+                self.turn.hold(at, |w, _| {
+                    word.clear_bits(RW_WRITER, AcqRel);
+                    w.state.note_writer_cleared();
+                });
+            }
+        }
+    }
+
     /// Acquires a shared read turn (waiting as a reader if a writer holds or waits), and runs `read`.
     /// If `read` returns `Ok(r)`, releases the read turn and returns `r`.
     /// If `read` returns `Err(e)`, decides in one hold of the gate: if sole reader, upgrades in place
-    /// (`Upgrade::Kept(e)`); otherwise releases the read turn, joins the line as a writer, and calls
-    /// `write` with `Upgrade::Again`. Never waits while holding a read turn.
+    /// (`Upgrade::Kept(e)`); otherwise releases the read turn, settles any waiters, joins the line as
+    /// a writer, and calls `write` with `Upgrade::Again`. Never waits while holding a read turn.
     pub fn read_or_write<H: MaySleep, C, R, E>(
         &self,
         at: &mut At<'_, H>,
@@ -270,39 +482,59 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         read: impl FnOnce(&T, &mut At<'_, LayoutL>, &mut C) -> Result<R, E>,
         write: impl FnOnce(&mut T, &mut At<'_, LayoutL>, &mut C, Upgrade<E>) -> R,
     ) -> R {
-        let goes = Goes::here::<P>();
-        if goes == Goes::Late || self.turn.try_briefly(at, &Share::Read).is_none() {
-            self.turn.wait_promptly(at, me, Share::Read, goes, |_| ());
-        }
+        self.acquire(at, me, Share::Read);
         // SAFETY: the read turn is ours, and whoever else has one only reads.
         let done = self
             .value
             .read(|v| read(unsafe { &*v }, &mut at.take::<LayoutL>(), ctx));
         let e = match done {
             Ok(r) => {
-                self.turn.with(at, |t, _| t.give_back(Share::Read));
+                self.release_read(at);
                 return r;
             }
             Err(e) => e,
         };
-        let upgraded = self.turn.with(at, |t, _| {
-            if (t.readers == 1 || wrong!(UpgradesWithTwoReaders)) && !t.writer {
-                t.readers = t.readers.saturating_sub(1);
-                t.writer = true;
-                true
-            } else {
-                t.give_back(Share::Read);
+        let word = &self.turn.shared().0;
+        fast_check::<P>();
+        let upgraded = if !wrong!(UpgradeLooksWithoutParked)
+            && word.cas(1, RW_WRITER, AcqRel, Relaxed).is_ok()
+        {
+            true
+        } else {
+            self.turn.hold_raw(at, |w, at| {
+                if wrong!(UpgradeLooksWithoutParked) {
+                    word.clear_bits(RW_PARKED, AcqRel);
+                    if word.load(Acquire) == 1 {
+                        word.add(RW_WRITER - 1, AcqRel);
+                        return true;
+                    }
+                    word.set_bits(RW_PARKED, AcqRel);
+                }
+                if word
+                    .cas(RW_PARKED | 1, RW_PARKED | RW_WRITER, AcqRel, Relaxed)
+                    .is_ok()
+                {
+                    w.state.note_word(RW_PARKED | RW_WRITER);
+                    return true;
+                }
+                if wrong!(UpgradesWithTwoReaders) && (word.load(Acquire) & RW_WRITER) == 0 {
+                    word.sub(1, Release);
+                    word.set_bits(RW_WRITER, AcqRel);
+                    return true;
+                }
+                let prev = word.sub(1, Release);
+                w.state.note_word(prev.saturating_sub(1));
+                if !wrong!(UpgradeGivesUpBlind) {
+                    w.settle(self.turn.shared(), at);
+                }
                 false
-            }
-        });
+            })
+        };
         let how = if upgraded {
             Upgrade::Kept(e)
         } else {
             drop(e);
-            let goes = Goes::here::<P>();
-            if goes == Goes::Late || self.turn.try_briefly(at, &Share::Write).is_none() {
-                self.turn.wait_promptly(at, me, Share::Write, goes, |_| ());
-            }
+            self.acquire(at, me, Share::Write);
             Upgrade::Again
         };
         // SAFETY: the write turn is ours alone (except under planted `UpgradesWithTwoReaders`).
@@ -310,7 +542,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             .value
             .with(|v| write(unsafe { &mut *v }, &mut at.take::<LayoutL>(), ctx, how));
         if !(upgraded && wrong!(UpgradeForgetsToWake)) {
-            self.turn.with(at, |t, _| t.give_back(Share::Write));
+            self.release_write(at);
         }
         r
     }
@@ -323,13 +555,40 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         if Goes::here::<P>() == Goes::Late {
             return None;
         }
-        self.turn.try_now(at, &Share::Read)?;
+        if !self.fast_acquire(Share::Read) {
+            return None;
+        }
         let r = self.value.read(|v| {
             // SAFETY: the turn is ours, and whoever else has one only reads.
             f(unsafe { &*v }, &mut at.take::<LayoutL>())
         });
-        self.turn.with(at, |t, _| t.give_back(Share::Read));
+        self.release_read(at);
         Some(r)
+    }
+    /// Takes an exclusive turn via `Gate::try_now` only if it is available at once.
+    #[cfg(test)]
+    pub(crate) fn try_write<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut T, &mut At<'_, LayoutL>) -> R,
+    ) -> Option<R> {
+        self.turn.try_now(at, &Share::Write)?;
+        let r = self.value.with(|v| {
+            // SAFETY: the turn is ours alone.
+            f(unsafe { &mut *v }, &mut at.take::<LayoutL>())
+        });
+        self.release_write(at);
+        Some(r)
+    }
+    /// Models `try_briefly` looking at the gate while a fast reader may be leaving.
+    #[cfg(test)]
+    pub(crate) fn looks_in_vain<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.turn.hold_raw(at, |_, _| {});
+    }
+    /// Current raw word value, for tests checking `state == 0` at rest.
+    #[cfg(test)]
+    pub(crate) fn word_at_rest(&self) -> u64 {
+        self.turn.shared().0.load(Acquire)
     }
     pub fn read<H: MaySleep, R>(
         &self,
@@ -337,10 +596,13 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         me: &Current<'_, P>,
         f: impl FnOnce(&T, &mut At<'_, LayoutL>) -> R,
     ) -> R {
-        self.with_turn(at, me, Share::Read, |at| {
-            // SAFETY: the turn is ours, and whoever else has one only reads.
-            self.value.read(|v| f(unsafe { &*v }, at))
-        })
+        self.acquire(at, me, Share::Read);
+        // SAFETY: the turn is ours, and whoever else has one only reads.
+        let r = self
+            .value
+            .read(|v| f(unsafe { &*v }, &mut at.take::<LayoutL>()));
+        self.release_read(at);
+        r
     }
     pub fn write<H: MaySleep, R>(
         &self,
@@ -348,24 +610,12 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         me: &Current<'_, P>,
         f: impl FnOnce(&mut T, &mut At<'_, LayoutL>) -> R,
     ) -> R {
-        self.with_turn(at, me, Share::Write, |at| {
-            // SAFETY: the turn is ours alone.
-            self.value.with(|v| f(unsafe { &mut *v }, at))
-        })
-    }
-    fn with_turn<H: MaySleep, R>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        share: Share,
-        f: impl FnOnce(&mut At<'_, LayoutL>) -> R,
-    ) -> R {
-        let goes = Goes::here::<P>();
-        if goes == Goes::Late || self.turn.try_briefly(at, &share).is_none() {
-            self.turn.wait_promptly(at, me, share, goes, |_| ());
-        }
-        let r = f(&mut at.take::<LayoutL>());
-        self.turn.with(at, |t, _| t.give_back(share));
+        self.acquire(at, me, Share::Write);
+        // SAFETY: the turn is ours alone.
+        let r = self
+            .value
+            .with(|v| f(unsafe { &mut *v }, &mut at.take::<LayoutL>()));
+        self.release_write(at);
         r
     }
 }
@@ -382,17 +632,18 @@ enum Share {
     Write,
 }
 impl State for Turn {
+    type Shared = ();
     type Want = Share;
     type Got = ();
     const NAME: &'static str = "a sleeping lock";
     const FIFO: bool = true;
-    fn ready(&self, want: &Share) -> bool {
+    fn ready(&self, _: &(), want: &Share) -> bool {
         match want {
             Share::Read => !self.writer,
             Share::Write => !self.writer && self.readers == 0,
         }
     }
-    fn take(&mut self, want: &Share) {
+    fn take(&mut self, _: &(), want: &Share) {
         match want {
             Share::Read => self.readers += 1,
             Share::Write => self.writer = true,

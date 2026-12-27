@@ -404,7 +404,11 @@ mod tests {
     use std::{cell::RefCell, time::Duration};
 
     const fn by(test: &'static str, says: &'static str) -> Witness {
-        Witness { test, says }
+        Witness {
+            test,
+            says,
+            only_on: None,
+        }
     }
     const MANUAL: &str = "carrick-ladder programs_from_the_manuals";
     const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";

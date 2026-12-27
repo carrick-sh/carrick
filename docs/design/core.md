@@ -338,7 +338,7 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 ### 3.6 Why no wake can be lost
 
-**A. When a gate's lock is free, no enrolled waiter is both unclaimed and ready.** The state changes only inside `with`, which ends in `settle`. That stops only when no enrolled waiter is ready, or the gate is FIFO and its first waiter isn't.
+**A. When a gate's lock is free, no enrolled waiter is both unclaimed and ready.** For gates whose state lives inside the lock, the state changes only inside `with`, which ends in `settle`. For `RwMutex`, whose turn word (`RwWord`) sits beside the lock for uncontended fast paths, every hold of the gate sets `PARKED` first and clears it last when the queue is empty; a fast release that sees `PARKED` enters the gate to `settle`. In both cases `settle` stops only when no enrolled waiter is ready, or the gate is FIFO and its first waiter isn't.
 
 **B. A waiter doesn't sleep through a change.** Checking and enrolling share one lock hold. A change happens in another. If the change came first, the waiter saw it. If the enrolment came first, `settle` sees the node.
 
@@ -469,7 +469,7 @@ Ranks 30 to 44 are free for a personality's own locks. Linux and NT locks never 
 
 Two locks of one level are held together only by `requeue` and wait-for-all, which sort by address. Moving a dead parent's children takes the two parents' gates one after the other, under `FamilyL`.
 
-**Sleeping locks are gates:** `Mutex` and `RwMutex` are about 130 lines over a FIFO `Gate`, so a release hands the lock to the next in line. Taking a *prompt* one can't fail. Taking a *wait-forever* one returns `Result<_, Ended>`. A holder of `LayoutL` can't start a wait for the host, by type.
+**Sleeping locks are gates:** `Mutex` is built over a FIFO `Gate`, and `RwMutex` pairs a FIFO `Gate` with an atomic `RwWord` beside it so uncontended turns take and release one word without touching `ObjectL`, while contended paths settle through the gate so a release hands the lock to the next in line. Taking a *prompt* one can't fail. Taking a *wait-forever* one returns `Result<_, Ended>`. A holder of `LayoutL` can't start a wait for the host, by type.
 
 **Global locks:** only the page allocator, when a per-CPU cache of 64 pages runs dry. At 8 CPUs forking flat out I expect `FamilyL` under 5% busy *(estimate)*.
 
