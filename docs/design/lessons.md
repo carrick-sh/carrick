@@ -262,7 +262,7 @@ These budgets are targets I'm proposing, not measurements. They look reachable: 
 
 **CI is four jobs:** format and lint, core, ladder on x86-64 (soft and KVM), ladder on arm64 (soft and hardware). A pull request that takes more than ten minutes is itself a defect. Every run includes one program that must fail and a list of programs that must have run, so a gate that measures nothing goes red.
 
-**Drop, and don't bring back:** receipts and baselines; authority, neutral-debt and copy-out ledgers; contract files; retired-test declarations; the signed-gate queue; stacked pull requests; builds for FreeBSD, NetBSD and macOS on every pull request; coverage of 2,136 external suites as a goal before the first proof. macOS still needs a signed binary to run; that is one step in one script.
+**Drop, and don't bring back:** receipts and baselines; authority, neutral-debt and copy-out ledgers; contract files; retired-test declarations; the signed-gate queue; stacks of changes that don't need each other (for those that do, `AGENTS.md` has the rule since 2026-12-27); builds for FreeBSD, NetBSD and macOS on every pull request; coverage of 2,136 external suites as a goal before the first proof. macOS still needs a signed binary to run; that is one step in one script.
 
 ### 5.4 The harness we need on day one
 

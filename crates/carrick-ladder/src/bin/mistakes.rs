@@ -208,7 +208,7 @@ fn main() -> ExitCode {
                 println!("All {could} mistakes are tried: {why}.")
             }
             _ if try_all => println!(
-                "All {could} mistakes are tried. A pull request would leave {} out.",
+                "All {could} mistakes are tried. A full run of a pull request would leave {} out, and a quick one more.",
                 reached.values().filter(|why| why.is_none()).count()
             ),
             _ if left == 0 && left_to_others > 0 => {}
@@ -221,8 +221,8 @@ fn main() -> ExitCode {
     }
     if left_to_others > 0 {
         println!(
-            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. GitHub \
-             tries them"
+            "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. The \
+             full set tries them"
         )
     }
     let ours = part.unwrap_or(Part::All);
