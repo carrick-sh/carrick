@@ -13,9 +13,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{
-    Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong,
-};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
