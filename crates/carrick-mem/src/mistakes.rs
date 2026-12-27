@@ -774,7 +774,13 @@ carrick_wire::mistakes! {
         says "the parent reads what its child wrote"];
     /// The kernel repairs a page for its own copy, and lets go of the mappings before the bytes are there.
     RepairLetsGoBeforeTheBytes => ["carrick-ladder rows::a_fork_beside_a_copy"
-        says "copies of two pages"];
+        says "copies of two pages",
+        "carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+            says "the bytes don't come with the repair"];
+    /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
+    /// between ended the whole run (#4374).
+    ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+        says "what a call says beside forks"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
