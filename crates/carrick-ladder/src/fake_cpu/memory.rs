@@ -158,8 +158,14 @@ struct Space {
     /// For each page, the number of the last flush that may not change any more what CPUs find there. That's the
     /// last one that was for the page, or that had begun when somebody published it.
     flushed: HashMap<Page, u64>,
-    /// Pages that got their right to write back, and how many flushes had begun by then. A later one ends that.
-    raised: HashMap<Page, u64>,
+    /// Pages that got their right to write back.
+    raised: HashMap<Page, Raised>,
+}
+struct Raised {
+    /// So many flushes had begun by then. A later one for that page ends this.
+    begun: u64,
+    /// What the entry said. If it says something else by now, that isn't the change that nobody needs a flush for.
+    entry: u64,
 }
 /// As [`Arch::may_write_now`].
 pub(super) fn may_write_now(root: &FakeRoot, page: UserVa) {
@@ -167,13 +173,21 @@ pub(super) fn may_write_now(root: &FakeRoot, page: UserVa) {
     let begun = spaces.flushes;
     let space = spaces.there.get_mut(&root.space);
     let raised = &mut space.expect("it has a root").raised;
-    raised.insert(Page::of(page.get()), begun);
+    let page = Page::of(page.get());
+    let entry = entry(root.table, page, in_ram).expect("it has an entry");
+    let entry = entry.load(Acquire);
+    raised.insert(page, Raised { begun, entry });
 }
-/// Whether that page's right came back since the last flush for it.
+/// Whether that page's right came back since the last flush for it, and nothing else has happened to it.
 fn is_raised((space, page): (SpaceId, Page)) -> bool {
     let spaces = spaces();
     let space = spaces.there.get(&space);
-    space.is_some_and(|space| space.raised.contains_key(&page)) || wrong!(AnyRefusalLooksAgain)
+    let is_raised = space.is_some_and(|space| {
+        let now = entry(space.first, page, in_ram).map(|entry| entry.load(Acquire));
+        let raised = space.raised.get(&page);
+        raised.is_some_and(|raised| now == Some(raised.entry) || wrong!(ARaisedPageIsForgiven))
+    });
+    is_raised || wrong!(AnyRefusalLooksAgain)
 }
 fn spaces() -> MutexGuard<'static, Spaces> {
     machine().spaces.lock().expect("a panic ends the process")
@@ -545,9 +559,10 @@ impl SpaceFlush {
                 }
             }
             // One that got its right only after this one had begun still counts.
-            let is_over =
-                |page: &Page, raised: u64| self.pages.contains(&page.0) && raised < self.number;
-            space.raised.retain(|page, raised| !is_over(page, *raised));
+            let is_over = |page: &Page, raised: &Raised| {
+                self.pages.contains(&page.0) && raised.begun < self.number
+            };
+            space.raised.retain(|page, raised| !is_over(page, raised));
             self.gone.iter().rev().for_each(Gone::forget)
         }
         drop(spaces);

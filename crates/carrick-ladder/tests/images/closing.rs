@@ -868,11 +868,17 @@ const COSTS: [Line; 8] = [
         }),
     },
 ];
+/// An entry of a page that was there is another one after each of these.
+const CHANGED: &[Count] = if rounds::TELLS_OF_A_RIGHT {
+    &[Count::Flush]
+} else {
+    &[Count::Flush, Count::RightBack]
+};
 /// So often is each line done, and then twice as often.
 const LINES: u64 = 100;
 /// So many rounds, in the shell, on one CPU, and twice as many. Nothing depends on who is faster there. What the clock may change is what
 /// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`]. Says what each round costs, and that's what is `listed` if it can be.
-fn each_round(image: &Image, does_it: &str) -> impl Fn(Count, Option<u64>, Cut) -> u64 {
+fn each_round(image: &Image, does_it: &str) -> impl Fn(&[Count], Option<u64>, Cut) -> u64 {
     let [some, twice] = [LINES, 2 * LINES].map(|rounds| {
         let machine = machine(1);
         // Both numbers have as many digits, and so have all that the shell counts with.
@@ -886,12 +892,19 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(Count, Option<u64>, Cut) 
     });
     let does_it = does_it.to_owned();
     move |what, listed, cut| {
-        let runs = [&some, &twice].map(|all| Did::of(&all.kernel, what));
+        let runs = [&some, &twice].map(|all| {
+            let each = what.iter().map(|&what| Did::of(&all.kernel, what));
+            each.reduce(|one, other| Did {
+                times: one.times + other.times,
+                ..one
+            })
+            .expect("something to count")
+        });
         let is_right = |each: &u64| cut.each_did(LINES as i64, runs, *each as i64).is_ok();
         if let Some(listed) = listed.filter(is_right) {
             return listed;
         }
-        let more = twice.kernel[what as usize] - some.kernel[what as usize];
+        let more = (runs[1].times - runs[0].times) as u64;
         let cuts = runs.map(|run| run.cuts);
         assert_eq!(
             more % LINES,
@@ -916,7 +929,7 @@ fn what_a_start_costs() {
                 Count::FrameUnused,
                 Count::WantedSoon,
             ] {
-                let each = each(nothing, Some(0), Cut::CHANGES_NOTHING);
+                let each = each(&[nothing], Some(0), Cut::CHANGES_NOTHING);
                 assert_eq!(each, 0, "{nothing:?} for {}", line.does)
             }
             let listed = match host() {
@@ -924,17 +937,23 @@ fn what_a_start_costs() {
                 TargetArch::Aarch64 => line.aarch64,
             };
             let of = |one: fn(&Cost) -> u64| listed.as_ref().map(one);
-            let exact = |what, listed| each(what, listed, Cut::CHANGES_NOTHING);
+            let exact = |what, listed| each(&[what], listed, Cut::CHANGES_NOTHING);
             let rights = |cost: &Cost| cost.rights.unwrap_or(0);
             let [copied, back] =
                 [of(|cost| cost.copied), of(rights)].map(|n| n.unwrap_or(0) as i64);
-            let of_a_fork = rounds::of_a_shells_fork(copied, back);
-            let cuts = if line.does == A_FORK {
-                &of_a_fork[..]
-            } else {
-                &[]
+            let [reads_first, whose_right] = match line.does {
+                A_FORK => [
+                    rounds::of_a_shells_fork(copied),
+                    rounds::of_a_shells_rights(copied, back),
+                ],
+                _ => [Cut::CHANGES_NOTHING; 2],
             };
-            let with_cuts = |what, listed| each(what, listed, rounds::cut_here(cuts, what));
+            // Where nobody is told of a right, it stands for a flush: `rounds::as_if_the_parent_was_first`. So both together are what a cut
+            // can't make fewer.
+            let untold: fn(&Cost) -> u64 = |cost| match host() {
+                TargetArch::X86_64 => cost.rights.unwrap_or(0),
+                TargetArch::Aarch64 => 0,
+            };
             let frames = of(|cost| cost.frames);
             assert_eq!(
                 exact(Count::FrameBack, frames),
@@ -942,15 +961,22 @@ fn what_a_start_costs() {
                 "{}",
                 line.does
             );
+            let changed = each(
+                CHANGED,
+                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
+                reads_first,
+            );
             let asked = listed.is_none_or(|listed| listed.rights.is_some());
-            let costs = Cost {
+            let rights = asked.then(|| each(&[Count::RightBack], of(rights), whose_right));
+            let mut costs = Cost {
                 calls: exact(Count::Call, of(|cost| cost.calls)),
-                faults: with_cuts(Count::Fault, of(|cost| cost.faults)),
-                flushes: with_cuts(Count::Flush, of(|cost| cost.flushes)),
-                rights: asked.then(|| with_cuts(Count::RightBack, of(rights))),
+                faults: each(&[Count::Fault], of(|cost| cost.faults), reads_first),
+                flushes: changed,
+                rights,
                 copied: exact(Count::PageCopied, of(|cost| cost.copied)),
                 frames: exact(Count::FrameOut, frames),
             };
+            costs.flushes -= untold(&costs);
             if listed != Some(costs) {
                 wrong.push(format!(
                     "`{}` costs {costs:?}, and the list says {listed:?}",

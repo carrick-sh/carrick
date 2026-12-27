@@ -145,8 +145,19 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
     alone(test, move || {
         let mut host = linux_then(1);
         let mut jobs = 1..;
+        // So often was the child first, at most.
+        let mut child_first = 0;
         let mut run = |all: &(Moments, Begin), at: &[u64]| {
-            runs(&mut host, jobs.next().expect("a number"), all, at)
+            let did = runs(&mut host, jobs.next().expect("a number"), all, at);
+            // The fake CPU tells nobody of a right. None comes back in these programs but by a cut.
+            let (fair, first) = rounds::as_if_the_parent_was_first(&did.0, 0, false);
+            let cuts = did.did(Count::Flush).cuts;
+            assert!(
+                first as i64 <= cuts,
+                "{first} rights came back, with {cuts} cuts at {at:x?}"
+            );
+            child_first = first.max(child_first);
+            Counted(fair)
         };
         let (some, twice) = (of(ROUNDS), of(2 * ROUNDS));
         // The kernel's own thread begins in the first one.
@@ -188,6 +199,14 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
                 }
             }
         }
+        let forks = want
+            .iter()
+            .any(|(what, _)| matches!(what, Count::RightBack));
+        assert_eq!(
+            child_first > 0,
+            forks,
+            "whether a cut lets a child be first"
+        );
         let allowed: Vec<_> = cuts.iter().map(|(_, cut)| [cut.less, cut.more]).collect();
         let needed: Vec<_> = needs.iter().map(|(_, each)| *each).collect();
         assert_eq!(

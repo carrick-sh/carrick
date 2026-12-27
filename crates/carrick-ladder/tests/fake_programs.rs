@@ -2,7 +2,7 @@
 use carrick_arch::*;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step, may_run},
     one_each::own_errands,
 };
 use carrick_mem::Sys;
@@ -291,7 +291,8 @@ fn a_cpu_may_look_before_a_page_is_used() {
 }
 
 /// A page may be written now, and nobody has flushed. As long as nobody has said that this is only a right, each CPU goes on refusing.
-/// After that, each still has the old entry until that refuses something there. Then only that one CPU looks again.
+/// After that, each still has the old entry until that refuses something there. Then only that one CPU looks again, and only for this
+/// change.
 #[test]
 fn a_refusal_makes_one_cpu_look_again() {
     alone("a_refusal_makes_one_cpu_look_again", || {
@@ -325,6 +326,15 @@ fn a_refusal_makes_one_cpu_look_again() {
             if cpu == CpuId(1) {
                 assert!(!writes(), "it looks again for another CPU");
                 assert!(writes(), "it goes on refusing")
+            }
+            both.wait();
+            // Another page comes there, which the program may run. That needs a flush, whatever happened before.
+            if cpu == CpuId(0) {
+                let two = frame(at);
+                space.map(at, here, Entry::Page(two, RUN));
+                for _ in 0..3 {
+                    assert!(!may_run(here), "nobody has flushed since it changed")
+                }
             }
             both.wait();
         });

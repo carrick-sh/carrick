@@ -16,7 +16,7 @@ use carrick_ladder::{
     },
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
-    rounds::{self, Cuts, Did},
+    rounds::{self, Cuts, Did, cut_of},
     run::{launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
@@ -173,7 +173,7 @@ fn early(name: &str) -> (&'static Early, &'static Case, NativeRecord) {
 ///
 /// Both are right, because each process has a lock of its own. So whoever writes down numbers for two CPUs also says in
 /// [`both_write`](Work::both_write) for how many pages that can happen, and [`Work::of`] takes out exactly what those two have
-/// cost, and no more than that. `whoever_writes_first_copies` makes each order happen, and wants its exact cost.
+/// cost, and no more than that. `whoever_writes_first_copies` makes each order happen, and wants its exact copies and frames.
 ///
 /// At such a page the parent has an entry, and its child has none. If the parent is first, that entry goes from every CPU. If the child is
 /// first, the parent keeps the page and only gets its right back. arm64 tells every CPU of that too, and x86-64 nobody. So there one flush
@@ -214,7 +214,7 @@ impl Work {
         let count = |what: Count| counts.kernel[what as usize];
         let but_for_cuts = |what: Count, want: u64| {
             let whole = [Did::default(), Did::of(&counts.kernel, what)];
-            match rounds::cut_here(cuts, what).each_did(1, whole, want as i64) {
+            match cut_of(cuts, what).each_did(1, whole, want as i64) {
                 Ok(()) => want,
                 Err(_) => count(what),
             }
@@ -268,20 +268,21 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         pages <= most && lists <= most && unused + pages + lists <= 2 * most,
         "{unused} frames for nothing and {twice:?} copies too many, where {most} pages can cost one, and their lists too, and {copied:?} are to be copied"
     );
-    // On one CPU only a cut lets the child be first, and what that may change is in `rounds`.
-    let child_was_first = match cpus {
-        1 => 0,
-        _ => count(Count::RightBack).saturating_sub(rights_back),
+    // On one CPU only a cut lets the child be first.
+    let tells = rounds::TELLS_OF_A_RIGHT;
+    let (fair, child_was_first) =
+        rounds::as_if_the_parent_was_first(&counts.kernel, rights_back, tells);
+    let may_be_first = match cpus {
+        1 => Did::of(&counts.kernel, Count::Flush).cuts as u64,
+        _ => both_write,
     };
+    let may_be_first = may_be_first.min(both_write);
     assert!(
-        child_was_first <= most,
-        "{child_was_first} rights came back beside {rights_back}, where a child can be first at {most} pages"
+        child_was_first <= may_be_first,
+        "{child_was_first} rights came back beside {rights_back}, where a child can be first at {may_be_first} pages"
     );
     let mut counts = counts.clone();
-    counts.kernel[Count::RightBack as usize] -= child_was_first;
-    if !rounds::TELLS_OF_A_RIGHT {
-        counts.kernel[Count::Flush as usize] += child_was_first
-    }
+    counts.kernel = fair;
     counts.kernel[Count::FrameUnused as usize] = 0;
     counts.kernel[Count::PageCopied as usize] -= pages;
     counts.kernel[Count::ListCopied as usize] -= lists;
@@ -1739,7 +1740,7 @@ impl Rounds {
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
         let wrong = want.iter().filter_map(|&(what, want)| {
             let did = [&self.some, &self.whole].map(|counts| Did::of(&counts.kernel, what));
-            let each = rounds::cut_here(self.cuts, what).each_did(self.rounds, did, want);
+            let each = cut_of(self.cuts, what).each_did(self.rounds, did, want);
             let (each, cuts) = (each.err()?, did.map(|did| did.cuts));
             Some(format!(
                 "\n{what:?}: {each} in each round, and not {want}, with {cuts:?} cuts"
@@ -1792,7 +1793,7 @@ impl Rounds {
         let wrong = each.iter().filter_map(|&what| {
             let Did { times: did, cuts } = Did::of(&self.whole.kernel, what);
             let changes = if matches!(what, Count::Wake) { Count::Switch } else { what };
-            let for_cuts = rounds::cut_here(self.cuts, changes).allows(cuts);
+            let for_cuts = cut_of(self.cuts, changes).allows(cuts);
             eprintln!("{rounds} rounds of {name}: {did} times {what:?}, and at most {most_of_all}, and {for_cuts} for {cuts} cuts");
             (did > most_of_all + for_cuts).then(|| {
                 format!("\n{what:?}: {did} in the machine's whole life, and {most_of_all} are the most: {most} in each round, and {for_cuts} for {cuts} cuts")

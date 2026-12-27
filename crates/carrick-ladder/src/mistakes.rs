@@ -5,6 +5,8 @@ carrick_wire::mistakes! {
     /// A time slice has ended in the middle of a run, and then any number is right.
     ACutExcusesEverything => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts can't do",
         "carrick-ladder rounds::tests::a_cut_that_changes_nothing_explains_nothing" says "14 cuts can't do"];
+    /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
+    ACutIsARight => ["carrick-ladder rounds::tests::only_a_right_stands_for_a_flush" says "a flush is lost"];
     /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.
     ACutIsNoExcuse => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts may do",
         "carrick-ladder clocks::a_cut_in_a_threads_life" says "with 1 cuts at",
@@ -139,6 +141,8 @@ carrick_wire::mistakes! {
     AnyRefusalLooksAgain => [
         "carrick-ladder a_refusal_makes_one_cpu_look_again" says "it finds what nobody has told it",
         "carrick-ladder a_write_needs_the_right_to_write" says "wrote to a page that may only be read"];
+    /// The same for whatever happens to a page after its right came back.
+    ARaisedPageIsForgiven => ["carrick-ladder a_refusal_makes_one_cpu_look_again" says "nobody has flushed since it changed"];
     /// One CPU has refused something, and all of them find the new entry after that. Then no test would see that a CPU still has the
     /// old one.
     ARefusalIsForAll => ["carrick-ladder a_refusal_makes_one_cpu_look_again" says "looks again for another CPU"];
