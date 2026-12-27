@@ -43,8 +43,10 @@ carrick_wire::mistakes! {
         "carrick-ladder vfork::both_find_the_numbers_of_a_vfork" says "who runs beside whom",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
     /// The child doesn't wait until its parent has the number. Whoever shares the parent's memory then finds none there.
-    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_its_child_runs"
-        says "the child runs before its number is there"];
+    TheParentHearsTooLate => [
+        "carrick-ladder a_parent_has_the_number_before_its_child_runs" says "the child runs before its number is there",
+        "carrick-ladder vfork::a_number_is_of_somebody_in_this_memory" says "and nobody anywhere else",
+        "carrick-ladder vfork::a_child_begins_though_its_lender_is_killed" says "and nobody anywhere else"];
     /// The parent has the number before there is a child for sure, and is killed between the two.
     ANumberOfNobody => [
         "carrick-ladder vfork::a_number_is_of_somebody_who_is_there"
@@ -76,6 +78,9 @@ carrick_wire::mistakes! {
     /// No program can have that thread pointer, and there is a child all the same. On arm64 any number will do.
     ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"] only_on "x86_64";
+    /// There is no child because of its thread pointer, and its number is never free again.
+    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "and what one has without any"] only_on "x86_64";
     /// A child is to have no handlers, and has its parent's.
     HandlersComeAlong => [
         "carrick-ladder cases_that_run_already" says "clone3-signals: not as on Linux",

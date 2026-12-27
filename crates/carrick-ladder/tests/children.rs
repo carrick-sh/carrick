@@ -1365,7 +1365,7 @@ impl Parent {
     }
 }
 /// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 8] = [
+const WAYS: [[[&str; 2]; 3]; 9] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
@@ -1379,6 +1379,11 @@ const WAYS: [[[&str; 2]; 3]; 8] = [
         ["beside-exec", "0"],
         ["beside-exec", "1000"],
         ["beside-exec", "2000"],
+    ],
+    [
+        ["refused-exit", "0"],
+        ["refused-exit", "1000"],
+        ["refused-exit", "2000"],
     ],
     [
         ["waits-exit", "0"],
