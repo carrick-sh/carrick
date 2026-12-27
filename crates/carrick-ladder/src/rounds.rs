@@ -4,6 +4,7 @@
 //! The clock decides where, and on a busy host those 3 ms go on while the host runs somebody else. So a cut may cost a switch more, or save
 //! a call. Without any the numbers are exact. With some, each may change a number by as much as its test says and gives a reason for, and
 //! nothing else may.
+use crate::old_entries;
 use carrick_wire::{Count, wrong};
 
 /// What one machine has done, over its whole life.
@@ -53,6 +54,19 @@ pub fn as_if_the_parent_was_first(
         first[Count::Flush as usize] += child
     }
     (first, child)
+}
+/// Whether a CPU may refuse one write twice after a page has got its right back: [`old_entries::so_many`]. Only a real x86-64 one does, and
+/// this is about programs that run there.
+pub const REFUSES_TWICE: bool = cfg!(target_arch = "x86_64");
+/// The counts as they are if no CPU has met an old entry twice. For programs whose memory no other thread has.
+#[track_caller]
+pub fn without_old_entries(counts: &[u64; Count::ALL]) -> [u64; Count::ALL] {
+    let count = |what: Count| counts[what as usize];
+    let old = old_entries::so_many(count, REFUSES_TWICE);
+    let mut without = *counts;
+    without[Count::Fault as usize] -= old;
+    without[Count::StaleRefusal as usize] = 0;
+    without
 }
 /// So much at most does a single cut change a number.
 ///

@@ -2788,6 +2788,10 @@ impl<S: Sys> Space<S> {
         };
         let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
+        let was_right = has.was_right && done.is_ok() && !wrong!(AStaleRefusalIsNew);
+        if was_right || wrong!(EachRefusalIsStale) {
+            S::count(Count::StaleRefusal)
+        }
         has.give_back(at);
         if let Some(from) = from {
             S::memory().wanted_soon(at, from.start())
@@ -3113,6 +3117,7 @@ impl<S: Sys> Space<S> {
             if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
                 return Err(Shared::AChangeIsOver);
             }
+            has.was_right = true;
             return Ok(layout.front.frame(page));
         }
         if layout.is_forking {
@@ -3340,6 +3345,7 @@ impl<S: Sys> Space<S> {
             if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
                 return Err(NotYet::AChangeIsOver);
             }
+            has.was_right = true;
             return Ok(layout.front.frame(page));
         }
         if layout.is_forking && !wrong!(ATouchGoesOnBesideAFork) {
@@ -3584,6 +3590,12 @@ impl<S: Sys> Space<S> {
             && let Some(rights) = to
             && !wrong!(ANewRightFlushes)
         {
+            #[cfg(carrick_planted)]
+            if wrong!(ANewRightTakesTwoFaults)
+                && EVERY_OTHER_TIME.fetch_not(atomic::Ordering::Relaxed)
+            {
+                return;
+            }
             let turn = layout.front.turn(one_page(va));
             if layout.tables.adds_write(self.root(), turn, rights).is_ok() {
                 return;
@@ -3615,6 +3627,10 @@ impl<S: Sys> Space<S> {
         layout.tables.publish()
     }
 }
+
+/// For `ANewRightTakesTwoFaults`.
+#[cfg(carrick_planted)]
+static EVERY_OTHER_TIME: atomic::AtomicBool = atomic::AtomicBool::new(true);
 
 /// A step of a move needs a list, for a block that isn't there yet or that another space has too.
 struct LacksBlock {
@@ -3723,6 +3739,8 @@ struct Supplies<S: Sys> {
     tables: Spare<S>,
     /// The page of an image, or of the kernel, that the touch has found below the space's own.
     from: Option<Frame>,
+    /// The entry allowed the access already, so there was nothing to repair.
+    was_right: bool,
     /// Whether this touch has already waited for its object's page (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
@@ -3746,6 +3764,7 @@ impl<S: Sys> Supplies<S> {
             their_block: None,
             tables: Spare::none(),
             from: None,
+            was_right: false,
             #[cfg(carrick_planted)]
             object_page: false,
             #[cfg(carrick_planted)]

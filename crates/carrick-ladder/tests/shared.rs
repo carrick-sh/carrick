@@ -38,6 +38,10 @@ fn a_writer_beside_forks_flushes_for_copies_only() {
     passes("a_writer_beside_forks_flushes_for_copies_only", 500);
 }
 #[test]
+fn an_old_entry_comes_back() {
+    passes("an_old_entry_comes_back", 1_000);
+}
+#[test]
 fn a_fault_ends_on_another_cpu() {
     passes("a_fault_ends_on_another_cpu", 2_000);
 }
