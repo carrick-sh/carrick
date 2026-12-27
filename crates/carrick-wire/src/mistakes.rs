@@ -39,6 +39,9 @@ crate::mistakes! {
 
     /// A thread ends its process for want of memory in the middle of a call. The call has no answer, and that is noted as another end.
     OneEndIsNotedTwice => ["carrick-ladder a_clone_may_end_its_caller" says "nobody has said that this may come of it"];
+    /// A test wants no time slice to end, and they do. Then a program with one CPU runs another way each time, and a kill may miss its
+    /// place by chance.
+    ATestCantStopSlices => ["carrick-ladder no_slice_ends_if_a_test_says_so" says "a test has stopped the slices"];
     /// "At every place" is the same word as "there, and its thread is late". So it happens nowhere.
     OftenIsLate => ["carrick-ladder every_wait_may_take_a_while" says "nobody has queued for what was there"];
     /// A kernel says more than there is room for, and its record says that all of it is there.
