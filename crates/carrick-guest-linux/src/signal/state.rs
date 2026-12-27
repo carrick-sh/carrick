@@ -250,6 +250,10 @@ impl<'a, S: Sys> ForThread<'a, S> {
     pub(crate) fn leave_only_fatal<H: Level>(self, at: &mut At<'_, H>, thread: &Thread<S>) {
         self.process.leave_only_fatal(at, self.tid, thread)
     }
+    #[cfg(carrick_planted)]
+    pub(crate) fn repost_if_any(self, at: &mut At<'_, Top>, thread: &Thread<S>) {
+        self.process.repost_if_any(at, self.tid, thread)
+    }
     pub(crate) fn apply_handler_mask(
         self,
         at: &mut At<'_, Top>,
@@ -1585,6 +1589,17 @@ impl<S: Sys> OfProcess<S> {
             one.can_take = CanTake::Any;
             if one.taken.is_some() || one.has_any(for_process) {
                 thread.post(at, SIGNAL);
+            }
+        })
+    }
+    /// `tid` has taken its alert, and doesn't look for its signal yet. So `SIGNAL` is posted again if there is still one that it may take,
+    /// its own or the process's. Only a planted mistake needs that.
+    #[cfg(carrick_planted)]
+    pub(crate) fn repost_if_any(&self, at: &mut At<'_, Top>, tid: Tid, thread: &Thread<S>) {
+        self.all.with(at, |all, at| {
+            let one = all.one(tid);
+            if one.taken.is_some() || one.has_any(all.for_process) {
+                thread.post(at, SIGNAL)
             }
         })
     }

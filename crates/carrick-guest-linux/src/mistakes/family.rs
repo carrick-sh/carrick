@@ -369,7 +369,11 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_threads_number_names_its_process"
             says "nobody has come to place",
         "carrick-ladder threads::a_signal_to_a_second_thread_ends_its_process"
-            says "kill to a second thread ends its process"];
+            says "kill to a second thread ends its process",
+        "carrick-ladder tgkills::a_signal_right_after_clone"
+            says "a handler runs for a thread that is there",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread"
+            says "a handler runs for a thread that is there"];
     /// A thread has gone, and its number still stands for its process.
     AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
         says "a number is still taken, and the whole family has gone"];

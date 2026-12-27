@@ -1,0 +1,38 @@
+{
+  "program": "rights_beside",
+  "arch": "x86_64",
+  "program_sha256": "96de78ac9fe252bb284458d06be511b006f0f3726cc8f0c6b3cecb7daef8da3a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 324,
+  "stdout_sha256": "5a9258ed02d4094a4f7fca988c86f8d0134a8b9e6a6b29c3e331e0cc8dd8c2ac",
+  "stdout": "nobody may touch the pages any more\n  so often SIGSEGV had another reason 0\n  so often it named another place 0\nnobody may write to them any more\n  so often SIGSEGV had another reason 0\n  so often it named another place 0\nnothing is there any more\n  so often SIGSEGV had another reason 0\n  so often it named another place 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bb0ace3b517c83779ffe22dbe48bc925505878219e01d52893a1d299fad84dd1",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      13,
+      24,
+      56,
+      202,
+      203,
+      204,
+      228,
+      309
+    ],
+    "unnoticed": []
+  }
+}

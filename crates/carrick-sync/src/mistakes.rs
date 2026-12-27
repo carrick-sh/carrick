@@ -21,8 +21,9 @@ carrick_wire::mistakes! {
         "carrick-ladder every_wait_may_take_a_while"
             says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
-    TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"
-        says "I3: the result doesn't match the winner"];
+    TimeoutAlwaysWins => [
+        "carrick-sync model::threads::many::timeout" says "I3: the result doesn't match the winner",
+        "carrick-kernel model::futexes::one::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
     RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
         says "I9: a waiter that had timed out was moved"];
     /// The look at the alerts and the arming are two steps.
@@ -139,8 +140,11 @@ carrick_wire::mistakes! {
     PromptTakesKill => ["carrick-sync model::threads::many::prompt"
         says "I8: a prompt wait ended without its result"];
     /// After a requeue, unlinked under the old gate's lock.
-    StaleHome => ["carrick-sync model::threads::many::requeue_deadline"
-        says "Causality violation: Concurrent write accesses"];
+    StaleHome => [
+        "carrick-sync model::threads::many::requeue_deadline"
+            says "Causality violation: Concurrent write accesses",
+        "carrick-kernel model::futexes::many::a_time_ends_beside_a_move"
+            says "I6: a waiter left a queue that it wasn't in"];
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
