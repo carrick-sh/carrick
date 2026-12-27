@@ -1,0 +1,41 @@
+{
+  "program": "parent_leaves",
+  "arch": "aarch64",
+  "program_sha256": "ca96403ce5ab7202f577536ee266fc3ee8639179e5686f55bbf4a8e7fd429000",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 704,
+  "stdout_sha256": "78a9e6a502e6b11c3db7ddd1c2700fdf19ea04b0d16acffc502b57b7e3cc85c8",
+  "stdout": "three threads have children, which want a signal when their parent dies\n  the second thread leaves\n    the second thread's child has had 1\n    another one of it, which asked for it later, 0\n    the first thread's own 0\n    the third thread's own 0\n  the first one leaves, which has had the second one's since then\n    the second thread's child has had 2\n    another one of it, which asked for it later, 1\n    the first thread's own 1\n    the third thread's own 0\n  the third one is the last, and ends the process\n    the second thread's child has had 3\n    another one of it, which asked for it later, 2\n    the first thread's own 2\n    the third thread's own 1\n  all of them end\n    0\n    0\n    0\n    0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "54cbd7a3eb3c5db0084df21079b35cb3f53867177a7dc938f77d7b3878711297",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      113,
+      124,
+      131,
+      134,
+      167,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
