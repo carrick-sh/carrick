@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "futex",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case::plain("futex"))
         },
         Facts {
@@ -60,7 +60,10 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            may_never_end: Some(
+                "the parent waits for a child that stumbled before reaching the futex",
+            ),
             ..Facts::of(Case {
                 name: "futex-processes",
                 args: &["processes"],
@@ -84,7 +87,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "futex-threads",
                 args: &["threads"],

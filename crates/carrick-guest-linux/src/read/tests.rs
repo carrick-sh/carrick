@@ -12,12 +12,13 @@ use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
     hosted::{
-        File, ROOM, Slow, launch_in, launch_linux_in, linux_files, linux_path, only_one_is_at, stop,
+        DONE, File, ROOM, Slow, launch_in, launch_linux_in, linux_files, linux_path,
+        only_one_is_at, stop,
     },
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
 use carrick_linux_abi::{Errno, Features, Gid, Iovec, LINUX, Mode, Uid, Word, x86_64::*};
-use carrick_wire::{Count, Cursor, News, WallTime, bytes_of};
+use carrick_wire::{Count, Cursor, News, Request, WallTime, bytes_of};
 use core::{iter, mem};
 use std::vec::Vec;
 
@@ -587,8 +588,11 @@ fn two_containers_touch_one_image_page_together() {
         "read::tests::two_containers_touch_one_image_page_together",
         || {
             let mut texts = Texts::default();
+            // Both sleep here until both are loaded.
+            let waits = call(SYS_READ, [0, DATA + 2048, 1]);
             let path = texts.at("/numbers");
             let first_steps = [
+                waits,
                 call(SYS_OPEN, [path, 0]),
                 maps(
                     FREE,
@@ -604,6 +608,7 @@ fn two_containers_touch_one_image_page_together() {
                 call(SYS_WRITE, [1, FREE, 16]),
             ];
             let second_steps = [
+                waits,
                 call(SYS_OPEN, [path, 0]),
                 maps(
                     FREE,
@@ -643,15 +648,13 @@ fn two_containers_touch_one_image_page_together() {
             let image = Image::of(packer).expect("room for image");
             let mut host = boot_on(2);
             let there = host.map_image(image.file());
-            host.hold(FREE.into());
-            host.hold(AFTER_READ.into());
             let mut slow = Slow::new(ROOM);
             launch_in(
                 &mut host,
                 LINUX,
                 Some(&there),
                 1,
-                [0, 1, 0],
+                [3, 1, 0],
                 &linux_path(c"/first").payload,
             );
             launch_in(
@@ -659,9 +662,18 @@ fn two_containers_touch_one_image_page_together() {
                 LINUX,
                 Some(&there),
                 2,
-                [0, 2, 0],
+                [4, 2, 0],
                 &linux_path(c"/second").payload,
             );
+            let both = slow.keep(&mut host, |_, asked| matches!(asked, Request::Recv { .. }));
+            assert_eq!(both.len(), 2, "both wait for their input");
+            host.hold(FREE.into());
+            host.hold(AFTER_READ.into());
+            // A CPU that is held doesn't hear what the host says. So both answers are there before any CPU goes on.
+            let late: Vec<_> = (both.into_iter())
+                .filter_map(|asked| host.answer_ahead(asked, DONE))
+                .collect();
+            late.into_iter().for_each(|late| host.interrupts(late));
             slow.serve(&mut host, |_, _| ());
             both_are_at(&host, [FREE, FREE]);
             let copied_before = host.counts()[Count::PageCopied as usize];
@@ -686,6 +698,7 @@ fn two_containers_touch_one_image_page_together() {
                 "only the first container's private write copies the page"
             );
             let mut outs: Vec<Vec<u64>> = slow.closed.iter().map(|bytes| words(bytes)).collect();
+            outs.retain(|out| !out.is_empty()); // their inputs
             outs.sort();
             assert_eq!(
                 outs,

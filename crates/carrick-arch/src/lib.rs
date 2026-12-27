@@ -295,7 +295,7 @@ impl CpuHead {
 }
 
 /// A 4 KiB frame of guest memory, by number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Frame(pub u64);
 impl Frame {
     pub const fn start(self) -> Gpa {
@@ -304,7 +304,7 @@ impl Frame {
 }
 
 /// An address in the user half. It says nothing about whether anything is there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserVa(u64);
 impl UserVa {
     /// The user half is the same size on both CPUs: 47 bits, less one guard page at the top so

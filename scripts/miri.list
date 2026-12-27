@@ -57,6 +57,7 @@ carrick-ladder fake_memory a_stack_in_use_is_measured_too
 carrick-ladder fake_memory rows::parent_and_child_write_at_once
 carrick-ladder fake_memory rows::two_cpus_break_one_page
 carrick-ladder fake_memory rows::two_forks_of_one_space
+carrick-ladder fake_memory an_entry_is_seen_before_its_place
 [memory-1] -Zmiri-ignore-leaks
 carrick-ladder fake_memory rows::a_writer_of_shared_memory_goes_on
 carrick-ladder fake_memory rows::two_bring_one_page_at_once

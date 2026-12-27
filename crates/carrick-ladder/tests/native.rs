@@ -710,8 +710,12 @@ fn each_measured_program_does_its_share() {
             let output = output.expect("Linux runs it");
             let said = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{name}: {} {said}", output.status);
-            let touches = timed.touches.expect("all of them touch pages");
-            assert_eq!(said, touches.says(once), "not what {name} asks for");
+            let want = match (timed.touches, timed.pairs) {
+                (Some(touches), None) => touches.says(once),
+                (None, Some(pairs)) => programs::pairs_says(once, pairs),
+                _ => panic!("{name} is neither touches nor pairs"),
+            };
+            assert_eq!(said, want, "not what {name} asks for");
         }
     }
 }
@@ -730,6 +734,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         memory: None,
         takes: 0,
         touches: None,
+        pairs: None,
         starts: Starts(1),
     }
     .words();

@@ -370,17 +370,29 @@ fn each_measured_program_runs() {
     alone(move || {
         let mut ran = 0;
         for timed in programs::MEASURED {
-            let touches = timed.touches.expect("all of them touch pages");
-            if threads_wait && !touches.needs_no_thread() {
-                continue;
-            }
             let once = programs::Rounds(1);
-            // An eighth of its pages, because our own arm64 CPU has to get through them too.
-            let touches = programs::Touches { mib: 32, ..touches };
-            let few = programs::Timed {
-                rounds: Some(once),
-                touches: Some(touches),
-                ..*timed
+            let (few, want) = match (timed.touches, timed.pairs) {
+                (Some(touches), None) => {
+                    if threads_wait && !touches.needs_no_thread() {
+                        continue;
+                    }
+                    // An eighth of its pages, because our own arm64 CPU has to get through them too.
+                    let touches = programs::Touches { mib: 32, ..touches };
+                    let few = programs::Timed {
+                        rounds: Some(once),
+                        touches: Some(touches),
+                        ..*timed
+                    };
+                    (few, touches.says(once))
+                }
+                (None, Some(pairs)) => {
+                    let few = programs::Timed {
+                        rounds: Some(once),
+                        ..*timed
+                    };
+                    (few, programs::pairs_says(once, pairs))
+                }
+                _ => panic!("{} is neither touches nor pairs", timed.name),
             };
             let machine = machine(4, MEMORY);
             let running = machine.run(launch_timed(&few).expect("its image"));
@@ -389,12 +401,12 @@ fn each_measured_program_runs() {
             let end = status(output.end);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
             assert_eq!(end, RecordStatus::Exited(0), "{}: {says}", few.name);
-            assert_eq!(says, touches.says(once), "{}", few.name);
+            assert_eq!(says, want, "{}", few.name);
             stop(machine);
             ran += 1
         }
         let want = if threads_wait {
-            8
+            10
         } else {
             programs::MEASURED.len()
         };

@@ -17,7 +17,7 @@ use core::{
     mem::{self, ManuallyDrop},
     sync::atomic::{
         AtomicU64,
-        Ordering::{Relaxed, Release},
+        Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -189,7 +189,14 @@ impl<S: Sys> Tables<S> {
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
         let table = self.last_table(va, None)?;
-        let entry = entry_in::<S>(table, va, Above::PAGES).load(Relaxed);
+        let order = if wrong!(ALookLoadsEntryRelaxed) {
+            Relaxed
+        } else {
+            // Pairs with the `Release` store in `Tables::fill_one_shared` (and `Tables::fill`), so a CPU that
+            // sees a new entry under `LayoutLock::read` also sees the slot claim and zeroed frame written before it.
+            Acquire
+        };
+        let entry = entry_in::<S>(table, va, Above::PAGES).load(order);
         Ok(match Pte::<S>::decode(entry) {
             Entry::Page(_, rights) => Some(rights),
             Entry::Absent | Entry::Table(_) => None,
@@ -242,6 +249,29 @@ impl<S: Sys> Tables<S> {
             entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release)
         }
         self.unpublished = true
+    }
+    /// Absent to present for one newly-claimed page under `LayoutLock::read`, into a leaf table that is already present.
+    /// Publishes immediately on this CPU so no unpublished entry can outlive the shared hold.
+    pub(crate) fn fill_one_shared(&self, page: UserVa, frame: Frame, rights: Rights) {
+        let table = must(
+            self.table_at(page, Above::PAGES),
+            "PAGE: shared touch requires an existing leaf table",
+        );
+        let entry = entry_in::<S>(table, page, Above::PAGES);
+        S::step();
+        check(
+            Pte::<S>::decode(entry.load(Relaxed)) == Entry::Absent,
+            "PAGE: an entry goes from one page to another",
+        );
+        entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
+        if ![
+            wrong!(ASharedTouchForgetsPublish),
+            wrong!(EntriesNotPublished),
+        ]
+        .contains(&true)
+        {
+            S::A::publish_entries();
+        }
     }
     /// Whoever has the list lets go of it, and then somebody may use what was filled. A test build looks.
     pub(crate) fn are_published(&self) {

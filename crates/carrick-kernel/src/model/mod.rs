@@ -17,6 +17,7 @@
 //! | 16, `exec` beside a kill | `execs.rs` |
 //! | an exit beside its parent's sleep, if that one has a handler for SIGCHLD (#4825) | `sleeps.rs` |
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
+//! | a sleep at a number in memory, beside a store and a wake, a time and a kill, or a move to another number (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -76,6 +77,7 @@ mod execs;
 mod exits;
 mod family;
 mod forks;
+mod futexes;
 mod heap;
 mod launches;
 mod lends;
@@ -85,12 +87,7 @@ mod linux_family;
 mod machine;
 mod memory;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
-#[expect(
-    dead_code,
-    unused_macros,
-    unused_imports,
-    reason = "`carrick-sync`'s own scenarios use more of it"
-)]
+#[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]

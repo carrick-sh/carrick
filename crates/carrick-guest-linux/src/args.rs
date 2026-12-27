@@ -898,19 +898,6 @@ impl<T: Record> Argument<1> for PlaceInTheChild<T> {
     }
 }
 
-/// Where the number of a futex is: in the user half, and at a multiple of its size. Nobody has looked whether anything is there.
-#[derive(Clone, Copy)]
-pub(crate) struct FutexPlace(UserVa);
-impl FutexPlace {
-    pub(crate) fn address(self) -> UserVa {
-        self.0
-    }
-    pub(crate) fn place(self) -> Place<FutexNumber> {
-        let (at, what) = (Some(self.0), PhantomData);
-        Place { at, what }
-    }
-}
-
 /// What came with a call. Every call that has arguments gets them here, so whatever has to be asked of each call before
 /// anybody reads one is asked in the door's `Passed::to`.
 pub(crate) struct Passed([Arg; 6]);
@@ -994,12 +981,14 @@ impl Arg {
     }
     /// Where the number of futex(2) is. Not at a multiple of its size is EINVAL, and that comes before EFAULT, for one that isn't in the
     /// user half. Whether anything is there, nobody has asked then.
-    pub(crate) fn futex_number(self) -> Result<FutexPlace, Errno> {
+    pub(crate) fn futex_number(self) -> Result<UserVa, Errno> {
         const LEN: u64 = size_of::<FutexNumber>() as u64;
         if !self.0.is_multiple_of(LEN) && !wrong!(AFutexIsAnywhere) {
             return Err(Errno::EINVAL);
         }
-        self.address().map(FutexPlace).ok_or(Errno::EFAULT)
+        let raw = self.0;
+        self.range(LEN)?;
+        UserVa::new(raw).ok_or(Errno::EFAULT)
     }
     /// The same if null is how a program leaves the record out.
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {
