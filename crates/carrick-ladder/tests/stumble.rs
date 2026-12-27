@@ -978,7 +978,7 @@ enum KillAt {
 /// The kills of one program, each at a place of its own.
 struct Kills {
     cpus: u32,
-    /// The run that named the places.
+    /// How the two runs went that named the places: [`Order::Always`] if at least one did.
     named_in: Order,
     /// Bare: `tried` and the next two are counts of runs.
     tried: u32,
@@ -1780,6 +1780,9 @@ fn a_kill_ends_an_exec_at_each_wait() {
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
 /// checking that each kill ends the container, leaves nothing behind, stays under `DEEP`, and
 /// lets the next program run cleanly.
+///
+/// Two runs name the places, and one that only one of them has isn't tried. If a slice ends at a rare moment in such a run, many of its
+/// places are in no other run: once it was 44 of 136.
 fn kill_at_each_wait(programs: &[Program]) {
     let only = env::var("CARRICK_ONLY").ok();
     let wrong = side_by_side(programs, |_, program| {
@@ -1788,17 +1791,30 @@ fn kill_at_each_wait(programs: &[Program]) {
         }
         let cpus = if ON_TWO.contains(&program.name) { 2 } else { 1 };
         let mut test = Stumbles::new(cpus);
-        let before = test.turns_cut();
-        let its = match test.looks_at(program, Stumble::WaitOnce, 0) {
-            Ok(its) => its,
-            Err(why) => return vec![format!("{}: nothing happens to it: {why}", program.name)],
+        let looks = [(); 2].map(|()| {
+            let before = test.turns_cut();
+            let its = test.looks_at(program, Stumble::WaitOnce, 0)?;
+            Ok((its, Order::of(test.turns_cut() - before)))
+        });
+        let [(its, order), (again, order_again)] = match looks {
+            [Ok(one), Ok(other)] => [one, other],
+            [Err(why), _] | [_, Err(why)] => {
+                let why: String = why;
+                return vec![format!("{}: nothing happens to it: {why}", program.name)];
+            }
         };
+        let is_in_both = |place: &Place| again.kinds.iter().any(|turns| turns.first == *place);
         let places: Vec<_> = its
             .kinds
             .iter()
             .map(|turns| turns.first)
-            .filter(|place| !place.is_of_a_launch())
+            .filter(|place| !place.is_of_a_launch() && is_in_both(place))
             .collect();
+        // Whatever is in both comes in the usual order too, if one of them went that way.
+        let named_in = match [order, order_again].contains(&Order::Always) {
+            true => Order::Always,
+            false => Order::Cut,
+        };
         if places.is_empty() {
             return vec![format!("{}: has no non-launch wait places", program.name)];
         }
@@ -1820,7 +1836,7 @@ fn kill_at_each_wait(programs: &[Program]) {
         {
             return vec!["one_position has no object-page waits".into()];
         }
-        let mut kills = Kills::new(cpus, Order::of(test.turns_cut() - before));
+        let mut kills = Kills::new(cpus, named_in);
         for &place in &places {
             match test.kills_at(program, place) {
                 Ok(came) => kills.has_tried(came),
