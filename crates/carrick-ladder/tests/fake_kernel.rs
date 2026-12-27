@@ -208,7 +208,7 @@ impl ThreadRole<Machine> for Role {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts one")
     }
-    fn comes_back(&self, cx: &mut Cx<'_, Machine>) -> bool {
+    fn comes_back(&self, cx: &mut Cx<'_, Machine>, _: LeftAt) -> bool {
         (test().comes_back)(cx)
     }
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}

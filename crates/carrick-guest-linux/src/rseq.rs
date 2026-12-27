@@ -11,7 +11,7 @@ use crate::{
     signal,
 };
 use carrick_arch::{Arch, UserRegs, UserVa};
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, LeftAt};
 use carrick_linux_abi::{
     CpuNumber, Errno, RegVal, RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence,
     RseqSignature, Signal, Status, Word,
@@ -78,6 +78,11 @@ impl<S: Sys> OfThread<S> {
             len: self.len.load(Relaxed),
             signature: self.signature.load(Relaxed),
         })
+    }
+    /// Whether the record says another CPU than this one, or none yet.
+    fn is_elsewhere(&self, here: CpuNumber) -> bool {
+        let said = self.cpu.load(Relaxed);
+        said != u64::from(here.0) && (said == NONE || !wrong!(AStaleCpu))
     }
     fn registers(&self, what: Registered, cpu: CpuNumber) {
         self.len.store(what.len, Relaxed);
@@ -156,15 +161,21 @@ fn says<S: Sys>(cx: &mut Cx<'_, S>, its: &Registered, cpu: CpuNumber) -> Result<
 
 /// The thread has got a CPU since its program last ran. This may sleep for a page, and the thread may be on yet another CPU then. The
 /// kernel calls this again in that case. The answer is whether there was anything to do.
+///
+/// A program that has made a call isn't in the middle of a sequence, so nobody reads its record then.
 #[inline]
-pub(crate) fn comes_back<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool
+pub(crate) fn comes_back<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, left_at: LeftAt) -> bool
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let Some(its) = me.rseq.registered() else {
         return false;
     };
-    let done = looks(cx, me, &its);
+    let is_elsewhere = me.rseq.is_elsewhere(CpuNumber(cx.cpu().0));
+    if left_at == LeftAt::ACall && !is_elsewhere {
+        return false;
+    }
+    let done = looks(cx, me, &its, left_at);
     goes_on(cx, me, done);
     true
 }
@@ -180,14 +191,20 @@ where
     let done = leaves_its_sequence(cx, &its);
     goes_on(cx, me, done)
 }
-fn looks<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, its: &Registered) -> Result<(), NotCopied>
+fn looks<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    its: &Registered,
+    left_at: LeftAt,
+) -> Result<(), NotCopied>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    leaves_its_sequence(cx, its)?;
+    if left_at == LeftAt::AnyPlace {
+        leaves_its_sequence(cx, its)?
+    }
     let cpu = CpuNumber(cx.cpu().0);
-    let said = me.rseq.cpu.load(Relaxed);
-    if said == u64::from(cpu.0) || said != NONE && wrong!(AStaleCpu) {
+    if !me.rseq.is_elsewhere(cpu) {
         return Ok(());
     }
     says(cx, its, cpu)?;

@@ -1,7 +1,7 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
-use carrick_arch::{Access, UserFault, UserVa};
+use carrick_arch::{Access, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must};
@@ -31,7 +31,7 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     ///
     /// Never for a page fault or a call that has kept its CPU. The answer is whether it has done anything at all: only then may it have
     /// slept, and the kernel looks at everything again.
-    fn comes_back(&self, _: &mut Cx<'_, S>) -> bool {
+    fn comes_back(&self, _: &mut Cx<'_, S>, _: LeftAt) -> bool {
         false
     }
     fn ending(&self, cx: &mut Exiting<'_, S>);
@@ -138,6 +138,23 @@ pub struct Launch<S: Sys> {
 pub struct Roles<S: Sys> {
     pub process: Ref<dyn ProcessRole<S>>,
     pub thread: Ref<dyn ThreadRole<S>>,
+}
+
+/// Where a program was when it last stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftAt {
+    /// It asked for something, or it hasn't run yet.
+    ACall,
+    /// Anywhere. It can't know that it stopped.
+    AnyPlace,
+}
+impl LeftAt {
+    pub(crate) fn of(trap: &Trap) -> LeftAt {
+        match trap {
+            Trap::Syscall { .. } => LeftAt::ACall,
+            Trap::PageFault { .. } | Trap::Fault(_) | Trap::Pending => LeftAt::AnyPlace,
+        }
+    }
 }
 
 /// A fault that the core couldn't resolve.

@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Process, ThisCpu, ThreadRole,
+    Trouble, drain_here,
     process::{Borrowed, Goes, Lent},
     trace::{count, trace},
 };
@@ -461,7 +461,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
-        while self.may_go_on() {
+        let mut left_at = LeftAt::ACall;
+        while self.may_go_on(left_at) {
             check(
                 self.space.is_active(),
                 "a CPU runs a program, and has another space than the program's",
@@ -474,12 +475,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
     /// the thread something after that look ends the program's turn before it begins.
-    fn may_go_on(&mut self) -> bool {
+    fn may_go_on(&mut self, left_at: LeftAt) -> bool {
         loop {
             let early = wrong!(LooksBeforeItDrains).then(|| self.me.word().alive());
             // A call or a fault may have let an object go, and that one may end this very program. If it has set a
@@ -517,7 +519,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                 return true;
             }
             got_a_cpu.store(0, Relaxed);
-            let may_have_slept = self.program.role.comes_back(self);
+            let may_have_slept = self.program.role.comes_back(self, left_at);
             if !may_have_slept || wrong!(ComesBackOnlyOnce) {
                 return true;
             }
