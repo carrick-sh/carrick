@@ -596,4 +596,10 @@ carrick_wire::mistakes! {
     /// The known Linux 6.12 poll-after-failed-write rule excuses any poll revents mismatch.
     KnownRuleExcusesAnyPollDiff => ["carrick-ladder known_rule_poll_after_failed_write_counts_and_is_strict"
         says "known rule must not excuse other poll bits"];
+    /// The 1-in-100 discarded-sequence limit is ignored.
+    DiscardLimitIgnored => ["carrick-ladder discard_rate_limit_enforces_one_in_hundred"
+        says "over 1 in 100 discarded must fail"];
+    /// Two players that both exit early with a non-zero error code count as agreement.
+    InvalidOutcomeCountsAsEqual => ["carrick-ladder invalid_outcomes_never_count_as_agreement"
+        says "both exited 12 must not count as agreement"];
 }

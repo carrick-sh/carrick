@@ -83,8 +83,6 @@ impl<S: Sys> Pipes<S> {
             turn: Mutex::new(ring),
             readers: Side::new(There::Nothing),
             writers: Side::new(There::Something),
-            #[cfg(carrick_planted)]
-            failed_write: core::sync::atomic::AtomicBool::new(false),
         };
         let pipe = Ref::new(at, &self.all, pipe)?;
         Ok((Reading(pipe.clone()), Writing(pipe)))
@@ -97,8 +95,6 @@ struct Pipe<S: Sys> {
     turn: Mutex<Ring<S>, SizeL, S>,
     readers: Side<S>,
     writers: Side<S>,
-    #[cfg(carrick_planted)]
-    failed_write: core::sync::atomic::AtomicBool,
 }
 impl<S: Sys> Pooled for Pipe<S> {
     /// Its pages go with it.
@@ -123,6 +119,9 @@ struct Seen {
     there: There,
     /// The other side's last end is closed.
     others_gone: bool,
+    /// Planted mistake `PollBlindAfterFailedWrite`: a write to this pipe failed.
+    #[cfg(carrick_planted)]
+    failed_write: bool,
 }
 /// Until when somebody sleeps.
 #[derive(Clone, Copy, Debug)]
@@ -156,9 +155,13 @@ struct Polled {
 }
 impl Seen {
     fn polled(self, Polled { there, gone }: Polled) -> PollEvents {
+        #[cfg(carrick_planted)]
+        let blind = wrong!(PollBlindAfterFailedWrite) && self.failed_write;
+        #[cfg(not(carrick_planted))]
+        let blind = false;
         let found = match self.there {
-            There::Something => there,
-            There::Nothing => PollEvents::NONE,
+            There::Something if !blind => there,
+            There::Something | There::Nothing => PollEvents::NONE,
         };
         if self.others_gone {
             if wrong!(PollHidesBytesAfterHangUp) {
@@ -176,7 +179,12 @@ impl<S: Sys> Side<S> {
         let others_gone = false;
         Side {
             line: Mutex::new(()),
-            seen: Gate::new(Seen { there, others_gone }),
+            seen: Gate::new(Seen {
+                there,
+                others_gone,
+                #[cfg(carrick_planted)]
+                failed_write: false,
+            }),
         }
     }
     fn others_gone<H: Level>(&self, at: &mut At<'_, H>) -> bool {
@@ -590,21 +598,7 @@ impl<S: Sys> Reading<S> {
     };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        let found = self.0.readers.look(at, Self::POLLED);
-        #[cfg(carrick_planted)]
-        if wrong!(PollBlindAfterFailedWrite)
-            && self
-                .0
-                .failed_write
-                .load(core::sync::atomic::Ordering::Relaxed)
-        {
-            return if found.has(PollEvent::HUP) {
-                PollEvents::NONE.with(PollEvent::HUP)
-            } else {
-                PollEvents::NONE
-            };
-        }
-        found
+        self.0.readers.look(at, Self::POLLED)
     }
     /// Sleeps until poll(2) finds something of `wanted` or the end, and says all that it finds then.
     pub(crate) fn polls(
@@ -669,11 +663,10 @@ impl<S: Sys> Writing<S> {
             let before = *done;
             let wrote = ring.write(at, me, from, done);
             #[cfg(carrick_planted)]
-            if wrong!(PollBlindAfterFailedWrite)
-                && matches!(wrote, Err(PipeEnd::Refused(Errno::EFAULT)))
-            {
-                pipe.failed_write
-                    .store(true, core::sync::atomic::Ordering::Relaxed);
+            if wrong!(PollBlindAfterFailedWrite) && wrote.is_err() {
+                pipe.readers
+                    .seen
+                    .with(at, |seen, _| seen.failed_write = true);
             }
             wrote?;
             if from.left() == 0 {

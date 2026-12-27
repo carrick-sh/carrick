@@ -214,7 +214,7 @@ fn main() -> std::process::ExitCode {
         started.elapsed(),
         distinct.len()
     );
-    let too_many_discarded = total > 0 && linux_nondet * 100 > total;
+    let too_many_discarded = carrick_ladder::random::exceeds_discard_limit(linux_nondet, total);
     if too_many_discarded {
         eprintln!("ERROR: discarded {linux_nondet}/{total} (> 1%) — generator defect");
     }

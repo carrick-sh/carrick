@@ -156,7 +156,14 @@ extern "C" fn main() -> ! {
     // Two pages: first readable/writable, second PROT_NONE, so `half_end - 4` has 4 valid bytes before a hole.
     let area = call(
         MMAP,
-        [0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        [
+            0,
+            8192,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX,
+            0,
+        ],
     );
     if area < 0 {
         exit(2);
@@ -176,16 +183,25 @@ extern "C" fn main() -> ! {
         revents: 0,
     };
     let ts = Timespec { sec: 0, nsec: 0 };
-    let pr = call(PPOLL, [(&raw mut pfd) as u64, 1, (&raw const ts) as u64, 0, 8]);
+    let pr = call(
+        PPOLL,
+        [(&raw mut pfd) as u64, 1, (&raw const ts) as u64, 0, 8],
+    );
     label(b"empty.ppoll.ret", pr);
     label(b"empty.ppoll.revents", pfd.revents as i64);
-    label(b"empty.setpipe4k", call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]));
+    label(
+        b"empty.setpipe4k",
+        call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]),
+    );
     let _ = call(CLOSE, [r as u64]);
     let _ = call(CLOSE, [w as u64]);
 
     // 2. Empty 1-page pipe: EFAULT write, then valid write(4097).
     let [r, w] = make_pipe();
-    label(b"onepage.setpipe4k", call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]));
+    label(
+        b"onepage.setpipe4k",
+        call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]),
+    );
     label(b"onepage.efault", call(WRITE, [w as u64, NOWHERE, 8192]));
     label(
         b"onepage.write4097",
@@ -208,7 +224,10 @@ extern "C" fn main() -> ! {
         call(WRITE, [w as u64, good.as_ptr() as u64, 5]),
     );
     label(b"nonempty.efault", call(WRITE, [w as u64, NOWHERE, 8192]));
-    label(b"nonempty.setpipe4k", call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]));
+    label(
+        b"nonempty.setpipe4k",
+        call(FCNTL, [w as u64, F_SETPIPE_SZ, 4096]),
+    );
     let _ = call(CLOSE, [r as u64]);
     let _ = call(CLOSE, [w as u64]);
 

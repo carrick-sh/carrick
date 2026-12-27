@@ -41,8 +41,22 @@ pub const FIXED_NOFILE: u64 = 1024;
 /// (blocking `read`, `readv`, `ppoll`, or `write` on a full pipe).
 pub const HANG_SHARE_DENOM: u64 = 10;
 
-/// Fixed seed budget for proving that `random-calls` catches the planted descriptor/pipe mistakes.
-pub const PLANTED_BUDGET: u64 = 250;
+/// Fixed seed budget for proving that `random-calls` catches all planted descriptor/pipe mistakes
+/// (including the 4 reviewer mistakes) from fresh sequential seeds.
+pub const PLANTED_BUDGET: u64 = 700;
+
+/// Fixed seeds chosen so that `fixed_seeds_match_linux` catches all 14 planted descriptor/pipe
+/// mistakes (the 10 existing ones plus the 4 reviewer mistakes) and exercises all 4 deliberate
+/// hanging variants (`read`, `readv`, `ppoll`, full-pipe `write`).
+pub const FIXED_SEEDS: &[u64] = &[1, 2, 10, 13, 15, 17, 20, 30, 36, 40, 50, 112, 195, 432, 655];
+
+/// Returns true when more than 1 in 100 sequences were discarded because two Linux runs differed.
+pub fn exceeds_discard_limit(discarded: u64, total: u64) -> bool {
+    if wrong!(DiscardLimitIgnored) {
+        return false;
+    }
+    total > 0 && discarded * 100 > total
+}
 
 /// Planted descriptor and pipe mistakes in `carrick-guest-linux` that `random-calls` must catch
 /// within [`PLANTED_BUDGET`] seeds, with their own tests switched off.
@@ -1213,7 +1227,9 @@ pub fn validate_outcome(seq: &Sequence, outcome: &RunOutcome) -> Result<(), Stri
             }
             Ok(())
         }
-        other => Err(format!("unexpected player status {other:?}")),
+        other @ (OutcomeStatus::Exited(_) | OutcomeStatus::Signalled(_)) => {
+            Err(format!("unexpected player status {other:?}"))
+        }
     }
 }
 
@@ -1226,6 +1242,11 @@ struct TrackedPipe {
 /// Replays the executed prefix `0..up_to` from the sequence and its trace lines to track
 /// which open descriptors belong to which pipe, how many bytes are in each pipe, and
 /// whether an `-EFAULT` write occurred while that specific pipe was empty.
+fn le_i32(b: &[u8]) -> i32 {
+    (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16) | (u32::from(b[3]) << 24))
+        as i32
+}
+
 fn replay_pipe_state(
     seq: &Sequence,
     l_lines: &[&str],
@@ -1278,8 +1299,8 @@ fn replay_pipe_state(
                     && let Some(bytes) = parse_hex_bytes(hex)
                     && bytes.len() == 8
                 {
-                    let r_fd = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                    let w_fd = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                    let r_fd = le_i32(&bytes[0..4]);
+                    let w_fd = le_i32(&bytes[4..8]);
                     let pid = next_pipe_id;
                     next_pipe_id += 1;
                     pipes.insert(pid, TrackedPipe::default());
@@ -1426,7 +1447,7 @@ fn matches_poll_after_failed_write(
                 }
                 continue;
             }
-            let fd = i32::from_le_bytes([lb[base], lb[base + 1], lb[base + 2], lb[base + 3]]);
+            let fd = le_i32(&lb[base..base + 4]);
             let Some(&pid) = fd_to_pipe.get(&fd) else {
                 return false;
             };
@@ -1477,7 +1498,9 @@ pub fn classify_diff_for_linux(
             kind: MismatchKind::CarrickError,
         });
     };
-    if validate_outcome(seq, linux).is_err() || validate_outcome(seq, c).is_err() {
+    if !wrong!(InvalidOutcomeCountsAsEqual)
+        && (validate_outcome(seq, linux).is_err() || validate_outcome(seq, c).is_err())
+    {
         return Some(DiffKind {
             op: None,
             kind: MismatchKind::InvalidOutcome,
@@ -1600,7 +1623,8 @@ fn linux_pid_is_blocked_forever(pid: u32) -> bool {
         const SYS_PPOLL: i64 = 271;
         match nr {
             SYS_POLL | SYS_PPOLL => true,
-            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != 0 && arg0 != TRACE_FD,
+            // `stdin` is closed before the wait loop begins, so fd 0 can only be a pipe fd here.
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != TRACE_FD,
             _ => false,
         }
     }
@@ -1613,7 +1637,7 @@ fn linux_pid_is_blocked_forever(pid: u32) -> bool {
         const SYS_PPOLL: i64 = 73;
         match nr {
             SYS_PPOLL => true,
-            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != 0 && arg0 != TRACE_FD,
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != TRACE_FD,
             _ => false,
         }
     }
@@ -1646,6 +1670,18 @@ fn carrick_is_idle_forever(machine: &Machine) -> bool {
 #[cfg(target_os = "linux")]
 impl PlayRunner {
     pub fn new(kernel: Vec<u8>) -> Result<PlayRunner, String> {
+        let mut runner = Self::without_machine(kernel)?;
+        runner.ensure_machine()?;
+        Ok(runner)
+    }
+
+    pub fn with_machine(machine: Machine, kernel: Vec<u8>) -> Result<PlayRunner, String> {
+        let mut runner = Self::without_machine(kernel)?;
+        runner.machine = Some(machine);
+        Ok(runner)
+    }
+
+    fn without_machine(kernel: Vec<u8>) -> Result<PlayRunner, String> {
         let arch = TargetArch::host().ok_or_else(|| "unsupported host arch".to_owned())?;
         let spec = Spec {
             name: "play",
@@ -1656,15 +1692,13 @@ impl PlayRunner {
             .map_err(|e| format!("read committed play binary: {e}"))?;
 
         let image = image_of(vec![runs("play", elf_bytes)]);
-        let mut runner = PlayRunner {
+        Ok(PlayRunner {
             arch,
             image,
             native_path,
             machine: None,
             kernel,
-        };
-        runner.ensure_machine()?;
-        Ok(runner)
+        })
     }
 
     pub fn arch(&self) -> TargetArch {
