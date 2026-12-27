@@ -725,7 +725,7 @@ fn each_measured_program_does_its_share() {
 fn three_rounds(line: &'static str) -> (Option<i32>, String) {
     use carrick_ladder::{
         images::Official,
-        programs::{Rounds, Runs, Starts, Timed},
+        programs::{Finds, Rounds, Runs, Starts, Timed},
     };
     let words = Timed {
         name: "three-rounds",
@@ -736,6 +736,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         touches: None,
         pairs: None,
         starts: Starts(1),
+        finds: Finds::OnlyItsOwn,
     }
     .words();
     let (path, args) = words.split_first().expect("a program");
@@ -754,9 +755,11 @@ fn a_timed_line_that_fails_ends_the_shell() {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn a_timed_line_does_all_its_rounds() {
-    use carrick_ladder::programs::{Runs, TIMED};
+    use carrick_ladder::programs::{Finds, Runs, TIMED, Timed};
     let mut lines = 0;
-    for timed in TIMED {
+    // This host has no `/lines`. `closing::each_timed_line_runs` has that one.
+    let here = |timed: &&Timed| timed.finds == Finds::OnlyItsOwn;
+    for timed in TIMED.iter().filter(here) {
         let Runs::Line(_, line) = timed.runs else {
             continue;
         };
@@ -770,6 +773,37 @@ fn a_timed_line_does_all_its_rounds() {
         lines += 1;
     }
     assert_eq!(lines, 3, "the timed lines");
+}
+
+/// Debian's `sort` in Docker says the same digest as our own sort. So does carrick: `closing::four_million_lines_are_sorted`.
+/// No mistake: it asks real Linux about a digest that `ALineIsForgotten` is about.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn linux_puts_the_lines_in_this_order() {
+    use carrick_ladder::{
+        images::Official,
+        lines,
+        native::Linux,
+        programs::{Finds, TargetArch},
+    };
+    let arch = TargetArch::host().expect("one of our two CPUs");
+    let image = Linux::to_time(arch, Some(Official::Debian), Finds::TheLines, &[]);
+    let image = image.unwrap_or_else(|why| panic!("{why}"));
+    let line = format!("sort --parallel=4 -S 600M /{} | sha256sum", lines::PATH);
+    let mut docker = std::process::Command::new("docker");
+    let run = [
+        "run",
+        "--rm",
+        "--network=none",
+        image.image(),
+        "sh",
+        "-c",
+        &line,
+    ];
+    let output = docker.args(run).output().expect("Docker");
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stdout).expect("text");
+    assert_eq!(said, lines::said_in_order(), "what Linux says")
 }
 
 #[test]
@@ -1275,8 +1309,8 @@ fn who_listens_can_refuse_a_call() {
     }
 }
 
-/// Whoever listens can say to one call that there is no memory, or kill a child before one of its calls. `kill` ends with 1 if it can't
-/// make a child, and says how each one has ended.
+/// Whoever listens can say to one call that there is no memory, or kill a child before one of its calls. `kill` clones more than once
+/// and ends with 1 if it can't make a child; `users` waits for its child without signalling it, and says how that child has ended.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn who_listens_can_take_something_away() {
@@ -1289,11 +1323,13 @@ fn who_listens_can_take_something_away() {
         };
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::that_kills(arch).expect("a container with our programs");
-        let runs = |does| {
+        let runs_of = |name, does| {
             let most = std::time::Duration::from_secs(60);
-            let ran = linux.run_but(&Case::plain("kill"), does, most);
+            let ran = linux.run_but(&Case::plain(name), does, most);
             ran.expect("it ends")
         };
+        // `users` waits for its child without signalling it, so the child cannot die before `/kills_one` reaches it (#5205).
+        let runs = |does| runs_of("users", does);
         let clone = match arch {
             TargetArch::X86_64 => 56,
             TargetArch::Aarch64 => 220,
@@ -1301,9 +1337,11 @@ fn who_listens_can_take_something_away() {
         let (plain, whole) = runs(Does::Kills { time: 0 });
         assert_eq!((plain.status, whole.hit), (Exited(0), None));
         assert!(whole.of_others > 0, "{whole:?}");
-        let often = whole.calls[&clone];
+        let (_, forks) = runs_of("kill", Does::Kills { time: 0 });
+        let often = forks.calls[&clone];
+        assert!(often > 1, "the last time isn't the first");
         for time in [1, often] {
-            let (run, heard) = runs(Does::NoMemory { call: clone, time });
+            let (run, heard) = runs_of("kill", Does::NoMemory { call: clone, time });
             assert_eq!(heard.hit, Some(clone), "it had no memory");
             assert_eq!(run.status, Exited(1));
             assert!(heard.calls[&clone] <= often, "{heard:?}");
