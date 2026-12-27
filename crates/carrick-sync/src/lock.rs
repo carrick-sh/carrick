@@ -1,7 +1,8 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, check, drain::queue_woken,
+    Prompt, RawLock, Slot, Spin, State, Until, check,
+    drain::queue_woken,
     gate::{Goes, Line},
     level::spins,
     order, wrong,
