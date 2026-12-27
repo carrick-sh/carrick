@@ -5,6 +5,8 @@ carrick_wire::mistakes! {
     /// A time slice has ended in the middle of a run, and then any number is right.
     ACutExcusesEverything => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts can't do",
         "carrick-ladder rounds::tests::a_cut_that_changes_nothing_explains_nothing" says "14 cuts can't do"];
+    /// In a shell's fork each round has one fault too many. Ten cuts allow as many, and nobody asks where the entries are that go with them.
+    AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
     ACutIsARight => ["carrick-ladder rounds::tests::only_a_right_stands_for_a_flush" says "a flush is lost"];
     /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.
