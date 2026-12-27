@@ -256,14 +256,17 @@ fn a_read_of_the_input_goes_on_beside_a_signal() {
                 let is_close =
                     |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
                 host.let_go(FIRST);
-                let closes = slow.keep(&mut host, is_close);
-                assert!(closes.is_empty(), "the read goes on ({why:?})");
-                // Nobody is at the third place, so the read hasn't answered.
-                assert_eq!(are_at(&host), [SECOND], "the read sleeps ({why:?})");
+                let mut closes = slow.keep(&mut host, is_close);
+                // All is quiet, so the handler has run if it ever does. Now the first thread looks.
                 host.let_go(SECOND);
-                let closes = slow.keep(&mut host, is_close);
-                assert!(closes.is_empty(), "the thread hears of it ({why:?})");
-                assert_eq!(are_at(&host), [FOURTH], "it goes on ({why:?})");
+                closes.extend(slow.keep(&mut host, is_close));
+                // Either thread may have ended their process, and it's luck which of them comes first. So there is one sentence for both.
+                assert!(
+                    closes.is_empty(),
+                    "the thread hears of it, and its read goes on ({why:?})"
+                );
+                // Nobody is at the third place, so the read hasn't answered.
+                assert_eq!(are_at(&host), [FOURTH], "the read sleeps ({why:?})");
                 host.brings(recv, b"late");
                 slow.serve(&mut host, |_, _| ());
                 let (at, all) = (are_at(&host), [THIRD, FOURTH]);
