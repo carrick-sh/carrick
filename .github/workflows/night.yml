@@ -117,9 +117,10 @@ jobs:
           uname -r
           seed=$((GITHUB_RUN_NUMBER * 1000000 + 1))
           echo "the first seed is $seed"
-          cargo run --locked -p carrick-ladder --bin random-calls -- --seed "$seed" --seconds 300
+          cargo run --locked -p carrick-ladder --bin random-calls -- --seed "$seed" --seconds 300 --strict
       # The comparison itself notices what it should: each planted mistake, once.
-      - run: cargo run --locked -p carrick-ladder --bin random-calls -- --prove-planted
+      - if: ${{ !cancelled() }}
+        run: cargo run --locked -p carrick-ladder --bin random-calls -- --prove-planted --strict
         env:
           RUSTFLAGS: --cfg carrick_planted
           CARGO_TARGET_DIR: target/planted

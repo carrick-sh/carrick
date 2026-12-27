@@ -4,9 +4,6 @@ pub const PROGRAM: Program = Program::ours(
     "kills",
     &[
         Facts {
-            cpus: Cpus::Two(
-                "one of its processes computes for ever. Without time slices, which come in slice 4, it would have the only CPU for itself",
-            ),
             otherwise_in_a_child: Some(
                 "a signal from inside its container ends any process but process 1",
             ),
