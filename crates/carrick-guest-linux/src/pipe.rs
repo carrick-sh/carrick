@@ -352,6 +352,8 @@ struct Ring<S: Sys> {
     first: usize,
     /// Bare: a count of pages.
     len: usize,
+    /// A TRIAL, only to measure: the last page that was read empty.
+    kept: Option<Counted<S>>,
 }
 impl<S: Sys> Ring<S> {
     fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, NoMemory> {
@@ -365,6 +367,7 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             len: 0,
+            kept: None,
         })
     }
     fn has_room(&self) -> bool {
@@ -444,7 +447,10 @@ impl<S: Sys> Ring<S> {
                 page.bytes.0.start = some.0.end
             }
             if page.bytes.len() == 0 {
-                drop(self.pop())
+                let page = self.pop();
+                if self.kept.is_none() {
+                    self.kept = page.map(|page| page.frame)
+                }
             }
             copied?;
             *done = done.saturating_add(some.len())
@@ -481,7 +487,10 @@ impl<S: Sys> Ring<S> {
             *done = to.len()
         }
         while from.left() > 0 && self.has_room() {
-            let frame = S::memory().frames.take(at)?;
+            let frame = match self.kept.take() {
+                Some(frame) => frame,
+                None => S::memory().frames.take(at)?,
+            };
             let bytes = InPage(0..from.left().min(PAGE));
             let len = bytes.len();
             let copied = from.get(at, me, &bytes.of(&frame));
