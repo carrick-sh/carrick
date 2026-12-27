@@ -9,7 +9,7 @@ use crate::{
     drain_here, last_words,
     trace::{count, noted, out, trace},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, Pages, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
@@ -34,8 +34,30 @@ use core::{
 
 /// How long a thread keeps a CPU before giving way to another that waits (`SLICE4.md` 4.7).
 pub(crate) const SLICE: Duration = Duration::from_millis(3);
+/// Upper bound on how many frames a single CPU's [`Pocket`](carrick_mem::Pocket) refills at once.
+/// Placeholder pending measurements on real hardware (item 10 of #5146).
+pub const POCKET_CAP: usize = 32;
 /// Maximum number of CPUs a `u64` mask can represent.
 const MAX_CPUS: usize = u64::BITS as usize;
+
+/// Computes the per-CPU [`Pocket`](carrick_mem::Pocket) refill limit for a machine with `all`
+/// frames and `cpus` CPUs: `all / (16 * cpus)` capped at [`POCKET_CAP`], or `Pages(0)` if that
+/// would be below 8 pages.
+///
+/// Bare: a count of CPUs.
+pub const fn pocket_limit_for(all: Pages, cpus: usize) -> Pages {
+    if cpus == 0 {
+        return Pages(0);
+    }
+    let share = (all.0 / 16) / cpus;
+    if share < 8 {
+        Pages(0)
+    } else if share > POCKET_CAP {
+        Pages(POCKET_CAP)
+    } else {
+        Pages(share)
+    }
+}
 
 /// Combine the next timer deadline and the current slice deadline.
 fn earlier_alarm(timer: Option<Ticks>, slice: Option<Ticks>) -> Option<Ticks> {
@@ -299,6 +321,9 @@ impl<A: Arch> Sys for Real<A> {
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps,
         // switches CPUs, or calls `catch_up`.
         Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
+    }
+    fn pocket_limit(all: Pages) -> Pages {
+        pocket_limit_for(all, ThisCpu::<Self>::mine().ground.cpus as usize)
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
@@ -2481,5 +2506,35 @@ mod tests {
             Some(NonNull::from(&thread)),
             "idle cpu must steal front of other pinned line"
         );
+    }
+
+    #[test]
+    fn pocket_limit_sizes() {
+        // Zero CPUs and shares below 8 pages disable pockets.
+        assert_eq!(pocket_limit_for(Pages(4096), 0), Pages(0));
+        assert_eq!(pocket_limit_for(Pages(127), 1), Pages(0));
+        assert_eq!(pocket_limit_for(Pages(128), 1), Pages(8));
+
+        // 16 MiB (4,096 pages)
+        let mib16 = Pages(16 * 1024 * 1024 / carrick_arch::PAGE);
+        assert_eq!(pocket_limit_for(mib16, 1), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib16, 4), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib16, 8), Pages(32));
+        assert_eq!(pocket_limit_for(mib16, 16), Pages(16));
+        assert_eq!(pocket_limit_for(mib16, 32), Pages(8));
+        assert_eq!(pocket_limit_for(mib16, 64), Pages(0));
+
+        // 32 MiB (8,192 pages)
+        let mib32 = Pages(32 * 1024 * 1024 / carrick_arch::PAGE);
+        assert_eq!(pocket_limit_for(mib32, 1), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib32, 16), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib32, 32), Pages(16));
+        assert_eq!(pocket_limit_for(mib32, 64), Pages(8));
+
+        // 64 MiB (16,384 pages)
+        let mib64 = Pages(64 * 1024 * 1024 / carrick_arch::PAGE);
+        assert_eq!(pocket_limit_for(mib64, 1), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib64, 32), Pages(POCKET_CAP));
+        assert_eq!(pocket_limit_for(mib64, 64), Pages(16));
     }
 }

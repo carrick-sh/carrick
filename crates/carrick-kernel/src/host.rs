@@ -32,6 +32,10 @@ pub struct Ground<S: Sys> {
     pub requests: &'static Requests<S>,
     /// The first CPU's. The others' follow it, one for each CPU.
     pub rings: NonNull<TraceRing>,
+    /// How many CPUs the machine has.
+    ///
+    /// Bare: a count of CPUs.
+    pub cpus: u32,
 }
 impl<S: Sys> Clone for Ground<S> {
     fn clone(&self) -> Self {

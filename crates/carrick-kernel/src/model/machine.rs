@@ -249,6 +249,7 @@ fn sit_down<const ONE: bool>(cpu: usize) {
         lock: &home.lock,
         requests: &home.requests,
         rings: RINGS.at().cast(),
+        cpus: CPUS as u32,
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
     // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
