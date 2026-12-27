@@ -151,15 +151,23 @@ fn sleeps<S: Sys>(
                         deadline,
                         ..until_a_signal()
                     };
-                    let woke = cx
-                        .kernel()
-                        .wall_waiters()
-                        .wait(&mut cx.at, &cx.me, version, limit);
+                    let woke =
+                        cx.kernel()
+                            .wall_waiters()
+                            .wait_with(&mut cx.at, &cx.me, limit, |w, _| {
+                                if w.is_older_than_latest(version) {
+                                    Err(())
+                                } else {
+                                    Ok(version)
+                                }
+                            });
                     match woke {
-                        Ok(()) => continue,
-                        Err(Ended::TimedOut) if wrong!(AWallSleepNeverLooksAgain) => return Ok(()),
-                        Err(Ended::TimedOut) => continue,
-                        Err(why) => return Err(why.into()),
+                        Err(()) | Ok(Ok(())) => continue,
+                        Ok(Err(Ended::TimedOut)) if wrong!(AWallSleepNeverLooksAgain) => {
+                            return Ok(());
+                        }
+                        Ok(Err(Ended::TimedOut)) => continue,
+                        Ok(Err(why)) => return Err(why.into()),
                     }
                 }
             }

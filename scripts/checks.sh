@@ -41,11 +41,16 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
-# Checks that at least one test matches the word that splits the kernel's tests.
+# Checks that both halves of the kernel's split have at least one test.
 check_models() {
     listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$models") || { red=1; return; }
     echo "$listed" | grep -q ': test$' || {
         echo "checks.sh splits $kernel by \"$models\", and no test has that word" >&2
+        exit 1
+    }
+    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list --skip "$models") || { red=1; return; }
+    echo "$listed" | grep -q ': test$' || {
+        echo "checks.sh splits $kernel by \"$models\", and every test has that word" >&2
         exit 1
     }
 }

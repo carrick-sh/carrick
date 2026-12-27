@@ -396,7 +396,7 @@ fn wait<S: Sys>(
                     let kernel = cx.kernel();
                     let thread = cx.thread();
                     let _guard = kernel.enter_wall_wait();
-                    let (wall_deadline, version) = kernel.wall_deadline(wall);
+                    let wall_deadline = kernel.arm_wall_wait(&mut cx.at, thread, wall);
                     // Preserve EAGAIN-before-ETIMEDOUT: if already reached, still check `look()`
                     // under the bucket lock with an immediate deadline (Ticks(0)).
                     let deadline = match wall_deadline {
@@ -404,7 +404,6 @@ fn wait<S: Sys>(
                         WallDeadline::At(tick) => Some(tick),
                         WallDeadline::Never => None,
                     };
-                    kernel.enrol_wall_wait(&mut cx.at, thread, version);
                     let until = Until {
                         deadline,
                         accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
@@ -434,17 +433,10 @@ fn wait<S: Sys>(
                             }
                             let _ = word.take_alert(WALL_CLOCK_ALERT);
                             kernel.withdraw_wall_wait(at, thread);
-                            let (next_deadline, next_version) = kernel.wall_deadline(wall);
-                            match next_deadline {
+                            match kernel.arm_wall_wait(at, thread, wall) {
                                 WallDeadline::Reached => Break(Ended::TimedOut),
-                                WallDeadline::At(tick) => {
-                                    kernel.enrol_wall_wait(at, thread, next_version);
-                                    Continue(Some(tick))
-                                }
-                                WallDeadline::Never => {
-                                    kernel.enrol_wall_wait(at, thread, next_version);
-                                    Continue(None)
-                                }
+                                WallDeadline::At(tick) => Continue(Some(tick)),
+                                WallDeadline::Never => Continue(None),
                             }
                         },
                     );
