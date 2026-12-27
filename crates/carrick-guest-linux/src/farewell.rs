@@ -101,8 +101,10 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_
 /// Walks this thread's robust futex list (up to [`RobustList::LIMIT`] entries plus `pending`).
 ///
 /// Each record (`RobustList` head and each entry's `next` pointer) is copied from user memory
-/// once. Any fault on the head, an entry's `next` pointer, or a lock word ends the walk
-/// immediately (without handling `pending`, matching Linux `robust_ends-lists`). On
+/// once. Each entry's own lock word is handled before reading its `next` pointer: real Linux
+/// (`robust_next`) still marks the entry's word when `next` is `PROT_NONE`, unmapped, or straddles
+/// into an unmapped page, and then stops the walk without handling `pending`. Any fault on the
+/// head or a lock word also ends the walk immediately (matching Linux `robust_ends-lists`). On
 /// [`AccessError::NoMemory`] at an entry or lock word, the process is marked out-of-memory and
 /// the walk continues (to the next entry or to `pending`) so shared-memory waiters on
 /// already-mapped pages are still woken.
@@ -154,25 +156,25 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
         if walked > 0 && walked.is_multiple_of(PAUSE_EVERY) {
             how.pauses();
         }
+        let read_first = wrong!(UnreadableNextSkipsEntry);
+        if !read_first && Some(entry_va) != pending_va && !handle_listed(me, how, entry, offset) {
+            return;
+        }
         let next: RobustEntry = match read_record(how, entry_va) {
             Ok(next) => next,
             Err(AccessError::NoMemory) => {
                 how.has_no_memory();
                 break;
             }
-            Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
-        };
-        if Some(entry_va) != pending_va {
-            match handle_futex_death(me, how, entry, offset, EntryKind::Listed) {
-                Ok(()) => {}
-                Err(AccessError::NoMemory) => {
-                    how.has_no_memory();
-                    if wrong!(NoMemoryEndsTheWalk) {
-                        return;
-                    }
+            Err(AccessError::Fault { .. } | AccessError::Killed(_)) => {
+                if wrong!(UnreadableNextStillMarksPending) {
+                    break;
                 }
-                Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
+                return;
             }
+        };
+        if read_first && Some(entry_va) != pending_va && !handle_listed(me, how, entry, offset) {
+            return;
         }
         entry = next;
     }
@@ -182,6 +184,23 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
             handle_futex_death(me, how, pending, offset, EntryKind::Pending)
     {
         how.has_no_memory();
+    }
+}
+
+/// Handles one listed robust entry, returning `false` if the walk must stop immediately.
+fn handle_listed<S: Sys>(
+    me: &LinuxThread<S>,
+    how: &mut Leaves<'_, '_, S>,
+    entry: RobustEntry,
+    offset: RobustOffset,
+) -> bool {
+    match handle_futex_death(me, how, entry, offset, EntryKind::Listed) {
+        Ok(()) => true,
+        Err(AccessError::NoMemory) => {
+            how.has_no_memory();
+            !wrong!(NoMemoryEndsTheWalk)
+        }
+        Err(AccessError::Fault { .. } | AccessError::Killed(_)) => false,
     }
 }
 

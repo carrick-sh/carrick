@@ -471,14 +471,125 @@ fn a_broken_or_looping_robust_list_ends() {
         assert_eq!(end, EXITED, "broken or looping robust list ends");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         // Exact copies across the run: 1 head + 2,048 entries for the 3-lock circle, plus the
-        // other valid/broken lists, launch, and wait4 status writes (total 2,078). Walking past
-        // ROBUST_LIST_LIMIT (or copying records twice) increases this exact count.
+        // other valid/broken lists, launch, and wait4 status writes (total 2,075: 3 fewer than
+        // before because handling each lock word before reading `entry.next` returns early on
+        // `bad_next`, `ro_child`, and `odd_child`). Walking past ROBUST_LIST_LIMIT (or copying
+        // records twice) increases this exact count.
         assert_eq!(
-            copies, 2078,
+            copies, 2075,
             "circular robust list stops at 2048 entries (one copy per record)"
         );
         stop(one.host)
     })
+}
+
+/// Real Linux (`robust_next`, both CPUs): when a dying thread's robust list entry has an
+/// unreadable `next` pointer (`PROT_NONE`, unmapped, or straddling into an unmapped page) while
+/// the entry's futex word (`entry + offset`) is still writable, the entry's own word IS marked
+/// `FUTEX_OWNER_DIED` and the walk then stops without marking `pending`.
+#[test]
+fn an_entry_with_unreadable_next_marks_its_lock_and_stops() {
+    const EXIT: u64 = 60;
+    let base = u64::from(AREA);
+    let page2 = AREA + PAGE as u32;
+    let head = base + 0x40;
+    let pending_word = base + 0x140;
+    let writable_entry = base + 0x200;
+
+    let mut all = Family::new();
+    let bad_entry = all.here().0;
+    all.0.push(Step::Call([EXIT, 10, 0]));
+    let bad_pending = all.here().0;
+    all.0.push(Step::Call([EXIT, 20, 0]));
+    let expect_at = |all: &mut Family, at: u64, want: u64, wrong: u64| {
+        all.0.push(Step::Load(at));
+        let back = all.here().0 - wrong;
+        all.0.push(Step::Until { back, n: want });
+    };
+
+    #[derive(Clone, Copy)]
+    enum Second {
+        Writable,
+        ProtNone,
+        Unmapped,
+    }
+    let cases = [
+        (2u32, Second::Writable, writable_entry, -8i64),
+        (3u32, Second::ProtNone, u64::from(page2), -8i64),
+        (4u32, Second::Unmapped, u64::from(page2), -8i64),
+        (5u32, Second::Unmapped, u64::from(page2) - 4, -12i64),
+    ];
+    let mut children = Vec::new();
+    for (pid, kind, entry, offset) in cases {
+        let word = (entry as i64 + offset) as u64;
+        let pending_entry = (pending_word as i64 - offset) as u64;
+        let start = all.here();
+        if matches!(kind, Second::Writable) {
+            all.0.push(Step::Store(entry, head));
+        }
+        all.0.push(Step::Store(word, u64::from(pid)));
+        all.0.push(Step::Store(pending_word, u64::from(pid)));
+        all.0.push(Step::Store(head, entry));
+        all.0.push(Step::Store(head + 8, offset as u64));
+        all.0.push(Step::Store(head + 16, pending_entry));
+        all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+        match kind {
+            Second::Writable => {}
+            Second::ProtNone => {
+                all.asks([MPROTECT, with_a_third(page2, 0), PAGE as u64], ().into());
+            }
+            Second::Unmapped => {
+                all.asks([MUNMAP, u64::from(page2), PAGE as u64], ().into());
+            }
+        }
+        all.ends();
+        children.push((pid, kind, word, start));
+    }
+
+    let begins = all.here();
+    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks(
+        [MMAP, with_a_third(AREA, 3), len],
+        UserVa::new(base).expect("a user address").into(),
+    );
+    for (pid, kind, word, start) in children {
+        all.forks(start, pid);
+        all.waits_for_a_good_one(pid);
+        expect_at(&mut all, word, FUTEX_OWNER_DIED, bad_entry);
+        let want_pending = match kind {
+            Second::Writable => FUTEX_OWNER_DIED,
+            Second::ProtNone | Second::Unmapped => u64::from(pid),
+        };
+        expect_at(&mut all, pending_word, want_pending, bad_pending);
+    }
+    all.ends();
+
+    alone(
+        "robust::an_entry_with_unreadable_next_marks_its_lock_and_stops",
+        || {
+            let mut one = OneByOne::on(linux_with(1));
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+            assert_ne!(
+                end,
+                News::Ended(End {
+                    how: How::Exited,
+                    code: 10,
+                }),
+                "entry lock with unreadable next is marked FUTEX_OWNER_DIED"
+            );
+            assert_ne!(
+                end,
+                News::Ended(End {
+                    how: How::Exited,
+                    code: 20,
+                }),
+                "pending lock after unreadable next stays unmarked"
+            );
+            assert_eq!(end, EXITED, "all robust_next cases match Linux");
+            stop(one.host)
+        },
+    )
 }
 
 /// If a lock in the robust list requires a page copy when memory is exhausted, the process is
