@@ -14,7 +14,7 @@ use core::{
 /// boot record says where a test and the kernel find each other (#4752). It is 6 because a launch says where its
 /// image is (#4838). It is 7 because a `Recv` names its stream's ring, a `Close` says what came before it, and the
 /// record has the wall clock (#4862). It is 9 because the wall clock has a place of its own, where the host sets it (#5146).
-/// It is 12 because the list of places where a program may stumble is longer (#5245).
+/// 10 and 11 were taken while this was written (#5280, #5295). It is 12 because the list of places where a program may stumble is longer (#5245).
 pub const PROTOCOL: u32 = 12;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;

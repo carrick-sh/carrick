@@ -188,7 +188,7 @@ pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Cas
         let is_long = long.contains(&case.name) && !wrong!(ALongOneRunsAlone);
         if is_long {
             println!(
-                "{LEFT_OUT}most places of {}, because all of them take longer than a test may. The night tries them in parts. {BY_HAND}",
+                "{LEFT_OUT}most places of {}, because all of them take longer than a test may. The night tries those of its lists in parts. {BY_HAND}",
                 case.name
             )
         }
@@ -338,7 +338,8 @@ fn part(alone: Option<&str>, case: Option<&str>) -> Result<Part, String> {
 pub fn only_a_part(part: Part, case: &str) -> Option<String> {
     match part {
         Part::OneOf { this, of } if !wrong!(APartLooksWhole) => Some(format!(
-            "NOT A WHOLE RUN, only the part {this}/{of} of the places of {case}. {BY_HAND}"
+            "NOT A WHOLE RUN, only the part {this}/{of} of the places that this run could list of {case}. Those that come up only in other runs are in no \
+             count. {BY_HAND}"
         )),
         Part::All | Part::OneOf { .. } | Part::Elsewhere => None,
     }
@@ -525,7 +526,8 @@ mod tests {
         assert_eq!(
             only_a_part(first, "forks").as_deref(),
             Some(
-                "NOT A WHOLE RUN, only the part 1/4 of the places of forks. Whoever changes a case with parts runs all of them by hand \
+                "NOT A WHOLE RUN, only the part 1/4 of the places that this run could list of forks. Those that come up only in other runs are \
+                 in no count. Whoever changes a case with parts runs all of them by hand \
                  once, and puts the output into the pull request"
             ),
             "it looks like a whole run"

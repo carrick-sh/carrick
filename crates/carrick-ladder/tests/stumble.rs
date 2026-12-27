@@ -10,10 +10,11 @@
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
-//! **A program that runs alone stumbles at every place too.** So does each case of a new one in the pull request that brings it, or that
+//! **A program that runs alone stumbles at every place of its list too.** So does each case of a new one in the pull request that brings it, or that
 //! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
 //! `CARRICK_ALONE=1` too. If all of them would take longer than a test may, `CARRICK_ALONE=1/4` takes the first of four parts, and says
-//! so in its last line. The night does that with all parts of each [`InParts`](facts::Stumbles::InParts).
+//! so in its last line. The night does that with all parts of each [`InParts`](facts::Stumbles::InParts). Together they aren't every place:
+//! each part makes a list of its own, and a place that comes up only in some runs may be missed, or be on no part's list.
 //!
 //! **A planted mistake** may go wrong in several ways, and chance decided which one came first. So its list names a place, such as
 //! `again at Clone`, and with it the test goes only there: [`carrick_ladder::named`]. Each line that says what is wrong begins like that.
@@ -604,6 +605,8 @@ impl Ran {
             }
             // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
             Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            // Its last word needs a page of its own. A sibling may sleep there, so the process ends, and nothing else will do.
+            Doing::Leaves if is_ended => Came::Ended,
             Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
@@ -926,7 +929,8 @@ impl Together {
     /// it's every one (#4759).
     const ONE_IN: u32 = 4;
     /// Is this place in the part of this run? That depends on the place alone. Each part makes a list of its own, and they differ if the
-    /// threads come in another order. So nobody can count through them.
+    /// threads come in another order. So nobody can count through them. A place may even have another name in each, if a thread came third
+    /// here and fourth there. Then it may be in no part at all, and nobody counts it as left out.
     fn has(&self, Place { who, errand, step }: Place) -> bool {
         let at = [who, errand, step].map(|n| n as usize).iter().sum();
         // Every other one of its own is missing.
@@ -990,6 +994,27 @@ impl Together {
             missed > tried / Self::ONE_IN
         }
     }
+    /// A part has to get to one in so many of its places. With two CPUs and no memory, a part of `forkfpreclaim` missed up to 65 in 100, and no
+    /// other case more than 45 (#5312).
+    const PART_GETS_TO_ONE_IN: u64 = 4;
+    /// Whether this run has tried enough of its part. A run of all places has only [`is_too_much`](Together::is_too_much).
+    fn is_enough(&self, Left { out, of }: Left) -> Result<(), String> {
+        let got_to = of.saturating_sub(out);
+        let is_enough = got_to.saturating_mul(Self::PART_GETS_TO_ONE_IN) >= of;
+        if self.part == Part::All || is_enough || wrong!(APartMayMissNearlyAll) {
+            return Ok(());
+        }
+        Err(format!(
+            "it got to {got_to} of the {of} places of this part, and it should be one in {} at least",
+            Self::PART_GETS_TO_ONE_IN
+        ))
+    }
+}
+/// So many places nobody has tried, of so many.
+#[derive(Clone, Copy)]
+struct Left {
+    out: u64,
+    of: u64,
 }
 /// One program, which stumbles at one place after another.
 struct Trial<'a> {
@@ -1105,24 +1130,19 @@ impl<'a> Trial<'a> {
         }
     }
     /// The places that nobody has tried.
-    fn leaves_out(&self, its: &Places) -> String {
-        let what = match self.what {
-            Stumble::NoMemory => "without memory",
-            Stumble::WaitOnce => "with a wait that takes a while",
-        };
-        let (name, cpus) = (self.program.name, self.cpus);
-        let left = match its.list {
+    fn leaves_out(&self, its: &Places) -> Left {
+        let out = match its.list {
             Some(_) => self.missed.difference(&self.got_to).count() as u64,
             None => its.all.saturating_sub(self.got_to.len() as u64),
         };
-        let all = match &its.list {
+        let of = match &its.list {
             Some(list) => list
                 .iter()
                 .filter(|place| self.together.has(**place))
                 .count() as u64,
             None => its.all,
         };
-        format!("{left} of {all} places of {name}, {what} on {cpus} CPUs")
+        Left { out, of }
     }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
@@ -1227,9 +1247,25 @@ fn stumbles(
             begin.elapsed()
         );
         if has_time_for_all(together.only.as_deref()) {
-            let words = trial.leaves_out(&its);
+            let left = trial.leaves_out(&its);
+            let Left { out, of } = left;
+            let way = match what {
+                Stumble::NoMemory => "without memory",
+                Stumble::WaitOnce => "with a wait that takes a while",
+            };
             // Past what keeps the words of a test that passes: whoever asked for this case wants to know.
-            writeln!(io::stderr(), "\n{LEFT_OUT}{words}").expect("our own stderr")
+            writeln!(
+                io::stderr(),
+                "\n{LEFT_OUT}{out} of {of} places of {name}, {way} on {cpus} CPUs"
+            )
+            .expect("our own stderr");
+            // If something else is wrong, it has stopped there.
+            if trial.wrong.is_empty()
+                && !together.is_wrong.load(Relaxed)
+                && let Err(why) = together.is_enough(left)
+            {
+                trial.goes_wrong(&trial.who(), &why)
+            }
         }
     }
     trial.wrong
@@ -1648,6 +1684,22 @@ fn a_program_alone_stumbles_at_every_place() {
         assert!(!some, "without time, it should have");
     })
 }
+/// Most runs of a part may miss their place if the threads come in another order each time. But nearly all of them say nothing any more.
+#[test]
+fn a_part_gets_to_some_of_its_places() {
+    let of = |part| Together {
+        part,
+        ..Together::default()
+    };
+    let is_enough = |part, out| of(part).is_enough(Left { out, of: 400 }).is_ok();
+    let part = Part::OneOf { this: 1, of: 12 };
+    assert!(is_enough(part, 0) && is_enough(part, 300));
+    assert!(
+        !is_enough(part, 301) && !is_enough(part, 400),
+        "a part passes that has missed nearly all"
+    );
+    assert!(is_enough(Part::All, 301), "it isn't about parts")
+}
 /// Each part of a run alone tries its share, and together they try each place once. A place that is in none would never be tried again.
 #[test]
 #[cfg_attr(
@@ -1697,7 +1749,7 @@ fn the_parts_of_a_case_are_all_its_places() {
         assert_eq!(Some(often_in_parts), often, "runs that stumble often")
     })
 }
-/// The parts promise every place. If the kernel has no list of them, chance would find a few, and each part would pass.
+/// A part promises to try each place of its list. If the kernel has no list of them, chance would find a few, and each part would pass.
 #[test]
 #[cfg_attr(
     not(carrick_planted),

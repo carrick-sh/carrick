@@ -30,7 +30,7 @@
 //!   reads the input, and process 1 waits for both at their words of CLONE_CHILD_CLEARTID. Before that it says that all are there.
 //!   When the input ends, the reader wakes the sleeper, both return, and process 1 says how many have heard their wake.
 //!
-//! And four more. Carrick doesn't have the call `rseq` yet, and `tests/children.rs` says what that one waits for:
+//! And four more. Carrick has the call `rseq` switched off, and `tests/children.rs` says what that one waits for:
 //!
 //! - `execve_other`: as `execve`, but the fifth thread becomes the other program, once the first one sleeps.
 //! - `clone3`, `rseq`, `robust`: as `return`, but each thread is made with `clone3`; registers with `rseq` before it leaves; or holds

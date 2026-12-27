@@ -278,6 +278,8 @@ carrick_wire::mistakes! {
     TheNightForgetsAPart => ["carrick-ladder part::tests::the_night_tries_each_part_of_the_long_cases" says "a part is never tried"];
     /// A case has more places than the kernel can list. Each part tries a few by chance, and passes.
     APartNeedsNoList => ["carrick-ladder a_part_without_a_list_is_wrong" says "a part passes without its places"];
+    /// Nearly all runs of a part never get to their places, and the part passes.
+    APartMayMissNearlyAll => ["carrick-ladder a_part_gets_to_some_of_its_places" says "a part passes that has missed nearly all"];
     /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
     APartLeavesPlacesOut => ["carrick-ladder the_parts_of_a_case_are_all_its_places" says "nobody has tried these"];
     /// The runner says a test which case is alone, and the test still tries only some of it.

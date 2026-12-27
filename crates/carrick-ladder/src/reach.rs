@@ -467,7 +467,12 @@ impl Change {
             let has = |file: &str| self.files.contains(&format!("{folder}/{file}"));
             let is_another = ["x86_64", "aarch64"].map(|cpu| has(&format!("{name}.{cpu}")));
             let is_another = is_another.contains(&true) || wrong!(AnyWordIsAnotherProgram);
-            has(&format!("facts/{name}.rs")) || has(&format!("{name}.rs")) && is_another
+            // Those with a C library have their files in an archive with others, so any new archive will do.
+            let mut files = self.files.iter();
+            let is_packed = files.any(|file| file.starts_with(folder) && file.ends_with(".tar.xz"));
+            has(&format!("facts/{name}.rs"))
+                || has(&format!("{name}.rs")) && is_another
+                || has(&format!("std/src/bin/{name}.rs")) && is_packed
         };
         let all = facts::programs().map(|program| program.spec.name);
         all.filter(has_changed).collect()
@@ -1522,6 +1527,12 @@ carrick_wire::mistakes! {
             let its = format!("crates/carrick-ladder/programs/wait4.{cpu}");
             assert_eq!(change(&[source, &its]).programs(), ["wait4"], "{cpu}")
         }
+        // This one is in an archive.
+        let source = "crates/carrick-ladder/programs/std/src/bin/forkfpreclaim.rs";
+        let archive = "crates/carrick-ladder/programs/std-slice4.x86_64.tar.xz";
+        assert_eq!(change(&[source]).programs(), [""; 0]);
+        assert_eq!(change(&[archive]).programs(), [""; 0]);
+        assert_eq!(change(&[source, archive]).programs(), ["forkfpreclaim"]);
     }
 
     /// The runner runs a test only for its mistakes. If all of those are left out, one that runs nowhere else has to run all the same.

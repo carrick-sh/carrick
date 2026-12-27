@@ -250,8 +250,8 @@ const LONG_CASES: [&str; 6] = [
     "CARRICK_ALONE: ${{ matrix.part }}",
     "- run: cargo test --locked -p carrick-ladder --test stumble -- --exact memory_may_run_out_anywhere every_wait_may_take_a_while --test-threads=1",
 ];
-/// What keeps the night from trying each of these cases at every place: [`Stumbles::InParts`](crate::facts::Stumbles::InParts). Each run
-/// has only a part of them, and is green without the others.
+/// What keeps the night from asking for each part of these cases' places: [`Stumbles::InParts`](crate::facts::Stumbles::InParts). Each
+/// run has only one of the parts, and is green without the others.
 pub fn long_cases_not_tried(night: &str, cases: &[&str]) -> Vec<String> {
     let jobs = jobs(night);
     let Some((_, its)) = jobs.iter().find(|(name, _)| *name == "long-cases") else {
@@ -269,9 +269,22 @@ pub fn long_cases_not_tried(night: &str, cases: &[&str]) -> Vec<String> {
     if has != wants {
         wrong.push(format!("it has the cases {has:?}, and not {wants:?}"))
     }
-    let excuses = ["if:", "exclude:", "continue-on-error:"];
-    let all = its.iter().map(|line| line.trim_start_matches("- "));
-    let bad = all.filter(|line| excuses.iter().any(|excuse| line.starts_with(excuse)));
+    // After a red job that it needs, it wouldn't start at all. And a step with its own variables takes another part than its job.
+    let excuses = [
+        "if:",
+        "'if':",
+        "\"if\":",
+        "exclude:",
+        "continue-on-error:",
+        "needs:",
+    ];
+    let its_own = ["CARRICK_CASE:", "CARRICK_ALONE:"];
+    let all = its.iter().filter(|line| !LONG_CASES.contains(line));
+    let all = all.map(|line| line.trim_start_matches("- "));
+    let bad = all.filter(|line| {
+        let mut all = excuses.iter().chain(&its_own);
+        all.any(|excuse| line.starts_with(excuse))
+    });
     wrong.extend(bad.map(|line| format!("it has `{line}`")));
     wrong.retain(|_| !wrong!(TheNightForgetsAPart));
     wrong
@@ -370,6 +383,7 @@ mod tests {
     use crate::{
         crash,
         facts::{self, Stumbles},
+        named::who_tries_some,
     };
     use std::fs;
 
@@ -660,6 +674,12 @@ jobs:
             ("[one, other]", "[one, other, third]"),
             ("  long-cases:", "  others:"),
             ("    strategy:", "    if: false\n    strategy:"),
+            ("    strategy:", "    'if': false\n    strategy:"),
+            ("    strategy:", "    needs: mistakes\n    strategy:"),
+            (
+                "      - run:",
+                "      - env:\n          CARRICK_ALONE: 1/2\n      - run:",
+            ),
             (
                 "    strategy:",
                 "    continue-on-error: true\n    strategy:",
@@ -683,7 +703,13 @@ jobs:
         }
         let night = include_str!("../../../.github/workflows/night.yml");
         let long = facts::names(|its| matches!(its.stumbles, Stumbles::InParts(_)));
-        assert_eq!(long_cases_not_tried(night, &long), [""; 0], "night.yml")
+        assert_eq!(long_cases_not_tried(night, &long), [""; 0], "night.yml");
+        // Cargo passes if it has a test for only one of these names. The lists of mistakes have them too, and there each has to exist.
+        for test in who_tries_some() {
+            let (_, test) = test.split_once(' ').expect("a package and a test");
+            let asks = LONG_CASES.iter().any(|line| line.contains(test));
+            assert!(asks, "nobody asks for {test}")
+        }
     }
 
     /// Two ways to lose a file of tests, beside all the ways to have one.

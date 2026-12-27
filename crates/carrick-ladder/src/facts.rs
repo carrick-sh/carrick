@@ -218,6 +218,16 @@ pub enum Cpus {
     /// At least two.
     Two(&'static str),
 }
+impl Cpus {
+    /// With so many it runs, once each.
+    pub fn counts(self) -> &'static [u32] {
+        match self {
+            Cpus::Any => &[1, 2],
+            Cpus::One(_) => &[1],
+            Cpus::Two(_) => &[2],
+        }
+    }
+}
 /// Where it stumbles when memory runs out or a wait takes a while: `tests/stumble.rs`.
 #[derive(Clone, Copy, Debug)]
 pub enum Stumbles {
@@ -227,7 +237,8 @@ pub enum Stumbles {
     /// Only if there is more time than in a pull request, because one run of it takes seconds.
     AtNight(&'static str),
     /// As time allows in a pull request. Alone, all of its places take longer than a test may, so the night tries them in parts, on a
-    /// machine each: `CARRICK_ALONE=1/4`.
+    /// machine each: `CARRICK_ALONE=1/4`. Each run lists the places that it has seen and tries its part of them once. Threads come in another
+    /// order each time, so some places are missed, and some are on nobody's list.
     ///
     /// **Whoever changes such a case runs all of its parts by hand once, and puts the output into the pull request.**
     InParts(&'static str),
