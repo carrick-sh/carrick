@@ -196,6 +196,82 @@ fn a_wake_of_one_looks_at_few() {
     assert_eq!(gone, 12);
 }
 
+/// A bucket that also has a per-gate turn, as the shipping futex table does. With nobody waiting for a turn, `is_over` is true when idle so
+/// a new sleeper walks past nobody.
+#[derive(Default)]
+struct TurnedBucket {
+    key: u32,
+    left: u32,
+    turn_held: bool,
+    turn_waiters: u32,
+}
+#[derive(Clone, Copy, Debug)]
+enum TurnedWant {
+    Sleeps(u32),
+    Turn,
+}
+impl State for TurnedBucket {
+    type Want = TurnedWant;
+    type Got = ();
+    const NAME: &'static str = "a turned futex";
+    fn ready(&self, want: &TurnedWant) -> bool {
+        match want {
+            TurnedWant::Turn => !self.turn_held && self.left == 0,
+            TurnedWant::Sleeps(key) => self.left > 0 && self.key == *key,
+        }
+    }
+    fn take(&mut self, want: &TurnedWant) {
+        match want {
+            TurnedWant::Turn => {
+                self.turn_held = true;
+                self.turn_waiters -= 1;
+            }
+            TurnedWant::Sleeps(_) => self.left -= 1,
+        }
+    }
+    fn is_over(&self) -> bool {
+        if self.left > 0 {
+            false
+        } else {
+            self.turn_held || self.turn_waiters == 0
+        }
+    }
+}
+
+/// A thousand sleep at a turned futex. Each new sleeper and each idle hold walks past nobody when no caller waits for the turn.
+#[test]
+fn a_new_sleeper_walks_past_nobody() {
+    let futex: Kept<Gate<TurnedBucket, ObjectL, Alone>> =
+        Kept::new(Gate::new(TurnedBucket::default()));
+    let all: Vec<_> = (0..MANY).map(|_| Sleeper::new()).collect();
+    let all = Kept::new(all);
+    let on_the_way = looks(|| {
+        for one in all.iter() {
+            assert!(
+                one.as_ref().waits(&futex, TurnedWant::Sleeps(1)),
+                "nobody has woken it"
+            )
+        }
+    });
+    assert_eq!(on_the_way, 0, "looks at others on the way to sleep");
+    let idle = looks(|| futex.with(&mut top(), |_, _| ()));
+    assert_eq!(idle, 0, "idle hold walks past nobody");
+    // When a turn is held and a turn waiter stands in line, releasing the turn wakes it.
+    let waiter = Kept::new(Sleeper::new());
+    futex.with(&mut top(), |b, _| {
+        b.turn_held = true;
+        b.turn_waiters = 1;
+    });
+    assert!(
+        waiter.as_ref().waits(&futex, TurnedWant::Turn),
+        "turn is held"
+    );
+    futex.with(&mut top(), |b, _| b.turn_held = false);
+    assert!(waiter.as_ref().goes(), "turn waiter was granted");
+    all.iter().for_each(|one| one.is_told());
+    assert_eq!(all.iter().filter(|one| one.as_ref().goes()).count(), 0);
+}
+
 // ---- against a list -----------------------------------------------------------------------------
 
 struct Random(u64);

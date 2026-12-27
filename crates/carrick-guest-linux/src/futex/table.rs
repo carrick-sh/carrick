@@ -62,6 +62,10 @@ pub(crate) struct Bucket<K> {
     epoch: Epoch,
     /// Held across portions of a wake or move that didn't finish in one hold.
     turn_held: bool,
+    /// Callers waiting in this gate's queue for `turn_held` to clear. When 0 and idle, `is_over` is true so `settle` skips the queue.
+    ///
+    /// Bare: a count of waiters.
+    turn_waiters: u32,
 }
 struct Wake<K> {
     whom: Want<K>,
@@ -76,6 +80,7 @@ impl<K> Bucket<K> {
         wake: None,
         epoch: Epoch::ZERO,
         turn_held: false,
+        turn_waiters: 0,
     };
     fn next_epoch(&mut self) -> Epoch {
         self.epoch = self.epoch.next();
@@ -127,7 +132,10 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
     }
     fn take(&mut self, _: &(), it: &Waiter<K>) {
         match it {
-            Waiter::Turn => self.turn_held = true,
+            Waiter::Turn => {
+                self.turn_held = true;
+                self.turn_waiters = self.turn_waiters.saturating_sub(1);
+            }
             Waiter::Sleeps(_) => {
                 if let Some(wake) = &mut self.wake {
                     wake.left = wake.left.saturating_sub(1);
@@ -139,7 +147,7 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
     fn is_over(&self) -> bool {
         match &self.wake {
             Some(wake) => wake.left == 0,
-            None => self.turn_held,
+            None => self.turn_held || (self.turn_waiters == 0 && !wrong!(AnIdleFutexIsNeverOver)),
         }
     }
 }
@@ -153,7 +161,7 @@ fn order_gates<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>(
 ) -> (&'static Futex<K, P>, Option<&'static Futex<K, P>>) {
     if ptr::eq(a, b) {
         (a, None)
-    } else if ptr::from_ref(a).addr() < ptr::from_ref(b).addr() {
+    } else if wrong!(ATurnPairTakesCallOrder) || ptr::from_ref(a).addr() < ptr::from_ref(b).addr() {
         (a, Some(b))
     } else {
         (b, Some(a))
@@ -164,7 +172,9 @@ fn take_turn<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: MaySl
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
 ) {
-    gate.wait_prompt(at, me, Waiter::Turn)
+    gate.wait_prompt_after(at, me, Waiter::Turn, |bucket| {
+        bucket.turn_waiters = bucket.turn_waiters.saturating_add(1);
+    })
 }
 fn release_turn<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: Level>(
     gate: &'static Futex<K, P>,
@@ -371,6 +381,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         if held {
             if left > 0 && first == portion {
                 while left > 0 {
+                    if wrong!(AKilledWakerStopsBetweenPortions) && me.word().alive().is_err() {
+                        break;
+                    }
                     let step = left.min(AT_ONCE);
                     let more =
                         futex.pulse(at, |bucket| bucket.begins(whom, step, cut), Bucket::ends);
@@ -462,7 +475,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             |a, b, &woken, moved| {
                 if needs_more(woken, moved) {
                     a.turn_held = true;
-                    if let Some(b) = b {
+                    if let Some(b) = b
+                        && !wrong!(AMoveSkipsTheSecondTurn)
+                    {
                         b.turn_held = true;
                     }
                     held.set(true);
@@ -585,7 +600,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             at,
             |a, b| {
                 let taken = a.turn_held || b.is_some_and(|b| b.turn_held);
-                if taken {
+                if taken && !wrong!(AWakeOpSkipsTheTurn) {
                     return Err(Stop::Busy);
                 }
                 let run = must(change.take(), "change runs once");
