@@ -73,6 +73,7 @@ carrick_wire::mistakes! {
     /// Marking a dead owner's futex word `FUTEX_OWNER_DIED` after waking sleepers lets a waiter
     /// that just checked the word miss the wake and sleep forever.
     MarkAfterWake => [
+        "carrick-ladder robust::the_mark_comes_before_the_wake" says "woken before the mark, it sleeps for ever",
         "carrick-kernel model::futexes::many::two_at_a_word_that_dies" says "a thread sleeps for ever",
         "carrick-kernel model::futexes::one::two_at_a_word_that_dies" says "a thread sleeps for ever"];
 }
