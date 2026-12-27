@@ -29,8 +29,9 @@ jobs:
           CARGO_TARGET_DIR: target/planted
           CARRICK_STUMBLES: 20
 
-  # Two cases have so many places that one run alone would take longer than a test may. So each run tries a part of them. If one
-  # is red: the same command with these variables, and with the CARRICK_SEED of the log.
+  # Two cases have so many places that one run alone would take longer than a test may. So each run lists the places that it finds and
+  # tries a part of them, once. Threads come in another order each time, so all parts together aren't every place. If one is red: the
+  # same command with these variables, and with the CARRICK_SEED of the log.
   long-cases:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
