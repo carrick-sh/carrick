@@ -7,8 +7,10 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS, REACH, check, must, wrong,
-    x86::{DOORBELL_PORT, HALT_PORT, StealTime},
+    BootRecord, MAX_CPUS, REACH, check,
+    image::Soon,
+    must, wrong,
+    x86::{DOORBELL_PORT, HALT_PORT, NEVER_BRINGS, SOON_PORT, StealTime},
 };
 use core::{
     arch::{asm, global_asm},
@@ -640,6 +642,18 @@ unsafe impl Arch for X86 {
         if to.fetch_or(CpuHead::WAKE, SeqCst) == 0 {
             interrupts::wake(cpu);
         }
+    }
+    fn wanted_soon(which: Soon) -> Hears {
+        if !spaces::host_brings_images() {
+            return Hears::Nothing;
+        }
+        let mut says = which.number();
+        // SAFETY: leaves for the host, which comes back past the OUT, and changes nothing but EAX.
+        unsafe { asm!("out {}, eax", const SOON_PORT, inout("eax") says) }
+        if says == NEVER_BRINGS && !wrong!(ANoIsntHeard) {
+            return Hears::Nothing;
+        }
+        Hears::ThisOne
     }
     fn doorbell() {
         // SAFETY: leaves for the host, which comes back past the OUT. The CPU finishes every store

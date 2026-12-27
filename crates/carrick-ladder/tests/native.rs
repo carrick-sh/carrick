@@ -769,6 +769,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         takes: 0,
         touches: None,
         pairs: None,
+        beside: None,
         threads: None,
         starts: Starts(1),
         finds: Finds::OnlyItsOwn,

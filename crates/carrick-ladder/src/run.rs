@@ -184,6 +184,16 @@ pub fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
         bytes,
     }
 }
+/// How often the kernel tells its host which part of an image it will want soon: so often, if the host can bring many pages at once.
+/// Any other host hears nothing.
+pub fn if_it_brings(times: u64) -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let brings = carrick_kvm::brings_images().expect("KVM");
+    // Neither a Mac nor a soft CPU has a call for it.
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let brings = false;
+    if brings { times } else { 0 }
+}
 /// With these files, and what carrick puts into each image.
 pub fn image_of(files: Vec<InRoot>) -> Image {
     packed(Packer::new(), files)
