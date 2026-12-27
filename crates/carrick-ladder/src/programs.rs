@@ -600,13 +600,13 @@ pub enum InTheWay {
     /// Each builds a tree and frees it, node by node. musl's allocator has one lock for all of them.
     InTheAllocator { count: u32, levels: u32 },
     /// Two threads. One wakes the other in each round, both compute, and the first waits for the second.
-    InPhases { work: Thousands, before: BeforeEach },
+    InPhases { work: Pieces, before: BeforeEach },
 }
-/// How long each of them computes in a round. A step takes about a nanosecond.
+/// How long each of them computes in a round. A piece takes about a microsecond.
 ///
-/// Bare: a count of thousands of steps.
+/// Bare: a count of pieces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Thousands(pub u32);
+pub struct Pieces(pub u32);
 /// What two threads do before each round in which they compute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeforeEach {
@@ -641,7 +641,7 @@ impl InTheWay {
             }
             InTheWay::InTheAllocator { count, levels } => format!("{count} {levels} {rounds}"),
             InTheWay::InPhases {
-                work: Thousands(work),
+                work: Pieces(work),
                 before,
             } => match before {
                 BeforeEach::Nothing => format!("{rounds} {work}"),
@@ -663,12 +663,11 @@ impl InTheWay {
                 format!("threads={count}\nnodes={nodes}\neach_tree_was_whole=true\n")
             }
             InTheWay::InPhases {
-                work: Thousands(work),
-                ..
+                work: Pieces(work), ..
             } => {
                 let each = u64::from(rounds) * u64::from(work);
                 format!(
-                    "rounds with work: {rounds}\nthousands of steps, by the first: {each}\nand by the second: {each}\n"
+                    "rounds with work: {rounds}\npieces of work by the first: {each}\nand by the second: {each}\n"
                 )
             }
         }
@@ -809,7 +808,7 @@ impl Timed {
     /// Two threads that hand each other half of the work.
     const fn in_phases(
         name: &'static str,
-        work: Thousands,
+        work: Pieces,
         before: BeforeEach,
         rounds: Rounds,
     ) -> Timed {
@@ -1004,28 +1003,23 @@ pub const TIMED: &[Timed] = &[
     },
     // Work that is handed out has to begin at once, though whoever wakes a thread often sleeps soon after that (#5236). What it may lose
     // stands beside the program: `facts/phases.rs`.
-    Timed::in_phases(
-        "phases-20",
-        Thousands(20),
-        BeforeEach::Nothing,
-        Rounds(60_000),
-    ),
+    Timed::in_phases("phases-20", Pieces(20), BeforeEach::Nothing, Rounds(60_000)),
     Timed::in_phases(
         "phases-100",
-        Thousands(100),
+        Pieces(100),
         BeforeEach::Nothing,
         Rounds(15_000),
     ),
     Timed::in_phases(
         "phases-500",
-        Thousands(500),
+        Pieces(500),
         BeforeEach::Nothing,
         Rounds(3_000),
     ),
     // The worst that we could think of for a guess.
     Timed::in_phases(
         "phases-change",
-        Thousands(300),
+        Pieces(300),
         BeforeEach::TwoShort,
         Rounds(5_000),
     ),

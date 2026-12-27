@@ -270,6 +270,12 @@ carrick_wire::mistakes! {
     /// A CPU has put off a wake for nothing, and does it again at the next one.
     AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
         says "wakes after a wrong guess"];
+    /// The same once it has shown it twice again. So a program with two short rounds before each long one loses each time.
+    AWrongGuessCostsNothing => ["carrick-ladder debts::who_is_wrong_each_time_seldom_owes"
+        says "wakes put off by a program that is wrong each time"];
+    /// The waker sleeps soon, and that's enough, though the woken one works for long.
+    OneIsEnough => ["carrick-ladder debts::one_that_works_for_long_is_never_carried"
+        says "wakes for one that works for long"];
     /// A CPU has nothing to do, and turns off the alarm that nobody waits for any more. The next thread sets it again.
     AnIdleCpuTakesItsAlarmBack => [
         "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",

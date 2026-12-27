@@ -7,8 +7,8 @@
 //!
 //! Its argument is one text, such as `1000 100`:
 //! - so many rounds;
-//! - so many steps of work in each, in thousands. A step is one multiplication that needs the one before it, so 1,000 take about a
-//!   microsecond;
+//! - so many pieces of work for each of them in a round. A piece takes about a microsecond, and never asks a clock: whoever shares a CPU
+//!   has just as much to do;
 //! - `after-two-short`: before each round there are two in which nobody computes. Whoever goes by the last rounds is wrong each time.
 
 mod shared;
@@ -24,7 +24,7 @@ use shared_signals::*;
 #[derive(Clone, Copy)]
 struct Work {
     rounds: u64,
-    thousands: u64,
+    pieces: u64,
     two_short: bool,
 }
 impl Work {
@@ -37,7 +37,7 @@ impl Work {
                 (digit < 10).then_some(all * 10 + digit)
             })
         };
-        let (rounds, thousands) = (number()?, number()?);
+        let (rounds, pieces) = (number()?, number()?);
         let two_short = match words.next() {
             None => false,
             Some(b"after-two-short") => true,
@@ -45,7 +45,7 @@ impl Work {
         };
         (rounds > 0 && words.next().is_none()).then_some(Work {
             rounds,
-            thousands,
+            pieces,
             two_short,
         })
     }
@@ -56,7 +56,7 @@ impl Work {
                 round(0);
                 round(0)
             }
-            round(self.thousands)
+            round(self.pieces)
         }
     }
 }
@@ -68,7 +68,7 @@ static TURN: Turn = Turn(AtomicU32::new(FIRST));
 const FIRST: u32 = 0;
 const SECOND: u32 = 1;
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
-static THOUSANDS: AtomicU64 = AtomicU64::new(0);
+static PIECES: AtomicU64 = AtomicU64::new(0);
 static TWO_SHORT: AtomicU32 = AtomicU32::new(0);
 /// How much work the second one has done.
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -94,30 +94,30 @@ fn gives_it_to(whom: u32) {
     TURN.0.store(whom, Ordering::Release);
     must(call(FUTEX, [at(), WAKE | PRIVATE, 1]));
 }
-/// So many thousands of steps. Says how many it has done.
-fn computes(thousands: u64) -> u64 {
+/// So many pieces of work. Says how many it has done.
+fn computes(pieces: u64) -> u64 {
     let mut value = black_box(3u64);
-    for _ in 0..thousands * 125 {
-        // Eight to a turn of the loop. None can begin before the last one is done.
+    for _ in 0..pieces * 200 {
+        // None of these can begin before the last one is done.
         value = value.wrapping_mul(5).wrapping_mul(value | 1);
         value = value.wrapping_mul(7).wrapping_mul(value | 1);
         value = value.wrapping_mul(9).wrapping_mul(value | 1);
         value = value.wrapping_mul(11).wrapping_mul(value | 1);
     }
     black_box(value);
-    thousands
+    pieces
 }
 
 extern "C" fn second(_: u64) {
     let work = Work {
         rounds: ROUNDS.load(Ordering::Relaxed),
-        thousands: THOUSANDS.load(Ordering::Relaxed),
+        pieces: PIECES.load(Ordering::Relaxed),
         two_short: TWO_SHORT.load(Ordering::Relaxed) != 0,
     };
     let mut done = 0;
-    work.each(|thousands| {
+    work.each(|pieces| {
         waits_for(SECOND);
-        done += computes(thousands);
+        done += computes(pieces);
         gives_it_to(FIRST)
     });
     DONE.store(done, Ordering::Relaxed)
@@ -128,17 +128,17 @@ fn main(start: Start) {
         no_such_part()
     };
     ROUNDS.store(work.rounds, Ordering::Relaxed);
-    THOUSANDS.store(work.thousands, Ordering::Relaxed);
+    PIECES.store(work.pieces, Ordering::Relaxed);
     TWO_SHORT.store(work.two_short.into(), Ordering::Relaxed);
     let thread = Thread::new(second, 0);
     let mut done = 0;
-    work.each(|thousands| {
+    work.each(|pieces| {
         gives_it_to(SECOND);
-        done += computes(thousands);
+        done += computes(pieces);
         waits_for(FIRST)
     });
     thread.join();
     say(b"rounds with work: ", work.rounds as i64);
-    say(b"thousands of steps, by the first: ", done as i64);
+    say(b"pieces of work by the first: ", done as i64);
     say(b"and by the second: ", DONE.load(Ordering::Relaxed) as i64);
 }
