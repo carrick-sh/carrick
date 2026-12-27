@@ -1438,6 +1438,8 @@ fn a_sibling_cuts_a_read_of_the_input_short() {
     let second = all.here();
     all.moves(READ, [0, 100], OWN, Errno::EINTR.into());
     all.finds_at(HANDLED, 1);
+    // It stays until the first thread sleeps, or that would find nobody to wait for.
+    all.comes_to(SECOND);
     all.leaves();
     let begins = all.here();
     all.0.push(Step::Store(FAR, 0));
@@ -1448,13 +1450,14 @@ fn a_sibling_cuts_a_read_of_the_input_short() {
     all.comes_to(FIRST);
     all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
     all.joins(2, NUMBER);
-    all.comes_to(SECOND);
+    all.comes_to(THIRD);
     all.moves(READ, [0, 100], OWN, super::bytes(4));
     all.ends();
     alone("threads::a_sibling_cuts_a_read_of_the_input_short", || {
         let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
+        host.hold(THIRD);
         launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
         let first = slow.keep_the_recv(&mut host);
         host.brings(first, b"1");
@@ -1463,8 +1466,10 @@ fn a_sibling_cuts_a_read_of_the_input_short() {
         slow.serve(&mut host, |_, _| ());
         let at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         assert_eq!(at, [SECOND], "the signal has cut the sibling's read short");
-        host.brings(recv, b"late");
         host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.brings(recv, b"late");
+        host.let_go(THIRD);
         slow.serve(&mut host, |_, _| ());
         let end = slow.news.last();
         assert_eq!(end, Some(&(1, EXITED)), "the next read has what came late");
