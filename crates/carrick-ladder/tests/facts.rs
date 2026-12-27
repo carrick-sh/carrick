@@ -323,6 +323,33 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            otherwise_on_linux: &[facts::OlderLinux {
+                version: "6.12",
+                why: "",
+            }],
+            ..PLAIN
+        },
+        Facts {
+            otherwise_on_linux: &[facts::OlderLinux {
+                version: "",
+                why: "differs",
+            }],
+            ..PLAIN
+        },
+        Facts {
+            otherwise_on_linux: &[
+                facts::OlderLinux {
+                    version: "6.12",
+                    why: "first",
+                },
+                facts::OlderLinux {
+                    version: "6.12",
+                    why: "duplicate",
+                },
+            ],
+            ..PLAIN
+        },
+        Facts {
             too_slow_on_soft_arm64: nothing,
             ..PLAIN
         },
