@@ -21,6 +21,11 @@
 //!   those leaves at once.
 //! - `execve`: the first thread becomes another program, which is this one with only one argument, and that ends.
 //!
+//! And one that waits for the end of its input, for a test that runs other programs beside it:
+//!
+//! - `waits`: one thread computes, one sleeps at a futex, and one reads the input. Once all are there, process 1 says so, and the
+//!   process ends when the input ends. `N` doesn't count.
+//!
 //! These ask for what carrick doesn't have yet. `tests/children.rs` lists each with the piece that it waits for:
 //!
 //! - `execve_other`: as `execve`, but the fifth thread becomes the other program, once the first one sleeps.
@@ -66,6 +71,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
+const CLOSE: u64 = number(3, 57);
 const MMAP: u64 = number(9, 222);
 const SCHED_YIELD: u64 = number(24, 124);
 const CLONE: u64 = number(56, 220);
@@ -105,14 +111,22 @@ fn exit(code: u64) -> ! {
 /// This thread alone.
 fn leave(code: u64) -> ! {
     call(EXIT, [code]);
-    loop {}
+    exit(1)
 }
-/// Its answer, or this program ends with 1.
+/// Its answer, or this program says what the call answered and ends with 1.
 fn must(answer: i64) -> u64 {
     if answer < 0 {
-        exit(1)
+        stop(answer)
     }
     answer as u64
+}
+/// A call has answered what it never should. Nobody would wake whoever waits for what it was to do, so the whole program ends.
+fn stop(answer: i64) -> ! {
+    say(
+        b"this program can't go on. A call has answered -",
+        answer.unsigned_abs(),
+    );
+    exit(1)
 }
 /// The words, a number and a newline, all in one `write`.
 fn say(words: &[u8], number: u64) {
@@ -171,13 +185,22 @@ const PRIVATE: u64 = 128;
 /// Sleeps here for as long as the word is 0, which in this program is for ever.
 fn sleep_at(word: &AtomicU32) -> ! {
     loop {
-        call(FUTEX, [&raw const *word as u64, WAIT | PRIVATE, 0]);
+        waits_at(word, WAIT | PRIVATE, 0)
+    }
+}
+/// futex(2) says that a wait comes back with 0 when it was woken, and with EAGAIN if the word isn't what it was. Anything else ends
+/// the program.
+fn waits_at(word: &AtomicU32, how: u64, was: u32) {
+    const EAGAIN: i64 = -11;
+    let answer = call(FUTEX, [&raw const *word as u64, how, was.into()]);
+    if answer != 0 && answer != EAGAIN {
+        stop(answer)
     }
 }
 /// How many sleep at this word. FUTEX_REQUEUE says how many it has moved, and moving them from there to there changes nothing.
 fn sleepers_at(word: &AtomicU32) -> i64 {
     let at = &raw const *word as u64;
-    call(FUTEX, [at, REQUEUE | PRIVATE, 0, i32::MAX as u64, at])
+    must(call(FUTEX, [at, REQUEUE | PRIVATE, 0, i32::MAX as u64, at])) as i64
 }
 /// Waits until the kernel has put a 0 at this word of CLONE_CHILD_CLEARTID. Its wake isn't private.
 fn gone(word: &AtomicU32) {
@@ -186,7 +209,7 @@ fn gone(word: &AtomicU32) {
         if now == 0 {
             return;
         }
-        call(FUTEX, [&raw const *word as u64, WAIT, now.into()]);
+        waits_at(word, WAIT, now)
     }
 }
 
@@ -336,6 +359,7 @@ enum How {
     Clone3,
     Rseq,
     Robust,
+    Waits,
 }
 use How::*;
 impl How {
@@ -350,6 +374,7 @@ impl How {
             b"clone3" => Clone3,
             b"rseq" => Rseq,
             b"robust" => Robust,
+            b"waits" => Waits,
             _ => exit(2),
         }
     }
@@ -489,15 +514,13 @@ extern "C" fn sleeps(_: u64) {
 extern "C" fn reads(_: u64) {
     READS.store(1, SeqCst);
     let byte = 0u8;
-    loop {
-        call(READ, [SILENT.load(SeqCst), &raw const byte as u64, 1]);
-    }
+    // Nobody writes there, and this thread has the other end too. So `read` never comes back, unless it has nothing to read from.
+    stop(call(READ, [SILENT.load(SeqCst), &raw const byte as u64, 1]))
 }
 extern "C" fn makes(_: u64) {
     loop {
-        if thread(STACKS.load(SeqCst), 0, None, 0, None) > 0 {
-            MADE.fetch_add(1, SeqCst);
-        }
+        must(thread(STACKS.load(SeqCst), 0, None, 0, None));
+        MADE.fetch_add(1, SeqCst);
     }
 }
 /// Once the first thread sleeps beside the one that sleeps anyway, one more thread is made, and the process ends at once.
@@ -522,23 +545,59 @@ extern "C" fn another_becomes(_: u64) {
 }
 extern "C" fn goes(_: u64) {
     while GO.load(SeqCst) == 0 {
-        call(FUTEX, [&raw const GO as u64, WAIT | PRIVATE, 0]);
+        waits_at(&GO, WAIT | PRIVATE, 0)
     }
     leave(CODE)
 }
 
-/// The `number`th child, whose threads end in this way. For `kill` it says on `ready` once all of them are where they should be.
-fn child(how: How, number: u64, ready: [u64; 2]) {
+/// For `waits`: once process 1 has said that all are there, the reader may read its input.
+extern "C" fn reads_its_input(_: u64) {
+    READS.store(1, SeqCst);
+    while GO.load(SeqCst) == 0 {
+        waits_at(&GO, WAIT | PRIVATE, 0)
+    }
+    let mut bytes = [0u8; 64];
+    loop {
+        match call(READ, [0, bytes.as_mut_ptr() as u64, bytes.len() as u64]) {
+            0 => exit(CODE),
+            more if more > 0 => {}
+            error => stop(error),
+        }
+    }
+}
+/// `waits`: a computing thread, one that sleeps at a futex, and one that reads this process's input, as in a child of `exit_group`. Once
+/// all of them are there, process 1 says so and sleeps at the futex too. The process ends with `exit_group` when its input ends, or
+/// when somebody kills it.
+fn waits() -> ! {
+    STACKS.store(stacks(ITS_STACKS), SeqCst);
+    new(1, computes);
+    new(2, sleeps);
+    new(3, reads_its_input);
+    until(|| COMPUTED.load(SeqCst) > 0 && sleepers_at(&ASLEEP) == 1 && sleepers_at(&GO) == 1);
+    say(b"all are there: ", 4);
+    GO.store(1, SeqCst);
+    must(call(FUTEX, [&raw const GO as u64, WAKE | PRIVATE, 1]));
+    sleep_at(&ASLEEP)
+}
+
+/// The `number`th child, whose threads end in this way. For `kill` it says on a pipe of its own once all of them are where they
+/// should be. If it ends before, its parent finds the end of the pipe, and doesn't kill it.
+fn child(how: How, number: u64) {
+    let ready = if how == IsKilled { pipe() } else { [0; 2] };
     let child = fork();
     if child != 0 {
         if how == IsKilled {
+            must(call(CLOSE, [ready[1]]));
             let byte = 0u8;
-            if call(READ, [ready[0], &raw const byte as u64, 1]) != 1 {
-                exit(1)
+            if must(call(READ, [ready[0], &raw const byte as u64, 1])) == 1 {
+                must(call(KILL, [child, SIGKILL]));
             }
-            must(call(KILL, [child, SIGKILL]));
+            must(call(CLOSE, [ready[0]]));
         }
         return;
+    }
+    if how == IsKilled {
+        must(call(CLOSE, [ready[0]]));
     }
     STACKS.store(stacks(ITS_STACKS), SeqCst);
     if how == Exits {
@@ -569,7 +628,9 @@ fn child(how: How, number: u64, ready: [u64; 2]) {
         IsKilled => {
             new(4, makes);
             until(|| MADE.load(SeqCst) > 0);
-            must(call(WRITE, [ready[1], c"!".as_ptr() as u64, 1]));
+            if call(WRITE, [ready[1], c"!".as_ptr() as u64, 1]) != 1 {
+                exit(1)
+            }
             sleep_at(&ASLEEP)
         }
         Becomes => {
@@ -599,10 +660,8 @@ extern "C" fn main(stack: *const u64) -> ! {
     let digits = all.iter();
     let all = digits.fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
 
-    // The same for every way and number, before anything is counted: the stacks of `return`, and the pipe where a child says that it
-    // may be killed.
+    // The same for every way and number, before anything is counted.
     let stacks = stacks(AT_ONCE);
-    let ready = pipe();
     if how.has_children() {
         let children = all / EACH;
         let one_ends = || {
@@ -614,9 +673,11 @@ extern "C" fn main(stack: *const u64) -> ! {
             if n >= AT_ONCE {
                 one_ends()
             }
-            child(how, n, ready);
+            child(how, n);
         }
         (0..children.min(AT_ONCE)).for_each(|_| one_ends());
+    } else if how == Waits {
+        waits()
     } else {
         one_process(how, all, stacks);
     }
