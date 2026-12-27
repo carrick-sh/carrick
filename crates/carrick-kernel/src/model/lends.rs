@@ -18,7 +18,8 @@
 //! That takes four CPUs with a kill, and each lock of its own is one more place to stop at. So there the limits are lower, and those with
 //! many locks and with one differ: a scenario with 0 still tries each order in which the CPUs can take turns wherever one of them sleeps,
 //! waits for a lock or is through, and so it's over in seconds. With 1, `a_borrowers_first_thread_leaves_beside_a_kill` with many locks
-//! has 68,071 orders and takes about two minutes. It held when that was tried by hand.
+//! has 68,071 orders and takes about two minutes, and `a_borrowers_second_one_becomes_another_beside_a_kill` with one lock has 110,682
+//! and takes more than three. Both held when that was tried by hand. The latter with many locks wasn't through after ten minutes.
 //!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
 use super::{
