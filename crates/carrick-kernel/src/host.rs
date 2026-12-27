@@ -342,11 +342,15 @@ impl<S: Sys> HostPort<S> {
             let Some(slot) = must(next.ok(), "SLOT: the host answered what isn't a slot") else {
                 return any;
             };
-            if !wrong!(OnlyInterruptsCount) {
+            let is_late = wrong!(TheHostsWakeIsTheProgramsOwn);
+            if !(is_late || wrong!(OnlyInterruptsCount)) {
                 // The host may see that we have it, and then it sends no interrupt.
                 came.set(true)
             }
             self.hand_over(at, slot);
+            if is_late {
+                came.set(true)
+            }
             any = true
         }
     }

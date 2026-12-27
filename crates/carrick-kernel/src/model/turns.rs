@@ -2,7 +2,7 @@
 //! alarm. Each loom thread is a CPU, and the last one makes the calls. There are no stacks, spaces or gates here.
 //!
 //! A program can also wake others in a call. Then its CPU may owe the wake (#5236), and pays before the program goes on. After each hold
-//! of the queue the rule about that is checked: [`RunQueue::check_nobody_is_left`].
+//! of the queue the rules about that are checked: [`RunQueue::check_nobody_is_left`] and [`RunQueue::check_its_wait`].
 //!
 //! **What it can't see:** how long a slice is, and what a CPU does between two looks at the queue. An alarm that is set always rings.
 use crate::sched::{Joins, PutAction, Rest, RunQueue, Seat, Wakes};
@@ -37,6 +37,7 @@ carrick_model::scenarios! {
     the_waker_is_moved_off_its_cpu = waker_is_moved, Some(1);
     a_cpu_runs_out_of_work_beside_a_debt = idle_beside_debt, Some(1);
     the_owed_one_is_moved = owed_is_moved, Some(1);
+    the_owed_one_may_run_on_two_of_three = owed_for_two_of_three, Some(1);
 }
 
 const BOTH: u64 = 0b11;
@@ -169,6 +170,9 @@ impl<const CPUS: usize> Machine<CPUS> {
         let mut queue = self.queue.lock().unwrap();
         let r = f(&mut queue);
         queue.check_nobody_is_left();
+        for program in &self.programs {
+            queue.check_its_wait(&program.seat)
+        }
         r
     }
     /// Program `n` is on this CPU, and wakes the next `who` of them in a call.
@@ -184,7 +188,7 @@ impl<const CPUS: usize> Machine<CPUS> {
             match self.hold(|queue| unsafe { queue.put_by_call(seat, CpuId(id as u32)) }) {
                 PutAction::Wake(cpu) => self.wake(cpu),
                 PutAction::ArmOwnSlice => before.alarm = true,
-                PutAction::Owes => {
+                PutAction::Owes { .. } => {
                     assert!(!before.owes, "a CPU owes two wakes");
                     before.owes = true
                 }
@@ -574,6 +578,19 @@ fn idle_beside_debt() {
     let machine = Machine::<3>::new(&[
         (ALL_THREE, woken),
         (ALL_THREE, Until::HadATurn(3)),
+        (ALL_THREE, Until::HadATurn(1)),
+    ]);
+    machine.whole(|| {
+        machine.queue(2);
+        machine.queue(0)
+    })
+}
+/// The owed one may run on the waker's CPU and on one other, and the third CPU runs out of work meanwhile. It can't help.
+fn owed_for_two_of_three() {
+    let woken = Until::HasWoken { who: 1, all: 3 };
+    let machine = Machine::<3>::new(&[
+        (ZERO_AND_ONE, woken),
+        (ZERO_AND_ONE, Until::HadATurn(3)),
         (ALL_THREE, Until::HadATurn(1)),
     ]);
     machine.whole(|| {
