@@ -16,7 +16,10 @@ use core::mem;
 
 /// How many looks one hold of `SignalsL` or `FamilyL` has: at a thread, at a process, or at the start of a [`Walk`]. No hold may take
 /// more than 6,000 steps, because it is a spinlock.
-const PORTION: usize = fewer_in_the_model!(64);
+///
+/// In the model that is one start and one thread. With less, nobody would ever be told in the hold in which a signal is sent, and no model
+/// could notice what goes wrong there.
+const PORTION: usize = 1 + fewer_in_the_model!(63);
 
 /// How many looks are left in this hold. Whoever takes the lock makes one, and everybody who does something in that hold spends from the
 /// same one, for however many processes.
