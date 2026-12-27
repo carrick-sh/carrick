@@ -1,0 +1,31 @@
+name: ceiling
+on:
+  push:
+    branches: [try/5236-ceiling]
+permissions:
+  contents: read
+jobs:
+  ceiling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      # Another machine ends here at once, as a failure.
+      - run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -q 'model name.*6975P-C' /proc/cpuinfo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: |
+          command -v bpftrace || { sudo apt-get update -q; sudo apt-get install -y -q bpftrace; }
+      - run: rustup toolchain install --no-self-update
+      - run: echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+      - run: scripts/ceiling.sh
