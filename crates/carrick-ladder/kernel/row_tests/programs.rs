@@ -9,7 +9,7 @@ use carrick_kernel::{Kill, Process, Thread};
 use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
-use carrick_wire::{Event, How, StartError};
+use carrick_wire::{Event, How, StartError, WakeKind};
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 
 /// Whether `test` is one of these. Then it has passed.
@@ -212,7 +212,6 @@ impl Row<'_, '_, '_> {
             spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
             assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
             if n % 2 == 0 {
-                self.end_of(&keeper);
                 the_other_cpu_computes();
                 let other = 1 - Cpu::cpu().id.0;
                 self.kill_and_check_rung(
@@ -223,8 +222,8 @@ impl Row<'_, '_, '_> {
                 );
             } else {
                 self.kill_it_computes(&process, n);
-                self.end_of(&keeper);
             }
+            self.end_of(&keeper);
             self.give_turn_to(NOBODYS);
             round_done();
         }
@@ -338,7 +337,7 @@ fn trace_heads() -> [u64; 2] {
     ]
 }
 
-/// True if `nudge` wrote `Event::Wake(cpu, 1)` on either CPU's trace ring between `before` and `after`.
+/// True if `nudge` wrote `Event::Wake(cpu, WakeKind::Nudge)` on either CPU's trace ring between `before` and `after`.
 fn rung_between(before: [u64; 2], after: [u64; 2], cpu: u32) -> bool {
     for src in 0..2u32 {
         let ring = trace_of(src);
@@ -349,7 +348,7 @@ fn rung_between(before: [u64; 2], after: [u64; 2], cpu: u32) -> bool {
             let entry = &ring.entries[idx as usize % len];
             if entry.event.load(Relaxed) == Event::Wake as u32
                 && entry.a.load(Relaxed) == cpu as u64
-                && entry.b.load(Relaxed) == 1
+                && entry.b.load(Relaxed) == WakeKind::Nudge as u64
             {
                 return true;
             }
