@@ -111,7 +111,8 @@ carrick_wire::mistakes! {
     /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
-    LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"] only_waits 0;
+    LooksThenClears => ["carrick-ladder a_reply_comes_just_before_the_note_is_cleared"
+        says "a CPU sleeps, and a reply lies there"];
     /// A CPU checks `asks_pocket` before clearing `CpuHead::pending`, so a wake arriving in between
     /// is cleared and lost.
     PocketAskBeforePendingClear => [

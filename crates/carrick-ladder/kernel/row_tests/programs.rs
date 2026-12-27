@@ -304,44 +304,37 @@ impl Row<'_, '_, '_> {
         static PAGE_SEEN: Seen = Seen(core::cell::UnsafeCell::new([1; 4096]));
 
         let frames = &<Machine as carrick_mem::Sys>::memory().frames;
-        let (mut met, mut most) = (0u64, 0u64);
-        for n in 0..rounds() {
-            // The other CPU sleeps, so its pocket is empty: what is neither free nor counted as
-            // out is the kernel's own.
-            let other = 1 - Cpu::cpu().id.0;
-            spin_until(|| last_event(other) == Event::Idle as u32);
-            let out = super::left(
+        let out_now = || {
+            super::left(
                 carrick_wire::Count::FrameOut,
                 carrick_wire::Count::FrameBack,
-            );
-            let own = frames.all().0 as u64 - out - frames.free(&mut self.at.lend()).0 as u64;
-            if n < 2 {
-                shared().out[4 + n as usize].store(own, Relaxed)
-            }
-            if n == 100 {
-                shared().out[6].store(own, Relaxed)
-            }
-            if n == 101 {
-                shared().out[7].store(
-                    super::left(
-                        carrick_wire::Count::PieceOut,
-                        carrick_wire::Count::PieceBack,
-                    ),
-                    Relaxed,
-                )
-            }
+            )
+        };
+        let other = 1 - Cpu::cpu().id.0;
+        let cap = carrick_kernel::POCKET_CAP as u64;
+        // Wait for the other CPU to sleep (so its pocket is empty) before recording the baseline.
+        spin_until(|| last_event(other) == Event::Idle as u32);
+        let settled = out_now() + frames.free(&mut self.at.lend()).0 as u64;
+        let (mut met, mut most) = (0u64, 0u64);
+        for n in 0..rounds() {
+            // Wait until both the other CPU sleeps and every page freed by the previous round has
+            // finished coming back, so `own` reflects only the kernel's own heap frames.
+            spin_until(|| {
+                last_event(other) == Event::Idle as u32
+                    && out_now() + frames.free(&mut self.at.lend()).0 as u64 == settled
+            });
+            let own = frames.all().0 as u64 - settled;
             let computes = self.toy(toy!("toy_spins"));
             self.has_loaded(&computes);
             the_other_cpu_computes();
-            let out = super::left(
-                carrick_wire::Count::FrameOut,
-                carrick_wire::Count::FrameBack,
-            );
+            let out = out_now();
             let seen = frames.free(&mut self.at.lend()).0 as u64;
             let there = frames.all().0 as u64 - out - own;
             let rests = there.saturating_sub(seen);
-            met += u64::from(rests > 0);
-            most = most.max(rests);
+            if rests > 0 && rests <= cap {
+                met += 1;
+                most = most.max(rests);
+            }
             // SAFETY: only the first thread uses `TAKEN` and `PAGE_SEEN`.
             let taken = unsafe { &mut *TAKEN.0.get() };
             // SAFETY: as above.
@@ -356,11 +349,7 @@ impl Row<'_, '_, '_> {
                 taken[many] = Some(frame);
                 many += 1;
             }
-            let after = super::left(
-                carrick_wire::Count::FrameOut,
-                carrick_wire::Count::FrameBack,
-            );
-            shared().out[3].store(own, Relaxed);
+            let after = out_now();
             assert_eq!(
                 after,
                 frames.all().0 as u64 - own,

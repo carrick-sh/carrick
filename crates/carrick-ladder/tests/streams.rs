@@ -3,6 +3,7 @@
 //!
 //! The host answers when a test says so. So "the kernel doesn't do that yet" is a kernel that sleeps, and not
 //! some time in which nothing came.
+use carrick_arch::CpuId;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
@@ -17,7 +18,8 @@ use carrick_ladder::{
     },
 };
 use carrick_wire::{
-    End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
+    Count, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, StartError,
+    StreamId,
 };
 use std::collections::BTreeMap;
 
@@ -1296,4 +1298,45 @@ fn in_any_order(mut host: Host) {
         host.answer(asked, reply)
     }
     stop(host)
+}
+
+/// A reply that comes just before its CPU clears the note is found by the look after that.
+#[test]
+fn a_reply_comes_just_before_the_note_is_cleared() {
+    alone("a_reply_comes_just_before_the_note_is_cleared", || {
+        let mut host = boot(1);
+        launch(&mut host, 1, [0, 1, 2], &code(&[LEAVE]));
+        let mut closes = Vec::new();
+        let mut others = Vec::new();
+        loop {
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Close { .. } => closes.push(asked),
+                    Request::Open { .. }
+                    | Request::Recv { .. }
+                    | Request::Send { .. }
+                    | Request::NextCommand { .. }
+                    | Request::Report { .. } => others.push(asked),
+                }
+            }
+            // One at a time, and each to a kernel that sleeps.
+            let Some(asked) = others.pop() else { break };
+            host.answer(asked, DONE)
+        }
+        // If `LooksThenClears` already lost a reply during startup, the CPU sleeps before both
+        // `Close` requests arrive.
+        assert_eq!(closes.len(), 2, "a CPU sleeps, and a reply lies there");
+        let [first, second] = <[Asked; 2]>::try_from(closes).expect("two outputs");
+        let before = carrick_ladder::fake_cpu::total(Count::Reply);
+        host.hold(Host::CLEARS);
+        host.answer(first, DONE);
+        assert!(host.next_request().is_none());
+        assert_eq!(host.held(), [(CpuId(0), Host::CLEARS)]);
+        host.answer(second, DONE);
+        host.let_go(Host::CLEARS);
+        assert!(host.next_request().is_none());
+        let seen = carrick_ladder::fake_cpu::total(Count::Reply) - before;
+        assert_eq!(seen, 2, "a CPU sleeps, and a reply lies there");
+        stop(host)
+    })
 }

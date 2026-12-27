@@ -159,7 +159,6 @@ impl<S: Sys> ThisCpu<S> {
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
-                (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
             }
             if wrong!(PocketAskBeforePendingClear) {
                 self.ground.memory.frames.empty_pocket_if_asked(at);
@@ -326,6 +325,9 @@ impl<A: Arch> Sys for Real<A> {
     fn after_copy() {
         A::after_copy()
     }
+    fn before_pending_clear() {
+        A::before_pending_clear()
+    }
     fn with_pocket<R>(f: impl FnOnce(&mut carrick_mem::Pocket<Self>) -> R) -> Option<R> {
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps,
         // switches CPUs, or calls `catch_up`.
@@ -397,7 +399,8 @@ impl<A: Arch> Sys for Real<A> {
 /// in user mode or at a user-copy breakpoint where it cannot answer `Arch::wake`.
 ///
 /// # Safety
-/// The caller must hold no `HeapL` or `Drain` lock and have no active `At` token on this CPU.
+/// The caller must hold no `HeapL` or `Drain` lock on this CPU. A user-copy caller may hold an
+/// active `At` token that carries no spinlock (`MayWaitForever`).
 #[cfg(not(target_os = "none"))]
 pub unsafe fn empty_pocket_here<A: Arch>() {
     // SAFETY: the caller's.
@@ -412,7 +415,8 @@ pub unsafe fn empty_pocket_here<A: Arch>() {
 /// booted with pockets disabled never fills one.
 ///
 /// # Safety
-/// The caller must hold no `HeapL` lock and have no active `At` token on this CPU.
+/// The caller must hold no `HeapL` lock on this CPU. A user-copy caller may hold an active `At`
+/// token that carries no spinlock (`MayWaitForever`).
 #[cfg(not(target_os = "none"))]
 pub unsafe fn pocket_state_here<A: Arch>() -> (Pages, carrick_mem::PocketCpus) {
     // SAFETY: the caller's.

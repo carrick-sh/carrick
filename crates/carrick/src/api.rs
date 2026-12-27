@@ -301,6 +301,22 @@ impl Builder {
     pub fn start(self, within: Duration) -> Result<Machine, Error> {
         self.start_with(within, |link| link)
     }
+    fn boot_start<'a>(
+        &self,
+        cpus: CpuCount,
+        facts: &'a carrick_machine::HostFacts,
+        seed: [u8; 32],
+        wall: carrick_wire::WallTime,
+    ) -> Start<'a> {
+        Start {
+            cpus,
+            facts,
+            seed,
+            wall,
+            pockets: self.pockets,
+            own: 0,
+        }
+    }
     /// What a CPU rings may be something else in a test.
     fn start_with(
         self,
@@ -325,14 +341,7 @@ impl Builder {
         let made = threads::deaf(|| backend::create(&cfg, self.kick_signal, bell));
         let (vm, facts) = made.map_err(Error::Host)??;
         let initial_wall = wall_at_zero(facts.counter_hz, || vm.now(), &self.wall);
-        let first = Start {
-            cpus,
-            facts: &facts,
-            seed,
-            wall: initial_wall,
-            pockets: self.pockets,
-            own: 0,
-        };
+        let first = self.boot_start(cpus, &facts, seed, initial_wall);
         let loaded = kernel.load(vm.ram(), &first)?;
         let vm = Arc::new(vm);
         link.connect(vm.clone(), loaded.record);
@@ -885,6 +894,33 @@ mod tests {
             let changes = others.iter().any(|other| other[place] != *byte);
             assert!(changes, "byte {place} of a seed is always {byte}");
         }
+    }
+    /// Verifies that [`Builder::without_pockets`] flows through `Start` into `BootRecord::no_pockets`,
+    /// while the default builder leaves pockets enabled.
+    #[test]
+    fn without_pockets_reaches_the_boot_record() {
+        let facts = carrick_machine::HostFacts {
+            counter_hz: std::num::NonZeroU64::MIN,
+            max_ram: RAM,
+            images_base: RAM_BASE,
+            images_len: 0,
+            platform: [0; 4],
+        };
+        let ram = carrick_machine::GuestRam::new(RAM_BASE, RAM).expect("RAM");
+        let cpus = CpuCount::new(2).expect("two CPUs");
+        let load = |b: Builder| {
+            let start = b.boot_start(cpus, &facts, [0; 32], carrick_wire::WallTime(0));
+            KernelFile::none()
+                .load(&ram, &start)
+                .expect("loaded")
+                .record
+        };
+        let on = load(Machine::builder(System::from_kernel_file(Vec::new())));
+        assert!(on.pockets_enabled(), "default builder enables pockets");
+        assert_eq!(on.no_pockets, 0);
+        let off = load(Machine::builder(System::from_kernel_file(Vec::new())).without_pockets());
+        assert!(!off.pockets_enabled(), "without_pockets must disable them");
+        assert_eq!(off.no_pockets, 1);
     }
     /// It has nothing to do, so it never ends.
     fn nothing() -> LaunchSpec {

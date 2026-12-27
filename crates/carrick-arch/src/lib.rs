@@ -177,6 +177,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called right after a space copy completes and before `duplicate_with`'s closure runs.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_COPY` is held.
     fn after_copy() {}
+    /// Before a CPU clears its note that something has come. Only a test's CPU does anything here.
+    #[inline]
+    fn before_pending_clear() {}
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].

@@ -1038,6 +1038,9 @@ unsafe impl Arch for FakeCpu {
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)
     }
+    fn before_pending_clear() {
+        machine().stop_if_held(Host::CLEARS + u64::from(here().0), 1)
+    }
     fn after_copy() {
         machine().stop_if_held(Host::AFTER_COPY, 1)
     }
