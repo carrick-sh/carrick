@@ -1077,7 +1077,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** all NT code but the trial after slice 2 (#4699); 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** NT code before slice 4 closes, but for the trial after slice 2 (#4699). From then on one builder works on it beside the Linux slices. 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 
