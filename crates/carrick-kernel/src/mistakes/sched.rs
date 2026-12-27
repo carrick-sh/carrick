@@ -80,9 +80,11 @@ carrick_wire::mistakes! {
     LaterTimeOnAnyClock => ["carrick-ladder a_time_on_another_cpus_clock"
         says "failed: halt 0 (done="];
     /// The alarm has rung too early, and its CPU thinks that it is still set.
-    RungAlarmStaysSet => [
-        "carrick-ladder a_deadline_passes_while_a_program_runs" says "whoever is to end it still sleeps",
-        "carrick-ladder threads::an_old_alarm_before_a_sleepers_time" says "whether it's over after 10 ms"] only_waits 1;
+    RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
+        says "whoever is to end it still sleeps"] only_waits 1;
+    /// The same with an alarm that was left over, and only a sleeper waits for the next one.
+    AnOldAlarmStaysSet => ["carrick-ladder threads::an_old_alarm_before_a_sleepers_time"
+        says "whether it's over after 10 ms"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
         says "a program computes that should have ended"] only_waits 1;
@@ -124,8 +126,9 @@ carrick_wire::mistakes! {
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
         says "a command waits for a program whose wait is over"];
     /// A sleeper's time has come, and its alarm hasn't rung yet when the CPU looks. Nobody remembers that it was woken.
-    LateAlarmsDontCount => ["carrick-ladder a_time_comes_before_its_alarm"
-        says "it still sleeps, beside a program that computes"];
+    LateAlarmsDontCount => [
+        "carrick-ladder a_time_comes_before_its_alarm" says "it still sleeps, beside a program that computes",
+        "carrick-ladder debts::the_clocks_wake_isnt_the_programs" says "wakes by one that has shown it"];
     /// A program gives way between any two steps, and nobody keeps its registers.
     GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
         says "it has lost its number"];
@@ -266,8 +269,10 @@ carrick_wire::mistakes! {
     AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
         says "wakes with a wrong guess"];
     /// A thread has waited for nothing, and that changes nothing. So one whose waker is wrong each time loses each time.
-    WhatIsLostCostsNothing => ["carrick-ladder debts::who_is_wrong_each_time_seldom_owes"
-        says "wakes put off by a program that is wrong each time"];
+    WhatIsLostCostsNothing => [
+        "carrick-ladder debts::who_is_wrong_each_time_seldom_owes" says "wakes put off by a program that is wrong each time",
+        "carrick-ladder debts::many_who_are_wrong_cost_no_more" says "wakes put off by a program that is wrong each time",
+        "carrick-ladder debts::who_loses_its_cpu_isnt_forgiven" says "wakes put off by a program that is wrong each time"];
     /// A thread that nobody has kept yet may lose as much as an old one. A program that makes threads all the time never pays then.
     ANewThreadHasSavedUp => ["carrick-ladder debts::a_new_thread_has_saved_nothing"
         says "wakes for new threads"];
