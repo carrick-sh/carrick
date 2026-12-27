@@ -146,7 +146,7 @@ where
     let pointer = sets_the_thread_pointer.then(|| args.tls.read());
     let (memory, maker, at_its_end) = match makes {
         Makes::Thread => {
-            regs.moves_to(args.stack.read())?;
+            regs.moves_to(args.stack.read());
             return new_thread(cx, me, regs, pointer, told);
         }
         // Slice 4: a child with a thread pointer of its own, and one whose number goes into a memory that it shares.
@@ -173,7 +173,7 @@ where
             (memory, maker, at_its_end)
         }
     };
-    regs.moves_to(args.stack.read())?;
+    regs.moves_to(args.stack.read());
     let at_its_end = if wrong!(EveryCloneIsAFork) {
         Some(Signal::SIGCHLD)
     } else {
