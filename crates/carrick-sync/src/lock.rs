@@ -342,6 +342,13 @@ impl<P: Platform> State for RwTurn<P> {
 }
 impl<P: Platform> Prompt for RwTurn<P> {}
 
+#[inline]
+fn fast_check<P: Platform>() {
+    if cfg!(debug_assertions) && !wrong!(FastPathSkipsChecker) {
+        P::fast_path_check();
+    }
+}
+
 /// A lock whose holder is prompt, so taking it can't fail. First come, first served.
 /// Uncontended holds take one atomic word (`RwWord`) and zero spinlock holds.
 pub struct RwMutex<T, L: MaySleep, P: Platform> {
@@ -393,9 +400,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
 
     /// Attempts an uncontended acquire on `RwWord` without taking the gate's spinlock.
     fn fast_acquire(&self, share: Share) -> bool {
-        if cfg!(debug_assertions) {
-            P::fast_path_check();
-        }
+        fast_check::<P>();
         let word = &self.turn.shared().0;
         match share {
             Share::Write => word.cas(0, RW_WRITER, Acquire, Relaxed).is_ok(),
@@ -430,9 +435,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     }
 
     fn release_read<H: MaySleep>(&self, at: &mut At<'_, H>) {
-        if cfg!(debug_assertions) {
-            P::fast_path_check();
-        }
+        fast_check::<P>();
         let ord = if wrong!(ReadReleaseRelaxed) {
             Relaxed
         } else {
@@ -445,9 +448,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     }
 
     fn release_write<H: MaySleep>(&self, at: &mut At<'_, H>) {
-        if cfg!(debug_assertions) {
-            P::fast_path_check();
-        }
+        fast_check::<P>();
         let word = &self.turn.shared().0;
         if wrong!(FastWriteReleaseClearsParked) {
             word.store(0, Release);
@@ -494,9 +495,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             Err(e) => e,
         };
         let word = &self.turn.shared().0;
-        if cfg!(debug_assertions) {
-            P::fast_path_check();
-        }
+        fast_check::<P>();
         let upgraded = if !wrong!(UpgradeLooksWithoutParked)
             && word.cas(1, RW_WRITER, AcqRel, Relaxed).is_ok()
         {

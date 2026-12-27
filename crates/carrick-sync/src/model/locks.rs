@@ -19,7 +19,8 @@ scenarios! {
     mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
-    readers_share = readers_share(), None;
+    // Bounded after RwWord added atomic steps on the fast path; unbounded exceeded 5 minutes.
+    readers_share = readers_share(), Some(3);
     readers_behind_a_writer = readers_behind_a_writer(), Some(2);
     rw_mutex_two_upgrades = rw_mutex_two_upgrades(), Some(3);
     rw_mutex_upgrade_beside_writer = rw_mutex_upgrade_beside_writer(), Some(2);
@@ -32,6 +33,9 @@ scenarios! {
     rw_mutex_late_beside_fast_writer = rw_mutex_late_beside_fast_writer(), Some(3);
     rw_mutex_readers_granted_beside_fast_leave = rw_mutex_readers_granted_beside_fast_leave(), Some(2);
     rw_mutex_audit_inflight_last_reader = rw_mutex_audit_inflight_last_reader(), Some(3);
+    rw_mutex_fast_path_checks_checker = rw_mutex_fast_path_checks_checker(), None;
+    rw_mutex_tries_before_queue = rw_mutex_mix(1, [Does::Write, Does::Read, Does::Upgrade]), Some(2);
+    rw_mutex_writer_beside_two_upgrades = rw_mutex_mix(0, [Does::Write, Does::Upgrade, Does::Upgrade]), Some(2);
 }
 
 /// The lock itself.
@@ -516,4 +520,96 @@ fn until_parked(n: usize) {
     while !parked(n) {
         loom::thread::yield_now()
     }
+}
+/// Every uncontended `RwMutex` fast path notifies the debug idle `Checker` (`Platform::fast_path_check`).
+fn rw_mutex_fast_path_checks_checker<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = RwMutex::<u32, LayoutL, Loom<ONE>>::new(0);
+    let before = fast_checks();
+    let _ = m.read(&mut top(), &w.me(0), |v, _| *v);
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    m.write(&mut top(), &w.me(0), |v, _| *v += 1);
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    assert_eq!(m.try_read(&mut top(), |v, _| *v), Some(1));
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    assert!(m.try_write(&mut top(), |v, _| *v += 1).is_some());
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    let before = fast_checks();
+    m.read_or_write(
+        &mut top(),
+        &w.me(0),
+        &mut (),
+        |v, _, _| Err(*v),
+        |v, _, _, _| *v += 1,
+    );
+    assert!(
+        fast_checks() > before,
+        "fast path did not call fast_path_check"
+    );
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
+}
+#[derive(Clone, Copy)]
+enum Does {
+    Read,
+    Write,
+    Upgrade,
+}
+fn does<const ONE: bool>(
+    w: &World<ONE>,
+    m: &RwMutex<u32, LayoutL, Loom<ONE>>,
+    i: usize,
+    what: Does,
+) -> u32 {
+    match what {
+        Does::Read => {
+            let _ = m.read(&mut top(), &w.me(i), |v, _| *v);
+            0
+        }
+        Does::Write => {
+            m.write(&mut top(), &w.me(i), |v, _| *v += 1);
+            1
+        }
+        Does::Upgrade => {
+            m.read_or_write(
+                &mut top(),
+                &w.me(i),
+                &mut (),
+                |v, _, _| Err(*v),
+                |v, _, _, how| {
+                    if let Upgrade::Kept(seen) = how {
+                        assert_eq!(*v, seen, "Kept saw a stale value");
+                    }
+                    *v += 1;
+                },
+            );
+            1
+        }
+    }
+}
+/// Three threads mixing read, write, and upgrade, optionally trying before queueing.
+fn rw_mutex_mix<const ONE: bool>(tries: u32, all: [Does; 3]) {
+    let w = World::<ONE>::new();
+    set_tries(tries);
+    let m = Arc::new(RwMutex::<u32, LayoutL, Loom<ONE>>::new(0));
+    let [a, b, c] = all;
+    let x = go!([w, m] does(&w, &m, 0, a));
+    let y = go!([w, m] does(&w, &m, 1, b));
+    let sum = does(&w, &m, 2, c) + join(x) + join(y);
+    assert_eq!(m.read(&mut top(), &w.me(0), |v, _| *v), sum);
+    assert_eq!(m.word_at_rest(), 0, "the word at the end");
 }

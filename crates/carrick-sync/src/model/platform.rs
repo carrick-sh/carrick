@@ -42,6 +42,8 @@ std::thread_local! {
     static CLOCKS: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
     /// How often a sleeping lock tries before it queues.
     static TRIES: Cell<u32> = const { Cell::new(0) };
+    /// How many times `Platform::fast_path_check` has been called in this run.
+    static FAST_CHECKS: Cell<u32> = const { Cell::new(0) };
     /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
     static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
     /// Optional Loom atomic flag set when `others_run` runs (for `Goes::Late` tests).
@@ -220,6 +222,9 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
     type Cell<T> = Mem<T>;
     type Lock = Lock<ONE>;
     type Seat = Seat;
+    fn fast_path_check() {
+        FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
+    }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
         at: &mut At<'_, H>,
@@ -330,6 +335,9 @@ pub fn join<T>(t: loom::thread::JoinHandle<T>) -> T {
 pub fn set_tries(n: u32) {
     TRIES.set(n)
 }
+pub fn fast_checks() -> u32 {
+    FAST_CHECKS.get()
+}
 pub fn set_wait_once() {
     WAIT_ONCE.set(true)
 }
@@ -353,6 +361,7 @@ fn begin() {
     LIVE.set(0);
     ENROLLED.set(0);
     TRIES.set(0);
+    FAST_CHECKS.set(0);
     WAIT_ONCE.set(false);
     #[cfg(carrick_planted)]
     LATE_FLAG.with(|f| *f.borrow_mut() = None);

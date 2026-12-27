@@ -294,6 +294,9 @@ carrick_wire::mistakes! {
     /// Writer's slow release clears `WRITER` without calling `settle`.
     WriterSlowReleaseForgetsSettle => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
         says "I2: somebody waits for what is there"];
+    /// `RwMutex` fast paths skip `Platform::fast_path_check` for the debug idle `Checker`.
+    FastPathSkipsChecker => ["carrick-sync model::locks::many::rw_mutex_fast_path_checks_checker"
+        says "fast path did not call fast_path_check"];
     /// Whoever waits for a sleeping lock can't be killed there.
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
