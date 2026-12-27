@@ -220,6 +220,21 @@ impl Cpu for KvmCpu {
                     self.vm.bell.ring(id);
                     continue;
                 }
+                // Scratch, an experiment.
+                Ok(VcpuExit::IoOut(0x18, piece @ [_, _, _, _])) => {
+                    let piece = u32::from_le_bytes([piece[0], piece[1], piece[2], piece[3]]);
+                    let mut range = kvm_bindings::kvm_pre_fault_memory {
+                        gpa: u64::from(piece) << 18,
+                        size: 1 << 18,
+                        ..Default::default()
+                    };
+                    // SAFETY: KVM writes to `range` how far it has come.
+                    let said = unsafe { ioctl(&self.cpu, 0xc040_aed5, &raw mut range) };
+                    if std::env::var_os("ZZ_SAYS").is_some() {
+                        eprintln!("zz piece {piece:#x}: {said:?}, left {}", range.size);
+                    }
+                    continue;
+                }
                 Ok(VcpuExit::IoOut(HALT_PORT, code @ [_, _, _, _])) => {
                     let code = Cursor::new(code).take().expect("four bytes");
                     return Stop::Halted(HaltCode(code));

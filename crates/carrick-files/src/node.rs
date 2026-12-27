@@ -383,6 +383,7 @@ impl<S: Sys> Node<S> {
         let rest = behind(self.content()?, from);
         let wanted = to.left();
         let some = rest.get(..wanted).unwrap_or(rest);
+        carrick_mem::zz_ask_bytes::<S>(some);
         to.put_bytes(at, me, some).map_err(ReadEnd::Memory)?;
         if wrong!(ReadGoesPastTheEnd) {
             return Ok(wanted);
@@ -406,6 +407,7 @@ impl<S: Sys> Node<S> {
         let _ = (at, me, until);
         let rest = behind(self.content()?, from);
         let some = rest.get(..to.len()).unwrap_or(rest);
+        carrick_mem::zz_ask_bytes::<S>(some);
         if let Some(to) = to.get_mut(..some.len()) {
             to.copy_from_slice(some)
         }

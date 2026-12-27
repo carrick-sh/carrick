@@ -118,3 +118,30 @@ impl ImageBytes {
         (!zeros && !wrong!(ARestIsntLookedAt)).then_some(index(its))
     }
 }
+
+/// Scratch, an experiment, and x86-64 alone: whoever is the first to use 256 KiB of an image asks the host to bring all of that in.
+static ZZ_ASKED: [core::sync::atomic::AtomicU64; 1024] = [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+const ZZ_ON: bool = option_env!("ZZ_ASKS").is_some();
+pub fn zz_ask(from: u64, len: u64, images: u64) {
+    if !ZZ_ON || len == 0 {
+        return;
+    }
+    for piece in from >> 18..=(from + len - 1) >> 18 {
+        let nr = piece - (images >> 18);
+        let (word, bit) = (&ZZ_ASKED[index(nr / 64) % 1024], 1u64 << (nr % 64));
+        use core::sync::atomic::Ordering::Relaxed;
+        if word.load(Relaxed) & bit == 0 && word.fetch_or(bit, Relaxed) & bit == 0 {
+            #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+            // SAFETY: the host takes it as advice and changes nothing here.
+            unsafe {
+                core::arch::asm!("out 0x18, eax", in("eax") piece as u32)
+            }
+        }
+    }
+}
+/// Scratch: for bytes of an image where they are in the window.
+pub fn zz_ask_bytes<S: Sys>(bytes: &[u8]) {
+    let images = S::memory().images.start.0;
+    let first = S::A::window(Frame(images / PAGE as u64)).as_ptr() as u64;
+    zz_ask(images + (bytes.as_ptr() as u64 - first), bytes.len() as u64, images)
+}

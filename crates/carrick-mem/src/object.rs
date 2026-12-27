@@ -150,6 +150,7 @@ impl<S: Sys> MemObject<S> {
         let Some(from) = image.frame(*file, nr) else {
             return Below::Nothing;
         };
+        crate::zz_ask(from.0 * 4096, 4096, S::memory().images.start.0);
         match image.has_more_behind(*file, nr) {
             None => Below::Image(from),
             Some(len) => Below::Damaged(Copied { from, len }),
