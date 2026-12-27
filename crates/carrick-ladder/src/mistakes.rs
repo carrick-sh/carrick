@@ -465,6 +465,9 @@ carrick_wire::mistakes! {
     /// `touches` takes new memory in every round, and enough huge pages for one round only looks fine.
     OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
         says "127 for 300 rounds"];
+    /// One turn of `touches` had huge pages and the other 9 didn't, and nobody warns.
+    OneGoodTurnHidesTheRest => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
+        says "one good turn"];
     /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
     AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
         says "short run"];
