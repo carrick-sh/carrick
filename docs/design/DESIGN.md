@@ -994,7 +994,7 @@ A lane is work that goes on beside the others for good, with its own files, test
 | **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
 
 - **Why the others wait for slice 5:** until then each family still changes waiting, signals or threads. From slice 5 on `pipe`, `signal` and `family` can leave the core lane too.
-- **NT is no lane yet.** From the end of slice 4 on, one builder works on it in NT's own crates (charter). What it needs from the core goes through the core lane, and only if Linux uses it too.
+- **NT is no lane yet.** From the end of slice 4 on, one builder works on it in NT's own crates (charter). What it needs from the core goes through the core lane, and gets there without a word about NT.
 - **The files lane works ahead.** Slices 4 and 5 have no work on files, so it goes on with slice 6's writable layer. What needs threads or signals there waits for slice 5.
 - **Why speed isn't called hardware virtualization:** `carrick-kvm` and `carrick-hvf` are thin. The time goes into exits, flushes and wakes that the shared kernel causes. So this lane overlaps the others most.
 - **Interfaces are settled before the work splits,** in a pull request of their own with signatures that compile, as F0 does for slice 2. The core lane's owner is their keeper.

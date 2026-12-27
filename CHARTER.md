@@ -137,8 +137,8 @@ straight after the proof.
   comes right after slice 2: a Windows program that prints a line and ends, next
   to a Linux one (#4699). It is there to find where the core is shaped like Linux
   by accident. Real work on NT starts when slice 4 closes, beside slice 5 and
-  with one builder. If it slows the Linux slices down, it pauses until they are
-  back on course (owner, 2026-12-27). The trial and the real work both stand on
+  with one builder. If it slows the Linux slices down, it gives way (owner,
+  2026-12-27). The trial and the real work both stand on
   Windows libraries that we write ourselves (owner, 2026-12-24).
 - A C interface.
 

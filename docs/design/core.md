@@ -1004,7 +1004,7 @@ None of these changes the word, the gate, the lock order or the page-table rule.
 
 These are non-test lines, estimated by part. If the core reaches 9,000 before the first proof passes, stop and ask what crept in.
 
-**I'd refuse to add before the first proof:** kernel preemption; worker threads or deferred work; RCU; priority-inheritance futexes; huge pages; swap; NUMA; CPU hot-unplug; real-time guarantees; freezing, and limits beyond counters; page-table prefill at fork; a second copy path, unless 6.4's measurement asks for it; a try-lock that returns "busy"; any generation number; anything only NT would use. That stays so when work on NT begins at the end of slice 4: its code has crates of its own.
+**I'd refuse to add before the first proof:** kernel preemption; worker threads or deferred work; RCU; priority-inheritance futexes; huge pages; swap; NUMA; CPU hot-unplug; real-time guarantees; freezing, and limits beyond counters; page-table prefill at fork; a second copy path, unless 6.4's measurement asks for it; a try-lock that returns "busy"; any generation number; anything only NT would use. From the end of slice 4 on, work on NT may ask the core for something neutral, through the core lane. Its own code has crates of its own.
 
 ---
 
