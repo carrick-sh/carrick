@@ -212,7 +212,13 @@ pub struct OnCarrick {
     pub run: Run,
     /// How often the host didn't let a CPU of the machine run, and it was tried again: `carrick::Machine::entry_refusals`.
     pub refused: u64,
+    /// Of threads that stand in each other's way: `programs::InTheWay`. If one of them ran through alone, nobody waited, the program
+    /// says the same, and carrick seems to have a fast lock. Then these are few.
+    pub calls: Option<Calls>,
 }
+/// So many calls the programs of a machine have made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calls(pub u64);
 /// One run on each side, one right after the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
@@ -221,10 +227,17 @@ pub struct Turn {
 }
 impl fmt::Display for Turn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OnCarrick { run, refused } = self.carrick;
+        let OnCarrick {
+            run,
+            refused,
+            calls,
+        } = self.carrick;
         let InDocker { run: docker, huge } = self.docker;
         write!(f, "Docker {}, {} huge pages, ", Took(docker), huge.given)?;
         write!(f, "carrick {}", Took(run))?;
+        if let Some(Calls(calls)) = calls.filter(|_| !wrong!(NobodyHearsOfTheCalls)) {
+            write!(f, ", {calls} calls")?
+        }
         if refused > 0 {
             write!(f, ". The host refused to run a CPU {refused} times")?
         }
@@ -741,7 +754,11 @@ mod tests {
         Side::new(millis.map(run))
     }
     fn on_carrick(run: Run) -> OnCarrick {
-        OnCarrick { run, refused: 0 }
+        OnCarrick {
+            run,
+            refused: 0,
+            calls: None,
+        }
     }
     fn run(millis: u64) -> Run {
         Run {
@@ -873,6 +890,14 @@ mod tests {
             refused: 3,
             ..turn.carrick
         };
+        let calls = Turn {
+            carrick: OnCarrick {
+                calls: Some(Calls(5000)),
+                ..turn.carrick
+            },
+            ..turn
+        };
+        assert_eq!(calls.to_string(), format!("{says}, 5000 calls"));
         let turn = Turn {
             carrick: refused,
             ..turn

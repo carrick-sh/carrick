@@ -500,6 +500,8 @@ carrick_wire::mistakes! {
     /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
     ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
         only_on "x86_64";
+    /// One thread runs through before the next has begun, and the lock seems to be fast. Nobody sees that it had no work.
+    NobodyHearsOfTheCalls => ["carrick-ladder times::tests::a_turn_says_what_was_taken" says "5000 calls"];
     /// The tree that each thread keeps is forgotten, so what is right looks wrong.
     TheKeptTreeIsForgotten => ["carrick-ladder trees_writes_what_its_record_says" says "not what trees asks for",
         "carrick-ladder each_timed_program_runs" says "trees"];
