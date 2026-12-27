@@ -1287,10 +1287,11 @@ fn fork_copies_way_back_with_memory() {
 
         let mut host = boot_with(3, 16 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
+                let linux = Linux::new(kinds, at)?;
                 kinds.add(
                     at,
                     HoldLinux {
-                        linux: Linux::default(),
+                        linux,
                         threads: Pool::new::<Fakes>(),
                     },
                 )
