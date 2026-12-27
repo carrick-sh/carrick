@@ -4,7 +4,10 @@
 //! machine each. `CARRICK_PART=1/2` is the first of two. The other jobs have `CARRICK_PART=elsewhere`. Without the
 //! variable it's all of them.
 use carrick_wire::wrong;
-use std::env;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+};
 
 /// The two tests that ask Linux about every case. The job `records` runs only these, by their names. If there is no test of a name,
 /// it runs none, and says that all is well. So `tests/native.rs` looks whether they are there.
@@ -149,6 +152,93 @@ fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
         }
     }
     jobs
+}
+
+/// The files below a folder `tests` that nobody compiles, though they look like tests. Cargo and rustc say nothing about those: a folder
+/// without a `main.rs`, or a file that no `mod` names. `files` has all our Rust files with what is in them, and cargo's `programs`
+/// begin with these ones.
+pub fn nobody_compiles(files: &BTreeMap<String, String>, programs: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    // A program's modules are beside it, whatever it's called.
+    let mut next: Vec<_> = (programs.iter())
+        .map(|file| (file.clone(), folder_of(file).to_owned()))
+        .collect();
+    while let Some((file, beside)) = next.pop() {
+        if let Some(code) = files.get(&file)
+            && seen.insert(file.clone())
+        {
+            next.extend(modules(&file, &beside, code))
+        }
+    }
+    let is_a_test = |file: &&String| file.split('/').rev().skip(1).any(|it| it == "tests");
+    let lost = files.keys().filter(is_a_test);
+    let lost = lost.filter(|file| !seen.contains(*file) && !wrong!(AFileOfTestsIsLost));
+    lost.cloned().collect()
+}
+fn folder_of(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+/// Where the modules may be that this file names, and in which folder each of them has its own. `beside` is that folder for this file.
+/// Each `mod` has a line of its own, as `rustfmt` writes it.
+fn modules(file: &str, beside: &str, code: &str) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    // The modules around this line that are in this file themselves, and how far each stands to the right.
+    let mut around: Vec<(usize, &str)> = Vec::new();
+    let mut path = None;
+    for line in code.lines() {
+        let words = line.trim_start();
+        let right = line.len() - words.len();
+        if words == "}" {
+            around.retain(|(its, _)| *its < right)
+        }
+        if let Some(its) = words.strip_prefix("#[path = \"") {
+            path = its.strip_suffix("\"]");
+            continue;
+        }
+        if words.starts_with("#[") || words.starts_with("//") {
+            continue;
+        }
+        let path = path.take();
+        let item = match words.split_once("mod ") {
+            Some((before, item)) if before.is_empty() || before.starts_with("pub") => item,
+            _ => continue,
+        };
+        if let Some(name) = item.strip_suffix(" {") {
+            around.push((right, name));
+            continue;
+        }
+        let Some(name) = item.strip_suffix(';') else {
+            continue;
+        };
+        let inside: String = around.iter().map(|(_, name)| format!("/{name}")).collect();
+        if let Some(path) = path {
+            let from = if inside.is_empty() {
+                folder_of(file).to_owned()
+            } else {
+                format!("{beside}{inside}")
+            };
+            let there = without_dots(&format!("{from}/{path}"));
+            let its_folder = folder_of(&there).to_owned();
+            all.push((there, its_folder));
+            continue;
+        }
+        let folder = format!("{beside}{inside}/{name}");
+        all.push((format!("{folder}.rs"), folder.clone()));
+        all.push((format!("{folder}/mod.rs"), folder));
+    }
+    all
+}
+/// `a/b/../c` is `a/c`.
+fn without_dots(path: &str) -> String {
+    let mut all = Vec::new();
+    for part in path.split('/') {
+        match part {
+            ".." => _ = all.pop(),
+            "." => {}
+            part => all.push(part),
+        }
+    }
+    all.join("/")
 }
 
 #[cfg(test)]
@@ -418,5 +508,38 @@ jobs:
                 "{instead:?} instead of {part:?}"
             );
         }
+    }
+
+    /// Two ways to lose a file of tests, beside all the ways to have one.
+    #[test]
+    fn a_file_of_tests_that_nobody_compiles_is_noticed() {
+        let files = [
+            (
+                "one/tests/a.rs",
+                "mod b;\n#[path = \"c/d.rs\"]\nmod e;\n// mod lost;\nmod in_here {\n    pub(super) mod f;\n}\nmod g;",
+            ),
+            ("one/tests/b/mod.rs", "mod h;"),
+            ("one/tests/b/h.rs", ""),
+            (
+                "one/tests/c/d.rs",
+                "mod i;\n#[path = \"../../../two/tests/j.rs\"]\nmod j;",
+            ),
+            ("one/tests/c/i.rs", ""),
+            ("one/tests/in_here/f.rs", ""),
+            ("one/tests/g.rs", "mod k;"),
+            ("one/tests/g/k.rs", ""),
+            ("one/tests/whole/main.rs", "mod l;"),
+            ("one/tests/whole/l.rs", ""),
+            ("two/tests/j.rs", ""),
+            // These two are lost, and the last one is no test.
+            ("one/tests/lost.rs", ""),
+            ("one/tests/without_main/things.rs", ""),
+            ("one/src/tests.rs", ""),
+        ];
+        let files = files.map(|(name, code)| (name.to_owned(), code.to_owned()));
+        let programs = ["one/tests/a.rs", "one/tests/whole/main.rs"].map(str::to_owned);
+        let lost = nobody_compiles(&files.into(), &programs);
+        let these = ["one/tests/lost.rs", "one/tests/without_main/things.rs"];
+        assert_eq!(lost, these, "nobody compiles these");
     }
 }
