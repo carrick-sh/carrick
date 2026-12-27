@@ -2293,7 +2293,8 @@ impl<A: Arch> Desk<A> {
     /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then.
     fn own_wake(&self) -> Option<OwnWake> {
         let leaves = !self.cpu.calls.get();
-        if leaves && !wrong!(TheEndOfALoanIsPutOff) || self.cpu.came.get() {
+        let owes_all_the_same = leaves && wrong!(TheEndOfALoanIsPutOff);
+        if leaves && !owes_all_the_same || self.cpu.came.get() {
             return None;
         }
         // SAFETY: the thread runs here, so it is there.
@@ -2309,9 +2310,8 @@ impl<A: Arch> Desk<A> {
                 self.cpu.woke.set(Woke::InThisCall(at))
             }
         }
-        let has_shown = this.shown.get() == Shown::Twice
-            || wrong!(EverybodyMayOwe)
-            || leaves && wrong!(TheEndOfALoanIsPutOff);
+        let has_shown =
+            this.shown.get() == Shown::Twice || wrong!(EverybodyMayOwe) || owes_all_the_same;
         Some(OwnWake {
             on: self.cpu.id(),
             at,
