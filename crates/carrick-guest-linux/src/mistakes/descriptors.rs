@@ -102,7 +102,9 @@ carrick_wire::mistakes! {
         "carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at",
         "carrick-ladder a_kill_comes_in_the_middle_of_a_long_close" says "a long close on one CPU"];
     /// It gives way after each stretch, but goes on when it has been killed.
-    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "the order in which files close after a kill"];
+    ClosingIsDeaf => [
+        "carrick-ladder whoever_closes_many_gives_way" says "the order in which files close after a kill",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_close" says "a long close on one CPU: not \"the end of the process closed"];
     /// After its first stretch it has given way, and forgets the rest.
     ClosingStopsAtABreath => ["carrick-ladder whoever_closes_many_gives_way" says "how the parent ended"];
     /// Each stretch but the first begins one number too late, and that one stays open.

@@ -591,7 +591,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Backed {
         SmallPages,
-        /// If there is memory for one. If the host gives none for another reason, the test fails.
+        /// If the host can make one now. If it gives none for another reason, the test fails.
         ALargePage,
     }
     /// This file as an image, where a large page could be. Elsewhere Linux may bring a few neighbours for this process, up to a
@@ -647,14 +647,16 @@ mod tests {
                 assert_eq!(done, 0, "{}", io::Error::last_os_error())
             }
             Backed::ALargePage => {
-                // madvise(2): these two say that there is no memory for one, or not for this group of processes.
-                let has_no_memory = |why: &io::Error| {
-                    matches!(why.raw_os_error(), Some(libc::ENOMEM | libc::EBUSY))
+                // madvise(2): the first two say that there is no memory for one, or not for this group of processes, and the third that
+                // something it needs isn't free at this moment, such as one of the pages.
+                let has_none_now = |why: &io::Error| {
+                    let why = why.raw_os_error();
+                    matches!(why, Some(libc::ENOMEM | libc::EBUSY | libc::EAGAIN))
                 };
                 if advise(libc::MADV_COLLAPSE) != 0 {
                     let why = io::Error::last_os_error();
-                    assert!(has_no_memory(&why), "the host gives no large page: {why}");
-                    println!("no memory for a large page, so this shows nothing: {why}")
+                    assert!(has_none_now(&why), "the host gives no large page: {why}");
+                    println!("no large page now, so this shows nothing: {why}")
                 }
                 assert_eq!(advise(libc::MADV_DONTNEED), 0, "nobody has touched it")
             }

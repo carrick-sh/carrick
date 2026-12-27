@@ -191,7 +191,7 @@ struct Words<W> {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<WallClock>() == 56 && crate::PROTOCOL == 10);
+    laid_out(size_of::<WallClock>() == 56 && crate::PROTOCOL == 12);
     laid_out(offset_of!(WallClock, times) == 0 && offset_of!(WallClock, settings) == 8);
     laid_out(offset_of!(Words<AtomicU64>, from) == 0 && offset_of!(Words<AtomicU64>, before) == 8);
     laid_out(offset_of!(Words<AtomicU64>, after) == 16 && size_of::<Words<AtomicU64>>() == 24);

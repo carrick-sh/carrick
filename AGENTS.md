@@ -28,6 +28,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
   never hopes for it or for a quiet machine. A new or changed test that needs two
   things to meet passes 10 times beside 16 busy processes before its review
   (owner, 2026-12-25).
+- **A new test's pull request says how long the test takes.** Whoever needs more
+  than 60% of a limit is named in a warning, before it's red (owner, 2026-12-27).
 - **No counts by hand in a document.** A number that every change moves, such as
   how many programs there are, comes from a test or stays out (owner,
   2026-12-25).

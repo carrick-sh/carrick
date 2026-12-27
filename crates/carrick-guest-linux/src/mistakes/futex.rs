@@ -1,5 +1,7 @@
 //! What can go wrong in `futex.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A wait at a number is over at once. A C library just asks again, so a program does all that it should, and only keeps its CPU busy.
+    AFutexNeverSleeps => ["carrick-ladder threads_sleep_until_a_mutex_is_free" says "have slept"];
     /// Whoever wakes some wakes one more.
     WakesOneTooMany => [
         "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",
@@ -47,6 +49,10 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever",
         "carrick-kernel model::futexes::many::one_held_up_sees_the_change" says "a thread sleeps for ever",
         "carrick-kernel model::futexes::one::one_held_up_sees_the_change" says "a thread sleeps for ever"];
+    /// A store to a copied page skips flushing the sleeper's CPU translation before waking.
+    AStoreToANewPageSkipsFlush => [
+        "carrick-kernel model::futexes::many::a_store_to_a_new_page" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::a_store_to_a_new_page" says "a thread sleeps for ever"];
     /// Whoever moves sleepers compares the number before it takes the lock. So it also moves those who came after somebody had changed it.
     ComparesOutsideTheLock => [
         "carrick-kernel model::futexes::many::a_move_beside_a_store" says "it has moved one who came later",

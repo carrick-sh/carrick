@@ -112,9 +112,11 @@ pub enum Count {
     WantedSoon,
     /// A page got only its right to write back, because nobody else has it any more. It's no copy, and on x86-64 no flush either.
     RightBack,
+    /// A CPU could have put a wake off, but the thread had already lost a twentieth of its time in this way.
+    LostTooMuch,
 }
 impl Count {
-    pub const ALL: usize = Count::RightBack as usize + 1;
+    pub const ALL: usize = Count::LostTooMuch as usize + 1;
 }
 
 crate::record! {
@@ -228,7 +230,7 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 28);
+    laid_out(Count::ALL == 29);
     laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 256);

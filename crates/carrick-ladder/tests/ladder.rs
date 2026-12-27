@@ -587,12 +587,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Fstatfs
         | Call::Getgroups
         | Call::Mincore
+        | Call::Sigaltstack
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
-        // All pages of a stretch, on arm64 also if its address is marked.
-        Call::Munmap | Call::Mprotect => {
+        // All pages of a stretch, on arm64 also if its address is marked. `mremap` may cut a stretch off, and `madvise` empty it.
+        Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
             let from = args[0] & !(0xff << 56);
             let to = from.saturating_add(args[1]);
             [IMAGE, STACK]
@@ -656,8 +657,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,
-        // The mask and the actions are its own, and it never asks for them.
-        Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
+        // Both want a length as their fourth argument. It passes three, so they are refused before they write anything.
+        Call::RtSigaction | Call::RtSigprocmask => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
@@ -684,7 +685,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // A record in its image would be written over each time that the program gets a CPU.
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // Nobody has written these.
-        Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
+        Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before
@@ -692,7 +693,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 7] = [
+    const KINDS: [&[Call]; 8] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
@@ -700,9 +701,14 @@ fn no_random_call_silences_its_program() {
         &[Call::Fstat, Call::Poll, Call::Ppoll],
         &[Call::Clone, Call::Fork, Call::Wait4],
         &[Call::Munmap, Call::Mprotect],
+        &[Call::Mremap, Call::Madvise],
     ];
+    // A run has met this one: it leaves three pages of the image, and the program isn't in them.
+    assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
+    // The second argument is where the old stack is written to.
+    assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 7]);
+        let (mut left_out, mut others) = (0, [0; 8]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

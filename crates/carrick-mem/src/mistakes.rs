@@ -93,8 +93,9 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::the_most_pages_are_known" says "the most pages after a page that came alone",
         "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
     /// Two threads touch a page each at the same time, and both write down the same new count.
-    TwoTouchesCountOnce => [
-        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    TwoTouchesCountOnce => ["carrick-mem counts::tests::two_come_at_once" says "both count"];
+    /// One page goes and another one comes. Whoever asks beside that sees the second, and doesn't see that the first has gone.
+    ALaterPageIsSeenAlone => ["carrick-mem counts::tests::whoever_asks_never_hears_of_too_many" says "more than there ever were"];
     /// Memory goes, and nobody has noted how much there was.
     ThePeakGoesWithItsPages => [
         "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap",
@@ -510,9 +511,8 @@ carrick_wire::mistakes! {
         "carrick-ladder unused::a_fork_leaves_no_unused_page" says "PAGE: maybe nobody has used this page, and two spaces have it",
         "carrick-ladder unused::a_fork_never_meets_its_own_half" says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// A fork settles all of its space, lets go of the list, and doesn't ask again when it shares. Pages have come along in between.
-    AForkSettlesTooEarly => [
-        "carrick-kernel model::memory::many::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it",
-        "carrick-kernel model::memory::one::a_touch_beside_a_fork" says "PAGE: maybe nobody has used this page, and two spaces have it"];
+    AForkSettlesTooEarly => ["carrick-kernel model::memory::one::a_touch_beside_a_fork"
+        says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// They come along, and nobody notes in which part of the 2 MiB. So a fork takes that for settled.
     ABlockForgetsWhatCameAlong => ["carrick-ladder unused::a_fork_leaves_no_unused_page"
         says "PAGE: maybe nobody has used this page, and two spaces have it"];
@@ -782,7 +782,13 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
         "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after",
         "carrick-ladder unused::a_touch_waits_for_a_fork_that_settles"
-            says "a child has a page that came in the middle of its fork"];
+            says "a child has a page that came in the middle of its fork",
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "a writer or reader went past a fork in progress"];
+    /// A fork waits for a pipe's turn while holding `layout.is_forking`, deadlocking with a writer.
+    AForkTakesAPipesTurn => [
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "the fork waited for the pipe's turn"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
@@ -843,8 +849,10 @@ carrick_wire::mistakes! {
         says "copies of one page"];
     /// A page is another one from now on, and the CPUs aren't told. Whoever wrote to it finds out first, because its own
     /// CPU goes on refusing.
-    BreakDoesntFlush => ["carrick-ladder rows::a_reader_never_sees_the_old_page"
-        says "a fault that never ends"];
+    BreakDoesntFlush => [
+        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "a fault that never ends",
+        "carrick-ladder futexes::a_futex_in_a_page_that_a_fork_copies" says "a fault that never ends",
+        "carrick-ladder futexes::a_futex_copy_wakes_a_sleeper" says "a fault that never ends"];
     /// Somebody lets go of a page before every CPU has flushed it. So the other owner takes it for its own.
     CountGoesBeforeTheFlush => ["carrick-ladder rows::an_old_page_goes_after_the_flush"
         says "the parent reads what its child wrote"];
@@ -1025,7 +1033,9 @@ carrick_wire::mistakes! {
     /// Shared memory has ended, and the next piece gets its address. Whoever still means the old one finds the new one.
     AnObjectsAddressIsItsName => [
         "carrick-ladder rows::nobody_gets_a_number_twice" says "one name for two objects",
-        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects"];
+        "carrick-ladder nobody_gets_a_number_twice" says "one name for two objects",
+        "carrick-ladder futexes::a_shared_futex_keeps_its_object"
+            says "a new shared futex woke a waiter on a freed object"];
     /// The same for a program's memory.
     ASpacesAddressIsItsNumber => ["carrick-ladder rows::nobody_gets_a_number_twice" says "one number for two spaces"];
     /// Two programs have mapped other parts of the same memory, and whoever asks counts from where each mapping begins. So they don't

@@ -233,6 +233,41 @@ fn our_image_is_the_same_in_layers_and_as_one() {
     }
 }
 
+/// Regression test for #5324: two calls to `Linux::of_layers` with identical layers and settings
+/// must get distinct Docker image IDs so dropping one image while loading the other cannot let
+/// `docker rmi` delete the image that `docker load` just returned.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_loaded_image_has_its_own_id() {
+    #[cfg(target_os = "linux")]
+    {
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let layer = entries(BELOW);
+        let first = Linux::of_layers(arch, std::slice::from_ref(&layer)).expect("first image");
+        let second = Linux::of_layers(arch, &[layer]).expect("second image");
+        let id_of = |image: &Linux| {
+            let out = std::process::Command::new("docker")
+                .args(["image", "inspect", "--format", "{{.Id}}", image.image()])
+                .output()
+                .expect("docker image inspect");
+            assert!(
+                out.status.success(),
+                "inspect failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf-8")
+                .trim()
+                .to_owned()
+        };
+        let (first_id, second_id) = (id_of(&first), id_of(&second));
+        assert_ne!(
+            first_id, second_id,
+            "two loaded images shared one Docker image ID ({first_id}); concurrent rmi and load can delete it (#5324)"
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),

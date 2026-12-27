@@ -17,7 +17,8 @@ use carrick_ladder::{
     run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
-use carrick_linux::{Container, Image};
+use carrick_linux::{Container, Features, Image};
+use carrick_linux_abi::{aarch64, x86_64};
 use carrick_wire::{Count, Cursor, How, Out};
 use std::{
     io::{self, PipeWriter, Read, Write},
@@ -854,8 +855,13 @@ const CHANGED: &[Count] = if rounds::TELLS_OF_A_RIGHT {
 /// So often is each line done, and then twice as often.
 const LINES: u64 = 100;
 /// So many rounds, in the shell, on one CPU, and twice as many. Nothing depends on who is faster there. What the clock may change is what
-/// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`]. Says what each round costs, and that's what is `listed` if it can be.
-fn each_round(image: &Image, does_it: &str) -> impl Fn(&[Count], Option<u64>, Cut) -> u64 {
+/// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`].
+struct TwoRuns {
+    does_it: &'static str,
+    some: Counts,
+    twice: Counts,
+}
+fn each_round(image: &Image, does_it: &'static str) -> TwoRuns {
     let [some, twice] = [LINES, 2 * LINES].map(|rounds| {
         let machine = machine(1);
         // Both numbers have as many digits, and so have all that the shell counts with.
@@ -867,16 +873,27 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(&[Count], Option<u64>, Cu
         assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
         stop(machine)
     });
-    let does_it = does_it.to_owned();
-    move |what, listed, cut| {
-        let runs = [&some, &twice].map(|all| {
+    TwoRuns {
+        does_it,
+        some,
+        twice,
+    }
+}
+impl TwoRuns {
+    /// How often both runs did one of these.
+    fn did(&self, what: &[Count]) -> [Did; 2] {
+        [&self.some, &self.twice].map(|all| {
             let each = what.iter().map(|&what| Did::of(&all.kernel, what));
             each.reduce(|one, other| Did {
                 times: one.times + other.times,
                 ..one
             })
             .expect("something to count")
-        });
+        })
+    }
+    /// What each round costs, and that's what is `listed` if it can be.
+    fn each(&self, what: &[Count], listed: Option<u64>, cut: Cut) -> u64 {
+        let (runs, does_it) = (self.did(what), self.does_it);
         let is_right = |each: &u64| cut.each_did(LINES as i64, runs, *each as i64).is_ok();
         if let Some(listed) = listed.filter(is_right) {
             return listed;
@@ -898,7 +915,8 @@ fn what_a_start_costs() {
         let debian = packed(Official::Debian);
         let mut wrong = Vec::new();
         for line in COSTS {
-            let each = each_round(&debian, line.does);
+            let rounds = each_round(&debian, line.does);
+            let each = |what: &[Count], listed, cut| rounds.each(what, listed, cut);
             for nothing in [
                 Count::Request,
                 Count::Doorbell,
@@ -938,16 +956,43 @@ fn what_a_start_costs() {
                 "{}",
                 line.does
             );
-            let changed = each(
-                CHANGED,
-                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
-                reads_first,
-            );
             let asked = listed.is_none_or(|listed| listed.rights.is_some());
             let rights = asked.then(|| each(&[Count::RightBack], of(rights), whose_right));
+            let cuts = rounds.did(CHANGED).map(|run| run.cuts);
+            println!("`{}`: {cuts:?} cuts", line.does);
+            let wants = [
+                of(|cost| cost.faults),
+                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
+            ];
+            let does = [&[Count::Fault][..], CHANGED];
+            let [faults, changed] = match (line.does, wants) {
+                (A_FORK, [Some(faults), Some(entries)]) => {
+                    if reads_first.allows(cuts[0] + cuts[1]) >= LINES as i64 {
+                        println!("  with so many, one page more in each round wouldn't show here")
+                    }
+                    let runs = does.map(|what| rounds.did(what));
+                    let listed = [faults, entries].map(|n| n as i64);
+                    let costs = rounds::faults_and_entries(LINES as i64, runs, listed, reads_first);
+                    costs.map_or_else(
+                        |more| {
+                            wrong.push(format!(
+                                "`{}`: faults and entries, more by {more:?} in {LINES} rounds, and {cuts:?} cuts can't explain that",
+                                line.does
+                            ));
+                            // Of each round to the nearest whole number, for the comparison below.
+                            [0, 1].map(|n| {
+                                let further = (more[n] as f64 / LINES as f64).round();
+                                (listed[n] + further as i64) as u64
+                            })
+                        },
+                        |costs| costs.map(|n| n as u64),
+                    )
+                }
+                _ => [0, 1].map(|n| each(does[n], wants[n], reads_first)),
+            };
             let mut costs = Cost {
                 calls: exact(Count::Call, of(|cost| cost.calls)),
-                faults: each(&[Count::Fault], of(|cost| cost.faults), reads_first),
+                faults,
                 flushes: changed,
                 rights,
                 copied: exact(Count::PageCopied, of(|cost| cost.copied)),
@@ -1048,6 +1093,56 @@ fn debians_sort_with_threads() {
                 "{cpus} CPUs: threaded sort made no extra thread (stacks: parallel {parallel_stacks}, single {single_stacks})"
             );
         }
+    })
+}
+
+/// glibc asks for `rseq` at the start of each program and of each thread. Whoever starts a container may switch it off, and then a program
+/// goes on without it: `docs/linux.md`. The same `sort` with threads says the same both ways. All other tests here have it on.
+///
+/// Perl says that each of the two is what it's called. With nothing registered, `rseq` for a place at 0 is EINVAL, and without the feature it's ENOSYS.
+/// No mistake: `TheSetGetsLost` gives a program what is off, and is noticed without an image.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn debians_sort_goes_on_without_rseq() {
+    alone(|| {
+        let debian = packed(Official::Debian);
+        let number = match host() {
+            TargetArch::X86_64 => x86_64::SYS_RSEQ,
+            TargetArch::Aarch64 => aarch64::SYS_RSEQ,
+        };
+        let asks = format!("perl -e 'syscall({number}, 0, 0, 0, 0); print $! + 0'");
+        let sorts = "sort $(yes /usr/share/common-licenses/GPL-3 | head -n 250) | cksum";
+        let without = carrick_linux::without(["rseq"]).expect("nothing needs it");
+        let [on, off] = [Features::default(), without].map(|features| {
+            let machine = machine(2);
+            let says = |line: &str| {
+                let words = ["sh", "-c", line];
+                let mut container = Container::new(debian.clone()).command(words);
+                container.features = features;
+                let launch = LaunchSpec {
+                    stdout: ALL,
+                    stderr: ALL,
+                    ..container.launch().expect("a command")
+                };
+                let said = does(&machine, launch);
+                assert_eq!(
+                    status(said.end),
+                    RecordStatus::Exited(0),
+                    "{line}: {said:?}"
+                );
+                assert!(said.stderr.bytes.is_empty(), "{line}: {said:?}");
+                String::from_utf8(said.stdout.bytes).expect("text")
+            };
+            let said = [says(&asks), says(sorts)];
+            stop(machine);
+            said
+        });
+        assert_eq!(
+            [&*on[0], &*off[0]],
+            ["22", "38"],
+            "EINVAL with it, and ENOSYS without"
+        );
+        assert_eq!(on[1], off[1], "`sort` with it, and without");
     })
 }
 

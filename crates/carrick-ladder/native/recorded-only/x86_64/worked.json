@@ -1,0 +1,33 @@
+{
+  "program": "worked",
+  "arch": "x86_64",
+  "program_sha256": "21e6d890a66fa140ee9bcbf0c896722075dfb09d0318be23932f64ebac62d170",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 503,
+  "stdout_sha256": "34eda1a2d12b28ea6d6c311639ff6badedc6b48c0a5bdc5497f561993f7f8173",
+  "stdout": "how fine a clock with CPU time is, in nanoseconds\n  the process's 1\n  the thread's 1\na process with one thread\n  its clock was behind the thread's 0\n  20 ms of work are in both 1\nit sleeps for 50 ms, and has worked for less than 25\n  the process 1\n  the thread 1\nthree more threads work for 20 ms each, and are gone\n  each has worked for 20 ms, by its own clock 1\n  each clock began with its thread 1\n  the process has worked for all three together 1\n  whoever waits for one works for less than 10 ms 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f4722f41c337a4f44e3ef144dd5f295c7e8e24409d97b766b0b89dffe59c6c99",
+    "noticed": [
+      1,
+      9,
+      35,
+      56,
+      202,
+      228,
+      229
+    ],
+    "unnoticed": []
+  }
+}

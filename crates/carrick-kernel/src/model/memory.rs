@@ -40,6 +40,7 @@ scenarios! {
     a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3), Some(3);
     two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
+    // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
     a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);

@@ -11,7 +11,7 @@ use crate::{
     times::HUGE_FROM,
     toy::MAX_CODE,
 };
-use carrick_linux_abi::{Call, Features};
+use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -345,14 +345,6 @@ impl Input {
     }
 }
 impl Case {
-    /// What it finds of Linux on carrick. `rseq` is still off for everybody else.
-    pub fn features(&self) -> Features {
-        if ["rseq", "restarts"].contains(&self.program) {
-            Features::EVERYTHING
-        } else {
-            Features::default()
-        }
-    }
     /// Without arguments or an environment.
     pub const fn plain(program: &'static str) -> Case {
         Case {
@@ -618,6 +610,20 @@ pub enum InTheWay {
     AtOneLock { count: u32, work: UnderTheLock },
     /// Each builds a tree and frees it, node by node. musl's allocator has one lock for all of them.
     InTheAllocator { count: u32, levels: u32 },
+    /// Two threads. One wakes the other in each round, both compute, and the first waits for the second.
+    InPhases { work: Pieces, before: BeforeEach },
+}
+/// How long each of them computes in a round. A piece takes about a microsecond.
+///
+/// Bare: a count of pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pieces(pub u32);
+/// What two threads do before each round in which they compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeEach {
+    Nothing,
+    /// They wake each other twice, and nobody computes. So whoever goes by the last two rounds is wrong each time.
+    TwoShort,
 }
 /// How much each has to do while it has the lock, and as much again without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -645,6 +651,13 @@ impl InTheWay {
                 format!("{rounds} {count} {work}")
             }
             InTheWay::InTheAllocator { count, levels } => format!("{count} {levels} {rounds}"),
+            InTheWay::InPhases {
+                work: Pieces(work),
+                before,
+            } => match before {
+                BeforeEach::Nothing => format!("{rounds} {work}"),
+                BeforeEach::TwoShort => format!("{rounds} {work} after-two-short"),
+            },
         }
     }
     /// What it writes if all of them have done this.
@@ -659,6 +672,14 @@ impl InTheWay {
                 let trees = u64::from(count) * (u64::from(rounds) + kept);
                 let nodes = trees * ((1 << levels) - 1);
                 format!("threads={count}\nnodes={nodes}\neach_tree_was_whole=true\n")
+            }
+            InTheWay::InPhases {
+                work: Pieces(work), ..
+            } => {
+                let each = u64::from(rounds) * u64::from(work);
+                format!(
+                    "rounds with work: {rounds}\npieces of work by the first: {each}\nand by the second: {each}\n"
+                )
             }
         }
     }
@@ -809,6 +830,19 @@ impl Timed {
             name,
             threads: Some(InTheWay::AtOneLock { count: 4, work }),
             ..Timed::plain("contended", Some(rounds))
+        }
+    }
+    /// Two threads that hand each other half of the work.
+    const fn in_phases(
+        name: &'static str,
+        work: Pieces,
+        before: BeforeEach,
+        rounds: Rounds,
+    ) -> Timed {
+        Timed {
+            name,
+            threads: Some(InTheWay::InPhases { work, before }),
+            ..Timed::plain("phases", Some(rounds))
         }
     }
     /// How many MiB it has in use, whoever has said so.
@@ -1001,6 +1035,28 @@ pub const TIMED: &[Timed] = &[
         }),
         ..Timed::plain("trees", Some(Rounds(120)))
     },
+    // Work that is handed out has to begin at once, though whoever wakes a thread often sleeps soon after that (#5236). What it may lose
+    // stands beside the program: `facts/phases.rs`.
+    Timed::in_phases("phases-20", Pieces(20), BeforeEach::Nothing, Rounds(60_000)),
+    Timed::in_phases(
+        "phases-100",
+        Pieces(100),
+        BeforeEach::Nothing,
+        Rounds(15_000),
+    ),
+    Timed::in_phases(
+        "phases-500",
+        Pieces(500),
+        BeforeEach::Nothing,
+        Rounds(3_000),
+    ),
+    // The worst that we could think of for a guess.
+    Timed::in_phases(
+        "phases-change",
+        Pieces(300),
+        BeforeEach::TwoShort,
+        Rounds(5_000),
+    ),
     // And an ordinary program with four threads. On carrick each start is on a machine of its own, so each reads the file for the first time.
     // In Docker only the very first one does.
     // There are two in a turn, because one takes less than a second on some of GitHub's machines. More rounds in one start would not do:
@@ -1512,8 +1568,25 @@ mod tests {
             let timed = TIMED.iter().find(|timed| timed.name == name);
             timed.expect(name).args()
         };
-        let all = ["contended", "contended-long", "trees"].map(told);
-        let want = ["6000000 4 short", "400000 4 long", "4 16 120"];
+        let all = [
+            "contended",
+            "contended-long",
+            "trees",
+            "phases-20",
+            "phases-100",
+            "phases-500",
+            "phases-change",
+        ];
+        let all = all.map(told);
+        let want = [
+            "6000000 4 short",
+            "400000 4 long",
+            "4 16 120",
+            "60000 20",
+            "15000 100",
+            "3000 500",
+            "5000 300 after-two-short",
+        ];
         assert_eq!(all, want.map(|one| [one]), "what the threads are told");
     }
     /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.

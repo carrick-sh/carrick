@@ -145,6 +145,9 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
     alone(test, move || {
         let mut host = linux_then(1);
         let mut jobs = 1..;
+        let find = |what: Count| (want.iter()).find(|(known, _)| *known as usize == what as usize);
+        // A fork whose child is first at each page that both write to gets as many rights back. Where nobody says how many, it's the stack.
+        let pages = find(Count::PageCopied).map_or(1, |(_, pages)| *pages);
         // So often was the child first, at most.
         let mut child_first = 0;
         let mut run = |all: &(Moments, Begin), at: &[u64]| {
@@ -153,7 +156,7 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
             let (fair, first) = rounds::as_if_the_parent_was_first(&did.0, 0, false);
             let cuts = did.did(Count::Flush).cuts;
             assert!(
-                first as i64 <= cuts,
+                first as i64 <= cuts * pages,
                 "{first} rights came back, with {cuts} cuts at {at:x?}"
             );
             child_first = first.max(child_first);
@@ -168,12 +171,23 @@ fn the_clock_changes(test: &'static str, of: Program, want: &'static [(Count, i6
             let each = Cut::CHANGES_NOTHING.each_did(ROUNDS.into(), runs, want);
             assert_eq!(each, Ok(()), "{want} times {what:?} in each round")
         }
+        let has_both = find(Count::Fault).is_some() && find(Count::Flush).is_some();
         let mut needs = cuts
             .iter()
             .map(|(what, _)| (*what, [0; 2]))
             .collect::<Vec<_>>();
         for at in up_to_three(&some.0.places) {
             let cut = run(&some, &at);
+            if has_both {
+                let both = [Count::Fault, Count::Flush]
+                    .map(|what| [&quiet, &cut].map(|run| run.did(what)));
+                let same = rounds::both_are_more_by_the_same(1, both, [0; 2]);
+                assert_eq!(
+                    same,
+                    Ok(()),
+                    "faults and entries, more by this, cut at {at:x?}"
+                )
+            }
             let always = [Count::Switch, Count::Call, Count::Wake, Count::GaveWay];
             for what in always
                 .into_iter()
@@ -485,43 +499,47 @@ fn a_cut_in_a_pipe() {
     )
 }
 /// `programs/first_child.rs` on x86-64. Both read their stack and then write to it, and here that is a page at [`FAR`].
+fn forks_and_uses<const PAGES: u64>(rounds: u32) -> (Moments, Begin) {
+    fn uses_its_stack<const PAGES: u64>(all: &mut Moments) {
+        for page in 0..PAGES {
+            all.all.0.push(Step::Load(FAR + page * PAGE as u64));
+            all.all.0.push(Step::Store(FAR + page * PAGE as u64, 1))
+        }
+    }
+    let mut all = Moments::new();
+    let ids = 2..2 + rounds;
+    let children: Vec<_> = ids
+        .clone()
+        .map(|_| {
+            let here = all.all.here();
+            all.moment();
+            uses_its_stack::<PAGES>(&mut all);
+            all.moment();
+            all.all.ends();
+            here
+        })
+        .collect();
+    let begins = all.begins();
+    for page in 0..PAGES {
+        all.all.0.push(Step::Store(FAR + page * PAGE as u64, 1))
+    }
+    for (id, child) in ids.zip(children) {
+        all.all.forks(child, id);
+        all.moment();
+        uses_its_stack::<PAGES>(&mut all);
+        // How the child ended goes onto the stack too.
+        all.moment();
+        all.all.0.push(Step::Call([WAIT4, id.into(), FAR + 8]));
+        all.all.back(WRONG, id)
+    }
+    all.all.ends();
+    (all, begins)
+}
 #[test]
 fn a_cut_after_a_first_child() {
-    fn forks(rounds: u32) -> (Moments, Begin) {
-        fn uses_its_stack(all: &mut Moments) {
-            all.all.0.push(Step::Load(FAR));
-            all.all.0.push(Step::Store(FAR, 1))
-        }
-        let mut all = Moments::new();
-        let ids = 2..2 + rounds;
-        let children: Vec<_> = ids
-            .clone()
-            .map(|_| {
-                let here = all.all.here();
-                all.moment();
-                uses_its_stack(&mut all);
-                all.moment();
-                all.all.ends();
-                here
-            })
-            .collect();
-        let begins = all.begins();
-        all.all.0.push(Step::Store(FAR, 1));
-        for (id, child) in ids.zip(children) {
-            all.all.forks(child, id);
-            all.moment();
-            uses_its_stack(&mut all);
-            // How the child ended goes onto the stack too.
-            all.moment();
-            all.all.0.push(Step::Call([WAIT4, id.into(), FAR + 8]));
-            all.all.back(WRONG, id)
-        }
-        all.all.ends();
-        (all, begins)
-    }
     the_clock_changes(
         "clocks::a_cut_after_a_first_child",
-        forks,
+        forks_and_uses::<1>,
         &[
             // `clone`, `wait4`, and the child's end.
             (Count::Call, 3),
@@ -534,5 +552,33 @@ fn a_cut_after_a_first_child() {
             (Count::PageCopied, 1),
         ],
         rounds::OF_A_FIRST_CHILD,
+    )
+}
+/// The same with three such pages, as a shell's fork has them. The program itself writes to each. So one cut can cost a fault and an entry
+/// for each of them, and never one without the other. `what_a_start_costs` in `images/closing.rs` relies on that, and
+/// [`rounds::both_are_more_by_the_same`] says when it isn't so.
+#[test]
+fn a_cut_in_a_fork_with_three_pages() {
+    const PAGES: i64 = 3;
+    const READS_FIRST: Cut = rounds::of_a_shells_fork(PAGES);
+    the_clock_changes(
+        "clocks::a_cut_in_a_fork_with_three_pages",
+        forks_and_uses::<{ PAGES as u64 }>,
+        &[
+            (Count::Call, 3),
+            (Count::Switch, 2),
+            // The parent writes to each. The child has no entry for its code, for the page where the test holds it, and for the first two of
+            // these. Its second read brings the third one along.
+            (Count::Fault, PAGES + 2 + 2),
+            // All the parent's entries at once, and then each that lets it write again.
+            (Count::Flush, 1 + PAGES),
+            (Count::RightBack, 0),
+            (Count::PageCopied, PAGES),
+        ],
+        &[
+            (Count::Switch, Cut { less: 0, more: 1 }),
+            (Count::Fault, READS_FIRST),
+            (Count::Flush, READS_FIRST),
+        ],
     )
 }

@@ -34,6 +34,8 @@ mod clocks;
 mod clone3;
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/debts.rs"]
+mod debts;
 #[path = "fake_linux/execs.rs"]
 mod execs;
 #[path = "fake_linux/futexes.rs"]
@@ -2277,12 +2279,12 @@ fn a_bad_place_for_the_zone_keeps_the_time() {
         )
     })
 }
-/// Nobody counts yet how long a thread has worked. So a program that asks for that hears that nobody has written it, and we do
-/// too: for its own two clocks, and for that of process 1 by its number.
+/// Nobody says yet how long another process has worked. So a program that asks for that hears that nobody has written it, and we do
+/// too: here for process 1 by its number.
 #[test]
 fn a_clock_that_nobody_counts_is_unwritten() {
     const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
-    let clocks = [2, 3, OF_PROCESS_1];
+    let clocks = [OF_PROCESS_1];
     let mut all = Family::new();
     let begins = all.here();
     for clock in clocks {
@@ -2298,6 +2300,78 @@ fn a_clock_that_nobody_counts_is_unwritten() {
             Gaps::unwritten(each),
             "calls that nobody has written"
         )
+    })
+}
+/// How long the process has had a CPU, and how long the thread.
+pub(crate) const CPU_TIMES: [u64; 2] = [2, 3];
+impl Family {
+    /// It has worked for so many seconds, and so has its only thread.
+    fn has_worked(&mut self, seconds: u64) {
+        for clock in CPU_TIMES {
+            self.sees(clock, [seconds, 0])
+        }
+    }
+}
+/// There is one CPU. A parent has it for a second, and its child waits for it. Then its slice is over. The child has the CPU for another
+/// second, and now the parent waits. The clock moves only then, so each of them has worked for exactly one. `worked` asks real Linux, where
+/// nobody can hold them like this.
+#[test]
+fn only_a_cpu_makes_time() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.has_worked(0);
+    all.comes_to(SECOND);
+    all.has_worked(1);
+    all.ends();
+    let begins = all.here();
+    all.has_worked(0);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.has_worked(1);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("only_a_cpu_makes_time", || {
+        let mut host = linux_then(1);
+        let mut slow = Slow::new(PAGE);
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, SECOND] {
+            only_one_is_at(&host, at);
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A parent sleeps until its child has worked for a second, on another CPU.
+#[test]
+fn a_sleep_makes_no_time() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.has_worked(1);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.has_worked(0);
+    all.ends();
+    alone("a_sleep_makes_no_time", || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        host.hold(FIRST);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // Then the parent sleeps, and the child is there.
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.time_passes(Ticks(FakeCpu::HZ));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
     })
 }
 /// Where a process is about to end, which has something in the page there. So nothing takes it into the kernel in between, where it

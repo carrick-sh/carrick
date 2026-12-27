@@ -75,6 +75,23 @@ mod stand_in {
             thread::park();
         }
     }
+    /// As a test in a process of its own does.
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn says_that_it_is_close() {
+        writeln!(io::stderr(), "{CLOSE}its own").expect("our own stderr");
+    }
+    /// The runner, so that somebody can read what it prints.
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn runs_three() {
+        let binaries = [ours()];
+        let run = |test, plant| run_ours(&binaries, &format!("carrick-ladder {test}"), plant).how;
+        assert_eq!(run("stand_in::always_passes", None), How::Passed);
+        assert_eq!(run("stand_in::says_that_it_is_close", None), How::Passed);
+        let hangs = run("stand_in::hangs_if_planted", Some("m::Hangs"));
+        assert!(matches!(hangs, How::NeverEnded(_)), "{hangs}");
+    }
     #[test]
     #[ignore = "a stand-in, for the tests below"]
     fn dies_if_planted() {
@@ -934,6 +951,29 @@ fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
         &["--include-ignored"],
         limit,
     )
+}
+
+/// How a warning begins that makes no run red.
+const CLOSE: &str = "::warning title=Close to its limit::";
+/// On a slower machine it would be over its limit. One that hangs has used all of it, whatever machine this is.
+#[test]
+fn whoever_comes_close_to_a_limit_says_so() {
+    let mut runner = Command::new(env::current_exe().expect("this program"));
+    let test = "stand_in::runs_three";
+    runner.args(["--include-ignored", "--nocapture", "--exact", test]);
+    let ran = watch(runner, LONG);
+    assert_eq!(ran.how, How::Passed, "{}", ran.said);
+    let all: Vec<_> = ran
+        .said
+        .lines()
+        .filter_map(|line| line.strip_prefix(CLOSE))
+        .collect();
+    assert!(all.contains(&"its own"), "what a test says itself: {all:?}");
+    let hangs = "carrick-ladder stand_in::hangs_if_planted with m::Hangs planted took ";
+    let is_it =
+        |line: &&str| line.starts_with(hangs) && line.ends_with(" s, and its limit is 0.2 s");
+    assert!(all.iter().any(is_it), "a run close to its limit: {all:?}");
+    assert_eq!(all.len(), 2, "and nobody else: {all:?}");
 }
 
 /// The test itself hears which case the list names, and hears of none when nothing is planted.

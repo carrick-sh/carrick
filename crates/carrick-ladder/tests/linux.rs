@@ -2555,11 +2555,7 @@ mod on_carrick {
             let gaps = |kernel: &[u8], off: &[Feature], asks: &[(Call, i64)]| {
                 let words = asks.iter().flat_map(|call| [*call, (good(5, 5), 5)]);
                 let case = Case::calls(words);
-                // `rseq` is off unless somebody says otherwise.
-                let features = match off {
-                    [] => Features::EVERYTHING,
-                    _ => Features::without(off.iter().copied()).expect("a good set"),
-                };
+                let features = Features::without(off.iter().copied()).expect("a good set");
                 let machine = start(kernel, None);
                 let got = run(&machine, spec_with(features, &FILE, &case)).expect("it runs");
                 let (out, err) = (&got.stdout.bytes, &got.stderr.bytes);
@@ -2586,8 +2582,6 @@ mod on_carrick {
                 let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
                 let mut off = vec![feature];
                 off.extend(all().filter(needs_it));
-                // `rseq` is off anyway.
-                off.push(Feature::Rseq);
                 let (gone, on): (Vec<&Feature>, Vec<&Feature>) =
                     all().partition(|one| off.contains(one));
                 let left = on.into_iter().flat_map(|one| calls_of(*one));

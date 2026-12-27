@@ -1,8 +1,9 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
-    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, LEFT_BELL, MOST_TURNS, Machine,
-    NOBODY, NOBODYS_TIME, OURS, ROW, Row, TAKEN_BACK, last_event, late, left, record, ring_at,
-    round_done, rounds, shared, spin_until, takes_a_busy_lock, total, trace_of, turn,
+    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, HOLDS, IS_HELD, LEFT_BELL,
+    MOST_TURNS, Machine, NOBODY, NOBODYS_TIME, OURS, RINGS_AFTER, ROW, Row, TAKEN_BACK, last_event,
+    late, left, record, ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total,
+    trace_of, turn,
 };
 use carrick_arch::{Arch, CpuId, KernelStack};
 use carrick_kernel::Launch;
@@ -48,8 +49,12 @@ impl Row<'_, '_, '_> {
         // Here one CPU does nearly all of it. The other wakes, and finds nothing.
         self.together([Does::Pass(0, times), Does::Pass(1, times)]);
     }
+    /// A CPU goes to sleep, and stops being asleep, in the run queue's lock. So whoever makes a thread ready sends one wake to a CPU that
+    /// sleeps, and none to one that will look by itself.
+    ///
     /// We never sleep, and the other CPU has nothing but a program that waits for us. So each time that we let it go on, its CPU
-    /// sleeps, and it takes one wake. While another program keeps that CPU, it takes none. Nobody wakes anybody for us.
+    /// sleeps, and it takes one wake. It takes none if that CPU's own alarm has just rung (#5335), and none while another program keeps
+    /// it. Nobody wakes anybody for us.
     fn a_sleeping_cpu_is_woken_once(&mut self) {
         // Those before it have gone, and the other CPU sleeps.
         self.wait_for_stacks(OURS);
@@ -64,6 +69,12 @@ impl Row<'_, '_, '_> {
             Cpu::wake(CpuId(there));
             spin_until(|| written() != before && is_asleep())
         };
+        self.its_alarm_was_first(&is_asleep);
+        // From here on no alarm is left there, and nobody sets one.
+        let outlasts = self.launch(Does::OutlastsItsAlarm);
+        self.wait_for_stacks(OURS);
+        self.end_of(&outlasts);
+        let alarms = total(Count::Alarm);
         // The turn is ours at first. Or the program would take one that nobody has given it, and be gone before the last round.
         self.give_turn_to(1);
         looks_again();
@@ -82,10 +93,48 @@ impl Row<'_, '_, '_> {
             )
         }
         spin_until(is_asleep);
+        let set = total(Count::Alarm) - alarms;
+        assert!(
+            set == 0,
+            "{set} alarms were set, and nobody waits for a time"
+        );
         let keeper = self.keep_a_cpu();
         let wakes = self.wakes_for_a_turn(Self::let_go);
         assert!(wakes == 0, "{wakes} wakes for one thread, and no CPU slept");
         self.end_of(&keeper);
+        self.end_of(&other);
+    }
+    /// The other CPU's own alarm has just ended its sleep, and it hasn't looked for a thread yet. Its trace still says that it sleeps. It
+    /// needs no wake, and takes the program.
+    fn its_alarm_was_first(&mut self, is_asleep: &impl Fn() -> bool) {
+        self.give_turn_to(1);
+        HOLDS.store(true, Relaxed);
+        RINGS_AFTER.store(record().counter_hz / 20_000, Relaxed);
+        let other = self.launch(Does::PassBesideAnAlarm);
+        let mut meetings = 0;
+        while meetings < 100 {
+            spin_until(|| IS_HELD.load(Acquire));
+            if is_asleep() {
+                meetings += 1
+            } else {
+                // The alarm rang before that CPU slept. It's awake too, but this isn't what we want to see. So the next one gives it twice as
+                // long.
+                let after = 2 * RINGS_AFTER.load(Relaxed);
+                assert!(
+                    after < record().counter_hz,
+                    "a CPU takes longer than 0.5 s to go to sleep, so this shows nothing"
+                );
+                RINGS_AFTER.store(after, Relaxed)
+            }
+            HOLDS.store(meetings < 100, Relaxed);
+            let wakes = self.wakes_for_a_turn(|_| IS_HELD.store(false, Release));
+            assert!(
+                wakes == 0,
+                "{wakes} wakes for one thread, and its CPU's alarm had woken that"
+            )
+        }
+        HAS_ASKED.store(false, Relaxed);
+        self.wait_for_stacks(OURS);
         self.end_of(&other);
     }
     /// Gives program 0 its turn, and waits until that is ours again. Says how many wakes there were meanwhile.

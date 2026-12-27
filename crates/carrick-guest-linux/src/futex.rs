@@ -348,6 +348,9 @@ fn wait<S: Sys>(
     time: FutexTime,
     expected: FutexNumber,
 ) -> Result<(), Early> {
+    if wrong!(AFutexNeverSleeps) {
+        return Ok(());
+    }
     let cut = if !matches!(time, FutexTime::None) && !wrong!(ATimeBeginsAnew) {
         Cut::Interrupted
     } else {

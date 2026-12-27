@@ -34,7 +34,7 @@ const COARSE: Duration = Duration::from_millis(4);
 /// clock_gettime(2). The clock (EINVAL) comes before the place (EFAULT).
 ///
 /// There are two clocks. A coarse one shows what one of them showed at its last step, and every other one is one of them:
-/// `docs/linux.md`, "Different on purpose".
+/// `docs/linux.md`, "Different on purpose". Beside these, each thread and each process has one that goes on while it has a CPU.
 pub(crate) fn clock_gettime<S: Sys>(
     cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -54,8 +54,16 @@ pub(crate) fn clock_gettime<S: Sys>(
         ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::Boottime | ClockId::BoottimeAlarm => {
             now.since_zero.into()
         }
-        // Nobody counts how long a thread has worked. That comes with `getrusage` in slice 4.
-        ClockId::ProcessCpuTime | ClockId::ThreadCpuTime | ClockId::CpuTimeOfOne => {
+        ClockId::ProcessCpuTime if wrong!(TheProcessHearsItsThread) => {
+            cx.kernel().time_of(cx.used_by_the_thread().all()).into()
+        }
+        ClockId::ProcessCpuTime => {
+            let used = cx.used_by_the_process().all();
+            cx.kernel().time_of(used).into()
+        }
+        ClockId::ThreadCpuTime => cx.kernel().time_of(cx.used_by_the_thread().all()).into(),
+        // Those of others come with `getrusage`.
+        ClockId::CpuTimeOfOne => {
             if wrong!(AnyTimeIsCpuTime) {
                 now.since_zero.into()
             } else {
@@ -82,10 +90,10 @@ pub(crate) fn clock_getres<S: Sys>(
         | ClockId::Boottime
         | ClockId::RealtimeAlarm
         | ClockId::BoottimeAlarm
-        | ClockId::Tai => FINE,
-        ClockId::ProcessCpuTime | ClockId::ThreadCpuTime | ClockId::CpuTimeOfOne => {
-            return Err(Early::Unwritten);
-        }
+        | ClockId::Tai
+        | ClockId::ProcessCpuTime
+        | ClockId::ThreadCpuTime => FINE,
+        ClockId::CpuTimeOfOne => return Err(Early::Unwritten),
     };
     if let Some(to) = args.to.read() {
         to.put(cx, step.into())?

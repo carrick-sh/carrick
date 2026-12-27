@@ -37,11 +37,7 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
         // SAFETY: an errand gets a token that can't sleep.
         let ran = unsafe { S::drain_list(|list| list.run(at)) };
         let (cpu, mut at) = ThisCpu::<S>::here(at);
-        let replies = cpu.host.drain(&mut at);
-        if replies && !wrong!(OnlyInterruptsCount) {
-            // The host may see that we have it, and then it sends no interrupt.
-            cpu.came.set(true)
-        }
+        let replies = cpu.host.drain(&mut at, &cpu.came);
         if !replies && !ran {
             break;
         }
