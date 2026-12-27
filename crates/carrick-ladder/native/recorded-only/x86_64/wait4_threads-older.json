@@ -1,0 +1,43 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "1515224ca9dd2cca2316f7184c64472248f04e31f977a156ec36a9905ff34be1",
+  "args": [
+    "older"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 459,
+  "stdout_sha256": "14c90766f57a36dfa9218049dd3fb850240c8d56dab38fd0bdd5b840baff02dd",
+  "stdout": "the second thread has children, and runs another program. What they send when they end\n    one that was to send SIGUSR1 sends 17\n    one that was to send nothing 17\n    one that was to send SIGCHLD 17\n    SIGCHLD is ignored, and the last one ends -10\n  the thread that has them goes before that\n    one that was to send SIGUSR1 sends 17\n    one that was to send nothing 17\n    one that was to send SIGCHLD 17\n    SIGCHLD is ignored, and the last one ends -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "44bbe8d75efffa16db997712dfcaeb320deb6d0117d16562f21b30c75ef30635",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      56,
+      59,
+      61,
+      127,
+      202,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}
