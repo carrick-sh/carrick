@@ -534,6 +534,9 @@ carrick_wire::mistakes! {
     /// A `vfork` beside a busy thread is what the old carrick was so slow at, and a `fork` is timed in its place.
     AVforkIsTimedAsAFork => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
         says "what they are told"];
+    /// The children are timed in place of the thread's rounds. So a thread that hardly comes to its work beside forks seems fast.
+    OnlyTheChildrenAreTimed => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
+        says "what they are told"];
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
