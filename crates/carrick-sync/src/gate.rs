@@ -90,6 +90,9 @@ pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
     /// lets them go first.
     #[cfg(carrick_planted)]
     late: bool,
+    /// Those are asked just now.
+    #[cfg(carrick_planted)]
+    catches_up: bool,
     /// For planted mistakes: skip the law once, and a waiter that was claimed and has no result yet.
     #[cfg(carrick_planted)]
     pub lawless: bool,
@@ -317,6 +320,11 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
 
     /// Nobody can go any more, so `settle` needn't look.
     fn is_over(&self) -> bool {
+        // Whoever queued late may go although nothing has happened since.
+        #[cfg(carrick_planted)]
+        if self.catches_up {
+            return false;
+        }
         self.state.is_over() && !wrong!(OverIsNeverAsked)
     }
     /// The law for one who is in this queue: may it go?
@@ -364,7 +372,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     #[cfg(carrick_planted)]
     fn catch_up(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
         if core::mem::take(&mut self.late) {
-            self.settle(shared, at)
+            self.catches_up = true;
+            self.settle(shared, at);
+            self.catches_up = false
         }
     }
 
@@ -491,6 +501,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 queue: Queue::new(),
                 #[cfg(carrick_planted)]
                 late: false,
+                #[cfg(carrick_planted)]
+                catches_up: false,
                 #[cfg(carrick_planted)]
                 lawless: false,
                 #[cfg(carrick_planted)]

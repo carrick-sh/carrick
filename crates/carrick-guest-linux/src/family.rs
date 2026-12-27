@@ -2458,7 +2458,7 @@ impl<S: Sys> Children<S> {
             front: Turn::BEGIN,
             program: Program::FIRST,
             coming: None,
-            news: News::NOTHING,
+            news: News::nothing(),
             #[cfg(carrick_planted)]
             planted: planted::Unseen::new(),
         }
@@ -2494,7 +2494,7 @@ impl<S: Sys> Children<S> {
         }
     }
     fn all_is_told(&mut self) {
-        self.news = News::NOTHING
+        self.news = News::nothing()
     }
     /// The first of these orphans that has ended, or of those among them that are in this group.
     fn dead_one_of(&self, orphans: Coming, group: Option<Group>) -> Option<Pid> {
@@ -3008,12 +3008,14 @@ impl<S: Sys> Children<S> {
 /// Nothing that this sleeper means has happened.
 struct CantSay;
 impl News {
-    const NOTHING: News = News {
-        ended: None,
-        came_in: None,
-        is_the_oldest_ones: false,
-        living: [const { [const { OnceCell::new() }; 2] }; 2],
-    };
+    const fn nothing() -> News {
+        News {
+            ended: None,
+            came_in: None,
+            is_the_oldest_ones: false,
+            living: [const { [const { OnceCell::new() }; 2] }; 2],
+        }
+    }
     fn is_nothing(&self) -> bool {
         self.ended.is_none() && self.came_in.is_none() && !self.is_the_oldest_ones
     }
