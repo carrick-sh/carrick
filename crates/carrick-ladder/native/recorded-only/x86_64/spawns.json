@@ -1,0 +1,34 @@
+{
+  "program": "spawns",
+  "arch": "x86_64",
+  "program_sha256": "7018e2fe1f9f5326a1a267856e8c58adcf61d834b25e7103d835f61eb2a76243",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 276,
+  "stdout_sha256": "caebdf4248d674bbace7e9ed9e6b29e24424802fd56e917fa0ec256ec65f93e5",
+  "stdout": "100 threads start a program at once, four times with clone3 and four times with clone\n  so many ran and ended with the number of their thread 400\n  so many threads heard at once that there is no such program 400\n  so many had another answer 0\n  and there is no child left -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "774e60f891e704668930169e42c03d2f3baf35902a56d23e778f3387c65a47df",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      59,
+      61,
+      202,
+      435
+    ],
+    "unnoticed": []
+  }
+}

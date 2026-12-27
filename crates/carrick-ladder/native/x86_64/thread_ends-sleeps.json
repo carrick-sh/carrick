@@ -1,0 +1,32 @@
+{
+  "program": "thread_ends",
+  "arch": "x86_64",
+  "program_sha256": "36bc76bc80604fdb8ce48deea33af259c2bd00f774dd0e1cd8098681bd756f7e",
+  "args": [
+    "sleeps",
+    "0"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 7
+  },
+  "stdout_bytes": 50,
+  "stdout_sha256": "9faadbf0fdbb0f7d4704f1f09e7a37fcaa6dc10b066c818cfbf51d110126d575",
+  "stdout": "all are there: 3\nthreads that heard their wake: 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e872ef5eb2ef99c707f60309252ee093a9e04d972d1dbfc808f57c63cf11de97",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

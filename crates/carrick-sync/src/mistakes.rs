@@ -81,6 +81,9 @@ carrick_wire::mistakes! {
     /// The waiter leaves the clock of the CPU it is on now, not the one it joined.
     LeavesThisCpusClock => ["carrick-sync model::threads::many::clock_of_another_cpu"
         says "I6: a waiter left a queue that it wasn't in"];
+    /// Somebody who sleeps for an hour at most is killed, and leaves without taking the time out of the clock.
+    AKilledSleeperLeavesItsTime => ["carrick-ladder threads_leave_nothing::two_thousand_are_killed"
+        says "I6: a waiter went away while it was in a queue"];
     /// A waiter that gives up doesn't let the next one go.
     LeaveWithoutLaw => ["carrick-sync model::threads::many::fifo_quits"
         says "I2: somebody waits for what is there"];
