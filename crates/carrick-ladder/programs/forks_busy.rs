@@ -9,8 +9,8 @@
 //! - `fork` or `vfork`;
 //! - what each thread does until the last child has ended. `maps`: it maps a little memory, writes into each page and gives it back, again
 //!   and again. `writes`: it writes into the same pages again and again, so after each `fork` they have to be copied;
-//! - so many threads. The first one, which makes the children, isn't among them. Each has to have a CPU
-//!   as long as carrick has no time slices: they never sleep.
+//! - so many threads. The first one, which makes the children, isn't among them. Each gives way once in each round,
+//!   because it never sleeps: without time slices, or on a single CPU, the others would wait for ever.
 
 use core::{
     arch::asm,
@@ -101,7 +101,9 @@ fn writes(at: u64, [old, number]: [u64; 2]) -> i64 {
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU64 = AtomicU64::new(0);
+/// Others may have a turn here.
 fn goes_on() -> bool {
+    must(call(SCHED_YIELD, []));
     STOP.load(Ordering::Relaxed) == 0
 }
 extern "C" fn maps(_: u64) {
