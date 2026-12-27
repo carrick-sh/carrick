@@ -137,6 +137,60 @@ fn a_thread_has_what_its_maker_gives_it() {
         stop(host)
     })
 }
+/// A thread leaves, and its word to clear is in a page that nobody has touched. Its CPU refuses to read there. Before the kernel hears of
+/// that, another thread has touched the page, so there is nothing to repair. The CPU may miss the new page once more. But each refusal is an
+/// exception, so it never does twice, and whoever sleeps at the word wakes.
+#[test]
+fn a_word_that_comes_after_the_cpu_has_refused_it() {
+    // Behind what the file has for the far place. Nobody comes there before.
+    const NEW: u64 = FAR + 16 * PAGE as u64;
+    const THERE: u32 = 5;
+    let mut all = Family::new();
+    let leaves = all.here();
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([SET_TID_ADDRESS, NEW, 0]));
+    all.back(WRONG, 2);
+    all.leaves();
+    let begins = all.here();
+    all.adds(leaves, 2, NUMBER);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(NEW, THERE.into()));
+    all.does(futex(NEW as u32, WAIT, THERE));
+    all.finds_at(NEW, 0);
+    all.ends();
+
+    alone(
+        "threads::a_word_that_comes_after_the_cpu_has_refused_it",
+        || {
+            let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+            for place in [FIRST, SECOND] {
+                host.hold(place)
+            }
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let mut held = host.held();
+            held.sort_by_key(|(_, at)| *at);
+            let [(leaver, FIRST), (_, SECOND)] = held[..] else {
+                panic!("each of the two is at its place: {held:?}")
+            };
+            host.hold_refusals(leaver);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            assert!(host.has_refused(leaver), "nobody has touched the page");
+            // By now the other one has touched the page, and sleeps at the word.
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            host.let_one_refusal_pass(leaver);
+            slow.serve(&mut host, |_, _| ());
+            assert!(host.has_refused(leaver), "it may not see the page yet");
+            host.let_one_refusal_pass(leaver);
+            slow.serve(&mut host, |_, _| ());
+            assert!(!host.has_refused(leaver), "the word was there");
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)));
+            stop(host)
+        },
+    )
+}
 /// While a thread is there, its number stands for its process, and only a call that wants a process or a leader says no: credentials(7). It is
 /// still there while the thread clears the word, and has gone after that.
 #[test]

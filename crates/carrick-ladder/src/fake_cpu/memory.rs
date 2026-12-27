@@ -12,7 +12,8 @@
 //!   Until then its frame is nobody else's.
 //! - *A CPU that has found nothing* may have looked long before it says so. So it goes on finding nothing until it has
 //!   a barrier of its own, though another CPU has published the entry meanwhile: an Arm CPU without FEAT_ETS2 may
-//!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`.
+//!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`. A refusal is one too, because it's an
+//!   exception: whoever finds nothing though an entry is published finds it the next time.
 //!
 //! So a flush that is missing, that begins too early, or that nobody waits for, always shows. What a real CPU
 //! may do as well, and this one never does: forget an entry by itself.
@@ -335,7 +336,12 @@ impl User {
         let found = match look_up(first, which.1, as_found) {
             _ if wrong!(NothingIsRemembered) => now(),
             _ if wrong!(NobodyLooksAhead) => now(),
-            Some(_) if self.looked.contains(&which) && !wrong!(NobodyNeedsABarrier) => None,
+            Some(_) if self.looked.remove(&which) && !wrong!(NobodyNeedsABarrier) => {
+                if wrong!(ARefusalIsNoBarrier) {
+                    self.looked.insert(which);
+                }
+                return None;
+            }
             Some(found) => Some(found),
             None => self.too_early(which, now()),
         };
@@ -612,6 +618,13 @@ fn copy(program: UserVa, len: usize, access: Access, piece: impl Fn(&Racy<'_>, u
 }
 
 pub(super) fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
+    let done = tries_u32(at, op);
+    if done.is_err() {
+        machine().stop_if_held(Host::REFUSES + u64::from(here().0), 1)
+    }
+    done
+}
+fn tries_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
     let access = match op {
         UserOp::Load => Access::Read,
         UserOp::CompareAndSwap { .. } => Access::Write,
