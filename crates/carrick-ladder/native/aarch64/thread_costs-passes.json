@@ -1,0 +1,29 @@
+{
+  "program": "thread_costs",
+  "arch": "aarch64",
+  "program_sha256": "82c8b0f79b198763464394adeda15ab811870e6dfda612765c150cfde1e57d7f",
+  "args": [
+    "passes 100"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 22,
+  "stdout_sha256": "8eb725304389e99e8d2d65c23595709ff0322be643e034fade49323b6d6bc840",
+  "stdout": "every round went well\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cda8132bc737529f877f395a3f69e3c2d73201dd4a04c965a636fce586a5f684",
+    "noticed": [
+      64,
+      98,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}
