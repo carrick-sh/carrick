@@ -2,7 +2,7 @@
 # For #5236, on a branch that never lands: what does it save if a CPU may put off a wake, and does anything get slower?
 #   ceiling.sh             # on another CPU than the one that is too slow it says so, and ends with 2
 #   ceiling.sh --any-cpu   # there too, to try the script
-# Both sides are this tree, and only the kernel differs: `before` has the one of #5275, `after` has way A.
+# Both sides are this tree, and only the kernel differs: `before` has main's with #5275, `after` has way A too.
 set -eu
 cd "$(dirname "$0")/.."
 cpu=$(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1)
@@ -15,7 +15,7 @@ rounds=300000
 folder=$(mktemp -d)
 runs=
 trap '[ -z "$runs" ] || kill "$runs" 2>/dev/null; rm -rf "$folder"' EXIT
-old=85e541fd9d6af5e03995daae40753e564a85d334
+old=c523eb631799399e47c8d9b1930cac6a06889fe3
 git cat-file -e "$old" 2>/dev/null || git fetch -q --depth 1 origin "$old"
 git worktree add --detach "$folder/before" HEAD
 git -C "$folder/before" checkout "$old" -- crates/carrick-kernel/src crates/carrick-guest-linux/src
@@ -26,42 +26,17 @@ for side in "$before" "$after"; do
     (cd "$side" && cargo build --locked --release -p carrick-ladder --bin against-docker --example alone)
 done
 cpus=$(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -u | head -2 | cut -d, -f1 | paste -sd,)
-# When a CPU of the guest halts: how long until it goes on, and did KVM poll all that time, or did the thread sleep? In microseconds.
-cat >"$folder/poll.bt" <<'BT'
-tracepoint:kvm:kvm_vcpu_wakeup /pid == $1/ {
-  @halts[args->waited ? "slept" : "only polled"] = count();
-  @us[args->waited ? "slept" : "only polled"] = sum(args->ns / 1000);
-}
-interval:s:15 { exit(); }
-BT
-cat /sys/module/kvm/parameters/halt_poll_ns
-for side in before after; do
-    eval "tree=\$$side"
-    echo "
-== $side, pingpong once, traced"
-    mkfifo "$folder/go"
-    sh -c "read -r _ <'$folder/go'; cd '$tree'; exec taskset -c '$cpus' target/release/examples/alone pingpong=$rounds 1" >"$folder/run" &
-    runs=$!
-    sudo bpftrace "$folder/poll.bt" "$runs" >"$folder/polls" 2>&1 &
-    trace=$!
-    until grep -q Attach "$folder/polls"; do sleep 0.2; kill -0 "$trace"; done
-    sleep 1
-    echo >"$folder/go"
-    wait "$runs"
-    runs=
-    grep took "$folder/run"
-    wait "$trace" || true
-    grep '^@' "$folder/polls"
-    rm "$folder/go"
-done
-# What may lose, by turns.
-for turn in 1 2 3; do
-    for what in calls pairs-4 forks; do
-        for side in before after; do
-            eval "tree=\$$side"
-            echo "
-== $side, beside Docker, ten turns: $what"
-            (cd "$tree" && target/release/against-docker "$what") || echo "it ended with $?"
-        done
+# One turn of everything, and then again what may lose, as long as there is time. The job ends after 25 minutes.
+start=$(date +%s)
+both() {
+    for side in before after; do
+        eval "tree=\$$side"
+        echo "
+== $side, beside Docker, ten turns: $1"
+        (cd "$tree" && target/release/against-docker "$1") || echo "it ended with $?"
     done
+}
+for what in calls forks pairs-4 pingpong pairs-1 debian-sort phases-20 phases-100 phases-500 phases-change calls forks pairs-4 calls forks pairs-4; do
+    [ $(($(date +%s) - start)) -lt 960 ] || { echo "no time left for $what"; continue; }
+    both "$what"
 done
