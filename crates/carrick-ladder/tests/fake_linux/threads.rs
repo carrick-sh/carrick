@@ -816,9 +816,9 @@ fn a_signal_beside_a_thread_that_goes() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         // First hold on `word` is Thread 1 writing CLONE_PARENT_SETTID for Thread 2.
         slow.serve(&mut host, |_, _| ());
-        host.let_go(word);
-        // Re-arm `word` so Thread 2 is held on its CLONE_CHILD_CLEARTID clear inside `says_farewell`!
-        host.hold(word);
+        // Only that one goes on. Thread 2 comes to `word` too, with its CLONE_CHILD_CLEARTID clear inside `says_farewell`, and is held
+        // there. If the hold went away for a moment, Thread 2 could be gone before the signal.
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         // Now Thread 2 is held at `word` (leaving), Thread 3 is sleeping in `pause`, and Thread 1 is held at `FIRST`.
         // Let Thread 1 send SIGUSR1 (which alerts Thread 2 because TID 2 < TID 3) and stop at SECOND.
@@ -1536,8 +1536,7 @@ fn each_turn_is_a_whole_slice() {
             if reset {
                 left = SLICE;
             }
-            host.let_go(at);
-            host.hold(at);
+            host.let_one_pass(at);
             slow.serve(&mut host, |_, _| ());
         }
         assert!(
@@ -1585,12 +1584,44 @@ fn a_pipe_writes_no_extra_alarm() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)));
         let alarms = host.counts()[Count::Alarm as usize];
-        // One write to arm the slice alarm on fork, and one to clear it when the CPU goes idle;
-        // zero writes across the 200 pipe rounds.
-        assert!(
-            alarms <= 2,
-            "pipe rounds write at most two alarms (arm + idle disarm), got {alarms}"
+        // The fork sets it, and nobody needs another one: neither the 200 rounds nor the CPU that goes to sleep.
+        assert_eq!(alarms, 1, "pipe rounds write one alarm");
+        stop(host)
+    })
+}
+/// One CPU, and a clock that stands still. A program forks and waits for its child, so the CPU sets an alarm for the end of a turn. Then all
+/// have ended and the CPU sleeps, over and over. The alarm stays, and the next program needs no other. It rings once for nothing, and
+/// after that there is none.
+#[test]
+fn an_idle_cpu_keeps_its_alarm() {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    const ROUNDS: u32 = 20;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::an_idle_cpu_keeps_its_alarm", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        let alarms = |host: &Host| host.counts()[Count::Alarm as usize];
+        for round in 1..=ROUNDS {
+            launch_linux(&mut host, round, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(round, EXITED)));
+        }
+        assert_eq!(
+            alarms(&host),
+            1,
+            "alarms for {ROUNDS} programs and as many sleeps"
         );
+        host.time_passes(SLICE);
+        assert_eq!(host.ring_due(), 1, "the alarm that stayed");
+        slow.serve(&mut host, |_, _| ());
+        host.time_passes(Ticks(10 * SLICE.0));
+        assert_eq!(host.ring_due(), 0, "it rings once");
+        assert_eq!(alarms(&host), 1, "an idle CPU sets no alarm");
         stop(host)
     })
 }

@@ -17,7 +17,10 @@ mod threads;
 
 pub use crate::one_each::OneEach as Fake;
 pub use host::{Asked, Host, stops_at, total};
-pub use memory::{FakeFlush, FakePte, FakeRoot, at_a_roots_end, frame_at, page_among_tables};
+pub use memory::{
+    FakeFlush, FakePte, FakeRoot, at_a_roots_end, entry_becomes, frame_at, may_run,
+    page_among_tables,
+};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
 use crate::{
@@ -778,6 +781,11 @@ impl FakeCpu {
         let image = unsafe { ImageBytes::new::<Fake>(there.start, len) };
         image.expect("it's in its area")
     }
+    /// Whether this CPU has an alarm that is yet to ring. Once this says no, the last one has rung, and the CPU finds that in
+    /// `pending`.
+    pub fn has_an_alarm() -> bool {
+        machine().cpu(here()).alarm().is_some()
+    }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
@@ -938,6 +946,11 @@ unsafe impl Arch for FakeCpu {
     fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         memory::flush(root, range)
     }
+    /// As x86-64 does it. A CPU of ours forgets this page's entry once that has refused something, and no other.
+    fn may_write_now(root: &FakeRoot, page: UserVa) -> Told {
+        memory::may_write_now(root, page);
+        Told::Nobody
+    }
     fn publish_entries() {
         memory::publish_entries()
     }
@@ -1018,6 +1031,9 @@ unsafe impl Arch for FakeCpu {
     }
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
+    }
+    fn in_fork() {
+        machine().stop_if_held(Host::IN_FORK, 1)
     }
     fn after_copy() {
         machine().stop_if_held(Host::AFTER_COPY, 1)

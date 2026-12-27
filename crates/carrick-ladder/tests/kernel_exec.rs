@@ -18,6 +18,10 @@ fn a_program_becomes_another() {
     machine::passes(&KERNEL, "a_program_becomes_another", 200);
 }
 #[test]
+fn a_process_keeps_its_peak() {
+    machine::passes(&KERNEL, "a_process_keeps_its_peak", 200);
+}
+#[test]
 fn a_kill_beside_a_commit() {
     machine::passes(&KERNEL, "a_kill_beside_a_commit", 200);
 }

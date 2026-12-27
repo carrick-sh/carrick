@@ -2189,21 +2189,26 @@ fn a_range_splits_inside_itself() {
 fn touches_in_time(cx: &mut Cx) {
     const PAGES: usize = 512;
     let mine = |cx: &Cx, first: u64, apart: u64| va(first + u64::from(cx.cpu.0) * apart);
-    let mut least = [u64::MAX; 2];
+    let mut least = [u64::MAX; 3];
     for _ in 0..cx.rounds() {
         let space = Active::shared(cx);
         let own = mine(cx, 1 << 40, 1 << 30);
         map(cx, &space, Some(own), PAGES, WRITE).expect("room");
         let one = va(1 << 30);
+        let down = va(1 << 35);
         if cx.cpu.0 == 0 {
             let pages = PAGES * cx.cpus as usize;
             map(cx, &space, Some(one), pages, WRITE).expect("room");
+            map(cx, &space, Some(down), pages, WRITE).expect("room");
         }
-        let part = mine(cx, one.get(), (PAGES * PAGE) as u64);
-        for (start, least) in [part, own].into_iter().zip(&mut least) {
+        let part = |of: UserVa| mine(cx, of.get(), (PAGES * PAGE) as u64);
+        // From the last page down nothing comes along, so each touch shares the list with the others'.
+        let ways = [(part(one), false), (own, false), (part(down), true)];
+        for ((start, goes_down), least) in ways.into_iter().zip(&mut least) {
             cx.meet();
             let begin = Cpu::now();
-            for page in 0..PAGES {
+            for n in 0..PAGES {
+                let page = if goes_down { PAGES - 1 - n } else { n };
                 let at = start.get() + (page * PAGE) as u64;
                 put(cx, &space, at, &mut [1]).expect("it may be written")
             }

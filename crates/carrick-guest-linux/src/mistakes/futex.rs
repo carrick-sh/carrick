@@ -81,4 +81,10 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-kernel model::futexes::one::a_wall_alert_before_queue_reads_the_number_again"
             says "a thread sleeps for ever"];
+    /// `FUTEX_WAKE` wakes a re-arming sleeper without incrementing its woken count.
+    WakeDoesntCountRearmable => [
+        "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken",
+        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken"];
 }

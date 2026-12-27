@@ -4,12 +4,17 @@
 # machine: those of #5254 did in 3 to 30 of 40. Such a test stops the clock: `host.stop_the_clock()`. Then time passes only when it says so.
 #
 # The alarm still comes at any moment, as on a real CPU, so one round doesn't find each such test. `short-slices.sh 10` tries the ladder's
-# tests ten times.
+# tests ten times. It goes on after a red round, and is red at its end.
 #
 # It plants `ASliceIsNothing`, as `scripts/mistakes.sh` does, and wants the opposite: all these tests still pass, but for those that
-# measure a slice. They are named here, each with its reason, and this fails too if one of them passes or has another name.
+# measure a slice. They are named here, each with its reason and with what it has to say. This is red too if one of them passes, says
+# something else, or isn't there any more.
 set -eu
 cd "$(dirname "$0")/.."
+rounds=${1-1}
+case $rounds in
+'' | *[!0-9]* | 0*) echo "short-slices.sh [ROUNDS]: \"$rounds\" is no number of rounds" >&2; exit 2 ;;
+esac
 export CARGO_TARGET_DIR="$PWD/target/planted"
 export CARGO_PROFILE_DEV_DEBUG=0
 planted="--cfg carrick_planted"
@@ -19,6 +24,15 @@ esac
 export RUSTFLAGS="$planted"
 export CARRICK_PLANTED=carrick_kernel::ASliceIsNothing
 
+# The ladder's files whose tests boot a kernel on the fake CPU. `fake_memory`, `fake_programs`, `fake_cpu` and others use that CPU without a
+# kernel, so nobody has a slice there.
+files="container copies fake_kernel fake_linux fake_threads features images inputs jobs long_calls streams"
+
+# These two are in the files above and start a real machine. The first builds its kernel inside its own limit. In the second two programs
+# compute on one CPU, and with an alarm at every tick a real CPU gets no further.
+one_real=on_carrick::a_write_copies_each_piece_once
+other_real=closing::two_programs_with_other_code_take_turns
+
 # It wants no alarm before 3 ms, and one then.
 never_early=a_slice_ends_each_three_ms_and_never_alone
 # It ends a slice so many times itself, and wants no alarm a tick sooner.
@@ -26,19 +40,35 @@ so_many=threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one
 # It wants as much time for a thread that computes as for one that yields just before the end of each slice.
 whole=threads::each_turn_is_a_whole_slice
 
-cargo test --locked --no-fail-fast -p carrick-guest-linux --lib
-for _ in $(seq "${1-1}"); do
-    cargo test --locked --no-fail-fast -p carrick-ladder \
-        --test fake_kernel --test fake_linux --test fake_memory --test fake_threads --test inputs --test jobs \
-        -- --exact --skip "$never_early" --skip "$so_many" --skip "$whole"
+red=0
+cargo test --locked --no-fail-fast -p carrick-guest-linux --lib || red=1
+set --
+for file in $files; do set -- "$@" --test "$file"; done
+round=0
+while [ "$round" -lt "$rounds" ]; do
+    round=$((round + 1))
+    cargo test --locked --no-fail-fast -p carrick-ladder "$@" \
+        -- --exact --skip "$one_real" --skip "$other_real" \
+        --skip "$never_early" --skip "$so_many" --skip "$whole" ||
+        { echo "round $round of $rounds is red" >&2; red=1; }
 done
+said=$(mktemp)
+trap 'rm -f "$said"' EXIT
+# In this file this test fails, and says this.
 fails() {
-    if cargo test --locked -p carrick-ladder --test "$1" -- --exact "$2"; then
-        echo "$2 passes without a slice, or it has another name now. See $0" >&2
-        exit 1
+    if cargo test --locked -p carrick-ladder --test "$1" -- --exact "$2" >"$said" 2>&1; then
+        echo "$2 in $1 passes without a slice, or isn't there" >&2
+    elif ! grep -qF "$3" "$said"; then
+        cat "$said" >&2
+        echo "$2 in $1 doesn't say \"$3\"" >&2
+    else
+        echo "$2 says \"$3\", as it should"
+        return
     fi
+    red=1
 }
-fails jobs "$never_early"
-fails fake_linux "$so_many"
-fails fake_linux "$whole"
+fails jobs "$never_early" "no slice alarm before 3 ms"
+fails fake_linux "$so_many" "no alarm due at SLICE-1"
+fails fake_linux "$whole" "each turn gets a fair share"
+[ "$red" = 0 ] || { echo "red: see above" >&2; exit 1; }
 echo "all of these tests do without a slice, and three measure one"
