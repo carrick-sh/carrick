@@ -1,0 +1,35 @@
+{
+  "program": "forks_busy",
+  "arch": "x86_64",
+  "program_sha256": "9b9180974cb5e139bb5650dc7b5b68b3e625d3a1f7ac30be6625aca5a0490fcc",
+  "args": [
+    "20 fork writes 1"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 101,
+  "stdout_sha256": "ebfb7ade500f41a85c036ad40d5917d95f95d675eeea4825a9d28be4238f9029",
+  "stdout": "children that came and went: 20\nthreads that were busy meanwhile: 1\npages that had something else: 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9263929d1bfdfcdfdc40f9d2c8bbc4de00b4c0187eb0164c6920a5a8dcf14511",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      61,
+      202
+    ],
+    "unnoticed": []
+  }
+}
