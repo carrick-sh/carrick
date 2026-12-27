@@ -31,10 +31,11 @@ use carrick_mem::{ImageBytes, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
-use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, index, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, image::Soon, index, wrong};
 use std::{
     cell::Cell,
     fs::File,
+    mem,
     ops::Range,
     panic, process,
     ptr::{self, NonNull},
@@ -78,6 +79,10 @@ pub struct Machine {
     spaces: Mutex<memory::Spaces>,
     /// See [`FakeCpu::dawdle`].
     dawdles: AtomicBool,
+    /// Which stretches of its images the kernel has said that it wants soon, in order.
+    wishes: Mutex<Vec<Soon>>,
+    /// See [`FakeCpu::hears_wishes`].
+    hears_wishes: AtomicBool,
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
@@ -182,6 +187,8 @@ impl Machine {
             found: OnceLock::new(),
             spaces: Mutex::default(),
             dawdles: AtomicBool::new(false),
+            wishes: Mutex::default(),
+            hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
             stands: AtomicU64::new(0),
@@ -750,6 +757,15 @@ impl FakeCpu {
             }
         }
     }
+    /// From now on the host can bring many pages of an image at once, and wants to hear of them. Without this it says that there is
+    /// no use in it, as most do. The pages are all there in any case, so it brings none.
+    pub fn hears_wishes() {
+        machine().hears_wishes.store(true, Relaxed)
+    }
+    /// The stretches that the kernel has named since somebody last asked, in order, whatever the host said to that.
+    pub fn wishes() -> Vec<Soon> {
+        mem::take(&mut *machine().wishes.lock().expect("a panic ends the process"))
+    }
     /// [`Machine::map_image`], for a test that is itself in the machine.
     pub fn map_image(file: &File) -> Range<Gpa> {
         machine().map_image(file)
@@ -987,6 +1003,15 @@ unsafe impl Arch for FakeCpu {
     fn wake(cpu: CpuId) {
         machine().stop_if_held(Host::WAKES + u64::from(here().0), 1);
         machine().wake(cpu)
+    }
+    fn wanted_soon(which: Soon) -> Hears {
+        let mut wishes = machine().wishes.lock().expect("a panic ends the process");
+        wishes.push(which);
+        if machine().hears_wishes.load(Relaxed) {
+            Hears::ThisOne
+        } else {
+            Hears::Nothing
+        }
     }
     fn doorbell() {
         host::doorbell()
