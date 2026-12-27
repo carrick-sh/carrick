@@ -151,6 +151,10 @@ pub const RUN: [Part; 9] = [
                 ladder("children"),
                 "threads_leave_nothing::two_thousand_robust",
             ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_rseq",
+            ),
         ],
         libraries: &[],
     },

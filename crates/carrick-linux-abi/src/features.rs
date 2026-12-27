@@ -294,8 +294,7 @@ impl Feature {
 /// ```compile_fail,E0423
 /// let _ = carrick_linux_abi::Features(0);
 /// ```
-/// The default is everything but [`Feature::Rseq`]. It works, but no C library has run with it on every backend yet, and one asks for it at
-/// each start. So a program finds a Linux that was built without it, which is nothing new to it.
+/// The default is everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features(
     /// Those that are off.
@@ -319,10 +318,10 @@ impl Error for MissingNeed {}
 
 impl Default for Features {
     fn default() -> Features {
-        if wrong!(RseqIsOnAtFirst) {
-            return Features::EVERYTHING;
+        if wrong!(RseqIsOffAtFirst) {
+            return Features(Feature::Rseq.bit());
         }
-        Features(Feature::Rseq.bit())
+        Features::EVERYTHING
     }
 }
 impl Features {
