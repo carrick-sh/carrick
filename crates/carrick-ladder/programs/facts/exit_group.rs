@@ -7,11 +7,19 @@ pub const PROGRAM: Program = Program::manual(
     "exit_group",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each of its children has ended, also one that gave up. Without one it gives up itself",
+            ),
             ..Facts::of(Case::plain("exit_group"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "nobody waits for the children that one of its threads makes, so it may lose one and go on. Else it gives up",
+            ),
             ..Facts::of(Case {
                 name: "exit_group-together",
                 args: &["together"],

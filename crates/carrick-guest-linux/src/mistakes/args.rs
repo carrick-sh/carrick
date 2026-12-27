@@ -44,4 +44,10 @@ carrick_wire::mistakes! {
     ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
     /// A program asks `clone3` for something that this kernel hasn't heard of, and never learns that it hasn't got it.
     NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    /// Nobody can read the first bytes of a record, and the program doesn't hear that it asks for something that this kernel hasn't heard of.
+    TheRecordComesFirst => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    /// The same if nobody can read the page after the one where that is.
+    APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    /// A bad second number in `clone3`'s `set_tid` is EINVAL, though Linux doesn't get as far as that number.
+    EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
 }

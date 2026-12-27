@@ -105,14 +105,30 @@ impl Host {
     pub const AFTER_COPY: u64 = Host::ACTIVATES + MAX_CPUS as u64;
     /// Where a CPU is between chunks of copying an address space while `layout.is_forking` is true.
     pub const IN_FORK: u64 = Host::AFTER_COPY + 1;
+    /// The same for a CPU that has just refused a number of the program's to its kernel, and this for each CPU.
+    pub(super) const REFUSES: u64 = Host::IN_FORK + 1;
     /// From here on the places are a test's own, for [`stops_at`].
-    pub const A_TESTS_OWN: u64 = Host::IN_FORK + 1;
+    pub const A_TESTS_OWN: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
     pub fn hold_activates(&mut self, cpu: CpuId) {
         self.hold(Host::ACTIVATES + u64::from(cpu.0))
     }
     pub fn let_go_activates(&mut self, cpu: CpuId) {
         self.let_go(Host::ACTIVATES + u64::from(cpu.0))
+    }
+    /// From now on this CPU stops each time it has refused a number of the program's to its kernel. The kernel hasn't heard of that yet, and
+    /// may have a lock: a futex's.
+    pub fn hold_refusals(&mut self, cpu: CpuId) {
+        self.hold(Host::REFUSES + u64::from(cpu.0))
+    }
+    /// It goes on to its next one.
+    pub fn let_one_refusal_pass(&mut self, cpu: CpuId) {
+        self.let_one_pass(Host::REFUSES + u64::from(cpu.0))
+    }
+    /// Whether it stands there.
+    pub fn has_refused(&self, cpu: CpuId) -> bool {
+        self.held()
+            .contains(&(cpu, Host::REFUSES + u64::from(cpu.0)))
     }
     /// From now on this CPU stops when it's about to ring. The host hears nothing of what lies in its outbox then, and other CPUs go
     /// on. It has no locks there.
