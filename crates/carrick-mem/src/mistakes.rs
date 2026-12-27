@@ -1099,4 +1099,22 @@ carrick_wire::mistakes! {
     ACopiedFilePageIsStillTheFiles => [
         "carrick-ladder futexes::a_copied_file_page_answers_efault_when_read_only"
             says "written private file page made read-only answers EFAULT"];
+    /// Asking another CPU to empty its pocket forgets to send `Arch::wake`, so an idle holder sleeps on.
+    NobodyWakesPocketHolder => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever"];
+    /// A CPU goes to sleep without emptying its pocket first.
+    NobodyEmptiesPocketBeforeSleep => [
+        "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
+            says "PAGE: a CPU sleeps with pages in its pocket",
+        "carrick-kernel model::memory::one::a_pocket_holder_empties_before_sleep"
+            says "PAGE: a CPU sleeps with pages in its pocket"];
+    /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
+    RefillWhileLineWaits => [
+        "carrick-kernel model::memory::many::a_refill_beside_a_line"
+            says "no memory, and a refill passed the line",
+        "carrick-kernel model::memory::one::a_refill_beside_a_line"
+            says "no memory, and a refill passed the line"];
 }

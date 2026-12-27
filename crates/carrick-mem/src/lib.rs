@@ -82,6 +82,20 @@ pub trait Sys: Platform {
     /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
     /// so tests can assert a bound on exclusive fault holds.
     fn exclusive_touch() {}
+    /// Lends `f` this CPU's [`Pocket`]. Only the current CPU ever touches it, and it must not sleep
+    /// while the borrow lasts. Returns `None` while no pocket is wired (the kernel doesn't wire one
+    /// yet, so callers go straight to `FreeFrames`).
+    fn with_pocket<R>(_: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
+        None
+    }
+    /// How many frames a single CPU's [`Pocket`] may refill at once on a machine with `all` frames.
+    /// `FreeFrames::for_a_wish` still caps every refill so little free memory disables pockets.
+    fn pocket_limit(_all: Pages) -> Pages {
+        Pages(0)
+    }
+    /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
+    /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
+    fn before_pocket_fill() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
