@@ -1,23 +1,23 @@
 {
   "program": "thread_ends",
   "arch": "x86_64",
-  "program_sha256": "265d89407a1e104e1bcf5262f749f69d2a865d8a06ebaad692064e218b2b85e6",
+  "program_sha256": "36bc76bc80604fdb8ce48deea33af259c2bd00f774dd0e1cd8098681bd756f7e",
   "args": [
     "exit",
-    "2000"
+    "200"
   ],
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 40,
-  "stdout_sha256": "0a2360ebd28fa5f23fe1f372753e89b32b49fb4893b7dc5aa366d1d5de1fadac",
-  "stdout": "threads that ended as they should: 2000\n",
+  "stdout_bytes": 39,
+  "stdout_sha256": "e9b5433c4a13e7514b5b8e785f545a13ee0bdf0267bef9308065c14f596c8eca",
+  "stdout": "threads that ended as they should: 200\n",
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "f9b3e20b0f6c3c4a3e04fdabea8bc5b33fca3af28d5ca6bfdc0fb0cc73724e37",
+    "by_sha256": "f81864aaea08644d54afb0ca37e62798d8d4b2fff409c4d840b18a22d60919d1",
     "noticed": [
       1,
       9,

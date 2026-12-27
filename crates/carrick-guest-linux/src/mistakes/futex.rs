@@ -55,6 +55,9 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::one::a_moved_one_is_woken_there" says "it has other bits"];
     /// A wait at a place where nobody can have a number sleeps for ever, and a wake there says that nobody sleeps. Linux says EFAULT.
     NobodyLooksForTheNumber => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// A private wake reaches whoever sleeps at the same address, in any process of any container.
+    APrivateKeyForgetsWhose => ["carrick-ladder another_container_ends_and_leaves_nothing"
+        says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)"];
     /// Two processes run in one memory, and each sleeps at numbers of its own. So one never wakes the other.
     EachProcessHasItsOwnNumbers => [
         "carrick-ladder vfork::two_in_one_memory_wake_each_other" says "who is where after",

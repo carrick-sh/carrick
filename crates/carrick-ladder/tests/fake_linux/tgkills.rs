@@ -4,9 +4,10 @@
 use super::threads::{GETTID, NUMBER, TGKILL};
 use super::*;
 use carrick_wire::{Event, WakeKind};
+use std::cell::{Cell, RefCell};
 
 /// Where the thread is when the signal is sent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
     /// It has been made, and its maker still has the only CPU.
     ItsBeginning,
@@ -134,51 +135,36 @@ fn nudged_since(host: &Host, before: &[u64], target: CpuId) -> bool {
             })
         })
 }
-/// Runs `At::ItsProgram` and asserts right after the sender finishes `tgkill` (while the busy thread is
-/// still held at `SECOND`) that the busy thread's CPU was nudged, so a host interrupt arriving on that
-/// CPU cannot mask a missing nudge. Still waits for the process to exit as before.
-fn goes_checking_nudge(one: &mut OneByOne, all: &Family, begins: Begin, what: &str) -> News {
-    one.host.hold(FIRST);
-    one.host.hold(SECOND);
-    one.ran += 1;
-    let program = program(&all.0, begins.0);
-    launch_linux(&mut one.host, one.ran, [0; 3], &program);
-    one.slow.serve(&mut one.host, |_, _| ());
-    let held = one.host.held();
-    assert!(
-        held.iter().any(|&(_, at)| at == FIRST),
-        "nobody has come to place 0: {held:x?}"
-    );
-    let target = held
-        .iter()
-        .find(|&&(_, at)| at == SECOND)
-        .map(|&(cpu, _)| cpu)
-        .expect("the busy thread is held at SECOND");
-    let before = trace_starts(&one.host);
-    one.host.let_go(FIRST);
-    one.slow.serve(&mut one.host, |_, _| ());
-    assert!(
-        nudged_since(&one.host, &before, target),
-        "the signal did not nudge the busy thread's CPU, {what}, {:?}",
-        At::ItsProgram
-    );
-    one.host.let_go(SECOND);
-    one.slow.serve(&mut one.host, |_, _| ());
-    let &(whose, news) = one.slow.news.last().expect("the launch");
-    assert_eq!(whose, one.ran, "news of another one");
-    news
-}
 fn all_at(cpus: u32, places: &[At]) {
     let mut one = OneByOne::on(linux_with(cpus));
     // Nobody's slice ends, or the new thread could take the CPU before the signal is there.
     one.host.stop_the_clock();
     for &at in places {
         let mut goes = |(all, begins): (Family, Begin), what| {
-            let end = if matches!(at, At::ItsProgram) {
-                goes_checking_nudge(&mut one, &all, begins, what)
-            } else {
-                one.goes_through(&all, begins, at.places()).0
-            };
+            let places: Vec<_> = at.places().iter().map(|&p| (p, Ticks(0))).collect();
+            let target = Cell::new(None);
+            let before = RefCell::new(Vec::new());
+            // For At::ItsProgram, verify right after the sender finishes tgkill (while the busy thread is
+            // still held at SECOND) that the busy thread's CPU was nudged, so a host interrupt arriving on
+            // that CPU cannot mask a missing nudge. Still waits for the process to exit as before.
+            let (end, _) = one.goes_through_and_looks(&all, begins, &places, |host, place, _| {
+                if at == At::ItsProgram && place == FIRST {
+                    let cpu = host
+                        .held()
+                        .iter()
+                        .find(|&&(_, p)| p == SECOND)
+                        .map(|&(cpu, _)| cpu)
+                        .expect("the busy thread is held at SECOND");
+                    target.set(Some(cpu));
+                    *before.borrow_mut() = trace_starts(host);
+                } else if at == At::ItsProgram && place == SECOND {
+                    let cpu = target.get().expect("saw FIRST before SECOND");
+                    assert!(
+                        nudged_since(host, &before.borrow(), cpu),
+                        "the signal did not nudge the busy thread's CPU, {what}, {at:?}"
+                    );
+                }
+            });
             assert_eq!(end, EXITED, "{what}, {at:?}")
         };
         goes(takes_it(at), "a handler runs for a thread that is there");
