@@ -244,6 +244,10 @@ fn handle_futex_death<S: Sys>(
                 uval & RobustList::FUTEX_WAITERS
             };
             let nval = waiters | RobustList::FUTEX_OWNER_DIED;
+            let mark_after = wrong!(MarkAfterWake);
+            if mark_after && !pi && waiters != 0 {
+                wake_one(me, how, at);
+            }
             let was = how.user_u32(
                 at,
                 UserOp::CompareAndSwap {
@@ -255,7 +259,7 @@ fn handle_futex_death<S: Sys>(
                 uval = was;
                 continue;
             }
-            if !pi && waiters != 0 {
+            if !mark_after && !pi && waiters != 0 {
                 wake_one(me, how, at);
             }
             return Ok(());

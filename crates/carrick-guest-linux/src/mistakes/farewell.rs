@@ -70,4 +70,10 @@ carrick_wire::mistakes! {
     /// owner relink the entry into its own list so later locks of the dead thread stay unmarked.
     MarksEntryBeforeReadingNext => ["carrick-ladder robust::the_next_owner_relinks_the_entry"
         says "lock B was never marked: its waiter sleeps for ever"];
+    /// Marking a dead owner's futex word `FUTEX_OWNER_DIED` after waking sleepers lets a waiter
+    /// that just checked the word miss the wake and sleep forever.
+    MarkAfterWake => [
+        "carrick-ladder robust::the_mark_comes_before_the_wake" says "woken before the mark, it sleeps for ever",
+        "carrick-kernel model::futexes::many::two_at_a_word_that_dies" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::two_at_a_word_that_dies" says "a thread sleeps for ever"];
 }
