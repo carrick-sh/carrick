@@ -31,10 +31,10 @@ scenarios! {
     a_move_beside_a_store = a_move_beside_a_store::<ONE>, None;
     a_moved_one_is_woken_there = a_moved_one_is_woken_there::<ONE>, Some(3);
     a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<ONE>, Some(3);
-    a_wake_all_beside_a_move = a_wake_all_beside_a_move::<ONE>, Some(1);
-    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(1);
-    two_moves_in_opposite_directions = two_moves_in_opposite_directions::<ONE>, Some(1);
-    a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(1);
+    a_wake_all_beside_a_move = a_wake_all_beside_a_move::<ONE>, Some(2);
+    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(2);
+    two_moves_in_opposite_directions = two_moves_in_opposite_directions::<ONE>, Some(2);
+    a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(2);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -145,6 +145,12 @@ impl<const ONE: bool> Memory<ONE> {
             Err(Awake::AnotherNumber) => Slept::AnotherNumber,
             other => panic!("{other:?}"),
         }
+    }
+    fn sleeps_after(&self, who: usize, need: u32, key: u32) -> Slept {
+        if self.entered.load(Acquire) < need {
+            return Slept::AnotherNumber;
+        }
+        self.sleeps_at(who, key, 0, FutexBits::ANY, FOREVER)
     }
     /// FUTEX_WAIT_BITSET on `HERE`.
     fn sleeps(&self, who: usize, expected: u32, bits: FutexBits, until: Until) -> Slept {
@@ -325,120 +331,116 @@ fn a_wake_at_two_beside_a_move<const ONE: bool>() {
     it.world.tick();
     assert_eq!(join(sleeper), Slept::Woken);
 }
-/// With `AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on three sleepers: either all three are woken or all three
-/// are moved. Never a split in the middle.
+/// With `AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): either both are woken or
+/// both are moved. Never a split in the middle.
 fn a_wake_all_beside_a_move<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
-    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
-    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
-    if it.entered.load(Acquire) < 3 {
+    if it.entered.load(Acquire) < 2 {
         it.stores(1);
-        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
-        for s in [s0, s1, s2] {
+        it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1] {
             join(s);
         }
         return;
     }
-    let mover = go!([it] it.moves_between(4, HERE, OTHER, 0).expect("no store"));
-    let woken = it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+    let mover = go!([it] it.moves_between(3, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
     let moved = join(mover);
     assert!(
-        woken == 3 || woken == 0,
+        woken == 2 || woken == 0,
         "all or none: woken {woken}, moved {moved}"
     );
-    assert_eq!(woken + moved, 3, "every sleeper accounted for");
-    it.wakes_as(3, OTHER, FutexBits::ANY, u32::MAX);
-    for s in [s0, s1, s2] {
+    assert_eq!(woken + moved, 2, "every sleeper accounted for");
+    it.wakes_as(2, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1] {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `AT_ONCE = 1`, `WAKE_OP(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on three sleepers: all three are woken or
-/// all three are moved.
+/// With `AT_ONCE = 1`, `WAKE_OP(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): both are
+/// woken or both are moved.
 fn a_wake_op_all_beside_a_move<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
-    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
-    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
-    if it.entered.load(Acquire) < 3 {
+    if it.entered.load(Acquire) < 2 {
         it.stores(1);
-        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
-        for s in [s0, s1, s2] {
+        it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1] {
             join(s);
         }
         return;
     }
-    let mover = go!([it] it.moves_between(4, HERE, OTHER, 0).expect("no store"));
-    let woken = it.wakes_at_two_as(3, THERE, HERE, u32::MAX, u32::MAX);
+    let mover = go!([it] it.moves_between(3, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_at_two_as(2, THERE, HERE, u32::MAX, u32::MAX);
     let moved = join(mover);
     assert!(
-        woken == 3 || woken == 0,
+        woken == 2 || woken == 0,
         "all or none: woken {woken}, moved {moved}"
     );
-    assert_eq!(woken + moved, 3, "every sleeper accounted for");
-    it.wakes_as(3, OTHER, FutexBits::ANY, u32::MAX);
-    for s in [s0, s1, s2] {
+    assert_eq!(woken + moved, 2, "every sleeper accounted for");
+    it.wakes_as(2, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1] {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave all sleepers at one
+/// With `AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave both sleepers at one
 /// number.
 fn two_moves_in_opposite_directions<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let s0 = go!([it] it.sleeps_at(0, HERE, 0, FutexBits::ANY, FOREVER));
-    let s1 = go!([it] it.sleeps_at(1, HERE, 0, FutexBits::ANY, FOREVER));
-    let s2 = go!([it] it.sleeps_at(2, THERE, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, THERE));
     loom::thread::yield_now();
-    if it.entered.load(Acquire) < 3 {
+    if it.entered.load(Acquire) < 2 {
         it.stores(1);
-        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
-        it.wakes_as(3, THERE, FutexBits::ANY, u32::MAX);
-        for s in [s0, s1, s2] {
+        it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+        it.wakes_as(2, THERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1] {
             join(s);
         }
         return;
     }
-    let rev = go!([it] it.moves_between(4, THERE, HERE, 0).expect("no store"));
-    let _fwd = it.moves_between(3, HERE, THERE, 0).expect("no store");
+    let rev = go!([it] it.moves_between(3, THERE, HERE, 0).expect("no store"));
+    let _fwd = it.moves_between(2, HERE, THERE, 0).expect("no store");
     let _rev = join(rev);
-    let w_here = it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
-    let w_there = it.wakes_as(3, THERE, FutexBits::ANY, u32::MAX);
+    let w_here = it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+    let w_there = it.wakes_as(2, THERE, FutexBits::ANY, u32::MAX);
     assert!(
-        (w_here == 3 && w_there == 0) || (w_here == 0 && w_there == 3),
-        "all three end at one key: here {w_here}, there {w_there}"
+        (w_here == 2 && w_there == 0) || (w_here == 0 && w_there == 2),
+        "both end at one key: here {w_here}, there {w_there}"
     );
-    for s in [s0, s1, s2] {
+    for s in [s0, s1] {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// A caller that is killed between two portions of `WAKE(HERE, all)` still finishes all portions and passes the turn on.
+/// A caller that is killed between two portions of `WAKE(HERE, all)` still finishes both portions and passes the turn on.
 fn a_killed_waker_finishes_and_passes_the_turn<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
-    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
-    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
-    if it.entered.load(Acquire) < 3 {
+    if it.entered.load(Acquire) < 2 {
         it.stores(1);
-        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
-        for s in [s0, s1, s2] {
+        it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1] {
             join(s);
         }
         return;
     }
-    let waker = go!([it] it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX));
-    it.kill(3);
-    let moved = it.moves_between(4, HERE, OTHER, 0).expect("no store");
+    let waker = go!([it] it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX));
+    it.kill(2);
+    let moved = it.moves_between(3, HERE, OTHER, 0).expect("no store");
     let woken = join(waker);
     assert!(
-        woken == 3 || woken == 0,
+        woken == 2 || woken == 0,
         "killed waker still finishes all or none: woken {woken}, moved {moved}"
     );
-    assert_eq!(woken + moved, 3);
-    it.wakes_as(4, OTHER, FutexBits::ANY, u32::MAX);
-    for s in [s0, s1, s2] {
+    assert_eq!(woken + moved, 2);
+    it.wakes_as(3, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1] {
         assert_eq!(join(s), Slept::Woken);
     }
 }

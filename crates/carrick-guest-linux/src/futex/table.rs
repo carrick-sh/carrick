@@ -99,7 +99,11 @@ impl<K> Bucket<K> {
     /// Bare: a count of sleepers.
     fn ends(&mut self) -> u32 {
         let woken = self.wake.as_ref().map_or(0, |wake| wake.woken);
-        if !wrong!(AWakeLeavesItsMark) {
+        if wrong!(AWakeLeavesItsMark) {
+            if let Some(wake) = &mut self.wake {
+                wake.cutoff = Epoch(u64::MAX);
+            }
+        } else {
             self.wake = None
         }
         woken

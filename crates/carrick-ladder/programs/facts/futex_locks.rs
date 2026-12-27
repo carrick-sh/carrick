@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "futex_locks",
     &[
         Facts {
-            due: Due::AlreadyIn(Slice(4)),
+            due: Due::With(Slice(4)),
             ..Facts::of(Case::plain("futex_locks"))
         },
         Facts {
