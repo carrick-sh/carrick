@@ -344,6 +344,9 @@ carrick_wire::mistakes! {
         says "one part is missing"];
     /// CI runs the tests in parts, and a file of them is in none.
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
+    /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
+    APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
+        says "forgotten"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.
@@ -465,6 +468,9 @@ carrick_wire::mistakes! {
     /// `touches` takes new memory in every round, and enough huge pages for one round only looks fine.
     OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
         says "127 for 300 rounds"];
+    /// One turn of `touches` had huge pages and the other 9 didn't, and nobody warns.
+    OneGoodTurnHidesTheRest => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
+        says "one good turn"];
     /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
     AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
         says "short run"];

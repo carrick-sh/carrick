@@ -394,7 +394,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | Question | Answer |
 |---|---|
 | `CLONE_THREAD` without `CLONE_SIGHAND`, that without `CLONE_VM`, `CLONE_FS` with `CLONE_NEWNS` | EINVAL |
-| `CLONE_SETTLS` with an address that no program can have | x86-64: EPERM. arm64: ARM64SETTLS |
+| `CLONE_SETTLS` with an address that no program can have | x86-64: EPERM. arm64: takes the address *(recorded)* |
 | Bad places for the numbers | no error |
 | `clone3`: a size below 64; no stack but its size, or the other way round; a signal for a thread's end, or in the flags; unknown flags; `CLONE_DETACHED`; `CLONE_CLEAR_SIGHAND` with `CLONE_SIGHAND` | EINVAL |
 | `clone3`: larger than 88 with zeros behind | works. With something else there, or above 4,096: E2BIG |
@@ -752,7 +752,7 @@ loop {
 | `a_moved_one_is_woken_there` | A requeue beside a wake of the second word. It's found in one of the two places, and never in both |
 | `two_at_a_word_that_dies` | 4.6: a word that is marked as its owner's end, beside a waiter that has just looked |
 
-*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
+*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
 
 *Done when* `first_mutex` runs a million times, `words` agrees with its record, and `crowd` ends.
 
@@ -955,7 +955,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 | `clock_nanosleep`, relative | the same. Clocks 0, 1, 7 and 11 work. An unknown bit in the flags is ignored |
 | … absolute | A time that has passed returns at once. A negative one is EINVAL |
 | … clocks 4, 5, 6 | EOPNOTSUPP. Clock 3 too, though clock_nanosleep(2) says EINVAL *(record)* |
-| … clocks 8 and 9 | EPERM: only somebody with a right of his own may wake a machine that sleeps. *But root in Docker has or hasn't that right* *(record)* |
+| … clocks 8 and 9 | EPERM (or EOPNOTSUPP where the host has no alarm clock; *recorded*): only somebody with a right of his own may wake a machine that sleeps |
 | … clock 2 | sleeps until the process has *used* so much time. **Unwritten until slice 5,** whose timers need the same: something that rings when a process has used its time |
 | cut short by a handler (slice 5) | EINTR, with what is left for a relative sleep, also with `SA_RESTART`. For an absolute one nothing is written |
 | `restart_syscall` | EINTR, if a program calls it by itself. **That is all of it here** |
