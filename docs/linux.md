@@ -887,6 +887,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **One file for output and errors, opened twice.**
   With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other.
 
+- **Sleeps by the wall clock (`CLOCK_REALTIME` with `TIMER_ABSTIME` or `FUTEX_CLOCK_REALTIME`).**
+  The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it can wake up to 1 second late (until the next host check).
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or

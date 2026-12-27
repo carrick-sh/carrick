@@ -9,6 +9,15 @@ use carrick_wire::{
 };
 use core::{num::NonZeroU64, time::Duration};
 
+/// Registers a thread as a wall-clock sleeper in [`WallClock`] for the duration of its wait.
+/// Dropping this guard decrements the waiter count.
+pub struct WallWaitGuard<'a>(&'a WallClock);
+impl Drop for WallWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave_wait();
+    }
+}
+
 /// Waiters sleeping until a wall-clock time. Each waiter notes under [`ObjectL`] which
 /// [`WallVersion`] its deadline was computed with; the single waker (`control`) advances `latest`
 /// and wakes older waiters in chunks of 32 per lock hold so many sleepers never cause
@@ -194,6 +203,12 @@ impl<S: Sys> Kernel<S> {
             self.times.wall.get_versioned()
         };
         (setting.when(wall, now, self.times.hz), version)
+    }
+    /// Registers the calling thread as a wall-clock sleeper and executes the full fence pairing
+    /// with the host's [`WallClock::has_waiters`]. Must be called before [`wall_deadline`](Self::wall_deadline).
+    pub fn enter_wall_wait(&self) -> WallWaitGuard<'_> {
+        self.times.wall.enter_wait();
+        WallWaitGuard(self.times.wall)
     }
     /// The gate that wakes wall-clock sleepers when the host moves the wall clock ahead.
     pub fn wall_waiters(&self) -> &Gate<WallWaiters, ObjectL, S> {

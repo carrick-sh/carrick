@@ -32,6 +32,9 @@ impl Alerts {
     pub const fn with(self, a: Alert) -> Alerts {
         Alerts(self.0 | a.0)
     }
+    pub const fn without(self, a: Alert) -> Alerts {
+        Alerts(self.0 & !a.0)
+    }
     pub const fn has(self, a: Alert) -> bool {
         self.0 & a.0 != 0
     }
@@ -237,6 +240,15 @@ impl<P: Platform> Word<P> {
             (b.0 & ALL != 0).then_some(Bits(b.0 & !ALL))
         });
         Alerts(old.alerts().0 & !Alerts::KILL.0)
+    }
+    /// Clears one alert bit (leaving all other alerts untouched) and returns whether it was set.
+    pub fn take_alert(&self, alert: Alert) -> bool {
+        let mask = u64::from(alert.0) << 8;
+        let order = order!(Acquire, AttentionRelaxed);
+        let (Ok(old) | Err(old)) = Self::update(&self.word, order, |b| {
+            (b.0 & mask != 0).then_some(Bits(b.0 & !mask))
+        });
+        old.0 & mask != 0
     }
     /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
     /// thread's gates can't move or go away, so this may follow its word to them.

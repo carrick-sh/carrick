@@ -185,10 +185,11 @@ impl Link {
         if let Some(setting) = last.corrected(now, hz, right)
             && !wrong!(NobodySetsTheClock)
         {
-            wall_clock(&wire.ram, &wire.record).set(setting);
+            let wall = wall_clock(&wire.ram, &wire.record);
+            wall.set(setting);
             let advances = setting.advances_over(*last);
             *last = setting;
-            if advances {
+            if advances && wall.has_waiters() {
                 board.wall_clock_changed();
             }
         }

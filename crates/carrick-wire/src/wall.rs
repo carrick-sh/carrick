@@ -176,7 +176,10 @@ impl Setting {
 pub struct WallClock<N = AtomicU32, W = AtomicU64> {
     /// How often the host has set it. Its last bit says which of the two counts.
     times: N,
-    _pad: N,
+    /// How many guest threads are currently sleeping on a wall-clock deadline.
+    ///
+    /// Bare: a count of sleepers.
+    waiters: N,
     settings: [Words<W>; 2],
 }
 /// A [`Setting`], word by word.
@@ -207,7 +210,7 @@ impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
         };
         WallClock {
             times: number(0),
-            _pad: number(0),
+            waiters: number(0),
             settings: [words(), words()],
         }
     }
@@ -226,6 +229,27 @@ impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
         place.after.store(to.after.0.cast_unsigned(), each);
         self.times
             .store(times, order!(Release, ASettingIsSaidRelaxed));
+    }
+    /// Marks that a guest thread is about to read the wall clock and sleep on it.
+    /// Pairs with [`has_waiters`](Self::has_waiters) via a full fence so either the sleeper
+    /// sees the new setting or the host sees `waiters > 0`.
+    pub fn enter_wait(&self) {
+        self.waiters.fetch_add(1, Release);
+        if !wrong!(GuestWallWaiterFenceMissing) {
+            N::fence();
+        }
+    }
+    /// Marks that a guest thread has finished its wall-clock sleep.
+    pub fn leave_wait(&self) {
+        self.waiters.fetch_sub(1, Release);
+    }
+    /// True if any guest thread is currently sleeping on a wall-clock deadline.
+    /// Called by the host after [`set`](Self::set) to decide whether to send `Verb::WallClock`.
+    pub fn has_waiters(&self) -> bool {
+        if !wrong!(HostWallWaiterFenceMissing) {
+            N::fence();
+        }
+        self.waiters.load(Acquire) > 0
     }
     /// The number of the latest [`Setting`] written by the host.
     pub fn version(&self) -> WallVersion {

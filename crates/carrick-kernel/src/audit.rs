@@ -100,7 +100,8 @@ pub(crate) fn audit<S: Sys>(
             }
             Waits::No | Waits::Rightly => Ok(()),
             Waits::Overlooked => Err(Finding("a thread sleeps that should have gone on")),
-        }
+        }?;
+        idle.look(kernel.wall_waiters(), &thread.wall_node)
     })?;
     let out = S::memory().stacks.out(&mut idle.at());
     if out != have_one {

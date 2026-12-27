@@ -559,3 +559,97 @@ fn a_wall_sleep_follows_a_faster_clock() {
 fn a_wall_sleep_follows_a_slower_clock() {
     wall_sleep_gradual("sleeping::a_wall_sleep_follows_a_slower_clock", -100)
 }
+/// `FUTEX_WAIT_BITSET` with `FUTEX_CLOCK_REALTIME` wakes at once with `ETIMEDOUT` when the host
+/// jumps the wall clock ahead, while a monotonic `FUTEX_WAIT_BITSET` sleeper stays asleep.
+///
+/// No mistake: end-to-end witness for `WALL_CLOCK_ALERT` on futex wall-clock sleeps; the waker
+/// protocol is already checked by `WallNumberIgnored` and `WallWalkStopsAtOneChunk`.
+#[test]
+fn a_futex_wall_sleep_wakes_at_once_on_a_jump_ahead() {
+    const FUTEX: u64 = 202;
+    const FUTEX_WAIT_BITSET: u32 = 9;
+    const FUTEX_PRIVATE_FLAG: u32 = 128;
+    const FUTEX_CLOCK_REALTIME: u32 = 256;
+    const WORD: u32 = OWN as u32 + 0x40;
+    alone(
+        "sleeping::a_futex_wall_sleep_wakes_at_once_on_a_jump_ahead",
+        || {
+            let mut machine = InTime::new(1);
+            let second = machine.next_second();
+
+            // Job 1: FUTEX_WAIT_BITSET with FUTEX_CLOCK_REALTIME for 3s ahead.
+            let mut wall_prog = Family::new();
+            let wall_begins = wall_prog.here();
+            wall_prog.0.push(Step::Store(WORD.into(), 0));
+            wall_prog.puts(&[SECONDS_AT_ZERO + second + 3, NANOS_AT_ZERO]);
+            wall_prog.asks(
+                [
+                    carrick_ladder::hosted::with_all_sixth(FUTEX),
+                    with_a_third(WORD, 0),
+                    with_a_fourth(
+                        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME,
+                        TAKES,
+                    ),
+                ],
+                Errno::ETIMEDOUT.into(),
+            );
+            wall_prog.ends();
+            machine.one.ran += 1;
+            let wall_job = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                wall_job,
+                [0; 3],
+                &program(&wall_prog.0, wall_begins.0),
+            );
+
+            // Job 2: FUTEX_WAIT_BITSET on CLOCK_MONOTONIC for 3s ahead.
+            let mut mono_prog = Family::new();
+            let mono_begins = mono_prog.here();
+            mono_prog.0.push(Step::Store(WORD.into(), 0));
+            mono_prog.puts(&[second + 3, 0]);
+            mono_prog.asks(
+                [
+                    carrick_ladder::hosted::with_all_sixth(FUTEX),
+                    with_a_third(WORD, 0),
+                    with_a_fourth(FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, TAKES),
+                ],
+                Errno::ETIMEDOUT.into(),
+            );
+            mono_prog.ends();
+            machine.one.ran += 1;
+            let mono_job = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                mono_job,
+                [0; 3],
+                &program(&mono_prog.0, mono_begins.0),
+            );
+
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(!machine.has_ended_well(wall_job));
+            assert!(!machine.has_ended_well(mono_job));
+
+            // Jump the wall clock 1 hour ahead and notify the kernel.
+            let ahead =
+                carrick_wire::Setting::always(WallTime(FakeCpu::WALL.0 + 3_600_000_000_000));
+            machine.one.host.set_wall(ahead);
+            notify_wall_clock(&mut machine.one.host);
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(
+                machine.has_ended_well(wall_job),
+                "futex wall sleeper did not wake at once on a jump ahead"
+            );
+            assert!(
+                !machine.has_ended_well(mono_job),
+                "monotonic futex sleeper was woken by a wall-clock jump"
+            );
+
+            // Advance 3s so the monotonic futex sleeper finishes cleanly.
+            machine.passes(3 * HZ);
+            somebody_comes(&mut machine.one);
+            assert!(machine.has_ended_well(mono_job));
+            stop(machine.one.host)
+        },
+    )
+}

@@ -43,4 +43,4 @@ pub use role::*;
 pub use sched::*;
 pub use stream::*;
 pub use thread::*;
-pub use time::{Moment, Now, WallWaiters};
+pub use time::{Moment, Now, WallWaitGuard, WallWaiters};

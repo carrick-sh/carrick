@@ -140,6 +140,7 @@ fn sleeps<S: Sys>(
                     }
                 }
                 Target::Wall(wall) => {
+                    let _guard = cx.kernel().enter_wall_wait();
                     let (deadline, version) = cx.kernel().wall_deadline(wall);
                     let deadline = match deadline {
                         WallDeadline::Reached => return Ok(()),
