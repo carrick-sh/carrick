@@ -908,7 +908,6 @@ fn with_older_ones(part: &CStr) {
 extern "C" fn what_the_older_ones_send(_: u64) {
     // The other thread has gone once this one has its children.
     until(|| call(WAIT4, [ANY, 0, WNOTHREAD | WNOHANG | WALL]) != ECHILD);
-    let at_once = [0i64; 2];
     for (which, words) in (0..).zip([
         &b"    one that was to send SIGUSR1 sends "[..],
         b"    one that was to send nothing ",
@@ -930,12 +929,20 @@ extern "C" fn what_the_older_ones_send(_: u64) {
             break;
         }
         must(answer);
-        let any = only(SIGUSR1) | only(SIGCHLD);
-        let time = at_once.as_ptr() as u64;
-        say(
-            words,
-            call(RT_SIGTIMEDWAIT, [&raw const any as u64, 0, time, SET_LEN]),
-        );
+        // Both are blocked, so one that has come is still there.
+        let come = waiting();
+        if come.count_ones() != 1 {
+            stop(
+                b"  one signal was to come, and here are ",
+                come.count_ones().into(),
+            )
+        }
+        let signal = u64::from(come.trailing_zeros()) + 1;
+        say(words, signal as i64);
+        // Whoever ignores one that waits has it no more: sigaction(2).
+        for wish in [IGNORE, DEFAULT] {
+            Action::plain(wish).set(signal);
+        }
     }
     exit(0)
 }
