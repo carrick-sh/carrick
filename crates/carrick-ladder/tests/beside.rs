@@ -27,7 +27,7 @@ use carrick_ladder::{
 };
 use carrick_wire::{Count, How};
 use std::{
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Write},
     sync::{LazyLock, mpsc::channel},
     thread,
     time::Duration,
@@ -44,6 +44,7 @@ const LIMIT: HangLimit = HangLimit::secs(120);
 const LIMIT_AT_NIGHT: HangLimit = HangLimit::secs(600);
 /// Far longer than one program takes.
 const HANGS: HangLimit = HangLimit::secs(60);
+const HANGS_ON: &str = "hasn't ended";
 
 /// How much of it a run takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,9 +138,20 @@ fn quarter(this: usize, much: Much) {
                     Ok(there) => was_there += u32::from(there),
                     Err(why) => wrong.push(format!("{} on {cpus} CPUs: {why}", case.name)),
                 }
+                // Each one that hangs takes as long as half of the test may. After the first, there's no time to wait for others.
+                assert!(
+                    !wrong.iter().any(|why| why.contains(HANGS_ON)),
+                    "{}",
+                    wrong.join("\n")
+                );
             }
         }
-        eprintln!("{runs} runs, and in {was_there} of them B was still there when A had ended");
+        // Not with `eprintln!`: of a test that passes, nobody would see that.
+        writeln!(
+            io::stderr(),
+            "\n{TESTS} parts, and in part {this}: {runs} runs, and in {was_there} of them B was still there when A had ended"
+        )
+        .expect("our own stderr");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"))
     })
 }
@@ -177,7 +189,7 @@ fn beside_one_that_ends(
             Ok(Heard::B(all)) => output = Some(all.expect("it runs")),
             Err(_) => {
                 let who = if end_of_a.is_none() { "A" } else { "B" };
-                return Err(format!("{who} hasn't ended\n{}", machine.give_up()));
+                return Err(format!("{who} {HANGS_ON}\n{}", machine.give_up()));
             }
         }
     }

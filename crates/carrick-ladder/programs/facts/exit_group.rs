@@ -12,6 +12,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "nobody waits for the children that one of its threads makes, so it may lose one and go on. Else it gives up",
+            ),
             ..Facts::of(Case {
                 name: "exit_group-together",
                 args: &["together"],

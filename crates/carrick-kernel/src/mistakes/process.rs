@@ -220,6 +220,12 @@ carrick_wire::mistakes! {
     ALeavingThreadStays => [
         "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)",
+        "carrick-ladder threads_leave_nothing::two_thousand_exit_group"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit_group)",
+        "carrick-ladder threads_leave_nothing::two_thousand_execve"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve)",
+        "carrick-ladder threads_leave_nothing::two_thousand_execve_other"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve_other)",
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];

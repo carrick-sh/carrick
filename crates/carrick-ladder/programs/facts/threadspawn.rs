@@ -7,7 +7,7 @@ pub const PROGRAM: Program = Program::old(
         due: Due::AlreadyIn(Slice(4)),
         after: After::ends(
             &[exits(0), exits(101), ABORTS],
-            "without a thread it panics, and else it says what it has counted",
+            "without a thread it says so and leaves with a code of its own, and else it says how many there were",
         ),
         may_miss: &[FUTEX, NANOSLEEP],
         ..Facts::of(Case::plain("threadspawn"))
