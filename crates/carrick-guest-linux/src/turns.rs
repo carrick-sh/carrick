@@ -37,7 +37,7 @@ fn find_thread<S: Sys>(
 ) -> Result<FoundThread<S>, Errno> {
     match who {
         None => Ok(FoundThread::Self_),
-        Some(who) if who == me.family.tid => Ok(FoundThread::Self_),
+        Some(who) if who == me.family.called.tid() => Ok(FoundThread::Self_),
         Some(who) => me
             .process
             .family
@@ -73,7 +73,7 @@ pub(crate) fn sched_setaffinity<S: Sys>(
     let SchedSetaffinityArgs { who, mask } = args;
     let mask = mask.read().get(cx)?;
     let who = who.read()?;
-    let is_self = who.is_none() || who == Some(me.family.tid);
+    let is_self = who.is_none() || who == Some(me.family.called.tid());
     if !is_self {
         exists(cx, me, who)?;
         return Err(Early::Unwritten);

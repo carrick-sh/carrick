@@ -29,8 +29,8 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, OfProcess, Rest, SOMEBODY_RUNS, SentToMany, ThreadPlace, To,
-    Unwritten, Whose, goes_on_at_once, others_go_first, until_a_signal,
+    Budget, ForThread, FromAChild, Nth, OfProcess, Rest, SOMEBODY_RUNS, SentToMany, ThreadPlace,
+    To, Unwritten, Whose, goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
@@ -303,21 +303,21 @@ pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal
 pub(crate) struct Writer<'a, S: Sys> {
     signals: &'a OfProcess<S>,
     process: &'a Process<S>,
-    tid: Tid,
+    nth: Nth,
 }
 impl<'a, S: Sys> Writer<'a, S> {
     pub(crate) fn new(cx: &Cx<'a, S>, me: &'a LinuxThread<S>) -> Self {
         Writer {
             signals: &me.process.family.member.signals,
             process: cx.process(),
-            tid: me.family.tid,
+            nth: me.family.called.nth(),
         }
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
     pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
         if !wrong!(NobodyHearsOfABrokenPipe) {
-            let sent = (self.signals).gets(at, self.process, Signal::SIGPIPE, To::Thread(self.tid));
+            let sent = (self.signals).gets(at, self.process, Signal::SIGPIPE, To::Thread(self.nth));
             must(sent.ok(), "SIGPIPE stops nobody")
         }
         Errno::EPIPE
@@ -496,7 +496,6 @@ pub(crate) fn tgkill<S: Sys>(
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
     send_to_thread(at, member, process, thread, args.signal.read())
 }
-/// Whoever can be sent a signal has a thread.
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,
@@ -510,11 +509,13 @@ fn send_to_thread<S: Sys>(
     }
     let mut sent = Ok(());
     let mut rest = None;
-    let found = member.reaches(at, process, thread, |at, _, found| {
-        if let (Ok(Some(signal)), Found::Lives { member, process }) = (signal, found) {
+    let found = member.reaches(at, process, thread, |at, who, found| {
+        let to = who.nth.map(To::Thread);
+        if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
+        {
             let its = must(process, SOMEBODY_RUNS);
             let budget = &mut Budget::of_one_hold();
-            let what = (signal, To::Thread(thread));
+            let what = (signal, to);
             match (member.signals).is_told(at, Some(its), what, budget) {
                 Ok(walk) => {
                     rest = Rest::of(process, walk).map(|rest| (member.clone(), rest));
