@@ -13,6 +13,10 @@
 //! - *A CPU that has found nothing* may have looked long before it says so. So it goes on finding nothing until it has
 //!   a barrier of its own, though another CPU has published the entry meanwhile: an Arm CPU without FEAT_ETS2 may
 //!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`.
+//! - *A page that got its right to write back* ([`Arch::may_write_now`]) needs no flush: a CPU that has refused something there finds
+//!   the new entry the next time, as an x86-64 CPU does after a page fault. **Only this CPU does.** All others still find the old one,
+//!   until they refuse something too or somebody has waited for a flush. After any other change it refuses until a flush, though an x86-64
+//!   CPU wouldn't: on arm64 it may, and one test has to do for both.
 //!
 //! So a flush that is missing, that begins too early, or that nobody waits for, always shows. What a real CPU
 //! may do as well, and this one never does: forget an entry by itself.
@@ -123,6 +127,7 @@ impl Drop for FakeRoot {
             user.known.retain(|(space, _), _| *space != self.space);
             user.nothing.retain(|(space, _)| *space != self.space);
             user.looked.retain(|(space, _)| *space != self.space);
+            user.again.retain(|(space, _)| *space != self.space);
         }
         if let Some(then) = AT_A_ROOTS_END.take() {
             then()
@@ -153,6 +158,36 @@ struct Space {
     /// For each page, the number of the last flush that may not change any more what CPUs find there. That's the
     /// last one that was for the page, or that had begun when somebody published it.
     flushed: HashMap<Page, u64>,
+    /// Pages that got their right to write back.
+    raised: HashMap<Page, Raised>,
+}
+struct Raised {
+    /// So many flushes had begun by then. A later one for that page ends this.
+    begun: u64,
+    /// What the entry said. If it says something else by now, that isn't the change that nobody needs a flush for.
+    entry: u64,
+}
+/// As [`Arch::may_write_now`].
+pub(super) fn may_write_now(root: &FakeRoot, page: UserVa) {
+    let mut spaces = spaces();
+    let begun = spaces.flushes;
+    let space = spaces.there.get_mut(&root.space);
+    let raised = &mut space.expect("it has a root").raised;
+    let page = Page::of(page.get());
+    let entry = entry(root.table, page, in_ram).expect("it has an entry");
+    let entry = entry.load(Acquire);
+    raised.insert(page, Raised { begun, entry });
+}
+/// Whether that page's right came back since the last flush for it, and nothing else has happened to it.
+fn is_raised((space, page): (SpaceId, Page)) -> bool {
+    let spaces = spaces();
+    let space = spaces.there.get(&space);
+    let is_raised = space.is_some_and(|space| {
+        let now = entry(space.first, page, in_ram).map(|entry| entry.load(Acquire));
+        let raised = space.raised.get(&page);
+        raised.is_some_and(|raised| now == Some(raised.entry) || wrong!(ARaisedPageIsForgiven))
+    });
+    is_raised || wrong!(AnyRefusalLooksAgain)
 }
 fn spaces() -> MutexGuard<'static, Spaces> {
     machine().spaces.lock().expect("a panic ends the process")
@@ -304,7 +339,10 @@ pub(super) struct User {
     known: HashMap<(SpaceId, Page), (Frame, Rights)>,
     /// Where it has found nothing. It goes on like that until somebody publishes what is there.
     nothing: HashSet<(SpaceId, Page)>,
-    /// The same, since its last barrier.
+    /// It has refused something because of the entry there. If its right has come back by the next time, it looks at the tables
+    /// themselves.
+    again: HashSet<(SpaceId, Page)>,
+    /// The same as `nothing`, since its last barrier.
     looked: HashSet<(SpaceId, Page)>,
     /// The last entry that it met before anybody had published it wasn't there. The next one is.
     refused: bool,
@@ -318,6 +356,11 @@ impl User {
         let (first, space) = self.active.ok_or(Refused)?;
         UserVa::new(at).ok_or(Refused)?;
         let which = (space, Page::of(at));
+        let looks_again = self.again.remove(&which) && is_raised(which);
+        if looks_again {
+            self.known.remove(&which);
+            self.again.insert(which);
+        }
         let known = self.known.get(&which).copied();
         let known = known.filter(|_| !wrong!(NothingIsRemembered));
         let found = known.or_else(|| self.look(first, which));
@@ -327,7 +370,13 @@ impl User {
             Access::Write => rights.write || wrong!(EveryPageMayBeWritten),
             Access::Execute => rights.execute || wrong!(EveryPageMayRun),
         };
-        if may { Ok(frame) } else { Err(Refused) }
+        if may {
+            return Ok(frame);
+        }
+        if !wrong!(ARefusedEntryStays) {
+            self.again.insert(which);
+        }
+        Err(Refused)
     }
     /// At a page that it doesn't know.
     fn look(&mut self, first: Frame, which: (SpaceId, Page)) -> Option<(Frame, Rights)> {
@@ -335,6 +384,14 @@ impl User {
         let found = match look_up(first, which.1, as_found) {
             _ if wrong!(NothingIsRemembered) => now(),
             _ if wrong!(NobodyLooksAhead) => now(),
+            _ if self.again.remove(&which) => {
+                if wrong!(ARefusalIsForAll) {
+                    let [new, old] = [in_ram, as_found].map(|side| entry(first, which.1, side));
+                    let new = new.expect("it has just refused").load(Acquire);
+                    old.expect("and it was found").store(new, Release)
+                }
+                now()
+            }
             Some(_) if self.looked.contains(&which) && !wrong!(NobodyNeedsABarrier) => None,
             Some(found) => Some(found),
             None => self.too_early(which, now()),
@@ -405,6 +462,7 @@ pub(super) unsafe fn new_root(table: Frame) -> FakeRoot {
         first: table,
         used: false,
         flushed: HashMap::new(),
+        raised: HashMap::new(),
     };
     spaces().there.insert(space, new);
     FakeRoot {
@@ -454,19 +512,22 @@ pub struct SpaceFlush {
     gone: Vec<Gone>,
 }
 pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
+    FakeFlush::Pages(starts_flush((root.table, root.space), range))
+}
+fn starts_flush((table, space): (Frame, SpaceId), range: VaRange) -> SpaceFlush {
     let mut spaces = spaces();
     spaces.publish();
     spaces.flushes += 1;
     let start = Page::of(range.start.get()).0;
     let mut flush = SpaceFlush {
-        space: root.space,
+        space,
         pages: start..start + range.pages.0 as u64,
         number: spaces.flushes,
         seen: Vec::new(),
         gone: Vec::new(),
     };
-    flush.look(root.table);
-    FakeFlush::Pages(flush)
+    flush.look(table);
+    flush
 }
 impl SpaceFlush {
     fn look(&mut self, first: Frame) {
@@ -497,6 +558,11 @@ impl SpaceFlush {
                     found.expect("it had a table").store(was, Release)
                 }
             }
+            // One that got its right only after this one had begun still counts.
+            let is_over = |page: &Page, raised: &Raised| {
+                self.pages.contains(&page.0) && raised.begun < self.number
+            };
+            space.raised.retain(|page, raised| !is_over(page, raised));
             self.gone.iter().rev().for_each(Gone::forget)
         }
         drop(spaces);
@@ -510,7 +576,9 @@ impl SpaceFlush {
             let old = |(space, page): &(SpaceId, Page)| {
                 *space == self.space && self.pages.contains(&page.0)
             };
-            lock(cpu).known.retain(|which, _| !old(which));
+            let mut user = lock(cpu);
+            user.known.retain(|which, _| !old(which));
+            user.again.retain(|which| !old(which));
         }
     }
 }
@@ -536,6 +604,25 @@ pub(super) fn publish_entries() {
 pub fn frame_at(at: UserVa) -> Option<Frame> {
     let (first, _) = lock(machine().cpu(here())).active?;
     look_up(first, Page::of(at.get()), in_ram).map(|(frame, _)| frame)
+}
+/// Writes the entry for `at` past the kernel, in the tables of the program that runs here, and every CPU flushes. Returns what it said
+/// before. For a test that wants to see what the kernel does about an entry that it never writes itself.
+pub fn entry_becomes(at: UserVa, change: impl FnOnce(Entry) -> Entry) -> Entry {
+    let active = lock(machine().cpu(here())).active;
+    let (first, space) = active.expect("a program runs here");
+    let entry = entry(first, Page::of(at.get()), in_ram).expect("there is a table for it");
+    let was = FakePte::decode(entry.load(Acquire));
+    entry.store(FakePte::encode(change(was)), Release);
+    let page = VaRange {
+        start: at,
+        pages: Pages(1),
+    };
+    starts_flush((first, space), page).wait();
+    was
+}
+/// Whether this CPU runs what the program that runs here has at `at`, with no kernel that helps if it refuses.
+pub fn may_run(at: UserVa) -> bool {
+    reach(at.get(), 1, Access::Execute, |_| ()).is_ok()
 }
 /// The program that runs here has a last page table for `at`. Once this is called, a page is where the name of that table was, and
 /// no kernel should ever write one there. For a test that wants to see the kernel stop, also when that program runs no more.

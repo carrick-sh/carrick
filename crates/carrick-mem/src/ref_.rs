@@ -10,7 +10,7 @@ use crate::{
     live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, MayWaitForever};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -55,7 +55,7 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for Ref<T> {}
 impl<T: Pooled> Ref<T> {
     /// Without memory, `v` is dropped here and now. Nobody calls its [`last`](Pooled::last), because it
     /// never was an object. So whatever only `last` can undo is done after this.
-    pub fn new<H: MayWaitForever>(
+    pub fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         v: T,
@@ -64,7 +64,7 @@ impl<T: Pooled> Ref<T> {
     }
     /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
     /// stays, and nobody else knows of it yet. So what it brings goes there at once, and never over this thread's stack.
-    pub fn made<H: MayWaitForever>(
+    pub fn made<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         make: impl FnOnce() -> T,
@@ -287,20 +287,21 @@ impl<T: Pooled> Pool<T> {
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
     pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
-        const {
-            check(
-                offset_of!(Listed<T>, inner) == size_of::<Links>(),
-                "an object lies right behind its links",
-            )
-        };
         let live = S::memory().keep(at, Live::<S>(Locked::new(Links::new())))?;
-        let size = const { Self::size::<Listed<T>>() };
+        let size = const { Self::size_with_links() };
         Ok(Self::of(Common::new::<S>(size, Lists::Kept(live))))
     }
     /// The same for a pool of [`Sys::memory`], whose list is there too.
     pub(crate) const fn of_memory<S: Sys>(list: fn() -> &'static dyn List) -> Pool<T> {
-        let size = const { Self::size::<Listed<T>>() };
+        let size = const { Self::size_with_links() };
         Self::of(Common::new::<S>(size, Lists::OfMemory(list)))
+    }
+    const fn size_with_links() -> Size {
+        check(
+            offset_of!(Listed<T>, inner) == size_of::<Links>(),
+            "an object lies right behind its links",
+        );
+        Self::size::<Listed<T>>()
     }
     const fn size<What>() -> Size {
         match Size::of(Layout::new::<What>()) {

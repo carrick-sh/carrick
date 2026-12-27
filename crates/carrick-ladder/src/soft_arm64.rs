@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 7] = [
+pub const RUN: [Part; 8] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -58,38 +58,13 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("beside"), ladder("children")],
+        files: &[ladder("children")],
         long: &[],
         libraries: &[],
     },
     Part {
         files: &[ladder("random_calls"), ladder("shared")],
-        long: &[
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_return",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_exit",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_exit_group",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_are_killed",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_execve",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_execve_other",
-            ),
-        ],
+        long: &[],
         libraries: &[],
     },
     Part {
@@ -138,6 +113,46 @@ pub const RUN: [Part; 7] = [
             ladder("forms"),
             "every_form_of_every_program::after_an_exec",
         )],
+        libraries: &[],
+    },
+    // With the rest of `children`, its long ones took it to its limit.
+    Part {
+        files: &[ladder("beside")],
+        long: &[
+            (ladder("children"), "thousand"),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_return",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_clone3",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit_group",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_are_killed",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve_other",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_robust",
+            ),
+        ],
         libraries: &[],
     },
 ];

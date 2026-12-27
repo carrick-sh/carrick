@@ -39,6 +39,8 @@ macro_rules! calls {
 calls! {
     // Processes and threads.
     Clone,
+    /// `clone` with its arguments in a record.
+    Clone3,
     /// Only x86-64 has it.
     Fork,
     /// Only x86-64 has it.
@@ -284,6 +286,7 @@ pub mod x86_64 {
         SYS_GETRANDOM = 318 => Getrandom,
         SYS_STATX = 332 => Statx,
         SYS_RSEQ = 334 => Rseq,
+        SYS_CLONE3 = 435 => Clone3,
         SYS_CLOSE_RANGE = 436 => CloseRange,
         SYS_FACCESSAT2 = 439 => Faccessat2,
     }
@@ -404,6 +407,7 @@ pub mod aarch64 {
         SYS_GETRANDOM = 278 => Getrandom,
         SYS_STATX = 291 => Statx,
         SYS_RSEQ = 293 => Rseq,
+        SYS_CLONE3 = 435 => Clone3,
         SYS_CLOSE_RANGE = 436 => CloseRange,
         SYS_FACCESSAT2 = 439 => Faccessat2,
     }

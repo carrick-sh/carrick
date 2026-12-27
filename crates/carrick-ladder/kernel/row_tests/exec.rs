@@ -4,6 +4,7 @@
 //! A real personality loads the new program before it asks for [`narrow`](Cx::narrow). These load it into the new space
 //! afterwards, because nothing here is about a load.
 use super::*;
+use carrick_arch::Pages;
 use carrick_kernel::Sole;
 use carrick_ladder::toy::{EXIT, PASS, ToyRegs};
 use carrick_mem::Space;
@@ -15,6 +16,7 @@ pub const EXEC: PersonalityName = PersonalityName::of(b"exec");
 pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     match test {
         "a_program_becomes_another" => a_program_becomes_another(row),
+        "a_process_keeps_its_peak" => a_process_keeps_its_peak(row),
         "a_kill_beside_a_commit" => a_kill_beside_a_commit(row),
         "a_program_changes_2000_times" => a_program_changes_2000_times(row),
         "an_old_space_goes_from_every_cpu" => an_old_space_goes_from_every_cpu(row),
@@ -44,6 +46,21 @@ fn a_program_becomes_another(row: &mut Row<'_, '_, '_>) {
         assert_eq!(row.end_of(&process), WELL, "how the last one left");
         let programs = PROGRAMS.swap(0, Relaxed);
         assert_eq!(programs, 3, "how many programs it has been");
+        round_done()
+    }
+}
+/// How many pages a process had at most stays when its memory goes: as it becomes another program, and as it ends. The first of these
+/// becomes another one once, and the second never does.
+fn a_process_keeps_its_peak(row: &mut Row<'_, '_, '_>) {
+    for n in 0..rounds() {
+        AT_MOST.store(0, Relaxed);
+        let process = launch(row, Execs::Becomes, n % 2);
+        assert_eq!(row.end_of(&process), WELL, "how it left");
+        PROGRAMS.store(0, Relaxed);
+        let most = AT_MOST.load(Relaxed);
+        assert_ne!(most, 0, "a program has pages");
+        let Pages(said) = process.most_pages(row.at);
+        assert_eq!(said, most, "the most pages of a process that has ended");
         round_done()
     }
 }
@@ -91,6 +108,8 @@ fn a_sole_is_only_its_own_threads(row: &mut Row<'_, '_, '_>) {
 
 /// How many programs have made their first call.
 static PROGRAMS: AtomicU32 = AtomicU32::new(0);
+/// The most pages of the last program, as it said itself at its last call.
+static AT_MOST: AtomicUsize = AtomicUsize::new(0);
 /// How far `an_old_space_goes_from_every_cpu` has come.
 static STEP: AtomicU32 = AtomicU32::new(0);
 /// A thread's number, as a [`Sole`] has it, for `a_sole_is_only_its_own_threads`.
@@ -225,7 +244,10 @@ impl ExecThread {
         beside(cx, Between::TheOldProgramAndNarrow);
         let sole = cx.narrow()?;
         beside(cx, Between::NarrowAndCommit);
+        let before = cx.process().most_pages(&mut cx.at);
         let old = cx.commit_space(&sole, new);
+        let after = cx.process().most_pages(&mut cx.at);
+        assert_eq!(after, before, "the most pages after an exec");
         match load_code(cx, toy!("toy_keeps")) {
             Ok(()) | Err(StartError::Killed) => {}
             Err(why) => panic!("no program: {why:?}"),
@@ -245,6 +267,7 @@ impl ExecThread {
         if calls == 0 {
             PROGRAMS.fetch_add(1, Relaxed);
         }
+        AT_MOST.store(cx.process().most_pages(&mut cx.at).0, Relaxed);
         if calls == 101 && how > 0 {
             self.how.store(how - 1, Relaxed);
             return self.exec(cx, |_, _| {}).expect("nobody kills it");

@@ -2,7 +2,7 @@
 use carrick_arch::*;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step, may_run},
     one_each::own_errands,
 };
 use carrick_mem::Sys;
@@ -286,6 +286,57 @@ fn a_cpu_may_look_before_a_page_is_used() {
             }
             both.wait();
             assert_eq!(load(here), Ok(THREE))
+        });
+    })
+}
+
+/// A page may be written now, and nobody has flushed. As long as nobody has said that this is only a right, each CPU goes on refusing.
+/// After that, each still has the old entry until that refuses something there. Then only that one CPU looks again, and only for this
+/// change.
+#[test]
+fn a_refusal_makes_one_cpu_look_again() {
+    alone("a_refusal_makes_one_cpu_look_again", || {
+        static SPACE: OnceLock<Space> = OnceLock::new();
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            let here = va(0x1000);
+            let writes = || {
+                // SAFETY: nobody else is in that page, and it's there for ever.
+                let done = unsafe { FakeCpu::write_user_bytes(here, &[7]) };
+                done == 0
+            };
+            if cpu == CpuId(0) {
+                let [one, ..] = numbered(at);
+                let space = SPACE.get_or_init(|| Space::new(at));
+                space.show(at, here, Entry::Page(one, READ));
+                space.activate();
+                assert_eq!(load(here), Ok(ONE));
+                space.map(at, here, Entry::Page(one, WRITE));
+                assert!(!writes() && !writes(), "it finds what nobody has told it");
+                assert_eq!(FakeCpu::may_write_now(&space.root, here), Told::Nobody)
+            }
+            both.wait();
+            let space = SPACE.get().expect("CPU 0 made it");
+            space.activate();
+            // It has refused already, as a CPU has that comes back from its fault.
+            if cpu == CpuId(0) {
+                assert!(writes(), "it goes on refusing")
+            }
+            both.wait();
+            if cpu == CpuId(1) {
+                assert!(!writes(), "it looks again for another CPU");
+                assert!(writes(), "it goes on refusing")
+            }
+            both.wait();
+            // Another page comes there, which the program may run. That needs a flush, whatever happened before.
+            if cpu == CpuId(0) {
+                let two = frame(at);
+                space.map(at, here, Entry::Page(two, RUN));
+                for _ in 0..3 {
+                    assert!(!may_run(here), "nobody has flushed since it changed")
+                }
+            }
+            both.wait();
         });
     })
 }

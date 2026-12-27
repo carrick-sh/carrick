@@ -537,6 +537,18 @@ unsafe impl Arch for Arm64 {
         arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
+    fn may_write_now(_: &Root, page: UserVa) -> Told {
+        // It's the same page, so the old entry needn't go first: rights aren't in the list of R_WHZWS (DDI 0487 N.a, D8.17.2). But
+        // every CPU has to forget it. One may keep an entry that refuses (D8.15.1, R_JVXRH), and a CPU that has both could report a
+        // conflict (D8.17.2, R_FVQCK), which nobody here mends.
+        if wrong!(ANewRightTellsNoOther) {
+            arm::publish_entries();
+            return Told::Nobody;
+        }
+        arm::start_flush(ID, page.get(), 1);
+        arm::finish_flush();
+        Told::Everybody
+    }
     fn publish_entries() {
         arm::publish_entries()
     }

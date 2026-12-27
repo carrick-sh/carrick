@@ -5,6 +5,11 @@ carrick_wire::mistakes! {
     /// A process is over, and its space isn't.
     ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order"
         says "LEAVE: a space goes, and a program still has it"];
+    /// A process becomes another program, and how much memory it had before is forgotten.
+    AnExecForgetsThePeak => ["carrick-ladder a_process_keeps_its_peak" says "the most pages after an exec"];
+    /// A process ends, and nobody knows any more how much memory it had.
+    AnEndForgetsThePeak => ["carrick-ladder a_process_keeps_its_peak"
+        says "the most pages of a process that has ended"];
     /// Somebody sees that a process is closed, and its role hasn't ended.
     ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
@@ -226,6 +231,10 @@ carrick_wire::mistakes! {
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve)",
         "carrick-ladder threads_leave_nothing::two_thousand_execve_other"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve_other)",
+        "carrick-ladder threads_leave_nothing::two_thousand_clone3"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (clone3)",
+        "carrick-ladder threads_leave_nothing::two_thousand_robust"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (robust)",
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
