@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, Sole, ThisCpu, ThreadRole, Trouble,
     WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent},
     trace::{count, trace},
@@ -135,6 +135,10 @@ impl<S: Sys> Pooled for Thread<S> {
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
+        );
+        check(
+            self.loan.last_look(|its| its.is_nothing()),
+            "a thread went and kept its loan",
         );
         if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
@@ -346,6 +350,25 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn thread(&self) -> &'a Ref<Thread<S>> {
         self.thread
     }
+    /// As [`Exiting::user_u32`], for the only thread of a process that is about to become another program.
+    ///
+    /// Bare: a word of the program's, that means something only to its personality.
+    pub fn user_u32_sole(
+        &mut self,
+        sole: &Sole,
+        at: UserVa,
+        op: UserOp,
+    ) -> Result<u32, AccessError> {
+        self.is_ours(sole);
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
+    }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
     }
@@ -393,6 +416,13 @@ impl<'a, S: Sys> Cx<'a, S> {
         cpu.slice_ended.set(false);
         cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
+    }
+    /// Until its call is over, each wake that this thread makes crosses to another CPU at once. Otherwise its CPU may put one off until the
+    /// call sleeps or is over ([owes](ThisCpu::owes) it). For a call that does something long after such a wake.
+    pub fn owes_no_more(&self) {
+        if !wrong!(ALoansEndIsOwedToo) {
+            ThisCpu::<S>::mine().calls.set(false)
+        }
     }
     /// The CPU that runs this thread just now.
     pub fn cpu(&self) -> CpuId {
@@ -537,7 +567,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if !ThisCpu::<S>::mine().came.take() {
+            if !ThisCpu::<S>::mine().has_to_look() {
                 return true;
             }
             (self.kernel().sched.give_way)(&mut self.at.lend())
@@ -548,7 +578,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         match trap {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
-                role.syscall(self, imm)
+                ThisCpu::<S>::mine().calls.set(true);
+                role.syscall(self, imm);
+                ThisCpu::<S>::mine().call_is_over()
             }
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
@@ -647,6 +679,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         match process.retires(&mut at, thread.id()) {
             // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
             Goes::Others => {
+                #[cfg(carrick_planted)]
+                if wrong!(AThreadGoesWithItsLoan) {
+                    return;
+                }
                 let loan = thread.gives_back(&mut at);
                 #[cfg(carrick_planted)]
                 let loan = if wrong!(AnyThreadGivesALoanBack) {
@@ -694,25 +730,14 @@ impl<S: Sys> Exiting<'_, S> {
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        let access = match op {
-            UserOp::Load => Access::Read,
-            UserOp::CompareAndSwap { .. } => Access::Write,
-        };
-        // Each round but the first comes after a repair that has worked. Only another thread can undo that.
-        loop {
-            if let Ok(before) = S::A::user_u32(at, op) {
-                return Ok(before);
-            }
-            if self.thread.note.is_here() {
-                return Err(AccessError::NoMemory);
-            }
-            let done = self.space.resolve(&mut self.at, &self.me, at, access);
-            done.map_err(|why| match why {
-                TouchError::Killed(why) => AccessError::Killed(why),
-                TouchError::NoMemory => AccessError::NoMemory,
-                TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
-            })?
-        }
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
@@ -727,5 +752,36 @@ impl<S: Sys> Exiting<'_, S> {
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
+    }
+}
+/// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
+///
+/// Bare: a word of the program's, that means something only to its personality.
+fn user_u32_in<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    space: &ActiveSpace<S>,
+    note: &Note<S>,
+    place: UserVa,
+    op: UserOp,
+) -> Result<u32, AccessError> {
+    let access = match op {
+        UserOp::Load => Access::Read,
+        UserOp::CompareAndSwap { .. } => Access::Write,
+    };
+    // Each round but the first comes after a repair that has worked. Only another thread can undo that.
+    loop {
+        if let Ok(before) = S::A::user_u32(place, op) {
+            return Ok(before);
+        }
+        if note.is_here() {
+            return Err(AccessError::NoMemory);
+        }
+        let done = space.resolve(at, me, place, access);
+        done.map_err(|why| match why {
+            TouchError::Killed(why) => AccessError::Killed(why),
+            TouchError::NoMemory => AccessError::NoMemory,
+            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+        })?
     }
 }

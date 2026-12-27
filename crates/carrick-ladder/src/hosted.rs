@@ -103,11 +103,10 @@ impl LinuxRegs for FakeRegs {
     fn again(&mut self) {
         self.pc = self.pc.wrapping_sub(Step::LEN)
     }
-    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+    fn moves_to(&mut self, stack: ChildStack) {
         if let Some(top) = stack.top() {
             self.sp = top
         }
-        Ok(())
     }
     fn sp(&self) -> Word {
         Word::from(self.sp)

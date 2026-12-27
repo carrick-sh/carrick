@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
         "carrick-ladder nothing_is_left_after_a_program"
             says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
             says "STACK: the threads don't have the stacks that are out"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
@@ -168,13 +170,19 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// Whoever computes loses its CPU at once if somebody else wants it.
+    ///
+    /// No other test may count on a whole slice. So with this planted all others still pass: `scripts/short-slices.sh`.
+    ASliceIsNothing => ["carrick-ladder a_slice_ends_each_three_ms_and_never_alone"
+        says "no slice alarm before 3 ms"];
     /// A thread that computes never has its slice ended.
     ASliceNeverEnds => [
         "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
-        says "alone on CPU must set no alarm"];
+        says "alone on CPU must set no alarm",
+        "carrick-ladder what_nobody_waits_for_costs_exactly_this" says "Alarm: "];
     /// Each queued thread interrupts a busy CPU instead of waiting for slices.
     EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
         says "no interrupt"];
@@ -214,6 +222,54 @@ carrick_wire::mistakes! {
     /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
     EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
         says "pipe rounds write one alarm"];
+    /// A CPU puts off a wake, and its thread stands with all others. Whoever comes for another one takes this one.
+    TheOwedOneWaitsWithAllOthers => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
+        says "a CPU sleeps, and a thread waits that nobody comes for or owes"];
+    /// The CPU that owes a wake takes another thread, and still counts on the one that it had.
+    ADebtStaysBehindAnother => ["carrick-kernel model::turns::a_bound_one_goes_before_the_owed_one"
+        says "a CPU has another thread, and still owes the last one's wake"];
+    /// The one that is owed is killed and goes first. The CPU that comes takes it, and nobody comes for the one that this CPU was woken for.
+    AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
+        says "a CPU comes for the other one, and this one needs its own"];
+    /// A program wakes another one, and leaves its CPU for that one at the next interrupt.
+    APaidDebtTakesTheCpu => ["carrick-kernel model::turns::an_interrupt_beside_a_debt"
+        says "a program leaves its CPU for the one that it has woken"];
+    /// A CPU puts off a second wake.
+    ACpuOwesTwice => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
+        says "a CPU owes two wakes"];
+    /// A CPU keeps a thread that may not run there.
+    ADebtForWhomItMayNotRun => ["carrick-kernel model::turns::a_waker_sleeps_and_the_other_may_not_run_there"
+        says "a CPU takes a thread that may not run there"];
+    /// A CPU owes a wake, and its program goes on for good.
+    ADebtIsForgotten => ["carrick-ladder debts::a_waker_that_goes_on_pays"
+        says "wakes for one that was owed"];
+    /// No CPU ever puts off a wake.
+    EachWakeCrosses => ["carrick-ladder debts::a_byte_there_and_back_needs_one_cpu"
+        says "wakes in the rounds"];
+    /// The host's reply comes in the middle of a program's call. The wake that it makes is put off as if the call had made it.
+    TheHostsWakesAreOwedToo => ["carrick-ladder debts::the_hosts_reply_is_never_owed"
+        says "wakes for the host's reply"];
+    /// A program becomes another one and gives back the memory that it had from its parent. Its CPU puts off the parent's wake.
+    ALoansEndIsOwedToo => ["carrick-ladder debts::a_lender_goes_on_at_once"
+        says "wakes for the lender"];
+    /// A CPU owes a wake and sets no limit, and its program computes.
+    ADebtHasNoLimit => ["carrick-ladder debts::the_brake_rings"
+        says "alarms for a CPU that owes a wake"];
+    /// A long call pauses, and its CPU still owes a wake.
+    ALongCallKeepsItsDebt => ["carrick-ladder debts::a_long_call_pays_at_its_first_pause"
+        says "wakes before a long call is over"];
+    /// A thread sleeps, whenever that is, and it counts as soon.
+    EachSleepIsSoon => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
+        says "wakes for one that sleeps late"];
+    /// A thread has slept soon after one wake, and that's enough.
+    OnceIsEnough => ["carrick-ladder debts::the_first_two_wakes_cross"
+        says "wakes in the first two rounds"];
+    /// A thread has shown nothing, and its CPU puts off its wake.
+    EverybodyMayOwe => ["carrick-ladder debts::the_first_two_wakes_cross"
+        says "wakes in the first two rounds"];
+    /// A CPU has put off a wake for nothing, and does it again at the next one.
+    AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
+        says "wakes after a wrong guess"];
     /// A CPU has nothing to do, and turns off the alarm that nobody waits for any more. The next thread sets it again.
     AnIdleCpuTakesItsAlarmBack => [
         "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",

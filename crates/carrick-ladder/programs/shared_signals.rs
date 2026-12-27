@@ -353,7 +353,7 @@ pub struct Thread {
 const STACK: usize = 4 * PAGE;
 unsafe extern "C" {
     /// `clone`. Whoever is new takes its function and an argument for it from its stack.
-    fn new_thread(flags: u64, stack: u64, parent: u64, child: u64, tls: u64) -> i64;
+    pub fn new_thread(flags: u64, stack: u64, parent: u64, child: u64, tls: u64) -> i64;
     /// `clone3`. The stack in its structure ends with the same two.
     fn new_thread_3(arguments: u64, len: u64) -> i64;
 }
@@ -967,14 +967,24 @@ impl Talk {
 impl CloneArgs {
     /// The same as [`does`](CloneArgs::does), and its stack ends so many bytes lower, up to 16.
     pub fn does_lower(mut self, less: u64, does: extern "C" fn(u64), with: u64) -> i64 {
-        let top = a_stack_for(does, with);
-        let lower = top - less;
-        // SAFETY: the stack is there, and nobody runs on it yet. These two are what a new one takes from it. What the second one points to
-        // is 16 bytes higher, so it stays.
-        unsafe { (lower as *mut [u64; 2]).write((top as *const [u64; 2]).read()) };
+        let lower = a_lower_stack_for(less, does, with);
         self.stack_size = STACK as u64 - 64;
         self.stack = lower - self.stack_size;
         // SAFETY: it has a stack of its own, and never returns.
         unsafe { new_thread_3(&raw const self as u64, size_of::<CloneArgs>() as u64) }
     }
+}
+/// Its end. Up to 16 bytes lower than that of others.
+fn a_lower_stack_for(less: u64, does: extern "C" fn(u64), with: u64) -> u64 {
+    let top = a_stack_for(does, with);
+    let lower = top - less;
+    // SAFETY: the stack is there, and nobody runs on it yet. These two are what a new one takes from it. What the second one points to
+    // is 16 bytes higher, so it stays.
+    unsafe { (lower as *mut [u64; 2]).write((top as *const [u64; 2]).read()) };
+    lower
+}
+/// The same as [`clone_does`] without a place for anything, and its stack ends so many bytes lower, up to 16.
+pub fn clone_does_lower(flags: u64, less: u64, does: extern "C" fn(u64), with: u64) -> i64 {
+    // SAFETY: it has a stack of its own, and never returns.
+    unsafe { new_thread(flags, a_lower_stack_for(less, does, with), 0, 0, 0) }
 }

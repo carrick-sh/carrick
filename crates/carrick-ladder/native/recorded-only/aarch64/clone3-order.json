@@ -1,7 +1,7 @@
 {
   "program": "clone3",
   "arch": "aarch64",
-  "program_sha256": "1501f6e5f5c88cd9b9639d47a96e65509aedaff065ba98a41040967f5090b263",
+  "program_sha256": "b7144b6979190764fded3186c1e6d8e2cd501b1ee56d2c44f7469ebf651e328d",
   "args": [
     "order"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 950,
-  "stdout_sha256": "3c91192de547fb3fd06b2400815d70185bce247190c678736e9103326939d4ce",
-  "stdout": "something behind the 88 bytes, and\n  nothing else -7\n  an unknown flag -7\n  the signal 65 -7\nCLONE_INTO_CGROUP with a descriptor that is closed, and\n  nothing else -9\n  the signal 65 -22\n  CLONE_SIGHAND without CLONE_VM -22\n  a stack without a length -22\n  a list for `set_tid` that is nowhere -14\n`set_tid`: a list that is nowhere\n  1 long -14\n  2 -14\n  31 -14\n  32 -14\n  33 -22\n  2^32 + 1 -22\n  1 long, and the signal 65 -22\n  1 long, and an unknown flag -14\n  1 long, and a stack without a length -14\n  a list that is there\n    0 -22\n    1, which somebody has -1\n    -1 -22\n0x80, which is a part of the signal for `clone`, and a new kind of time here\n  alone -1\n  and SIGCHLD at the end -1\n  and SIGCHLD in the flags -22\n  and the signal 65 at the end -22\n  and CLONE_VM -1\nCLONE_NEWNS\n  alone -1\n  and CLONE_FS -22\n  and a thread -22\na stack whose end isn't a multiple of 16\n  it is 0\n    the child's end 0\n  8 bytes less 0\n    the child's end 7\n",
+  "stdout_bytes": 1024,
+  "stdout_sha256": "d8c138d1946cdbf54b66013bb98b059e34ce7a7ae01690910fdcf4899f2d0a4e",
+  "stdout": "something behind the 88 bytes, and\n  nothing else -7\n  an unknown flag -7\n  the signal 65 -7\nCLONE_INTO_CGROUP with a descriptor that is closed, and\n  nothing else -9\n  the signal 65 -22\n  CLONE_SIGHAND without CLONE_VM -22\n  a stack without a length -22\n  a list for `set_tid` that is nowhere -14\n  that list, and the descriptor is -1 -22\n  that list, and it is 2^31 -22\n`set_tid`: a list that is nowhere\n  1 long -14\n  2 -14\n  31 -14\n  32 -14\n  33 -22\n  2^32 + 1 -22\n  1 long, and the signal 65 -22\n  1 long, and an unknown flag -14\n  1 long, and a stack without a length -14\n  a list that is there\n    0 -22\n    1, which somebody has -1\n    -1 -22\n0x80, which is a part of the signal for `clone`, and a new kind of time here\n  alone -1\n  and SIGCHLD at the end -1\n  and SIGCHLD in the flags -22\n  and the signal 65 at the end -22\n  and CLONE_VM -1\nCLONE_NEWNS\n  alone -1\n  and CLONE_FS -22\n  and a thread -22\na stack whose end isn't a multiple of 16\n  it is 0\n    the child's end 0\n  8 bytes less 0\n    the child's end 7\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a3c45beadb081b53036f11873aee1dc2565da5b5b23c42555c92ea4b20690ebd",
+    "by_sha256": "5b2fdcb8a6114b14af73c5bcf16f264b06a8304ede67763ae56bb4da2ace4675",
     "noticed": [
       23,
       57,

@@ -5,18 +5,18 @@ use super::*;
 const EXIT: u64 = 60;
 const GETPGID: u64 = 121;
 const GETSID: u64 = 124;
-const GETTID: u64 = 186;
+pub(super) const GETTID: u64 = 186;
 const TKILL: u64 = 200;
-const FUTEX: u64 = 202;
-const SET_TID_ADDRESS: u64 = 218;
+pub(super) const FUTEX: u64 = 202;
+pub(super) const SET_TID_ADDRESS: u64 = 218;
 pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
-const A_THREAD: u32 = 0x1_0f00;
+pub(super) const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
 /// Operations of futex(2), and the flag for a number that only this process means.
-const WAIT: u32 = 0;
-const WAKE: u32 = 1;
-const PRIVATELY: u32 = 128;
+pub(super) const WAIT: u32 = 0;
+pub(super) const WAKE: u32 = 1;
+pub(super) const PRIVATELY: u32 = 128;
 pub(super) const THIRD: u64 = SECOND + 8;
 pub(super) const FOURTH: u64 = THIRD + 8;
 pub(super) const FIFTH: u64 = FOURTH + 8;
@@ -26,10 +26,10 @@ pub(super) const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
 pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
-const WORD: u32 = GIVES + 0x40;
-const BESIDE: u32 = WORD + 8;
+pub(super) const WORD: u32 = GIVES + 0x40;
+pub(super) const BESIDE: u32 = WORD + 8;
 
-fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
+pub(super) fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
     let time = 0;
     [
         FUTEX,
@@ -38,7 +38,7 @@ fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
     ]
 }
 /// The maker hears the new one's number, and the kernel puts it there. Once the thread has gone there is a 0.
-fn thread(flags: u32, number: u32, pointer: u32) -> [u64; 3] {
+pub(super) fn thread(flags: u32, number: u32, pointer: u32) -> [u64; 3] {
     let flags = A_THREAD | TELLS_PARENT | CLEARS | flags;
     // On the fake CPU nobody uses the stack.
     let stack = 0;
@@ -62,7 +62,7 @@ pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
 pub(super) const PLACES: u32 = 6;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
-fn so_many(woken: u32) -> Answer {
+pub(super) fn so_many(woken: u32) -> Answer {
     ByteCount::capped(woken as usize).into()
 }
 impl Family {
@@ -76,7 +76,7 @@ impl Family {
         self.does(futex(number, WAIT, id))
     }
     /// It makes no call until this word is there.
-    fn computes_until(&mut self, at: u64, n: u32) {
+    pub(super) fn computes_until(&mut self, at: u64, n: u32) {
         self.0.push(Step::Load(at));
         self.0.push(Step::Until {
             back: 1,
@@ -423,8 +423,8 @@ fn a_clone_without_memory_is_refused() {
         stop(host)
     })
 }
-/// Each is counted, and nobody dies of it: the operations of futex(2) for locks that know their owner, its two newer calls, a thread with
-/// folders of its own, and a program that wants to be another one, from a thread that isn't its first.
+/// Each is counted, and nobody dies of it: the operations of futex(2) for locks that know their owner, its two newer calls, and a thread
+/// with folders of its own.
 /// No mistake: checks that each unwritten thread call and flag answers ENOSYS and is counted.
 #[test]
 fn what_isnt_written_is_counted() {
@@ -435,11 +435,8 @@ fn what_isnt_written_is_counted() {
     const FUTEX_WAIT: u64 = 455;
     let own_folders = [CLONE, u64::from(A_THREAD & !FOLDERS), with_a_fourth(0, 0)];
     let mut all = Family::new();
-    let second = all.here();
-    all.asks([EXECVE, FAR, 0], Errno::ENOSYS.into());
-    all.leaves();
     let begins = all.here();
-    let mut unwritten = 1;
+    let mut unwritten = 0;
     let newer = [FUTEX_WAITV, FUTEX_WAIT].map(|call| [call, WORD.into(), 1]);
     for call in [own_folders]
         .into_iter()
@@ -449,15 +446,8 @@ fn what_isnt_written_is_counted() {
         all.asks(call, Errno::ENOSYS.into());
         unwritten += 1
     }
-    all.adds(second, 2, NUMBER);
-    all.joins(2, NUMBER);
     all.ends();
-    let first = file(b"/other\0", &all.0, begins.0);
-    let other = File {
-        path: c"/other",
-        ..File::unnamed(&first)
-    };
-    let file = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    let file = program(&all.0, begins.0);
     alone("threads::what_isnt_written_is_counted", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &file);
@@ -717,6 +707,8 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
         || {
             // One CPU: the new thread waits for the CPU until its maker sleeps in `joins`.
             let mut one = OneByOne::on(linux_with(1));
+            // Nor does its slice end before that.
+            one.host.stop_the_clock();
             let (end, gaps) = one.goes_through(&all, begins, &[]);
             assert_eq!(end, EXITED, "all three children ended as expected");
             assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
@@ -726,7 +718,7 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
 }
 impl Family {
     /// Another thread with its own stack so its signal frames never overlap its maker's.
-    fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
+    pub(super) fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
         let flags = A_THREAD | TELLS_PARENT | CLEARS;
         self.0.push(Step::Call([
             CLONE,
@@ -1593,12 +1585,44 @@ fn a_pipe_writes_no_extra_alarm() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)));
         let alarms = host.counts()[Count::Alarm as usize];
-        // One write to arm the slice alarm on fork, and one to clear it when the CPU goes idle;
-        // zero writes across the 200 pipe rounds.
-        assert!(
-            alarms <= 2,
-            "pipe rounds write at most two alarms (arm + idle disarm), got {alarms}"
+        // The fork sets it, and nobody needs another one: neither the 200 rounds nor the CPU that goes to sleep.
+        assert_eq!(alarms, 1, "pipe rounds write one alarm");
+        stop(host)
+    })
+}
+/// One CPU, and a clock that stands still. A program forks and waits for its child, so the CPU sets an alarm for the end of a turn. Then all
+/// have ended and the CPU sleeps, over and over. The alarm stays, and the next program needs no other. It rings once for nothing, and
+/// after that there is none.
+#[test]
+fn an_idle_cpu_keeps_its_alarm() {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    const ROUNDS: u32 = 20;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::an_idle_cpu_keeps_its_alarm", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        let alarms = |host: &Host| host.counts()[Count::Alarm as usize];
+        for round in 1..=ROUNDS {
+            launch_linux(&mut host, round, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(round, EXITED)));
+        }
+        assert_eq!(
+            alarms(&host),
+            1,
+            "alarms for {ROUNDS} programs and as many sleeps"
         );
+        host.time_passes(SLICE);
+        assert_eq!(host.ring_due(), 1, "the alarm that stayed");
+        slow.serve(&mut host, |_, _| ());
+        host.time_passes(Ticks(10 * SLICE.0));
+        assert_eq!(host.ring_due(), 0, "it rings once");
+        assert_eq!(alarms(&host), 1, "an idle CPU sets no alarm");
         stop(host)
     })
 }
