@@ -240,7 +240,7 @@ impl<S: Sys> ForkReady<'_, S> {
                 return Err(Killed::for_nothing());
             }
             if gets == Gets::ItsParents {
-                process.borrows(at, parent)
+                child.borrows(at, parent)
             }
             census.add(at, places, &child);
             Ok(())

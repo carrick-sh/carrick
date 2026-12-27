@@ -4046,8 +4046,8 @@ fn a_new_page_runs_no_old_code() {
         })
     })
 }
-/// A new code page claimed on the shared-list fast path (`claim_shared`) is published for instruction fetch
-/// before its entry is written, so it never runs code that was in the frame before.
+/// A new code page claimed on the shared-list fast path (`claim_shared`) is published for instruction fetch,
+/// so it never runs code that was in the frame before (on one CPU, this verifies that it is published at all).
 #[test]
 fn a_warm_new_page_runs_no_old_code() {
     // More than the first touch needs: a page, a block of slots, three page tables, and what the heap may want.
@@ -5796,8 +5796,9 @@ fn a_shared_touch_publishes_its_entry_to_another_cpu() {
         })
     })
 }
-/// No mistake: regression guard ensuring a child's first read (8 holds), subsequent write (6 holds),
-/// and COW write (8 holds) take no extra spinlock holds from the shared-list fast path.
+/// No mistake: regression guard ensuring a child's first read (4 holds), subsequent write (2 holds),
+/// and COW write (4 holds) take no extra spinlock holds from the shared-list fast path and pay zero
+/// spinlock holds for uncontended `RwMutex` turns.
 #[test]
 fn a_childs_read_takes_no_extra_holds() {
     alone("a_childs_read_takes_no_extra_holds", || {
@@ -5808,9 +5809,9 @@ fn a_childs_read_takes_no_extra_holds() {
             write(cx, &space, va(2 << 21), 1).expect("w");
             let child = shared_tests::fork(cx, &space);
             for (name, access, at, want) in [
-                ("first read", Access::Read, 1 << 21, 8),
-                ("then a write", Access::Write, 1 << 21, 6),
-                ("a write that has to copy", Access::Write, 2 << 21, 8),
+                ("first read", Access::Read, 1 << 21, 4),
+                ("then a write", Access::Write, 1 << 21, 2),
+                ("a write that has to copy", Access::Write, 2 << 21, 4),
             ] {
                 let (_, holds) = OneEach::holds_of(|| {
                     child

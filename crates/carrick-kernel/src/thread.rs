@@ -2,7 +2,7 @@
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
     drain_here,
-    process::{Goes, Lent},
+    process::{Borrowed, Goes, Lent},
     trace::{count, trace},
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
@@ -47,6 +47,8 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
     pub(crate) lent: Gate<Lent, ObjectL, S>,
+    /// What it has to give back to such a thread of another process.
+    pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
@@ -146,6 +148,7 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
+            loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
             got_a_cpu: S::U64::new(1),
@@ -617,8 +620,24 @@ impl<'a, S: Sys> Cx<'a, S> {
             return;
         }
         space.leave(thread, &mut at);
+        #[cfg(carrick_planted)]
+        if wrong!(ALoanGoesWithTheLastThread) && process.has_another(&mut at.lend(), thread.id()) {
+            process.hands_the_loan_on(&mut at, thread)
+        }
         match process.retires(&mut at, thread.id()) {
-            Goes::Others => {}
+            // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
+            Goes::Others => {
+                let loan = thread.gives_back(&mut at);
+                #[cfg(carrick_planted)]
+                let loan = if wrong!(AnyThreadGivesALoanBack) {
+                    loan.or_else(|| process.somebodys_loan(&mut at))
+                } else {
+                    loan
+                };
+                if let Some(loan) = loan {
+                    loan.release(&mut at)
+                }
+            }
             Goes::Last(end) => process.last_out(at, thread, end),
         }
     }

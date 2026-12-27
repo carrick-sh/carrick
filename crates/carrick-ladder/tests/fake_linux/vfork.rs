@@ -74,6 +74,63 @@ fn a_parent_sleeps_while_its_child_has_its_memory() {
         || in_this_order(all, begins, &[FIRST]),
     )
 }
+/// Who is somewhere just now, in order.
+fn are_at(host: &Host) -> Vec<u64> {
+    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    places.sort();
+    places
+}
+/// The child has a second thread, and each of the two stops at a place. Whoever is at `goes` goes on alone, and then these are where.
+fn one_of_a_borrowers_threads_leaves(goes: u64, then: &[u64], rest: &[u64]) {
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.leaves();
+    let child = all.here();
+    all.adds(second, 3, threads::NUMBER);
+    all.comes_to(FIRST);
+    all.leaves();
+    let begins = all.here();
+    all.lends(VFORK, child, 2);
+    all.comes_to(THIRD);
+    all.waits_for_a_good_one(2);
+    all.waits_for_nobody();
+    all.ends();
+    let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+    [FIRST, SECOND, THIRD]
+        .into_iter()
+        .for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(are_at(&host), [FIRST, SECOND], "the parent sleeps");
+    host.let_go(goes);
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(
+        are_at(&host),
+        then,
+        "who is where once one of them has left"
+    );
+    for at in rest {
+        host.let_go(*at);
+        slow.serve(&mut host, |_, _| ())
+    }
+    slow.serve_until(&mut host, 1, EXITED);
+    stop(host)
+}
+/// Its first thread leaves. The parent goes on beside the other one, in the same memory. Real Linux does so (`clone vfork`).
+#[test]
+fn a_borrowers_first_thread_leaves() {
+    alone("vfork::a_borrowers_first_thread_leaves", || {
+        one_of_a_borrowers_threads_leaves(FIRST, &[SECOND, THIRD], &[SECOND, THIRD])
+    })
+}
+/// The other one leaves, and that changes nothing for the parent (`clone vfork`).
+#[test]
+fn a_borrowers_second_one_leaves() {
+    alone("vfork::a_borrowers_second_one_leaves", || {
+        one_of_a_borrowers_threads_leaves(SECOND, &[FIRST], &[FIRST, THIRD])
+    })
+}
 /// The child wants to become a program that isn't there, and its parent sleeps on. Then it becomes one that is, and the parent goes on
 /// beside that, in a memory that is its own again. The child has written there where the name is that it wants next.
 #[test]
