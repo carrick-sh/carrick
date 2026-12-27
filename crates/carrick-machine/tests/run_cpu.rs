@@ -110,6 +110,9 @@ impl Backend for Fake {
     fn entry_moves(&self) -> u64 {
         0
     }
+    fn image_misses(&self) -> u64 {
+        0
+    }
     fn exits(&self) -> u64 {
         0
     }

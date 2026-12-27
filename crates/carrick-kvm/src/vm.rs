@@ -47,6 +47,8 @@ pub struct Kvm {
     pub(crate) entry_refusals: AtomicU64,
     /// How often a CPU's thread went to another host CPU because of them.
     pub(crate) entry_moves: AtomicU64,
+    /// How often KVM couldn't bring what the kernel will want of an image, because the host can't read a page there.
+    pub(crate) image_misses: AtomicU64,
     /// Every other return of `KVM_RUN`, on all of them.
     pub(crate) exits: AtomicU64,
 }
@@ -176,6 +178,7 @@ impl Backend for Kvm {
             counter,
             entry_refusals: AtomicU64::new(0),
             entry_moves: AtomicU64::new(0),
+            image_misses: AtomicU64::new(0),
             exits: AtomicU64::new(0),
         };
         // SAFETY: `Kvm` keeps the RAM as long as the machine.
@@ -234,6 +237,9 @@ impl Backend for Kvm {
     }
     fn entry_moves(&self) -> u64 {
         self.entry_moves.load(Relaxed)
+    }
+    fn image_misses(&self) -> u64 {
+        self.image_misses.load(Relaxed)
     }
     fn exits(&self) -> u64 {
         self.exits.load(Relaxed)

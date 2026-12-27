@@ -105,12 +105,16 @@ pub trait Sys: Platform {
     fn after_copy() {}
     /// Called when [`MemObject::zeros`] allocates an object, with its pool address, so tests on a
     /// fake CPU can assert slot reuse.
+    ///
+    /// Bare: host pointer address of the `MemObject` slot, compared only for equality in tests.
     fn zero_object_at(_addr: usize) {}
     /// Called inside `clear_tid` right after waking a joiner, before the leaving thread exits, so
     /// tests on a fake CPU can unmap and reuse the stack while the leaving thread is still there.
     fn after_clear_tid() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`,
     /// so tests on a fake CPU can assert portion sizes.
+    ///
+    /// Bare: a count of threads told in one hold.
     fn told_in_one_hold(_count: usize) {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until

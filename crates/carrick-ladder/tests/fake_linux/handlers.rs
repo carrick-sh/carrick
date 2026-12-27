@@ -974,7 +974,7 @@ fn a_frame_is_written_beside_a_change() {
         for does in EACH {
             let (all, begins) = family(does);
             let places = [FIRST, SECOND, IN_THE_FRAME].map(|at| (at, Ticks(0)));
-            let looks = |at, held: &[u64]| {
+            let looks = |_: &Host, at, held: &[u64]| {
                 assert!(
                     at != SECOND || held.contains(&IN_THE_FRAME),
                     "the frame is half written before the change: {held:x?}"

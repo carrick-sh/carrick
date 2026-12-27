@@ -843,7 +843,8 @@ carrick_wire::mistakes! {
     /// CPU goes on refusing.
     BreakDoesntFlush => [
         "carrick-ladder rows::a_reader_never_sees_the_old_page" says "a fault that never ends",
-        "carrick-ladder futexes::a_futex_in_a_page_that_a_fork_copies" says "a fault that never ends"];
+        "carrick-ladder futexes::a_futex_in_a_page_that_a_fork_copies" says "a fault that never ends",
+        "carrick-ladder futexes::a_futex_copy_wakes_a_sleeper" says "a fault that never ends"];
     /// Somebody lets go of a page before every CPU has flushed it. So the other owner takes it for its own.
     CountGoesBeforeTheFlush => ["carrick-ladder rows::an_old_page_goes_after_the_flush"
         says "the parent reads what its child wrote"];
@@ -1130,7 +1131,11 @@ carrick_wire::mistakes! {
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
-            says "the other process still waits for the lock"];
+            says "the other process still waits for the lock",
+        "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
+            says "killed owner did not finish behind computing programs",
+        "carrick-ladder robust::a_killed_owner_ends_with_many_siblings"
+            says "the fork had to finish through all three stops while the killed owner waited"];
     /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
     APageWaitKeepsSupplies => [
         "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"
