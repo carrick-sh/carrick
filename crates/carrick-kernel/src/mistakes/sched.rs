@@ -82,7 +82,8 @@ carrick_wire::mistakes! {
         says "whoever is to end it still sleeps"] only_waits 1;
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
-        says "a program computes that should have ended"] only_waits 1;
+        says "a program computes that should have ended",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram"] only_waits 1;
     /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
     OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
         says "a program computes that should have ended"] only_waits 1;

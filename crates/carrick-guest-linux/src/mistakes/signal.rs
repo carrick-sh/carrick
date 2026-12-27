@@ -109,7 +109,9 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal",
         "carrick-ladder threads::a_signal_finds_a_new_and_busy_thread" says "the new thread took the signal, and no other",
         "carrick-ladder threads::a_sibling_cuts_a_read_of_the_input_short" says "the signal has cut the sibling's read short",
-        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the read goes on (HeldBack)"];
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the read goes on (HeldBack)",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram",
+        "carrick-ladder tgkills::a_signal_right_after_clone" says "a handler runs for a thread that is there, ItsBeginning"];
     /// Unblocking a signal forgets to check what waits for the process.
     AMaskForgetsWhatWaits => [
         "carrick-ladder threads::unblocking_finds_process_signals" says "unblocking took the waiting signal",
