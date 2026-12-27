@@ -16,6 +16,8 @@ carrick_wire::mistakes! {
     SignalSkipsRseq => ["carrick-ladder cases_that_run_already" says "rseq-signal: not as on Linux"];
     /// A sequence can't be left, or can't be read. The program goes on as if it weren't there.
     ABrokenSequenceIsForgotten => ["carrick-ladder cases_that_run_already" says "rseq-wrong: not as on Linux"];
+    /// A program gives up a record that it may only read, hears EFAULT, and still has it. Linux 6.12 does that.
+    GoesWithAnAnswer => ["carrick-ladder cases_that_run_already" says "rseq-wrong: not as on Linux"];
     /// A child of `vfork` writes its CPU into the record of its parent, which isn't there.
     AVforkKeepsTheRecord => ["carrick-ladder cases_that_run_already" says "rseq-vfork: not as on Linux"];
     /// A new program can't register a record: the old one's is still there, in a memory that has gone.

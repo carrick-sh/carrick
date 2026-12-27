@@ -112,7 +112,8 @@ arguments! {
         signature: RseqSignature,
     }
 }
-/// rseq(2): the thread's record is there from now on, or it's there no more. Only a write can say EFAULT, so that comes last.
+/// rseq(2): the thread's record is there from now on, or it's there no more. Only a write can say EFAULT, so that comes last. Whoever takes back one
+/// that it can't write to ends.
 pub(crate) fn rseq<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -125,8 +126,15 @@ pub(crate) fn rseq<S: Sys>(
         (RseqAsks::Unregister, None) => Err(Errno::EINVAL.into()),
         (RseqAsks::Unregister, Some(old)) => {
             old.is(area, len, signature)?;
-            old.place()
-                .runs_on(cx, RseqCpus::NOWHERE, RseqPlace::NOWHERE)?;
+            let done = old
+                .place()
+                .runs_on(cx, RseqCpus::NOWHERE, RseqPlace::NOWHERE);
+            // A record that it can't write to any more is a broken one here too, as in Linux 7.0. 6.12 says EFAULT.
+            if wrong!(GoesWithAnAnswer) {
+                done?
+            } else if !goes_on(cx, me, done) {
+                return Err(NotCopied::Dying.into());
+            }
             me.rseq.at.store(0, Relaxed);
             Ok(())
         }
