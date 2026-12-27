@@ -376,7 +376,7 @@ carrick_wire::mistakes! {
     /// what it did at first.
     WhoeverGetsAnotherThreadIsNew => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "what",
-        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+        "carrick-ladder cases_that_run_already" says "wait4_threads-older: not as on Linux"];
     /// A thread goes, and all of its children go to another one in one hold.
     AThreadsChildrenGoInOneHold => ["carrick-guest-linux family::tests::a_threads_end_is_short" says "steps in one hold"];
     /// A thread with very many children goes, and nobody else gets its CPU before all of them have.

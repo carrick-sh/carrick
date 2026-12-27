@@ -14,8 +14,8 @@
 //! - `wait4_threads crowd` lets six threads wait for many children that end at once.
 //! - `wait4_threads whose` asks which thread's child one is, when `__WNOTHREAD` wants to know: also once its thread has gone, and for an
 //!   orphan. And it asks in which order a wait finds the children of several threads.
-//!   It also asks what a child sends that is older than its parent's execve(2), once another thread has it.
 //!   If their process ends, its threads go in any order, and so do the children come to another process. Nobody asks about that here.
+//! - `wait4_threads older` asks what a child sends when it ends that is older than its parent's execve(2), also once another thread has it.
 //! - `wait4_threads sibling` asks the same about a sibling that a child has made with CLONE_PARENT.
 
 use core::ffi::CStr;
@@ -907,7 +907,11 @@ fn with_older_ones(part: &CStr) {
 }
 extern "C" fn what_the_older_ones_send(_: u64) {
     // The other thread has gone once this one has its children.
-    until(|| call(WAIT4, [ANY, 0, WNOTHREAD | WNOHANG | WALL]) != ECHILD);
+    until(|| match call(WAIT4, [ANY, 0, WNOTHREAD | WNOHANG | WALL]) {
+        ECHILD => false,
+        0 => true,
+        child => stop(b"  a child has ended too early: ", child),
+    });
     for (which, words) in (0..).zip([
         &b"    one that was to send SIGUSR1 sends "[..],
         b"    one that was to send nothing ",
@@ -969,12 +973,15 @@ fn whose(start: &Start) {
     );
     PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
     beside_four(becomes_another);
+}
+fn older(start: &Start) {
+    PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
     title(
         b"the second thread has children, and runs another program. What they send when they end",
     );
-    with_older_ones(c"older");
+    with_older_ones(c"sends");
     title(b"  the thread that has them goes before that");
-    with_older_ones(c"older-left");
+    with_older_ones(c"sends-later");
 }
 
 fn main(start: Start) {
@@ -988,8 +995,9 @@ fn main(start: Start) {
         b"whose" => whose(&start),
         b"sibling" => beside_four(asks_about_a_sibling),
         b"counts" => counts(),
-        b"older" => older_ones_go_on(false),
-        b"older-left" => older_ones_go_on(true),
+        b"older" => older(&start),
+        b"sends" => older_ones_go_on(false),
+        b"sends-later" => older_ones_go_on(true),
         _ => no_such_part(),
     }
 }

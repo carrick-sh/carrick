@@ -38,6 +38,14 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            ..Facts::of(Case {
+                name: "wait4_threads-older",
+                args: &["older"],
+                ..Case::plain("wait4_threads")
+            })
+        },
+        Facts {
             due: Due::With(Slice(5)),
             after: After::ends(
                 &[exits(0), exits(1)],
