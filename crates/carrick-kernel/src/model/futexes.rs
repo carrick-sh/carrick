@@ -9,7 +9,7 @@ use super::{
 };
 use carrick_arch::Refused;
 use carrick_linux_abi::{FromArg, FutexBits, FutexNumber};
-use carrick_sync::{Alerts, Current, Ended, Until, Word};
+use carrick_sync::{Alerts, Current, Ended, RearmEnd, Until, Word};
 use carrick_wire::Ticks;
 use core::convert::Infallible;
 use loom::sync::atomic::{
@@ -38,6 +38,9 @@ scenarios! {
     a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(2);
     a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<ONE>, Some(2);
     two_turns_keep_one_order = two_turns_keep_one_order::<ONE>, Some(2);
+    a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<ONE>, Some(2);
+    a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<ONE>, Some(2);
+    a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<ONE>, Some(2);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -506,4 +509,241 @@ fn two_turns_keep_one_order<const ONE: bool>() {
     it.wakes_as(1, HERE, FutexBits::ANY, u32::MAX);
     it.wakes_as(1, THERE, FutexBits::ANY, u32::MAX);
     assert_eq!(join(s0), Slept::Woken);
+}
+/// P0: a wall-clock alert arrives before the sleeper enters the futex queue, while another thread stores a new
+/// number and wakes. The retry must read the number again (EAGAIN) instead of sleeping forever.
+fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
+    use crate::WALL_CLOCK_ALERT;
+    use core::ops::ControlFlow::{Break, Continue};
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        let mut at = top();
+        let me = it.me(0);
+        let mut was_woken = false;
+        loop {
+            let is_again = core::mem::take(&mut was_woken);
+            let look = || {
+                if is_again {
+                    Ok(FutexNumber(0))
+                } else {
+                    Ok(FutexNumber(it.number.load(Relaxed)))
+                }
+            };
+            let until = Until {
+                deadline: None,
+                accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
+            };
+            let res = it.table.sleep_rearm(
+                &mut at,
+                &me,
+                Want {
+                    key: HERE,
+                    bits: FutexBits::ANY,
+                },
+                until,
+                FutexNumber(0),
+                look,
+                |_, ended| match ended {
+                    Ended::Attention(a)
+                        if a.alerts().has(WALL_CLOCK_ALERT)
+                            && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
+                    {
+                        let _ = me.word().take_alert(WALL_CLOCK_ALERT);
+                        Continue(None)
+                    }
+                    other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
+                },
+            );
+            match res {
+                Ok(Ok(())) => return Slept::Woken,
+                Ok(Err(
+                    RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
+                )) => return Slept::TooLong,
+                Ok(Err(
+                    RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
+                )) => return Slept::Killed,
+                Ok(Err(RearmEnd::BeforeQueue(Ended::Attention(_)))) => {
+                    let _ = me.word().take_attention();
+                    was_woken = wrong!(WallAlertBeforeQueueSkipsLook) && !is_again;
+                }
+                Ok(Err(RearmEnd::AfterQueue(Ended::Attention(_)))) => {
+                    let _ = me.word().take_attention();
+                    was_woken = !is_again;
+                }
+                Err(Awake::AnotherNumber) => return Slept::AnotherNumber,
+                Err(Awake::Refused) => unreachable!("model look never faults"),
+            }
+        }
+    });
+    let wall = go!([it] {
+        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
+    });
+    it.stores(1);
+    it.wakes_as(2, HERE, FutexBits::ANY, 1);
+    join(wall);
+    let end = join(sleeper);
+    assert!(
+        matches!(end, Slept::Woken | Slept::AnotherNumber),
+        "sleeper must either be woken or see the new number: {end:?}"
+    );
+}
+/// P1 4: a `FUTEX_WAKE` that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
+/// must count it as woken (`woken == 1`) rather than returning `0` while the sleeper wakes.
+fn a_wake_counts_a_rearming_sleeper<const ONE: bool>() {
+    use crate::WALL_CLOCK_ALERT;
+    use core::ops::ControlFlow::{Break, Continue};
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        let mut at = top();
+        let me = it.me(0);
+        let until = Until {
+            deadline: None,
+            accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
+        };
+        let res = it.table.sleep_rearm(
+            &mut at,
+            &me,
+            Want {
+                key: HERE,
+                bits: FutexBits::ANY,
+            },
+            until,
+            FutexNumber(0),
+            || {
+                let n = it.number.load(Relaxed);
+                if n == 0 {
+                    it.entered.fetch_add(1, Release);
+                }
+                Ok(FutexNumber(n))
+            },
+            |_, ended| match ended {
+                Ended::Attention(a)
+                    if a.alerts().has(WALL_CLOCK_ALERT)
+                        && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
+                {
+                    let _ = me.word().take_alert(WALL_CLOCK_ALERT);
+                    Continue(None)
+                }
+                other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
+            },
+        );
+        match res {
+            Ok(Ok(())) => Slept::Woken,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
+            )) => Slept::TooLong,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
+            )) => Slept::Killed,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::Attention(_))
+                | RearmEnd::AfterQueue(Ended::Attention(_)),
+            )) => Slept::AnotherNumber,
+            Err(Awake::AnotherNumber) => Slept::AnotherNumber,
+            Err(Awake::Refused) => unreachable!("model look never faults"),
+        }
+    });
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) == 0 {
+        it.stores(1);
+        it.wakes_as(1, HERE, FutexBits::ANY, 1);
+        let _ = join(sleeper);
+        return;
+    }
+    let wall = go!([it] {
+        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
+    });
+    let woken = it.wakes_as(2, HERE, FutexBits::ANY, 1);
+    join(wall);
+    let end = join(sleeper);
+    match end {
+        Slept::Woken => assert_eq!(
+            woken, 1,
+            "FUTEX_WAKE must count a rearming sleeper as woken"
+        ),
+        Slept::AnotherNumber => assert_eq!(woken, 0, "before-queue alert never entered queue"),
+        other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
+    }
+}
+/// P1 4: a `FUTEX_REQUEUE` that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
+/// must move it to `THERE` (`moved == 1`) so a subsequent wake on `THERE` wakes it (`woken == 1`).
+fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
+    use crate::WALL_CLOCK_ALERT;
+    use core::ops::ControlFlow::{Break, Continue};
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] {
+        let mut at = top();
+        let me = it.me(0);
+        let until = Until {
+            deadline: None,
+            accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
+        };
+        let res = it.table.sleep_rearm(
+            &mut at,
+            &me,
+            Want {
+                key: HERE,
+                bits: FutexBits::ANY,
+            },
+            until,
+            FutexNumber(0),
+            || {
+                let n = it.number.load(Relaxed);
+                if n == 0 {
+                    it.entered.fetch_add(1, Release);
+                }
+                Ok(FutexNumber(n))
+            },
+            |_, ended| match ended {
+                Ended::Attention(a)
+                    if a.alerts().has(WALL_CLOCK_ALERT)
+                        && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
+                {
+                    let _ = me.word().take_alert(WALL_CLOCK_ALERT);
+                    Continue(None)
+                }
+                other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
+            },
+        );
+        match res {
+            Ok(Ok(())) => Slept::Woken,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
+            )) => Slept::TooLong,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
+            )) => Slept::Killed,
+            Ok(Err(
+                RearmEnd::BeforeQueue(Ended::Attention(_))
+                | RearmEnd::AfterQueue(Ended::Attention(_)),
+            )) => Slept::AnotherNumber,
+            Err(Awake::AnotherNumber) => Slept::AnotherNumber,
+            Err(Awake::Refused) => unreachable!("model look never faults"),
+        }
+    });
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) == 0 {
+        it.stores(1);
+        it.wakes_as(1, HERE, FutexBits::ANY, 1);
+        let _ = join(sleeper);
+        return;
+    }
+    let wall = go!([it] {
+        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
+    });
+    let moved = it.moves_between(2, HERE, THERE, 0).expect("no store");
+    let woken = it.wakes_as(2, THERE, FutexBits::ANY, 1);
+    join(wall);
+    let end = join(sleeper);
+    match end {
+        Slept::Woken => {
+            assert_eq!(moved, 1, "FUTEX_REQUEUE must move a rearming sleeper");
+            assert_eq!(woken, 1, "FUTEX_WAKE on THERE must count the moved sleeper");
+        }
+        Slept::AnotherNumber => {
+            assert_eq!(moved, 0, "before-queue alert never entered queue");
+            assert_eq!(woken, 0, "before-queue alert never entered queue");
+        }
+        other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
+    }
 }

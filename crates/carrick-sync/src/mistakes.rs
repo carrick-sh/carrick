@@ -438,4 +438,16 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// `settle` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_WAKE` returns 0.
+    WakeSkipsRearmable => [
+        "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken",
+        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+            says "FUTEX_WAKE must count a rearming sleeper as woken"];
+    /// `shift` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_REQUEUE` fails to move it.
+    RequeueSkipsRearmable => [
+        "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
+            says "FUTEX_REQUEUE must move a rearming sleeper",
+        "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
+            says "FUTEX_REQUEUE must move a rearming sleeper"];
 }
