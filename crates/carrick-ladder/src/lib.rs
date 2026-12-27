@@ -337,6 +337,31 @@ pub mod must_not_compile {
     /// ```
     pub mod wait_for_ever_under_the_layout_lock {}
 
+    /// The host may take long to bring a part of an image, and it does that on this CPU. So nobody asks who has a lock, not even one
+    /// under which a thread may sleep.
+    /// ```compile_fail,E0308
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::ImageBytes;
+    /// use carrick_sync::*;
+    /// use carrick_wire::image::FileBytes;
+    /// fn f(image: ImageBytes, file: FileBytes, lock: &Mutex<u32, NameL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = lock.with(at, me, Until::default(), |_, at| image.wanted_soon::<Fake>(at, file, 0, 1));
+    /// }
+    /// ```
+    /// Before it has the lock:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_mem::ImageBytes;
+    /// use carrick_sync::*;
+    /// use carrick_wire::image::FileBytes;
+    /// fn f(image: ImageBytes, file: FileBytes, lock: &Mutex<u32, NameL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     image.wanted_soon::<Fake>(at, file, 0, 1);
+    ///     let _ = lock.with(at, me, Until::default(), |_, _| ());
+    /// }
+    /// let _: fn(_, _, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod a_request_for_an_image_under_a_lock {}
+
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
