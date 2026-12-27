@@ -141,9 +141,14 @@ static OF_THREADS: LazyLock<Vec<&str>> = LazyLock::new(|| {
 });
 /// Those of them that have to stop somebody now and then who computes.
 static NEEDS_SLICES: LazyLock<Vec<&str>> = LazyLock::new(|| {
-    facts::names(|its| match its.stumbles {
-        facts::Stumbles::EachPlaceToo { on_one_cpu, .. } => on_one_cpu == facts::Alone::NeedsSlices,
-        _ => false,
+    facts::names(|its| {
+        matches!(
+            its.stumbles,
+            facts::Stumbles::EachPlaceToo {
+                on_one_cpu: facts::Alone::NeedsSlices,
+                ..
+            }
+        )
     })
 });
 /// Two of slice 3's programs. `paths` makes every mistake that a path can have.
