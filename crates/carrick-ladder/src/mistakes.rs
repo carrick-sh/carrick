@@ -270,6 +270,8 @@ carrick_wire::mistakes! {
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.
     AllCpusAreOneCount => ["carrick-ladder a_program_alone_may_miss_many_places" says "one CPU hides it"];
+    /// The first program has names from a rare run, and all others don't get to say how they went (#5284).
+    TheFirstSpeaksForAll => ["carrick-ladder the_first_program_does_not_speak_for_all" says "only the first one missed any"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
