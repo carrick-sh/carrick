@@ -254,7 +254,41 @@ fn map_file(file: &File, len: usize) -> io::Result<NonNull<u8>> {
         file.read_exact_at(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), len) }, 0)?;
         return Ok(at);
     }
-    map(len, protection, libc::MAP_PRIVATE, file.as_raw_fd())
+    // Scratch, experiments. Each says what it took.
+    let set = |name: &str| std::env::var_os(name).is_some();
+    let start = std::time::Instant::now();
+    let host = if set("ZZ_COLLAPSE") {
+        // The file's own pages in the host's cache become large ones, so there is still one copy.
+        let all = reserve(len)?;
+        let fixed = libc::MAP_PRIVATE | libc::MAP_FIXED;
+        // SAFETY: over the room just reserved.
+        let at = unsafe {
+            libc::mmap(all.as_ptr().cast(), len, libc::PROT_READ | libc::PROT_EXEC, fixed, file.as_raw_fd(), 0)
+        };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mut done = 0;
+        let mut why = None;
+        for from in (0..len).step_by(BLOCK) {
+            // SAFETY: changes no byte.
+            match unsafe { libc::madvise(all.as_ptr().add(from).cast(), BLOCK, 25) } {
+                0 => done += 1,
+                _ => why = Some(io::Error::last_os_error()),
+            }
+        }
+        eprintln!("zz collapse: {done} of {} blocks, {:?}, {why:?}", len / BLOCK, start.elapsed());
+        all
+    } else {
+        map(len, protection, libc::MAP_PRIVATE, file.as_raw_fd())?
+    };
+    if set("ZZ_POPULATE") {
+        let start = std::time::Instant::now();
+        // SAFETY: changes no byte.
+        let done = unsafe { libc::madvise(host.as_ptr().cast(), len, 22) };
+        eprintln!("zz populate: {done}, {len} bytes, {:?}", start.elapsed());
+    }
+    Ok(host)
 }
 #[cfg(not(miri))]
 fn map(len: usize, protection: i32, flags: i32, file: i32) -> io::Result<NonNull<u8>> {

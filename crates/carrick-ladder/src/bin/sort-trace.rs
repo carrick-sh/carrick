@@ -8,6 +8,10 @@ use carrick_wire::{Count, LOCK_NAMES, SPENT_ON};
 use std::time::{Duration, Instant};
 
 fn lines() -> Vec<u8> {
+    // The file of `debian-sort`.
+    if std::env::var_os("BIG").is_some() {
+        return carrick_ladder::lines::in_no_order().to_vec();
+    }
     let mut all = Vec::new();
     for n in 1..=4_000_000u32 {
         all.extend(n.to_string().bytes().rev());

@@ -1,0 +1,13 @@
+// exits.bt SECONDS: how often the CPUs of carrick's machines leave the guest, for what, and how long they are away. x86-64, AMD's KVM.
+// Of the page faults (0x400) it says where: `ram` is below 5 GiB, and the images are mapped above. It ends by itself.
+tracepoint:kvm:kvm_exit { @left[tid] = nsecs; @why[tid] = args.exit_reason; }
+tracepoint:kvm:kvm_page_fault { @at[tid] = args.fault_address >> 30; }
+tracepoint:kvm:kvm_entry /@left[tid]/
+{
+  $t = nsecs - @left[tid];
+  if (@why[tid] == 0x400) {
+    @fault_n[@at[tid]] = count(); @fault_us[@at[tid]] = sum($t / 1000); @fault_hist[@at[tid]] = hist($t / 1000);
+  } else { @exit_n[@why[tid]] = count(); @exit_us[@why[tid]] = sum($t / 1000); }
+  delete(@left[tid]);
+}
+interval:s:$1 { clear(@left); clear(@why); clear(@at); exit(); }

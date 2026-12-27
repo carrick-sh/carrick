@@ -1,0 +1,3 @@
+// places.bt SECONDS: how many different pieces of the images a run touches, by the size of a piece. It ends by itself.
+tracepoint:kvm:kvm_page_fault /args.fault_address >> 30 >= 5/ { $a = args.fault_address; @page[$a >> 12] = 1; @k64[$a >> 16] = 1; @k256[$a >> 18] = 1; @m2[$a >> 21] = 1; }
+interval:s:$1 { printf("pages %d, of 64 KiB %d, of 256 KiB %d, of 2 MiB %d\n", len(@page), len(@k64), len(@k256), len(@m2)); clear(@page); clear(@k64); clear(@k256); clear(@m2); exit(); }

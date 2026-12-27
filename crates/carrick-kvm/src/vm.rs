@@ -181,7 +181,11 @@ impl Backend for Kvm {
                 KVM_MEM_READONLY
             };
             // SAFETY: `Images` keeps it from now on.
-            unsafe { self.show(slot, flags, at, image.mapping()) }
+            unsafe { self.show(slot, flags, at, image.mapping()) }?;
+            if let Ok(step) = std::env::var("ZZ_PREFAULT") {
+                self.zz_prefault(at, image.mapping().1, step.parse().unwrap());
+            }
+            Ok(())
         })
     }
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<KvmCpu, CpuError> {
@@ -232,6 +236,31 @@ impl Kvm {
                 self.kicks.len()
             )
         })
+    }
+    /// Scratch, an experiment: KVM brings in the image, `step` pages with each call. A CPU that never runs asks, as the others are busy.
+    /// The number of the call: `KVM_PRE_FAULT_MEMORY` in rust-vmm's `kvm-bindings` (Apache-2.0).
+    fn zz_prefault(&self, at: Gpa, len: u64, step: u64) {
+        let start = std::time::Instant::now();
+        let id = CpuId(u32::try_from(self.kicks.len()).unwrap());
+        let cpu = self.vm.create_vcpu(id.0.into()).unwrap();
+        cpu.set_cpuid2(&self.leaves(id)).unwrap();
+        let (mut calls, mut from) = (0, 0);
+        while from < len {
+            let mut range = kvm_bindings::kvm_pre_fault_memory {
+                gpa: at.0 + from,
+                size: (step * 4096).min(len - from),
+                ..Default::default()
+            };
+            // SAFETY: KVM writes to `range` how far it has come.
+            let said = unsafe { ioctl(&cpu, 0xc040_aed5, &raw mut range) };
+            calls += 1;
+            if let Err(why) = said {
+                eprintln!("zz prefault: {why} at {from}");
+                break;
+            }
+            from = range.gpa - at.0;
+        }
+        eprintln!("zz prefault: {calls} calls of {step} pages, {from} of {len} bytes, {:?}", start.elapsed());
     }
     /// # Safety
     /// The host's memory stays mapped as long as the machine.
