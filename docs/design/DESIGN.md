@@ -986,7 +986,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
 - **An import is two commits,** copy then trim. Whoever writes the Linux part may look things up in the old `kernel/src/dispatch`, but its shape is no model (owner, 2026-12-23).
 
-**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
+**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 
 ### Lanes
 
@@ -1073,7 +1073,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change, and times block the close of a slice | I had only a few limits, for single programs |
 | 11 | **Soft CPUs finish the proof inside a limit,** set from measurements | I proposed under 10 times native for calls |
 | 12 | **NUMBER, BYTES, STACK and CLEAN** join the rules, and tools catch the habits of 3.1 | new |
-| 13 | **Pull requests start from `main` and never stack.** At most four builders at a time | I had planned seven at once |
+| 13 | **Pull requests start from `main`,** but for one that needs another open one: that goes on top of it, as a stack (owner, 2026-12-27; `AGENTS.md`). At most four builders at a time | I had planned seven at once |
 | 14 | **macOS 15 stays the promise,** though we have tested only macOS 27 on an M4 | I had asked whether to narrow it |
 | 15 | **Slice 9 decides** how live folders and the speed target fit together | I had asked now |
 
