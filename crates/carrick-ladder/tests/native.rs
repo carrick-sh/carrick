@@ -735,6 +735,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         takes: 0,
         touches: None,
         pairs: None,
+        beside: None,
         starts: Starts(1),
     }
     .words();
