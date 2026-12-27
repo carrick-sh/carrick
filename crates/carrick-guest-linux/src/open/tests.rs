@@ -691,7 +691,7 @@ fn a_failed_open_leaves_no_number_behind() {
         let steps = rows.map(|(_, step, _)| step);
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
+                let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
                 kinds.add(at, ShortOpen { linux, threads })
             })
         });

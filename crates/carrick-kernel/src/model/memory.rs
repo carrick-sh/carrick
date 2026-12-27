@@ -4,16 +4,16 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, faults, have_pages, join_all, nothing_is_left, on_count, on_pause, reach, runs,
-        start_with, wait_for,
+        beside, faults, have_pages, join_all, nothing_is_left, on_before_claim, on_claim, on_count,
+        on_pause, reach, runs, start_with, wait_for,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
 use carrick_arch::{Access, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note, Ref, Space, Sys,
-    Transfer, UserRange,
+    Allowed, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note, Ref, Space,
+    Sys, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicU32, Ordering::AcqRel};
@@ -23,6 +23,10 @@ use std::iter;
 const FEW: usize = 64;
 const WRITE: Rights = Rights {
     write: true,
+    execute: false,
+};
+const READ: Rights = Rights {
+    write: false,
     execute: false,
 };
 
@@ -39,6 +43,12 @@ scenarios! {
     a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
     a_child_ends_beside_a_fork = child_ends_beside_fork::<ONE>, Some(2), Some(2);
+    two_shared_touches_same_page = shared_touches_same_page::<ONE>, Some(2), Some(2);
+    two_shared_touches_different_pages = shared_touches_different_pages::<ONE>, Some(2), Some(2);
+    a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<ONE>, Some(2), Some(2);
+    a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<ONE>, Some(2), Some(2);
+    a_shared_touch_beside_munmap = shared_touch_beside_munmap::<ONE>, Some(2), Some(2);
+    a_shared_touch_beside_fork = shared_touch_beside_fork::<ONE>, Some(2), Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -504,6 +514,249 @@ fn touches_beside_a_fork<const ONE: bool>() {
     (0..NEXT).for_each(|n| {
         assert_eq!(reads(&child, n), 1, "page {n} of the child");
     });
+    drop((space, child));
+    nothing_is_left::<ONE>()
+}
+
+/// A space with a writable 16-page mapping whose first page is already touched, so `is_touched`,
+/// block 0, leaf table, and `is_open` are warm, while pages 2 and 4 are empty and come alone (`new_pages == 1`).
+fn warm_shared_space<const ONE: bool>() -> (&'static World<ONE>, Ref<Space<Loom<ONE>>>) {
+    start_with::<ONE>(128, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let space = Space::<Loom<ONE>>::new(&mut top()).expect("there is memory");
+    let me0 = world.me(0);
+    space
+        .change(&mut top(), &me0, |all, at| {
+            all.map(
+                at,
+                &me0,
+                VaRange {
+                    start: page(0),
+                    pages: Pages(16),
+                },
+                NewMapping {
+                    rights: Some(WRITE),
+                    mark: Mark::default(),
+                    what: Mapped::Private(None),
+                },
+            )?;
+            Ok::<_, MapError>(())
+        })
+        .expect("there is room");
+    writes(&space, 0, 1);
+    (world, space)
+}
+
+/// Two threads touch the same empty page concurrently under `LayoutLock::read`. CPU 0 pauses right
+/// before `PageSlot::claim` while CPU 1 wins the CAS and fills the entry; CPU 0 then loses the CAS,
+/// gives back its frame, and falls back to `LayoutLock::write`.
+fn shared_touches_same_page<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        wait_for::<ONE>(1);
+        writes(&theirs.space, 2, 22);
+        reach::<ONE>(2);
+        theirs.goes()
+    });
+    on_before_claim(Some(|| {
+        on_before_claim(None);
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+    }));
+    writes(&space, 2, 11);
+    on_before_claim(None);
+    join_all::<ONE>();
+    let was = reads(&space, 2);
+    assert!(matches!(was, 11 | 22), "page 2 has {was}");
+    drop(space);
+    nothing_is_left::<ONE>()
+}
+
+/// Two threads touch different empty pages concurrently under `LayoutLock::read`. CPU 0 holds the shared
+/// lock between claim and entry until CPU 1 finishes its own touch, proving neither took `LayoutLock::write`.
+fn shared_touches_different_pages<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        wait_for::<ONE>(1);
+        writes(&theirs.space, 4, 44);
+        reach::<ONE>(2);
+        theirs.goes()
+    });
+    on_claim(Some(|| {
+        on_claim(None);
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+    }));
+    writes(&space, 2, 22);
+    on_claim(None);
+    join_all::<ONE>();
+    assert_eq!(reads(&space, 2), 22);
+    assert_eq!(reads(&space, 4), 44);
+    drop(space);
+    nothing_is_left::<ONE>()
+}
+
+/// CPU 0 claims an empty slot on the shared path; CPU 1 touches another page; CPU 2 reads page 2 right
+/// between CPU 0's claim and its page-table entry. In the right order CPU 2 sees no entry yet and falls
+/// back to `LayoutLock::write` until CPU 0 finishes; with entry-before-claim CPU 2 sees an entry with no slot.
+fn third_cpu_reads_between_claim_and_entry<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let cpu1 = Has {
+        space: space.clone(),
+        seen,
+    };
+    let cpu2 = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        writes(&cpu1.space, 4, 44);
+        cpu1.goes()
+    });
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        wait_for::<ONE>(1);
+        let was = reads(&cpu2.space, 2);
+        assert!(matches!(was, 0 | 22), "page 2 read {was}");
+        cpu2.goes()
+    });
+    on_claim(Some(|| {
+        on_claim(None);
+        reach::<ONE>(1);
+    }));
+    writes(&space, 2, 22);
+    on_claim(None);
+    join_all::<ONE>();
+    assert_eq!(reads(&space, 2), 22);
+    assert_eq!(reads(&space, 4), 44);
+    drop(space);
+    nothing_is_left::<ONE>()
+}
+
+/// A shared-list write touch races with `mprotect` downgrading the page to read-only.
+fn shared_touch_beside_mprotect<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        let me1 = world.me(1);
+        theirs
+            .space
+            .change(&mut top(), &me1, |all, at| {
+                all.protect(
+                    at,
+                    &me1,
+                    VaRange {
+                        start: page(2),
+                        pages: Pages(1),
+                    },
+                    |_| {
+                        Some(Allowed {
+                            rights: Some(READ),
+                            mark: Mark::default(),
+                        })
+                    },
+                )
+            })
+            .expect("protect succeeds");
+        theirs.goes()
+    });
+    let me0 = world.me(0);
+    let _ = space.resolve(&mut top(), &me0, page(2), Access::Write);
+    join_all::<ONE>();
+    assert!(
+        space
+            .resolve(&mut top(), &me0, page(2), Access::Write)
+            .is_err(),
+        "write still allowed after mprotect to READ"
+    );
+    assert_eq!(reads(&space, 2), 0);
+    drop(space);
+    nothing_is_left::<ONE>()
+}
+
+/// A shared-list write touch races with `munmap` removing the page.
+fn shared_touch_beside_munmap<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        let me1 = world.me(1);
+        theirs
+            .space
+            .change(&mut top(), &me1, |all, at| {
+                all.unmap(
+                    at,
+                    &me1,
+                    VaRange {
+                        start: page(2),
+                        pages: Pages(1),
+                    },
+                )
+            })
+            .expect("unmap succeeds");
+        theirs.goes()
+    });
+    let me0 = world.me(0);
+    let _ = space.resolve(&mut top(), &me0, page(2), Access::Write);
+    join_all::<ONE>();
+    assert!(
+        space
+            .resolve(&mut top(), &me0, page(2), Access::Read)
+            .is_err(),
+        "read still allowed after munmap"
+    );
+    drop(space);
+    nothing_is_left::<ONE>()
+}
+
+/// A shared-list write touch on an empty page races with `fork` (`Space::duplicate`).
+fn shared_touch_beside_fork<const ONE: bool>() {
+    let (world, space) = warm_shared_space::<ONE>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        writes(&theirs.space, 2, 9);
+        theirs.goes()
+    });
+    let me0 = world.me(0);
+    let child = space
+        .duplicate(&mut top(), &me0, |_| Goes::Too)
+        .expect("fork succeeds");
+    join_all::<ONE>();
+    assert_eq!(reads(&space, 2), 9, "parent lost its write");
+    let was = reads(&child, 2);
+    assert!(matches!(was, 0 | 9), "child has {was}");
+    assert_eq!(reads(&child, 0), 1, "child lost page 0");
     drop((space, child));
     nothing_is_left::<ONE>()
 }

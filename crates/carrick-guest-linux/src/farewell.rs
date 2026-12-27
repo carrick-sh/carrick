@@ -4,7 +4,7 @@
 use crate::{futex::Key, linux::LinuxThread};
 use carrick_arch::{UserOp, UserVa};
 use carrick_kernel::Exiting;
-use carrick_linux_abi::FutexCount;
+use carrick_linux_abi::FutexBits;
 use carrick_mem::{AccessError, Sys};
 use carrick_wire::wrong;
 
@@ -35,10 +35,11 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, exiting: &mut Exiting<'
     if !place.get().is_multiple_of(4) {
         return;
     }
-    if let Some(whose) = exiting.whose(place) {
-        let key = Key::of_all(exiting.space(), place, whose);
-        let futexes = &me.process.linux.futexes;
-        let _nobody_asks = futexes.wake(&mut exiting.at(), key, FutexCount::ONE);
+    if let Some((whose, rights)) = exiting.whose(place)
+        && let Some(key) =
+            Key::from_whose(exiting.container(), exiting.space(), place, whose, rights)
+    {
+        let _nobody_asks = me.futexes().wake(&mut exiting.at(), key, FutexBits::ANY, 1);
     }
 }
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it
