@@ -5282,7 +5282,7 @@ const PLACES_OF_A_VFORK: u32 = 19;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 24;
+const HAS_ITS_OWN: u64 = 1 << 5 | 0b11 << 14;
 /// The vector state, and the place in the container.
 const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 14 | 1 << 16;
 

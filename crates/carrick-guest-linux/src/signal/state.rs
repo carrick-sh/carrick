@@ -10,7 +10,9 @@ use carrick_linux_abi::{
     SignalSet, Status, Uid, Word,
 };
 use carrick_mem::{Array, NoMemory, Sys};
-use carrick_sync::{Alert, Alerts, At, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
+use carrick_sync::{
+    Alert, Alerts, At, FamilyL, Law, Level, Locked, MayAllocate, SignalsL, Top, Until,
+};
 use carrick_wire::{Count, check, must};
 use core::mem;
 
@@ -105,7 +107,7 @@ impl<S: Sys> Law for Signals<S> {
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
 impl<S: Sys> Actions<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -210,7 +212,7 @@ impl Now {
     }
 }
 impl<S: Sys> Signals<S> {
-    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    fn new<H: MayAllocate>(at: &mut At<'_, H>, whose: Whose) -> Result<Self, NoMemory> {
         Ok(Signals {
             actions: Actions::new(at)?,
             whose,
@@ -498,9 +500,9 @@ impl<S: Sys> OfProcess<S> {
     ///
     /// With it comes what the fork compares [when it's done](Self::sent_to_many). `None` if the process has a signal to take first:
     /// that one came before the fork, and it may have been sent to many.
-    pub(crate) fn copy(
+    pub(crate) fn copy<H: MayAllocate>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
     ) -> Result<Option<(Self, SentToMany)>, NoMemory> {
         let mut copy = Signals::new(at, Whose::Another)?;
         let since = self.all.with(at, |all, _| {

@@ -1048,3 +1048,310 @@ fn way_back_moves_inside_space_change() {
         );
     })
 }
+
+/// A sibling moves `way_back` from `PAGE_A` to `PAGE_B` via `mremap` while another thread forks.
+/// The child must get a consistent snapshot: if the child has `PAGE_B` mapped, its `way_back`
+/// must also be `PAGE_B`, never stale `PAGE_A`.
+#[test]
+fn fork_copies_way_back_with_memory() {
+    use crate::{Linux, family::Member};
+    use carrick_arch::UserVa;
+    use carrick_elf::SegmentFlags;
+    use carrick_kernel::{
+        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    };
+    use carrick_ladder::{
+        fake_cpu::{FakeCpu, Host, Step, stops_at},
+        hosted::{EXITED, Part, ROOM, Slow, boot_with, code, launch_linux, linux_program},
+    };
+    use carrick_linux_abi::{Features, LINUX, Pid, Tid};
+    use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+    use carrick_sync::{Alerts, At, Drain, Killed, Top};
+    use carrick_wire::{PersonalityName, StartError};
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::vec;
+
+    type Fakes = Real<FakeCpu>;
+
+    const HOLD_CHANGE: u64 = 1_000;
+    const SET_WAY_BACK: u64 = 1_001;
+    const RECORD_CHILD_WAY_BACK: u64 = 1_002;
+    const HOLD_SPACE: u64 = Host::A_TESTS_OWN + 20;
+
+    const MMAP: u64 = 9;
+    const MREMAP: u64 = 25;
+    const CLONE: u64 = 56;
+    const EXIT: u64 = 60;
+    const WAIT4: u64 = 61;
+    const FUTEX: u64 = 202;
+    const EXIT_GROUP: u64 = 231;
+
+    const A_THREAD: u32 = 0x1_0f00;
+    const TELLS_PARENT: u32 = 0x10_0000;
+    const CLEARS: u32 = 0x20_0000;
+    const SIGCHLD: u64 = 17;
+    const PRIVATE_FIXED_ANON: u32 = 0x02 | 0x10 | 0x20;
+    const MREMAP_MAYMOVE_FIXED: u32 = 1 | 2;
+    const READ_EXEC: u32 = 1 | 4;
+    const READ_WRITE: u32 = 1 | 2;
+
+    const DATA_VA: u32 = 0x2000_0000;
+    const FIRST: u64 = DATA_VA as u64 + 0x100;
+    const SECOND: u64 = DATA_VA as u64 + 0x108;
+    const CHILD_HOLD: u64 = DATA_VA as u64 + 0x110;
+    const AFTER_RECORD: u64 = DATA_VA as u64 + 0x118;
+    const TID_FORK: u32 = DATA_VA + 0x120;
+    const TID_MOVE: u32 = DATA_VA + 0x128;
+    const PAGE_A: u32 = 0x1000_0000;
+    const PAGE_B: u32 = 0x1001_0000;
+
+    static CHILD_WAY_BACK: AtomicU64 = AtomicU64::new(0);
+
+    struct HoldLinux {
+        linux: Linux<Fakes>,
+        threads: Pool<HoldLinuxThread>,
+    }
+    struct HoldLinuxThread {
+        inner: Ref<dyn ThreadRole<Fakes>>,
+        root: Ref<Member<Fakes>>,
+    }
+    impl Pooled for HoldLinuxThread {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Personality<Fakes> for HoldLinux {
+        fn name(&self) -> PersonalityName {
+            LINUX
+        }
+        fn admit(
+            &'static self,
+            at: &mut At<'_, Top>,
+            what: &Launch<Fakes>,
+        ) -> Result<Roles<Fakes>, StartError> {
+            let (Roles { process, thread }, root) = self.linux.admit_with_member(at, what)?;
+            let wrapped = Ref::new(
+                at,
+                &self.threads,
+                HoldLinuxThread {
+                    inner: thread,
+                    root,
+                },
+            )?;
+            Ok(Roles {
+                process,
+                thread: as_dyn!(wrapped, dyn ThreadRole<Fakes>),
+            })
+        }
+        fn audit(&self, idle: &mut AllIdle<'_, Fakes>) -> Result<(), Finding> {
+            self.linux.audit(idle)
+        }
+    }
+    impl ThreadRole<Fakes> for HoldLinuxThread {
+        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+            self.inner.load(cx, what)
+        }
+        fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
+            match cx.regs().call[0] {
+                HOLD_CHANGE => {
+                    cx.space
+                        .change(&mut cx.at, &cx.me, |_, _| {
+                            stops_at(HOLD_SPACE);
+                            Ok::<_, Killed>(())
+                        })
+                        .expect("nobody kills thread 1");
+                    cx.regs().call[0] = 0;
+                    return;
+                }
+                SET_WAY_BACK => {
+                    let va = UserVa::new(cx.regs().call[1]);
+                    self.root.about.comes_back_to(&mut cx.at, va);
+                    cx.regs().call[0] = 0;
+                    return;
+                }
+                RECORD_CHILD_WAY_BACK => {
+                    let wb = (2..16u32)
+                        .find_map(|pid| {
+                            let pid = Pid::new(pid)?;
+                            self.root.finds(&mut cx.at, Some(Tid::first_of(pid)))
+                        })
+                        .expect("child process exists")
+                        .about()
+                        .way_back(&mut cx.at)
+                        .map_or(0, |va| va.get());
+                    CHILD_WAY_BACK.store(wb, SeqCst);
+                    cx.regs().call[0] = 0;
+                    return;
+                }
+                _ => {}
+            }
+            self.inner.syscall(cx, imm)
+        }
+        fn trouble(&self, cx: &mut Cx<'_, Fakes>, trouble: Trouble) {
+            self.inner.trouble(cx, trouble)
+        }
+        fn attention(&self, cx: &mut Cx<'_, Fakes>, alerts: Alerts) {
+            self.inner.attention(cx, alerts)
+        }
+        fn ending(&self, exiting: &mut Exiting<'_, Fakes>) {
+            self.inner.ending(exiting)
+        }
+    }
+
+    alone("memory::tests::fork_copies_way_back_with_memory", || {
+        CHILD_WAY_BACK.store(0, SeqCst);
+        let pair = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let spawn = |word: u32| {
+            [
+                CLONE,
+                pair(A_THREAD | TELLS_PARENT | CLEARS, 0),
+                pair(word, word),
+            ]
+        };
+        let futex_wait = |word: u32, val: u32| [FUTEX, pair(word, 0), pair(val, 0)];
+
+        let mut steps = vec![];
+        // parent_exit (0..1): worker_fork exits its thread after fork returns non-zero.
+        let parent_exit = steps.len();
+        steps.push(Step::Call([EXIT, 0, 0]));
+
+        // worker_fork (1..7): wait at SECOND, fork(); parent (!= 0) jumps to parent_exit,
+        // child (== 0) falls through, touches PAGE_B (must be mapped!), waits at CHILD_HOLD so
+        // main inspects its way_back before it exits, then exits its process.
+        let worker_fork_start = steps.len();
+        steps.push(Step::Load(SECOND));
+        steps.push(Step::Call([CLONE, SIGCHLD, 0]));
+        let after_clone = steps.len();
+        steps.push(Step::Until {
+            back: (after_clone - parent_exit) as u64,
+            n: 0,
+        });
+        steps.push(Step::Load(PAGE_B as u64));
+        steps.push(Step::Load(CHILD_HOLD));
+        steps.push(Step::Call([EXIT_GROUP, 0, 0]));
+
+        // worker_move (7..10): wait at FIRST, mremap(PAGE_A -> PAGE_B), exit thread.
+        let worker_move_start = steps.len();
+        steps.push(Step::Load(FIRST));
+        steps.push(Step::Call([
+            pair(MREMAP as u32, PAGE_B),
+            pair(PAGE_A, PAGE as u32),
+            pair(PAGE as u32, MREMAP_MAYMOVE_FIXED),
+        ]));
+        steps.push(Step::Call([EXIT, 0, 0]));
+
+        // main (10..): map DATA_VA + PAGE_A, set way_back = PAGE_A, spawn both workers, hold Space::change,
+        // join both, record child's way_back while child is held at CHILD_HOLD, stop at AFTER_RECORD, then reap child.
+        let main_start = steps.len();
+        steps.push(Step::Call([
+            MMAP,
+            pair(DATA_VA, PAGE as u32),
+            pair(READ_WRITE, PRIVATE_FIXED_ANON),
+        ]));
+        steps.push(Step::Call([
+            MMAP,
+            pair(PAGE_A, PAGE as u32),
+            pair(READ_EXEC, PRIVATE_FIXED_ANON),
+        ]));
+        steps.push(Step::Call([SET_WAY_BACK, PAGE_A as u64, 0]));
+        steps.push(Step::Call(spawn(TID_MOVE)));
+        let at_move = steps.len();
+        steps.push(Step::Until {
+            back: (at_move - worker_move_start) as u64,
+            n: 2,
+        });
+        steps.push(Step::Call(spawn(TID_FORK)));
+        let at_fork = steps.len();
+        steps.push(Step::Until {
+            back: (at_fork - worker_fork_start) as u64,
+            n: 3,
+        });
+        steps.push(Step::Call([HOLD_CHANGE, 0, 0]));
+        steps.push(Step::Call(futex_wait(TID_MOVE, 2)));
+        steps.push(Step::Call(futex_wait(TID_FORK, 3)));
+        steps.push(Step::Call([RECORD_CHILD_WAY_BACK, 0, 0]));
+        steps.push(Step::Load(AFTER_RECORD));
+        steps.push(Step::Call([WAIT4, u64::from(u32::MAX), 0]));
+        steps.push(Step::Call([EXIT_GROUP, 0, 0]));
+
+        let bytes = code(&steps);
+        const CODE_AT: u64 = 0x10_0000;
+        let payload = linux_program(
+            Features::EVERYTHING,
+            &[Part {
+                at: CODE_AT,
+                may: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0),
+                bytes: &bytes,
+                len: bytes.len(),
+            }],
+            CODE_AT + main_start as u64 * Step::LEN,
+        );
+
+        let mut host = boot_with(3, 16 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(
+                    at,
+                    HoldLinux {
+                        linux: Linux::default(),
+                        threads: Pool::new::<Fakes>(),
+                    },
+                )
+            })
+        });
+        let mut slow = Slow::new(ROOM);
+        for place in [HOLD_SPACE, FIRST, SECOND, CHILD_HOLD, AFTER_RECORD] {
+            host.hold(place);
+        }
+        launch_linux(&mut host, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        let mut want = vec![HOLD_SPACE, FIRST, SECOND];
+        want.sort();
+        assert_eq!(places, want, "initial holds");
+
+        // Queue worker_move (mremap A -> B) FIRST on ChangeL.
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        let mut want = vec![HOLD_SPACE, SECOND];
+        want.sort();
+        assert_eq!(places, want, "worker_move queued on ChangeL");
+
+        // Queue worker_fork (fork) SECOND on ChangeL.
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            host.held()
+                .into_iter()
+                .map(|(_, at)| at)
+                .collect::<Vec<_>>(),
+            vec![HOLD_SPACE],
+            "worker_fork queued behind worker_move on ChangeL"
+        );
+
+        // Release Space::change: worker_move runs A -> B first, then worker_fork copies memory.
+        // The child stops at CHILD_HOLD after touching PAGE_B so main records its way_back while it is alive.
+        host.let_go(HOLD_SPACE);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        let mut want = vec![CHILD_HOLD, AFTER_RECORD];
+        want.sort();
+        assert_eq!(
+            places, want,
+            "child held alive while main recorded way_back"
+        );
+
+        host.let_go(CHILD_HOLD);
+        host.let_go(AFTER_RECORD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{:?}", slow.news);
+        stop(host);
+
+        assert_eq!(
+            CHILD_WAY_BACK.load(SeqCst),
+            PAGE_B as u64,
+            "fork copied old way_back beside mremap"
+        );
+    })
+}

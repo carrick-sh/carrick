@@ -92,4 +92,10 @@ carrick_wire::mistakes! {
     /// `clone` for a thread always answers EAGAIN, so a program that can fall back to one thread still succeeds without making any.
     AThreadCloneSaysAgain => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
         says "a thread runs before its number is there"];
+    /// `fork` copies `OfTheMemory` (`way_back` and `PR_SET_MDWE`) before taking `Space::change`, so a child can get new memory with the old word about it.
+    ForkCopiesAboutBeforeChange => [
+        "carrick-guest-linux memory::tests::fork_copies_way_back_with_memory"
+            says "fork copied old way_back beside mremap",
+        "carrick-ladder shared::fork_copies_mdwe_with_memory"
+            says "fork copied mark without PR_SET_MDWE"];
 }

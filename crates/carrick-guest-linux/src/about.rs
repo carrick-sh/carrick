@@ -12,7 +12,7 @@ use carrick_linux_abi::{
     ThreadName, Uid, Word,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayWaitForever, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
 use core::mem;
 
@@ -69,8 +69,8 @@ impl<S: Sys> OfTheMemory<S> {
         let its = ItsMemory::FIRST;
         OfTheMemory::that_says(at, all, Said { its, way_back })
     }
-    fn that_says(
-        at: &mut At<'_, Top>,
+    fn that_says<H: MayWaitForever>(
+        at: &mut At<'_, H>,
         all: &'static Pool<Self>,
         what: Said,
     ) -> Result<Ref<Self>, NoMemory> {
@@ -158,9 +158,9 @@ impl<S: Sys> About<S> {
     /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
     /// real Linux that has its parent's too. So it has the name of whoever has forked. But it has no robust list, whatever its parent has.
     /// No man page says so either.
-    pub(crate) fn for_a_child(
+    pub(crate) fn for_a_child<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
@@ -280,7 +280,7 @@ impl<S: Sys> About<S> {
         })
     }
     /// Whether another program may give the process more rights than it has.
-    pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
+    pub(crate) fn more_rights<H: Level>(&self, at: &mut At<'_, H>) -> MoreRights {
         self.all.with(at, |all, _| all.more_rights)
     }
     pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
@@ -333,13 +333,13 @@ impl<S: Sys> About<S> {
             may_look.then_some(all.robust_list)
         })
     }
-    pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
+    pub(crate) fn sets_robust_list<H: Level>(&self, at: &mut At<'_, H>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
     pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
         self.all.with(at, |all, _| all.name = name)
     }
-    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
+    pub(crate) fn name<H: Level>(&self, at: &mut At<'_, H>) -> ThreadName {
         self.all.with(at, |all, _| all.name)
     }
     /// For the next program, which has this name and a new `memory`. `before` was read from the old memory once before checking

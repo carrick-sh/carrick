@@ -351,7 +351,7 @@ impl<S: Sys> OfThread<S> {
         drop(old_room);
     }
     /// For the first thread of a child: fork(2), sigaltstack(2). The child takes its own frame buffer lazily when needed.
-    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
+    pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> Self {
         if wrong!(AChildHasNoOtherStack) {
             return OfThread::default();
         }

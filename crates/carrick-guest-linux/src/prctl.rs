@@ -11,6 +11,7 @@ use carrick_linux_abi::{
     KeepsRights, MceKill, MoreRights, NoWayBack, Prctl, ThreadName, Zero,
 };
 use carrick_mem::Sys;
+use carrick_sync::Killed;
 use carrick_wire::{Count, wrong};
 
 arguments! {
@@ -126,13 +127,7 @@ pub(crate) fn prctl<S: Sys>(
             zeros([value, third, fourth, fifth])?;
             about.its_memory(at, |its| its.huge_pages).into()
         }
-        Prctl::SetNewCode => {
-            let code = one_of(value)?;
-            zeros([third, fourth, fifth])?;
-            let went = about.its_memory(at, |its| its.may_get_code(code));
-            went.map_err(|NoWayBack| Errno::EPERM)?;
-            done()
-        }
+        Prctl::SetNewCode => return set_new_code(cx, me, value, [third, fourth, fifth]),
         Prctl::NewCode => {
             zeros([value, third, fourth, fifth])?;
             about.its_memory(at, |its| its.new_code()).into()
@@ -211,4 +206,25 @@ fn broken_memory(does: Arg, when: Arg, others: [Arg; 2]) -> Result<BrokenMemory,
         MceKill::Clear => zeros([when]).map(|_| BrokenMemory::AsTheMachine),
         MceKill::Set => one_of(when),
     }
+}
+/// PR_SET_MDWE(2const). Takes `Space::change` so a concurrent `fork` cannot copy the new policy without writes that came before it.
+#[inline(never)]
+fn set_new_code<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    value: Arg,
+    others: [Arg; 3],
+) -> Result<Answer, Early> {
+    let code = one_of(value)?;
+    zeros(others)?;
+    let about = me.about();
+    let went = if wrong!(SetNewCodeOutsideChange) {
+        about.its_memory(&mut cx.at, |its| its.may_get_code(code))
+    } else {
+        cx.space.change(&mut cx.at, &cx.me, |_, at| {
+            Ok::<_, Killed>(about.its_memory(at, |its| its.may_get_code(code)))
+        })?
+    };
+    went.map_err(|NoWayBack| Errno::EPERM)?;
+    Ok(done())
 }

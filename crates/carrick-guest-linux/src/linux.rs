@@ -19,7 +19,7 @@ use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_sync::{Alerts, At, Drain, MayWaitForever, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
@@ -45,9 +45,9 @@ impl<S: Sys> Default for Linux<S> {
     }
 }
 impl<S: Sys> Linux<S> {
-    fn roles(
+    fn roles<H: MayWaitForever>(
         &'static self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         process: Ref<LinuxProcess<S>>,
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
     ) -> Result<Roles<S>, NoMemory>
@@ -70,15 +70,30 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
         &self.process.family.member.signals
     }
-    /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
-    /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
-    /// isn't enough.
-    pub(crate) fn copy(
+    /// Copies the open descriptor table for a child, outside `Space::change` (it may wait for a
+    /// copy slot and breathe).
+    pub(crate) fn copy_files(&self, cx: &mut Cx<'_, S>) -> Result<files::OfProcess<S>, Early> {
+        let LinuxProcess { linux, files, .. } = &*self.process;
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(cx, self)?
+        };
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(&mut cx.at, &linux.files)?
+        }
+        Ok(files)
+    }
+    /// What a child of this process starts with, given its already-copied `files`, which `member`
+    /// will be in its family, and its first thread `family`. Runs without sleeping and takes no
+    /// lock below `ChangeL`, so `fork` can call it inside `Space::change`.
+    pub(crate) fn copy_with<H: MayWaitForever>(
         &self,
-        cx: &mut Cx<'_, S>,
+        at: &mut At<'_, H>,
+        files: files::OfProcess<S>,
         member: &Ref<Member<S>>,
         family: process::OfThread<S>,
-    ) -> Result<Roles<S>, Early>
+    ) -> Result<Roles<S>, NoMemory>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -86,7 +101,7 @@ impl<S: Sys> LinuxThread<S> {
             linux,
             features,
             family: _,
-            files,
+            files: _,
             pipe,
             paths,
             memory,
@@ -96,15 +111,6 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
-        let files = if wrong!(AChildStartsWithThree) {
-            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
-        } else {
-            files.copy(cx, self)?
-        };
-        let at = &mut cx.at;
-        if wrong!(AChildOpensItsOwn) {
-            files.opens_its_own_input(at, &linux.files)?
-        }
         let process = LinuxProcess {
             linux,
             features,
@@ -126,7 +132,7 @@ impl<S: Sys> LinuxThread<S> {
             signal,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        Ok(linux.roles(at, process, thread)?)
+        linux.roles(at, process, thread)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
     /// new thread must not find says here what becomes of it.
@@ -195,18 +201,15 @@ impl<S: Sys> LinuxThread<S> {
         member.about.begin_again(at, memory, before, name)
     }
 }
-impl<S: Sys> Personality<S> for Linux<S>
+impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
-    fn admit(
+    fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
         what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let features = if wrong!(TheSetGetsLost) {
             Features::EVERYTHING
@@ -217,11 +220,12 @@ where
         // program either.
         let image = what.image.ok_or(StartError::BadProgram)?;
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
             features,
             family: process::OfProcess {
-                member: self.families.first(at)?,
+                member: member.clone(),
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
@@ -240,7 +244,30 @@ where
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
-        Ok(self.roles(at, process, thread)?)
+        Ok((self.roles(at, process, thread)?, member))
+    }
+    #[cfg(test)]
+    pub(crate) fn admit_with_member(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
+        self.admit_inner(at, what)
+    }
+}
+impl<S: Sys> Personality<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.admit_inner(at, what).map(|(roles, _)| roles)
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {

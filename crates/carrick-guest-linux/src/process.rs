@@ -12,14 +12,14 @@ use crate::{
     signal::{self, Cut, waits},
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, ForkFailed};
 use carrick_linux_abi::{
     Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
     ParentTid, Pid, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus,
     WaitidOptions, WaitsFor, Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
-use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
+use carrick_sync::{At, Killed, Law, Level, Locked, MayWaitForever, ObjectL, Top};
 use carrick_wire::wrong;
 
 pub(crate) struct OfProcess<S: Sys> {
@@ -329,28 +329,30 @@ where
 {
     regs.answer(().into());
     let member = &me.process.family.member;
-    let child = expects(cx, me, memory, at_its_end, &told)?;
     let Told {
         to_its_parent,
         to_itself,
         as_it_ends,
     } = told;
-    let its = OfThread::new(Tid::first_of(child.member().pid()), to_itself, as_it_ends);
-    let roles = me.copy(cx, child.member(), its);
-    let goes = memory::goes_to_a_child::<S>;
-    let change = |copy: &mut _| *copy = regs;
-    let ready = roles.and_then(|roles| {
-        Ok(match memory {
-            Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
-            Memory::Lent | Memory::Copied => cx.fork(roles, goes, change)?,
-        })
-    });
-    let ready = match ready {
-        Ok(ready) => ready,
+    let alerts_child = to_itself.is_some();
+    let waits_for_parent = to_its_parent.is_some();
+    let files = me.copy_files(cx)?;
+    let is_lent = memory == Memory::Lent && !wrong!(AVforkPromisesTwice);
+    let setup = ChildSetup {
+        memory,
+        at_its_end,
+        alerts: (alerts_child, waits_for_parent),
+        to_itself,
+        as_it_ends,
+    };
+    let made = if is_lent || wrong!(ForkCopiesAboutBeforeChange) {
+        make_child_outside(cx, me, files, &regs, setup)
+    } else {
+        make_child_copied(cx, me, files, &regs, setup)
+    };
+    let (ready, child) = match made {
+        Ok(both) => both,
         Err(why) => {
-            if !wrong!(FailedForkKeepsTheNumber) {
-                member.never_comes(&mut cx.at, child)
-            }
             if wrong!(RefusedForkEndsItsCaller) {
                 cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
             }
@@ -387,22 +389,144 @@ where
     }
     Ok(child)
 }
-/// All that the child needs of its family, and what the two have to do before its program begins.
-fn expects<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+/// What a child needs from its parent's `clone`/`fork` call.
+struct ChildSetup {
     memory: Memory,
     at_its_end: Option<Signal>,
-    told: &Told,
-) -> Result<Unborn<S>, Early> {
+    alerts: (bool, bool),
+    to_itself: Option<PlaceInTheChild<ChildTid>>,
+    as_it_ends: Option<UserVa>,
+}
+/// The child ready to commit, or the reason it failed.
+type MadeChild<'a, S> = Result<(carrick_kernel::ForkReady<'a, S>, Unborn<S>), Early>;
+/// Builds a child that shares its parent's memory (`vfork`), or copies `About` outside `Space::change` when planted.
+#[inline(never)]
+fn make_child_outside<'a, S: Sys>(
+    cx: &mut Cx<'a, S>,
+    me: &LinuxThread<S>,
+    files: crate::files::OfProcess<S>,
+    regs: &<S::A as Arch>::Regs,
+    setup: ChildSetup,
+) -> MadeChild<'a, S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let is_lent = setup.memory == Memory::Lent && !wrong!(AVforkPromisesTwice);
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end, memory);
-    let mut child = child.map_err(|why| no_child(cx, me, why))?;
-    if told.to_itself.is_some() {
+    let child = expects_at(
+        &mut cx.at,
+        member,
+        setup.memory,
+        setup.at_its_end,
+        setup.alerts,
+    )
+    .map_err(|why| no_child(cx, me, why))?;
+    let its = OfThread::new(
+        Tid::first_of(child.member().pid()),
+        setup.to_itself,
+        setup.as_it_ends,
+    );
+    let goes = memory::goes_to_a_child::<S>;
+    let change = |copy: &mut <S::A as Arch>::Regs| copy.clone_from(regs);
+    let ready = me
+        .copy_with(&mut cx.at, files, child.member(), its)
+        .map_err(Early::from)
+        .and_then(|roles| {
+            Ok(if is_lent {
+                cx.lend(roles, change)?
+            } else {
+                cx.fork(roles, goes, change)?
+            })
+        });
+    match ready {
+        Ok(ready) => Ok((ready, child)),
+        Err(why) => {
+            if !wrong!(FailedForkKeepsTheNumber) {
+                member.never_comes(&mut cx.at, child)
+            }
+            Err(why)
+        }
+    }
+}
+/// Copies the parent's memory and `OfTheMemory` in one hold of `Space::change`.
+#[inline(never)]
+fn make_child_copied<'a, S: Sys>(
+    cx: &mut Cx<'a, S>,
+    me: &LinuxThread<S>,
+    files: crate::files::OfProcess<S>,
+    regs: &<S::A as Arch>::Regs,
+    setup: ChildSetup,
+) -> MadeChild<'a, S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    enum ForkWhy {
+        Fork(NoFork),
+        Child(NoChild),
+    }
+    impl From<NoFork> for ForkWhy {
+        fn from(why: NoFork) -> Self {
+            ForkWhy::Fork(why)
+        }
+    }
+    impl From<NoChild> for ForkWhy {
+        fn from(why: NoChild) -> Self {
+            ForkWhy::Child(why)
+        }
+    }
+    impl From<NoMemory> for ForkWhy {
+        fn from(why: NoMemory) -> Self {
+            ForkWhy::Fork(why.into())
+        }
+    }
+    let member = &me.process.family.member;
+    let goes = memory::goes_to_a_child::<S>;
+    let change = |copy: &mut <S::A as Arch>::Regs| copy.clone_from(regs);
+    match cx.fork_with(goes, change, |at| {
+        let child = expects_at(at, member, setup.memory, setup.at_its_end, setup.alerts)?;
+        let its = OfThread::new(
+            Tid::first_of(child.member().pid()),
+            setup.to_itself,
+            setup.as_it_ends,
+        );
+        match me.copy_with(at, files, child.member(), its) {
+            Ok(roles) => Ok((roles, child)),
+            Err(why) => {
+                if !wrong!(FailedForkKeepsTheNumber) {
+                    member.never_comes(at, child)
+                }
+                Err(ForkWhy::from(why))
+            }
+        }
+    }) {
+        Ok(both) => Ok(both),
+        Err(ForkFailed { why, made }) => {
+            if let Some(child) = made
+                && !wrong!(FailedForkKeepsTheNumber)
+            {
+                member.never_comes(&mut cx.at, child)
+            }
+            Err(match why {
+                ForkWhy::Fork(why) => Early::from(why),
+                ForkWhy::Child(why) => no_child(cx, me, why),
+            })
+        }
+    }
+}
+/// All that the child needs of its family, and what the two have to do before its program begins.
+fn expects_at<S: Sys, H: MayWaitForever>(
+    at: &mut At<'_, H>,
+    member: &Member<S>,
+    memory: Memory,
+    at_its_end: Option<Signal>,
+    (alerts_child, waits_for_parent): (bool, bool),
+) -> Result<Unborn<S>, NoChild> {
+    let mut child = member.expects(at, at_its_end, memory)?;
+    if alerts_child {
         child.begins_with_an_alert()
     }
-    if told.to_its_parent.is_some() {
-        child.begins_behind_its_parent(&mut cx.at)
+    if waits_for_parent {
+        child.begins_behind_its_parent(at)
     }
     Ok(child)
 }

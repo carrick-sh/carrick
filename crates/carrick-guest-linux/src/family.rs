@@ -15,8 +15,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
-    Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
-    Top, Until,
+    Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, MayWaitForever,
+    ObjectL, State, Top, Until,
 };
 use carrick_wire::{InARow, check, must, stop};
 use core::{iter, mem, ptr};
@@ -55,9 +55,9 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
-    fn member(
+    fn member<H: MayWaitForever>(
         &'static self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         family: Ref<Family<S>>,
         pid: Pid,
         signals: signal::OfProcess<S>,
@@ -949,7 +949,7 @@ impl<S: Sys> Unborn<S> {
     }
     /// Its parent has something to do first, once the child is there. The child waits until its parent says
     /// [`may_begin`](Member::may_begin). So its parent has to, also if it has been killed by then.
-    pub(crate) fn begins_behind_its_parent(&mut self, at: &mut At<'_, Top>) {
+    pub(crate) fn begins_behind_its_parent<H: Level>(&mut self, at: &mut At<'_, H>) {
         self.begins_with_an_alert();
         self.member.begins.with(at, |begins, _| begins.0 = false)
     }
@@ -1373,9 +1373,9 @@ impl<S: Sys> Member<S> {
         drop(gone)
     }
     /// All that a child needs of its family. Nothing can run out after this. When it ends, it sends its parent `at_its_end`.
-    pub(crate) fn expects(
+    pub(crate) fn expects<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         at_its_end: Option<Signal>,
         memory: Memory,
     ) -> Result<Unborn<S>, NoChild> {
@@ -1403,10 +1403,10 @@ impl<S: Sys> Member<S> {
         }
     }
     /// The rest of its fork has failed.
-    pub(crate) fn never_comes(&self, at: &mut At<'_, Top>, child: Unborn<S>) {
+    pub(crate) fn never_comes<H: Level>(&self, at: &mut At<'_, H>, child: Unborn<S>) {
         self.never_came(at, child.member.pid)
     }
-    fn never_came(&self, at: &mut At<'_, Top>, pid: Pid) {
+    fn never_came<H: Level>(&self, at: &mut At<'_, H>, pid: Pid) {
         drop((self.family.known).with(at, |known, _| known.never_came(pid)))
     }
     /// The child is there from now on, and the whole family knows it before it runs. If this process has been killed, there never was
@@ -1783,7 +1783,7 @@ struct Place<S: Sys> {
     stands: [Vacant<Stand, Pid, S>; 2],
 }
 impl<S: Sys> Place<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new<H: MayWaitForever>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
         Ok(Place {
             number: Vacant::new(at)?,
             stands: [Vacant::new(at)?, Vacant::new(at)?],

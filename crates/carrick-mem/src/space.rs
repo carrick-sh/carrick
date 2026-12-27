@@ -2357,17 +2357,41 @@ impl<S: Sys> Space<S> {
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
     /// waits until the fork is over. So it never sees a write without those that came before.
     ///
-    /// `goes` hears of each mapping once.
+    /// `goes` says for each mapping whether the child has it too.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         goes: impl FnMut(&Part) -> Goes,
     ) -> Result<Ref<Space<S>>, NoFork> {
+        self.duplicate_with(at, me, goes, |_| Ok::<(), NoFork>(()))
+            .map(|(space, ())| space)
+    }
+    /// As [`duplicate`](Space::duplicate), and also runs `beside` inside the same hold of
+    /// [`Space::change`](Space::change) once the memory has been copied, so personality state
+    /// tied to the memory sees the exact same moment as the copied mappings and pages.
+    pub fn duplicate_with<T, E: From<NoFork>>(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        goes: impl FnMut(&Part) -> Goes,
+        beside: impl FnOnce(&mut At<'_, ChangeL>) -> Result<T, E>,
+    ) -> Result<(Ref<Space<S>>, T), E> {
         if wrong!(ForksGoTogether) {
-            return self.copy(&mut at.lend(), me, None, goes);
+            let space = self.copy(&mut at.lend(), me, None, goes)?;
+            let extra = beside(&mut at.lend())?;
+            return Ok((space, extra));
         }
-        self.change(at, me, |ours, at| self.copy(at, me, *ours.notes, goes))
+        match self.change(at, me, |ours, at| {
+            Ok::<_, Killed>((|| {
+                let space = self.copy(at, me, *ours.notes, goes)?;
+                let extra = beside(at)?;
+                Ok((space, extra))
+            })())
+        }) {
+            Ok(done) => done,
+            Err(why) => Err(NoFork::Killed(why).into()),
+        }
     }
     fn copy(
         &self,
