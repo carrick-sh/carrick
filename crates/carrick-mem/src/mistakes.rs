@@ -1127,7 +1127,11 @@ carrick_wire::mistakes! {
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
-            says "the other process still waits for the lock"];
+            says "the other process still waits for the lock",
+        "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
+            says "killed owner did not finish behind computing programs",
+        "carrick-ladder robust::a_killed_owner_ends_with_many_siblings"
+            says "the fork had to finish through all three stops while the killed owner waited"];
     /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
     APageWaitKeepsSupplies => [
         "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"

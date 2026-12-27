@@ -100,6 +100,13 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often the host couldn't read a page of an image that the machine would have used soon. It should be 0. If it isn't, somebody has cut
+    /// a file short while a machine uses it, or a disk or some memory of the host is broken.
+    ///
+    /// The machine goes on. It ends only if a program uses such a page, and says so then.
+    pub fn image_misses(&self) -> u64 {
+        self.0.link.image_misses()
+    }
     /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
     #[doc(hidden)]
     pub fn count_so_far(&self, what: Count) -> u64 {

@@ -9,8 +9,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Transfer, UserRange,
-    Whose,
+    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Staying, Sys, TouchError, Transfer,
+    UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -505,7 +505,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_sole(sole),
+            sole.staying(),
             at,
             op,
         )
@@ -525,7 +525,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_sole(sole),
+            sole.staying(),
             range,
             to,
         )
@@ -729,7 +729,7 @@ pub struct Exiting<'a, S: Sys> {
     thread: &'a Ref<Thread<S>>,
     process: &'a Ref<Process<S>>,
 }
-impl<S: Sys> Exiting<'_, S> {
+impl<'a, S: Sys> Exiting<'a, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
@@ -751,29 +751,34 @@ impl<S: Sys> Exiting<'_, S> {
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        user_u32_in(
-            &mut self.at,
-            &self.me,
-            &self.space,
-            &self.thread.note,
-            Staying::from_exiting(),
-            at,
-            op,
-        )
+        let (to, me, space, note, staying) = self.staying_parts();
+        user_u32_in(to, me, space, note, staying, at, op)
     }
     /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
     ///
     /// A program that was refused memory reads its list without asking for more: tries the CPU's
     /// own copy first, and if that fails while [`Note`] is set, returns [`AccessError::NoMemory`].
     pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
-        read_user_in(
+        let (at, me, space, note, staying) = self.staying_parts();
+        read_user_in(at, me, space, note, staying, range, to)
+    }
+    fn staying_parts<'b>(
+        &'b mut self,
+    ) -> (
+        &'b mut At<'a, Top>,
+        &'b Current<'a, S>,
+        &'b Space<S>,
+        &'b Note<S>,
+        Staying<'b>,
+    ) {
+        // SAFETY: `Exiting` exists only for a thread that is leaving its space.
+        let staying = unsafe { Staying::new() };
+        (
             &mut self.at,
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_exiting(),
-            range,
-            to,
+            staying,
         )
     }
     pub fn space(&self) -> SpaceNr {
@@ -793,19 +798,6 @@ impl<S: Sys> Exiting<'_, S> {
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
-    }
-}
-
-/// Proof that this thread is leaving its current address space (via [`Exiting`] or [`Sole`]) and
-/// may stay in a wait on `Space::change` even if killed. Cannot be constructed by normal calls.
-#[derive(Clone, Copy)]
-struct Staying(());
-impl Staying {
-    fn from_exiting() -> Self {
-        Staying(())
-    }
-    fn from_sole(_sole: &Sole) -> Self {
-        Staying(())
     }
 }
 
@@ -834,7 +826,7 @@ fn user_u32_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
-    _staying: Staying,
+    staying: Staying<'_>,
     addr: UserVa,
     op: UserOp,
 ) -> Result<u32, AccessError> {
@@ -848,7 +840,7 @@ fn user_u32_in<S: Sys>(
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
             || {
-                let done = space.resolve_staying(at, me, addr, access);
+                let done = space.resolve_staying(at, me, staying, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
@@ -867,7 +859,7 @@ fn read_user_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
-    _staying: Staying,
+    staying: Staying<'_>,
     range: UserRange,
     to: &Racy<'_>,
 ) -> Result<(), AccessError> {
@@ -891,6 +883,6 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get_staying(at, me, to),
+        || Transfer::new(space, range).get_staying(at, me, staying, to),
     )
 }
