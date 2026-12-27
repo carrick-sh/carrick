@@ -599,7 +599,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Both files get their numbers in one step.
 
 - **A thread makes another one while a third is in the middle of an `execve`.**
-  Here the call does what it always does: there is a new thread, or the caller has to go before it hears an answer. Linux may answer EAGAIN for a moment (seen on 6.12, x86-64, while an `execve` ran, and in none of 60,000 calls without one). If that `execve` then fails, the caller is still there and has the error.
+  Here the call does what it always does: there is a new thread, or the caller has to go before it hears an answer. Linux may answer EAGAIN for a moment (seen on 6.12 and 7.0, x86-64, and never without an `execve`). If that `execve` then fails, the caller is still there and has the error.
   *Why:* EAGAIN says that there are too many threads, and there aren't. `execve_crowd` takes either answer.
 
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).

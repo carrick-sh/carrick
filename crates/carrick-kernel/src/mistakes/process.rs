@@ -239,8 +239,5 @@ carrick_wire::mistakes! {
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (robust)",
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
-        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't",
-        // The machine is full long before it has done half. A call says so, or the process ends at a page without a word.
-        "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec"
-            says "what it said after 100 times beside a crowd, on 1 CPUs"];
+        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
 }
