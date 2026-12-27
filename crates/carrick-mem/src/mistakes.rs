@@ -91,6 +91,18 @@ carrick_wire::mistakes! {
     ABusyListMakesAWriter => [
         "carrick-ladder a_busy_list_makes_no_extra_writers"
             says "exclusive holds in fault path"];
+    /// A new code page claimed on the shared path isn't published for instruction fetch before its entry is written.
+    ASharedCodePageRunsOldCode => [
+        "carrick-ladder a_warm_new_page_runs_no_old_code"
+            says "it runs what was in the frame before"];
+    /// `repair_shared` skips `!b.list.is_shared()`, claiming a page into a list shared with another space.
+    ASharedTouchUsesASharedList => [
+        "carrick-ladder a_shared_touch_never_claims_in_a_shared_list"
+            says "shared touch claimed into a shared list"];
+    /// `repair_shared` skips `mapping.is_touched`, leaving a newly touched mapping marked untouched.
+    ASharedTouchSkipsFirstTouch => [
+        "carrick-ladder a_shared_touch_never_skips_first_touch"
+            says "a first touch on a warm block must mark the mapping touched"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];
