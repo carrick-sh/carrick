@@ -360,6 +360,25 @@ fn each_timed_program_runs() {
         assert_eq!(with_threads, ["contended", "contended-long", "trees"])
     })
 }
+/// What we expect of `trees` is what real Linux has said: with four threads, 8 levels and 20 trees.
+#[test]
+fn trees_writes_what_its_record_says() {
+    let its = |early: &'static Early| {
+        let mut cases = early.cases(host());
+        Some((early.image, cases.find(|case| case.name == "trees")?))
+    };
+    let (image, case) = SLICES.iter().find_map(its).expect("it's a case");
+    assert_eq!(case.args, ["4 8 20"]);
+    let now = Linux::taken(host(), image).expect("the runner's files are committed");
+    let record = early_record_of(case, host(), &now).expect("its record");
+    let few = programs::InTheWay::InTheAllocator {
+        count: 4,
+        levels: 8,
+    };
+    let says = record.stdout.expect("a short one is in its record");
+    let want = few.says(programs::Rounds(20));
+    assert_eq!(want, says, "not what trees asks for");
+}
 /// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
 /// slice 4, and real Linux runs them in `tests/native.rs`.
 #[test]
