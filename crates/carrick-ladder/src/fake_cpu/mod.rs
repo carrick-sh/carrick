@@ -987,4 +987,7 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
+    fn after_copy() {
+        machine().stop_if_held(Host::AFTER_COPY, 1)
+    }
 }

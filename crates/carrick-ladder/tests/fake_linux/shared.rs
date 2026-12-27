@@ -678,13 +678,14 @@ fn signals_beside_a_fork() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(where_all_are(&host), vec![SECOND, SENDS], "ready to fork");
 
-        // Hold NEW_STACK so the fork stops right after copying the memory.
-        host.hold(Host::NEW_STACK);
+        // Hold AFTER_COPY so the fork stops between copying the memory and the closure of
+        // Space::change.
+        host.hold(Host::AFTER_COPY);
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             where_all_are(&host),
-            vec![SENDS, Host::NEW_STACK],
+            vec![SENDS, Host::AFTER_COPY],
             "stopped in fork"
         );
 
@@ -693,10 +694,10 @@ fn signals_beside_a_fork() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             where_all_are(&host),
-            vec![Host::NEW_STACK],
+            vec![Host::AFTER_COPY],
             "signal queued while in fork"
         );
-        host.let_go(Host::NEW_STACK);
+        host.let_go(Host::AFTER_COPY);
         slow.serve(&mut host, |_, _| ());
 
         // Healthy fork commits the child (stops at CHILD) and delivers SIGUSR1 on the way out
@@ -779,11 +780,11 @@ fn action_beside_a_fork() {
             "both threads ready"
         );
 
-        host.hold(Host::NEW_STACK);
+        host.hold(Host::AFTER_COPY);
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         assert!(
-            where_all_are(&host).contains(&Host::NEW_STACK),
+            where_all_are(&host).contains(&Host::AFTER_COPY),
             "in its fork"
         );
 
@@ -795,7 +796,7 @@ fn action_beside_a_fork() {
             where_all_are(&host)
         );
 
-        host.let_go(Host::NEW_STACK);
+        host.let_go(Host::AFTER_COPY);
         slow.serve(&mut host, |_, _| ());
         assert!(
             !where_all_are(&host).contains(&TORN),

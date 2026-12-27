@@ -1293,7 +1293,7 @@ impl<S: Sys> OfProcess<S> {
         Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn has_any(&self, at: &mut At<'_, Top>, caller: Tid) -> bool {
+    pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Tid) -> bool {
         self.all.with(at, |all, _| {
             let for_process = all.for_process;
             let one = all.one(caller);
@@ -1301,7 +1301,7 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn copy_actions_to(&self, at: &mut At<'_, Top>, child: &Self) {
+    pub(crate) fn copy_actions_to(&self, at: &mut At<'_, impl Level>, child: &Self) {
         for signal in Signal::all() {
             let act = self.all.with(at, |all, _| *all.actions.of(signal));
             child.all.with(at, |all, _| *all.actions.of(signal) = act);

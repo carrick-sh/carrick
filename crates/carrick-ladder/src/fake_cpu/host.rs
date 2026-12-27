@@ -100,8 +100,11 @@ impl Host {
     pub(super) const RINGS: u64 = Host::WOKEN + MAX_CPUS as u64;
     /// The same for a CPU that is about to activate a space, and this for each CPU.
     pub(super) const ACTIVATES: u64 = Host::RINGS + MAX_CPUS as u64;
+    /// Where a CPU is that has just finished copying an address space, before `duplicate_with`'s
+    /// closure runs.
+    pub const AFTER_COPY: u64 = Host::ACTIVATES + MAX_CPUS as u64;
     /// From here on the places are a test's own, for [`stops_at`].
-    pub const A_TESTS_OWN: u64 = Host::ACTIVATES + MAX_CPUS as u64;
+    pub const A_TESTS_OWN: u64 = Host::AFTER_COPY + 1;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
     pub fn hold_activates(&mut self, cpu: CpuId) {
         self.hold(Host::ACTIVATES + u64::from(cpu.0))

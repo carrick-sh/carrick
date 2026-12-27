@@ -2429,11 +2429,13 @@ impl<S: Sys> Space<S> {
     ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
             let space = self.copy(&mut at.lend(), me, None, goes)?;
+            S::after_copy();
             beside(&mut at.lend());
             return Ok(space);
         }
         self.change(at, me, |ours, at| {
             let space = self.copy(at, me, *ours.notes, goes)?;
+            S::after_copy();
             beside(&mut at.lend());
             Ok(space)
         })

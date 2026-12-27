@@ -340,18 +340,24 @@ where
     let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
+        #[cfg(carrick_planted)]
+        let mut signal_came = false;
         let ready = match memory {
             Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
             Memory::Lent | Memory::Copied => cx.fork_with(roles, goes, change, |at| {
                 if !wrong!(ForkCopiesAboutBeforeChange) {
                     me.about().copy_memory_to(at, &child.member().about);
                 }
+                #[cfg(carrick_planted)]
+                {
+                    signal_came = after_memory_mistakes(at, me, &child);
+                }
             })?,
         };
         #[cfg(carrick_planted)]
-        if let Err(why) = after_memory_mistakes(cx, me, &child) {
+        if signal_came {
             drop(ready);
-            return Err(why);
+            return Err(signal::comes_first(cx, me));
         }
         Ok(ready)
     });
@@ -400,28 +406,19 @@ where
 #[cfg(carrick_planted)]
 #[inline(never)]
 fn after_memory_mistakes<S: Sys>(
-    cx: &mut Cx<'_, S>,
+    at: &mut carrick_sync::At<'_, carrick_sync::Drain>,
     me: &LinuxThread<S>,
     child: &Unborn<S>,
-) -> Result<(), Early> {
-    if wrong!(ForkChecksSignalsAfterMemory)
-        && me
-            .process
-            .family
-            .member
-            .signals
-            .has_any(&mut cx.at, me.family.tid)
-    {
-        return Err(signal::comes_first(cx, me));
-    }
+) -> bool {
     if wrong!(ForkCopiesActionsAfterMemory) {
         me.process
             .family
             .member
             .signals
-            .copy_actions_to(&mut cx.at, &child.member().signals);
+            .copy_actions_to(at, &child.member().signals);
     }
-    Ok(())
+    wrong!(ForkChecksSignalsAfterMemory)
+        && me.process.family.member.signals.has_any(at, me.family.tid)
 }
 /// All that the child needs of its family, and what the two have to do before its program begins.
 fn expects<S: Sys>(
