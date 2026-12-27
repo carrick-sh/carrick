@@ -53,6 +53,58 @@ impl WallWaiters {
         }
         want.is_older_than(self.latest) && self.walking.is_none_or(|left| left > 0)
     }
+    /// `true` if `version` is already older than this gate's `latest` setting, meaning a late
+    /// waiter must re-read the setting instead of inserting into the sorted queue.
+    pub fn is_older_than_latest(&self, version: WallVersion) -> bool {
+        version.is_older_than(self.latest)
+    }
+    /// Enrols `owner` in `gate` only if `version` is not older than `gate`'s current `latest`.
+    /// Returns `false` if the clock setting has already advanced past `version` so the caller
+    /// re-reads the setting instead of inserting an old version into the sorted queue.
+    #[must_use]
+    pub(crate) fn enrol_if_current<
+        O: carrick_sync::Observer<WallWaiters>,
+        P: carrick_sync::Platform,
+        H: carrick_sync::Level,
+    >(
+        gate: &Gate<WallWaiters, ObjectL, P>,
+        at: &mut At<'_, H>,
+        owner: &O::Ref,
+        node: fn(&O) -> &carrick_sync::Node<WallWaiters, ObjectL, P>,
+        version: WallVersion,
+    ) -> bool {
+        gate.enrol_if(at, owner, node, version, |w, want| {
+            !w.is_older_than_latest(*want)
+        })
+    }
+    /// Loops calling `read()` until `read()` returns `Err(done)` or `gate` accepts
+    /// [`Self::enrol_if_current`] (re-reading whenever the clock setting has already advanced).
+    /// Shared by `futex.rs` and the loom model so the refusal-retry rule lives in one place.
+    pub(crate) fn arm_wait<O, P, H, T>(
+        gate: &Gate<WallWaiters, ObjectL, P>,
+        at: &mut At<'_, H>,
+        owner: &O::Ref,
+        node: fn(&O) -> &carrick_sync::Node<WallWaiters, ObjectL, P>,
+        mut read: impl FnMut() -> Result<(WallVersion, T), T>,
+    ) -> T
+    where
+        O: carrick_sync::Observer<WallWaiters>,
+        P: carrick_sync::Platform,
+        H: carrick_sync::Level,
+    {
+        loop {
+            match read() {
+                Err(done) => return done,
+                Ok((version, out)) => {
+                    if Self::enrol_if_current(gate, at, owner, node, version)
+                        || wrong!(WallRefusalIgnored)
+                    {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
     /// Wakes all waiters whose [`WallVersion`] is older than `read_latest()` in chunks of
     /// [`Self::CHUNK`] per lock hold, calling `pause` between holds.
     pub(crate) fn wake_older<P: carrick_sync::Platform>(
@@ -252,15 +304,45 @@ impl<S: Sys> Kernel<S> {
     pub fn wall_waiters(&self) -> &Gate<WallWaiters, ObjectL, S> {
         &self.wall_waiters
     }
-    /// Enrols `thread` in [`Self::wall_waiters`] for `version`.
+    /// Enrols `thread` in [`Self::wall_waiters`] for `version` if `version` is not already older
+    /// than the gate's `latest`. Returns `false` if the caller must re-read the wall clock setting.
+    #[must_use]
     pub fn enrol_wall_wait<H: carrick_sync::Level>(
         &self,
         at: &mut At<'_, H>,
         thread: &carrick_mem::Ref<crate::Thread<S>>,
         version: WallVersion,
-    ) {
-        self.wall_waiters
-            .enrol(at, thread, |t: &crate::Thread<S>| &t.wall_node, version);
+    ) -> bool {
+        WallWaiters::enrol_if_current(
+            &self.wall_waiters,
+            at,
+            thread,
+            |t: &crate::Thread<S>| &t.wall_node,
+            version,
+        )
+    }
+    /// Computes the wall-clock deadline for `wall` and enrols `thread` in [`Self::wall_waiters`]
+    /// with the matching version, re-reading if the setting advanced before the lock was taken.
+    pub fn arm_wall_wait<H: carrick_sync::Level>(
+        &self,
+        at: &mut At<'_, H>,
+        thread: &carrick_mem::Ref<crate::Thread<S>>,
+        wall: WallTime,
+    ) -> WallDeadline {
+        WallWaiters::arm_wait(
+            &self.wall_waiters,
+            at,
+            thread,
+            |t: &crate::Thread<S>| &t.wall_node,
+            || {
+                let (deadline, version) = self.wall_deadline(wall);
+                if matches!(deadline, WallDeadline::Reached) {
+                    Err(deadline)
+                } else {
+                    Ok((version, deadline))
+                }
+            },
+        )
     }
     /// Withdraws `thread` from [`Self::wall_waiters`] and clears any pending [`crate::WALL_CLOCK_ALERT`].
     pub fn withdraw_wall_wait<H: carrick_sync::Level>(
@@ -411,6 +493,13 @@ mod tests {
         let idle_looks = gate.with(&mut at, |w, _| w.take_looks());
         let mut pauses = 0usize;
         let mut max_looks = 0usize;
+        let mut checked_late = false;
+        let late_node = Ref(Arc::new(Counted {
+            id: 1000,
+            woken: woken.clone(),
+            just_woken: just_woken.clone(),
+            node: Node::new(),
+        }));
         WallWaiters::wake_older(
             &gate,
             &mut at,
@@ -422,12 +511,32 @@ mod tests {
                 let batch: Vec<usize> = core::mem::take(&mut *just_woken.lock().expect("lock"));
                 for id in batch {
                     let c = &nodes[id];
-                    gate.enrol(at, c, |it: &Counted| &it.node, WallVersion(1));
+                    let ok = WallWaiters::enrol_if_current(
+                        &gate,
+                        at,
+                        c,
+                        |it: &Counted| &it.node,
+                        WallVersion(1),
+                    );
+                    assert!(ok, "re-enrolling with the new version must succeed");
+                }
+                if !checked_late && woken.load(Relaxed) >= 960 {
+                    checked_late = true;
+                    let stale_ok = WallWaiters::enrol_if_current(
+                        &gate,
+                        at,
+                        &late_node,
+                        |it: &Counted| &it.node,
+                        WallVersion(0),
+                    );
+                    assert!(!stale_ok, "late stale waiter must be rejected");
+                    assert_eq!(gate.withdraw(at, &late_node.node), None);
                 }
                 let _ = gate.with(at, |w, _| w.take_looks());
                 pauses += 1;
             },
         );
+        assert!(checked_late, "test must exercise a late stale waiter");
         let last_looks = gate.with(&mut at, |w, _| w.take_looks());
         max_looks = max_looks.max(last_looks);
         drain();

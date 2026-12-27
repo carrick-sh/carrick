@@ -259,13 +259,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo run --locked -p carrick-ladder --bin soft-arm64 -- ${{ matrix.part }}
+
+  # Whoever computes loses its CPU here as soon as somebody else wants it. A test that counts on its CPU is red here often, and elsewhere
+  # once in hundreds of runs (#5254).
+  slices:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: scripts/short-slices.sh
 
   # All other tests boot a kernel that checks itself, and stops where the one that ships goes on. This runs them with the
   # kernel that ships (#5110).
@@ -303,7 +317,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, records, soft-arm64]
+    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, records, soft-arm64, slices]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

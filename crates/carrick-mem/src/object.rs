@@ -6,7 +6,7 @@ use crate::{
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, PagesL};
 use carrick_wire::{Record, check, image::FileBytes, must, wrong};
 use core::ptr::{self, NonNull};
 
@@ -74,7 +74,7 @@ impl<S: Sys> Pooled for MemObject<S> {
 }
 impl<S: Sys> MemObject<S> {
     /// A file of an image.
-    pub fn of_file<H: MayWaitForever>(
+    pub fn of_file<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         image: ImageBytes,
         file: FileBytes,
@@ -82,7 +82,7 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
-    pub fn zeros<H: MayWaitForever>(
+    pub fn zeros<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
@@ -92,7 +92,7 @@ impl<S: Sys> MemObject<S> {
     /// A page of the kernel's own file.
     ///
     /// Bare: `REST` is a part of the page's type.
-    pub fn of_the_kernel<H: MayWaitForever, T: Record, const REST: usize>(
+    pub fn of_the_kernel<H: carrick_sync::MayAllocate, T: Record, const REST: usize>(
         at: &mut At<'_, H>,
         page: &'static KernelPage<T, REST>,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
@@ -100,7 +100,7 @@ impl<S: Sys> MemObject<S> {
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
     }
-    fn new<H: MayWaitForever>(
+    fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         back: Back<S>,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
