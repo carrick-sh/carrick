@@ -17,7 +17,7 @@ use core::{
     mem::{self, ManuallyDrop},
     sync::atomic::{
         AtomicU64,
-        Ordering::{Relaxed, Release},
+        Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -189,7 +189,14 @@ impl<S: Sys> Tables<S> {
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
         let table = self.last_table(va, None)?;
-        let entry = entry_in::<S>(table, va, Above::PAGES).load(Relaxed);
+        let order = if wrong!(ALookLoadsEntryRelaxed) {
+            Relaxed
+        } else {
+            // Pairs with the `Release` store in `Tables::fill_one_shared` (and `Tables::fill`), so a CPU that
+            // sees a new entry under `LayoutLock::read` also sees the slot claim and zeroed frame written before it.
+            Acquire
+        };
+        let entry = entry_in::<S>(table, va, Above::PAGES).load(order);
         Ok(match Pte::<S>::decode(entry) {
             Entry::Page(_, rights) => Some(rights),
             Entry::Absent | Entry::Table(_) => None,
@@ -257,7 +264,6 @@ impl<S: Sys> Tables<S> {
             "PAGE: an entry goes from one page to another",
         );
         entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
-        let mut published = false;
         if ![
             wrong!(ASharedTouchForgetsPublish),
             wrong!(EntriesNotPublished),
@@ -265,10 +271,6 @@ impl<S: Sys> Tables<S> {
         .contains(&true)
         {
             S::A::publish_entries();
-            published = true;
-        }
-        if cfg!(debug_assertions) {
-            check(published, "PAGE: new entries weren't published")
         }
     }
     /// Whoever has the list lets go of it, and then somebody may use what was filled. A test build looks.

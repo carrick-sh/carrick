@@ -79,6 +79,9 @@ pub trait Sys: Platform {
     /// Called on the shared-list touch path between claiming an empty slot and writing its page-table entry,
     /// so a model can explore interleavings at that boundary.
     fn between_claim_and_entry() {}
+    /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
+    /// so tests can assert a bound on exclusive fault holds.
+    fn exclusive_touch() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

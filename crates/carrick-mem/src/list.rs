@@ -55,7 +55,8 @@ impl<S: Sys> List<S> {
         }
     }
     pub(crate) fn slots(&self) -> &[PageSlot<S>; SLOTS] {
-        // SAFETY: the frame has been a list since `new`. Whoever writes there has it alone, and holds it by `&mut`.
+        // SAFETY: the frame has been a list since `new`. Each slot is an `AtomicU64`; under `LayoutLock::read`
+        // an empty slot in an unshared list may be claimed via `PageSlot::claim`, and all other writes hold `LayoutLock::write`.
         unsafe { S::A::window(self.count.frame()).cast().as_ref() }
     }
     /// Is no page in it?

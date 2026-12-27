@@ -1260,3 +1260,47 @@ fn two_spaces_touch_an_image_page_together() {
         })
     })
 }
+/// No mistake: measures spinlock holds for an image's pages (first read in a cold block, read in a warm block,
+/// and private write that copies the image page).
+#[test]
+fn an_images_page_takes_no_extra_holds() {
+    alone("objects::an_images_page_takes_no_extra_holds", || {
+        on(1, 64 << 20, 1, |cx| {
+            let files = Files::new(&[('a', text('a', PAGE * 4))]);
+            let space = Active::own(cx);
+            let at = VaRange {
+                start: va(1 << 21),
+                pages: Pages(4),
+            };
+            files.map(cx, &space, ('a', 0), at, WRITE);
+            let (_, cold_read) = OneEach::holds_of(|| {
+                space
+                    .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Read)
+                    .expect("cold read")
+            });
+            let (_, warm_read) = OneEach::holds_of(|| {
+                space
+                    .resolve(
+                        &mut cx.at,
+                        &cx.me,
+                        va((1 << 21) + PAGE as u64),
+                        Access::Read,
+                    )
+                    .expect("warm read")
+            });
+            let (_, copy_write) = OneEach::holds_of(|| {
+                space
+                    .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
+                    .expect("copy write")
+            });
+            assert_eq!(
+                (cold_read, warm_read, copy_write),
+                (12, 3, 5),
+                "image page holds (cold_read, warm_read, copy_write)"
+            );
+            drop((space, files));
+            cx.drain();
+            cx.round_done()
+        })
+    })
+}
