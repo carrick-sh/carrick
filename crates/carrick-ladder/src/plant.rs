@@ -61,10 +61,14 @@ pub struct Ran {
 }
 
 impl Ran {
-    /// What it means under Miri, which ends the whole process where it finds undefined behaviour.
+    /// What it means under Miri, which ends the whole process where it finds undefined behaviour
+    /// or where a fake CPU stops on a panic (calling `process::exit(101)` before libtest prints a verdict).
     #[must_use]
     pub fn under_miri(mut self) -> Ran {
-        if self.how == How::NoVerdict && self.said.contains("error: Undefined Behavior: ") {
+        if self.how == How::NoVerdict
+            && (self.said.contains("error: Undefined Behavior: ")
+                || self.said.contains("panicked at "))
+        {
             self.how = How::Failed
         }
         self

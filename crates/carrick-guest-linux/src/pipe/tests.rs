@@ -1230,7 +1230,10 @@ fn the_last_writer_ends_in_a_child() {
                     let fd = parent.open(program.at, file, numbers, CloseOnExec(false));
                     fd.unwrap()
                 });
-                let mut copying = Copying::new(&parent, program.at).unwrap();
+                let mut copying =
+                    Copying::new_with_until(&parent, program.at, program.me, Until::default())
+                        .unwrap()
+                        .unwrap();
                 let child = copying.goes_on(program.at).unwrap().expect("a small table");
                 *childs.lock().unwrap() = Some((child, writing));
                 parent.close(program.at, writing).unwrap();

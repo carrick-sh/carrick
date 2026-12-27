@@ -427,7 +427,7 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     fn before_claim() {
         home::<Self>()
             .shared_touch_point
-            .fetch_add(1, loom::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, loom::sync::atomic::Ordering::Relaxed);
         if let Some(f) = ON_BEFORE_CLAIM.with(Cell::get) {
             f()
         }
@@ -435,7 +435,7 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     fn between_claim_and_entry() {
         home::<Self>()
             .shared_touch_point
-            .fetch_add(1, loom::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, loom::sync::atomic::Ordering::Relaxed);
         if let Some(f) = ON_CLAIM.with(Cell::get) {
             f()
         }

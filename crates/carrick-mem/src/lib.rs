@@ -87,6 +87,9 @@ pub trait Sys: Platform {
     fn record_flush(_ticks: u64) {}
     /// Records the outcome of a shared-list touch attempt.
     fn record_shared_touch(_outcome: carrick_wire::SharedOutcome) {}
+    /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
+    /// so tests can assert a bound on exclusive fault holds.
+    fn exclusive_touch() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
