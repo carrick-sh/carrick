@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, ThisCpu,
-    Thread, ThreadId,
+    Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
+    ThisCpu, Thread, ThreadId,
     container::Places,
     drain::{catch_up, drain_here, drain_quietly},
 };
@@ -12,6 +12,8 @@ use carrick_sync::{
 };
 use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
 
+#[cfg(carrick_planted)]
+use carrick_sync::Prompt;
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
 use core::{convert::Infallible, marker::PhantomData, mem::ManuallyDrop};
@@ -243,8 +245,8 @@ impl<S: Sys> Process<S> {
     pub(crate) fn role(&self) -> &dyn ProcessRole<S> {
         &*self.role
     }
-    /// For the idle check: a thread that doesn't know that its process ends, and will never hear of it.
-    pub(crate) fn not_told(&self, at: &mut At<'_, Drain>) -> Option<ThreadId> {
+    /// For the idle check: a thread that has to go, doesn't know, and will never hear of it. The finding says why it has to.
+    pub(crate) fn not_told(&self, at: &mut At<'_, Drain>) -> Option<(ThreadId, Finding)> {
         self.members.with(at, |members, _| members.forgotten())
     }
     /// For the idle check: it belongs to this process, which has all that it needs to run.
@@ -434,7 +436,13 @@ impl<S: Sys> Cx<'_, S> {
         let lent = &self.thread().lent;
         match lent.wait(&mut self.at, &self.me, (), Until::default()) {
             Ok(()) => Ok(()),
-            Err(Ended::Killed(why)) => Err(why),
+            Err(Ended::Killed(why)) => {
+                #[cfg(carrick_planted)]
+                if wrong!(ADeadLenderKeepsTheChild) {
+                    lent.wait_prompt(&mut self.at, &self.me, ())
+                }
+                Err(why)
+            }
             Err(Ended::Attention(_) | Ended::TimedOut) => stop(NOT_NAMED),
         }
     }
@@ -711,7 +719,8 @@ impl<S: Sys> Members<S> {
     }
     /// `me` is to be the only one. If the process is ending, or another one was first with this, that stays, and `me` has to go too.
     fn narrow(&mut self, at: &mut At<'_, MembersL>, me: ThreadId) {
-        if self.phase == Phase::Open || wrong!(NarrowForgetsAKill) {
+        let is_second = matches!(self.phase, Phase::Narrowing(_)) && wrong!(BothBecomeAlone);
+        if self.phase == Phase::Open || is_second || wrong!(NarrowForgetsAKill) {
             self.phase = Phase::Narrowing(me);
             if !wrong!(NarrowTellsNobody) {
                 self.tells_more(at);
@@ -728,27 +737,44 @@ impl<S: Sys> Members<S> {
             }
         }
     }
+    /// Under a mistake.
+    #[cfg(carrick_planted)]
+    fn all_have_it_back(&self, at: &mut At<'_, MembersL>) {
+        let mut last = ThreadId::NONE;
+        while let Some((&id, thread)) = self.all.starting_at(&last.next()) {
+            thread.lent.with(at, |lent, _| lent.0 = false);
+            last = id
+        }
+    }
     fn close(&mut self) {
         self.phase = Phase::Closed(self.ending())
     }
     /// For the idle check: one that has to go, and doesn't know. That may be if somebody else does, and tells it as it leaves.
-    fn forgotten(&self) -> Option<ThreadId> {
-        if !matches!(self.phase, Phase::Ending(_)) {
-            return None;
-        }
+    fn forgotten(&self) -> Option<(ThreadId, Finding)> {
+        let (alone, why) = match self.phase {
+            Phase::Ending(_) => (None, "a process ends, and its thread hasn't heard of it"),
+            Phase::Narrowing(one) => (
+                Some(one),
+                "a thread wants to be alone, and another hasn't heard of it",
+            ),
+            Phase::Open | Phase::Closed(_) => return None,
+        };
         let mut last = ThreadId::NONE;
         let (mut unaware, mut somebody_knows) = (None, false);
         while let Some((&id, thread)) = self.all.starting_at(&last.next()) {
-            if thread.word().alive().is_err() {
+            if alone == Some(id) {
+                // It stays, so nobody tells it, and it tells nobody.
+            } else if thread.word().alive().is_err() {
                 somebody_knows = true
             } else if id <= self.told {
-                return Some(id);
+                return Some((id, Finding(why)));
             } else {
                 unaware = unaware.or(Some(id))
             }
             last = id
         }
-        unaware.filter(|_| !somebody_knows)
+        let forgotten = unaware.filter(|_| !somebody_knows);
+        forgotten.map(|id| (id, Finding(why)))
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -902,6 +928,13 @@ impl<S: Sys> Thread<S> {
 impl<S: Sys> Loan<S> {
     /// The lender goes on. If it has been killed meanwhile, nobody hears of it.
     pub fn release<H: Level>(self, at: &mut At<'_, H>) {
+        #[cfg(carrick_planted)]
+        if wrong!(ALoanWakesTheProcess)
+            && let Some(program) = &self.lender.program
+        {
+            let its = &program.process.members;
+            its.with(at, |members, at| members.all_have_it_back(at))
+        }
         self.lender.lent.with(at, |lent, _| lent.0 = false)
     }
 }
@@ -916,6 +949,9 @@ impl State for Lent {
     }
     fn take(&mut self, _: &()) {}
 }
+/// No real wait here is prompt, because it is for a program. Only the mistake `ADeadLenderKeepsTheChild` waits so.
+#[cfg(carrick_planted)]
+impl Prompt for Lent {}
 
 /// The last thread out, after the process has let go of its space.
 pub struct LastOut<'a, S: Sys> {
