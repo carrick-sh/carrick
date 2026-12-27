@@ -16,8 +16,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
-    wrong,
+    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
+    stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -396,6 +396,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
+            trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Nudge as u64);
             A::wake(cpu)
         }
     }
@@ -1750,7 +1751,7 @@ impl<A: Arch> Desk<A> {
         match action {
             PutAction::Wake(cpu) if !wrong!(QueueDoesntWake) => {
                 count::<Real<A>>(Count::Wake);
-                trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
+                trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Queued as u64);
                 A::wake(cpu);
                 if wrong!(EachWakeTwice) {
                     count::<Real<A>>(Count::Wake);

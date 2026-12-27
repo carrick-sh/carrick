@@ -215,7 +215,7 @@ carrick_wire::mistakes! {
     /// Nobody interrupts a thread in user mode.
     NoNudge => ["carrick-sync model::threads::many::user_mode"
         says "a thread sleeps for ever",
-        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram"];
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "the signal did not nudge the busy thread's CPU"];
     /// `nudge` reads the thread's CPU, and what it has told the thread isn't there yet.
     NudgeWithoutFence => ["carrick-sync model::threads::many::user_mode_on_its_first_turn"
         says "a thread sleeps for ever"];
