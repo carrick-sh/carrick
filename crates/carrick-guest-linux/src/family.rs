@@ -957,13 +957,14 @@ impl<S: Sys> Unborn<S> {
 /// Whether a process may begin. Only its parent says so, once, and nobody takes it back.
 struct MayBegin(bool);
 impl State for MayBegin {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "its parent, which has something to do first";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0 || wrong!(TheParentHearsTooLate)
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 /// What a child hears that has something to do before its program begins. It's told in the hold in which the child comes, so it
 /// can't be too late, whatever its parent does next. The other alert is that of `signal/state.rs`.
@@ -2120,6 +2121,7 @@ impl<S: Sys> Children<S> {
 const ASKS: &str = "a process that nobody knows asks";
 const NOT_IN_THE_ROW: &str = "a child isn't in its parent's row, or only there";
 impl<S: Sys> State for Children<S> {
+    type Shared = ();
     type Want = Wants<Means>;
     type Got = Got;
     const NAME: &'static str = "the end of a child";
@@ -2128,7 +2130,7 @@ impl<S: Sys> State for Children<S> {
     /// If none of them stays, it hears so when one of them ends, and at no other time. So if the last one goes to another group, it
     /// sleeps on: that one may come back, or another one may come (Linux 6.12, x86-64). A new wait hears at once that nobody is
     /// there: see [`Children::can_sleep`].
-    fn ready(&self, wants: &Wants<Means>) -> bool {
+    fn ready(&self, _: &(), wants: &Wants<Means>) -> bool {
         #[cfg(carrick_planted)]
         if self.planted.looks_away() {
             return false;
@@ -2144,7 +2146,7 @@ impl<S: Sys> State for Children<S> {
             || wrong!(WhoeverLeavesIsGone);
         self.over(wants).is_some() || one_has && self.has_nobody(wants)
     }
-    fn take(&mut self, wants: &Wants<Means>) -> Got {
+    fn take(&mut self, _: &(), wants: &Wants<Means>) -> Got {
         let whom = if wrong!(AnyChildWillDo) {
             Means::All
         } else {
@@ -2177,7 +2179,7 @@ impl<S: Sys> Children<S> {
     /// What a new wait hears. `None` if it has to sleep.
     fn answers(&mut self, wants: &Wants<Means>) -> Option<Got> {
         match self.can_sleep(wants) {
-            Ok(()) => self.over(wants).is_some().then(|| self.take(wants)),
+            Ok(()) => self.over(wants).is_some().then(|| self.take(&(), wants)),
             Err(CantSleep) if self.has_nobody(wants) => Some(Got::Nobody),
             Err(CantSleep) => Some(Got::NotYet),
         }

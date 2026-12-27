@@ -120,13 +120,14 @@ fn drain() {
 struct Wide;
 struct Tokens(u32);
 impl State for Tokens {
+    type Shared = ();
     type Want = ();
     type Got = Wide;
     const NAME: &'static str = "tokens";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0 > 0
     }
-    fn take(&mut self, _: &()) -> Wide {
+    fn take(&mut self, _: &(), _: &()) -> Wide {
         self.0 -= 1;
         Wide
     }

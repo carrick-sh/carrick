@@ -535,27 +535,29 @@ struct Turn(
     Option<Ref<Process<Machine>>>,
 );
 impl State for Turn {
+    type Shared = ();
     type Want = u32;
     type Got = ();
     const NAME: &'static str = "the token";
-    fn ready(&self, who: &u32) -> bool {
+    fn ready(&self, _: &(), who: &u32) -> bool {
         self.0 == *who
     }
-    fn take(&mut self, _: &u32) {}
+    fn take(&mut self, _: &(), _: &u32) {}
 }
 /// How often somebody has asked whether it's there.
 struct Lost(AtomicU32);
 /// Outside of the gate, so that somebody can change it without the law.
 static IT_CAME: AtomicBool = AtomicBool::new(false);
 impl State for Lost {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "what nobody tells it of";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0.fetch_add(1, Relaxed);
         IT_CAME.load(Relaxed)
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 static LOST: AtomicPtr<Gate<Lost, ObjectL, Machine>> = AtomicPtr::new(null_mut());
 
@@ -608,13 +610,14 @@ fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, deadline: Ticks)
 }
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "something that never comes";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         false
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 /// Between a thread that passes the token and one that does so awake: how much later the second hands it

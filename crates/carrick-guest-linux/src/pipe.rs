@@ -129,17 +129,18 @@ enum Awaits {
     TheEnd,
 }
 impl State for Seen {
+    type Shared = ();
     type Want = Awaits;
     /// As it was when the sleep was over.
     type Got = Seen;
     const NAME: &'static str = "a pipe's other side";
-    fn ready(&self, awaits: &Awaits) -> bool {
+    fn ready(&self, _: &(), awaits: &Awaits) -> bool {
         match awaits {
             Awaits::Something => self.there == There::Something || self.others_gone,
             Awaits::TheEnd => self.others_gone,
         }
     }
-    fn take(&mut self, _: &Awaits) -> Seen {
+    fn take(&mut self, _: &(), _: &Awaits) -> Seen {
         *self
     }
 }

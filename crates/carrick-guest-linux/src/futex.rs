@@ -57,15 +57,16 @@ struct Wake {
     woken: Woken,
 }
 impl State for Sleepers {
+    type Shared = ();
     type Want = Key;
     type Got = ();
     const NAME: &'static str = "a number in a program's memory";
-    fn ready(&self, want: &Key) -> bool {
+    fn ready(&self, _: &(), want: &Key) -> bool {
         let Some(wake) = &self.0 else { return false };
         let is_there = wake.key == *want || wrong!(AWakeFindsAnybody);
         is_there && (wake.left > 0 || wrong!(WakesOneTooMany) && wake.woken.0 < 2)
     }
-    fn take(&mut self, _: &Key) {
+    fn take(&mut self, _: &(), _: &Key) {
         if let Some(wake) = &mut self.0 {
             wake.left = wake.left.saturating_sub(1);
             wake.woken = Woken(wake.woken.0.saturating_add(1))

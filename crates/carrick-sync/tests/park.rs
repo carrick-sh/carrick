@@ -152,13 +152,14 @@ unsafe impl Platform for Os {
 
 struct Event(bool);
 impl State for Event {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "an event";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 #[test]

@@ -711,13 +711,14 @@ fn way_back_moves_inside_space_change() {
 
     struct Flag(bool);
     impl State for Flag {
+        type Shared = ();
         type Want = ();
         type Got = ();
         const NAME: &'static str = "way_back test flag";
-        fn ready(&self, _: &()) -> bool {
+        fn ready(&self, _: &(), _: &()) -> bool {
             self.0
         }
-        fn take(&mut self, _: &()) {}
+        fn take(&mut self, _: &(), _: &()) {}
     }
 
     struct WayBackHost {

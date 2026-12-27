@@ -48,13 +48,14 @@ static LENT: Mutex<Option<Ref<Space<Fakes>>>> = Mutex::new(None);
 /// Whether somebody wants it.
 struct Wanted(bool);
 impl State for Wanted {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "somebody who wants a space";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0
     }
-    fn take(&mut self, _: &()) {
+    fn take(&mut self, _: &(), _: &()) {
         self.0 = false
     }
 }

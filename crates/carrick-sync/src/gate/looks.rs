@@ -150,13 +150,14 @@ struct Bucket {
     left: u32,
 }
 impl State for Bucket {
+    type Shared = ();
     type Want = u32;
     type Got = ();
     const NAME: &'static str = "a futex";
-    fn ready(&self, key: &u32) -> bool {
+    fn ready(&self, _: &(), key: &u32) -> bool {
         self.left > 0 && self.key == *key
     }
-    fn take(&mut self, _: &u32) {
+    fn take(&mut self, _: &(), _: &u32) {
         self.left -= 1
     }
     fn is_over(&self) -> bool {

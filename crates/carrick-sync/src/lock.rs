@@ -382,17 +382,18 @@ enum Share {
     Write,
 }
 impl State for Turn {
+    type Shared = ();
     type Want = Share;
     type Got = ();
     const NAME: &'static str = "a sleeping lock";
     const FIFO: bool = true;
-    fn ready(&self, want: &Share) -> bool {
+    fn ready(&self, _: &(), want: &Share) -> bool {
         match want {
             Share::Read => !self.writer,
             Share::Write => !self.writer && self.readers == 0,
         }
     }
-    fn take(&mut self, want: &Share) {
+    fn take(&mut self, _: &(), want: &Share) {
         match want {
             Share::Read => self.readers += 1,
             Share::Write => self.writer = true,

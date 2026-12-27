@@ -244,15 +244,16 @@ impl<S: Sys> Census<S> {
     }
 }
 impl<S: Sys> State for Census<S> {
+    type Shared = ();
     /// That nobody is in it any more.
     type Want = ();
     /// How the first one ended.
     type Got = End;
     const NAME: &'static str = "the last process of a container";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         matches!(self.first, First::Left(_)) && (self.is_empty() || wrong!(EmptyWithTheFirst))
     }
-    fn take(&mut self, (): &()) -> End {
+    fn take(&mut self, _: &(), (): &()) -> End {
         match self.first {
             First::Left(end) => end,
             First::Comes | First::Is(_) => stop("`ready` said so"),
