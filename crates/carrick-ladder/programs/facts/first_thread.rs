@@ -5,6 +5,7 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how its children have ended, and goes on. Without a pipe or a child it gives up",

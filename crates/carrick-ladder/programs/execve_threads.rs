@@ -9,6 +9,7 @@
 //! - `execve_threads fails` asks what becomes of them if there is no new program.
 //! - `execve_threads together` asks what comes of two threads that do it at once, and of one that does it beside a `fork` or the end of
 //!   the process. Which of them is first is luck. So it asks many times, and only for what holds in each case.
+//! - `execve_threads pair-…` asks once for one of these pairs: [`PAIRS`]. That is short enough for a test that makes it stumble at each place.
 //!
 //! What becomes of the place where a thread has its number is for `set_tid_address`, and of its locks for `robust_ends`.
 
@@ -306,39 +307,72 @@ fn takes_children() {
 }
 /// How `wait4` says that the new program has ended.
 const NEW_PROGRAM: u32 = 4 << 8;
+/// What another thread does beside an `execve`.
+struct Pair {
+    /// As the program's argument has it.
+    part: &'static [u8],
+    title: &'static [u8],
+    other: extern "C" fn(u64),
+    /// How the other thread ends the process, if it does.
+    its_end: Option<u32>,
+}
+const PAIRS: [Pair; 5] = [
+    Pair {
+        part: b"pair-execs",
+        title: b"two threads run another program at once",
+        other: becomes_another,
+        its_end: None,
+    },
+    Pair {
+        part: b"pair-ends",
+        title: b"one does, and another one ends",
+        other: ends,
+        its_end: None,
+    },
+    Pair {
+        part: b"pair-threads",
+        title: b"one does, and another one makes threads",
+        other: makes_threads,
+        its_end: None,
+    },
+    Pair {
+        part: b"pair-ends-all",
+        title: b"one does, and another one ends the process with 7",
+        other: ends_all,
+        its_end: Some(7 << 8),
+    },
+    Pair {
+        part: b"pair-kills",
+        title: b"one does, and another one kills the process",
+        other: kills,
+        its_end: Some(SIGKILL as u32),
+    },
+];
 fn together() {
-    // The last of the three is how the other thread ends the process, if it does.
-    for (words, other, its_end) in [
-        (
-            &b"two threads run another program at once"[..],
-            becomes_another as extern "C" fn(u64),
-            None,
-        ),
-        (b"one does, and another one ends", ends, None),
-        (
-            b"one does, and another one makes threads",
-            makes_threads,
-            None,
-        ),
-        (
-            b"one does, and another one ends the process with 7",
-            ends_all,
-            Some(7 << 8),
-        ),
-        (
-            b"one does, and another one kills the process",
-            kills,
-            Some(SIGKILL as u32),
-        ),
-    ] {
-        title(words);
+    for pair in &PAIRS {
+        pair.asks(ROUNDS)
+    }
+    beside_processes(ROUNDS)
+}
+/// One pair alone, and once. What the other thread makes is only a few then.
+fn once(part: &[u8]) {
+    SO_MANY.store(3, Ordering::SeqCst);
+    match PAIRS.iter().find(|pair| pair.part == part) {
+        Some(pair) => pair.asks(1),
+        None if part == b"pair-processes" => beside_processes(1),
+        None => no_such_part(),
+    }
+}
+impl Pair {
+    fn asks(&self, rounds: usize) {
+        title(self.title);
         let [mut programs, mut fours, mut its_ends, mut others] = [0; 4];
-        for _ in 0..ROUNDS {
+        for _ in 0..rounds {
             let pipe = Pipe::new();
             let child = fork();
             if child == 0 {
                 must(call(DUP3, [pipe.writer().descriptor(), IS_READY, 0]));
-                Thread::new(other, 0);
+                Thread::new(self.other, 0);
                 becomes_another(0)
             }
             let reader = pipe.reader();
@@ -353,11 +387,11 @@ fn together() {
             // Whoever has ended the process has done so before there was a new program, or not at all.
             match (status, begun) {
                 (NEW_PROGRAM, 1) => fours += 1,
-                (end, 0) if Some(end) == its_end => its_ends += 1,
+                (end, 0) if Some(end) == self.its_end => its_ends += 1,
                 _ => others += 1,
             }
         }
-        if its_end.is_some() {
+        if self.its_end.is_some() {
             // Who comes first is luck.
             say(
                 b"  so often a new program has ended with 4, or there was none and it has ended that way ",
@@ -369,9 +403,11 @@ fn together() {
         }
         say(b"  so often otherwise ", others);
     }
+}
+fn beside_processes(rounds: usize) {
     title(b"one does, and another one makes processes");
     let mut fine = 0;
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         let pipe = Pipe::new();
         let child = fork();
         if child == 0 {
@@ -409,16 +445,17 @@ extern "C" fn makes_threads(_: u64) {
     at_once(2);
     // If it had no end, a slow `execve` would meet a limit for all threads. While another thread is in `execve`, real Linux says
     // EAGAIN now and then, which no page tells. When it does is luck, so nobody prints it.
-    for _ in 0..MANY {
+    for _ in 0..SO_MANY.load(Ordering::SeqCst) {
         let answer = clone_does(A_THREAD, [0; 3], sleeps, 0);
         if answer != -11 {
             must(answer);
         }
     }
 }
-const MANY: usize = 50;
+/// How many threads or processes the other one makes.
+static SO_MANY: AtomicUsize = AtomicUsize::new(50);
 extern "C" fn makes_processes(_: u64) {
-    for made in 0..MANY {
+    for made in 0..SO_MANY.load(Ordering::SeqCst) {
         if fork() == 0 {
             exit(0)
         }
@@ -441,6 +478,6 @@ fn main(start: Start) {
         b"together" => together(),
         b"begins" => begins(),
         b"takes-children" => takes_children(),
-        _ => no_such_part(),
+        pair => once(pair),
     }
 }

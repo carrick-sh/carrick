@@ -224,10 +224,15 @@ pub enum Stumbles {
     AsTimeAllows,
     /// At each of its places, however long the others take.
     Everywhere(&'static str),
+    /// As time allows, beside the others. And on one CPU at each of its places, in a test that has time for nothing else:
+    /// `each_place_of_threads_may_lack_memory` and `each_wait_of_threads_may_take_a_while`.
+    EachPlaceToo(&'static str),
     /// Only if there is more time than in a pull request, because one run of it takes seconds.
     AtNight(&'static str),
     Nowhere(&'static str),
 }
+/// Threads have brought new places where memory may run out or a wait take a while, and these programs come to them.
+pub const OF_THREADS: Stumbles = Stumbles::EachPlaceToo("it came with the places of threads");
 #[derive(Clone, Copy, Debug)]
 pub struct After {
     pub ends: &'static [End],
@@ -505,9 +510,10 @@ pub mod check {
         };
         let stumbles = match facts.stumbles {
             Stumbles::AsTimeAllows => None,
-            Stumbles::Everywhere(why) | Stumbles::AtNight(why) | Stumbles::Nowhere(why) => {
-                Some(why)
-            }
+            Stumbles::Everywhere(why)
+            | Stumbles::EachPlaceToo(why)
+            | Stumbles::AtNight(why)
+            | Stumbles::Nowhere(why) => Some(why),
         };
         let lacks = match facts.lacks {
             None => None,

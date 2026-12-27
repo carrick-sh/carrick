@@ -9,11 +9,13 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             after: AFTER,
             ..Facts::of(Case::plain("execve_threads"))
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             after: AFTER,
             ..Facts::of(Case {
                 name: "execve_threads-fails",
@@ -27,6 +29,66 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "execve_threads-together",
                 args: &["together"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-execs",
+                args: &["pair-execs"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-ends",
+                args: &["pair-ends"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-threads",
+                args: &["pair-threads"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-ends-all",
+                args: &["pair-ends-all"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-kills",
+                args: &["pair-kills"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-pair-processes",
+                args: &["pair-processes"],
                 ..Case::plain("execve_threads")
             })
         },
