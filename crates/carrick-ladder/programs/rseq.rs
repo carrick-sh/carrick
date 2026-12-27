@@ -280,7 +280,6 @@ fn registered() {
     say(b"  don't count ", call(RSEQ, args));
     must(AREA.unregisters());
     forgets();
-    touches();
     AREA.clear();
 
     title(b"registered");
@@ -856,13 +855,14 @@ extern "C" fn keeps(signal: i32, info: *const Info, _: u64) {
 /// The last page that a program can have, with a signature at its end. The answer is the address behind it.
 ///
 /// Where that is depends on the CPU. With a fifth level of page tables on x86-64, and with addresses of 52 bits on arm64, a program can have
-/// more than usual if it asks for a place up there. Then the address behind the usual last page is one like any other.
+/// more than usual if it asks for a place up there. Then the address behind the usual last page is one like any other. On carrick it's the
+/// same place on every CPU: docs/linux.md.
 fn behind_the_last_page() -> u64 {
     const PRIVATE_ANONYMOUS_HERE: u64 = 0x32;
-    const ENDS: [u64; 2] = if cfg!(target_arch = "x86_64") {
-        [(1 << 56) - 0x1000, (1 << 47) - 0x1000]
+    const ENDS: &[u64] = if cfg!(target_arch = "x86_64") {
+        &[(1 << 56) - 0x1000, (1 << 47) - 0x1000]
     } else {
-        [1 << 52, 1 << 48]
+        &[1 << 52, 1 << 48, (1 << 47) - 0x1000]
     };
     let page = PAGE as u64;
     let has = |end: u64| {
@@ -876,15 +876,12 @@ fn behind_the_last_page() -> u64 {
         ];
         call(MMAP, args)
     };
-    let end = match has(ENDS[0]) {
-        ENOMEM => {
-            must(has(ENDS[1]));
-            ENDS[1]
-        }
-        other => {
-            must(other);
-            ENDS[0]
-        }
+    let end = ENDS.iter().find(|end| match has(**end) {
+        ENOMEM => false,
+        other => must(other) != 0,
+    });
+    let Some(&end) = end else {
+        stop(b"  nobody knows where its memory ends ", ENOMEM)
     };
     // SAFETY: the page is new.
     unsafe { ((end - 4) as *mut u32).write_volatile(SIGNATURE) };
@@ -1417,6 +1414,7 @@ fn main(start: Start) {
             must(AREA.unregisters());
             AREA.clear();
             stays();
+            touches();
             waits_for_a_page(cpus);
             no_core_dumps();
             gives_up_what_it_cant_write_to();
