@@ -2671,8 +2671,10 @@ impl<S: Sys> Space<S> {
     /// No memory is taken meanwhile. If any is missing, the list is let go, and once the memory is there, it all begins
     /// again with a new look. So each round but the first comes after memory that was there.
     ///
-    /// Once this has said `Ok`, the CPU does what it refused, unless somebody has changed the page again. So it may have to wait for
-    /// whoever has the space's `change` and isn't done, though the list is free:
+    /// Once this has said `Ok`, the CPU does what it refused, unless somebody has changed the page again — or, on arm64,
+    /// if another CPU wrote a new entry on the shared path and this CPU saw it in `Tables::look` before the writer's
+    /// `dsb ishst` finished, in which case this CPU's hardware walk may miss the entry once more and fault again (callers
+    /// retry). So it may have to wait for whoever has the space's `change` and isn't done, though the list is free:
     /// - [A change of rights](Space::go_over), if the page's entry only allows this because of that.
     /// - A [fork](Space::duplicate), if the page needs any change. One that has its entry can be used as before.
     /// - A [move](Space::relocate), if the page is on its way to another place.
@@ -2963,14 +2965,13 @@ impl<S: Sys> Space<S> {
         let missing_tables = there.err().unwrap_or(Missing(0));
         let found = layout.front.find(page);
         let can_shared = there.is_ok_and(|now| now.is_none())
-            && mapping.is_touched
+            && (mapping.is_touched || wrong!(ASharedTouchSkipsFirstTouch))
             && matches!(mapping.what, Mapped::Private(None))
             && matches!(found, Found::Nothing)
-            && layout
-                .front
-                .blocks
-                .get(&nr)
-                .is_some_and(|b| !b.list.is_shared() && (!rights.write || b.is_open));
+            && layout.front.blocks.get(&nr).is_some_and(|b| {
+                (!b.list.is_shared() || wrong!(ASharedTouchUsesASharedList))
+                    && (!rights.write || b.is_open)
+            });
         if !can_shared {
             if let Some(needs) = Self::shared_needs_exclusive(
                 layout,
@@ -3028,7 +3029,12 @@ impl<S: Sys> Space<S> {
             });
         };
         if rights.execute
-            && ![wrong!(ANewPageRunsOldCode), wrong!(ZerosNotPublished)].contains(&true)
+            && ![
+                wrong!(ANewPageRunsOldCode),
+                wrong!(ZerosNotPublished),
+                wrong!(ASharedCodePageRunsOldCode),
+            ]
+            .contains(&true)
         {
             S::A::publish_code(new.frame());
         }
