@@ -26,6 +26,10 @@ use std::{
 /// How a test prints a new record of a case that must pass.
 pub fn line(case: &str, record: &NativeRecord) -> String {
     let path = record_path(case, arch_of(&record.arch).expect("a CPU of ours"));
+    line_at(&path, record)
+}
+/// How a test prints a new record at a chosen record path.
+pub fn line_at(path: &Path, record: &NativeRecord) -> String {
     format!("{MISSING}{} {}", path.display(), json(record))
 }
 /// The same for a case that is only recorded.
@@ -153,10 +157,35 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
         let now = Linux::taken(arch, image).map_err(|why| why.to_string())?;
         let record = early_record_in(&json, &case, arch, &now);
         (early_record_path(case.name, arch), case, record)
-    } else {
-        let case = named(name, recorded(arch))?;
+    } else if let Some(case) = recorded(arch).find(|case| case.name == name) {
         let record = record_in(&json, &case, arch);
         (record_path(case.name, arch), case, record)
+    } else if let Some((case_name, version)) = name.split_once("-linux-") {
+        let case = named(case_name, recorded(arch))?;
+        if !crate::facts::otherwise_on_linux(case.name)
+            .iter()
+            .any(|older| older.version == version)
+        {
+            return Err(format!(
+                "{case_name} does not list Linux {version} in `otherwise_on_linux`"
+            ));
+        }
+        let record = record_in(&json, &case, arch);
+        if let Ok(ref record) = record
+            && !crate::native::kernel_is_version(&record.kernel, version)
+        {
+            return Err(format!(
+                "the record of {name}: kernel {:?} is not Linux {version}",
+                record.kernel
+            ));
+        }
+        (
+            crate::native::older_record_path(case.name, version, arch),
+            case,
+            record,
+        )
+    } else {
+        return Err(format!("no case on the list is called {name:?}"));
     };
     let record = record.map_err(|why| format!("the record of {name}: {why:?}"))?;
     // Only process 1 is refused anything: `agrees` in `tests/native.rs`. And to a few early ones nobody can listen.

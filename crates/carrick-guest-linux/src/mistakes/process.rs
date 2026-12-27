@@ -2,8 +2,10 @@
 carrick_wire::mistakes! {
     /// A child has its number and all else that its family needs, and then the kernel has no memory for it. Nobody else gets that
     /// number again.
-    FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
-        says "are out after a fork has failed"];
+    FailedForkKeepsTheNumber => [
+        "carrick-ladder a_fork_without_memory_is_refused" says "are out after a fork has failed",
+        "carrick-ladder vfork::a_copy_without_memory_leaves_nobody_waiting"
+            says "are out after a fork has failed"];
     /// There is no memory for a child, and whoever wanted it is ended.
     RefusedForkEndsItsCaller => ["carrick-ladder memory_may_run_out_anywhere"
         says "again at Clone: not as on Linux: OutputMismatch { detail: \"status expected Exited(0), got Signalled(9)"];
@@ -36,6 +38,7 @@ carrick_wire::mistakes! {
     /// `clone` is to tell a parent its child's number in its memory too, and doesn't.
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder vfork::a_waiting_parent_has_the_number_of_a_copy" says "how the first one ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
     /// The child doesn't wait until its parent has the number. Whoever shares the parent's memory then finds none there.
     TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_its_child_runs"
@@ -50,6 +53,12 @@ carrick_wire::mistakes! {
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
         says "a wait takes them in the order in which they came"];
+    /// `CLONE_VFORK` alone makes a child in its parent's memory.
+    AVforkAloneShares => [
+        "carrick-ladder vfork::a_parent_waits_for_a_copy" says "how the first one ended",
+        "carrick-ladder cases_that_run_already" says "clone-lends: not as on Linux"];
+    /// `CLONE_VM` alone makes a child that its parent waits for. No program that only waits for the child's end notices.
+    VmAloneWaits => ["carrick-ladder vfork::two_run_in_one_memory" says "who runs beside whom"];
     /// A program with much memory can't make a child even in its own.
     AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];

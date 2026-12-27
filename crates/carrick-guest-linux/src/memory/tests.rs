@@ -1055,7 +1055,10 @@ fn way_back_moves_inside_space_change() {
 /// must also be `PAGE_B`, never stale `PAGE_A`.
 #[test]
 fn fork_copies_way_back_with_memory() {
-    use crate::{Linux, family::Member};
+    use crate::{
+        Linux,
+        family::{FoundAbout, Member},
+    };
     use carrick_arch::UserVa;
     use carrick_elf::SegmentFlags;
     use carrick_kernel::{
@@ -1169,13 +1172,17 @@ fn fork_copies_way_back_with_memory() {
                     return;
                 }
                 RECORD_CHILD_WAY_BACK => {
+                    // A thread of this process says that it has ended a little before its number has gone. So that number may still be
+                    // there, and what it leads to is this process and not its child.
                     let wb = (2..16u32)
                         .find_map(|pid| {
                             let pid = Pid::new(pid)?;
-                            self.root.finds(&mut cx.at, Some(Tid::first_of(pid)))
+                            match self.root.finds(&mut cx.at, Some(Tid::first_of(pid)))? {
+                                FoundAbout::Another(about) => Some(about),
+                                FoundAbout::Mine(_) => None,
+                            }
                         })
                         .expect("child process exists")
-                        .about()
                         .way_back(&mut cx.at)
                         .map_or(0, |va| va.get());
                     CHILD_WAY_BACK.store(wb, SeqCst);

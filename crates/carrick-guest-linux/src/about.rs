@@ -33,9 +33,9 @@ struct All<S: Sys> {
 pub(crate) enum Memory {
     /// A copy of its parent's.
     Copied,
-    /// Its parent's own. The parent sleeps until the child has become another program, or has ended: vfork(2). Only what kills the
-    /// parent ends that sleep. A signal that it would take itself waits until then.
-    Lent,
+    /// Its parent's own, until the child becomes another program or ends: `CLONE_VM`. Whether the parent sleeps until then is another
+    /// question.
+    Shared,
 }
 /// What has been said about a memory. The pages of prctl(2) say that of a process, but on Linux it belongs to the memory. So a child of
 /// `vfork` changes its parent's too, and one of `fork` has a copy (6.12, x86-64: `vforks`, `new_code`). The processes that are in one
@@ -193,8 +193,8 @@ impl<S: Sys> About<S> {
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let is_lent = memory == Memory::Lent && !wrong!(ALentMemoryHasItsOwnWord);
-        let its = if is_lent || wrong!(ACopyHasItsParentsWord) {
+        let is_shared = memory == Memory::Shared && !wrong!(ALentMemoryHasItsOwnWord);
+        let its = if is_shared || wrong!(ACopyHasItsParentsWord) {
             its
         } else {
             OfTheMemory::that_says(at, all, for_child)?

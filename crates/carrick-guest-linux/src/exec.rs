@@ -38,6 +38,7 @@ use crate::{
     args::{Texts, not_copied},
     arguments,
     chain::{Chain, Given, NotRun, look_up},
+    farewell::{Leaves, says_farewell},
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
@@ -77,10 +78,6 @@ where
         return Err(Errno::EACCES.into());
     }
     let memory = new_memory(cx, me, &space)?;
-    // Slice 4: it takes the process's number then, and the first thread has to go like all others.
-    if me.family.called.tid() != Tid::first_of(me.process.family.member.pid()) {
-        return Err(Early::Unwritten);
-    }
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -89,7 +86,19 @@ where
         Early::Dying
     })?;
     // Nothing has changed so far, and from here on nothing fails.
-    crate::farewell::says_farewell(me, crate::farewell::Leaves::ForAnotherProgram(cx, &sole));
+    let member = &me.process.family.member;
+    let is_another = me.family.called.tid() != Tid::first_of(member.pid());
+    if is_another && !wrong!(TheNewProgramHasItsThreadsNumber) {
+        let named = member.gives_its_name_to(&mut cx.at, &sole, &me.family.called);
+        must(
+            named.ok(),
+            "a thread that isn't in its process becomes another program",
+        )
+    }
+    // The old memory hears of it under the new name, as on Linux *(record: `execve_shared`)*.
+    if !wrong!(AnExecSaysNoFarewell) {
+        says_farewell(me, &mut Leaves::ForAnotherProgram(cx, &sole))
+    }
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at, memory, before, name);
     if wrong!(AnExecForgetsItsAlert) {

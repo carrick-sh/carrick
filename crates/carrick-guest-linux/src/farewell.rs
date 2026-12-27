@@ -1,5 +1,6 @@
 //! What a thread leaves behind when it exits or runs another program: its robust futex list
-//! (set_robust_list(2)) and, on exit, its `CLONE_CHILD_CLEARTID` / `set_tid_address(2)` word.
+//! (set_robust_list(2)) and, if another process still shares this memory, its
+//! `CLONE_CHILD_CLEARTID` / `set_tid_address(2)` word.
 use crate::{futex::Key, linux::LinuxThread};
 use carrick_arch::{Rights, UserOp, UserVa};
 use carrick_kernel::{ContainerNr, Cx, Exiting, Kill, Sole};
@@ -23,6 +24,12 @@ impl<S: Sys> Leaves<'_, '_, S> {
         match self {
             Leaves::ForGood(exiting) => exiting.at(),
             Leaves::ForAnotherProgram(cx, _) => cx.at.lend(),
+        }
+    }
+    fn others_have_this_memory(&mut self) -> bool {
+        match self {
+            Leaves::ForGood(exiting) => exiting.others_have_this_memory(),
+            Leaves::ForAnotherProgram(cx, _) => cx.space.others_have_it(&mut cx.at),
         }
     }
     fn container(&self) -> ContainerNr {
@@ -76,18 +83,18 @@ impl<S: Sys> Leaves<'_, '_, S> {
     }
 }
 
-/// Walks the thread's robust list and then (on exit, if anybody else shares this memory) clears
+/// Walks the thread's robust list and then (if anybody else shares this memory) clears
 /// `CLONE_CHILD_CLEARTID` / `set_tid_address` and wakes one non-private sleeper.
 ///
 /// The robust list always runs before the clear-tid word is zeroed, so a thread joining via
 /// `pthread_join` never observes the thread as exited while its robust locks are still unmarked.
-pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, mut how: Leaves<'_, '_, S>) {
+pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
     if wrong!(TheWordFirst) {
-        clear_tid(me, &mut how);
+        clear_tid(me, how);
     }
-    walk_robust_list(me, &mut how);
+    walk_robust_list(me, how);
     if !wrong!(TheWordFirst) {
-        clear_tid(me, &mut how);
+        clear_tid(me, how);
     }
 }
 
@@ -265,27 +272,24 @@ fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa
 
 /// A 0 goes where the thread's number was, and one of those who sleep there is woken. That is how `pthread_join` hears of it.
 ///
-/// Only on exit, and only if somebody else has this memory. It's no error if the place is bad: nobody is there who could hear of that. If
+/// Only if somebody else has this memory. It's no error if the place is bad: nobody is there who could hear of that. If
 /// there is no memory for the page, the process ends, as it would if a program wrote there. Then nobody sleeps for ever.
 ///
 /// Whoever sleeps there is found as without `FUTEX_PRIVATE_FLAG`, and no other sleeper is.
-fn clear_tid<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
-    let Leaves::ForGood(exiting) = how else {
+fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
+    let Some(place) = me.family.clears_at_its_end(&mut leaves.at()) else {
         return;
     };
-    let Some(place) = me.family.clears_at_its_end(&mut exiting.at()) else {
-        return;
-    };
-    if !exiting.others_have_this_memory() && !wrong!(TheLastOneClearsItsNumber) {
+    if !leaves.others_have_this_memory() && !wrong!(TheLastOneClearsItsNumber) {
         return;
     }
     if wrong!(NobodyHearsOfAThreadsEnd) {
         return;
     }
-    let is_there = clears(exiting, place);
-    if let Err(AccessError::NoMemory) = is_there {
-        if !wrong!(AFarewellMayGoMissing) {
-            exiting.has_no_memory()
+    if let Err(why) = clears(leaves, place) {
+        let has_no_memory = matches!(why, AccessError::NoMemory) || wrong!(ABadPlaceEndsTheProcess);
+        if has_no_memory && !wrong!(AFarewellMayGoMissing) {
+            leaves.has_no_memory()
         }
         return;
     }
@@ -293,14 +297,14 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
     if !place.get().is_multiple_of(4) {
         return;
     }
-    wake_one(me, how, place);
+    wake_one(me, leaves, place);
 }
 
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it
 /// finds the 0, so nobody writes a second time.
 ///
 /// They may lie across two numbers. Linux writes them all the same *(record: `set_tid_address`)*.
-fn clears<S: Sys>(exiting: &mut Exiting<'_, S>, place: UserVa) -> Result<(), AccessError> {
+fn clears<S: Sys>(leaves: &mut Leaves<'_, '_, S>, place: UserVa) -> Result<(), AccessError> {
     const LEN: u64 = 4;
     let into = place.get() % LEN;
     let bits = u32::try_from(into.saturating_mul(8)).unwrap_or(0);
@@ -311,10 +315,10 @@ fn clears<S: Sys>(exiting: &mut Exiting<'_, S>, place: UserVa) -> Result<(), Acc
     let how_many = if into == 0 { 1 } else { 2 };
     for (at, stays) in both.into_iter().take(how_many) {
         let at = UserVa::new(at).ok_or(AccessError::Fault { done: 0 })?;
-        let mut old = exiting.user_u32(at, UserOp::Load)?;
+        let mut old = leaves.user_u32(at, UserOp::Load)?;
         loop {
             let new = old & stays;
-            let was = exiting.user_u32(at, UserOp::CompareAndSwap { old, new })?;
+            let was = leaves.user_u32(at, UserOp::CompareAndSwap { old, new })?;
             if was == old {
                 break;
             }

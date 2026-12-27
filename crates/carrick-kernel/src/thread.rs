@@ -139,6 +139,10 @@ impl<S: Sys> Pooled for Thread<S> {
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
+        check(
+            self.loan.last_look(|its| its.is_nothing()),
+            "a thread went and kept its loan",
+        );
         if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
         {
@@ -504,6 +508,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         at: UserVa,
         op: UserOp,
     ) -> Result<u32, AccessError> {
+        self.is_ours(sole);
         user_u32_in(
             &mut self.at,
             &self.me,
@@ -523,6 +528,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         range: UserRange,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
+        self.is_ours(sole);
         read_user_in(
             &mut self.at,
             &self.me,
@@ -690,6 +696,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         match process.retires(&mut at, thread.id()) {
             // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
             Goes::Others => {
+                #[cfg(carrick_planted)]
+                if wrong!(AThreadGoesWithItsLoan) {
+                    return;
+                }
                 let loan = thread.gives_back(&mut at);
                 #[cfg(carrick_planted)]
                 let loan = if wrong!(AnyThreadGivesALoanBack) {
@@ -812,6 +822,8 @@ fn user_access<S: Sys, T>(
     repair()
 }
 
+/// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
+///
 /// Bare: a word of the program's, that means something only to its personality.
 fn user_u32_in<S: Sys>(
     at: &mut At<'_, Top>,
