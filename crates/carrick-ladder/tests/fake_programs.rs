@@ -290,8 +290,8 @@ fn a_cpu_may_look_before_a_page_is_used() {
     })
 }
 
-/// A page may be written now, and nobody has flushed. Each CPU still has the old entry, until that refuses something there. Then only that
-/// one CPU looks again.
+/// A page may be written now, and nobody has flushed. As long as nobody has said that this is only a right, each CPU goes on refusing.
+/// After that, each still has the old entry until that refuses something there. Then only that one CPU looks again.
 #[test]
 fn a_refusal_makes_one_cpu_look_again() {
     alone("a_refusal_makes_one_cpu_look_again", || {
@@ -310,18 +310,23 @@ fn a_refusal_makes_one_cpu_look_again() {
                 space.show(at, here, Entry::Page(one, READ));
                 space.activate();
                 assert_eq!(load(here), Ok(ONE));
-                space.map(at, here, Entry::Page(one, WRITE))
+                space.map(at, here, Entry::Page(one, WRITE));
+                assert!(!writes() && !writes(), "it finds what nobody has told it");
+                assert_eq!(FakeCpu::may_write_now(&space.root, here), Told::Nobody)
             }
             both.wait();
             let space = SPACE.get().expect("CPU 0 made it");
             space.activate();
-            for turn in [CpuId(0), CpuId(1)] {
-                if cpu == turn {
-                    assert!(!writes(), "CPU {} looks again for another CPU", cpu.0);
-                    assert!(writes(), "CPU {} goes on refusing", cpu.0)
-                }
-                both.wait();
+            // It has refused already, as a CPU has that comes back from its fault.
+            if cpu == CpuId(0) {
+                assert!(writes(), "it goes on refusing")
             }
+            both.wait();
+            if cpu == CpuId(1) {
+                assert!(!writes(), "it looks again for another CPU");
+                assert!(writes(), "it goes on refusing")
+            }
+            both.wait();
         });
     })
 }
@@ -507,15 +512,16 @@ fn a_write_needs_the_right_to_write() {
                 va: here,
                 access: Access::Write,
             };
-            assert_eq!(load(here), Ok(0));
-            assert_eq!(write(), 4, "{WHY}");
-            assert_eq!(swap(0, 1), Err(Refused), "{WHY}");
-            assert_eq!(swap(5, 1), Err(Refused), "{WHY}");
-            assert_eq!(enter(&mut regs), fault, "{WHY}");
-            assert_eq!(regs.pc, code.get());
-            assert_eq!(load(here), Ok(0));
-            // The CPU doesn't know about this before the flush.
-            space.map(at, here, Entry::Page(data, WRITE));
+            for _ in 0..2 {
+                assert_eq!(load(here), Ok(0));
+                assert_eq!(write(), 4, "{WHY}");
+                assert_eq!(swap(0, 1), Err(Refused), "{WHY}");
+                assert_eq!(swap(5, 1), Err(Refused), "{WHY}");
+                assert_eq!(enter(&mut regs), fault, "{WHY}");
+                assert_eq!(regs.pc, code.get());
+                // The second time, the CPU doesn't know about this yet.
+                space.map(at, here, Entry::Page(data, WRITE));
+            }
             space.flush(here);
             assert_eq!(enter(&mut regs), Trap::Syscall { imm: 0 });
             assert_eq!(swap(5, 1), Ok(3), "it wasn't there, so nothing changes");

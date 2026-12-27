@@ -13,9 +13,10 @@
 //! - *A CPU that has found nothing* may have looked long before it says so. So it goes on finding nothing until it has
 //!   a barrier of its own, though another CPU has published the entry meanwhile: an Arm CPU without FEAT_ETS2 may
 //!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`.
-//! - *A CPU that has refused something* because of an entry forgets that one, as an x86-64 CPU does at a page fault. The next time it
-//!   finds what the entry says by then. **Only this CPU does.** All others still find the old one, until they refuse something too or
-//!   somebody has waited for a flush.
+//! - *A page that got its right to write back* ([`Arch::may_write_now`]) needs no flush: a CPU that has refused something there finds
+//!   the new entry the next time, as an x86-64 CPU does after a page fault. **Only this CPU does.** All others still find the old one,
+//!   until they refuse something too or somebody has waited for a flush. After any other change it refuses until a flush, though an x86-64
+//!   CPU wouldn't: on arm64 it may, and one test has to do for both.
 //!
 //! So a flush that is missing, that begins too early, or that nobody waits for, always shows. What a real CPU
 //! may do as well, and this one never does: forget an entry by itself.
@@ -157,6 +158,22 @@ struct Space {
     /// For each page, the number of the last flush that may not change any more what CPUs find there. That's the
     /// last one that was for the page, or that had begun when somebody published it.
     flushed: HashMap<Page, u64>,
+    /// Pages that got their right to write back, and how many flushes had begun by then. A later one ends that.
+    raised: HashMap<Page, u64>,
+}
+/// As [`Arch::may_write_now`].
+pub(super) fn may_write_now(root: &FakeRoot, page: UserVa) {
+    let mut spaces = spaces();
+    let begun = spaces.flushes;
+    let space = spaces.there.get_mut(&root.space);
+    let raised = &mut space.expect("it has a root").raised;
+    raised.insert(Page::of(page.get()), begun);
+}
+/// Whether that page's right came back since the last flush for it.
+fn is_raised((space, page): (SpaceId, Page)) -> bool {
+    let spaces = spaces();
+    let space = spaces.there.get(&space);
+    space.is_some_and(|space| space.raised.contains_key(&page)) || wrong!(AnyRefusalLooksAgain)
 }
 fn spaces() -> MutexGuard<'static, Spaces> {
     machine().spaces.lock().expect("a panic ends the process")
@@ -308,7 +325,8 @@ pub(super) struct User {
     known: HashMap<(SpaceId, Page), (Frame, Rights)>,
     /// Where it has found nothing. It goes on like that until somebody publishes what is there.
     nothing: HashSet<(SpaceId, Page)>,
-    /// It has refused something because of the entry there, and looks at the tables themselves the next time.
+    /// It has refused something because of the entry there. If its right has come back by the next time, it looks at the tables
+    /// themselves.
     again: HashSet<(SpaceId, Page)>,
     /// The same as `nothing`, since its last barrier.
     looked: HashSet<(SpaceId, Page)>,
@@ -324,6 +342,11 @@ impl User {
         let (first, space) = self.active.ok_or(Refused)?;
         UserVa::new(at).ok_or(Refused)?;
         let which = (space, Page::of(at));
+        let looks_again = self.again.remove(&which) && is_raised(which);
+        if looks_again {
+            self.known.remove(&which);
+            self.again.insert(which);
+        }
         let known = self.known.get(&which).copied();
         let known = known.filter(|_| !wrong!(NothingIsRemembered));
         let found = known.or_else(|| self.look(first, which));
@@ -337,16 +360,7 @@ impl User {
             return Ok(frame);
         }
         if !wrong!(ARefusedEntryStays) {
-            self.known.remove(&which);
             self.again.insert(which);
-            if wrong!(ARefusalIsForAll)
-                && let (Some(now), Some(found)) = (
-                    entry(first, which.1, in_ram),
-                    entry(first, which.1, as_found),
-                )
-            {
-                found.store(now.load(Acquire), Release)
-            }
         }
         Err(Refused)
     }
@@ -356,7 +370,14 @@ impl User {
         let found = match look_up(first, which.1, as_found) {
             _ if wrong!(NothingIsRemembered) => now(),
             _ if wrong!(NobodyLooksAhead) => now(),
-            _ if self.again.remove(&which) => now(),
+            _ if self.again.remove(&which) => {
+                if wrong!(ARefusalIsForAll) {
+                    let [new, old] = [in_ram, as_found].map(|side| entry(first, which.1, side));
+                    let new = new.expect("it has just refused").load(Acquire);
+                    old.expect("and it was found").store(new, Release)
+                }
+                now()
+            }
             Some(_) if self.looked.contains(&which) && !wrong!(NobodyNeedsABarrier) => None,
             Some(found) => Some(found),
             None => self.too_early(which, now()),
@@ -427,6 +448,7 @@ pub(super) unsafe fn new_root(table: Frame) -> FakeRoot {
         first: table,
         used: false,
         flushed: HashMap::new(),
+        raised: HashMap::new(),
     };
     spaces().there.insert(space, new);
     FakeRoot {
@@ -522,6 +544,10 @@ impl SpaceFlush {
                     found.expect("it had a table").store(was, Release)
                 }
             }
+            // One that got its right only after this one had begun still counts.
+            let is_over =
+                |page: &Page, raised: u64| self.pages.contains(&page.0) && raised < self.number;
+            space.raised.retain(|page, raised| !is_over(page, *raised));
             self.gone.iter().rev().for_each(Gone::forget)
         }
         drop(spaces);

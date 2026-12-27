@@ -121,6 +121,10 @@ carrick_wire::mistakes! {
     ARefusedEntryStays => [
         "carrick-ladder a_refusal_makes_one_cpu_look_again" says "goes on refusing",
         "carrick-ladder rows::the_last_one_keeps_the_page" says "a fault that never ends"];
+    /// Whatever has changed at a page, a CPU finds it once it has refused something. Then a flush that comes too late never shows.
+    AnyRefusalLooksAgain => [
+        "carrick-ladder a_refusal_makes_one_cpu_look_again" says "it finds what nobody has told it",
+        "carrick-ladder a_write_needs_the_right_to_write" says "wrote to a page that may only be read"];
     /// One CPU has refused something, and all of them find the new entry after that. Then no test would see that a CPU still has the
     /// old one.
     ARefusalIsForAll => ["carrick-ladder a_refusal_makes_one_cpu_look_again" says "looks again for another CPU"];

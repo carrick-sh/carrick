@@ -941,8 +941,9 @@ unsafe impl Arch for FakeCpu {
     fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         memory::flush(root, range)
     }
-    /// As x86-64 does it. A CPU of ours forgets an entry that has refused something, and none before that.
-    fn may_write_now(_: &FakeRoot, _: UserVa) -> Told {
+    /// As x86-64 does it. A CPU of ours forgets this page's entry once that has refused something, and no other.
+    fn may_write_now(root: &FakeRoot, page: UserVa) -> Told {
+        memory::may_write_now(root, page);
         Told::Nobody
     }
     fn publish_entries() {

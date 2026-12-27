@@ -614,7 +614,8 @@ carrick_wire::mistakes! {
     ARaiseTrustsTheEntry => ["carrick-ladder rights::a_right_is_for_the_page_in_its_place"
         says "went past an entry for another page"];
     /// The next fork doesn't look at that block. So the child has a page that its parent still writes to.
-    ARaiseLeavesTheBlockClosed => ["carrick-ladder rows::an_old_entry_does_no_harm" says "AFork"];
+    ARaiseLeavesTheBlockClosed => ["carrick-ladder rows::an_old_entry_does_no_harm"
+        says "PAGE: a shared page may still be written"];
     /// A mapping gets the right to write, and so does the entry of a page that others have too.
     ProtectOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
