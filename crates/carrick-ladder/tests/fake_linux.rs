@@ -30,6 +30,8 @@ use carrick_wire::{
 };
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/futexes.rs"]
+mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
 #[path = "fake_linux/polls.rs"]
@@ -297,7 +299,7 @@ fn with_a_thief(cpus: u32) -> Host {
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
             let has = Has::default();
             kinds.add(at, Thief { toy, threads, has })?;
-            kinds.add(at, Linux::default())
+            Linux::add(kinds, at)
         })
     })
 }
@@ -564,7 +566,7 @@ fn linux() -> Host {
 }
 fn linux_with(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
+        run::<FakeCpu>(record, cpu, Linux::add)
     })
 }
 /// A wait takes the children in the order in which they came, or the first process doesn't end well.
@@ -1063,7 +1065,7 @@ fn a_program_hears_what_its_machine_has() {
         let host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-                kinds.add(at, Linux::default())
+                Linux::add(kinds, at)
             })
         });
         let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
@@ -2273,7 +2275,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
     alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                kinds.add(at, Linux::default())?;
+                Linux::add(kinds, at)?;
                 kinds.add(at, Sleeper::default())
             })
         });
@@ -5192,7 +5194,7 @@ fn a_kill_beside_a_fork() {
         let mut host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Toy::new(|| ()))?;
-                kinds.add(at, Linux::default())
+                Linux::add(kinds, at)
             })
         });
         let mut slow = Slow::new(PAGE);
@@ -5508,7 +5510,7 @@ impl ShortThread {
 fn short<const LAUNCHES: bool>() -> Host {
     boot_with(1, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
+            let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
             kinds.add(at, Short::<LAUNCHES> { linux, threads })
         })
     })

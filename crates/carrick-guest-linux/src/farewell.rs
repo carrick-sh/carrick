@@ -1,9 +1,9 @@
 //! What a thread leaves behind when it exits or runs another program: its robust futex list
 //! (set_robust_list(2)) and, on exit, its `CLONE_CHILD_CLEARTID` / `set_tid_address(2)` word.
 use crate::{futex::Key, linux::LinuxThread};
-use carrick_arch::{UserOp, UserVa};
-use carrick_kernel::{Cx, Exiting, Kill, Sole};
-use carrick_linux_abi::{FutexCount, RobustEntry, RobustList, RobustOffset, Word};
+use carrick_arch::{Rights, UserOp, UserVa};
+use carrick_kernel::{ContainerNr, Cx, Exiting, Kill, Sole};
+use carrick_linux_abi::{FutexBits, RobustEntry, RobustList, RobustOffset, Word};
 use carrick_mem::{AccessError, SpaceNr, Sys, UserRange, Whose};
 use carrick_sync::{At, Drain};
 use carrick_wire::{Racy, Record, received, wrong};
@@ -25,19 +25,22 @@ impl<S: Sys> Leaves<'_, '_, S> {
             Leaves::ForAnotherProgram(cx, _) => cx.at.lend(),
         }
     }
+    fn container(&self) -> ContainerNr {
+        match self {
+            Leaves::ForGood(exiting) => exiting.container(),
+            Leaves::ForAnotherProgram(cx, _) => cx.process().container().number(),
+        }
+    }
     fn space(&self) -> SpaceNr {
         match self {
             Leaves::ForGood(exiting) => exiting.space(),
             Leaves::ForAnotherProgram(cx, _) => cx.space.number(),
         }
     }
-    fn whose(&mut self, at: UserVa) -> Option<Whose> {
+    fn whose(&mut self, at: UserVa) -> Option<(Whose, Rights)> {
         match self {
             Leaves::ForGood(exiting) => exiting.whose(at),
-            Leaves::ForAnotherProgram(cx, _) => cx
-                .space
-                .whose(&mut cx.at, &cx.me, at)
-                .map(|(whose, _)| whose),
+            Leaves::ForAnotherProgram(cx, _) => cx.space.whose(&mut cx.at, &cx.me, at),
         }
     }
     fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
@@ -246,14 +249,18 @@ fn read_record<S: Sys, T: Record>(
 /// Wakes one sleeper at `at` without `FUTEX_PRIVATE_FLAG`.
 fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa) {
     let key = if wrong!(AFarewellWakePrivate) {
-        Key::Private(how.space(), at)
-    } else if let Some(whose) = how.whose(at) {
-        Key::of_all(how.space(), at, whose)
+        Key::Private {
+            space: how.space(),
+            at,
+        }
+    } else if let Some((whose, rights)) = how.whose(at)
+        && let Some(key) = Key::from_whose(how.container(), how.space(), at, whose, rights)
+    {
+        key
     } else {
         return;
     };
-    let futexes = &me.process.linux.futexes;
-    let _nobody_asks = futexes.wake(&mut how.at(), key, FutexCount::ONE);
+    let _nobody_asks = me.futexes().wake(&mut how.at(), key, FutexBits::ANY, 1);
 }
 
 /// A 0 goes where the thread's number was, and one of those who sleep there is woken. That is how `pthread_join` hears of it.

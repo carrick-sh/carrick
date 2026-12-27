@@ -66,6 +66,31 @@ carrick_wire::mistakes! {
             says "holds of a spinlock for the new page",
         "carrick-ladder a_new_page_takes_few_holds"
             says "holds of a spinlock for the new page"];
+    /// On the shared-list touch path, the page-table entry is written before the empty slot is claimed.
+    ASharedTouchClaimsAfterEntry => [
+        "carrick-kernel model::memory::many::a_third_cpu_reads_between_claim_and_entry"
+            says "PAGE: an entry for a page that isn't there"];
+    /// On the shared-list touch path, a thread that loses the CAS on an empty slot leaks its frame instead of giving it back.
+    ALostClaimKeepsItsPage => [
+        "carrick-kernel model::memory::many::two_shared_touches_same_page"
+            says "what is out"];
+    /// On the shared-list touch path, the new page-table entry is written without publishing it.
+    ASharedTouchForgetsPublish => [
+        "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"
+            says "another CPU didn't see the published entry"];
+    /// `Tables::look` loads the leaf page-table entry `Relaxed`, so another CPU under `LayoutLock::read`
+    /// can see a new entry before seeing the slot claim that preceded it.
+    ALookLoadsEntryRelaxed => [
+        "carrick-ladder an_entry_is_seen_before_its_place"
+            says "PAGE: an entry for a page that isn't there"] only_on "miri";
+    /// A touch never uses the shared-list fast path and always takes `LayoutLock::write`.
+    ATouchNeverUsesShared => [
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages"
+            says "a thread sleeps for ever"];
+    /// A touch that finds the list busy falls back to `LayoutLock::write` instead of waiting as a reader.
+    ABusyListMakesAWriter => [
+        "carrick-ladder a_busy_list_makes_no_extra_writers"
+            says "exclusive holds in fault path"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];
@@ -1050,4 +1075,8 @@ carrick_wire::mistakes! {
     APageWaitIsDeafToSignals => [
         "carrick-guest-linux paths::tests::a_fatal_signal_ends_a_page_wait"
             says "signal did not end the wait"];
+    /// A private page of a file that was already copied to RAM is still reported as the file's own page.
+    ACopiedFilePageIsStillTheFiles => [
+        "carrick-ladder futexes::a_copied_file_page_answers_efault_when_read_only"
+            says "written private file page made read-only answers EFAULT"];
 }

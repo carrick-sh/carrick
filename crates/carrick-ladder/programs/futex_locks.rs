@@ -72,7 +72,9 @@ impl Lock {
     #[track_caller]
     fn takes_and_others_wait(&self) {
         while self.0.0.swap(2, Ordering::Acquire) != 0 {
+            all().waiting.0.fetch_add(1, Ordering::Release);
             self.0.waits(2);
+            all().waiting.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
     #[track_caller]
@@ -116,6 +118,9 @@ impl Condition {
 struct Everything {
     /// So often somebody has slept, and was woken.
     woken: Counter,
+    /// How many are about to sleep on `lock`, and how many have finished `adds`.
+    waiting: Counter,
+    done: Counter,
     lock: Lock,
     /// Only whoever has the lock uses these.
     sum: Counter,
@@ -155,6 +160,11 @@ extern "C" fn adds(which: u64) {
         all.lock.takes();
         all.inside.adds(1);
         if round % 16 == which {
+            while all.done.0.load(Ordering::Acquire) + 1 < ALL
+                && all.waiting.0.load(Ordering::Acquire) == 0
+            {
+                must(call(SCHED_YIELD, []));
+            }
             must(call(SCHED_YIELD, []));
         }
         all.wrong.adds((all.inside.is() != 1).into());
@@ -162,6 +172,7 @@ extern "C" fn adds(which: u64) {
         all.inside.adds(-1);
         all.lock.gives();
     }
+    all.done.0.fetch_add(1, Ordering::Release);
 }
 const ROOM: u64 = 4;
 /// Half of them put numbers into the store, and the others take them out.
@@ -232,8 +243,9 @@ fn many(threads: bool, does: extern "C" fn(u64)) {
         if all().woken.is() - begun >= OFTEN {
             return;
         }
-        // The barrier counts its rounds from the beginning each time.
+        // The barrier counts its rounds from the beginning each time, and `adds` its finished workers.
         all().rounds.0.store(0, Ordering::Relaxed);
+        all().done.0.store(0, Ordering::Relaxed);
     }
     stop(
         b"  too few have slept, only ",

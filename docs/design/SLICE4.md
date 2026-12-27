@@ -181,7 +181,7 @@ Updated against `origin/main` and `work/step3-batch` (`39f2b5b040`, on which `wo
 | **L7** | Still stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::ending` (`ThreadRole::ending`) | No | a wrong answer | Empty body: never clears `CLONE_CHILD_CLEARTID` or wakes a joining futex | 4.6 |
 | **L8** | Still stands | `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` (`ProcessRole::ending`) | No | the kernel stops / a wrong answer | Triggered early by K5 on first thread exit: calls `member.about.has_ended` (causing siblings to panic in `Whose::memory`), closes all files, and notifies the parent while siblings still run | 4.3 |
 | **L9** | Still stands | `carrick-guest-linux/src/start.rs`: `set_tid_address` | No | a wrong answer | Discards the address and returns `process::gettid` | 4.6 |
-| **L10** | Partial | `carrick-guest-linux/src/family.rs`: `Person::{Lives, Thread}`, `Member::{sets_robust_list, robust_list, take_robust_list}`; `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/farewell.rs`: `says_farewell`, `walk_robust_list` | Per-thread head, exit/`execve` walk, and `robust_ends-lists` are here; `robust_ends` and `futex-robust` still need `FUTEX_REQUEUE`, plus model `two_at_a_word_that_dies` and the 1,000-killed-threads check | right as it is | Each thread has its own robust list head in `Known::people`; exiting and `execve` walk it (up to 2,048 entries + `pending`), mark owned locks `FUTEX_OWNER_DIED`, and wake non-private sleepers | 4.6 (open) |
+| **L10** | Partial | `carrick-guest-linux/src/family.rs`: `Person::{Lives, Thread}`, `Member::{sets_robust_list, robust_list, take_robust_list}`; `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/farewell.rs`: `says_farewell`, `walk_robust_list` | Per-thread head, exit/`execve` walk, `robust_ends`, `robust_ends-lists`, and `futex-robust` are here; still missing model `two_at_a_word_that_dies` and the 1,000-killed-threads check | right as it is | Each thread has its own robust list head in `Known::people`; exiting and `execve` walk it (up to 2,048 entries + `pending`), mark owned locks `FUTEX_OWNER_DIED`, and wake non-private sleepers | 4.6 (open) |
 | **L11** | Still stands (expanded) | `carrick-guest-linux/src/signal/state.rs`: `Signals`, `OfProcess::{changes_mask, waiting, takes, restore_mask}`; `carrick-guest-linux/src/signal.rs`: `rt_sigprocmask`, `rt_sigpending` | No (step 3 also added `taken` and `before` here; see **N2**) | the kernel stops / a wrong answer | `held_back` and `for_thread` live once per process, so siblings overwrite each other's signal masks and steal thread-directed signals; step 3's `taken` and `before` turn this into a kernel stop (**N2**) | 4.8 |
 | **L12** | Still stands | `carrick-guest-linux/src/signal/state.rs`: `OfProcess::{gets, hears_of_a_child, hears_of_its_parent}`, `Now::{happens_to, happens_in_the_family}`; `carrick-guest-linux/src/signal.rs`: `send`, `tkill`, `tgkill`; `carrick-guest-linux/src/family.rs`: `Person::Lives`, `Known::runs` | No | a wrong answer | Process signals wake only the single `runs` thread and check one mask instead of picking an unblocked sibling; `tkill`/`tgkill` cannot target non-leader threads (see also **N3**) | 4.8 |
 | **L13** | Still stands | `carrick-guest-linux/src/signal.rs`: `OfThread::copy` | No | a wrong answer | Copies `SigStack` for a forked child; no sibling constructor clears the alternate stack as `sigaltstack(2)` requires | 4.8 |
@@ -394,7 +394,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | Question | Answer |
 |---|---|
 | `CLONE_THREAD` without `CLONE_SIGHAND`, that without `CLONE_VM`, `CLONE_FS` with `CLONE_NEWNS` | EINVAL |
-| `CLONE_SETTLS` with an address that no program can have | x86-64: EPERM. arm64: ARM64SETTLS |
+| `CLONE_SETTLS` with an address that no program can have | x86-64: EPERM. arm64: takes the address *(recorded)* |
 | Bad places for the numbers | no error |
 | `clone3`: a size below 64; no stack but its size, or the other way round; a signal for a thread's end, or in the flags; unknown flags; `CLONE_DETACHED`; `CLONE_CLEAR_SIGHAND` with `CLONE_SIGHAND` | EINVAL |
 | `clone3`: larger than 88 with zeros behind | works. With something else there, or above 4,096: E2BIG |
@@ -667,7 +667,7 @@ impl<S: Sys> Member<S> {
 | **musl 1.2.5** *(source)* | `WAIT`, `WAKE`, and `REQUEUE` with counts 0 and 1, private, and again without "private" if that says ENOSYS. Times are relative. Its thread's end wakes **not private** |
 | **Go 1.24** *(traced)* | `WAIT` and `WAKE`, private |
 
-**The table:** 256 gates that live as long as the machine, one for all containers. A word's key is spread over them with a number from the machine's own randomness, so a program can't aim at another's gate.
+**The table:** 64 gates that live as long as the machine, one for all containers. A word's key is spread over them with a number from the machine's own randomness, so a program can't aim at another's gate.
 
 ```rust
 /// Two waiters with the same key wait for the same word.
@@ -690,7 +690,7 @@ impl State for Bucket {
     // is_over: there is no wake, or its `left` is 0
 }
 /// It lives in `Linux`, which is there as long as the machine.
-pub(crate) struct Futexes<S: Sys> { all: &'static [Gate<Bucket, ObjectL, S>; 256], /* … */ }
+pub(crate) struct Futexes<S: Sys> { all: &'static [Gate<Bucket, ObjectL, S>; 64], /* … */ }
 impl<S: Sys> Futexes<S> {
     /// Good under the family's lock, and at a thread's end. Returns how many.
     pub(crate) fn wake<H: Level>(&self, at: &mut At<'_, H>, key: Key, bits: NonZeroU32, most: u32) -> u32;
@@ -752,7 +752,7 @@ loop {
 | `a_moved_one_is_woken_there` | A requeue beside a wake of the second word. It's found in one of the two places, and never in both |
 | `two_at_a_word_that_dies` | 4.6: a word that is marked as its owner's end, beside a waiter that has just looked |
 
-*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
+*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
 
 *Done when* `first_mutex` runs a million times, `words` agrees with its record, and `crowd` ends.
 
@@ -955,7 +955,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 | `clock_nanosleep`, relative | the same. Clocks 0, 1, 7 and 11 work. An unknown bit in the flags is ignored |
 | … absolute | A time that has passed returns at once. A negative one is EINVAL |
 | … clocks 4, 5, 6 | EOPNOTSUPP. Clock 3 too, though clock_nanosleep(2) says EINVAL *(record)* |
-| … clocks 8 and 9 | EPERM: only somebody with a right of his own may wake a machine that sleeps. *But root in Docker has or hasn't that right* *(record)* |
+| … clocks 8 and 9 | EPERM (or EOPNOTSUPP where the host has no alarm clock; *recorded*): only somebody with a right of his own may wake a machine that sleeps |
 | … clock 2 | sleeps until the process has *used* so much time. **Unwritten until slice 5,** whose timers need the same: something that rings when a process has used its time |
 | cut short by a handler (slice 5) | EINTR, with what is left for a relative sleep, also with `SA_RESTART`. For an absolute one nothing is written |
 | `restart_syscall` | EINTR, if a program calls it by itself. **That is all of it here** |

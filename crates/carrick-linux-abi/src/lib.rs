@@ -33,6 +33,7 @@ mod fd;
 mod features;
 mod file_system;
 pub mod frame;
+mod futex;
 mod gives;
 mod machine;
 mod mapping;
@@ -71,6 +72,10 @@ pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
     FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
     choose_stack,
+};
+pub use futex::{
+    FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
+    FutexOperation,
 };
 pub use gives::Gives;
 pub use machine::{Sysinfo, WholeMachine};
