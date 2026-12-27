@@ -6,15 +6,14 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{Found, Remains},
+    family::{Found, Member, Remains},
     linux::{Early, LinuxThread},
     tests_beside,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
-    Word,
+    Cpu, Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom, Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
@@ -459,14 +458,12 @@ arguments! {
 }
 /// tkill(2). No such number is EINVAL. Then it goes like `kill`: nobody there (ESRCH) comes before a bad signal (EINVAL).
 pub(crate) fn tkill<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    let process = me.process.family.member.process_of(&mut cx.at, thread);
-    let process = process.ok_or(Errno::ESRCH)?;
-    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
+    send_to_thread(at, member, None, thread, args.signal.read())
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -478,16 +475,40 @@ arguments! {
 }
 /// tgkill(2). A thread of another process is nobody (ESRCH), and that also comes before a bad signal.
 pub(crate) fn tgkill<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
     args: TgkillArgs,
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
-    let is_its = |process: &Pid| Tid::first_of(*process) == first || wrong!(AnyProcessHasTheThread);
-    let process = me.process.family.member.process_of(&mut cx.at, thread);
-    let process = process.filter(is_its);
-    let process = process.ok_or(Errno::ESRCH)?;
-    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
+    let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
+    send_to_thread(at, member, process, thread, args.signal.read())
+}
+/// As [`send`], for one thread, found and reached in one hold of the family's lock.
+fn send_to_thread<S: Sys>(
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
+    process: Option<Tid>,
+    thread: Tid,
+    signal: Result<Option<Signal>, Errno>,
+) -> Result<(), Early> {
+    if wrong!(ABadSignalComesFirst) {
+        signal?;
+    }
+    let mut sent = Ok(());
+    let found = member.reaches(at, process, thread, |at, _, found| {
+        if let (Ok(Some(signal)), Found::Lives { member, runs }) = (signal, found) {
+            let its = must(runs, "somebody runs before the first process has a thread");
+            let its = (&*its.process, &*its.thread);
+            if let Err(why) = member.signals.gets(at, its, signal, To::Thread) {
+                sent = Err(why)
+            }
+        }
+    });
+    if !found {
+        return Err(Errno::ESRCH.into());
+    }
+    signal?;
+    Ok(sent?)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {

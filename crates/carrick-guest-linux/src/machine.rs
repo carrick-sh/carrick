@@ -4,10 +4,9 @@
 use crate::{
     Place, arguments,
     linux::{Early, LinuxThread},
-    start::about,
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, CpuMask, RoomForCpus, Sysinfo, Tid, WholeMachine};
+use carrick_linux_abi::{ByteCount, CpuMask, Errno, RoomForCpus, Sysinfo, Tid, WholeMachine};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
@@ -33,13 +32,23 @@ pub(crate) fn sched_getaffinity<S: Sys>(
     args: SchedGetaffinityArgs,
 ) -> Result<ByteCount, Early> {
     let SchedGetaffinityArgs { who, room, to } = args;
+    let exists = |cx: &mut Cx<'_, S>, who: Option<Tid>| match who {
+        None => Ok(()),
+        Some(who) => me
+            .process
+            .family
+            .member
+            .find(&mut cx.at, who)
+            .map(|_| ())
+            .ok_or(Errno::ESRCH),
+    };
     if wrong!(NobodyComesBeforeTheRoom) {
         let who = who.read()?;
-        about(cx, me, who)?;
+        exists(cx, who)?;
         room.read()?;
     } else {
         let _: RoomForCpus = room.read()?;
-        about(cx, me, who.read()?)?;
+        exists(cx, who.read()?)?;
     }
     let mut cpus = cx.kernel().cpus(&mut cx.at).each();
     if wrong!(TheFirstCpuIsForgotten) {
