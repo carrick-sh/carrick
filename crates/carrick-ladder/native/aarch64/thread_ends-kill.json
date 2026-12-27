@@ -1,0 +1,35 @@
+{
+  "program": "thread_ends",
+  "arch": "aarch64",
+  "program_sha256": "41d3b6c40bc695f1c9c96b808b9c15a842351567d5cdfb6c53a38c5cf8b7be33",
+  "args": [
+    "kill",
+    "200"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 39,
+  "stdout_sha256": "e9b5433c4a13e7514b5b8e785f545a13ee0bdf0267bef9308065c14f596c8eca",
+  "stdout": "threads that ended as they should: 200\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "a7bbaed8e18af3fa1b9019b375e4f3ad26bf78b946f0520b156b32804232d5f8",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      129,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
