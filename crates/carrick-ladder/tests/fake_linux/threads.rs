@@ -75,6 +75,14 @@ impl Family {
     fn joins(&mut self, id: u32, number: u32) {
         self.does(futex(number, WAIT, id))
     }
+    /// It makes no call until this word is there.
+    fn computes_until(&mut self, at: u64, n: u32) {
+        self.0.push(Step::Load(at));
+        self.0.push(Step::Until {
+            back: 1,
+            n: n.into(),
+        })
+    }
     /// Only this thread goes.
     fn leaves(&mut self) {
         self.0.push(Step::Call([EXIT, 0, 0]))
@@ -1398,31 +1406,36 @@ fn a_signal_to_a_second_thread_ends_its_process() {
 }
 
 /// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
-/// `clone` has answered, and none of the signals goes to whoever sent it.
+/// `clone` has answered. The handler asks which thread it is on, and none of the signals has gone to whoever sent it.
 #[test]
 fn a_signal_finds_a_new_and_busy_thread() {
+    const ALL_SENT: u64 = HANDLED + 8;
     let usr1 = Signal::SIGUSR1;
     let mut all = Family::new();
-    let handler = all.handler_marks(HANDLED, 1);
+    let handler = all.here();
+    all.is_told(GETTID, 2);
+    all.0.push(Step::Store(HANDLED, 1));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
     let second = all.here();
-    all.comes_to(FIRST);
-    all.finds_at(HANDLED, 1);
+    all.computes_until(HANDLED, 1);
+    all.computes_until(ALL_SENT, 1);
     all.leaves();
     let begins = all.here();
-    all.0.push(Step::Store(FAR, 0));
-    all.0.push(Step::Store(HANDLED, 0));
+    for word in [FAR, HANDLED, ALL_SENT] {
+        all.0.push(Step::Store(word, 0));
+    }
     all.catches(usr1, handler, 0, 0);
     all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
     for _ in 0..5 {
         all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
     }
-    // The new thread is still at its place, so nobody has run the handler yet.
-    all.finds_at(HANDLED, 0);
-    all.joins(2, NUMBER);
+    all.0.push(Step::Store(ALL_SENT, 1));
+    // The kernel clears it as the thread leaves, and that may already have happened.
+    all.computes_until(NUMBER.into(), 0);
     all.ends();
     alone("threads::a_signal_finds_a_new_and_busy_thread", || {
         let mut one = OneByOne::on(linux_with(2));
-        let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
         assert_eq!(end, EXITED, "the new thread took the signal, and no other");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
         stop(one.host)
@@ -1475,4 +1488,38 @@ fn a_sibling_cuts_a_read_of_the_input_short() {
         assert_eq!(end, Some(&(1, EXITED)), "the next read has what came late");
         stop(host)
     })
+}
+
+/// A process sends itself SIGCONT, which first takes the stop signals back from each of its threads. It comes back from `kill`, whether it
+/// has fewer threads than one hold looks at, as many or more. With exactly 64, which is one hold, it once never did.
+fn cont_comes_back_with(name: &str, threads: u32) {
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    for n in 2..=threads {
+        all.adds(sleeper, n, NUMBER);
+    }
+    all.does([KILL, 1, Signal::SIGCONT.get().into()]);
+    all.ends();
+    alone(name, || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE), "{threads} threads");
+        stop(one.host)
+    })
+}
+#[test]
+fn sigcont_comes_back_with_63_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_63_threads", 63)
+}
+#[test]
+fn sigcont_comes_back_with_64_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_64_threads", 64)
+}
+#[test]
+fn sigcont_comes_back_with_65_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_65_threads", 65)
 }

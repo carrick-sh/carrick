@@ -5,20 +5,22 @@
 //! and the model has something there that goes by the same name.
 use super::{
     about::{About, EVERYBODY, Memory, OfTheMemory},
-    fewer_in_the_model, signal, tests_beside, wrong,
+    fewer_in_the_model,
+    signal::{self, FromAChild},
+    tests_beside, wrong,
 };
 use carrick_arch::UserVa;
 use carrick_kernel::{ForkReady, Forked, Process, SiblingReady};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, SignalSet,
-    Status, Tid, ToGroup, WaitOptions, Whom,
+    AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, Status, Tid,
+    ToGroup, WaitOptions, Whom,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
     Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{InARow, check, must, stop};
+use carrick_wire::{Count, InARow, check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -508,7 +510,7 @@ impl<S: Sys> Known<S> {
         }
     }
     /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
-    /// on. Drop what comes back once the lock is open, and finish any >64-thread signal deliveries recorded in `pending`.
+    /// on. Drop what comes back once the lock is open.
     #[must_use]
     fn loses(
         &mut self,
@@ -516,7 +518,7 @@ impl<S: Sys> Known<S> {
         pid: Pid,
         how: Status,
         heir: Option<Pid>,
-        pending: &mut PendingPair<S>,
+        (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
         let (parent, belongs, about, the_rest) = match person {
@@ -563,52 +565,36 @@ impl<S: Sys> Known<S> {
         {
             planted::stays(&gone)
         }
-        let push_pending = |pending: &mut PendingPair<S>,
-                            member: &Ref<Member<S>>,
-                            walks: [Option<signal::PendingWalk<S>>; 2]| {
-            for walk in walks.into_iter().flatten() {
-                if let Some(slot) = pending.iter_mut().find(|slot| slot.is_none()) {
-                    *slot = Some((member.clone(), walk));
-                }
-            }
-        };
         if has_heirs
             && !parent.is_some_and(|parent| is_the_heir(parent))
             && let Some(heir) = heir
         {
             let (process, about) = (self.process(heir.pid), its_dead(heir, at));
-            let sent = (
-                about.map_or(SignalSet::EMPTY, |_| Signal::SIGCHLD.into()),
-                about,
-            );
-            let ((), more) = heir.signals.hears_of_a_child(at, process, sent, |at, _| {
+            let sent = about.map(|about| FromAChild::default().and_sigchld(about));
+            let sent = sent.unwrap_or_default();
+            let signals = &heir.signals;
+            let ((), rest) = signals.hears_of_a_child(at, process, sent, budget, |at, _| {
                 (heir.children).pulse(at, Children::orphans_are_here, Children::all_is_told)
             });
-            push_pending(pending, heir, more);
+            unfinished.heir = rest.map(|rest| (heir.clone(), rest))
         }
         let stays = parent.is_some_and(|parent| {
             let with_heirs = has_heirs && is_the_heir(parent);
             // Only an orphan's changes, and this one's parent lives.
             let own = parent.children.with(at, |all, _| all.at_its_end(pid));
-            let mut sent = own.map_or(SignalSet::EMPTY, SignalSet::from);
-            if own.is_none() && wrong!(NoSignalIsSigchld) {
-                sent = Signal::SIGCHLD.into()
-            }
-            let mut about = ChildNews::new(pid, EVERYBODY, how);
+            let own = own.or_else(|| wrong!(NoSignalIsSigchld).then_some(Signal::SIGCHLD));
+            let about = ChildNews::new(pid, EVERYBODY, how);
+            let mut sent = FromAChild::new(own, Some(about));
             // The orphans come first, as on real Linux, and one SIGCHLD is for all of them.
             if with_heirs
                 && !wrong!(ItsOwnSignalHidesTheOrphans)
                 && let Some(orphan) = its_dead(parent, at)
             {
-                sent = sent.with(Signal::SIGCHLD.into());
-                about = orphan
+                sent = sent.and_sigchld(orphan)
             }
             let process = self.process(parent.pid);
-            let (stays, more) = (parent.signals).hears_of_a_child(
-                at,
-                process,
-                (sent, Some(about)),
-                |at, remains| {
+            let (stays, rest) =
+                (parent.signals).hears_of_a_child(at, process, sent, budget, |at, remains| {
                     let mut stays = false;
                     let ends = |all: &mut Children<S>| {
                         // In the same hold, or whoever waits there could find one without the others.
@@ -619,9 +605,8 @@ impl<S: Sys> Known<S> {
                     };
                     (parent.children).pulse(at, ends, Children::all_is_told);
                     stays
-                },
-            );
-            push_pending(pending, parent, more);
+                });
+            unfinished.parent = rest.map(|rest| (parent.clone(), rest));
             stays
         });
         if !stays {
@@ -639,12 +624,13 @@ impl<S: Sys> Known<S> {
         &self,
         at: &mut At<'_, FamilyL>,
         who: Pid,
-    ) -> Option<(Ref<Member<S>>, signal::PendingWalk<S>)> {
+        budget: &mut signal::Budget,
+    ) -> Option<Told<S>> {
         let child = self.living(who)?;
         let AtItsParentsEnd(signal) = (child.about).itself(at, |itself| itself.at_its_parents_end);
         let signal = signal.filter(|_| !wrong!(ADeathIsNoSignal))?;
-        let more = (child.signals).hears_of_its_parent(at, self.process(who), signal)?;
-        Some((child.clone(), more))
+        let rest = (child.signals).hears_of_its_parent(at, self.process(who), signal, budget)?;
+        Some((child.clone(), rest))
     }
     /// Who gets the children of whoever is just [`Leaving`]: the nearest above it that wants orphans, or else the first process.
     /// PR_SET_CHILD_SUBREAPER(2const). Nobody does if that one isn't there any more. `below` is as far as somebody has looked already.
@@ -718,24 +704,55 @@ impl<S: Sys> Known<S> {
     }
 }
 
-/// Up to two >64-thread signal walks deferred until `FamilyL` is released.
-type PendingPair<S> = [Option<(Ref<Member<S>>, signal::PendingWalk<S>)>; 2];
+/// Who was told of a signal in a hold of the family's lock, and what is still to do for that.
+type Told<S> = (Ref<Member<S>>, signal::Rest<S>);
+/// Signals for processes with so many threads that a hold hasn't looked at all of them. Each of those who can hear of something in one hold
+/// has a place of its own, so there is always one.
+struct Unfinished<S: Sys> {
+    /// It has got another parent, and wanted to hear of that. The hold ends with the first whose signal isn't finished.
+    child: Option<Told<S>>,
+    /// It has got the children of whoever has left.
+    heir: Option<Told<S>>,
+    /// Its child has left. If it's the heir too, it hears of both here.
+    parent: Option<Told<S>>,
+}
+impl<S: Sys> Unfinished<S> {
+    const NOTHING: Self = Unfinished {
+        child: None,
+        heir: None,
+        parent: None,
+    };
+}
 /// What one hold of [`Known::leaves`] has done.
 #[must_use]
 struct AHold<S: Sys> {
     /// Whoever wanted to leave has left.
     is_done: bool,
     /// Drop them once the lock is open.
-    #[expect(dead_code, reason = "they only have to go")]
     gone: (Option<Person<S>>, Option<Leaving<S>>),
-    /// Any >64-thread signal walks to finish once `FamilyL` is open.
-    pending: PendingPair<S>,
+    /// For when the lock is open.
+    unfinished: Unfinished<S>,
 }
 impl<S: Sys> AHold<S> {
-    fn finish<H: Level>(&mut self, at: &mut At<'_, H>) {
-        for slot in &mut self.pending {
-            if let Some((member, pending)) = slot.take() {
-                member.signals.finish_walk(at, pending);
+    /// Nothing has happened yet, and nothing has to.
+    const BEGINS: Self = AHold {
+        is_done: true,
+        gone: (None, None),
+        unfinished: Unfinished::NOTHING,
+    };
+    /// Whoever hears of something in this hold hears of all of it. `between` comes before each hold that this takes.
+    fn finish<H: Level>(&mut self, at: &mut At<'_, H>, between: fn(&mut At<'_, H>)) {
+        let Unfinished {
+            child,
+            heir,
+            parent,
+        } = &mut self.unfinished;
+        for told in [child, heir, parent] {
+            if let Some((member, rest)) = told.take()
+                && rest.finishes(at, &member.signals, between).is_err()
+            {
+                // It should have stopped, and nobody has sent that with a call.
+                S::count(Count::UnknownCall)
             }
         }
     }
@@ -748,24 +765,20 @@ impl<S: Sys> Known<S> {
     /// has seen a part of an end can't end before the whole of it, and nor can anybody whom it tells or kills. On real Linux too an end is
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
+        let mut hold = AHold::BEGINS;
         who.signals.are_over(at);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
-            let done = |gone, pending| AHold {
-                is_done: true,
-                gone: (gone, None),
-                pending,
-            };
             if !self.knows(who) {
                 // Somebody else has done the rest.
-                return done(None, [None, None]);
+                return hold;
             }
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
             if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
-                let mut pending = [None, None];
-                let gone = self.loses(at, who.pid, how, None, &mut pending);
-                return done(Some(gone), pending);
+                let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
+                hold.gone.0 = Some(self.loses(at, who.pid, how, None, does));
+                return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
                 let who = must(self.living(who.pid), "it lives").clone();
@@ -773,25 +786,21 @@ impl<S: Sys> Known<S> {
                 self.leaving = Some(Leaving::new(who, how, batches))
             }
         }
-        self.goes_on(at, who)
+        self.goes_on(at, who, &mut hold);
+        hold
     }
     /// The next step of whoever is just leaving.
-    fn goes_on(&mut self, at: &mut At<'_, FamilyL>, for_whom: &Member<S>) -> AHold<S> {
+    fn goes_on(&mut self, at: &mut At<'_, FamilyL>, for_whom: &Member<S>, hold: &mut AHold<S>) {
         let mut leaving = must(self.leaving.take(), "somebody is leaving");
-        let mut pending = [None, None];
-        let gone = leaving.goes_on(self, at, &mut pending);
-        let is_done = leaving.is_over && ptr::eq(&raw const *leaving.who, for_whom);
-        let over = if leaving.is_over {
-            Some(leaving)
+        let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
+        hold.gone.0 = leaving.goes_on(self, at, does);
+        hold.is_done = leaving.is_over && ptr::eq(&raw const *leaving.who, for_whom);
+        let place = if leaving.is_over {
+            &mut hold.gone.1
         } else {
-            self.leaving = Some(leaving);
-            None
+            &mut self.leaving
         };
-        AHold {
-            is_done,
-            gone: (gone, over),
-            pending,
-        }
+        *place = Some(leaving)
     }
 }
 
@@ -854,7 +863,7 @@ impl<S: Sys> Leaving<S> {
         &mut self,
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
-        pending: &mut PendingPair<S>,
+        does: (&mut signal::Budget, &mut Unfinished<S>),
     ) -> Option<Person<S>> {
         if let Heir::IsAbove(below) = self.heir {
             self.heir = known.looks_for_an_heir(at, below)
@@ -870,7 +879,7 @@ impl<S: Sys> Leaving<S> {
             self.leaves_the_rest(known, at, heir.as_deref());
             None
         } else {
-            self.leaves_some(known, at, heir.as_deref(), pending)
+            self.leaves_some(known, at, heir.as_deref(), does)
         };
         let nobody = self.who.children.with(at, |all, _| all.is_empty());
         self.is_over = self.has_left && (nobody || wrong!(TheDeadStayBehind));
@@ -882,7 +891,7 @@ impl<S: Sys> Leaving<S> {
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
         heir: Option<&Member<S>>,
-        pending: &mut PendingPair<S>,
+        (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
     ) -> Option<Person<S>> {
         let dead_stay = heir.is_some_and(|heir| {
             heir.signals.what_remains(at) == Remains::Status || wrong!(IgnoredOrphanStays)
@@ -908,7 +917,8 @@ impl<S: Sys> Leaving<S> {
             let Some((pid, place, child)) = one else {
                 self.has_left = true;
                 let heir = heir.map(|heir| heir.pid);
-                return Some(known.loses(at, self.who.pid, self.how, heir, pending));
+                let does = (budget, unfinished);
+                return Some(known.loses(at, self.who.pid, self.how, heir, does));
             };
             match known.people.get_mut(&pid).map(|number| &mut number.person) {
                 Some(Person::Lives { parent, .. }) => *parent = heir.map(|heir| heir.pid),
@@ -920,14 +930,16 @@ impl<S: Sys> Leaving<S> {
             if let Some(heir) = heir {
                 let from = (self.who.pid, self.batches);
                 (heir.children).with(at, |all, _| all.gets_an_orphan(place, pid, child, from));
-                let more = known.hears_of_its_parents_end(at, pid);
+                if wrong!(EachHasItsOwnBudget) {
+                    *budget = signal::Budget::of_one_hold()
+                }
+                unfinished.child = known.hears_of_its_parents_end(at, pid, budget);
                 if wrong!(ADeadOrphanIsHeardTooEarly) {
                     let process = known.process(heir.pid);
-                    let sent = Signal::SIGCHLD.into();
-                    let _ = (heir.signals).hears_of_a_child(at, process, (sent, None), |_, _| ());
+                    let sent = FromAChild::new(Some(Signal::SIGCHLD), None);
+                    let _ = (heir.signals).hears_of_a_child(at, process, sent, budget, |_, _| ());
                 }
-                if more.is_some() {
-                    pending[0] = more;
+                if unfinished.child.is_some() {
                     return None;
                 }
             }
@@ -950,8 +962,14 @@ impl<S: Sys> Leaving<S> {
             if let Some(heir) = heir {
                 if wrong!(EachOfTheRestIsHeard) {
                     let process = known.process(heir.pid);
-                    let sent = Signal::SIGCHLD.into();
-                    let _ = (heir.signals).hears_of_a_child(at, process, (sent, None), |_, _| ());
+                    let sent = FromAChild::new(Some(Signal::SIGCHLD), None);
+                    let _ = (heir.signals).hears_of_a_child(
+                        at,
+                        process,
+                        sent,
+                        &mut signal::Budget::of_one_hold(),
+                        |_, _| (),
+                    );
                 }
                 let ended = Some(AnEnd { pid, group }).filter(|_| !wrong!(ADeadOrphanGoesUnheard));
                 (heir.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
@@ -1133,11 +1151,12 @@ impl<S: Sys> Member<S> {
                 if at_once.is_some() {
                     return (at_once, None);
                 }
-                let hold = known.goes_on(at, self);
+                let mut hold = AHold::BEGINS;
+                known.goes_on(at, self, &mut hold);
                 (asks(known, at), Some(hold))
             });
             if let Some(hold) = hold.as_mut() {
-                hold.finish(at);
+                hold.finish(at, signal::others_go_first::<S>);
             }
             drop(hold);
             if let Some(answer) = answer {
@@ -1400,10 +1419,12 @@ impl<S: Sys> Member<S> {
             anybody
         })
     }
-    /// Sends `signal` to everybody whom this process means by `whom`, as `kill(2)` has it.
+    /// Sends `signal` to everybody whom this process means by `whom`, as `kill(2)` has it. Says whether anybody is there. It's an error if the
+    /// signal would stop somebody, and the others have it all the same.
     ///
-    /// Scans processes and threads in budgeted portions (64 visits per hold) so no `FamilyL` or `SignalsL` hold
-    /// exceeds 6,000 steps (N7). Returns `Ok(anybody)` (`false` -> `ESRCH`), or `Err(Unwritten)` if a signal would stop a process.
+    /// The container may have very many processes, and each of them very many threads. So one hold has only so many looks for all of them
+    /// ([`signal::Budget`]). It ends with the first process whose signal isn't finished. That one is finished then, whether it stays in the
+    /// group or not, and the next hold goes on with the next number.
     pub(crate) fn send_to(
         &self,
         at: &mut At<'_, Top>,
@@ -1411,123 +1432,100 @@ impl<S: Sys> Member<S> {
         signal: Option<Signal>,
         to: signal::To,
     ) -> Result<bool, signal::Unwritten> {
-        let left_out = |pid| {
-            let first = pid == Pid::FIRST && !wrong!(EverybodyIsTheFirstToo);
-            let me = pid == self.pid && !wrong!(EverybodyIsMeToo);
-            whom == Whom::Everybody && (first || me)
-        };
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
-        let mut anybody = false;
-        let mut sent = Ok(());
-        let mut group_filter: Option<Option<Group>> = None;
-        let mut cursor_pid: Option<Pid> = None;
-        let mut last_pid = highest;
-        let mut resume: Option<(Ref<Member<S>>, signal::Walk)> = None;
+        let (mut anybody, mut sent) = (false, Ok(()));
+        let mut means = None;
         loop {
-            let next_step = self.family.known.with(at, |known, at| {
-                let group = *group_filter.get_or_insert_with(|| {
-                    let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
+            let hold = self.family.known.with(at, |known, at| {
+                // Whom it means is what that was when the call began.
+                let (first, last, group) = *means.get_or_insert_with(|| {
+                    match Means::new(whom, || self.group_now(known)) {
                         Means::One(one) => {
-                            let one = known
-                                .find(Tid::first_of(one))
-                                .map_or(one, |who| who.process);
+                            let process = known.find(Tid::first_of(one));
+                            let one = process.map_or(one, |who| who.process);
                             (one, one, None)
                         }
                         Means::Group(group) => (Pid::FIRST, highest, Some(group)),
                         Means::All => (Pid::FIRST, highest, None),
-                    };
-                    cursor_pid = Some(first);
-                    last_pid = last;
-                    group
+                    }
                 });
-                let start = cursor_pid?;
-                let mut budget = signal::Budget::ONE_HOLD;
-                let mut used_resume = false;
-                for (pid, person) in known.between(start, last_pid) {
+                let mut budget = signal::Budget::of_one_hold();
+                for (pid, person) in known.between(first, last) {
                     if budget.is_empty() {
                         return Some((pid, None));
                     }
-                    let its = person.belongs().map(|its| its.group);
-                    let found = match person {
-                        Person::Lives {
-                            parent: Some(Pid::FIRST),
-                            ..
-                        } if known.leaving.is_some() && wrong!(OrphansOnTheirWayAreMissed) => {
-                            if !wrong!(ClearIsFreeInBudget) {
-                                budget.spend_one();
-                            }
-                            continue;
-                        }
-                        Person::Lives {
-                            member, process, ..
-                        } => Found::Lives {
-                            member,
-                            process: process.as_ref(),
-                        },
-                        Person::Left { .. } if !wrong!(WhoeverIsOverIsNobody) => Found::Over,
-                        Person::Left { .. }
-                        | Person::Comes
-                        | Person::Thread { .. }
-                        | Person::OnlyAName(_) => {
-                            if !wrong!(ClearIsFreeInBudget) {
-                                budget.spend_one();
-                            }
-                            continue;
-                        }
-                    };
-                    if (group.is_some() && its != group) || left_out(pid) {
+                    let found = self.means_one(known, whom, group, (pid, person));
+                    anybody |= found.is_some();
+                    let (Some(signal), Some(Found::Lives { member, process })) = (signal, found)
+                    else {
                         if !wrong!(ClearIsFreeInBudget) {
-                            budget.spend_one();
+                            budget.spends_one();
                         }
                         continue;
-                    }
-                    anybody = true;
-                    let saved = if used_resume {
-                        None
-                    } else {
-                        used_resume = true;
-                        resume.as_ref()
                     };
-                    if let (Some(sig), Found::Lives { member, process }) = (signal, found) {
-                        let process = must(
-                            process,
-                            "somebody runs before the first process has a thread",
-                        );
-                        let walk = match saved {
-                            Some((prev, walk))
-                                if (ptr::eq(&raw const **prev, &raw const **member)
-                                    && walk.is_for(&member.signals))
-                                    || wrong!(WalkForgetsItsProcess) =>
-                            {
-                                *walk
-                            }
-                            _ => signal::Walk::deliver(&member.signals, sig, to),
-                        };
-                        match member.signals.step_walk(at, process, walk, &mut budget) {
-                            Ok(Some(more)) => {
-                                return Some((pid, Some((member.clone(), more))));
-                            }
-                            Ok(None) => {}
-                            Err(why) => sent = Err(why),
+                    let its = process.map(|process| &**process);
+                    let told = (member.signals).is_told(at, its, (signal, to), &mut budget);
+                    match told.map(|walk| signal::Rest::of(process, walk)) {
+                        Ok(None) => {}
+                        Ok(Some(rest)) => {
+                            return pid.after().map(|next| (next, Some((member.clone(), rest))));
                         }
-                    } else {
-                        budget.spend_one();
-                    }
-                    if budget.is_empty() {
-                        return pid.after().map(|next| (next, None));
+                        Err(why) => sent = Err(why),
                     }
                 }
                 None
             });
-            match next_step {
-                Some((next_pid, next_resume)) => {
-                    cursor_pid = Some(next_pid);
-                    resume = next_resume;
-                }
-                None => break,
+            let Some((next, told)) = hold else {
+                break;
+            };
+            let next = if told.is_some() && wrong!(AWalkCountsForTheNextToo) {
+                next.after().unwrap_or(next)
+            } else {
+                next
+            };
+            if let Some((member, rest)) = told {
+                let done = rest.finishes(at, &member.signals, signal::others_go_first::<S>);
+                sent = sent.and(done)
             }
+            means = means.map(|(_, last, group)| (next, last, group));
+            if means.is_some_and(|(next, last, _)| next > last) {
+                break;
+            }
+            signal::others_go_first::<S>(at)
         }
         sent.map(|()| anybody)
+    }
+    /// Whether [`send_to`](Self::send_to) means this one: `group` if there is one, or else everybody.
+    fn means_one<'a>(
+        &self,
+        known: &Known<S>,
+        whom: Whom,
+        group: Option<Group>,
+        (pid, person): (Pid, &'a Person<S>),
+    ) -> Option<Found<'a, S>> {
+        let is_first = pid == Pid::FIRST && !wrong!(EverybodyIsTheFirstToo);
+        let is_me = pid == self.pid && !wrong!(EverybodyIsMeToo);
+        let is_left_out = whom == Whom::Everybody && (is_first || is_me);
+        let its = person.belongs().map(|its| its.group);
+        if is_left_out || group.is_some() && its != group {
+            return None;
+        }
+        match person {
+            Person::Lives {
+                parent: Some(Pid::FIRST),
+                ..
+            } if known.leaving.is_some() && wrong!(OrphansOnTheirWayAreMissed) => None,
+            Person::Lives {
+                member, process, ..
+            } => Some(Found::Lives {
+                member,
+                process: process.as_ref(),
+            }),
+            Person::Left { .. } if !wrong!(WhoeverIsOverIsNobody) => Some(Found::Over),
+            Person::Left { .. } | Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => {
+                None
+            }
+        }
     }
     /// The family knows its first process from now on. A child's parent does that for it, in [`commit`](Member::commit).
     ///
@@ -1735,7 +1733,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
         let known = &self.family.known;
         let mut hold = known.with(at, |known, at| known.leaves(at, self, how));
-        hold.finish(at);
+        hold.finish(at, signal::goes_on_at_once);
         hold.is_done
     }
     /// Whether orphans from below come here from now on: PR_SET_CHILD_SUBREAPER(2const).

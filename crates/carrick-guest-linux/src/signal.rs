@@ -16,7 +16,7 @@ use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
     Cpu, Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom, Word,
 };
-use carrick_mem::{Ref, Sys};
+use carrick_mem::Sys;
 use carrick_sync::{
     Alerts, At, Current, Ended, Law, Level, Locked, MayWaitForever, SignalsL, Top, Until, wait_any,
 };
@@ -29,8 +29,8 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, OfProcess, PendingWalk, SentToMany, ThreadPlace, To, Unwritten, Walk, Whose,
-    until_a_signal,
+    Budget, ForThread, FromAChild, OfProcess, Rest, SOMEBODY_RUNS, SentToMany, ThreadPlace, To,
+    Unwritten, Whose, goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
@@ -496,6 +496,7 @@ pub(crate) fn tgkill<S: Sys>(
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
     send_to_thread(at, member, process, thread, args.signal.read())
 }
+/// Whoever can be sent a signal has a thread.
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,
@@ -508,24 +509,22 @@ fn send_to_thread<S: Sys>(
         signal?;
     }
     let mut sent = Ok(());
-    let mut more: Option<(Ref<Member<S>>, PendingWalk<S>)> = None;
+    let mut rest = None;
     let found = member.reaches(at, process, thread, |at, _, found| {
         if let (Ok(Some(signal)), Found::Lives { member, process }) = (signal, found) {
-            let proc_ref = must(
-                process,
-                "somebody runs before the first process has a thread",
-            );
-            let mut budget = state::Budget::ONE_HOLD;
-            let walk = state::Walk::deliver(&member.signals, signal, To::Thread(thread));
-            match member.signals.step_walk(at, proc_ref, walk, &mut budget) {
-                Ok(Some(walk)) => more = Some((member.clone(), PendingWalk::of(proc_ref, walk))),
-                Ok(None) => {}
+            let its = must(process, SOMEBODY_RUNS);
+            let budget = &mut Budget::of_one_hold();
+            let what = (signal, To::Thread(thread));
+            match (member.signals).is_told(at, Some(its), what, budget) {
+                Ok(walk) => {
+                    rest = Rest::of(process, walk).map(|rest| (member.clone(), rest));
+                }
                 Err(why) => sent = Err(why),
             }
         }
     });
-    if let Some((member, rest)) = more {
-        sent = member.signals.finishes(at, rest)
+    if let Some((member, rest)) = rest {
+        sent = rest.finishes(at, &member.signals, others_go_first::<S>)
     }
     if !found {
         return Err(Errno::ESRCH.into());

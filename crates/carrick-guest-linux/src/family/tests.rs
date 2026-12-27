@@ -694,8 +694,9 @@ fn ignored_children_leave_nothing() {
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
             let (remains, _) = parent.family.known.with(at, |_, at| {
+                let budget = &mut signal::Budget::of_one_hold();
                 (parent.signals)
-                    .hears_of_a_child(at, None, (SignalSet::EMPTY, None), |_, remains| remains)
+                    .hears_of_a_child(at, None, FromAChild::default(), budget, |_, remains| remains)
             });
             assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             wants_with_sigchld(at, &parent, ChildSignal::Default);
@@ -2090,6 +2091,157 @@ fn kill_past_others_stays_within_hold_budget() {
             });
         },
     )
+}
+/// As many threads more, that hold back what the first one does.
+fn has_threads(at: &mut At<'_, Top>, who: &Member<Fake>, how_many: u32, held_back: SignalSet) {
+    let first = Tid::first_of(who.pid);
+    who.signals.holds_back_only(at, first, held_back);
+    for n in 0..how_many {
+        let tid = Tid::new(10_000 + n).expect("a number");
+        who.signals.adds_an_entry(at, tid, held_back)
+    }
+}
+/// A parent ends. As many children as one hold takes want a signal then, and each has many threads. All of that has the looks of one
+/// hold together, and all of them have their signal in the end.
+#[test]
+fn a_parents_end_is_short() {
+    alone("family::tests::a_parents_end_is_short", || {
+        const WHAT: [(Signal, u32); 8] = [
+            (Signal::SIGUSR1, 0),
+            (Signal::SIGUSR1, 8),
+            (Signal::SIGUSR1, 60),
+            (Signal::SIGUSR1, 130),
+            (Signal::SIGCONT, 0),
+            (Signal::SIGCONT, 8),
+            (Signal::SIGCONT, 60),
+            (Signal::SIGCONT, 130),
+        ];
+        first_process_of_each(WHAT.len(), |what, at, first| {
+            let (signal, threads) = WHAT[what];
+            let parent = has_a_child(at, first);
+            let children: Vec<_> = (0..AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
+            for child in &children {
+                child.hears_of_its_parent(at, AtItsParentsEnd(Some(signal)));
+                has_threads(at, child, threads, signal.into())
+            }
+            let (_, steps) =
+                Fake::longest_hold(|| goes(&parent, &mut at.lend(), end_of(parent.pid)));
+            assert!(
+                steps <= STEPS_IN_ONE_HOLD.into(),
+                "steps in one hold: {steps}, with {signal:?} to {threads} threads more in each child"
+            );
+            for child in &children {
+                let waits = child.signals.waiting(at, Tid::first_of(child.pid));
+                assert_eq!(waits, signal.into(), "what waits for a child")
+            }
+            for child in &children {
+                goes(child, &mut at.lend(), end_of(child.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// One hold of an end may tell three: a child whose parent it was, whoever gets its children, and its own parent, which hears of two
+/// signals if an orphan comes to it. Each of them has 150 threads that hold everything back but for the last one, and that one has a
+/// handler for SIGCHLD and for SIGUSR1. So all of it is left over when the hold ends, and all of it is finished.
+#[test]
+fn all_who_hear_of_an_end_hear_all_of_it() {
+    alone("family::tests::all_who_hear_of_an_end_hear_all_of_it", || {
+        first_process_of_each(2, |what, at, first| {
+            const USR1: Signal = Signal::SIGUSR1;
+            const SIGCHLD: Signal = Signal::SIGCHLD;
+            let both = SignalSet::from(USR1).with(SIGCHLD.into());
+            // The parent gets the orphans itself, or the one above it does.
+            let above = has_a_child(at, first);
+            let parent = has_a_child(at, &above);
+            let ends = has_a_child_that_sends(at, &parent, Some(USR1));
+            let orphan = has_a_child(at, &ends);
+            goes(&orphan, &mut at.lend(), end_of(orphan.pid));
+            let heir = if what == 0 { &above } else { &parent };
+            heir.gets_orphans(at, Orphans::ComeHere);
+            for who in [&above, &parent] {
+                has_threads(at, who, 149, both)
+            }
+            let mut left = [false; 2];
+            loop {
+                let mut hold = (first.family.known)
+                    .with(at, |known, at| known.leaves(at, &ends, end_of(ends.pid)));
+                left[0] |= hold.unfinished.heir.is_some();
+                left[1] |= hold.unfinished.parent.is_some();
+                hold.finish(at, signal::others_go_first::<Fake>);
+                let Unfinished { child, heir, parent } = &hold.unfinished;
+                assert!(child.is_none() && heir.is_none() && parent.is_none());
+                if hold.is_done {
+                    break;
+                }
+            }
+            assert_eq!(left, [what == 0, true], "who isn't done when the lock is open");
+            let waits = [&above, &parent].map(|who| {
+                let waits = who.signals.waiting(at, Tid::first_of(who.pid));
+                [waits.has(SIGCHLD), waits.has(USR1)]
+            });
+            let expected = if what == 0 {
+                [[true, false], [false, true]]
+            } else {
+                [[false, false], [true, true]]
+            };
+            assert_eq!(waits, expected, "SIGCHLD and SIGUSR1, above and at the parent");
+            for who in [&parent, &above] {
+                goes(who, &mut at.lend(), end_of(who.pid))
+            }
+            while let Some(Got::Child(pid, _)) = asks(at, first, &anybody()) {
+                first.forgets(at, pid)
+            }
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
+/// `kill`, `sigaction` and the start of a handler go through hundreds of threads. Others have the CPU before each hold but the first.
+#[test]
+fn a_long_kill_gives_its_cpu_away() {
+    alone("family::tests::a_long_kill_gives_its_cpu_away", || {
+        first_process_of_each(3, |what, at, first| {
+            const USR1: Signal = Signal::SIGUSR1;
+            let child = has_a_child(at, first);
+            has_threads(at, &child, 199, USR1.into());
+            let (mut pauses, own) = (0, Tid::first_of(child.pid));
+            let catches = SigAction {
+                handler: 0x1000.into(),
+                ..SigAction::NONE
+            };
+            if what == 2 {
+                child.signals.wants(at, USR1, catches);
+                child.signals.holds_back_only(at, own, SignalSet::EMPTY);
+                let sent = first.send_to(at, Whom::One(child.pid), Some(USR1), signal::To::Process);
+                assert!(sent.is_ok())
+            }
+            let counts = || {
+                pauses += 1;
+                false
+            };
+            Fake::during_if(Place::Pauses, counts, || match what {
+                0 => {
+                    let whom = Whom::One(child.pid);
+                    let sent = first.send_to(at, whom, Some(USR1), signal::To::Process);
+                    assert!(matches!(sent, Ok(true)), "somebody is there")
+                }
+                1 => {
+                    let ignores = SigAction {
+                        handler: SigAction::IGNORE,
+                        ..SigAction::NONE
+                    };
+                    child.signals.wants(at, USR1, ignores);
+                }
+                // Its handler begins, and another SIGUSR1 has come by then.
+                _ => child.signals.apply_handler_mask(at, own, USR1, &catches),
+            });
+            // 200 threads and the look behind the last: 64 in each hold.
+            assert_eq!(pauses, 3, "how often it gives its CPU away, number {what}");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid])
+        })
+    })
 }
 /// As after `clone` for another thread of `of`.
 fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {

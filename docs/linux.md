@@ -600,6 +600,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.
   *Why:* No spinlock hold may run past 6,000 steps while other CPUs wait for the family's lock.
 
+- **SIGCONT and a signal that stops, sent at the same time to a process with more than 64 threads.**
+  Each takes the other kind back, 64 threads at a time. If the second one comes before the first is done, the second one wins, as on Linux, and the first is gone. But an older signal that the first one hadn't reached yet can go on waiting for a thread that holds it back, although on Linux it would be gone too. One after the other they do what Linux does *(record: `stops_and_conts`)*.
+  *Why:* As above. The first can't tell an older signal from one that has come since.
+
+- **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
+  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
+  *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
   It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks.
   *Why:* Nobody waits for a whole gigabyte to touch a page. A program whose threads use memory while another one replaces it can't rely on either.

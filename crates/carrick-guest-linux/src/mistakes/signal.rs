@@ -116,22 +116,38 @@ carrick_wire::mistakes! {
     OnlyFatalTakesCaughtSignal => [
         "carrick-kernel model::sleeps::many::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever",
         "carrick-kernel model::sleeps::one::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever"];
-    /// A portioned walk across processes applies the previous process's thread cursor to the next process.
-    WalkForgetsItsProcess => [
+    /// `kill` hasn't finished one process of a group when its hold ends, and takes the next one for finished too.
+    AWalkCountsForTheNextToo => [
         "carrick-kernel model::exits::many::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by",
         "carrick-kernel model::exits::one::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by"];
     /// A portioned `SIG_IGN` clear keeps deleting `for_thread` signals in later holds after a handler was installed.
     IgnoreClearRunsOnAfterHandler => [
         "carrick-guest-linux signal::state::tests::a_signal_after_a_later_handler_stays" says "a signal sent after the handler was set is gone"];
-    /// A portioned `SIGCONT`/stop clear keeps deleting `for_thread` signals in later holds after a newer stop/continue arrived.
+    /// SIGCONT clears stop signals in several holds, and goes on with that although a newer stop signal has come and has taken it back.
     StopContClearRunsOnAfterNew => [
         "carrick-guest-linux signal::state::tests::a_stop_after_sigcont_stays" says "a stop sent after SIGCONT is gone"];
     /// Clearing `for_thread` or skipping non-matching processes isn't counted in the spinlock hold budget.
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
+    AClearingBeginsAgain => [
+        "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_63_threads" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_64_threads" says "a walk gets on with each step",
+        "carrick-ladder threads::sigcont_comes_back_with_65_threads" says "a walk gets on with each step"];
+    /// A newer stop signal comes while an older one still clears SIGCONT, and the older one is gone. Real Linux keeps both.
+    ANewerOneDropsTheOlder => [
+        "carrick-guest-linux signal::state::tests::what_crosses_is_as_on_linux" says "what waits in the end"];
+    /// A process ends, and each of its children has as many looks in that hold as if it were alone there.
+    EachHasItsOwnBudget => [
+        "carrick-guest-linux family::tests::a_parents_end_is_short" says "steps in one hold"];
+    /// `kill` goes through thousands of threads, and nobody else has its CPU meanwhile.
+    AKillKeepsItsCpu => [
+        "carrick-guest-linux family::tests::a_long_kill_gives_its_cpu_away" says "how often it gives its CPU away"];
     /// When a child's end sends two signals past the first portion, the second overwrites the first's unfinished walk.
     SecondChildSignalIsDropped => [
+        "carrick-guest-linux family::tests::all_who_hear_of_an_end_hear_all_of_it" says "SIGCHLD and SIGUSR1, above and at the parent",
         "carrick-guest-linux signal::state::tests::both_child_signals_continue_past_portion" says "both unfinished child signals continued"];
     /// A child ends just before its parent sleeps in `rt_sigsuspend`. The signal waits, and so does the parent, for ever.
     ASleepOverWhatWaits => [
