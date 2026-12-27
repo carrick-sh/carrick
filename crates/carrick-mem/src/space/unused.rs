@@ -110,19 +110,14 @@ impl<S: Sys> Memory<S> {
     ///
     /// It isn't a part of its caller's frame, because hardly anybody comes here.
     #[inline(never)]
-    pub(crate) fn gives_back_unused(&self, at: &mut At<'_, ChangeL>) -> Looked {
+    pub(crate) fn gives_back_unused(&self, at: &mut At<'_, AskL>) -> Looked {
         let (seen, some_are_left) = self.frames.may_have_unused(at);
         if !some_are_left || wrong!(NobodyLooksForUnusedPages) {
             return Looked::AllAreUsed(seen);
         }
         S::with_me(|me, _| self.goes_over_all(at, me, seen)).unwrap_or(Looked::IsKilled)
     }
-    fn goes_over_all(
-        &self,
-        at: &mut At<'_, ChangeL>,
-        me: &Current<'_, S>,
-        seen: CameAlong,
-    ) -> Looked {
+    fn goes_over_all(&self, at: &mut At<'_, AskL>, me: &Current<'_, S>, seen: CameAlong) -> Looked {
         let mut gone = Pages(0);
         let mut last: Option<Ref<Space<S>>> = None;
         let ended = loop {
@@ -168,7 +163,7 @@ impl<S: Sys> Space<S> {
     /// turn.
     pub(super) fn gives_back_unused(
         &self,
-        at: &mut At<'_, ChangeL>,
+        at: &mut At<'_, AskL>,
         me: &Current<'_, S>,
         gone: &mut Pages,
     ) -> Result<(), Killed> {

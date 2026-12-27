@@ -49,6 +49,9 @@ pub type NameL = Rank<10>;
 pub type SizeL = Rank<12>;
 /// Who may change what is mapped in a space. That may be a lot.
 pub type ChangeL = Rank<15>;
+/// A program's turn to ask for memory. Its holder looks for unused pages, and stands in line. It may not ask a second time meanwhile, and
+/// nobody may wait for the turn with a space's list.
+pub type AskL = Rank<17>;
 /// A space's mappings, its pages and its page tables. Its holder is prompt.
 pub type LayoutL = Rank<20>;
 /// No lock: what runs at a drain point may take any spinlock, but can't sleep, wait or allocate.
@@ -81,6 +84,7 @@ impl MaySleep for PositionL {}
 impl MaySleep for NameL {}
 impl MaySleep for SizeL {}
 impl MaySleep for ChangeL {}
+impl MaySleep for AskL {}
 impl MaySleep for LayoutL {}
 impl MayAllocate for Top {}
 impl MayAllocate for PositionL {}

@@ -8,9 +8,9 @@ use carrick_arch::{Arch, CpuId, Gpa, Pages};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Note, Sys};
+use carrick_mem::{Asker, Memory, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
+    AlarmIs, AskL, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
     Timers, Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
@@ -342,15 +342,15 @@ impl Sys for OneEach {
         OneEach::here_is(Place::Counts(what))
     }
     /// Each CPU has one thread, so nobody waits for it.
-    fn pauses(at: &mut At<'_, ChangeL>) {
+    fn pauses(at: &mut At<'_, AskL>) {
         errands(&mut at.lend());
         OneEach::here_is(Place::Pauses)
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>, Option<&Note<OneEach>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>, Asker<'_, OneEach>) -> R) -> Option<R> {
         // SAFETY: `runs` got it from this CPU's thread, for ever.
         let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
         // SAFETY: the same thread is running.
-        Some(f(&unsafe { Current::new(word) }, None))
+        Some(f(&unsafe { Current::new(word) }, Asker::NOBODY))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {

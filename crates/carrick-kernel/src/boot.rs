@@ -18,7 +18,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    AskL, At, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -159,7 +159,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    pub(crate) give_way: fn(&mut At<'_, AskL>),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     pub(crate) allowed: fn(&S::Seat, &mut At<'_, Drain>) -> CpuSet,
     pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,

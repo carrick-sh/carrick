@@ -6,7 +6,7 @@ use crate::{
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
-use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
+use carrick_sync::{AskL, At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
@@ -166,7 +166,7 @@ impl<S: Sys> Heap<S> {
             Some(piece) => piece,
             None => {
                 // It may have waited for what was on its way back, and that was a piece.
-                let again = |at: &mut At<'_, H>| {
+                let again = |at: &mut At<'_, AskL>| {
                     (!wrong!(NobodyLooksForAPieceAgain))
                         .then(|| self.spare_piece(at, from, size))
                         .flatten()

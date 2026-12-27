@@ -11,8 +11,8 @@ use crate::{
     drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_mem::{Asker, Asks, Memory, Pocket, Ref, Sys, WasRefused};
+use carrick_sync::{AskL, At, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -118,7 +118,7 @@ loom::thread_local! {
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
     /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
-    static NOTE: Cell<*const ()> = Cell::new(null());
+    static ASKS: Cell<*const ()> = Cell::new(null());
     static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
@@ -258,9 +258,33 @@ fn sit_down<const ONE: bool>(cpu: usize) {
 pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
-/// It sees to a page fault from now on, and this is its note.
-pub fn faults<const ONE: bool>(note: &'static Note<Loom<ONE>>) {
-    NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
+/// A thread of a program that asks for memory.
+pub struct Asking<const ONE: bool> {
+    pub program: &'static Asks<Loom<ONE>>,
+    pub refused: WasRefused<Loom<ONE>>,
+    /// It sees to a page fault, and a call would go on without memory.
+    has_fault: bool,
+}
+fn asks<const ONE: bool>(
+    program: &'static Asks<Loom<ONE>>,
+    has_fault: bool,
+) -> &'static Asking<ONE> {
+    let refused = WasRefused::default();
+    let its = Box::leak(Box::new(Asking {
+        program,
+        refused,
+        has_fault,
+    }));
+    ASKS.with(|this| this.set(ptr::from_ref(its).cast()));
+    its
+}
+/// This CPU's thread is one of this program, and has a page fault.
+pub fn faults<const ONE: bool>(program: &'static Asks<Loom<ONE>>) -> &'static Asking<ONE> {
+    asks(program, true)
+}
+/// The same, and it makes a call.
+pub fn calls<const ONE: bool>(program: &'static Asks<Loom<ONE>>) {
+    asks(program, false);
 }
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
@@ -501,20 +525,23 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         }
     }
     /// Drains this CPU's list, as `Real::pauses` does. Whoever is ready runs whenever Loom wants that.
-    fn pauses(at: &mut At<'_, ChangeL>) {
+    fn pauses(at: &mut At<'_, AskL>) {
         drain_here::<Self>(&mut at.lend());
         if let Some(f) = ON_PAUSE.with(Cell::get) {
             f();
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Asker<'_, Self>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
         let me = unsafe { Current::new(me.as_ref()?) };
         // SAFETY: as above, from `faults`.
-        Some(f(&me, unsafe {
-            NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
-        }))
+        let its = unsafe { ASKS.with(Cell::get).cast::<Asking<ONE>>().as_ref() };
+        let asker = its.map_or(Asker::NOBODY, |its| Asker {
+            program: Some(its.program),
+            or_ends: its.has_fault.then_some(&its.refused),
+        });
+        Some(f(&me, asker))
     }
     fn before_claim() {
         home::<Self>()

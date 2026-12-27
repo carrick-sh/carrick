@@ -5,7 +5,7 @@ use crate::{
     container::Places,
     drain::{drain_here, drain_quietly},
 };
-use carrick_mem::{Map, Pooled, Ref, Space, Sys, Vacant};
+use carrick_mem::{Asks, Map, Pooled, Ref, Space, Sys, Then, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -45,6 +45,8 @@ pub struct Process<S: Sys> {
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
     container: Ref<Container<S>>,
+    /// Who of its threads asks for memory, and whether it ends because there was none.
+    pub(crate) asks: Asks<S>,
 }
 
 /// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
@@ -107,6 +109,7 @@ impl<S: Sys> Process<S> {
             space: Locked::new(CurrentSpace(Some(space))),
             role,
             container,
+            asks: Asks::default(),
         }
     }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
@@ -143,7 +146,7 @@ impl<S: Sys> Process<S> {
                 wrong!(ABorrowerCountsTooEarly),
             ];
             if isnt_counted.contains(&true) && space.others_have_it(at) {
-                space.lets_go(at, None)
+                space.lets_go(at, Then::GoesOn)
             }
         });
         self.members.with(at, |members, _| {
@@ -151,6 +154,7 @@ impl<S: Sys> Process<S> {
                 members.phase == Phase::Open,
                 "a process has ended before it had a thread",
             );
+            self.asks.has_one_more();
             members.add(place, thread)
         })
     }
@@ -169,6 +173,10 @@ impl<S: Sys> Process<S> {
         self.members.with(at, |members, at| {
             if !wrong!(AThreadJoinsAnEnd) {
                 members.goes_on_with(at, maker)?
+            }
+            // Before it runs. Its maker still counts, so the count can't come to 0 in between.
+            if !wrong!(ANewThreadIsntCounted) {
+                self.asks.has_one_more()
             }
             members.add(place, thread);
             // In here, so that whoever finds it finds a thread that has begun.
@@ -325,10 +333,17 @@ impl<S: Sys> Process<S> {
             };
             let space = self.space.with(&mut at, |now, _| now.0.take());
             if let Some(space) = space {
-                let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
-                space.lets_go(&mut at, note);
+                let is_silent = match wrong!(OnlyTheRefusedOneSaysSo) {
+                    true => !thread.was_refused.is_so(),
+                    false => wrong!(TheSpaceGetsNoNote),
+                };
+                let then = match is_silent {
+                    true => Then::GoesOn,
+                    false => self.asks.then(&mut at),
+                };
+                space.lets_go(&mut at, then);
                 if wrong!(TheNoteGoesWithTheSpace) {
-                    thread.note.goes()
+                    self.asks.has_one_less(&mut at)
                 }
             }
             if let Some(loan) = loan {
@@ -360,7 +375,7 @@ impl<S: Sys> Process<S> {
         }
         self.container.leave(&mut at, number, end);
         if wrong!(TheNoteGoesBeforeTheStack) {
-            thread.note.goes();
+            self.asks.has_one_less(&mut at);
             drain_quietly::<S>(&mut at.lend())
         }
     }
@@ -879,7 +894,7 @@ impl<S: Sys> OldSpace<S> {
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.lets_go(at, None)
+            space.lets_go(at, Then::GoesOn)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);

@@ -119,6 +119,15 @@ carrick_wire::mistakes! {
     /// and all the program's pages come back a moment later.
     TheSpaceGetsNoNote => ["carrick-ladder an_end_waits_for_a_cpu_that_has_the_space"
         says "nobody waits for a CPU that has the space"];
+    /// A program was refused a page, and the last of its threads to go is another one than the one that was refused. It lets go of the space
+    /// without a word.
+    OnlyTheRefusedOneSaysSo => ["carrick-ladder in_line::its_memory_goes_with_a_sibling"
+        says "nobody waits for a CPU that has the space"];
+    /// A process doesn't count a new thread. So the first one that goes takes the note with it, and another one still has all the memory.
+    ANewThreadIsntCounted => ["carrick-ladder in_line::a_program_ends_with_all_its_threads_before_anybody_else"
+        says "PAGE: a stack comes back that its program doesn't know"];
+    /// A thread says that it has gone, and then its CPU gives its stack back.
+    AThreadGoesBeforeItsStack => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "LEAVE: a space goes, and a program still has it"];

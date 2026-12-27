@@ -5,6 +5,7 @@
 )]
 use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
+    asks::Then,
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Heap, Room},
     list::SLOTS,
@@ -14,8 +15,8 @@ use crate::{
 };
 use carrick_arch::{Arch, CpuId, Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Drain, Errand, Gate, HeapL, Level, Locked, MayAllocate, MaySleep, Prompt, State,
-    Top,
+    AskL, At, AtomU64, Drain, Errand, Gate, HeapL, Level, Locked, MayAllocate, MaySleep, Prompt,
+    State, Top,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
@@ -589,7 +590,7 @@ struct FreeFrames<S: Sys> {
 ///    spaces. Whoever is through with one stands in line itself. So each thread looks at most once while the others wait for it, unless
 ///    it has found something for them.
 /// 5. **Who is refused, and ends of it.** A page fault without memory always ends its program. So the hold that refuses it notes that
-///    (`ends`), and nobody else is refused until all has gone that goes with that program: [`Note`]. What comes back goes to the line
+///    (`ends`), and nobody else is refused until all has gone that goes with that program: [`Whose`]. What comes back goes to the line
 ///    meanwhile. Only a piece of the heap can take a frame's place. If one has come back by now, the program goes on, and the note is
 ///    taken back in the same function (`take_or_with`). Whoever has asked for a call, or for a launch, may live on without the memory, so
 ///    nothing is noted for him.
@@ -607,9 +608,9 @@ struct FreeFrames<S: Sys> {
 /// waits for it. So at most one program at a time is noted. If its memory isn't enough for the next one, that one is refused then, and
 /// is the next to be noted.
 ///
-/// This goes for a program with one thread. A second one could stand in line itself, behind the note of the first, and that would wait
-/// for its own program's end. Whoever brings threads (slice 4) has to change that: SLICES.md,
-/// "The builders' gap list".
+/// That goes for a program with many threads too. Only one of them stands in line at a time, and the others hear of the refusal without
+/// that: [`Asks`](crate::Asks). The note is the program's, so it goes with the last of them. They go on several CPUs, and a sibling's stack may still be
+/// on another one's list by then. So the hold that strikes out the last note has the first in line wait for each CPU that gives.
 ///
 /// A kill takes nobody out of the line, because the wait is short. Whatever the killed one gets, it gives back as it ends. And a kill
 /// notes nothing: the killed one may itself stand in line, or wait for somebody who does.
@@ -625,7 +626,7 @@ struct Line {
     /// CPUs whose [`Pocket`] the first in line still waits for (`pockets`). Kept separate from
     /// `waits_for` so emptying a drain list never clears a pocket wait and vice versa.
     waits_pockets: PocketCpus,
-    /// A program has been refused, and ends of it. So many [`Note`]s of it are still there, and its memory isn't back before that.
+    /// A program has been refused, and ends of it. So many notes ([`Whose`]) of it are still there, and its memory isn't back before that.
     ///
     /// Bare: a count of notes, at most two.
     ends: u32,
@@ -675,6 +676,12 @@ pub(crate) enum Got<S: Sys, T> {
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
 struct Lengths([u8; 2]);
+/// What somebody wants who has found none.
+#[derive(Clone, Copy)]
+struct Wants {
+    lengths: Lengths,
+    owners: Owners,
+}
 /// What somebody in line wants.
 #[derive(Clone, Copy, Debug)]
 struct Wish {
@@ -891,7 +898,7 @@ impl<S: Sys> Frames<S> {
             alone: S::U64::new(0),
             asks_pocket: S::U64::new(0),
             is_gone: Gone {
-                thread: S::U64::new(0),
+                program: S::U64::new(0),
                 space: S::U64::new(0),
             },
             // SAFETY: these frames are nobody else's, and zero is a word.
@@ -1210,7 +1217,7 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn take_one_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        instead: impl FnOnce(&mut At<'_, AskL>) -> Option<T>,
     ) -> Result<Got<S, T>, NoMemory> {
         self.take_or_with(at, Lengths([0, 0]), Owners::One, None, instead)
     }
@@ -1236,117 +1243,170 @@ impl<S: Sys> Frames<S> {
         lengths: Lengths,
         owners: Owners,
         may: Option<MayAllocateNow>,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        instead: impl FnOnce(&mut At<'_, AskL>) -> Option<T>,
     ) -> Result<Got<S, T>, NoMemory> {
         if lengths.0[1] > LARGEST {
             return Err(NoMemory);
         }
-        let gives = || self.gives.load(Relaxed);
-        let before = Cell::new(0);
         // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
         let may_allocate = match may {
             Some(MayAllocateNow::Yes) => true,
             Some(MayAllocateNow::No) => false,
             None => S::may_allocate(),
         };
-        let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
+        let (mut instead, mut other) = (Some(instead), None);
+        let mut looks = |at: &mut At<'_, AskL>| instead.take().and_then(|instead| instead(at));
+        let mut found = None;
+        if may_allocate {
+            if wrong!(OwnPocketEmptiedBeforeFirstTry) {
+                self.empty_pocket(at);
+            }
+            found = (self.free).with(at, |free, _| free.there_now(lengths, owners));
+            if found.is_none() && !wrong!(NobodyWaitsForMemory) {
+                found = self.asks(at, Wants { lengths, owners }, &mut |at| {
+                    other = looks(at);
+                    other.is_some()
+                })
+            }
+        }
+        match found {
+            Some(found) => Ok(Got::Run(self.begins(found))),
+            None => {
+                let other = other.or_else(|| looks(&mut at.lend()));
+                other.map(Got::Instead).ok_or(NoMemory)
+            }
+        }
+    }
+    /// There was none at once. If a program wants it, only one of its threads at a time comes further than this: [`Asks`](crate::Asks).
+    ///
+    /// It isn't a part of its caller's frame, because hardly anybody comes here.
+    #[inline(never)]
+    fn asks<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        wants: Wants,
+        looks: &mut dyn FnMut(&mut At<'_, AskL>) -> bool,
+    ) -> Option<Found<S>> {
+        let in_turn = S::with_me(|me, asker| {
+            let program = asker.program.filter(|_| !wrong!(EachThreadStandsInLine))?;
+            let program = Some(program).filter(|_| !wrong!(TheTurnComesAfterTheLook))?;
+            Some(program.in_turn(at, me, |at| self.looks_and_waits(at, wants, &mut *looks)))
+        });
+        match in_turn.flatten() {
+            Some(answer) => answer.flatten(),
+            None => self.looks_and_waits(&mut at.lend(), wants, looks).0,
+        }
+    }
+    /// For whoever has its program's turn, or needs none.
+    fn looks_and_waits(
+        &self,
+        at: &mut At<'_, AskL>,
+        Wants { lengths, owners }: Wants,
+        looks: &mut dyn FnMut(&mut At<'_, AskL>) -> bool,
+    ) -> (Option<Found<S>>, Then) {
+        let gives = || self.gives.load(Relaxed);
+        let before = Cell::new(0);
         let is_looking = Cell::new(false);
         let has_pockets = Cell::new(false);
-        let tries = |at: &mut At<'_, H>| {
+        let tries = |at: &mut At<'_, AskL>| {
             self.free.with(at, |free, _| {
-                if !may_allocate {
-                    return None;
-                }
                 if wrong!(NotesBeforeItsInLine) {
                     before.set(gives())
                 }
                 let found = free.there_now(lengths, owners);
-                match (is_looking.get(), found.is_none() && may_wait) {
+                match (is_looking.get(), found.is_none()) {
                     (false, true) => free.looking += 1,
                     (true, false) => free.has_looked(gives()),
                     _ => (),
                 }
-                is_looking.set(found.is_none() && may_wait);
+                is_looking.set(found.is_none());
                 has_pockets.set(!free.pockets.is_empty());
                 found
             })
         };
-        let (mut instead, mut other) = (Some(instead), None);
-        let mut looks = |at: &mut At<'_, H>| instead.take().and_then(|instead| instead(at));
-        let wait_for = |at: &mut At<'_, H>,
-                        before_unused: bool,
-                        has_looked: Option<CameAlong>,
-                        other: &mut Option<T>,
-                        looks: &mut dyn FnMut(&mut At<'_, H>) -> Option<T>| {
-            S::with_me(|me, note| {
-                let wish = Wish {
-                    lengths,
-                    owners: if wrong!(AWishInLineIsOneRun) {
-                        Owners::One
-                    } else {
-                        owners
-                    },
-                    or_ends: note.is_some(),
-                    before_unused,
-                    has_looked,
-                };
-                let answer = self.free.wait_prompt_after(at, me, wish, |free| {
-                    let mut gives = gives();
-                    if wrong!(NotesBeforeItsInLine) {
-                        gives &= before.get()
+        let mut then = Then::GoesOn;
+        let mut wait_for =
+            |at: &mut At<'_, AskL>, before_unused: bool, has_looked: Option<CameAlong>| {
+                S::with_me(|me, asker| {
+                    let late = asker.program.filter(|_| wrong!(TheTurnComesAfterTheLook));
+                    if let Some(program) = late {
+                        program.takes(at, me);
                     }
-                    if before_unused || wrong!(LooksUnusedBeforePockets) {
-                        self.ask_pockets(free);
-                    } else {
-                        // Pockets were emptied before looking, and `looking` stayed up since.
-                        check(
-                            free.pockets.is_empty(),
-                            "PAGE: a pocket appeared while looking for unused pages",
-                        );
-                    }
-                    free.has_looked(gives);
-                    free.line.join(gives, free.pockets)
-                });
-                if !before_unused && matches!(answer, Answer::Refused) {
-                    *other = looks(at);
-                    if let Some(note) = note {
-                        // The hold that refused it has noted that a program ends. So it does, or that is taken back.
-                        if other.is_none() || wrong!(WhoGoesOnStaysNoted) {
-                            note.is_here.store(1, Relaxed)
+                    let wish = Wish {
+                        lengths,
+                        owners: if wrong!(AWishInLineIsOneRun) {
+                            Owners::One
                         } else {
-                            self.free.with(at, |free, _| free.line.ends = 0)
+                            owners
+                        },
+                        or_ends: asker.or_ends.is_some(),
+                        before_unused,
+                        has_looked,
+                    };
+                    let answer = self.free.wait_prompt_after(at, me, wish, |free| {
+                        let mut gives = gives();
+                        if wrong!(NotesBeforeItsInLine) {
+                            gives &= before.get()
+                        }
+                        if before_unused || wrong!(LooksUnusedBeforePockets) {
+                            self.ask_pockets(free);
+                        } else {
+                            // Pockets were emptied before looking, and `looking` stayed up since.
+                            check(
+                                free.pockets.is_empty(),
+                                "PAGE: a pocket appeared while looking for unused pages",
+                            );
+                        }
+                        free.has_looked(gives);
+                        free.line.join(gives, free.pockets)
+                    });
+                    if !before_unused && matches!(answer, Answer::Refused) {
+                        let has_another = looks(at);
+                        if let Some(refused) = asker.or_ends {
+                            // The hold that refused it has noted that a program ends. So it does, or that is taken back.
+                            if !has_another || wrong!(WhoGoesOnStaysNoted) {
+                                refused.is_so_now()
+                            } else {
+                                self.free.with(at, |free, _| free.line.ends = 0)
+                            }
+                            if !has_another || wrong!(WhoFindsAPieceEndsItsProgram) {
+                                then = Then::Ends
+                            }
+                        } else if wrong!(ARefusedCallEndsItsProgram) {
+                            then = Then::Ends
                         }
                     }
-                }
-                answer
-            })
-        };
-        if wrong!(OwnPocketEmptiedBeforeFirstTry) {
-            self.empty_pocket(at);
-        }
+                    if let Some(program) = late {
+                        program.gives_back(at, then)
+                    }
+                    if let (Some(program), Answer::CheckUnused | Answer::LooksAgain) =
+                        (asker.program, &answer)
+                        && wrong!(TheTurnGoesBackTooEarly)
+                    {
+                        program.gives_back(at, Then::GoesOn);
+                        program.takes(at, me);
+                    }
+                    answer
+                })
+            };
+        // From here on it has the turn, and this try is the first one that raises `looking`. It may be on another CPU by now than at its
+        // very first try, so what it does about pockets begins with that of the CPU it is on now.
         let mut found = tries(at);
         // Empty this CPU's own pocket only after the first try fails, so untouched pocket pages
         // aren't thrown back on every multi-page request when the free list already has room.
-        if found.is_none()
-            && may_wait
-            && !wrong!(OwnPocketNotEmptiedBeforeWait)
-            && self.empty_pocket(at)
-        {
+        if found.is_none() && !wrong!(OwnPocketNotEmptiedBeforeWait) && self.empty_pocket(at) {
             found = tries(at);
         }
         let mut pockets_checked = false;
-        while found.is_none() && may_wait {
+        while found.is_none() {
             // Reclaim other CPUs' pockets before dropping unused program pages, so no program loses
             // pages while free frames still sit idle in pockets. `has_pockets` from `tries` stays
             // sound because `free.looking` is raised and blocks any new pocket refill.
             if !pockets_checked && !wrong!(LooksUnusedBeforePockets) && has_pockets.get() {
-                match wait_for(at, true, None, &mut other, &mut looks) {
+                match wait_for(at, true, None) {
                     Some(Answer::Has(has)) => found = Some(has),
-                    Some(Answer::CheckUnused) => {
-                        pockets_checked = true;
-                        continue;
-                    }
-                    Some(Answer::LooksAgain) => continue,
+                    Some(Answer::CheckUnused) => pockets_checked = true,
+                    Some(Answer::LooksAgain) => (),
                     Some(Answer::Refused) => break,
                     None => {
                         self.free.with(at, |free, _| free.has_looked(gives()));
@@ -1357,7 +1417,7 @@ impl<S: Sys> Frames<S> {
             }
             pockets_checked = true;
             // Nobody is refused as long as somebody has pages that nobody has used.
-            let has_looked = match S::memory().gives_back_unused(&mut at.lend()) {
+            let has_looked = match S::memory().gives_back_unused(at) {
                 Looked::GaveBack => {
                     found = tries(at);
                     continue;
@@ -1366,7 +1426,7 @@ impl<S: Sys> Frames<S> {
                 Looked::IsKilled => None,
             };
             // From here on it's one hold in which it looks again, notes who gives, and stands in line.
-            match wait_for(at, false, has_looked, &mut other, &mut looks) {
+            match wait_for(at, false, has_looked) {
                 Some(Answer::Has(has)) => found = Some(has),
                 Some(Answer::CheckUnused | Answer::LooksAgain) => (),
                 Some(Answer::Refused) => break,
@@ -1377,13 +1437,7 @@ impl<S: Sys> Frames<S> {
                 }
             }
         }
-        match found {
-            Some(found) => Ok(Got::Run(self.begins(found))),
-            None => {
-                let other = other.or_else(|| looks(at));
-                other.map(Got::Instead).ok_or(NoMemory)
-            }
-        }
+        (found, then)
     }
     /// It's zeros from now on.
     fn begins(&self, (run, used): Found<S>) -> Run<S> {
@@ -1937,7 +1991,7 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
         frames.alone.clear_bits(cpu, Relaxed);
         free.unused.0 += 1;
     }
-    for whose in [Whose::AThreads, Whose::ASpaces] {
+    for whose in [Whose::AProgram, Whose::ASpace] {
         let is_gone = frames.is_gone.of(whose);
         if is_gone.load(Relaxed) == u64::from(id) + 1 {
             is_gone.store(0, Relaxed);
@@ -1946,84 +2000,75 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
                 less.is_some() || wrong!(NobodyWaitsForItsEnd),
                 "PAGE: a note is struck out, and there was none",
             );
-            free.line.ends = less.unwrap_or(0)
+            free.line.ends = less.unwrap_or(0);
+            // The rest of that program may still be on other CPUs' lists. Whoever is the first in line has become so before that, and
+            // didn't wait for them.
+            if free.line.ends == 0 && !wrong!(OnlyTheLastOneToGoIsWaitedFor) {
+                free.line.waits_for |= frames.gives.load(Relaxed)
+            }
         }
     }
     if !wrong!(NobodySaysThatAllIsBack) {
         free.line.gave_all(cpu)
     }
 }
-/// A program ends because it was refused a page, and nobody else is refused before all has gone that goes with it. This says
-/// what that is. There is one such program at a time, and it has up to two of these:
+/// A program ends because it was refused a page, and nobody else is refused before all has gone that goes with it. These two say what that
+/// is. There is one such program at a time:
 ///
-/// 1. The program's thread has one from the refusal on. It goes once the thread's stack is back.
-/// 2. If nobody else has the program's space, that gets one too, in the hold in which the thread lets go of it:
+/// 1. The program has a note from the refusal on. It goes once the stacks of all its threads are back: [`Asks::has_one_less`](crate::Asks::has_one_less).
+/// 2. If nobody else has the program's space, that gets one too, in the hold in which the program lets go of it:
 ///    [`Space::lets_go`](crate::Space::lets_go). It goes with the last of the space, perhaps on another CPU.
 ///
-/// If the owner of one goes, and the list of the CPU that it goes on is empty, that one is struck out. The next in line is refused once
-/// both are.
-pub struct Note<S: Sys> {
-    /// 1 if this one has it.
-    is_here: S::U64,
-    whose: Whose,
-}
+/// If the owner of one goes, and the list of the CPU that it goes on is empty, that one is struck out. Once both are, the next in line waits
+/// for each CPU that still has something on its list, and is refused only after that.
 #[derive(Clone, Copy, Debug)]
 enum Whose {
-    AThreads,
-    ASpaces,
+    AProgram,
+    ASpace,
 }
-/// For each of the two [`Note`]s the number of the CPU that has just put the last of its owner on its list, plus 1. Only that CPU does
-/// anything with it.
+/// For each of the two the number of the CPU that has just put the last of its owner on its list, plus 1. Only that CPU does anything with
+/// it.
 struct Gone<S: Sys> {
-    thread: S::U64,
+    program: S::U64,
     space: S::U64,
 }
 impl<S: Sys> Gone<S> {
     fn of(&self, whose: Whose) -> &S::U64 {
         match whose {
-            _ if wrong!(OneNoteHidesTheOther) => &self.thread,
-            Whose::AThreads => &self.thread,
-            Whose::ASpaces => &self.space,
+            _ if wrong!(OneNoteHidesTheOther) => &self.program,
+            Whose::AProgram => &self.program,
+            Whose::ASpace => &self.space,
         }
     }
-}
-/// A thread's.
-impl<S: Sys> Default for Note<S> {
-    fn default() -> Self {
-        Note::of(Whose::AThreads)
-    }
-}
-impl<S: Sys> Note<S> {
-    fn of(whose: Whose) -> Self {
-        let is_here = S::U64::new(0);
-        Note { is_here, whose }
-    }
-    /// Then its owner's program asks for no more memory, and never goes on.
-    pub fn is_here(&self) -> bool {
-        self.is_here.load(Relaxed) != 0
-    }
-    /// Its owner goes, and all that it had is on this CPU's list. If that was a thread, its stack is too.
-    pub fn goes(&self) {
-        if self.is_here() && !wrong!(NobodySaysThatItsGone) {
-            self.is_here.store(0, Relaxed);
-            gives_soon::<S>();
-            let cpu = u64::from(S::A::cpu().id.0) + 1;
-            let is_gone = S::memory().frames.is_gone.of(self.whose);
-            is_gone.store(cpu, Relaxed)
+    /// All that its owner had is on this CPU's list.
+    fn is(&self, whose: Whose) {
+        if wrong!(NobodySaysThatItsGone) {
+            return;
         }
+        gives_soon::<S>();
+        let cpu = u64::from(S::A::cpu().id.0) + 1;
+        self.of(whose).store(cpu, Relaxed)
+    }
+}
+/// The stack of the last thread is on this CPU's list, and its program was refused a page.
+pub(crate) fn a_refused_program_is_gone<S: Sys>() {
+    if !wrong!(TheProgramPassesItsNoteOn) {
+        S::memory().frames.is_gone.is(Whose::AProgram)
     }
 }
 /// The last field of a [`Space`](crate::Space). When it goes, all else that the space had is on this CPU's list.
 pub(crate) struct Last<S: Sys> {
     /// How many programs have the space. It changes only under the lock of the free frames.
     programs: S::U64,
-    note: Note<S>,
+    /// 1 if a refused program was the last one that had it.
+    is_noted: S::U64,
 }
 impl<S: Sys> Last<S> {
     pub(crate) fn new() -> Last<S> {
-        let programs = S::U64::new(0);
-        let note = Note::of(Whose::ASpaces);
-        Last { programs, note }
+        Last {
+            programs: S::U64::new(0),
+            is_noted: S::U64::new(0),
+        }
     }
     pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>) {
         S::memory().frames.free.with(at, |_, _| {
@@ -2036,7 +2081,7 @@ impl<S: Sys> Last<S> {
     }
     /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
     /// moment, exactly one of them was the last.
-    pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+    pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, then: Then) {
         #[cfg(carrick_planted)]
         if wrong!(TwoHoldsForOneCount) {
             let free = &S::memory().frames.free;
@@ -2048,15 +2093,11 @@ impl<S: Sys> Last<S> {
             let rest = must(rest, "a program lets go of a space twice");
             self.programs.store(rest, Relaxed);
             let is_the_last = rest == 0 && !wrong!(TheLastKeepsTheNote);
-            if let Some(note) = note.filter(|note| note.is_here())
-                && (is_the_last || wrong!(TheNoteWaitsForASharedSpace))
-            {
-                if wrong!(TheThreadPassesItsNoteOn) {
-                    note.is_here.store(0, Relaxed)
-                } else {
+            if then == Then::Ends && (is_the_last || wrong!(TheNoteWaitsForASharedSpace)) {
+                if !wrong!(TheProgramPassesItsNoteOn) {
                     free.line.ends += 1
                 }
-                self.note.is_here.store(1, Relaxed)
+                self.is_noted.store(1, Relaxed)
             }
         })
     }
@@ -2067,7 +2108,9 @@ impl<S: Sys> Drop for Last<S> {
             self.programs.load(Relaxed) == 0,
             "LEAVE: a space goes, and a program still has it",
         );
-        self.note.goes()
+        if self.is_noted.load(Relaxed) != 0 {
+            S::memory().frames.is_gone.is(Whose::ASpace)
+        }
     }
 }
 /// One less has each of the `pages`, which are those of a list that nobody has any more. The frames that nobody else has go back at

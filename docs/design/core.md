@@ -454,6 +454,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 0 | `Top` | — | nothing held | |
 | 10 | `ClaimL` | sleeping, wait forever | a file position, one name in one directory, one file's size | per object |
 | 15 | `ChangeL` | sleeping, wait forever | who may change what is mapped in a space, however long that takes | per space |
+| 17 | `AskL` | sleeping, prompt | whose turn it is to ask for memory for a program | per process |
 | 20 | `LayoutL` | sleeping, prompt | an address space's mappings, its pages and their entries in the page tables | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |

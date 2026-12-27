@@ -10,10 +10,10 @@ use crate::{
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Asker, Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, AskL, At, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked, MaySleep,
+    MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
@@ -242,25 +242,28 @@ impl<A: Arch> Sys for Real<A> {
     /// killed. Then one of them may wait there in the middle of a pipe's turn, and another program waits for that one. Nothing
     /// hangs for good, but programs that compute on every CPU hold up all three until there are time slices (SLICES.md, "The
     /// builders' gap list").
-    fn pauses(at: &mut At<'_, ChangeL>) {
+    fn pauses(at: &mut At<'_, AskL>) {
         catch_up::<Self>(at);
         // A long call gives way when its slice is over (or an interrupt arrived), still dropping locks at each breath.
         if ThisCpu::<Self>::mine().came.take() && !wrong!(LongLoopKeepsItsCpu) {
             give_way::<A>(at)
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Asker<'_, Self>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
         check(
-            !thread.note.is_here(),
+            !thread.was_refused.is_so(),
             "PAGE: a program that ends for want of memory asks for more",
         );
-        let or_ends = Some(&thread.note).filter(|_| thread.has_fault.load(Relaxed) != 0);
+        let asker = Asker {
+            program: thread.program.as_ref().map(|program| &program.process.asks),
+            or_ends: Some(&thread.was_refused).filter(|_| thread.has_fault.load(Relaxed) != 0),
+        };
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
-        let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
+        let done = f(&unsafe { Current::new(thread.word()) }, asker);
         if !wrong!(MemoryStaysInFront) {
             thread.wants_memory.store(0, Relaxed);
         }
@@ -1422,7 +1425,7 @@ pub(crate) fn turns_for_nothing<A: Arch>(at: &mut At<'_, Top>, turns: u32) {
 ///
 /// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
 /// one has been woken for it. Then both look there, and each finds a thread.
-pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, AskL>) {
     let desk = Desk::<A>::here();
     let seat = must(desk.seat.get(), "nobody runs here");
     let me = desk.cpu.id();
@@ -2098,10 +2101,23 @@ impl<A: Arch> Desk<A> {
             (this.stack.take(), Ref::from_raw(this.thread::<A>()))
         };
         let stack = must(stack, "a thread that ran had no stack");
+        let program = thread.program.as_ref().map(|program| &program.process.asks);
+        // Under these it has gone before.
+        let program = program.filter(|_| !wrong!(TheNoteGoesWithTheSpace));
+        let program = program.filter(|_| !wrong!(TheNoteGoesBeforeTheStack));
+        if let Some(program) = program
+            && wrong!(AThreadGoesBeforeItsStack)
+        {
+            program.has_one_less(at)
+        }
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
         }
-        thread.note.goes();
+        if let Some(program) = program
+            && !wrong!(AThreadGoesBeforeItsStack)
+        {
+            program.has_one_less(at)
+        }
         drop(thread);
     }
 }

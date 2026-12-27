@@ -4,17 +4,17 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, enable_pockets, faults, have_pages, idle_until_wake, join_all, nothing_is_left,
-        on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause, reach, register_wake,
-        runs, start_with, take_wake, wait_for, wake_cpu,
+        Asking, beside, calls, enable_pockets, faults, have_pages, idle_until_wake, join_all,
+        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
+        reach, register_wake, runs, start_with, take_wake, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note,
-    PocketCpus, Ref, Space, Sys, Transfer, UserRange,
+    Allowed, Asks, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping,
+    PocketCpus, Ref, Space, Sys, Then, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
@@ -40,6 +40,11 @@ scenarios! {
     a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3), Some(3);
     two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
+    two_of_a_program_want_the_last_frame = two_want::<ONE, true>, Some(2), Some(2);
+    two_of_a_program_want_a_frame_in_vain = two_want::<ONE, false>, Some(2), Some(2);
+    two_of_a_program_ask_an_empty_pocket = two_ask_an_empty_pocket::<ONE>, Some(1), Some(1);
+    a_refused_call_refuses_no_sibling = beside_a_refused_call::<ONE>, None, None;
+    the_last_to_go_isnt_the_last_to_give = goes_before_a_sibling_gives::<ONE>, Some(2), Some(2);
     a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
@@ -168,8 +173,8 @@ struct Has<const ONE: bool> {
 }
 impl<const ONE: bool> Has<ONE> {
     /// A program lets go of the space.
-    fn lets_go(&self, note: Option<&Note<Loom<ONE>>>) {
-        self.space.lets_go(&mut top(), note)
+    fn lets_go(&self, then: Then) {
+        self.space.lets_go(&mut top(), then)
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);
@@ -177,27 +182,117 @@ impl<const ONE: bool> Has<ONE> {
     }
 }
 /// Two programs are in one space, and nobody has a free frame. This CPU's program is refused a page.
-fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Note<Loom<ONE>>) {
+fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Asks<Loom<ONE>>) {
     let (_, mut all) = with_free::<ONE>(2);
     let space = Space::<Loom<ONE>>::new(&mut top());
     let space = space.expect("one for its root, and one to cut");
     (0..2).for_each(|_| space.is_for_one_more(&mut top()));
     all.extend(iter::from_fn(take::<ONE>));
-    let note = Box::leak(Box::default());
-    faults(note);
+    let its = one_that_faults::<ONE>();
     assert!(take::<ONE>().is_none(), "somebody has all frames");
-    assert!(
-        note.is_here(),
-        "it was refused a page, and doesn't end of it"
-    );
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
-    (all, Has { space, seen }, note)
+    (all, Has { space, seen }, its.program)
 }
 /// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
-fn has_gone<const ONE: bool>(note: &Note<Loom<ONE>>) {
-    note.goes();
+fn has_gone<const ONE: bool>(program: &Asks<Loom<ONE>>) {
+    program.has_one_less(&mut top());
     drain_here::<Loom<ONE>>(&mut top().lend());
-    faults::<ONE>(Box::leak(Box::default()))
+    one_that_faults::<ONE>();
+}
+/// This CPU's thread is the only one of a new program, and has a page fault.
+fn one_that_faults<const ONE: bool>() -> &'static Asking<ONE> {
+    let program: &'static Asks<Loom<ONE>> = Box::leak(Box::default());
+    program.has_one_more();
+    faults(program)
+}
+/// Whether this thread was refused a page, and its program ends of it.
+fn ends<const ONE: bool>(its: &Asking<ONE>) -> bool {
+    let ends = its.program.then(&mut top()) == Then::Ends;
+    assert_eq!(its.refused.is_so(), ends, "the thread and its program");
+    ends
+}
+/// Two threads of one program want a frame. If one is on its way, somebody gets it, and otherwise somebody has to be refused. Whoever has the
+/// program's turn waits for all who look for unused pages. So its sibling must not look meanwhile, or both sleep for ever.
+fn two_want<const ONE: bool, const HAS_ONE: bool>() {
+    let (world, mut all) = with_free::<ONE>(0);
+    let last = HAS_ONE.then(|| all.pop());
+    let program = with_two_threads::<ONE>();
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        wants_and_goes(program)
+    });
+    drop(last);
+    wants_and_goes(program);
+    over(all)
+}
+fn with_two_threads<const ONE: bool>() -> &'static Asks<Loom<ONE>> {
+    let program: &'static Asks<Loom<ONE>> = Box::leak(Box::default());
+    (0..2).for_each(|_| program.has_one_more());
+    program
+}
+/// This CPU's thread is one of this program. It wants a frame, and then it ends. If there was none, its program does.
+fn wants_and_goes<const ONE: bool>(program: &'static Asks<Loom<ONE>>) {
+    let its = faults(program);
+    let frame = take::<ONE>();
+    let has_one = frame.is_some();
+    assert!(
+        !(has_one && its.refused.is_so()),
+        "it was refused, and has one"
+    );
+    assert!(
+        has_one || program.then(&mut top()) == Then::Ends,
+        "no memory, and its program goes on"
+    );
+    drop(frame);
+    program.has_one_less(&mut top());
+    drain_here::<Loom<ONE>>(&mut top().lend())
+}
+/// A call of one thread hears that there is no memory, and its program goes on. Then a frame is on its way back, and a sibling has a page
+/// fault. It finds none at once, so it takes the program's turn. That says nothing of the call.
+fn beside_a_refused_call<const ONE: bool>() {
+    let (_, mut all) = with_free::<ONE>(0);
+    let program = with_two_threads::<ONE>();
+    calls(program);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    drop(all.pop());
+    faults(program);
+    let frame = take::<ONE>();
+    assert!(frame.is_some(), "a page is refused, because a call was");
+    drop(frame);
+    over(all)
+}
+/// A program with two threads was refused a page. Each thread has something, and gives it back on a CPU of its own. The one that goes last
+/// has emptied its list before the other one has. Another program stands in line since the refusal, so it hasn't noted either CPU. It gets
+/// what the slower one gives.
+fn goes_before_a_sibling_gives<const ONE: bool>() {
+    let (world, mut all) = with_free::<ONE>(0);
+    let of_the_sibling = all.pop();
+    let program = with_two_threads::<ONE>();
+    let its = faults(program);
+    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(ends(its), "it was refused a page, and doesn't end of it");
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        // It says that it has gone only once this is on its list. The list is emptied later.
+        drop(of_the_sibling);
+        program.has_one_less(&mut top());
+        reach::<ONE>(1);
+        drain_here::<Loom<ONE>>(&mut top().lend())
+    });
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        one_that_faults::<ONE>();
+        let frame = take::<ONE>();
+        assert!(
+            frame.is_some(),
+            "another program is refused although a program's memory is on its way back"
+        );
+        drop(frame)
+    });
+    wait_for::<ONE>(1);
+    has_gone(program);
+    over(all)
 }
 /// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
 /// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
@@ -205,10 +300,10 @@ fn two_let_go<const ONE: bool>() {
     let (all, space, note) = refused::<ONE>();
     let theirs = space.clone();
     beside::<ONE>(move || {
-        theirs.lets_go(None);
+        theirs.lets_go(Then::GoesOn);
         theirs.goes()
     });
-    space.lets_go(Some(note));
+    space.lets_go(Then::Ends);
     space.goes();
     has_gone(note);
     join_all::<ONE>();
@@ -223,9 +318,9 @@ fn two_let_go<const ONE: bool>() {
 fn is_the_last<const ONE: bool>() {
     let (all, space, note) = refused::<ONE>();
     let of_a_cpu = space.clone();
-    space.lets_go(None);
+    space.lets_go(Then::GoesOn);
     beside::<ONE>(move || of_a_cpu.goes());
-    space.lets_go(Some(note));
+    space.lets_go(Then::Ends);
     space.goes();
     has_gone(note);
     let frame = take::<ONE>();
@@ -978,41 +1073,61 @@ fn pocket_refill_in_middle<const ONE: bool>() {
     pocket_over(all);
 }
 
-/// CPU 1 spends the last frame from its pocket (leaving `free.pockets` set with 0 frames inside)
-/// right as CPU 0 asks for a frame. CPU 0 must wake up cleanly refused instead of waiting forever.
+/// CPU 1 has spent the last frame from its pocket, which leaves `free.pockets` set with 0 frames inside. It keeps all four until
+/// `done`, and answers whoever asks for its pocket.
+fn has_an_empty_pocket<const ONE: bool>(world: &'static World<ONE>, done: Arc<AtomicBool>) {
+    runs(world.me(1));
+    register_wake();
+    let all = [(); 4].map(|()| take::<ONE>().expect("a pocket of 4"));
+    reach::<ONE>(1);
+    wait_for::<ONE>(2);
+    loop {
+        let _ = take_wake();
+        Loom::<ONE>::memory()
+            .frames
+            .empty_pocket_if_asked(&mut top());
+        if done.load(loom::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        idle_until_wake();
+    }
+    drop(all);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+}
+/// CPU 1's pocket is empty, and says otherwise, right as CPU 0 asks for a frame. CPU 0 must wake up cleanly refused instead of waiting
+/// forever.
 fn pocket_holder_last_page<const ONE: bool>() {
     let (world, all) = with_pocket_12::<ONE>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
-        runs(world.me(1));
-        register_wake();
-        let f1 = take::<ONE>().expect("refills pocket of 4");
-        let f2 = take::<ONE>().expect("from pocket");
-        let f3 = take::<ONE>().expect("from pocket");
-        // Take the last frame from the pocket before signalling CPU 0 so `free.pockets` is set
-        // with zero frames left inside.
-        let f4 = take::<ONE>().expect("last from pocket");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        loop {
-            let _ = take_wake();
-            Loom::<ONE>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
-            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            idle_until_wake();
-        }
-        drop((f1, f2, f3, f4));
-        drain_here::<Loom<ONE>>(&mut top().lend());
-    });
+    beside::<ONE>(move || has_an_empty_pocket(world, done1));
     wait_for::<ONE>(1);
     let filler = take_filler_after_refill::<ONE>();
     reach::<ONE>(2);
     let got = take::<ONE>();
     assert!(got.is_none(), "no free frame remained anywhere");
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop(filler);
+    pocket_over(all);
+}
+/// The same, and two threads of one program want a frame. The first one hears that the pocket is empty, and goes on to look for unused
+/// pages. It keeps the turn meanwhile, or its sibling would stand in line and wait for that look.
+fn two_ask_an_empty_pocket<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || has_an_empty_pocket(world, done1));
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let program = with_two_threads::<ONE>();
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        wants_and_goes(program)
+    });
+    wants_and_goes(program);
+    super::machine::join_the_last::<ONE>();
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
     drop(filler);
@@ -1165,8 +1280,8 @@ fn pocket_long_run<const ONE: bool>() {
     pocket_over(all);
 }
 
-/// A faulting program with a `Note` is NOT ended while free frames sit in CPU 1's pocket. Once
-/// those frames are also taken, a faulting program IS refused and sets its `Note`, and dropping
+/// A faulting program is NOT ended while free frames sit in CPU 1's pocket. Once
+/// those frames are also taken, a faulting program IS refused and ends, and dropping
 /// the frames unblocks the next waiter cleanly.
 fn pocket_program_ends<const ONE: bool>() {
     let (world, all) = with_pocket_12::<ONE>(4);
@@ -1195,34 +1310,31 @@ fn pocket_program_ends<const ONE: bool>() {
     let filler = take_filler_after_refill::<ONE>();
     reach::<ONE>(2);
 
-    let note_saved: &'static Note<Loom<ONE>> = Box::leak(Box::default());
-    faults(note_saved);
+    let saved = one_that_faults::<ONE>();
     let first_saved = take::<ONE>();
     assert!(
         first_saved.is_some(),
         "program missed frames in CPU 1's pocket"
     );
     assert!(
-        !note_saved.is_here(),
+        !ends(saved),
         "program ended while free frames were in a pocket"
     );
     // Drain the remaining 2 frames from CPU 1's emptied pocket onto `saved`.
     let second_saved = take::<ONE>().expect("second frame from pocket");
     let third_saved = take::<ONE>().expect("third frame from pocket");
-    assert!(!note_saved.is_here(), "program ended with frames left");
+    assert!(!ends(saved), "program ended with frames left");
 
-    // Now no free frames remain anywhere: a fault must set `note_end` cleanly.
-    let note_end: &'static Note<Loom<ONE>> = Box::leak(Box::default());
-    faults(note_end);
+    // Now no free frames remain anywhere: a fault must end its program cleanly.
+    let refused = one_that_faults::<ONE>();
     assert!(take::<ONE>().is_none(), "no frame remained");
-    assert!(note_end.is_here(), "refused program did not set its note");
+    assert!(ends(refused), "refused program doesn't end");
 
     // End the refused program cleanly and verify the next waiter succeeds.
-    note_end.goes();
+    refused.program.has_one_less(&mut top());
     drop((first_saved, second_saved, third_saved));
     drain_here::<Loom<ONE>>(&mut top().lend());
-    let next_note: &'static Note<Loom<ONE>> = Box::leak(Box::default());
-    faults(next_note);
+    one_that_faults::<ONE>();
     let after = take::<ONE>();
     assert!(after.is_some(), "next waiter stuck after program ended");
     drop((after, filler));

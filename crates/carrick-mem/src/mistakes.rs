@@ -150,7 +150,7 @@ carrick_wire::mistakes! {
             says "no memory, and a space was on its way"];
     /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
     /// after that.
-    TheThreadPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
+    TheProgramPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
     /// A refused program's thread and its space say in the same place that they have gone. If both do before a list is empty, only one
     /// note is struck out, and whoever is next in line waits for ever.
     OneNoteHidesTheOther => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
@@ -163,6 +163,39 @@ carrick_wire::mistakes! {
         says "LEAVE: a space goes, and a program still has it",
         "carrick-kernel model::memory::one::two_programs_let_go_of_a_space"
             says "LEAVE: a space goes, and a program still has it"];
+    /// Two threads of a program want memory, and another program stands between them. The first one is refused, and its program ends of it.
+    /// The second one waits behind the other program, and has all of the first one's memory.
+    EachThreadStandsInLine => ["carrick-ladder in_line::a_program_ends_with_all_its_threads_before_anybody_else"
+        says "another program is refused although a program's memory is on its way back"];
+    /// A thread looks for pages that nobody has used, and then waits for its program's turn. Nobody is refused while somebody looks, and
+    /// its sibling has the turn and waits for that.
+    TheTurnComesAfterTheLook => ["carrick-kernel model::memory::many::two_of_a_program_want_a_frame_in_vain"
+        says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::two_of_a_program_want_a_frame_in_vain"
+            says "a thread sleeps for ever"];
+    /// Whoever has to look once more lets a sibling ask meanwhile, and that one waits for the look.
+    TheTurnGoesBackTooEarly => ["carrick-kernel model::memory::many::two_of_a_program_ask_an_empty_pocket"
+        says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::two_of_a_program_ask_an_empty_pocket"
+            says "a thread sleeps for ever"];
+    /// The last thread of a refused program has gone, and a sibling's frames are still on another CPU's list. Nobody waits for those.
+    OnlyTheLastOneToGoIsWaitedFor => ["carrick-kernel model::memory::many::the_last_to_go_isnt_the_last_to_give"
+        says "another program is refused although a program's memory is on its way back",
+        "carrick-kernel model::memory::one::the_last_to_go_isnt_the_last_to_give"
+            says "another program is refused although a program's memory is on its way back"];
+    /// A thread hears that its program ends for want of memory, and stands in line all the same.
+    ASiblingAsksAgain => ["carrick-ladder in_line::a_program_ends_with_all_its_threads_before_anybody_else"
+        says "another program is refused although a program's memory is on its way back"];
+    /// A call hears that there is no memory, and says ENOMEM. Its program goes on, and no thread of it gets a page any more.
+    ARefusedCallEndsItsProgram => ["carrick-kernel model::memory::many::a_refused_call_refuses_no_sibling"
+        says "a page is refused, because a call was",
+        "carrick-kernel model::memory::one::a_refused_call_refuses_no_sibling"
+            says "a page is refused, because a call was"];
+    /// A thread was refused a page. Its sibling asks for one before it has heard of the end, and the kernel takes that for a mistake.
+    NoSiblingMayAsk => ["carrick-ladder in_line::a_call_of_a_sibling_ends_with_its_program"
+        says "PAGE: a program that ends for want of memory asks for more"];
+    /// A thread is refused a frame and finds a piece of the heap instead. It goes on, and its program counts as one that ends.
+    WhoFindsAPieceEndsItsProgram => ["carrick-ladder a_refused_program_finds_a_piece" says "left:"];
     /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
     WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
         says "PAGE: a program that ends for want of memory asks for more",

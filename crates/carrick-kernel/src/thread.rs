@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Whose,
+    AccessError, NoMemory, Pooled, Ref, Space, SpaceNr, Sys, TouchError, WasRefused, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -61,8 +61,8 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
-    /// Whether its program ends because it was refused a page.
-    pub(crate) note: Note<S>,
+    /// Whether it was refused a page, and its program ends of that.
+    pub(crate) was_refused: WasRefused<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -167,7 +167,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
-            note: Note::default(),
+            was_refused: WasRefused::default(),
             errand: Errand::new(),
         }
     }
@@ -364,7 +364,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             &mut self.at,
             &self.me,
             &self.space,
-            &self.thread.note,
+            &self.thread.was_refused,
             at,
             op,
         )
@@ -522,7 +522,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             S::memory().frames.check_all_is_back();
             check(
-                !self.thread.note.is_here(),
+                !self.thread.was_refused.is_so(),
                 "PAGE: a program goes on, and it was refused a page",
             );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
@@ -716,7 +716,7 @@ impl<S: Sys> Exiting<'_, S> {
     }
     /// One word of the program's memory, in one step. If its page is missing, that comes first. Says what was there.
     ///
-    /// It takes memory as any program does, and has no reserve. A thread whose program was [refused a page](Note) asks for no more:
+    /// It takes memory as any program does, and has no reserve. A thread that was [refused a page](WasRefused) asks for no more:
     /// it hears [`AccessError::NoMemory`] at once.
     ///
     /// Bare: a word of the program's, that means something only to its personality.
@@ -725,7 +725,7 @@ impl<S: Sys> Exiting<'_, S> {
             &mut self.at,
             &self.me,
             &self.space,
-            &self.thread.note,
+            &self.thread.was_refused,
             at,
             op,
         )
@@ -752,7 +752,7 @@ fn user_u32_in<S: Sys>(
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     space: &ActiveSpace<S>,
-    note: &Note<S>,
+    was_refused: &WasRefused<S>,
     place: UserVa,
     op: UserOp,
 ) -> Result<u32, AccessError> {
@@ -765,7 +765,7 @@ fn user_u32_in<S: Sys>(
         if let Ok(before) = S::A::user_u32(place, op) {
             return Ok(before);
         }
-        if note.is_here() {
+        if was_refused.is_so() {
             return Err(AccessError::NoMemory);
         }
         let done = space.resolve(at, me, place, access);

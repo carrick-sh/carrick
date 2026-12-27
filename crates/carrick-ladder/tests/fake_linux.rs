@@ -38,6 +38,8 @@ mod execs;
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/in_line.rs"]
+mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]
@@ -2649,9 +2651,23 @@ fn an_idle_cpu_keeps_no_space() {
 /// for it, and stops just before that. Once the brother's CPU comes, it has both to run, one after the other.
 #[test]
 fn an_end_waits_for_a_cpu_that_has_the_space() {
+    a_cpu_still_has_the_space(
+        "an_end_waits_for_a_cpu_that_has_the_space",
+        Goes::WhoWasRefused,
+    )
+}
+/// Which thread of a refused program is the last one to go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// It has no other thread.
+    WhoWasRefused,
+    ASibling,
+}
+fn a_cpu_still_has_the_space(name: &str, last: Goes) {
     const YIELDS: u64 = SECOND;
     const WANTS: u64 = SECOND + 8;
-    const WORD: u64 = WANTS + 8;
+    const COMPUTES: u64 = WANTS + 8;
+    const WORD: u64 = COMPUTES + 8;
     /// So many frames there are for everything, and so many pages a program may touch. Those of one are too many.
     const FRAMES: u64 = 46;
     const MANY: u32 = 40;
@@ -2666,7 +2682,14 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
     let brother = all.here();
     all.moves(READ, [3, 8], WORD, bytes(8));
     all.ends();
+    let sibling = all.here();
+    all.comes_to(COMPUTES);
+    all.ends();
     let child = all.here();
+    let siblings = u32::from(last == Goes::ASibling);
+    if siblings > 0 {
+        all.adds(sibling, 4, threads::NUMBER)
+    }
     all.comes_to(FIRST);
     all.moves(WRITE, [4, 8], WORD, bytes(8));
     all.comes_to(YIELDS);
@@ -2686,29 +2709,34 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
     all.waits_for_one_that(3, SIGKILL);
     all.ends();
     let program = program(&all.0, begins.0);
-    alone("an_end_waits_for_a_cpu_that_has_the_space", || {
-        const CPUS: u32 = 4;
-        let (mut host, mut slow) = (with_a_thief(CPUS), Slow::new(PAGE));
+    alone(name, || {
+        let cpus = 4 + siblings;
+        let (mut host, mut slow) = (with_a_thief(cpus), Slow::new(PAGE));
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
-        let holds = [FIRST, YIELDS, WANTS];
+        let holds = [FIRST, YIELDS, WANTS, COMPUTES];
         holds.into_iter().for_each(|at| host.hold(at));
         launch_linux(&mut host, 2, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
-        let others = (0..CPUS).map(CpuId);
+        let others = (0..cpus).map(CpuId);
         let others: Vec<_> = others
             .filter(|cpu| held.iter().all(|(one, _)| one != cpu))
             .collect();
-        assert_eq!(others.len(), 2, "the parent and its child: {held:x?}");
+        assert_eq!(others.len(), 2, "the parent and the child: {held:x?}");
+        let siblings = siblings as usize;
         others.iter().for_each(|cpu| host.hold_woken(*cpu));
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let its = held.iter().find(|(_, at)| *at == YIELDS);
         let (its, _) = *its.expect("the child is about to give way");
-        assert_eq!(held.len(), 3, "its brother's CPU doesn't come: {held:x?}");
+        assert_eq!(
+            held.len(),
+            3 + siblings,
+            "its brother's CPU doesn't come: {held:x?}"
+        );
         host.hold_waker(its);
         host.let_go(YIELDS);
         slow.serve(&mut host, |_, _| ());
@@ -2718,8 +2746,15 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         let stacks = host.out().stacks;
         others.iter().for_each(|cpu| host.let_go_woken(*cpu));
         slow.serve(&mut host, |_, _| ());
+        if last == Goes::ASibling {
+            assert_eq!(host.held().len(), 3, "whoever was refused has gone");
+            assert_eq!(host.out().stacks + 2, stacks, "so has the brother");
+            host.let_go(COMPUTES);
+            slow.serve(&mut host, |_, _| ())
+        }
         assert_eq!(host.held().len(), 2, "that CPU, and the parent");
-        assert_eq!(host.out().stacks + 2, stacks, "both children have ended");
+        let gone = 2 + siblings as u64;
+        assert_eq!(host.out().stacks + gone, stacks, "both children have ended");
         host.let_go(WANTS);
         slow.serve(&mut host, |_, _| ());
         let ended = matches!(slow.news.last(), Some((2, News::Ended(_))));

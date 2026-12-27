@@ -1,6 +1,6 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
+    About, Counted, Last, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Then,
     Vacant, Whose,
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
-    At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, MayAllocate, MaySleep,
+    AskL, At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, MayAllocate, MaySleep,
     MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
@@ -1695,10 +1695,10 @@ impl<S: Sys> Space<S> {
     pub fn others_have_it<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.last.has_several(at)
     }
-    /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
+    /// A program lets go of it: it ends, or becomes another. `then` says whether it ends because it was refused a page. Then whoever
     /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
-    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
-        self.last.one_less(at, note)
+    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, then: Then) {
+        self.last.one_less(at, then)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks
@@ -2460,7 +2460,7 @@ impl<S: Sys> Space<S> {
         let new = Space::with_notes(at, notes)?;
         #[cfg(carrick_planted)]
         if wrong!(AForkSettlesTooEarly) {
-            self.gives_back_unused(at, me, &mut Pages(0))?
+            self.gives_back_unused(&mut at.lend(), me, &mut Pages(0))?
         }
         let theirs = self.share_all(at, me, goes)?;
         let Theirs { mappings, front } = theirs;

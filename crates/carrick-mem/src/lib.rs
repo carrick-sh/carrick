@@ -3,6 +3,7 @@
 // What comes later is a `todo!()` with a name, under an exemption that names it too.
 #![deny(clippy::todo)]
 
+mod asks;
 mod collections;
 mod frames;
 mod free_list;
@@ -22,6 +23,7 @@ mod stacks;
 mod tables;
 mod transfer;
 
+pub use asks::{Asker, Asks, Then, WasRefused};
 pub use collections::*;
 pub use frames::*;
 pub use image::*;
@@ -33,7 +35,7 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::{At, ChangeL, Current, Platform};
+use carrick_sync::{AskL, At, Current, Platform};
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -59,10 +61,10 @@ pub trait Sys: Platform {
     ///
     /// Whoever calls it may have the `change` of its space, and nothing else that others wait for. So first the pages go that every
     /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
-    fn pauses(at: &mut At<'_, ChangeL>);
+    fn pauses(at: &mut At<'_, AskL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
-    /// the machine boots, and then nobody waits. With it comes its [`Note`], if its program ends unless there is memory.
-    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    /// the machine boots, and then nobody waits. With it comes on whose behalf it asks.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Asker<'_, Self>) -> R) -> Option<R> {
         None
     }
     /// What the running thread is about from now on, for tests that try each place of that:
