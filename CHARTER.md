@@ -136,8 +136,8 @@ straight after the proof.
   before the core is built, including running beside Linux. One small trial
   comes right after slice 2: a Windows program that prints a line and ends, next
   to a Linux one (#4699). It is there to find where the core is shaped like Linux
-  by accident. Real work on NT has begun beside the end of slice 4 and goes on
-  beside slice 5, with one builder. Until slice 4 has closed it stays in its own
+  by accident. Real work on NT needn't wait for the end of slice 4. It has one
+  builder. Until slice 4 has closed it stays in its own
   repository and changes nothing in the core. If it slows the Linux slices down,
   it gives way (owner, 2026-12-27). The trial and the real work both stand on
   Windows libraries that we write ourselves (owner, 2026-12-24).

@@ -234,7 +234,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setgid`:** The same for the group.
 
-- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. The CPUs of another thread or process can't be chosen yet: ENOSYS.
+- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. The CPUs of another thread or process can't be chosen yet: ENOSYS, or ESRCH if nobody has that number.
 
 - **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
 
