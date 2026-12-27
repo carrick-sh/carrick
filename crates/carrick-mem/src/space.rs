@@ -3630,6 +3630,10 @@ impl<S: Sys> Space<S> {
 
 /// For `ANewRightTakesTwoFaults`.
 #[cfg(carrick_planted)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "nobody waits for it, and it guards nothing"
+)]
 static EVERY_OTHER_TIME: atomic::AtomicBool = atomic::AtomicBool::new(true);
 
 /// A step of a move needs a list, for a block that isn't there yet or that another space has too.
