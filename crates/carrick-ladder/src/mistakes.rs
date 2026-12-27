@@ -494,6 +494,12 @@ carrick_wire::mistakes! {
     /// stand in line.
     ThreadsAreTimedAsProcesses => ["carrick-ladder programs::tests::whoever_touches_is_told_all"
         says "what they are told"];
+    /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
+    OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
+        says "what the threads are told"];
+    /// The tree that each thread keeps is forgotten, so what is right looks wrong.
+    TheKeptTreeIsForgotten => ["carrick-ladder each_timed_thread_does_its_share" says "not what trees asks for",
+        "carrick-ladder each_timed_program_runs" says "trees"] only_on "x86_64";
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];

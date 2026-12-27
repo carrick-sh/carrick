@@ -1086,7 +1086,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages.
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 

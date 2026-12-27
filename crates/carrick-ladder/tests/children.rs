@@ -327,7 +327,7 @@ fn programs_that_only_need_children() {
 #[test]
 fn each_timed_program_runs() {
     alone(|| {
-        let mut others = Vec::new();
+        let (mut others, mut with_threads) = (Vec::new(), Vec::new());
         for timed in programs::TIMED {
             if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
@@ -343,15 +343,21 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            match timed.memory {
-                Some(memory) => {
+            match (timed.memory, timed.threads) {
+                (Some(memory), _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
                 }
-                None => others.push(few.name),
+                (None, Some(threads)) => {
+                    let want = threads.says(programs::Rounds(5));
+                    assert_eq!(says, want, "{}", few.name);
+                    with_threads.push(few.name)
+                }
+                (None, None) => others.push(few.name),
             }
             stop(machine);
         }
-        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
+        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
+        assert_eq!(with_threads, ["contended", "contended-long", "trees"])
     })
 }
 /// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for

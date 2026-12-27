@@ -471,6 +471,8 @@ pub struct Timed {
     pub touches: Option<Touches>,
     /// So many pairs of threads wake each other in turn, and only `pairs` hears of them.
     pub pairs: Option<u32>,
+    /// What its threads want of each other, and only `contended` and `trees` hear of that.
+    pub threads: Option<InTheWay>,
     pub starts: Starts,
 }
 /// New memory that several sides write to at the same time.
@@ -535,6 +537,55 @@ impl Touches {
         format!("{rounds} {mib} {count} {who} {way}")
     }
 }
+/// Threads that stand in each other's way in every round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InTheWay {
+    /// Each takes the same lock once.
+    AtOneLock { count: u32, work: UnderTheLock },
+    /// Each builds a tree and frees it, node by node. musl's allocator has one lock for all of them.
+    InTheAllocator { count: u32, levels: u32 },
+}
+/// How much each has to do while it has the lock, and as much again without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnderTheLock {
+    Short,
+    Long,
+}
+impl InTheWay {
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        match self {
+            InTheWay::AtOneLock { count, work } => {
+                let count = if wrong!(OneThreadHasTheLock) {
+                    1
+                } else {
+                    count
+                };
+                let work = match work {
+                    UnderTheLock::Short => "short",
+                    UnderTheLock::Long => "long",
+                };
+                format!("{rounds} {count} {work}")
+            }
+            InTheWay::InTheAllocator { count, levels } => format!("{count} {levels} {rounds}"),
+        }
+    }
+    /// What it writes if all of them have done this.
+    pub fn says(self, Rounds(rounds): Rounds) -> String {
+        match self {
+            InTheWay::AtOneLock { .. } => format!(
+                "so often each has had the lock: {rounds}\nthe sum is right: 1\nso often two had it at once: 0\n"
+            ),
+            InTheWay::InTheAllocator { count, levels } => {
+                // Each thread keeps one until its end.
+                let kept = if wrong!(TheKeptTreeIsForgotten) { 0 } else { 1 };
+                let trees = u64::from(count) * (u64::from(rounds) + kept);
+                let nodes = trees * ((1 << levels) - 1);
+                format!("threads={count}\nnodes={nodes}\neach_tree_was_whole=true\n")
+            }
+        }
+    }
+}
 /// What it runs, in Docker and on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
@@ -592,6 +643,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            threads: None,
             starts: Starts(1),
         }
     }
@@ -609,6 +661,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            threads: None,
             starts: Starts(1),
         }
     }
@@ -644,6 +697,14 @@ impl Timed {
             name,
             pairs: Some(pairs),
             ..Timed::plain("pairs", Some(Rounds(200_000)))
+        }
+    }
+    /// Four, because the slice is about that many. On two CPUs, two of them wait for a CPU too.
+    const fn at_one_lock(name: &'static str, work: UnderTheLock, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            threads: Some(InTheWay::AtOneLock { count: 4, work }),
+            ..Timed::plain("contended", Some(rounds))
         }
     }
     /// How many MiB it has in use, whoever has said so.
@@ -693,12 +754,11 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
-        let rounds = rounds.map(|rounds| match self.touches {
-            Some(touches) => touches.word(&rounds),
-            None => match self.pairs {
-                Some(pairs) => format!("{rounds} {pairs}"),
-                None => rounds,
-            },
+        let rounds = rounds.map(|rounds| match (self.touches, self.pairs, self.threads) {
+            (Some(touches), _, _) => touches.word(&rounds),
+            (None, Some(pairs), _) => format!("{rounds} {pairs}"),
+            (None, None, Some(threads)) => threads.word(&rounds),
+            (None, None, None) => rounds,
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -747,7 +807,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, those of slice 2, and the last four of slice 3. In Docker each of them has to take a second at least, on every machine that we time.
+/// Two of slice 1, those of slice 2, four of slice 3 and the last three of slice 4. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -797,6 +857,16 @@ pub const TIMED: &[Timed] = &[
         "seq 1000 | sort -rn | head -3",
         Rounds(1_000),
     ),
+    // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
+    Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
+    Timed::at_one_lock("contended-long", UnderTheLock::Long, Rounds(400_000)),
+    Timed {
+        threads: Some(InTheWay::InTheAllocator {
+            count: 4,
+            levels: 16,
+        }),
+        ..Timed::plain("trees", Some(Rounds(120)))
+    },
 ];
 /// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
 /// whether a slice may close, because no program only touches pages. `docs/design/SLICE4.md`, section 4, says which numbers are good
@@ -1285,6 +1355,17 @@ mod tests {
             !cases.any(|case| case.name == *name) || !before.insert(*name)
         });
         wrong.map(|(name, _)| *name).collect()
+    }
+    /// Four threads, or nobody is in the way.
+    #[test]
+    fn whoever_stands_in_the_way_is_told_all() {
+        let told = |name| {
+            let timed = TIMED.iter().find(|timed| timed.name == name);
+            timed.expect(name).args()
+        };
+        let all = ["contended", "contended-long", "trees"].map(told);
+        let want = ["6000000 4 short", "400000 4 long", "4 16 120"];
+        assert_eq!(all, want.map(|one| [one]), "what the threads are told");
     }
     /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.
     #[test]
