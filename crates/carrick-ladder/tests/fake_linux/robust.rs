@@ -883,6 +883,8 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     ] {
         all.0.push(Step::Store(at, what))
     }
+    // `main` sleeps by then, or its own call would say EAGAIN.
+    all.comes_to(FOURTH);
     all.0.push(Step::Store(u64::from(wake_w), 1));
     all.asks(futex(wake_w, WAKE, 1), so_many(1));
     all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
@@ -931,7 +933,7 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         "robust::an_execve_marks_its_lock_beside_a_vfork_child",
         || {
             let (mut host, mut slow) = (linux_then(3), Slow::new(PAGE));
-            for place in [FIRST, SECOND, THIRD] {
+            for place in [FIRST, SECOND, THIRD, FOURTH] {
                 host.hold(place);
             }
             let sorted = |h: &Host| {
@@ -940,6 +942,9 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
                 v
             };
             launch_linux(&mut host, 1, [0; 3], &image);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(sorted(&host), [THIRD, FOURTH], "main sleeps");
+            host.let_go(FOURTH);
             slow.serve(&mut host, |_, _| ());
             let mut want = vec![FIRST, THIRD];
             want.sort();
