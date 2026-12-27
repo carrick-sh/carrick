@@ -80,6 +80,15 @@ commit.
     starts a container can switch one off, and a few big ones can also be left
     out of the build. A program then sees what a Linux built without it shows.
     What every program needs has no switch. (Owner, 2026-12-23, #4606)
+15. **Each personality can be built, tested and left out on its own.** In the end
+    there are four repositories: the core, Linux, NT, and an outer one with the
+    CLI, the kernel files that we ship and the tests with personalities side by
+    side. Dependencies go one way, from the outer one to a personality to the
+    core, and neither the core nor a personality names another personality.
+    Personalities are linked in when a kernel file is built, never loaded later.
+    Linux alone is the default file. Nothing moves before slice 4 has closed, and
+    Linux moves out last, once its interface with the core has settled.
+    (Owner, 2026-12-27, #5337)
 
 ## How it is built
 
