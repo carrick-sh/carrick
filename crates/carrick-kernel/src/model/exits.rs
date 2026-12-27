@@ -7,8 +7,8 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, waits_as, who_is},
-    linux_family::{Got, Member, Stays},
+    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, waits_as, waits_by, who_is},
+    linux_family::{Called, Got, Member, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
         run_the_last, start, wait_for,
@@ -18,11 +18,11 @@ use super::{
 };
 use crate::Cx;
 use carrick_linux_abi::{
-    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, Status, Tid,
-    ToGroup, WaitOptions, WaitidOptions, Whom,
+    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
+    Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
-use std::any::Any;
+use std::{any::Any, cell::RefCell};
 
 scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, ONE>, Some(2), Some(2);
@@ -43,6 +43,9 @@ scenarios! {
     one_wishes_and_another_one_no_more = one_wishes_and_another_one_no_more::<ONE>, Some(2), Some(2);
     a_group_signal_beside_an_end = a_group_signal_beside_an_end::<ONE>, Some(2), Some(2);
     the_parent_and_the_heir_are_two_and_the_parent_waits = the_parent_and_the_heir_are_two::<true, ONE>, Some(2), Some(2);
+    two_threads_wait_beside_two_ends = two_threads_wait::<2, ONE>, Some(1), Some(1);
+    two_threads_wait_beside_one_end = two_threads_wait::<1, ONE>, Some(2), Some(2);
+    a_thread_waits_beside_anothers_end = a_thread_waits_beside_anothers_end::<ONE>, Some(2), Some(2);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, ONE>, Some(2), Some(2);
 }
 
@@ -658,6 +661,72 @@ fn a_group_signal_beside_an_end<const ONE: bool>() {
         drop((two, three, rest));
         drop(children.pop().map(leaves));
         everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+
+/// Two threads of process 1 wait for anybody while its children end, two or one. Each child is heard of once. If there is only one, the
+/// other thread hears that nobody is left, whether it sleeps already or comes later. Each sleeper is asked only about who has just ended.
+fn two_threads_wait<const CHILDREN: u32, const ONE: bool>() {
+    std::thread_local! {
+        /// Whom each has heard of. A CPU's own is no use here: loom runs them all on one.
+        static HEARD: RefCell<Vec<Got>> = const { RefCell::new(Vec::new()) };
+    }
+    HEARD.take();
+    runs::<ONE>(|cx, its| {
+        let children: [Program<Loom<ONE>>; 2] =
+            [|cx, _| leaves_with(cx, 2), |cx, _| leaves_with(cx, 3)];
+        for child in &children[..CHILDREN as usize] {
+            its.forks(cx, *child);
+        }
+        let ends = all_but_leave::<ONE>();
+        its.gets_a_sibling(cx, |cx, its| {
+            let got = its.waits(cx, Whom::Everybody, usual());
+            HEARD.with_borrow_mut(|heard| heard.push(got));
+            cx.end_thread(Status::Exited(ExitCode::new(0).expect("a code")).into())
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        let rest: Vec<_> = ends.into_iter().map(leaves_beside::<ONE>).collect();
+        let got = its.waits(cx, Whom::Everybody, usual());
+        join_all::<ONE>();
+        let mut heard = HEARD.take();
+        heard.push(got);
+        let mut wanted: Vec<_> = (2..2 + CHILDREN).map(has_ended).collect();
+        wanted.resize_with(2, || Got::Nobody);
+        assert!(
+            heard == wanted || heard.iter().rev().eq(&wanted),
+            "what two threads hear: {heard:?}"
+        );
+        everybody_was_heard_of(cx, its);
+        drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// The second thread waits with `__WNOTHREAD`, and has a child that lives. The first one leaves, and its child ends at the same moment. The
+/// second one hears of that child, whichever of the two comes first, and whether it sleeps already or not.
+fn a_thread_waits_beside_anothers_end<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let own = || WaitOptions::from_arg(1 << 29).expect("a good one");
+        let second = (its.member().signals).adds_an_entry(&mut cx.at, SignalSet::EMPTY);
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        its.forks_as(cx, second, |cx, _| leaves_with(cx, 3));
+        let mut ends = all_but_leave::<ONE>();
+        let lives = ends.pop().expect("two children");
+        let rest: Vec<_> = ends.into_iter().map(leaves_beside::<ONE>).collect();
+        let member = its.member().clone();
+        beside::<ONE>(move || {
+            let at = &mut top();
+            let first = Called::as_the_first(member.pid());
+            member.thread_goes(&mut at.lend(), &first);
+            while !member.leaves_its_children(&mut at.lend(), &first) {}
+        });
+        let got = waits_by(its.member(), cx, second, Whom::Everybody, own());
+        assert_eq!(got, has_ended(2), "whom the thread hears of that is left");
+        join_all::<ONE>();
+        let rest = (rest, leaves(lives));
+        let got = waits_by(its.member(), cx, second, Whom::Everybody, own());
+        assert_eq!(got, has_ended(3), "whom it hears of then");
+        drop(rest);
         leaves_with(cx, 0)
     })
 }

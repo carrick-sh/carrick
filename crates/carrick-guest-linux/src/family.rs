@@ -21,7 +21,7 @@ use carrick_sync::{
     State, Top, Until,
 };
 use carrick_wire::{Count, InARow, check, low_half, must, stop};
-use core::{iter, mem, ptr, sync::atomic::Ordering::Relaxed};
+use core::{cell::OnceCell, iter, mem, ptr, sync::atomic::Ordering::Relaxed};
 
 /// Where a kernel keeps its families.
 pub(crate) struct Families<S: Sys> {
@@ -248,15 +248,8 @@ impl Means {
         }
     }
 }
-/// A child has ended, or has come here from another parent and had ended before that. Whoever sleeps in a wait looks again only
-/// then, and only if it means this one. What sort of child it is doesn't count (Linux 6.12, x86-64).
-#[derive(Clone, Copy)]
-struct AnEnd {
-    pid: Pid,
-    group: Group,
-}
 impl Means {
-    fn has(self, AnEnd { pid, group }: AnEnd) -> bool {
+    fn has(self, pid: Pid, group: Group) -> bool {
         match self {
             Means::One(one) => one == pid,
             Means::Group(its) => its == group || wrong!(AnyEndWillDo),
@@ -538,7 +531,8 @@ impl<S: Sys> Known<S> {
         if let Some(parent) = parent.and_then(|parent| self.living(parent))
             && !wrong!(AParentKnowsTheOldGroup)
         {
-            (parent.children).with(at, |all, _| all.moves(who, to.group))
+            let moves = |all: &mut Children<S>| all.moves(who, to.group);
+            (parent.children).pulse(at, moves, Children::all_is_told)
         }
     }
     /// All whose numbers are from `first` to `last`, by their numbers.
@@ -1036,7 +1030,7 @@ impl<S: Sys> Leaving<S> {
     ) {
         for _ in 0..AT_ONCE {
             let one = (self.who.children).with(at, |all, _| all.loses_first(Half::Over));
-            let Some((pid, _, Child { group, .. })) = one else {
+            let Some((pid, _, child)) = one else {
                 return;
             };
             drop(known.forgets(pid));
@@ -1052,8 +1046,14 @@ impl<S: Sys> Leaving<S> {
                         |_, _| (),
                     );
                 }
-                let ended = Some(AnEnd { pid, group }).filter(|_| !wrong!(ADeadOrphanGoesUnheard));
-                (heir.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
+                let ended = AnEnd {
+                    pid,
+                    child: child.of_another(),
+                    is_there: false,
+                    is_new: true,
+                };
+                let ended = Some(ended).filter(|_| !wrong!(ADeadOrphanGoesUnheard));
+                (heir.children).pulse(at, |all| all.news.ended = ended, Children::all_is_told)
             }
         }
     }
@@ -2056,7 +2056,10 @@ impl<S: Sys> Member<S> {
             let Some(oldest) = self.signals.oldest(at) else {
                 return true;
             };
-            (self.children).with(at, |all, _| all.thread_goes(its.nth, oldest))
+            let mut is_all = false;
+            let goes = |all: &mut Children<S>| is_all = all.thread_goes(its.nth, oldest);
+            (self.children).pulse(at, goes, Children::all_is_told);
+            is_all
         })
     }
     /// The last of a thread that goes: its number is free again. The first thread's number stays with the process.
@@ -2202,13 +2205,37 @@ struct Children<S: Sys> {
     program: Program,
     /// Another parent is just leaving it these. Until it has left, they are here for nobody.
     coming: Option<Coming>,
-    /// Only while it is told, in one hold of the gate: this one has ended. Whoever sleeps in a wait for it looks again.
-    ended: Option<AnEnd>,
-    /// The same with those that were [`coming`](Children::coming), for whoever waits for one of them that has ended.
-    came_in: Option<Coming>,
+    /// Only for a hold of the gate that has something to tell. In all others nobody asks the sleepers anything.
+    news: News,
     #[cfg(carrick_planted)]
     planted: planted::Unseen,
 }
+/// What those hear who sleep in a wait for a child. All of them are asked in one hold of the gate. So each is asked only about this, and
+/// that takes no longer if the process has more children (#5333).
+struct News {
+    /// This child has ended.
+    ended: Option<AnEnd>,
+    /// These have just come from another parent, and some of them may have ended before that.
+    came_in: Option<Coming>,
+    /// The oldest thread has got children from one that has gone. Only that thread itself may wait for one of these, with `__WNOTHREAD`:
+    /// everybody else has seen them before.
+    is_the_oldest_ones: bool,
+    living: Living,
+}
+/// Whoever sleeps in a wait looks again if it means this one, and with `__WNOTHREAD` only if it's one of its thread's *(record:
+/// `wait4_threads-whose`)*. What sort of child it is doesn't count (Linux 6.12, x86-64).
+#[derive(Clone, Copy)]
+struct AnEnd {
+    pid: Pid,
+    child: Child,
+    /// Nobody has waited for it yet, and somebody has to.
+    is_there: bool,
+    /// It has just ended. If not, it has only come to this group, and nobody hears that there is none.
+    is_new: bool,
+}
+/// Whether there is a living child at all, and in the group of the one that has ended: first an ordinary one, and then a "clone" child.
+/// The first sleeper that wants to know looks, and the others needn't: nobody ends or comes while they are asked.
+type Living = [[OnceCell<bool>; 2]; 2];
 /// Children that are still their first parent's: see [`Leaving`].
 #[derive(Clone, Copy)]
 struct Coming {
@@ -2369,6 +2396,14 @@ impl Child {
             _ => Sort::Clone,
         }
     }
+    /// Whether this wait sees such children.
+    fn is_seen(&self, wants: &Wants<Means>) -> bool {
+        match wants.how.sees() {
+            Sees::Ordinary => self.sort() == Sort::Ordinary,
+            Sees::Clones => self.sort() == Sort::Clone || wrong!(ClonesAreAll),
+            Sees::All => true,
+        }
+    }
     /// An orphan is an ordinary child of its new parent, whatever its first one asked for (#4694).
     fn of_another(mut self) -> Child {
         self.of = Of::Oldest;
@@ -2423,8 +2458,7 @@ impl<S: Sys> Children<S> {
             front: Turn::BEGIN,
             program: Program::FIRST,
             coming: None,
-            ended: None,
-            came_in: None,
+            news: News::NOTHING,
             #[cfg(carrick_planted)]
             planted: planted::Unseen::new(),
         }
@@ -2456,11 +2490,11 @@ impl<S: Sys> Children<S> {
     fn orphans_are_here(&mut self) {
         if let Some(orphans) = self.coming.take() {
             self.next.batch = orphans.ends;
-            self.came_in = Some(orphans).filter(|_| !wrong!(ADeadOrphanComesUnheard))
+            self.news.came_in = Some(orphans).filter(|_| !wrong!(ADeadOrphanComesUnheard))
         }
     }
     fn all_is_told(&mut self) {
-        (self.ended, self.came_in) = (None, None)
+        self.news = News::NOTHING
     }
     /// The first of these orphans that has ended, or of those among them that are in this group.
     fn dead_one_of(&self, orphans: Coming, group: Option<Group>) -> Option<Pid> {
@@ -2581,6 +2615,13 @@ impl<S: Sys> Children<S> {
         if wrong!(WhoeverMovesComesLast) {
             child.turn = self.next_turn()
         }
+        // Whoever sleeps in a wait for this group finds it.
+        self.news.ended = matches!(child.life, Life::Over(_)).then_some(AnEnd {
+            pid,
+            child,
+            is_there: true,
+            is_new: false,
+        });
         self.puts(place, pid, child)
     }
     /// It keeps its turn.
@@ -2655,7 +2696,9 @@ impl<S: Sys> Children<S> {
         for _ in 0..at_once {
             let Some(pid) = self.one_that_goes(nth, to) else {
                 if self.oldest == nth && !wrong!(NobodyIsTheOldestAfterwards) {
-                    self.oldest = oldest
+                    self.oldest = oldest;
+                    // Now it has what the last one had got from others.
+                    self.news.is_the_oldest_ones = !wrong!(TheNextOldestIsntTold)
                 }
                 return true;
             };
@@ -2668,6 +2711,7 @@ impl<S: Sys> Children<S> {
             if wrong!(WhoeverGetsAnotherThreadIsNew) {
                 child.under = self.program
             }
+            self.news.is_the_oldest_ones = true;
             self.puts(place, pid, child)
         }
         false
@@ -2722,21 +2766,22 @@ impl<S: Sys> Children<S> {
         }
         const NOT_ITS: &str = "a child ends that isn't its parent's";
         let (place, child) = must(self.loses(pid), NOT_ITS);
-        let ended = AnEnd {
-            pid,
-            group: child.group,
-        };
-        self.ended = Some(ended);
         let sent = if wrong!(TheOldOnesArentIgnored) {
             child.at_its_end
         } else {
             self.sent_by(&child)
         };
         let counts = sent == Some(Signal::SIGCHLD) || wrong!(AnySignalIsIgnored);
-        if remains == Remains::Nothing && counts && !wrong!(IgnoredChildStays) {
-            if wrong!(AnIgnoredEndIsUnheard) {
-                self.ended = None
-            }
+        let is_there = remains != Remains::Nothing || !counts || wrong!(IgnoredChildStays);
+        let life = Life::Over(how);
+        let ended = AnEnd {
+            pid,
+            child: Child { life, ..child },
+            is_there,
+            is_new: true,
+        };
+        self.news.ended = Some(ended).filter(|_| is_there || !wrong!(AnIgnoredEndIsUnheard));
+        if !is_there {
             return false;
         }
         let turn = if wrong!(WhoeverEndsFirstIsFirst) {
@@ -2744,7 +2789,6 @@ impl<S: Sys> Children<S> {
         } else {
             child.turn
         };
-        let life = Life::Over(how);
         self.puts(
             place,
             pid,
@@ -2832,19 +2876,19 @@ impl<S: Sys> Children<S> {
     }
     /// The child with this number, if it's here for anybody, and if this wait sees it.
     fn one(&self, pid: Pid, wants: &Wants<Means>) -> Option<&Child> {
-        let seen = |child: &&Child| match wants.how.sees() {
-            Sees::Ordinary => child.sort() == Sort::Ordinary,
-            Sees::Clones => child.sort() == Sort::Clone || wrong!(ClonesAreAll),
-            Sees::All => true,
+        let is_own =
+            |child: &&Child| self.may_have(child.of, wants) || wrong!(ANumberFindsAnyThreads);
+        self.is_there(pid)
+            .filter(is_own)
+            .filter(|child| child.is_seen(wants))
+    }
+    /// Whether this wait minds whose thread's child one is, and then whether it's its own thread's.
+    fn may_have(&self, of: Of, wants: &Wants<Means>) -> bool {
+        let own = match of {
+            Of::Oldest => wants.by == self.oldest,
+            Of::Thread(nth) => wants.by == nth,
         };
-        let is_own = |child: &&Child| {
-            let own = match child.of {
-                Of::Oldest => wants.by == self.oldest,
-                Of::Thread(nth) => wants.by == nth,
-            };
-            own || !wants.how.only_its_threads() || wrong!(ANumberFindsAnyThreads)
-        };
-        self.is_there(pid).filter(is_own).filter(seen)
+        own || !wants.how.only_its_threads()
     }
     /// The same, whoever asks.
     fn is_there(&self, pid: Pid) -> Option<&Child> {
@@ -2852,8 +2896,7 @@ impl<S: Sys> Children<S> {
     }
     /// The first of those that are meant and have ended. Whoever waits only for a child that stops never finds one here.
     fn over(&self, wants: &Wants<Means>) -> Option<(Pid, Status)> {
-        let not_for_ends = !wants.how.for_ends() && !wrong!(AnEndIsAStop);
-        if not_for_ends || self.coming.is_some() && wrong!(WaitsStandStillMeanwhile) {
+        if !wants.takes_ends() || self.coming.is_some() && wrong!(WaitsStandStillMeanwhile) {
             return None;
         }
         let pid = match wants.whom {
@@ -2878,6 +2921,108 @@ impl<S: Sys> Children<S> {
         };
         lives || self.over(wants).is_some()
     }
+    /// For whoever sleeps already: the child that it gets now, if one that it means has ended. `Err` if it has to sleep on.
+    ///
+    /// If none of them stays, it hears so when one of them ends, and at no other time. So if the last one goes to another group, it
+    /// sleeps on: that one may come back, or another one may come (Linux 6.12, x86-64). A new wait hears at once that nobody is
+    /// there: see [`Children::can_sleep`].
+    fn hears(&self, wants: &Wants<Means>) -> Result<Option<(Pid, Status)>, CantSay> {
+        if let Some(ended) = self.news.ended
+            && wants.whom.has(ended.pid, ended.child.group)
+            && (self.may_have(ended.child.of, wants) || wrong!(ASleeperHearsOfAnyThreads))
+        {
+            if let Life::Over(how) = ended.child.life
+                && ended.is_there
+                && ended.child.is_seen(wants)
+                && wants.takes_ends()
+            {
+                // Its orphans may come before it, for a thread that has them.
+                return Ok(match self.news.came_in {
+                    Some(_) => self.over(wants),
+                    None => Some((ended.pid, how)),
+                });
+            }
+            if ended.is_new && self.nobody_lives(wants) {
+                return Ok(None);
+            }
+        }
+        let group = match wants.whom {
+            // Whoever sleeps in a wait for one child has it already.
+            Means::One(_) => None,
+            Means::Group(group) => Some(Some(group)),
+            Means::All => Some(None),
+        };
+        if let Some(orphans) = self.news.came_in
+            && let Some(group) = group
+            && self.may_have(Of::Oldest, wants)
+            && let Some(dead) = self.dead_one_of(orphans, group)
+        {
+            if let Some(Life::Over(how)) = self.one(dead, wants).map(|child| child.life)
+                && wants.takes_ends()
+            {
+                return Ok(Some((dead, how)));
+            }
+            if self.nobody_lives(wants) {
+                return Ok(None);
+            }
+        }
+        if self.news.is_the_oldest_ones
+            && wants.how.only_its_threads()
+            && wants.by == self.oldest
+            && let got @ Some(_) = self.over(wants)
+        {
+            return Ok(got);
+        }
+        Err(CantSay)
+    }
+    /// Whether no child is left that this wait means and that could still end. It is asked only about one that has ended, or that has come
+    /// here and had ended.
+    fn nobody_lives(&self, wants: &Wants<Means>) -> bool {
+        if wrong!(LivingIsNobody) {
+            return true;
+        }
+        let (group, places) = match wants.whom {
+            // That was the one.
+            Means::One(_) => return true,
+            // One thread, and only one, asks for its own.
+            _ if wants.how.only_its_threads() => return self.has_nobody(wants),
+            Means::Group(group) => (Some(group), &self.news.living[1]),
+            Means::All => (None, &self.news.living[0]),
+        };
+        let [ordinary, clone] = places;
+        let any = |sort, place: &OnceCell<bool>| {
+            *place.get_or_init(|| {
+                let from = |of| self.first_from(group, Half::Living, sort, of);
+                // Behind the oldest thread's there may be some that are still coming.
+                from(Of::Oldest).is_some() || from(Of::Thread(Nth::FIRST)).is_some()
+            })
+        };
+        let any = match wants.how.sees() {
+            Sees::Ordinary => any(Sort::Ordinary, ordinary),
+            Sees::Clones => any(Sort::Clone, clone),
+            Sees::All => any(Sort::Ordinary, ordinary) || any(Sort::Clone, clone),
+        };
+        !any
+    }
+}
+/// Nothing that this sleeper means has happened.
+struct CantSay;
+impl News {
+    const NOTHING: News = News {
+        ended: None,
+        came_in: None,
+        is_the_oldest_ones: false,
+        living: [const { [const { OnceCell::new() }; 2] }; 2],
+    };
+    fn is_nothing(&self) -> bool {
+        self.ended.is_none() && self.came_in.is_none() && !self.is_the_oldest_ones
+    }
+}
+impl Wants<Means> {
+    /// Whoever waits only for a child that stops never gets one that has ended.
+    fn takes_ends(&self) -> bool {
+        self.how.for_ends() || wrong!(AnEndIsAStop)
+    }
 }
 const ASKS: &str = "a process that nobody knows asks";
 const NOT_IN_THE_ROW: &str = "a child isn't in its parent's row, or only there";
@@ -2886,26 +3031,21 @@ impl<S: Sys> State for Children<S> {
     type Want = Wants<Means>;
     type Got = Got;
     const NAME: &'static str = "the end of a child";
-    /// For whoever sleeps already: whether one that it means has ended.
-    ///
-    /// If none of them stays, it hears so when one of them ends, and at no other time. So if the last one goes to another group, it
-    /// sleeps on: that one may come back, or another one may come (Linux 6.12, x86-64). A new wait hears at once that nobody is
-    /// there: see [`Children::can_sleep`].
+    /// A new wait looks at all children, and whoever sleeps already hears only of what has just happened.
     fn ready(&self, _: &(), wants: &Wants<Means>) -> bool {
         #[cfg(carrick_planted)]
         if self.planted.looks_away() {
             return false;
         }
-        let one_of = |orphans| match wants.whom {
-            // Whoever sleeps in a wait for one child has it already.
-            Means::One(_) => None,
-            Means::Group(group) => self.dead_one_of(orphans, Some(group)),
-            Means::All => self.dead_one_of(orphans, None),
-        };
-        let one_has = self.ended.is_some_and(|ended| wants.whom.has(ended))
-            || self.came_in.and_then(one_of).is_some()
-            || wrong!(WhoeverLeavesIsGone);
-        self.over(wants).is_some() || one_has && self.has_nobody(wants)
+        if self.news.is_nothing() || wrong!(ASleeperLooksAtAll) {
+            return self.over(wants).is_some()
+                || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
+        }
+        self.hears(wants).is_ok()
+    }
+    /// Nothing has happened that a sleeper could mean.
+    fn is_over(&self) -> bool {
+        self.news.is_nothing() && !wrong!(WhoeverLeavesIsGone)
     }
     fn take(&mut self, _: &(), wants: &Wants<Means>) -> Got {
         let whom = if wrong!(AnyChildWillDo) {
@@ -2913,11 +3053,20 @@ impl<S: Sys> State for Children<S> {
         } else {
             wants.whom
         };
-        let Some((pid, how)) = self.over(&Wants { whom, ..*wants }) else {
+        let wants = &Wants { whom, ..*wants };
+        let got = if self.news.is_nothing() {
+            self.over(wants)
+        } else {
+            self.hears(wants).unwrap_or(None)
+        };
+        let Some((pid, how)) = got else {
             return Got::Nobody;
         };
         if !wants.how.only_looks() || wrong!(ALookTakes) {
-            drop(self.loses(pid))
+            drop(self.loses(pid));
+            if let Some(ended) = self.news.ended.as_mut().filter(|ended| ended.pid == pid) {
+                ended.is_there = false
+            }
         }
         #[cfg(carrick_planted)]
         let how = planted::may_swap(self, how);

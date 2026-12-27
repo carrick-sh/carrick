@@ -330,6 +330,19 @@ carrick_wire::mistakes! {
     AnyEndWillDo => [
         "carrick-guest-linux family::tests::what_a_sleeper_hears" says "it hears of",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
+    /// A child ends, and each thread that sleeps in a wait looks through all children again.
+    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::many_sleepers_hear_in_a_short_hold" says "steps in one hold"];
+    /// The oldest thread leaves while the next one sleeps in a wait with `__WNOTHREAD`. What the first one had is that one's now, and one of
+    /// these has ended. It sleeps on.
+    TheNextOldestIsntTold => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "I2: somebody waits for what is there",
+        "carrick-kernel model::exits::many::a_thread_waits_beside_anothers_end" says "I2: somebody waits for what is there",
+        "carrick-kernel model::exits::one::a_thread_waits_beside_anothers_end" says "I2: somebody waits for what is there"];
+    /// A thread sleeps in a wait with `__WNOTHREAD` for a group that its child has left. Another thread's child of that group ends, and it
+    /// hears that nobody is there.
+    ASleeperHearsOfAnyThreads => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "a sleeper hears",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
     /// A process ignores SIGCHLD and sleeps in a wait. The last child that it means ends, and it sleeps for ever.
     AnIgnoredEndIsUnheard => ["carrick-guest-linux family::tests::what_a_sleeper_hears" says "it sleeps on"];
     /// Process 1 does the same. Another parent leaves it a child that has ended already and that it means.
