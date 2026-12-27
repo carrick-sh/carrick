@@ -71,7 +71,7 @@ impl FromArg for ClockId {
 /// Bare: the low half of a register.
 fn names_one(clock: u32) -> Option<CpuClock> {
     let (number, kind) = (!(clock.cast_signed() >> 3), clock & 7);
-    let number = if wrong!(AnyNegativeNumberIsAClock) {
+    let number = if wrong!(AnyNegativeNumberIsAClock) && number >= 0 {
         number & 0xffff
     } else {
         number
@@ -84,6 +84,7 @@ fn names_one(clock: u32) -> Option<CpuClock> {
         0 => CpuTime::Coarse,
         1 => CpuTime::CoarseOfTheProgram,
         2 => CpuTime::Fine,
+        _ if wrong!(AnyNegativeNumberIsAClock) => CpuTime::Fine,
         _ => return None,
     };
     // 0 is nobody's number, and stands for the caller.
