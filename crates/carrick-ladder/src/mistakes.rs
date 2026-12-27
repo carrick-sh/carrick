@@ -350,6 +350,9 @@ carrick_wire::mistakes! {
     /// The workflow starts the parts of the tests, but for one that another line takes away.
     APartOfTheChecksIsLeftOut => ["carrick-ladder part::tests::a_workflow_that_leaves_a_part_out_is_noticed"
         says "left out"];
+    /// A file looks like tests, and no program has it. Nobody says so.
+    AFileOfTestsIsLost => ["carrick-ladder part::tests::a_file_of_tests_that_nobody_compiles_is_noticed"
+        says "nobody compiles these"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.
