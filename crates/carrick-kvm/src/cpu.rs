@@ -9,13 +9,18 @@ use carrick_machine::{
     Seat, Seated, Stop,
 };
 use carrick_wire::{
-    Cursor, wrong,
-    x86::{DOORBELL_PORT, HALT_PORT, HOST_VECTOR, START_CODE, START_DATA, register},
+    Cursor,
+    image::Soon,
+    wrong,
+    x86::{
+        DOORBELL_PORT, HALT_PORT, HOST_VECTOR, NEVER_BRINGS, SOON_PORT, START_CODE, START_DATA,
+        register,
+    },
 };
 use kvm_bindings::{
     KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_MP_STATE_HALTED, KVM_MP_STATE_RUNNABLE,
     KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_enable_cap, kvm_mp_state,
-    kvm_regs, kvm_segment, kvm_sregs,
+    kvm_pre_fault_memory, kvm_regs, kvm_segment, kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use std::{
@@ -224,6 +229,15 @@ impl Cpu for KvmCpu {
                     let code = Cursor::new(code).take().expect("four bytes");
                     return Stop::Halted(HaltCode(code));
                 }
+                // Straight back in too.
+                Ok(VcpuExit::IoOut(SOON_PORT, which @ [_, _, _, _])) => {
+                    refusals.reset();
+                    let which = Cursor::new(which).take().expect("four bytes");
+                    match self.bring(which) {
+                        Ok(()) => continue,
+                        Err(why) => why,
+                    }
+                }
                 // A write to an image ends here too. KVM would skip it and go on.
                 Ok(VcpuExit::MmioWrite(at, bytes)) => {
                     format!("the guest wrote {bytes:x?} to {at:#x}, which isn't RAM")
@@ -300,7 +314,76 @@ impl Cpu for KvmCpu {
         Ok(RegisterFile(all))
     }
 }
+/// What came of a request to bring many pages at once.
+#[derive(Debug, PartialEq, Eq)]
+enum Brought {
+    /// All of them, or as many as KVM wanted to.
+    Some,
+    /// None. Each comes when a CPU uses it, as it always did. Nobody asks again for these.
+    NotNow,
+    /// This host can't, whatever the pages are.
+    Never,
+    /// Something is wrong with the machine, or with an image.
+    Broken(String),
+}
+impl Brought {
+    /// The API's documentation, "KVM_PRE_FAULT_MEMORY", lists what KVM may say.
+    fn of(answer: io::Result<u32>) -> Brought {
+        let why = match answer {
+            Ok(_) => return Brought::Some,
+            Err(why) => why,
+        };
+        match why.raw_os_error() {
+            // Something changed the machine's memory map meanwhile, or a signal waits for this thread.
+            Some(libc::EAGAIN | libc::EINTR) if !wrong!(ALaterEndsTheMachine) => Brought::NotNow,
+            // There is no second table of pages that KVM could fill before the guest has a program.
+            Some(libc::EOPNOTSUPP) if !wrong!(ANoIsALater) => Brought::Never,
+            Some(libc::EOPNOTSUPP) => Brought::NotNow,
+            _ if wrong!(AnyErrorIsALater) => Brought::NotNow,
+            _ => Brought::Broken(format!(
+                "KVM can't bring an image's pages: {why}. Perhaps the image was cut short while it was mapped"
+            )),
+        }
+    }
+}
 impl KvmCpu {
+    /// The guest will soon want some of these pages, so all of them come now. KVM has a call for it, which only the CPU's own
+    /// thread may make while the CPU isn't in the guest. An error is why the machine can't go on.
+    fn bring(&self, which: Soon) -> Result<(), String> {
+        let images = &self.vm.images;
+        let there = which.place(images.base());
+        let there = there.filter(|there| images.bytes(there.start, Soon::LEN).is_some());
+        let Some(there) = there else {
+            return Err(format!(
+                "the kernel says that it will want {which:?}, and no image is there"
+            ));
+        };
+        let size = if wrong!(OnlyHalfOfItComes) {
+            Soon::LEN / 2
+        } else {
+            Soon::LEN
+        };
+        let mut range = kvm_pre_fault_memory {
+            gpa: there.start.0,
+            size,
+            ..Default::default()
+        };
+        // SAFETY: KVM reads the range during the call, and writes there what it has left.
+        let answer = unsafe { ioctl(&self.cpu, request::PRE_FAULT_MEMORY, &raw mut range) };
+        match Brought::of(answer) {
+            Brought::Some | Brought::NotNow => Ok(()),
+            Brought::Never => {
+                // The guest still is in its OUT, and has EAX when it goes on.
+                let says = || {
+                    let mut all = self.cpu.get_regs()?;
+                    all.rax = NEVER_BRINGS.into();
+                    self.cpu.set_regs(&all)
+                };
+                says().map_err(|why| format!("a CPU's registers can't be set: {why}"))
+            }
+            Brought::Broken(why) => Err(why),
+        }
+    }
     /// Whether the CPU was in a HLT when it left, which interrupts wait for it, which it hasn't finished, and what time it is by the
     /// counter that the kernel notes everything with.
     ///
@@ -444,6 +527,17 @@ fn format_fail_entry(reason: u64, HostCpu(host_cpu): HostCpu) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KvmOptions;
+    use carrick_machine::{
+        Backend, Bell, CpuCount, Gpa, ImageFile, RegisterValue, Roster, VmConfig,
+    };
+    use carrick_wire::image::{BLOCK, PAGE};
+    use std::{
+        fs::File,
+        ops::Range,
+        os::{fd::FromRawFd, unix::fs::FileExt},
+        ptr::null_mut,
+    };
 
     /// What KVM adds to the host's counter for this CPU.
     fn added(cpu: &VcpuFd) -> u64 {
@@ -472,6 +566,161 @@ mod tests {
             cpus, [0; 3],
             "what each CPU says when the host's says {began:?}"
         );
+    }
+
+    /// How the host has an image's 2 MiB in its memory. That depends on its settings and its files, so a test says itself what it wants.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Backed {
+        SmallPages,
+        /// If there is memory for one.
+        ALargePage,
+    }
+    /// This file as an image, where a large page could be. Elsewhere Linux may bring a few neighbours for this process, up to a
+    /// multiple of 64 KiB.
+    fn aligned(file: &File) -> ImageFile {
+        for _ in 0..16 {
+            let image = ImageFile::open(file).unwrap();
+            let behind = image.mapping().0.as_ptr() as usize % BLOCK as usize;
+            if behind == 0 {
+                return image;
+            }
+            drop(image);
+            // The next one begins before this.
+            let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            // SAFETY: it's new memory, and nobody uses it.
+            unsafe { libc::mmap(null_mut(), behind, libc::PROT_NONE, private, -1, 0) };
+        }
+        panic!("no image begins at a multiple of 2 MiB")
+    }
+    /// A new image, and nobody has touched it.
+    fn image_with(backed: Backed) -> ImageFile {
+        let file = match backed {
+            Backed::SmallPages => {
+                let path =
+                    std::env::temp_dir().join(format!("carrick-soon-{}", std::process::id()));
+                let new = File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path);
+                std::fs::remove_file(&path).unwrap();
+                new.unwrap()
+            }
+            // SAFETY: the name is a string, and nobody else has the descriptor.
+            Backed::ALargePage => unsafe {
+                let file = libc::memfd_create(c"image".as_ptr(), 0);
+                assert!(file >= 0, "{}", io::Error::last_os_error());
+                File::from_raw_fd(file)
+            },
+        };
+        for page in 0..BLOCK / PAGE {
+            file.write_all_at(&[1; PAGE as usize], page * PAGE).unwrap()
+        }
+        let image = aligned(&file);
+        let advise = |what| {
+            let (at, len) = image.mapping();
+            // SAFETY: the image's own mapping. None of these changes what somebody reads there.
+            unsafe { libc::madvise(at.as_ptr().cast(), len as usize, what) }
+        };
+        match backed {
+            Backed::SmallPages => {
+                let done = advise(libc::MADV_NOHUGEPAGE);
+                assert_eq!(done, 0, "{}", io::Error::last_os_error())
+            }
+            Backed::ALargePage => {
+                let is_large = advise(libc::MADV_COLLAPSE) == 0;
+                println!("the host has it in a large page: {is_large}");
+                assert_eq!(advise(libc::MADV_DONTNEED), 0, "nobody has touched it")
+            }
+        }
+        image
+    }
+    /// Which pages of such an image are there once the kernel has wanted the fourth stretch of it. Nothing if this host's KVM doesn't
+    /// bring them.
+    ///
+    /// The host's own pages show it: `/proc/self/pagemap` has a word for each, and its highest bit says whether it is there. A page
+    /// that KVM gives a guest comes there first. Nothing runs in the guest here, so nobody else brings one.
+    fn there_after_a_wish(backed: Backed) -> Option<Vec<u64>> {
+        struct Nobody;
+        impl Bell for Nobody {
+            fn ring(&self, _: CpuId) {}
+        }
+        let cpus = CpuCount::new(1).unwrap();
+        let config = VmConfig {
+            cpus,
+            ram: 2 * BLOCK,
+        };
+        let own = KvmOptions {
+            kick_signal: libc::SIGUSR1,
+        };
+        let (kvm, facts) = Kvm::create(&config, own, Arc::new(Nobody)).unwrap();
+        if facts.platform[0] & carrick_wire::x86::BRINGS_IMAGES == 0 {
+            println!("this host's KVM brings one page after the other, and we say so");
+            return None;
+        }
+        let kvm = Arc::new(kvm);
+        let first = kvm.map_image(image_with(backed)).unwrap();
+        let host = kvm.images.rest(first).unwrap().as_ptr() as u64;
+        let there = || {
+            let pages = File::open("/proc/self/pagemap").unwrap();
+            let is_there = |page: &u64| {
+                let mut word = [0; 8];
+                pages
+                    .read_exact_at(&mut word, (host / PAGE + page) * 8)
+                    .unwrap();
+                let word: Option<u64> = Cursor::new(&word).take();
+                word.unwrap() >> 63 == 1
+            };
+            (0..BLOCK / PAGE).filter(is_there).collect::<Vec<_>>()
+        };
+        let (_roster, mut seats) = Roster::new(cpus);
+        // Paging, write protection, the long form of page tables, and 64-bit mode. It never runs.
+        let registers = [
+            (register::CR0, 0x8005_0033),
+            (register::CR4, 0x20),
+            (register::EFER, 0x500),
+        ];
+        let registers = registers.map(|(register, value)| RegisterValue {
+            register,
+            _pad: 0,
+            value,
+        });
+        let entry = EntryState {
+            pc: 0,
+            record: 0,
+            registers: registers.into(),
+        };
+        let cpu = kvm.bind(seats.pop().unwrap(), &entry).unwrap();
+        assert_eq!(there(), [], "nobody has wanted any");
+        let fourth = Gpa(first.0 + 3 * Soon::LEN);
+        let wanted = Soon::with(&(first..Gpa(first.0 + BLOCK)), fourth);
+        cpu.bring(wanted.unwrap()).unwrap();
+        Some(there())
+    }
+    /// The fourth one.
+    const STRETCH: Range<u64> = 3 * (Soon::LEN / PAGE)..4 * (Soon::LEN / PAGE);
+    #[test]
+    fn a_wanted_stretch_comes_whole_and_alone() {
+        if let Some(there) = there_after_a_wish(Backed::SmallPages) {
+            let wants: Vec<_> = STRETCH.collect();
+            assert_eq!(there, wants, "the pages of the stretch, and no other")
+        }
+    }
+    /// The host has no smaller piece of it to give. So other stretches come with the one that the kernel wants. That costs nothing
+    /// more, and when the kernel wants those, they are there.
+    ///
+    /// No mistake: it says what a host does, and `OnlyHalfOfItComes` shows nothing here, because all of a large page comes.
+    #[test]
+    fn a_large_page_brings_other_stretches_too() {
+        if let Some(there) = there_after_a_wish(Backed::ALargePage) {
+            let comes = STRETCH.filter(|page| there.contains(page)).count() as u64;
+            assert_eq!(
+                comes,
+                Soon::LEN / PAGE,
+                "of the stretch, with {} pages in all",
+                there.len()
+            )
+        }
     }
 
     const SEVEN: u64 = INVALID_CONTROL_FIELDS;
