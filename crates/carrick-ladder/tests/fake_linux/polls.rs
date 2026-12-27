@@ -304,8 +304,9 @@ fn a_poll_beside_a_reader_of_the_input() {
     all.moves(READ, [0, 100], FAR, bytes(3));
     all.ends();
     let begins = all.here();
-    all.forks(reads, 2);
     all.comes_to(FIRST);
+    all.forks(reads, 2);
+    all.comes_to(SECOND);
     all.sleeps_until(Which::Ppoll, 0, IN, IN);
     all.waits_for_a_good_one(2);
     all.sleeps_until(Which::Ppoll, 0, IN, IN);
@@ -313,10 +314,17 @@ fn a_poll_beside_a_reader_of_the_input() {
     alone("polls::a_poll_beside_a_reader_of_the_input", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
+        host.hold(SECOND);
         launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
-        let recv = slow.keep_the_recv(&mut host);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        // While a CPU is held, it hears no answer. So this one hears that the input is open before it forks, however late the host is.
         only_one_is_at(&host, FIRST);
+        slow.take(&mut host, open);
         host.let_go(FIRST);
+        let recv = slow.keep_the_recv(&mut host);
+        only_one_is_at(&host, SECOND);
+        host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         host.brings(recv, b"one");
         let recv = slow.keep_the_recv(&mut host);

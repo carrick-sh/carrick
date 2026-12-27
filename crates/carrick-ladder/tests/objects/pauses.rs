@@ -446,6 +446,10 @@ fn an_object_page_wait_holds_no_change_lock() {
                 } else {
                     None
                 };
+                // The page is held before anybody asks for it.
+                if cx.cpu.0 == 2 {
+                    hold_page::<Fake, _>(&mut cx.at)
+                }
                 cx.meet();
 
                 match cx.cpu.0 {
@@ -518,7 +522,6 @@ fn an_object_page_wait_holds_no_change_lock() {
                     }
                     _ => {
                         let mut release = RELEASE_PAGE.comes(1);
-                        hold_page::<Fake, _>(&mut cx.at);
                         release.wait();
                         let_go_page::<Fake, _>(&mut cx.at);
                         release.come();
