@@ -47,7 +47,7 @@ use std::{
         Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
-            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -96,8 +96,8 @@ pub struct Machine {
     clock_from_env: bool,
     /// Whether a clock thread rang an alarm while `clock_from_env` was set.
     env_alarm_rang: AtomicBool,
-    /// Whether clock threads have been spawned for this machine yet.
-    ticking: AtomicBool,
+    /// Lifecycle of the clock threads; serializes starting and stopping the clock.
+    clock: Mutex<ClockState>,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -109,6 +109,12 @@ pub struct Machine {
     hosted: OnceLock<&'static BootRecord>,
     /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
     holds: AtomicBool,
+}
+/// Lifecycle of the fake CPU's clock threads, guarded by [`Machine::clock`].
+enum ClockState {
+    Standing,
+    Running,
+    Stopped,
 }
 struct One {
     head: CpuHead,
@@ -210,7 +216,7 @@ impl Machine {
             ),
             clock_from_env: env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run"),
             env_alarm_rang: AtomicBool::new(false),
-            ticking: AtomicBool::new(false),
+            clock: Mutex::new(ClockState::Standing),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
@@ -258,14 +264,16 @@ impl Machine {
         machine()
     }
     fn let_the_clock_run(&self) {
-        assert!(
-            self.stands().is_none() || !self.ticking.load(Acquire),
-            "a clock that was stopped cannot run again"
-        );
-        self.stands.store(0, Release);
-        if !self.ticking.swap(true, AcqRel) {
-            for one in &machine().cpus {
-                thread::spawn(|| machine().tick(one));
+        let mut state = self.clock.lock().expect("a panic ends the process");
+        match *state {
+            ClockState::Running => {}
+            ClockState::Stopped => panic!("a clock that was stopped cannot run again"),
+            ClockState::Standing => {
+                self.stands.store(0, Release);
+                *state = ClockState::Running;
+                for one in &machine().cpus {
+                    thread::spawn(|| machine().tick(one));
+                }
             }
         }
     }

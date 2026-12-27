@@ -273,9 +273,11 @@ impl Host {
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
         self.machine.note_slice_ended();
+        let mut state = self.machine.clock.lock().expect("a panic ends the process");
         let Ticks(now) = self.machine.now();
         let stands = now.max(1);
         self.machine.stands.store(stands, Release);
+        *state = super::ClockState::Stopped;
         Ticks(stands)
     }
     /// Lets the clock run (spawning per-CPU clock threads once). By default the clock stands still.

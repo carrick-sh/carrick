@@ -643,6 +643,23 @@ fn an_alarm_on_a_standing_clock_is_a_stop() {
     )
 }
 
+/// Two CPUs starting the clock at the exact same moment both find a running clock and neither panics.
+#[test]
+fn two_cpus_start_the_clock_together() {
+    alone("two_cpus_start_the_clock_together", || {
+        let meet = std::sync::Barrier::new(2);
+        Fake::run(setup(2), |_, _, _| {
+            meet.wait();
+            FakeCpu::let_the_clock_run();
+            FakeCpu::alarm(Some(FakeCpu::now()));
+            let pending = &FakeCpu::cpu().pending;
+            while pending.load(SeqCst) == 0 {
+                thread::yield_now()
+            }
+        });
+    })
+}
+
 // ---- the process for each test ------------------------------------------------------------------
 
 const STOP: &str = "CPU 1 has had enough";
