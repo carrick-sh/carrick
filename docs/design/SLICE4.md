@@ -846,9 +846,9 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 - **A signal to a process** (kill(2)) waits in `for_process`, and one thread is told that doesn't hold it back. If it ends the process and there is such a thread, it does so at once. If there is none, it waits.
 - **Whoever was told may no longer be the one.** This is where a signal can get lost. The thread that was told can hold the signal back before it takes it: by `rt_sigprocmask`, by the mask of another signal's handler, at the end of `rt_sigsuspend`. Or it can leave. Nobody else has been told then, and the signal waits although somebody lets it through. So there is one rule and one function for it, `passes_on`: *whenever a thread's mask grows, and when a thread leaves, the process's signals that it let through before and doesn't now are told to another thread that does.* Every change of `held_back` goes through one place, or somebody forgets it.
 - **A thread that lets more through** looks at `for_process` itself (sigprocmask(2)).
-- **The look for a thread goes on in portions,** because a container has no limit of threads (question 2). It looks at 64 in one hold, remembers the last `Tid`, lets go of `SignalsL`, and goes on behind that. That's right without a lock in between: whoever begins to let the signal through meanwhile looks for itself, and a new thread has its maker's mask and a higher number. *Not solved:* `kill` has the family's lock all the while (N7), and that is a spinlock too. So the portions have to let go of that one as well, and find the process again.
+- **The look for a thread goes on in portions,** because a container has no limit of threads (question 2). It looks at 64 in one hold, remembers the last `Tid`, lets go of `SignalsL`, and goes on behind that. That's right without a lock in between: whoever begins to let the signal through meanwhile looks for itself, and a new thread has its maker's mask and a higher number. `kill` has the family's lock around that (N7), which is a spinlock too. So all that happens in one hold spends from one `Budget`, for however many processes. What is left over is a `Rest`: it keeps its process, and is finished once the family's lock is open, before `kill` goes to the next one. `Phase` says what a walk still has to do, and each step gets on.
 - **A signal to a thread** (`tkill`, `tgkill`, `pthread_kill`): it waits for that one only. If it's deadly, the whole process ends (signal(7)). A fault's signal and `SIGPIPE` are of this kind (N8).
-- **A signal that nobody wants any more** (`SIG_IGN`, and SIGCONT against the stop signals) goes from each thread's own set as well (N9), in portions. The action is set first. So what comes meanwhile is thrown away as it comes.
+- **A signal that nobody wants any more** (`SIG_IGN`, and SIGCONT against the stop signals) goes from each thread's own set as well (N9), in portions. The action is set first. So what comes meanwhile is thrown away as it comes. SIGCONT waits only after the last portion, and not at all if a stop signal has come since. A second SIGCONT changes nothing for the first.
 - **`fork` looks only at what its caller would take:** its own signals, and the process's that it lets through (N6). Otherwise a thread could never fork while a sibling has a signal to take.
 - **A thread that goes** takes with it what waited for it alone, and calls `passes_on` for the rest.
 
@@ -1068,8 +1068,8 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Files:* the ladder.
 
-- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed.
-- **The same as `sort --parallel=4 -S 600M < input`,** once slice 3's standard input is there.
+- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed. `carrick-ladder/src/lines.rs` makes it, 98 MB. Real Linux gives the same digest. The test is `four_million_lines_are_sorted_a_thousand_times` in `tests/images/closing.rs`, and each night runs a shorter one. It also counts the threads: a `sort` that gets none does all the work alone and says nothing.
+- **The same as `sort --parallel=4 -S 600M < input`.** The embedder writes the lines there. The same tests do both.
 - **All 36 programs and ours,** also as a second container beside one that ends.
 - **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
 
@@ -1086,7 +1086,16 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each turn also pays for the first read of the file, as somebody who starts a container does. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
+
+**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
+
+| CPUs | Times Docker's median | The same with the image in large pages, an experiment |
+|---|---|---|
+| 2 | 1.88 | 1.21 |
+| 4 | 2.36 | 1.71 |
+
+The largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 

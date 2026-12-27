@@ -474,6 +474,14 @@ pub struct Timed {
     /// What its threads want of each other, and only `contended` and `trees` hear of that.
     pub threads: Option<InTheWay>,
     pub starts: Starts,
+    pub finds: Finds,
+}
+/// What is in the image of a [`Runs::Line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finds {
+    OnlyItsOwn,
+    /// `/lines` too: [`lines`](crate::lines).
+    TheLines,
 }
 /// New memory that several sides write to at the same time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,6 +656,7 @@ impl Timed {
             pairs: None,
             threads: None,
             starts: Starts(1),
+            finds: Finds::OnlyItsOwn,
         }
     }
     const fn line(
@@ -666,6 +675,7 @@ impl Timed {
             pairs: None,
             threads: None,
             starts: Starts(1),
+            finds: Finds::OnlyItsOwn,
         }
     }
     const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
@@ -869,6 +879,18 @@ pub const TIMED: &[Timed] = &[
             levels: 16,
         }),
         ..Timed::plain("trees", Some(Rounds(120)))
+    },
+    // And an ordinary program with four threads. Each start is on a machine of its own, so each of them reads the file for the first time.
+    Timed {
+        takes: 460,
+        finds: Finds::TheLines,
+        starts: Starts(1),
+        ..Timed::line(
+            "debian-sort",
+            Official::Debian,
+            "sort --parallel=4 -S 600M /lines >/dev/null",
+            Rounds(1),
+        )
     },
 ];
 /// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
