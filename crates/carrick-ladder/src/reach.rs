@@ -455,18 +455,24 @@ impl Change {
         }
         Ok(change)
     }
-    /// The programs of ours that are new, or whose source or facts have changed. One that was only built again is as it was.
+    /// The programs of ours that are new, or whose source or facts have changed. One that was only built again is as it was. And so is one
+    /// that comes out of another source with the same bytes for both CPUs, as after a change of a comment: a test compares the committed
+    /// files with what the source gives.
     pub fn programs(&self) -> Vec<&'static str> {
         if wrong!(NobodyKnowsWhoIsNew) {
             return Vec::new();
         }
         let has_changed = |name: &&str| {
             let folder = "crates/carrick-ladder/programs";
-            let its = [
-                format!("{folder}/facts/{name}.rs"),
-                format!("{folder}/{name}.rs"),
-            ];
-            its.iter().any(|file| self.files.contains(file))
+            let has = |file: &str| self.files.contains(&format!("{folder}/{file}"));
+            let is_another = ["x86_64", "aarch64"].map(|cpu| has(&format!("{name}.{cpu}")));
+            let is_another = is_another.contains(&true) || wrong!(AnyWordIsAnotherProgram);
+            // Those with a C library have their files in an archive with others, so any new archive will do.
+            let mut files = self.files.iter();
+            let is_packed = files.any(|file| file.starts_with(folder) && file.ends_with(".tar.xz"));
+            has(&format!("facts/{name}.rs"))
+                || has(&format!("{name}.rs")) && is_another
+                || has(&format!("std/src/bin/{name}.rs")) && is_packed
         };
         let all = facts::programs().map(|program| program.spec.name);
         all.filter(has_changed).collect()
@@ -1519,6 +1525,7 @@ carrick_wire::mistakes! {
             &format!("{facts}/one_position.rs"),
             &format!("{facts}/again.rs"),
             "crates/carrick-ladder/programs/wait4.rs",
+            "crates/carrick-ladder/programs/wait4.aarch64",
             "crates/carrick-ladder/programs/shared.rs",
             "crates/carrick-ladder/programs/forks.x86_64",
             "crates/carrick-ladder/src/facts.rs",
@@ -1531,6 +1538,24 @@ carrick_wire::mistakes! {
             ["again", "one_position", "wait4"],
             "who has changed"
         );
+    }
+
+    /// Its cases would run alone for many minutes, and each of them does what it did before.
+    #[test]
+    fn another_comment_is_no_other_program() {
+        let source = "crates/carrick-ladder/programs/wait4.rs";
+        let same = change(&[source]).programs();
+        assert_eq!(same, [""; 0], "its bytes are the same");
+        for cpu in ["x86_64", "aarch64"] {
+            let its = format!("crates/carrick-ladder/programs/wait4.{cpu}");
+            assert_eq!(change(&[source, &its]).programs(), ["wait4"], "{cpu}")
+        }
+        // This one is in an archive.
+        let source = "crates/carrick-ladder/programs/std/src/bin/forkfpreclaim.rs";
+        let archive = "crates/carrick-ladder/programs/std-slice4.x86_64.tar.xz";
+        assert_eq!(change(&[source]).programs(), [""; 0]);
+        assert_eq!(change(&[archive]).programs(), [""; 0]);
+        assert_eq!(change(&[source, archive]).programs(), ["forkfpreclaim"]);
     }
 
     /// The runner runs a test only for its mistakes. If all of those are left out, one that runs nowhere else has to run all the same.

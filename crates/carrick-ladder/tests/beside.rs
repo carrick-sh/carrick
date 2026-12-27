@@ -7,7 +7,8 @@
 //! alone, nobody asks for a call that isn't written, and the check at the machine's end finds nothing that either has left.
 //!
 //! **What isn't:** that B is still there when A ends. Many of these programs are over in a millisecond, and nothing holds them, neither
-//! here nor in the kernel. The test says for how many it was so, and never judges that. Beside
+//! here nor in the kernel. The test only says in how many runs the host had heard nothing of B's end when it heard of A's. That proves
+//! nothing: it hears of B's end only after it has read all that B wrote, so B may have been over long before. Beside
 //! `another_container_ends_and_leaves_nothing` in `tests/children.rs` there surely is one, because it sleeps until A has gone.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -127,7 +128,7 @@ fn quarter(this: usize, much: Much) {
         let part = Part::OneOf { this, of: TESTS };
         let cases = part.of(early.run(arch));
         assert!(!cases.is_empty(), "a test without a case");
-        let (mut runs, mut was_there, mut wrong) = (0, 0, Vec::new());
+        let (mut runs, mut a_was_first, mut wrong) = (0, 0, Vec::new());
         for (n, case) in cases.into_iter().enumerate() {
             let its = facts::cases().find(|its| its.case == *case);
             let linux = early_record_of(case, arch, &now).expect("its record");
@@ -135,7 +136,7 @@ fn quarter(this: usize, much: Much) {
                 step();
                 runs += 1;
                 match beside_one_that_ends(cpus, &image, case, &linux) {
-                    Ok(there) => was_there += u32::from(there),
+                    Ok(it_was) => a_was_first += u32::from(it_was),
                     Err(why) => wrong.push(format!("{} on {cpus} CPUs: {why}", case.name)),
                 }
                 // Each one that hangs takes as long as half of the test may. After the first, there's no time to wait for others.
@@ -149,13 +150,13 @@ fn quarter(this: usize, much: Much) {
         // Not with `eprintln!`: of a test that passes, nobody would see that.
         writeln!(
             io::stderr(),
-            "\n{TESTS} parts, and in part {this}: {runs} runs, and in {was_there} of them B was still there when A had ended"
+            "\n{TESTS} parts, and in part {this}: {runs} runs, and in {a_was_first} of them the host heard of A's end before B's"
         )
         .expect("our own stderr");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"))
     })
 }
-/// Whether B was still there when the host heard of A's end, or what is wrong.
+/// Whether the host heard of A's end before B's, or what is wrong. B may have been over by then all the same.
 fn beside_one_that_ends(
     cpus: u32,
     image: &ForCarrick,
@@ -179,12 +180,12 @@ fn beside_one_that_ends(
         thread::spawn(move || tell.send(Heard::A(a.wait()))),
         thread::spawn(move || tells.send(Heard::B(b.wait_with_output()))),
     ];
-    let (mut end_of_a, mut output, mut was_there) = (None, None, false);
+    let (mut end_of_a, mut output, mut a_was_first) = (None, None, false);
     while end_of_a.is_none() || output.is_none() {
         match ended.recv_timeout(HANGS.time()) {
             Ok(Heard::A(end)) => {
                 end_of_a = Some(end.expect("it runs"));
-                was_there = output.is_none()
+                a_was_first = output.is_none()
             }
             Ok(Heard::B(all)) => output = Some(all.expect("it runs")),
             Err(_) => {
@@ -208,7 +209,7 @@ fn beside_one_that_ends(
     })?;
     let counts = machine.shutdown_counted(Duration::ZERO);
     nothing_is_left(&counts.map_err(|why| format!("the machine ends with {why:?}"))?)?;
-    Ok(was_there)
+    Ok(a_was_first)
 }
 enum Heard {
     A(Result<carrick_wire::End, carrick::Error>),

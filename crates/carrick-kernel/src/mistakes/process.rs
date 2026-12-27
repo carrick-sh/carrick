@@ -227,6 +227,8 @@ carrick_wire::mistakes! {
     ALeavingThreadStays => [
         "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)",
+        "carrick-ladder threads_leave_nothing::two_thousand_exit"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit)",
         "carrick-ladder threads_leave_nothing::two_thousand_exit_group"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit_group)",
         "carrick-ladder threads_leave_nothing::two_thousand_execve"
