@@ -1231,6 +1231,12 @@ impl<S: Sys> OfProcess<S> {
             all.each.insert(place, Nth::FIRST, its);
         })
     }
+    /// The kernel thread that this process counts as `nth`, if it still lives.
+    pub(crate) fn thread_of(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<Ref<Thread<S>>> {
+        self.all.with(at, |all, _| {
+            all.each.get(&nth).and_then(|one| one.runs.clone())
+        })
+    }
     /// Returns the first live thread's kernel handle, if any (used by the loom model).
     #[cfg(test)]
     pub(crate) fn first_thread<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Thread<S>>> {
@@ -1421,6 +1427,21 @@ impl<S: Sys> OfProcess<S> {
         });
         let all = Locked::new(copy);
         Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Nth) -> bool {
+        self.all.with(at, |all, _| {
+            let for_process = all.for_process;
+            let one = all.one(caller);
+            one.taken.is_some() || one.has_any(for_process)
+        })
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn copy_actions_to(&self, at: &mut At<'_, impl Level>, child: &Self) {
+        for signal in Signal::all() {
+            let act = self.all.with(at, |all, _| *all.actions.of(signal));
+            child.all.with(at, |all, _| *all.actions.of(signal) = act);
+        }
     }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is

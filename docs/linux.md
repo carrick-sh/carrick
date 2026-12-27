@@ -234,7 +234,11 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setgid`:** The same for the group.
 
-- **`sched_getaffinity`:** All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes.
+- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. Setting another thread's affinity waits for 4.8.
+
+- **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
+
+- **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
@@ -280,7 +284,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getsid`:** All of it.
 
-- **`sched_yield`:** All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside.
+- **`sched_yield`:** All of it: the thread goes behind everybody who is ready.
 
 - **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory. The same happens if a thread becomes another program and another process still has the old memory.
 
@@ -792,8 +796,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **A core file.**
   There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0.
 
-- **A program that asks again and again.**
-  With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free.
+- **Time slices, priorities, and subset affinity.**
+  Every thread has equal priority (`nice` and `sched_setscheduler` aren't there yet). When another thread waits for a CPU, the running thread gets a 3 ms time slice (our choice, `SLICE` in `carrick-kernel/src/sched.rs`) before going behind those that wait. A thread that has its CPU to itself sets no alarm and pays at most one leftover alarm after company leaves. A thread restricted to a subset of CPUs (e.g. 2 of 4) waits in one allowed CPU's line (preferring a sleeper or shortest line), and other allowed CPUs peek at its front before sleeping or at slice end; behind a strictly bound thread it may wait a few slices before an idle allowed CPU takes it, and is never lost.
 
 - **Another limit for the stack.**
   A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too.

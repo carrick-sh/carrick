@@ -360,10 +360,10 @@ impl<S: Sys> Known<S> {
     /// number of a process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
     fn find(&self, number: Tid) -> Option<Who> {
         let pid = Pid::new(number.get())?;
-        let (process, nth) = match self.people.get(&pid)?.person {
+        let (process, nth) = match &self.people.get(&pid)?.person {
             Person::Thread { .. } if wrong!(NobodyHasASecondThread) => return None,
-            Person::Thread { of, nth } => (of, Some(nth)),
-            Person::Lives { main, .. } => (pid, Some(main)),
+            Person::Thread { of, nth, .. } => (*of, Some(*nth)),
+            Person::Lives { main, .. } => (pid, Some(*main)),
             Person::Left { .. } => (pid, None),
             Person::Comes | Person::OnlyAName(_) => return None,
         };
@@ -1252,6 +1252,25 @@ impl<S: Sys> Member<S> {
     /// Which process and which thread this number names, dead or alive. `None` if nobody is called so.
     pub(crate) fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
         (self.family.known).with(at, |known, _| known.find(who))
+    }
+    /// The kernel thread for `who` if it is a living process or a sibling thread, `Some(None)` if
+    /// it has ended without being waited for, or `None` if nobody has that number.
+    pub(crate) fn thread(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Tid,
+    ) -> Option<Option<Ref<carrick_kernel::Thread<S>>>> {
+        (self.family.known).with(at, |known, at| {
+            let found = known.find(who)?;
+            match &known.people.get(&found.process)?.person {
+                Person::Lives { member, .. } => {
+                    let nth = found.nth?;
+                    Some(member.signals.thread_of(at, nth))
+                }
+                Person::Left { .. } => Some(None),
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
     }
     fn group_now(&self, known: &Known<S>) -> Group {
         must(known.belongs(self.pid), ASKS).group

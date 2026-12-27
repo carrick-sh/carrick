@@ -116,4 +116,7 @@ carrick_wire::mistakes! {
     /// A thread is out of its process, and still has the memory. So another one is alone too soon.
     RetiresWithTheMemory => ["carrick-kernel model::threads::one::alone_beside_one_who_goes"
         says "a thread is alone, and another still has its memory"];
+    /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
+    LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
+        says "the waiter ran before the end was over"];
 }

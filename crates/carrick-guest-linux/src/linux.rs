@@ -210,18 +210,15 @@ impl<S: Sys> LinuxThread<S> {
         member.about.begin_again(at, memory, before, name)
     }
 }
-impl<S: Sys> Personality<S> for Linux<S>
+impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
-    fn admit(
+    fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
         what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let features = if wrong!(TheSetGetsLost) {
             Features::EVERYTHING
@@ -232,11 +229,12 @@ where
         // program either.
         let image = what.image.ok_or(StartError::BadProgram)?;
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
             features,
             family: process::OfProcess {
-                member: self.families.first(at)?,
+                member: member.clone(),
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
@@ -255,7 +253,30 @@ where
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
-        Ok(self.roles(at, process, thread)?)
+        Ok((self.roles(at, process, thread)?, member))
+    }
+    #[cfg(test)]
+    pub(crate) fn admit_with_member(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
+        self.admit_inner(at, what)
+    }
+}
+impl<S: Sys> Personality<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.admit_inner(at, what).map(|(roles, _)| roles)
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {

@@ -324,8 +324,10 @@ struct Busy {
 }
 impl Busy {
     fn new() -> Busy {
+        let mut host = boot(1);
+        host.stop_the_clock();
         Busy {
-            host: boot(1),
+            host,
             slow: Slow::new(PAGE),
             at: WAIT,
             last: None,
@@ -445,6 +447,7 @@ fn a_command_without_an_interrupt() {
 fn an_answer_without_an_interrupt() {
     alone("an_answer_without_an_interrupt", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
         // The stream is full, so the last byte waits until the host has taken the first page.
         let full = Step::Repeat {
             back: 1,
@@ -629,6 +632,108 @@ fn a_time_comes_before_its_alarm() {
         host.wait_for_the_end()
     })
 }
+/// One CPU, clock moved by hand: a program alone never gets a slice alarm, and with two runnable
+/// programs each 3 ms produces one slice alarm and one `Count::SliceEnd` (none before 3 ms).
+#[test]
+fn a_slice_ends_each_three_ms_and_never_alone() {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    // Loops through `THERE`, a no-op trap into the kernel, and `HERE`.
+    let spin = [
+        Step::Load(THERE),
+        Step::Call([99, 0, 0]),
+        Step::Load(HERE),
+        Step::Until { back: 3, n: 1 },
+    ];
+    alone("a_slice_ends_each_three_ms_and_never_alone", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
+        host.hold(THERE);
+        launch(&mut host, 1, [0; 3], &code(&spin));
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+
+        // Alone on its CPU: 30 ms passes, no alarm is written or due, and no slice ends.
+        host.time_passes(Ticks(10 * SLICE.0));
+        assert_eq!(host.ring_due(), 0, "alone on its CPU arms no slice alarm");
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        assert_eq!(
+            host.counts()[Count::Alarm as usize],
+            0,
+            "alone on its CPU writes no alarm"
+        );
+        assert_eq!(
+            host.counts()[Count::SliceEnd as usize],
+            0,
+            "alone on its CPU pays no slice end"
+        );
+        assert_eq!(
+            host.counts()[Count::GaveWay as usize],
+            0,
+            "alone on its CPU never gives way"
+        );
+
+        // A second runnable program joins; while 1 runs, its slice is armed for 3 ms.
+        launch(&mut host, 2, [0; 3], &code(&spin));
+        host.hold(THERE);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+
+        // Before 3 ms: no alarm is due and no slice ends.
+        host.time_passes(Ticks(SLICE.0 - 1));
+        assert_eq!(host.ring_due(), 0, "no slice alarm before 3 ms");
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        assert_eq!(
+            host.counts()[Count::SliceEnd as usize],
+            0,
+            "no slice end before 3 ms"
+        );
+
+        // At 3 ms, 6 ms, 9 ms: one alarm rings and one slice ends each time.
+        for round in 1..=3u64 {
+            let delta = if round == 1 { Ticks(1) } else { SLICE };
+            host.time_passes(delta);
+            assert_eq!(host.ring_due(), 1, "one slice alarm at {} ms", round * 3);
+            host.hold(THERE);
+            host.let_go(HERE);
+            serve(&mut host, &mut slow);
+            host.hold(HERE);
+            host.let_go(THERE);
+            serve(&mut host, &mut slow);
+            assert_eq!(
+                host.counts()[Count::SliceEnd as usize],
+                round,
+                "slice ends after {} ms",
+                round * 3
+            );
+        }
+
+        let counts = host.counts();
+        let reasons = counts[Count::GaveWay as usize]
+            + counts[Count::Slept as usize]
+            + counts[Count::SliceEnd as usize]
+            + counts[Count::LeftCpu as usize]
+            + counts[Count::Preempted as usize];
+        // One thread is currently running on this CPU (held at THERE), so Switch == reasons + 1.
+        assert_eq!(
+            reasons + 1,
+            counts[Count::Switch as usize],
+            "the five switch reasons plus the running thread add up to Switch"
+        );
+
+        stop_beside(&mut host);
+        host.let_go(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
 /// A personality for [`a_machine_stops_before_an_old_alarm`]. Its first program starts three more, and each of the four leaves an
 /// object that waits for an hour, on the clock of a CPU of its own. The fifth takes them all back. Then each is the toy's.
 struct Leaver {
@@ -790,12 +895,13 @@ fn an_interrupt_for_nobody_is_no_switch() {
         host.wait_for_the_end()
     })
 }
-/// One CPU, and two programs that pass a token. Nothing interrupts them, so each count is exact: whoever takes it
-/// wakes the other one, which has taken it too then. The first one takes it once more, and sleeps.
+/// One CPU, and two programs that pass a token with the clock stopped. Nothing interrupts them, so each count is exact:
+/// whoever takes it wakes the other one, which has taken it too then. The first one takes it once more, and sleeps.
 #[test]
 fn a_switch_for_three_passes() {
     alone("a_switch_for_three_passes", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
         // The control thread's first switch isn't one of theirs.
         serve(&mut host, &mut slow);
         let mut switches = |times: u64| {
