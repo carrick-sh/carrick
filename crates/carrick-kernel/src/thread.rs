@@ -51,6 +51,9 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
+    /// uses it.
+    pub(crate) got_a_cpu: S::U64,
     /// Whether its program ends because it was refused a page.
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
@@ -145,6 +148,7 @@ impl<S: Sys> Thread<S> {
             lent: Gate::new(Lent(false)),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            got_a_cpu: S::U64::new(1),
             note: Note::default(),
             errand: Errand::new(),
         }
@@ -499,10 +503,21 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if !ThisCpu::<S>::mine().came.take() {
+            if ThisCpu::<S>::mine().came.take() {
+                (self.kernel().sched.give_way)(&mut self.at.lend());
+                continue;
+            }
+            // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after
+            // that. So it's cleared first, and all of this begins again.
+            let got_a_cpu = &self.thread.got_a_cpu;
+            if got_a_cpu.load(Relaxed) == 0 {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at.lend())
+            got_a_cpu.store(0, Relaxed);
+            self.program.role.comes_back(self);
+            if wrong!(ComesBackOnlyOnce) {
+                return true;
+            }
         }
     }
     fn see_to(&mut self, trap: Trap) {

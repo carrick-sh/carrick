@@ -26,6 +26,11 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble);
     /// These alerts were posted, and have been cleared. Look at your own state.
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts);
+    /// The thread has got a CPU since its program last ran, maybe another one, and is about to go back. Whatever this does may sleep: if
+    /// the thread gets a CPU again meanwhile, this is called once more.
+    ///
+    /// Never for a page fault or a call that has kept its CPU.
+    fn comes_back(&self, _: &mut Cx<'_, S>) {}
     fn ending(&self, cx: &mut Exiting<'_, S>);
     /// Alerts that may mean a fatal signal arrived while waiting for a page of an object (3.12 / slice 9).
     #[cfg(carrick_planted)]

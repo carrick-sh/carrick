@@ -1550,6 +1550,9 @@ unsafe fn leave_a_program<A: Arch>(seat: *const Seat, left: Left) {
     A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
+    // SAFETY: the caller's, and the thread is back.
+    let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    thread.got_a_cpu.store(1, Relaxed);
     if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
