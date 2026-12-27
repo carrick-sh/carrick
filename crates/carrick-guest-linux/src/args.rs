@@ -429,20 +429,8 @@ impl PlaceOfCloneRecord {
             return Err(Errno::E2BIG.into());
         }
         let chosen = record.chosen_tids(size)?;
-        if let Some(ChosenTids { at, count }) = chosen {
-            let all = range(
-                left_in_memory(at).0,
-                count.saturating_mul(size_of::<ChosenTid>()),
-            );
-            let mut from = Transfer::new(&cx.space, all.ok_or(Errno::EFAULT)?);
-            let list: Result<[ChosenTid; ChosenTids::MOST], _> = received(|to| {
-                let to = to.part(0, from.left());
-                from.get(&mut cx.at, &cx.me, &must(to, "no more than the most"))
-            });
-            let list = list.map_err(|why| not_copied(cx, why))?;
-            if !list.iter().take(count).all(|one| one.is_possible()) {
-                return Err(Errno::EINVAL.into());
-            }
+        if let Some(chosen) = chosen {
+            can_be_chosen(cx, chosen)?
         }
         let (asked, stack) = record.asked(chosen)?;
         Ok(CloneAsked {
@@ -452,6 +440,27 @@ impl PlaceOfCloneRecord {
             child_tid: PlaceInTheChild::read([left_in_memory(record.child_tid)]),
             tls: left_in_memory(record.tls),
         })
+    }
+}
+/// Whether a child could have all of these numbers.
+fn can_be_chosen<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    ChosenTids { at, count }: ChosenTids,
+) -> Result<(), Early> {
+    let all = range(
+        left_in_memory(at).0,
+        count.saturating_mul(size_of::<ChosenTid>()),
+    );
+    let mut from = Transfer::new(&cx.space, all.ok_or(Errno::EFAULT)?);
+    let list: Result<[ChosenTid; ChosenTids::MOST], _> = received(|to| {
+        let to = to.part(0, from.left());
+        from.get(&mut cx.at, &cx.me, &must(to, "no more than the most"))
+    });
+    let list = list.map_err(|why| not_copied(cx, why))?;
+    if list.iter().take(count).all(|one| one.is_possible()) {
+        Ok(())
+    } else {
+        Err(Errno::EINVAL.into())
     }
 }
 
