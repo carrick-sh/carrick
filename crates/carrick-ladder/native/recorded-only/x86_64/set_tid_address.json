@@ -1,7 +1,7 @@
 {
   "program": "set_tid_address",
   "arch": "x86_64",
-  "program_sha256": "27d4c0f0f19ffee151e578ab182c4b9865e62fd6fc9d6261f0ade4a24ebed293",
+  "program_sha256": "20ab7a2ffa106e9c214e5ea748acb448b9d27e0aeb07e84bd32d59e8e5f98dd5",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d195274524f7c775bed89920e95bc4f925dd63be049f814854e0a37d728fcc3a",
+    "by_sha256": "c9f7fcbfb230c5d6a9aeed3538588c4072dfdc8e0a279579318fcb00601fef8f",
     "noticed": [
       1,
       9,

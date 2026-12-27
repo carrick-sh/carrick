@@ -1,7 +1,7 @@
 {
   "program": "maps_beside",
   "arch": "x86_64",
-  "program_sha256": "bed51cb11074950b9b6945b5c7a6947af53c99a036d3e1e0938f653594d29510",
+  "program_sha256": "fb7dd8e9d52e0e70cda75636cea8f322d0337135e21a7b60e3e244c5eab89072",
   "args": [
     "one"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8a0f7bcf60f89b26412bd47ed674b53794bff3ce1df7cdf09570ed82fd598377",
+    "by_sha256": "f5857a40749292b099ac13a842c914a998523f318684294fe1c3cd61e1b66092",
     "noticed": [
       0,
       1,

@@ -177,7 +177,7 @@ carrick_wire::mistakes! {
     WhoeverIsKilledStays => [
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children, on 1 CPUs (kill)",
-        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+        "carrick-ladder threads_leave_nothing::two_thousand_are_killed"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (kill)"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => [
@@ -401,7 +401,7 @@ carrick_wire::mistakes! {
     AThreadsNumberStaysTaken => [
         "carrick-ladder threads::a_threads_number_goes_last"
             says "a number is still taken, and the whole family has gone",
-        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+        "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)"];
     /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
     AThreadsNumberIsAProcess => [

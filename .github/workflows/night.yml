@@ -96,6 +96,26 @@ jobs:
           lscpu
           sudo dmesg | tail -300
 
+  # Threads that end in every way we know, ten thousand times each, and beside another container. Nothing may be left (#5245).
+  threads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-ladder --test children threads_leave_nothing::ten_thousand -- --ignored
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p carrick-ladder --test beside -- --ignored
+
   # Random sequences of system calls, on carrick and on the real Linux of this machine (#5193). Each night has seeds of its
   # own, and the log says which. To see one again: the same command with its --seed.
   random-calls:

@@ -275,6 +275,9 @@ fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa
 /// Only if somebody else has this memory. It's no error if the place is bad: nobody is there who could hear of that. If
 /// there is no memory for the page, the process ends, as it would if a program wrote there. Then nobody sleeps for ever.
 ///
+/// The number stays where nobody may write. Whoever sleeps there is woken all the same, if one can find it: in shared memory that one may read
+/// *(record: `set_tid_address-unwritable`)*.
+///
 /// Whoever sleeps there is found as without `FUTEX_PRIVATE_FLAG`, and no other sleeper is.
 fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
     let Some(place) = me.family.clears_at_its_end(&mut leaves.at()) else {
@@ -291,7 +294,9 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
         if has_no_memory && !wrong!(AFarewellMayGoMissing) {
             leaves.has_no_memory()
         }
-        return;
+        if wrong!(WhereNobodyWritesNobodyWakes) {
+            return;
+        }
     }
     // Not at a multiple of 4, no program can sleep there.
     if !place.get().is_multiple_of(4) {
