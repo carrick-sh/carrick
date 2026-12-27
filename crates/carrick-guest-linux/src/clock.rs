@@ -62,7 +62,7 @@ pub(crate) fn clock_gettime<S: Sys>(
             cx.kernel().time_of(used).into()
         }
         ClockId::ThreadCpuTime => cx.kernel().time_of(cx.used_by_the_thread().all()).into(),
-        // Those of others come with `getrusage` for children, later in slice 4.
+        // Those of others come with `getrusage`.
         ClockId::CpuTimeOfOne => {
             if wrong!(AnyTimeIsCpuTime) {
                 now.since_zero.into()
