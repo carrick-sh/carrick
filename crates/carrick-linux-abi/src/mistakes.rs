@@ -161,7 +161,7 @@ carrick_wire::mistakes! {
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first",
         "carrick-ladder a_call_that_is_off_is_no_gap" says "`rseq` is off at first"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
-    SentBackOutsideIt => ["carrick-ladder cases_that_run_already" says "rseq-sequence: not as on Linux"];
+    SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
     GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.

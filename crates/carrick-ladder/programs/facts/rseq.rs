@@ -29,8 +29,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            // `sched_setaffinity` for another thread, which 4.8 brings.
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it chooses the CPUs of another thread, which slice 5 brings",
+            },
             cpus: Cpus::Two("somebody moves it from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-moved",

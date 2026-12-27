@@ -26,8 +26,10 @@ fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
 }
 
 /// Slices whose early programs all come from the manual pages or from an official image. The old carrick's that the page gives slice 3 have
-/// to pass by now, and `the_list_is_the_query` has those. Slice 5's come when somebody has looked through them.
-const ONLY_OURS: [u8; 2] = [3, 5];
+/// to pass by now, and `the_list_is_the_query` has those.
+const ONLY_OURS: [u8; 1] = [3];
+/// Slices that have only some of the page's programs so far. The rest of slice 5's come when somebody has looked through them.
+const ONLY_SOME: [u8; 1] = [5];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
@@ -55,7 +57,15 @@ fn the_lists_are_the_page() {
             );
             continue;
         }
-        assert_eq!(ours, query, "slice {slice}: ours, and the page's");
+        if ONLY_SOME.contains(&slice) {
+            let elsewhere: Vec<_> = ours.difference(&query).collect();
+            assert!(
+                elsewhere.is_empty(),
+                "slice {slice}: {elsewhere:?}, and the page gives them another one"
+            );
+        } else {
+            assert_eq!(ours, query, "slice {slice}: ours, and the page's");
+        }
         let built: BTreeSet<&str> = its()
             .flat_map(|early| early.programs)
             .map(|spec| spec.name)
