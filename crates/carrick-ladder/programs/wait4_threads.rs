@@ -13,8 +13,12 @@
 //! - `wait4_threads` asks each question once.
 //! - `wait4_threads crowd` lets six threads wait for many children that end at once.
 //! - `wait4_threads whose` asks which thread's child one is, when `__WNOTHREAD` wants to know: also once its thread has gone, and for an
-//!   orphan. And it asks in which order a wait finds the children of several threads.
+//!   orphan.
+//! - `wait4_threads order` asks in which order a wait finds the children of several threads.
 //!   If their process ends, its threads go in any order, and so do the children come to another process. Nobody asks about that here.
+//! - `wait4_threads sleeps` asks what wakes a thread that sleeps with `__WNOTHREAD`, and `wait4_threads group` asks that about one which
+//!   waits for a group. Each looks for half a second whether a sleeper sleeps on. They are cases of their own, so that no other question
+//!   takes so long at each place where `tests/stumble.rs` lets it stumble.
 //! - `wait4_threads older` asks what a child sends when it ends that is older than its parent's execve(2), also once another thread has it.
 //! - `wait4_threads sibling` asks the same about a sibling that a child has made with CLONE_PARENT.
 
@@ -992,18 +996,25 @@ fn whose(start: &Start) {
     title(b"five threads, and who sees a child with __WNOTHREAD");
     beside_four(asks_who_gets_it);
     beside_four(asks_about_an_orphan);
-    title(b"in which order");
-    beside_four(asks_in_which_order);
-    beside_four(asks_in_which_order_later);
-    beside_four(asks_what_the_next_one_gets);
-    title(b"who sleeps with __WNOTHREAD");
-    beside_four(asks_a_sleeper);
-    beside_four(asks_a_sleeper_for_a_group);
     title(
         b"each of the others has a child, and the second one, which has none, runs another program",
     );
     PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
     beside_four(becomes_another);
+}
+fn order() {
+    title(b"five threads, and in which order a wait finds their children");
+    beside_four(asks_in_which_order);
+    beside_four(asks_in_which_order_later);
+    beside_four(asks_what_the_next_one_gets);
+}
+fn sleeps() {
+    title(b"five threads, and who sleeps with __WNOTHREAD");
+    beside_four(asks_a_sleeper);
+}
+fn sleeps_for_a_group() {
+    title(b"five threads, and one sleeps with __WNOTHREAD for a group");
+    beside_four(asks_a_sleeper_for_a_group);
 }
 fn older(start: &Start) {
     PATH.store(start.path.as_ptr() as u64, Ordering::SeqCst);
@@ -1025,6 +1036,9 @@ fn main(start: Start) {
         }
         b"crowd" => crowd(),
         b"whose" => whose(&start),
+        b"order" => order(),
+        b"sleeps" => sleeps(),
+        b"group" => sleeps_for_a_group(),
         b"sibling" => beside_four(asks_about_a_sibling),
         b"counts" => counts(),
         b"older" => older(&start),

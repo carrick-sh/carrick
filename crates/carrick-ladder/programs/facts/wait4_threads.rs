@@ -39,6 +39,42 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it only looks who hears of a child, and not how that has ended",
+            ),
+            ..Facts::of(Case {
+                name: "wait4_threads-order",
+                args: &["order"],
+                ..Case::plain("wait4_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it only looks who hears of a child, and not how that has ended",
+            ),
+            ..Facts::of(Case {
+                name: "wait4_threads-sleeps",
+                args: &["sleeps"],
+                ..Case::plain("wait4_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it only looks who hears of a child, and not how that has ended",
+            ),
+            ..Facts::of(Case {
+                name: "wait4_threads-group",
+                args: &["group"],
+                ..Case::plain("wait4_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "wait4_threads-older",
                 args: &["older"],

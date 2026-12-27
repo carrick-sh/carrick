@@ -344,7 +344,7 @@ carrick_wire::mistakes! {
     /// hears that nobody is there.
     ASleeperHearsOfAnyThreads => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "a sleeper hears",
-        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+        "carrick-ladder cases_that_run_already" says "wait4_threads-group: not as on Linux"];
     /// A process ignores SIGCHLD and sleeps in a wait. The last child that it means ends, and it sleeps for ever.
     AnIgnoredEndIsUnheard => ["carrick-guest-linux family::tests::what_a_sleeper_hears" says "it sleeps on"];
     /// Process 1 does the same. Another parent leaves it a child that has ended already and that it means.
@@ -396,7 +396,7 @@ carrick_wire::mistakes! {
     /// The oldest thread goes. The next one gets what it had from others first, and then what it made itself.
     TheOldestOnesOwnComeLast => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
-        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+        "carrick-ladder cases_that_run_already" says "wait4_threads-order: not as on Linux"];
     /// A thread makes a child that sends no SIGCHLD, and calls execve. Then the thread goes that has the child by now, and the child sends
     /// what it did at first.
     WhoeverGetsAnotherThreadIsNew => [

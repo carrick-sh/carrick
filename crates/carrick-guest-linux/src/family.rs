@@ -2243,7 +2243,7 @@ struct News {
     no_dead_left: [Cell<bool>; 2],
 }
 /// Whoever sleeps in a wait looks again if it means this one, and with `__WNOTHREAD` only if it's one of its thread's *(record:
-/// `wait4_threads-whose`)*. What sort of child it is doesn't count (Linux 6.12, x86-64).
+/// `wait4_threads-sleeps`)*. What sort of child it is doesn't count (Linux 6.12, x86-64).
 #[derive(Clone, Copy)]
 struct AnEnd {
     pid: Pid,
@@ -2732,7 +2732,7 @@ impl<S: Sys> Children<S> {
     ///
     /// Its row comes behind all that the oldest one has. If the one that goes was the oldest itself, it has others besides, from threads that went
     /// before it. Its own come before these, for every wait and also for whoever gets them all: that is their order on real Linux *(record:
-    /// `wait4_threads-whose`)*. So then its row comes to the front. If nobody is left, the process ends, and they go to its heir in this order.
+    /// `wait4_threads-order`)*. So then its row comes to the front. If nobody is left, the process ends, and they go to its heir in this order.
     ///
     /// Nobody hears of it. A thread that sleeps in a wait with `__WNOTHREAD` looks again all the same, and may find one that has ended.
     fn thread_goes(&mut self, nth: Nth, oldest: Option<Nth>) -> Result<(), RowOf> {
@@ -2920,7 +2920,7 @@ impl<S: Sys> Children<S> {
     ///
     /// A wait looks at its own thread's children first. Then come those of the younger threads, beginning with the oldest of these, and then
     /// those of the older ones, beginning with the oldest of all. No man page says so, but real Linux does it *(record:
-    /// `wait4_threads-whose`)*. With `__WNOTHREAD` it stops after its own: wait(2).
+    /// `wait4_threads-order`)*. With `__WNOTHREAD` it stops after its own: wait(2).
     ///
     /// What the oldest thread has made before it was the oldest comes before all else that it has.
     fn first(&self, group: Option<Group>, half: Half, wants: &Wants<Means>) -> Option<Pid> {
