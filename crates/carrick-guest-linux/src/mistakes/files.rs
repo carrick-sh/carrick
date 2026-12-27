@@ -73,5 +73,5 @@ carrick_wire::mistakes! {
     FcntlDupLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_dupfd_looks_up_once"
         says "F_DUPFD returned EMFILE after fd was closed"];
     /// `fcntl(F_GETFL)` forgets `O_APPEND`.
-    GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"];
+    GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
 }

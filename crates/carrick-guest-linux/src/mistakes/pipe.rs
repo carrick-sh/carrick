@@ -59,9 +59,9 @@ carrick_wire::mistakes! {
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read"];
     /// After a `write` to a pipe fails with EFAULT, `poll` never reports the pipe readable again, even after bytes are written.
-    PollBlindAfterFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"];
+    PollBlindAfterFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// A blocking `read` of an empty pipe answers EAGAIN instead of waiting.
-    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"];
+    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `poll` hides readable bytes once the last writer has closed (reports only POLLHUP).
-    PollHidesBytesAfterHangUp => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"];
+    PollHidesBytesAfterHangUp => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
 }

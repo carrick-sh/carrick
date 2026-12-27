@@ -1,0 +1,30 @@
+{
+  "program": "pipe_efault",
+  "arch": "aarch64",
+  "program_sha256": "2c87a0f258c32a35642eb08af495c620c1843f75878533339f71eb83a92a4464",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 240,
+  "stdout_sha256": "9e5419d79e10c65869cd398d4249a692546556a4ddd54e3587ae4bc2434a639d",
+  "stdout": "empty.efault -14\nempty.ppoll.ret 0\nempty.ppoll.revents 0\nempty.setpipe4k 4096\nonepage.setpipe4k 4096\nonepage.efault -14\nonepage.write4097 4096\nhalf.efault -14\nhalf.write4097 -14\nnonempty.write5 5\nnonempty.efault -14\nnonempty.setpipe4k 4096\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d937cb16b2e576ae6de15cf34a1ad48206e5edf21fba9c895051235de1320d12",
+    "noticed": [
+      25,
+      59,
+      64,
+      73,
+      222,
+      226
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}
