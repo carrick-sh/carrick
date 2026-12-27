@@ -667,6 +667,17 @@ pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
                 continue;
             };
             for on in tried {
+                let witness_applies = match witness.only_on {
+                    None => true,
+                    Some("linux") => on.os == "linux",
+                    Some("x86_64") => *on == Build::KVM,
+                    Some("aarch64") => *on == Build::MAC,
+                    Some("aarch64-linux") => *on == Build::ARM_LINUX,
+                    Some(_) => false,
+                };
+                if !witness_applies {
+                    continue;
+                }
                 if !its().any(|test| test.runs(on.with_mistakes())) {
                     let (name, test, Build { os, arch, .. }) = (mistake.name, witness.test, on);
                     missing.push(format!(

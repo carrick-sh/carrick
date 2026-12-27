@@ -134,7 +134,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         want: T::Want,
     ) {
         #[cfg(carrick_planted)]
-        let looked = wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(&want));
+        let looked =
+            wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(gate.shared(), &want));
         let count = Count::of::<O>(owner);
         #[cfg(carrick_planted)]
         if wrong!(NodeTakesNoCount) {
@@ -147,7 +148,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             #[cfg(not(carrick_planted))]
             let lawless = false;
             // Asked before it joins, because a FIFO gate lets nobody go past its queue.
-            let goes = w.may_go(&want);
+            let goes = w.may_go(gate.shared(), &want);
             let old = self.stage.hold(at, |stage, _| {
                 let (next, old) = match replace(stage, Stage::Free) {
                     Stage::Free => (Stage::Waiting(count), None),
@@ -164,7 +165,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 old
             });
             if !lawless && goes {
-                w.settle(at);
+                w.settle(gate.shared(), at);
             }
             old
         });
@@ -213,7 +214,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 (count, got, was_first)
             });
             if was_first {
-                w.settle(at);
+                w.settle(gate.shared(), at);
             }
             (count, got)
         });
@@ -315,7 +316,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             Stage::Waiting(_) | Stage::Again(_) => {
                 self.must_be_in(w, gate);
                 // SAFETY: it is in this queue, and we hold the lock.
-                unsafe { w.look(&self.place, out) }
+                unsafe { w.look(gate.shared(), &self.place, out) }
             }
             Stage::Granted(..) => {
                 say(out, "nothing: it was granted, and it never ran");

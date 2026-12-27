@@ -995,10 +995,11 @@ pub(crate) enum OutGot {
     Taken,
 }
 impl<S: Sys> State for Flow<S> {
+    type Shared = ();
     type Want = FlowWant;
     type Got = FlowGot;
     const NAME: &'static str = "a stream";
-    fn ready(&self, want: &FlowWant) -> bool {
+    fn ready(&self, _: &(), want: &FlowWant) -> bool {
         match want {
             FlowWant::ToAsk => self.may_send() || self.may_receive() || self.may_close(),
             FlowWant::Out(want) => self.ready_out(want),
@@ -1020,7 +1021,7 @@ impl<S: Sys> State for Flow<S> {
             }
         }
     }
-    fn take(&mut self, want: &FlowWant) -> FlowGot {
+    fn take(&mut self, _: &(), want: &FlowWant) -> FlowGot {
         match want {
             FlowWant::ToAsk => FlowGot::ToAsk(self.ask()),
             FlowWant::Out(want) => FlowGot::Out(self.take_out(want)),
