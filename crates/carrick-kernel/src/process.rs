@@ -199,7 +199,12 @@ impl<S: Sys> Process<S> {
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
         let (its, goes) = self.members.with(at, |members, at| members.retires(at, me));
-        drop(its);
+        if wrong!(ALeavingThreadStays) && matches!(goes, Goes::Others) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            core::mem::forget(its);
+        } else {
+            drop(its);
+        }
         if sees_another {
             return Goes::Others;
         }
