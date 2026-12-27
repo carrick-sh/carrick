@@ -816,9 +816,9 @@ fn a_signal_beside_a_thread_that_goes() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         // First hold on `word` is Thread 1 writing CLONE_PARENT_SETTID for Thread 2.
         slow.serve(&mut host, |_, _| ());
-        host.let_go(word);
-        // Re-arm `word` so Thread 2 is held on its CLONE_CHILD_CLEARTID clear inside `says_farewell`!
-        host.hold(word);
+        // Only that one goes on. Thread 2 comes to `word` too, with its CLONE_CHILD_CLEARTID clear inside `says_farewell`, and is held
+        // there. If the hold went away for a moment, Thread 2 could be gone before the signal.
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         // Now Thread 2 is held at `word` (leaving), Thread 3 is sleeping in `pause`, and Thread 1 is held at `FIRST`.
         // Let Thread 1 send SIGUSR1 (which alerts Thread 2 because TID 2 < TID 3) and stop at SECOND.
@@ -1536,8 +1536,7 @@ fn each_turn_is_a_whole_slice() {
             if reset {
                 left = SLICE;
             }
-            host.let_go(at);
-            host.hold(at);
+            host.let_one_pass(at);
             slow.serve(&mut host, |_, _| ());
         }
         assert!(
