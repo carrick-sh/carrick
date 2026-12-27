@@ -20,9 +20,12 @@ impl Did {
     pub fn of(counts: &[u64; Count::ALL], what: Count) -> Did {
         let [times, slices, others] =
             [what, Count::SliceEnd, Count::Preempted].map(|what| counts[what as usize] as i64);
+        let cuts = slices + others;
+        let alone =
+            wrong!(ACutCostsAFaultAlone) && what as usize == Count::Fault as usize && cuts > 0;
         Did {
-            times,
-            cuts: slices + others,
+            times: times + i64::from(alone),
+            cuts,
         }
     }
 }
@@ -92,9 +95,13 @@ impl Cut {
         self.more * cuts
     }
 }
-/// A page that a child reads before it writes there costs one fault more, and one entry that goes. So however many cuts there were, so many
-/// rounds have made both of these more by the same amount. If only one of them is more, no cut explains it. If not, this is how many more
-/// of each there were. `wants` says how many a round makes without a cut.
+/// On one CPU, a page that a child reads before **the program itself** writes there costs one fault more, and one entry that goes. So however
+/// many cuts there were, they have made both of these more by the same amount, and if only one of them is more, no cut explains it. Then
+/// this says how many more of each there were. `wants` is how many a round makes without a cut.
+///
+/// It isn't so if the kernel writes there. A child that is first reads such a page, and then makes a call that puts its answer there, such as
+/// `clock_gettime`. That is no fault of the program's, so a cut costs an entry alone. Debian's shell does nothing of the kind between its fork
+/// and its child's end. If it did, a run with such a cut would fail here with `[0, 1]` for each, and one without a cut would pass.
 ///
 /// Bare: all are counts.
 pub fn both_are_more_by_the_same(
@@ -108,6 +115,24 @@ pub fn both_are_more_by_the_same(
         return Ok(());
     }
     Err(more)
+}
+/// The faults and the entries of each round in which a shell forks. They are what is `listed`, if `cut` allows that and
+/// [both are more by the same](both_are_more_by_the_same). If not, this is how many more of each there were in all.
+///
+/// Whoever wants these numbers gets them only here, so nobody can leave out that question.
+///
+/// Bare: all are counts.
+pub fn faults_and_entries(
+    rounds: i64,
+    runs: [[Did; 2]; 2],
+    listed: [i64; 2],
+    cut: Cut,
+) -> Result<[i64; 2], [i64; 2]> {
+    both_are_more_by_the_same(rounds, runs, listed)?;
+    let is_right =
+        (runs.iter().zip(listed)).all(|(runs, n)| cut.each_did(rounds, *runs, n).is_ok());
+    let more = [0, 1].map(|n| runs[n][1].times - runs[n][0].times - listed[n] * rounds);
+    if is_right { Ok(listed) } else { Err(more) }
 }
 /// Which numbers a cut may change, and how far. Each other one stays exact.
 ///
@@ -275,7 +300,10 @@ mod tests {
                 assert_eq!(allowed, Ok(()), "10 cuts allow each number by itself")
             }
             let said = both_are_more_by_the_same(ROUNDS, runs, [faults, entries]);
-            assert_eq!(said, is, "faults and entries, more by {more:?}")
+            assert_eq!(said, is, "faults and entries, more by {more:?}");
+            let costs = faults_and_entries(ROUNDS, runs, [faults, entries], of_a_shells_fork(10));
+            let costs = costs.map(|costs| assert_eq!(costs, [faults, entries]));
+            assert_eq!(costs, is, "what a round costs, with {more:?} more")
         }
     }
     /// One round of a fork, with one cut in it. Either side may be first. But a cut by itself is no reason for a flush less.

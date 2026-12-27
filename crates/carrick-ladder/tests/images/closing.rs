@@ -955,31 +955,43 @@ fn what_a_start_costs() {
                 "{}",
                 line.does
             );
-            let changed = each(
-                CHANGED,
-                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
-                reads_first,
-            );
             let asked = listed.is_none_or(|listed| listed.rights.is_some());
             let rights = asked.then(|| each(&[Count::RightBack], of(rights), whose_right));
             let cuts = rounds.did(CHANGED).map(|run| run.cuts);
             println!("`{}`: {cuts:?} cuts", line.does);
-            if let Some(listed) = listed.as_ref().filter(|_| line.does == A_FORK) {
-                let wants = [listed.faults, listed.flushes + untold(listed)].map(|n| n as i64);
-                let runs = [&[Count::Fault][..], CHANGED].map(|what| rounds.did(what));
-                let same = rounds::both_are_more_by_the_same(LINES as i64, runs, wants);
-                assert_eq!(
-                    same,
-                    Ok(()),
-                    "faults and entries, more by this, with {cuts:?} cuts"
-                );
-                if reads_first.allows(cuts[0] + cuts[1]) >= LINES as i64 {
-                    println!("  with so many, one page more in each round wouldn't show here")
+            let wants = [
+                of(|cost| cost.faults),
+                listed.as_ref().map(|cost| cost.flushes + untold(cost)),
+            ];
+            let does = [&[Count::Fault][..], CHANGED];
+            let [faults, changed] = match (line.does, wants) {
+                (A_FORK, [Some(faults), Some(entries)]) => {
+                    if reads_first.allows(cuts[0] + cuts[1]) >= LINES as i64 {
+                        println!("  with so many, one page more in each round wouldn't show here")
+                    }
+                    let runs = does.map(|what| rounds.did(what));
+                    let listed = [faults, entries].map(|n| n as i64);
+                    let costs = rounds::faults_and_entries(LINES as i64, runs, listed, reads_first);
+                    costs.map_or_else(
+                        |more| {
+                            wrong.push(format!(
+                                "`{}`: faults and entries, more by {more:?} in {LINES} rounds, and {cuts:?} cuts can't explain that",
+                                line.does
+                            ));
+                            // Of each round to the nearest whole number, for the comparison below.
+                            [0, 1].map(|n| {
+                                let further = (more[n] as f64 / LINES as f64).round();
+                                (listed[n] + further as i64) as u64
+                            })
+                        },
+                        |costs| costs.map(|n| n as u64),
+                    )
                 }
-            }
+                _ => [0, 1].map(|n| each(does[n], wants[n], reads_first)),
+            };
             let mut costs = Cost {
                 calls: exact(Count::Call, of(|cost| cost.calls)),
-                faults: each(&[Count::Fault], of(|cost| cost.faults), reads_first),
+                faults,
                 flushes: changed,
                 rights,
                 copied: exact(Count::PageCopied, of(|cost| cost.copied)),

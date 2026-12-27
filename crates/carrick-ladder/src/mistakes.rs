@@ -7,6 +7,8 @@ carrick_wire::mistakes! {
         "carrick-ladder rounds::tests::a_cut_that_changes_nothing_explains_nothing" says "14 cuts can't do"];
     /// In a shell's fork each round has one fault too many. Ten cuts allow as many, and nobody asks where the entries are that go with them.
     AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
+    /// A program was cut, and one fault more is counted than there was. The bounds allow it, and only the entries tell.
+    ACutCostsAFaultAlone => ["carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "faults and entries, more by this"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
     ACutIsARight => ["carrick-ladder rounds::tests::only_a_right_stands_for_a_flush" says "a flush is lost"];
     /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.

@@ -554,8 +554,9 @@ fn a_cut_after_a_first_child() {
         rounds::OF_A_FIRST_CHILD,
     )
 }
-/// The same with three such pages, as a shell's fork has them. One cut can cost a fault and an entry for each of them, and never one without
-/// the other: `what_a_start_costs` in `images/closing.rs` relies on that.
+/// The same with three such pages, as a shell's fork has them. The program itself writes to each. So one cut can cost a fault and an entry
+/// for each of them, and never one without the other. `what_a_start_costs` in `images/closing.rs` relies on that, and
+/// [`rounds::both_are_more_by_the_same`] says when it isn't so.
 #[test]
 fn a_cut_in_a_fork_with_three_pages() {
     const PAGES: i64 = 3;
