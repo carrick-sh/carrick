@@ -8,6 +8,7 @@ use crate::{
     part::{Part, parts_of},
     under_miri,
 };
+use carrick_bare::{CLOSE, close_to_its_limit};
 use carrick_wire::{Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
@@ -186,20 +187,14 @@ pub fn watch(command: Command, limit: Duration) -> Ran {
     }
 }
 
-/// How a line begins that GitHub shows as a warning. This one makes nothing red.
-const CLOSE: &str = "::warning title=Close to its limit::";
-/// The warnings about one run: those that the test has given itself, and one more if the run has used more than 60% of its `limit`. On a
-/// slower machine it would soon be over that, and then somebody else's change is red (owner, 2026-12-27).
+/// The warnings about one run: those that the test has given itself, and one more if the run has come [close to its
+/// limit](close_to_its_limit).
 pub fn who_is_close(name: &str, ran: &Ran, limit: Duration) -> Vec<String> {
     let passed_on = |line: &&str| line.starts_with(CLOSE) && !wrong!(NobodyHearsTheTest);
-    let mut all: Vec<String> = ran.said.lines().filter(passed_on).map(Into::into).collect();
-    if ran.took * 10 > limit * 6 && !wrong!(NobodyIsClose) {
-        let (took, limit) = (ran.took.as_secs_f64(), limit.as_secs_f64());
-        all.push(format!(
-            "{CLOSE}{name} took {took:.1} s, and its limit is {limit} s"
-        ))
-    }
-    all
+    let its_own = ran.said.lines().filter(passed_on).map(Into::into);
+    its_own
+        .chain(close_to_its_limit(name, ran.took, limit))
+        .collect()
 }
 
 /// One built test executable and the tests it contains.

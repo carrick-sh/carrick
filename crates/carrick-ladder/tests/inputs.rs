@@ -11,7 +11,7 @@ use carrick_ladder::{
     hoard::{Free, Hoard},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, ROOM, Slow, THERE, WAIT, boot, boot_with,
-        code, in_pieces, kill, launch, launch_as, only_one_is_at, refused, stop,
+        code, in_pieces, kill, launch, launch_as, only_one_is_at, refused, stop, write,
     },
     toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
@@ -164,21 +164,47 @@ fn a_reader_is_killed_and_the_next_gets_its_bytes() {
         stop(host)
     })
 }
+/// Who writes first of two programs that read from one input and write to one output. The other one comes meanwhile, and has to wait.
+#[derive(Clone, Copy, Debug)]
+enum FirstOut {
+    /// The one that has also read first.
+    TheReader,
+    /// The one that waited for the reader. It writes its first byte once more before it reads.
+    TheOther,
+}
 /// One copies out of the ring, and another one waits for its turn. What the first one has copied is gone for the second one. If the
 /// first one is killed meanwhile, the second one still gets its turn.
+///
+/// Then both write what they have. The test forces each order there, as a kill shows something else in each (#5354). **Without
+/// a kill no byte is lost.** Whoever is killed and has its turn still writes all it has. But if it has to wait for one, it never
+/// writes, and what it had read is gone with it.
 #[test]
 fn only_one_copies_at_a_time() {
+    use FirstOut::{TheOther, TheReader};
+    let rounds: [(FirstOut, bool, &str); 4] = [
+        (TheReader, false, "1firstsecond"),
+        (TheReader, true, "1firstsecond"),
+        (TheOther, false, "11firstsecond"),
+        (TheOther, true, "11second"),
+    ];
     alone("only_one_copies_at_a_time", || {
         let mut host = boot(2);
-        for (job, is_killed) in [(1, false), (2, true)] {
+        for (job, (first_out, is_killed, wanted)) in (1..).zip(rounds) {
+            let round =
+                format!("{first_out:?} writes first, and the reader is killed: {is_killed}");
             let mut slow = Slow::new(ROOM);
+            let nothing = Step::Load(WAIT + 8);
             let kill = if is_killed {
                 Step::Call([KILL, 0, 0])
             } else {
-                Step::Load(WAIT + 8)
+                nothing
+            };
+            let writes = match first_out {
+                TheReader => nothing,
+                TheOther => write(BUFFER, 1),
             };
             let program = beside(
-                &[Step::Load(WAIT), kill, copy(BUFFER, 100), LEAVE],
+                &[Step::Load(WAIT), kill, writes, copy(BUFFER, 100), LEAVE],
                 &[copy(HELD, 5), LEAVE],
             );
             host.hold(WAIT);
@@ -188,18 +214,41 @@ fn only_one_copies_at_a_time() {
             host.brings(recv, b"firstsecond");
             slow.serve(&mut host, |_, _| ());
             assert_eq!(host.held().len(), 2, "one copies, and one is on its way");
+            // From here on, the other one stops in the middle of its next copy, whichever way that goes.
+            host.hold(BUFFER);
             host.let_go(WAIT);
             slow.serve(&mut host, |_, _| ());
-            only_one_is_at(&host, HELD);
-            host.let_go(HELD);
+            match first_out {
+                TheReader => {
+                    let one = host.held().len() == 1;
+                    assert!(one, "both copy out of the ring at once: {round}");
+                    // It has read, and stops again as it writes. The other one has its turn to read by then.
+                    host.let_one_pass(HELD);
+                    slow.serve(&mut host, |_, _| ());
+                    let both = host.held().len() == 2;
+                    assert!(both, "the second one never got its turn: {round}");
+                    // It has read too, and waits at the output.
+                    host.let_go(BUFFER);
+                    slow.serve(&mut host, |_, _| ());
+                    only_one_is_at(&host, HELD);
+                    host.let_go(HELD);
+                }
+                TheOther => {
+                    assert_eq!(host.held().len(), 2, "one reads, and one writes: {round}");
+                    // It has read, and waits at the output, or is dead.
+                    host.let_go(HELD);
+                    slow.serve(&mut host, |_, _| ());
+                    only_one_is_at(&host, BUFFER);
+                    host.let_go(BUFFER);
+                }
+            }
             slow.serve(&mut host, |_, _| ());
             let news = [(job, News::Loaded), (job, EXITED)];
-            assert_eq!(slow.news, news, "the second one never got its turn");
-            let mut all = slow.closed.concat();
-            all.sort_unstable();
-            let mut wanted = b"1firstsecond".to_vec();
-            wanted.sort_unstable();
-            assert_eq!(all, wanted, "one got the other's bytes");
+            let turn = "the second one never got its turn";
+            assert_eq!(slow.news, news, "{turn}: {round}");
+            let all = slow.closed.concat();
+            let all = String::from_utf8_lossy(&all);
+            assert_eq!(all, wanted, "other bytes came out: {round}");
         }
         stop(host)
     })

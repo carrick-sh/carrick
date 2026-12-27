@@ -1122,14 +1122,16 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | `contended-long` | 8 to 9 | `CpuL` 5 to 6, `ObjectL` 2 | 6 | 1.2 |
 | `sort` with four threads | 1 | `HeapL` | 2 | 1.2 to 1.3 |
 
-**The second rule,** a byte through pipes, 8 CPUs. It can be read in two ways, so both were measured. The numbers outside the brackets are too high, measured with counters. In brackets it's the same without them, from one turn of ten runs:
+**The second rule,** a byte through pipes, 8 CPUs. It can be read in two ways, so both were measured. The numbers outside the brackets are too high, measured with counters. In brackets it's the same without them, from one turn of ten runs. In bold it's two quiet turns:
 
 | | rate against one | times Docker's median | waits, in % |
 |---|---|---|---|
 | four pairs of processes that pass a byte to and fro | 2.1 to 2.2 (4.9) | 1.3 to 2.8 (0.2) | 69 to 74 |
-| **eight processes, each with a pipe of its own** | **0.3 (0.3)** | 23 to 37 (**9.6**) | 88 to 89, of that `ObjectL` 75 and `HeapL` 14 |
+| **eight processes, each with a pipe of its own** | **0.2 to 0.3** | 23 to 37 (**24**) | 88 to 89, of that `ObjectL` 75 and `HeapL` 14 |
 
 So the second reading fails by far. Nobody sleeps there, and no two of its processes have anything in common but the lock. One byte takes 12 holds of `ObjectL` and 2 of `HeapL`.
+
+**The 24 was first written down as 9.6, and that was wrong.** It came from a turn in which other machines had much of our CPUs. Docker takes longer then, and carrick doesn't. Without the counters there are five turns. In the two quiet ones, on `main` at 08436ed176, carrick took 23.7 and 23.9 times as long. In the three disturbed ones it was 4.2, 9.6 and 10.5 times. The rate of eight against one was 0.2 in the quiet turns, and 0.5, 0.3 and 0.3 in the others.
 
 **`HeapL` with a lock of its own** was tried for real, by turns with the one lock, on 8 CPUs. No row got faster by more than the turns differ among themselves. Processes that touch pages apart got slower in three turns of three: 729 to 970 ms before, and 1,068 to 1,213 ms with it. Nearly every hold there is one of `HeapL`, so that lock competes with itself.
 
@@ -1139,7 +1141,7 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
 3. **The design's second rule says split:** eight processes with a pipe each get under 3 times the rate of one. The first can't be asked yet, because it's about the stress, and that comes with slice 5. But most rows with 8 CPUs wait over 10%.
 
-**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 9.6 times as long, in one turn of ten runs. It's an exception for this one test, and the limit itself stays.
+**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). The owner decided that with 9.6 in view, and confirmed it on the same day with 24. A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 24 times as long. It's an exception for this one test, and the limit itself stays.
 
 **The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds: first fewer holds for each byte, then a lock of its own for `ObjectL`. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
 
