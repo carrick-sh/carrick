@@ -673,7 +673,7 @@ impl<S: Sys> Member<S> {
 
 *Leaves out:* `CLONE_PIDFD`, all `CLONE_NEW…`, `CLONE_PTRACE`, a thread without `CLONE_FS` or `CLONE_FILES`, a `CLONE_SIGHAND` without `CLONE_THREAD`.
 
-*Done when* `first_thread` runs on KVM and on a Mac, 100,000 times.
+*Done when* `first_thread` runs on KVM and on a Mac, 100,000 times: `two_threads_a_hundred_thousand_times` in `tests/often.rs`.
 
 ---
 
@@ -777,7 +777,7 @@ loop {
 
 *Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
 
-*Done when* `first_mutex` runs a million times, `words` agrees with its record, and `crowd` ends.
+*Done when* `first_mutex` runs a million times (one run takes 40 to 70 ms on real Linux too, so it is a million rounds of `mutex_rounds`: `a_million_rounds_with_a_mutex` in `tests/often.rs`), `words` agrees with its record, and `crowd` ends.
 
 ---
 
@@ -1019,7 +1019,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 *Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Six programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `forkcowwaitoutput`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
 
-*Done when* `sleeps` agrees with its record but for what it names, and no sleep ends before its time in a million.
+*Done when* `sleeps` agrees with its record but for what it names, and no sleep ends before its time in a million: `a_million_sleeps_and_none_ends_early` in `tests/often.rs`.
 
 ---
 
