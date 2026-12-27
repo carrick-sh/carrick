@@ -3,7 +3,7 @@
 //! Only the first form of the record: 32 bytes. Nobody tells a program of a longer one, so a C library registers this.
 use crate::{CpuNumber, FromAnyArg, FromArg, NodeNumber, RegVal, Word, call::only_here::OnlyHere};
 use carrick_arch::UserVa;
-use carrick_wire::{low_half, record, wrong};
+use carrick_wire::{check, low_half, record, wrong};
 
 record! {
     /// `struct rseq`. The thread's own, in its program's memory.
@@ -132,7 +132,8 @@ impl RseqLen {
     }
     /// Whether a record as long as this may begin there. A longer one lies at a multiple of 64.
     pub fn fits_at(self, at: Word) -> bool {
-        const FIRST: u32 = size_of::<RseqArea>() as u32;
+        const FIRST: u32 = 32;
+        const { check(size_of::<RseqArea>() == FIRST as usize, "the first form") };
         let align = if self.0 == FIRST { 32 } else { 64 };
         self.0 >= FIRST && at.0.is_multiple_of(align)
     }
