@@ -389,7 +389,6 @@ mod tests {
         }
         let _ = gate.with(&mut at, |w, _| w.take_looks());
         let idle_looks = gate.with(&mut at, |w, _| w.take_looks());
-        assert_eq!(idle_looks, 0, "idle hold walked the wall-clock queue");
         let mut pauses = 0usize;
         WallWaiters::wake_older(
             &gate,
@@ -401,11 +400,13 @@ mod tests {
             },
         );
         drain();
-        assert_eq!(woken.load(Relaxed), 1000, "all 1,000 sleepers wake");
-        assert_eq!(pauses, 31, "1,000 sleepers take 32 chunks (31 pauses)");
         for c in &nodes {
             let _ = gate.withdraw(&mut at, &c.node);
         }
         drain();
+        // Only now, with nobody enrolled: a gate that goes away with sleepers stops the whole program, and nobody would hear why.
+        assert_eq!(idle_looks, 0, "idle hold walked the wall-clock queue");
+        assert_eq!(woken.load(Relaxed), 1000, "all 1,000 sleepers wake");
+        assert_eq!(pauses, 31, "1,000 sleepers take 32 chunks (31 pauses)");
     }
 }
