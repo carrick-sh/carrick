@@ -435,7 +435,10 @@ impl<A: Arch> Home<A> {
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
             );
-            let slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            let mut slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            if wrong!(ASliceIsNothing) {
+                slice_ticks = Ticks(1)
+            }
             Desk::install(desk, ground, queue, checker, crash.as_ref(), slice_ticks)
         }
     }

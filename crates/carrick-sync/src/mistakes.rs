@@ -190,6 +190,10 @@ carrick_wire::mistakes! {
     OverIsNeverAsked => [
         "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
         "carrick-sync gate::looks::a_new_sleeper_walks_past_nobody" says "idle hold walks past nobody"];
+    /// A sorted queue keeps scanning past the first non-ready waiter instead of stopping.
+    SortedScansAll => [
+        "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"
+            says "sorted settle scanned past the first non-ready waiter"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
@@ -204,7 +208,8 @@ carrick_wire::mistakes! {
             says "O2: objects were never let go"];
     /// Nobody interrupts a thread in user mode.
     NoNudge => ["carrick-sync model::threads::many::user_mode"
-        says "a thread sleeps for ever"];
+        says "a thread sleeps for ever",
+        "carrick-ladder tgkills::a_signal_for_a_busy_thread" says "a handler runs for a thread that is there, ItsProgram"];
     /// `nudge` reads the thread's CPU, and what it has told the thread isn't there yet.
     NudgeWithoutFence => ["carrick-sync model::threads::many::user_mode_on_its_first_turn"
         says "a thread sleeps for ever"];
@@ -435,16 +440,16 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
-    /// `settle` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_WAKE` returns 0.
+    /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
     WakeSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
-            says "FUTEX_WAKE must count a rearming sleeper as woken",
+            says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
-            says "FUTEX_WAKE must count a rearming sleeper as woken"];
-    /// `shift` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_REQUEUE` fails to move it.
+            says "I3: a re-arming waiter left its queue without a result"];
+    /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
     RequeueSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
-            says "FUTEX_REQUEUE must move a rearming sleeper",
+            says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
-            says "FUTEX_REQUEUE must move a rearming sleeper"];
+            says "I3: a re-arming waiter left its queue without a result"];
 }

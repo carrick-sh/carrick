@@ -68,9 +68,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.fork_with(child, goes, Maker::GoesOn, change, |_| ())
+        self.fork_with(child, goes, Maker::GoesOn, |regs, _| change(regs), |_| ())
     }
-    /// As [`fork`](Cx::fork), but `maker` says whether this thread goes on beside the child. It also runs `beside` inside the same hold of
+    /// As [`fork`](Cx::fork), but `maker` says whether this thread goes on beside the child, and `change` also gets the vector state,
+    /// where the thread pointer is. It also runs `beside` inside the same hold of
     /// [`Space::change`](carrick_mem::Space::change) once the memory has been copied.
     /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
     pub fn fork_with(
@@ -78,7 +79,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         goes: impl FnMut(&Part) -> Goes,
         maker: Maker,
-        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra),
         beside: impl FnOnce(&mut At<'_, Drain>),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]
@@ -86,7 +87,8 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.turns_for_nothing(5)
         }
         let kernel = self.kernel();
-        let copied = Copied::new(&mut self.at, kernel)?;
+        let mut regs = self.regs().clone();
+        let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
         let space = self
             .space
             .duplicate_with(&mut self.at, &self.me, goes, beside)?;
@@ -95,7 +97,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         } else {
             maker
         };
-        self.finish_child(copied, space, child, change, maker)
+        self.finish_child((regs, copied), space, child, maker)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.
@@ -105,14 +107,15 @@ impl<'a, S: Sys> Cx<'a, S> {
         &mut self,
         child: Roles<S>,
         maker: Maker,
-        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]
         if wrong!(AForkTakesFiveMore) {
             self.turns_for_nothing(5)
         }
         let kernel = self.kernel();
-        let copied = Copied::new(&mut self.at, kernel)?;
+        let mut regs = self.regs().clone();
+        let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
         let space = if !wrong!(ALentSpaceIsACopy) {
             if wrong!(ABorrowerCountsTooEarly) {
                 self.space.is_for_one_more(&mut self.at)
@@ -122,14 +125,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.space
                 .duplicate(&mut self.at, &self.me, |_| Goes::Too)?
         };
-        self.finish_child(copied, space, child, change, maker)
+        self.finish_child((regs, copied), space, child, maker)
     }
     fn finish_child(
         &mut self,
-        copied: Ref<Copied<S>>,
+        (regs, copied): (<S::A as Arch>::Regs, Ref<Copied<S>>),
         space: Ref<Space<S>>,
         child: Roles<S>,
-        change: impl FnOnce(&mut <S::A as Arch>::Regs),
         maker: Maker,
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
@@ -145,8 +147,6 @@ impl<'a, S: Sys> Cx<'a, S> {
             process: Ref::new(&mut self.at, kernel.processes, process)?,
             role: child.thread,
         };
-        let mut regs = self.regs().clone();
-        change(&mut regs);
         let places = Places::new(&mut self.at)?;
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);

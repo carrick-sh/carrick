@@ -4,6 +4,9 @@ carrick_wire::mistakes! {
     WakesOneTooMany => [
         "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",
         "carrick-kernel model::futexes::one::a_wake_a_time_and_a_kill" says "one was to be woken"];
+    /// With more than one CPU, whoever wakes somebody is queued twice for nothing. There and back takes at most two turns there, and
+    /// maybe none. It has two wakes, so this makes four.
+    AWakeTakesTwoMore => ["carrick-ladder there_and_back_costs_exactly_this" says "in the machine's whole life, and"];
     /// A wake lets go of the lock after each sleeper, so a thread that sleeps again right away can be woken twice by one call.
     AWakeGoesOneByOne => [
         "carrick-kernel model::futexes::many::a_wake_never_wakes_the_same_thread_twice" says "woken",
@@ -52,6 +55,10 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::one::a_moved_one_is_woken_there" says "it has other bits"];
     /// A wait at a place where nobody can have a number sleeps for ever, and a wake there says that nobody sleeps. Linux says EFAULT.
     NobodyLooksForTheNumber => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// Two processes run in one memory, and each sleeps at numbers of its own. So one never wakes the other.
+    EachProcessHasItsOwnNumbers => [
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other" says "who is where after",
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other_without_the_flag" says "who is where after"];
     /// Memory that two processes share is taken for each one's own. So one never wakes the other.
     SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already" says "sharedanonfutexfork: not as on Linux"];
     /// Somebody sleeps at zeros of its own that it can't write to. Linux says EFAULT.

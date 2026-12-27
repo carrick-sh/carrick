@@ -7,7 +7,7 @@ const GETPGID: u64 = 121;
 const GETSID: u64 = 124;
 pub(super) const GETTID: u64 = 186;
 const TKILL: u64 = 200;
-const FUTEX: u64 = 202;
+pub(super) const FUTEX: u64 = 202;
 pub(super) const SET_TID_ADDRESS: u64 = 218;
 pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
@@ -15,7 +15,7 @@ pub(super) const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
 /// Operations of futex(2), and the flag for a number that only this process means.
 pub(super) const WAIT: u32 = 0;
-const WAKE: u32 = 1;
+pub(super) const WAKE: u32 = 1;
 pub(super) const PRIVATELY: u32 = 128;
 pub(super) const THIRD: u64 = SECOND + 8;
 pub(super) const FOURTH: u64 = THIRD + 8;
@@ -62,7 +62,7 @@ pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
 pub(super) const PLACES: u32 = 6;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
-fn so_many(woken: u32) -> Answer {
+pub(super) fn so_many(woken: u32) -> Answer {
     ByteCount::capped(woken as usize).into()
 }
 impl Family {
@@ -718,7 +718,7 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
 }
 impl Family {
     /// Another thread with its own stack so its signal frames never overlap its maker's.
-    fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
+    pub(super) fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
         let flags = A_THREAD | TELLS_PARENT | CLEARS;
         self.0.push(Step::Call([
             CLONE,
