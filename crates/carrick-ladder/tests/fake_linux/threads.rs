@@ -17,12 +17,12 @@ const ITS_OWN_POINTER: u32 = 0x8_0000;
 const WAIT: u32 = 0;
 const WAKE: u32 = 1;
 const PRIVATELY: u32 = 128;
-const THIRD: u64 = SECOND + 8;
-const FOURTH: u64 = THIRD + 8;
-const FIFTH: u64 = FOURTH + 8;
-const SIXTH: u64 = FIFTH + 8;
-const SEVENTH: u64 = SIXTH + 8;
-const EIGHTH: u64 = SEVENTH + 8;
+pub(super) const THIRD: u64 = SECOND + 8;
+pub(super) const FOURTH: u64 = THIRD + 8;
+pub(super) const FIFTH: u64 = FOURTH + 8;
+pub(super) const SIXTH: u64 = FIFTH + 8;
+pub(super) const SEVENTH: u64 = SIXTH + 8;
+pub(super) const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
 pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
@@ -72,7 +72,7 @@ impl Family {
         self.back(does, id)
     }
     /// It sleeps until that thread has gone. It hasn't yet.
-    fn joins(&mut self, id: u32, number: u32) {
+    pub(super) fn joins(&mut self, id: u32, number: u32) {
         self.does(futex(number, WAIT, id))
     }
     /// Only this thread goes.
@@ -165,8 +165,7 @@ fn a_threads_number_goes_last() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, word);
-        host.let_go(word);
-        host.hold(word);
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         held.sort();
