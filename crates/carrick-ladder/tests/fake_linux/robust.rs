@@ -1,4 +1,6 @@
 //! Per-thread robust lists (L10) and walking them at exit and `execve` (`SLICE4.md` 4.6).
+use super::execs::By;
+use super::threads::TGKILL;
 use super::*;
 
 const FUTEX: u64 = 202;
@@ -819,6 +821,21 @@ fn a_killed_owner_with_private_lock_first_beside_a_fork() {
 /// The lock must still be marked `FUTEX_OWNER_DIED | FUTEX_WAITERS` and the sleeper woken.
 #[test]
 fn an_execve_marks_its_lock_beside_a_vfork_child() {
+    is_killed_in_its_farewell(
+        By::TheFirst,
+        "robust::an_execve_marks_its_lock_beside_a_vfork_child",
+    )
+}
+/// The same for a thread that isn't its process's first. By then it has the process's number and the first one has gone, so the kill comes
+/// between the new name and the new memory. The lock says that the process's number has it, and no thread has the old number any more.
+#[test]
+fn a_kill_between_the_new_name_and_the_new_memory() {
+    is_killed_in_its_farewell(
+        By::Another,
+        "robust::a_kill_between_the_new_name_and_the_new_memory",
+    )
+}
+fn is_killed_in_its_farewell(by: By, name: &str) {
     const VFORK: u64 = 0x4111; // CLONE_VM | CLONE_VFORK | SIGCHLD
     let head = u64::from(AREA);
     let shared = head + 0x40;
@@ -837,13 +854,24 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     // `vfork` child (`pid = 5`, sole thread of its process): touches `FAR`, registers robust list
     // (on untouched `AREA`), waits on `wake_b`, stops at `SECOND`, then calls `execve` (gets `Sole`
     // immediately and hits `Space::change` while `main`'s fork is paused at `Host::IN_FORK`).
-    let borrower = all.here();
+    // Or another thread of it does all that (`tid = 6`), and the first one sleeps.
+    let execs = all.here();
     all.0.push(Step::Load(FAR));
     all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
     all.does(futex(wake_b, WAIT, 0));
     all.comes_to(SECOND);
     all.does([EXECVE, FAR, 0]);
     all.ends();
+    let (borrower, next_number) = match by {
+        By::TheFirst => (execs, 6),
+        By::Another => {
+            let borrower = all.here();
+            all.adds(execs, 6, NUMBER + 0x60);
+            all.does(futex(NUMBER + 0x68, WAIT, 0));
+            all.ends();
+            (borrower, 7)
+        }
+    };
 
     // Thread of `main` (`tid = 4`): `vfork`s `borrower` (`pid = 5`) sharing `main`'s space, then
     // reaps it once killed (using its own status slot so it does not share `OWN` with `main`).
@@ -860,6 +888,10 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         back,
         n: u64::MAX << 32 | SIGKILL,
     });
+    for thread in [5, 6] {
+        let whom = [TGKILL, with_a_third(5, 0), thread];
+        all.asks(whom, Errno::ESRCH.into())
+    }
     all.leaves();
 
     // Killer thread in `waiter` (`tid = 3`): stops at `THIRD`, then kills `borrower` (`pid = 5`).
@@ -882,6 +914,8 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     ] {
         all.0.push(Step::Store(at, what))
     }
+    // `main` sleeps by then, or its own call would say EAGAIN.
+    all.comes_to(FOURTH);
     all.0.push(Step::Store(u64::from(wake_w), 1));
     all.asks(futex(wake_w, WAKE, 1), so_many(1));
     all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
@@ -912,8 +946,8 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
     all.adds(vforker, 4, NUMBER);
     all.comes_to(FIRST);
     all.asks(futex(wake_b, WAKE, 1), so_many(1));
-    all.forks(grandchild, 6);
-    all.waits_for_a_good_one(6);
+    all.forks(grandchild, next_number);
+    all.waits_for_a_good_one(next_number);
     all.0.push(Step::Call(futex(NUMBER, WAIT, 4)));
     all.finds_at(NUMBER.into(), 0);
     all.waits_for_a_good_one(2);
@@ -926,57 +960,124 @@ fn an_execve_marks_its_lock_beside_a_vfork_child() {
         ..File::unnamed(&other)
     };
     let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone(name, || {
+        let (mut host, mut slow) = (linux_then(3), Slow::new(PAGE));
+        for place in [FIRST, SECOND, THIRD, FOURTH] {
+            host.hold(place);
+        }
+        let sorted = |h: &Host| {
+            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
+            v.sort();
+            v
+        };
+        launch_linux(&mut host, 1, [0; 3], &image);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [THIRD, FOURTH], "main sleeps");
+        host.let_go(FOURTH);
+        slow.serve(&mut host, |_, _| ());
+        let mut want = vec![FIRST, THIRD];
+        want.sort();
+        assert_eq!(sorted(&host), want, "main at FIRST, killer at THIRD");
+        // Let `main` wake `borrower` and stop mid-fork with `layout.is_forking = true`.
+        host.hold(Host::IN_FORK);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let mut want = vec![SECOND, THIRD, Host::IN_FORK];
+        want.sort();
+        assert_eq!(
+            sorted(&host),
+            want,
+            "main mid-fork at IN_FORK, borrower at SECOND, killer at THIRD"
+        );
+        // Let `borrower` call `execve` (must wait on `Space::change` while `is_forking` is true).
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let mut want = vec![THIRD, Host::IN_FORK];
+        want.sort();
+        assert_eq!(
+            sorted(&host),
+            want,
+            "borrower waits on Space::change while killer waits at THIRD"
+        );
+        // Let `killer` send `SIGKILL` to `borrower` while `main` is still mid-fork.
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            sorted(&host),
+            vec![Host::IN_FORK],
+            "killer sent SIGKILL while main is mid-fork"
+        );
+        // Let `main`'s fork finish so `borrower` completes its robust-list walk.
+        host.let_go(Host::IN_FORK);
+        slow.serve(&mut host, |_, _| ());
+        let &(_, news) = slow.news.last().expect("the launch");
+        assert_eq!(
+            news, EXITED,
+            "execve beside vfork child marked the lock, by {by:?}"
+        );
+        stop(host)
+    })
+}
+
+/// Another thread than the first has two locks in its list, and becomes another program. By the time that the list is read, it has the
+/// process's number. So the lock with that number is marked, and nobody owns the one with its old number. So does Linux *(record:
+/// `execve_shared`)*.
+#[test]
+fn another_ones_exec_reads_its_list_under_the_new_name() {
+    const PROCESS: u64 = 2;
+    const OLD: u64 = 3;
+    let head = u64::from(AREA);
+    let locks = [(head + 0x40, PROCESS), (head + 0x80, OLD)];
+    let word = |lock: u64| lock + WORD_OFFSET;
+
+    let mut next = Family::new();
+    let starts = next.here();
+    next.does(get_list(0));
+    next.finds_at(OUT.into(), 0);
+    next.ends();
+
+    let mut all = Family::new();
+    let execs = all.here();
+    let mut before = head;
+    for (lock, owner) in locks {
+        all.0.push(Step::Store(before, lock));
+        all.0.push(Step::Store(word(lock), owner | FUTEX_WAITERS));
+        before = lock
+    }
+    all.0.push(Step::Store(before, head));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.does([EXECVE, FAR, 0]);
+    let process = all.here();
+    all.adds(execs, OLD as u32, NUMBER);
+    all.does(futex(NUMBER + 8, WAIT, 0));
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.forks(process, PROCESS as u32);
+    all.waits_for_a_good_one(PROCESS as u32);
+    let [(marked, _), (left, _)] = locks;
+    all.finds_at(word(marked), FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.finds_at(word(left), OLD | FUTEX_WAITERS);
+    all.ends();
+
+    let first = file(b"/other\0", &all.0, begins.0);
+    let other = file(b"", &next.0, starts.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone(
-        "robust::an_execve_marks_its_lock_beside_a_vfork_child",
+        "robust::another_ones_exec_reads_its_list_under_the_new_name",
         || {
-            let (mut host, mut slow) = (linux_then(3), Slow::new(PAGE));
-            for place in [FIRST, SECOND, THIRD] {
-                host.hold(place);
-            }
-            let sorted = |h: &Host| {
-                let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
-                v.sort();
-                v
-            };
+            let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
             launch_linux(&mut host, 1, [0; 3], &image);
             slow.serve(&mut host, |_, _| ());
-            let mut want = vec![FIRST, THIRD];
-            want.sort();
-            assert_eq!(sorted(&host), want, "main at FIRST, killer at THIRD");
-            // Let `main` wake `borrower` and stop mid-fork with `layout.is_forking = true`.
-            host.hold(Host::IN_FORK);
-            host.let_go(FIRST);
-            slow.serve(&mut host, |_, _| ());
-            let mut want = vec![SECOND, THIRD, Host::IN_FORK];
-            want.sort();
-            assert_eq!(
-                sorted(&host),
-                want,
-                "main mid-fork at IN_FORK, borrower at SECOND, killer at THIRD"
-            );
-            // Let `borrower` call `execve` (must wait on `Space::change` while `is_forking` is true).
-            host.let_go(SECOND);
-            slow.serve(&mut host, |_, _| ());
-            let mut want = vec![THIRD, Host::IN_FORK];
-            want.sort();
-            assert_eq!(
-                sorted(&host),
-                want,
-                "borrower waits on Space::change while killer waits at THIRD"
-            );
-            // Let `killer` send `SIGKILL` to `borrower` while `main` is still mid-fork.
-            host.let_go(THIRD);
-            slow.serve(&mut host, |_, _| ());
-            assert_eq!(
-                sorted(&host),
-                vec![Host::IN_FORK],
-                "killer sent SIGKILL while main is mid-fork"
-            );
-            // Let `main`'s fork finish so `borrower` completes its robust-list walk.
-            host.let_go(Host::IN_FORK);
-            slow.serve(&mut host, |_, _| ());
-            let &(_, news) = slow.news.last().expect("the launch");
-            assert_eq!(news, EXITED, "execve beside vfork child marked the lock");
+            let last = slow.news.last();
+            assert_eq!(last, Some(&(1, EXITED)), "whose locks are marked");
             stop(host)
         },
     )
