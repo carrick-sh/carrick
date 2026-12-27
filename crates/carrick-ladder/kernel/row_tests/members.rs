@@ -10,7 +10,7 @@ use carrick_ladder::{
     toy::{EXIT, PASS, ToyRegs},
 };
 use carrick_mem::{Goes, Space};
-use carrick_sync::{FamilyL, Killed};
+use carrick_sync::{FamilyL, Killed, Prompt};
 
 /// Runs the row, if it's one of these.
 pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
@@ -36,6 +36,9 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
                 round_done()
             }
         }
+        "one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone" => {
+            one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone(row)
+        }
         "an_abandoned_thread_leaves_nothing" => {
             for n in 0..rounds() {
                 let process = launch(row, Crews::GivesUp, n % 4);
@@ -58,6 +61,40 @@ fn launch(row: &mut Row<'_, '_, '_>, does: Crews, how: u32) -> Ref<Process<Machi
     let new = row.try_to_launch(exec::EXEC, bytes_of(&[does as u32, how]));
     new.unwrap_or_else(|why| panic!("no {does:?}: {why:?}"))
 }
+
+/// A thread has heard that it has to go, and something that no kill ends keeps it, as a change on the host would. All CPUs are idle
+/// meanwhile, and the idle check finds nothing wrong: the one that wants to be alone waits rightly. The late one gets its turn only after such a look.
+fn one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone(row: &mut Row<'_, '_, '_>) {
+    for _ in 0..rounds() {
+        row.give_turn_to(NOBODYS);
+        let process = launch(row, Crews::IsAloneBesideALateOne, 0);
+        while !IS_LATE.load(Acquire) {
+            row.sleep_until(Ticks(Cpu::now().0 + soon()))
+        }
+        let before = LOOKS.load(Relaxed);
+        while LOOKS.load(Relaxed) == before {
+            row.sleep_until(Ticks(Cpu::now().0 + soon()))
+        }
+        assert!(
+            !IS_ALONE.load(Acquire),
+            "one is alone, and another is there"
+        );
+        row.give_turn_to(LATE);
+        assert_eq!(row.end_of(&process), WELL, "how the last one left");
+        IS_LATE.store(false, Relaxed);
+        IS_ALONE.store(false, Relaxed);
+        round_done()
+    }
+}
+/// Whether somebody has heard that it has to go, and waits for its turn.
+static IS_LATE: AtomicBool = AtomicBool::new(false);
+static IS_ALONE: AtomicBool = AtomicBool::new(false);
+/// How often the idle check has looked at a process of these.
+static LOOKS: AtomicU32 = AtomicU32::new(0);
+/// Whose turn it is when the late one may go.
+const LATE: u32 = NOBODYS + 2;
+/// The machine's first thread gives [`LATE`] its turn.
+impl Prompt for Turn {}
 
 const THREE: End = End {
     how: How::Exited,
@@ -185,12 +222,15 @@ enum Crews {
     ForksThree,
     IsAlone,
     IsAloneAmongSleepers,
+    IsAloneBesideALateOne,
     GivesUp,
     HasNoMemory,
     /// These are never the first of a launch. This one looks for its number.
     HasANumber,
     Second,
     Sleeps,
+    /// Until it has to go, and then until it is its turn, [`LATE`].
+    GoesLate,
     /// In the kernel, until it has to go.
     Computes,
     LeavesAtOnce,
@@ -208,6 +248,7 @@ impl Crews {
             Crews::ForksThree,
             Crews::IsAlone,
             Crews::IsAloneAmongSleepers,
+            Crews::IsAloneBesideALateOne,
             Crews::GivesUp,
             Crews::HasNoMemory,
         ];
@@ -400,6 +441,16 @@ impl CrewThread {
         cx.reopen(sole);
         cx.end_thread(WELL)
     }
+    fn is_alone_beside_a_late_one(&self, cx: &mut Cx<'_, Machine>) {
+        self.adds(cx, Crews::GoesLate);
+        while ARE_THERE.load(Acquire) == 0 {
+            cx.breathe().expect("nobody ends it")
+        }
+        let sole = cx.narrow().expect("nobody ends it");
+        IS_ALONE.store(true, Release);
+        cx.reopen(sole);
+        cx.end_thread(WELL)
+    }
     fn gives_up(&self, cx: &mut Cx<'_, Machine>) {
         let ready = self.sibling(cx, Crews::IsNeverThere);
         let ready = ready.expect("memory for a thread");
@@ -550,6 +601,12 @@ impl ThreadRole<Machine> for CrewThread {
             Crews::ForksThree => self.has_crews(cx),
             Crews::IsAlone => self.is_alone(cx),
             Crews::IsAloneAmongSleepers => self.is_alone_among_sleepers(cx),
+            Crews::IsAloneBesideALateOne => self.is_alone_beside_a_late_one(cx),
+            Crews::GoesLate => {
+                self.sleeps(cx);
+                IS_LATE.store(true, Release);
+                turn().wait_prompt(&mut cx.at, &cx.me, LATE)
+            }
             Crews::GivesUp => self.gives_up(cx),
             Crews::HasNoMemory => self.has_no_memory(cx),
             Crews::Sleeps => self.sleeps(cx),
@@ -585,6 +642,8 @@ impl ThreadRole<Machine> for CrewThread {
             | Crews::ForksThree
             | Crews::IsAlone
             | Crews::IsAloneAmongSleepers
+            | Crews::IsAloneBesideALateOne
+            | Crews::GoesLate
             | Crews::GivesUp
             | Crews::HasNoMemory
             | Crews::HasANumber
@@ -607,6 +666,7 @@ impl ProcessRole<Machine> for CrewProcess {
         1
     }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        LOOKS.fetch_add(1, Relaxed);
         Ok(())
     }
     fn describe(&self, out: &mut StallReport) {

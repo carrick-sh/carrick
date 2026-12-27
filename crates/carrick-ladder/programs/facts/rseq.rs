@@ -48,8 +48,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            // 4.10 brings a child in the memory of a parent that doesn't wait for it.
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-vm",

@@ -1,11 +1,12 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     LinuxRegs,
-    about::{About, Memory, OfTheMemory},
+    about::{About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Member},
-    farewell, files,
+    farewell::{self, Leaves},
+    files,
     futex::Futexes,
     launch, memory,
     node::Node,
@@ -92,7 +93,7 @@ impl<S: Sys> LinuxThread<S> {
         cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
         family: process::OfThread<S>,
-        whose: Memory,
+        as_a: &process::AsAChild,
     ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -131,11 +132,17 @@ impl<S: Sys> LinuxThread<S> {
             paths: paths.copy(at),
             memory: memory.clone(),
         };
-        let signal = self.signal.copy(at);
+        // Two that run beside each other can't have one other stack: sigaltstack(2).
+        let signal = if as_a.runs_beside_in_one_memory() && !wrong!(AStackWithTwoOwners) {
+            signal::OfThread::default()
+        } else {
+            self.signal.copy(at)
+        };
         // A child in the same memory would write its CPU into the record of its parent.
-        let rseq = match whose {
-            Memory::Lent if !wrong!(AVforkKeepsTheRecord) => rseq::OfThread::none(),
-            Memory::Lent | Memory::Copied => self.rseq.copy(),
+        let rseq = if as_a.is_in_its_memory() && !wrong!(AVforkKeepsTheRecord) {
+            rseq::OfThread::none()
+        } else {
+            self.rseq.copy()
         };
         let thread = |process| LinuxThread {
             process,
@@ -373,7 +380,7 @@ where
         if wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), &self.family.called)
         }
-        farewell::says_farewell(self, exiting);
+        farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), &self.family.called)
         }

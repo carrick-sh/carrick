@@ -29,7 +29,7 @@ jobs:
           - rewrite forks-1-mib forks-64-mib forks-64-mib-written
           - forks-64-mib-written-beside forks-512-mib forks-64-mib-read
           - starts=16000 debian-true=6000 debian-pipeline=4500 alpine-pipeline
-          - debian-sort=2
+          - debian-sort
           - contended contended-long trees
           - forks-beside-maps forks-beside-writes vforks-beside-maps vforks-beside-writes
     steps:
