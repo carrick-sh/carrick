@@ -1063,7 +1063,12 @@ impl Linux {
             TargetArch::Aarch64 => "arm64",
         };
         let settings = json!({
-            "architecture": cpu, "os": "linux", "config": {}, "rootfs": { "type": "layers", "diff_ids": digests },
+            "architecture": cpu,
+            "os": "linux",
+            // Give each loaded image its own Docker image ID so concurrent `docker rmi` and
+            // `docker load` of identical layers cannot race on one shared image (#5324).
+            "config": { "Labels": { "carrick.image": &image } },
+            "rootfs": { "type": "layers", "diff_ids": digests },
         });
         let list = json!([{ "Config": "settings.json", "RepoTags": [&image], "Layers": names }]);
         let folder = Folder::new("layers")?;

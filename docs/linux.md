@@ -240,7 +240,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
 
-- **`rseq`:** All of it, but its feature is off unless somebody switches it on: see below.
+- **`rseq`:** All of it, with a few differences: see below.
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
@@ -454,7 +454,7 @@ Carrick doesn't look at these.
 You can start a program without some of Linux. It then sees a Linux that was built
 without that part: its calls answer ENOSYS, and nothing can switch it on again. Without
 `file-locks`, the lock commands of `fcntl` answer EINVAL, as Linux does for any command
-that it doesn't know. Everything but `rseq` is on unless you say otherwise:
+that it doesn't know. Everything is on unless you say otherwise:
 
 ```rust
 let image = Image::pack("rootfs")?;
@@ -621,6 +621,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **SIGCONT and a signal that stops, sent at the same time to a process with more than 64 threads.**
   Each takes the other kind back, 64 threads at a time. If the second one comes before the first is done, the second one wins, as on Linux, and the first is gone. But an older signal that the first one hadn't reached yet can go on waiting for a thread that holds it back, although on Linux it would be gone too. One after the other they do what Linux does *(record: `stops_and_conts`)*.
   *Why:* As above. The first can't tell an older signal from one that has come since.
+
+- **A child that has ended comes into a group, and a thread sleeps in a wait for that group.**
+  That takes a program with two threads, one of which calls `setpgid`. Here the sleeper wakes and has that child. On Linux it sleeps on until another child of the group ends, although a second call made at that moment would find the child at once, because a wait looks at all children first *(record: `moved_late`, Linux 7.0)*.
+  *Why:* No wait here sleeps beside what it waits for. wait(2) says who is waited for, and doesn't promise the longer sleep.
 
 - **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
@@ -850,10 +854,11 @@ Nobody has chosen these for good. Don't rely on them.
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.
 
 - **`rseq`.**
-  A C library asks for it at the start of each program, and goes on without it. Its feature is off for now, so the call answers ENOSYS, as on a Linux that was built without it. It's switched on once `restarts` has passed on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU. With it on, these differ:
+  glibc asks for it at the start of each program and of each thread. Where a container has it switched off, glibc goes on without it. These differ:
 
   - *A broken sequence ends the program at once with SIGSEGV,* also if the program has a handler for that, or a signal was about to be delivered. A sequence is broken if it can't be read, if it goes on where the signature is missing or no program can be, or if the record itself has gone. That is a mistake in the program, nobody can say where it should go on, and it mustn't go round for ever. Linux ends the program too, but its handler for SIGSEGV often runs once before that. If it's a signal that finds the sequence, Linux 7.0 even runs both handlers and lets the program go on *(record: `rseq-otherwise`)*.
-  - *The numbers are written after a move to another CPU,* and not each time that the thread gets a CPU. So if the program itself has written something else there, Linux corrects it sooner *(record: `rseq-otherwise`)*. The same goes for a record whose memory has gone, or may only be read. Linux finds out at the next loss of the CPU, wherever the thread is then, and ends the program. Here that comes with the next move, the next loss of the CPU in the program's own code, or the next handler.
+  - *The numbers are written after a move to another CPU,* and not each time that the thread gets a CPU. So if the program itself has written something else there, Linux corrects it sooner *(record: `rseq-otherwise`)*. Whoever else registers the same place in the same memory does that too, such as another thread, or a child of `CLONE_VM` without `CLONE_VFORK`: its number stays in the first one's record until that one moves to another CPU. To look for that would take one more access to the program's memory for each thread that gets a CPU, and hardly any program shares a record. A thread that waits in `vfork` has its own number again at once, as on Linux.
+  - *A record whose memory has gone, or may only be read, is noticed later too.* Linux finds out at the next loss of the CPU, wherever the thread is then, and ends the program. Here that comes with the next move, the next loss of the CPU in the program's own code, or the next handler.
   - *`mm_cid` is the CPU's number.* Linux keeps it as small as it can. Two threads that run at the same time never have the same one here either.
   - *There is no flag for more time in the middle of something.* Linux 7.0 has one, and here it's EINVAL.
   - *The auxiliary vector says nothing about it,* so a C library registers 32 bytes. And there is no `membarrier`, with which one thread can send back others.

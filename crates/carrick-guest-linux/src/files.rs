@@ -116,10 +116,20 @@ pub(crate) fn read<S: Sys>(
     me: &LinuxThread<S>,
     args: ReadArgs,
 ) -> Result<ByteCount, Early> {
-    let file = to_read(cx, me, args.fd.read()?)?;
+    let fd = args.fd.read()?;
+    let file = to_read(cx, me, fd)?;
     let whole = args.to.read()?;
     let (all, _) = split(whole, ByteCount::MAX);
-    take(cx, me, &file, whole.len(), all.len(), iter::once(all))
+    take(
+        cx,
+        me,
+        &file,
+        #[cfg(carrick_planted)]
+        fd,
+        whole.len(),
+        all.len(),
+        iter::once(all),
+    )
 }
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
@@ -132,14 +142,24 @@ pub(crate) fn readv<S: Sys>(
     me: &LinuxThread<S>,
     args: ReadvArgs,
 ) -> Result<ByteCount, Early> {
-    let file = to_read(cx, me, args.fd.read()?)?;
+    let fd = args.fd.read()?;
+    let file = to_read(cx, me, fd)?;
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
     if len == 0 && !wrong!(NoBytesOfAFolder) {
         return Ok(ByteCount::capped(0));
     }
-    take(cx, me, &file, len, len, pieces_of(&all)?)
+    take(
+        cx,
+        me,
+        &file,
+        #[cfg(carrick_planted)]
+        fd,
+        len,
+        len,
+        pieces_of(&all)?,
+    )
 }
 /// EBADF if it isn't open for reading.
 fn to_read<S: Sys>(
@@ -163,6 +183,7 @@ fn take<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     file: &OpenFile<S>,
+    #[cfg(carrick_planted)] fd: Fd,
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
@@ -181,6 +202,20 @@ fn take<S: Sys>(
                 let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
                 got.map_err(|why| why.early(cx, me))
             });
+            #[cfg(carrick_planted)]
+            if wrong!(ReadLooksUpFdAgain)
+                && let Ok(other) = me.process.files.open.get(&mut cx.at, fd)
+                && let What::Reading(other_end) = other.what()
+                && other_end.id() != end.id()
+            {
+                let other_got = waits(cx, me, Cut::Restarts, |cx| {
+                    let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
+                    other_end
+                        .read(&mut cx.at, &cx.me, &mut to, |at| other.waits(at))
+                        .map_err(|why| why.early(cx, me))
+                });
+                return other_got.map(ByteCount::capped);
+            }
             got.map(ByteCount::capped)
         }
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),

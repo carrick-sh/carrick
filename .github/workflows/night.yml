@@ -29,6 +29,35 @@ jobs:
           CARGO_TARGET_DIR: target/planted
           CARRICK_STUMBLES: 20
 
+  # Two cases have so many places that one run alone would take longer than a test may. So each run lists the places that it finds and
+  # tries a part of them, once. Threads come in another order each time, so all parts together aren't every place. If one is red: the
+  # same command with these variables, and with the CARRICK_SEED of the log.
+  long-cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        case: [descriptors_beside, forkfpreclaim]
+        part: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]
+    env:
+      RUSTFLAGS: --cfg carrick_planted
+      CARGO_TARGET_DIR: target/planted
+      CARRICK_CASE: ${{ matrix.case }}
+      CARRICK_ALONE: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-ladder --test stumble -- --exact memory_may_run_out_anywhere every_wait_may_take_a_while --test-threads=1
+
   # A pull request leaves out the mistakes that its change can't reach. This tries them all on what is on `main` (#5011).
   mistakes:
     runs-on: ubuntu-24.04

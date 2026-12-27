@@ -87,7 +87,9 @@ impl<S: Sys> MemObject<S> {
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
         let (nr, touched) = (Nr::new::<S>(), Locked::new(Touched(Map::new())));
-        MemObject::new(at, Back::Zeros { nr, len, touched })
+        let object = MemObject::new(at, Back::Zeros { nr, len, touched })?;
+        S::zero_object_at(ptr::from_ref(&*object).addr());
+        Ok(object)
     }
     /// A page of the kernel's own file.
     ///

@@ -8,13 +8,13 @@ use super::{
     platform::{Loom, Seat, World, cpu, go, join, set_wait_once, top, whole},
 };
 use carrick_arch::Refused;
-use carrick_linux_abi::{FromArg, FutexBits, FutexNumber};
+use carrick_linux_abi::{FromArg, FutexBits, FutexNumber, RobustList};
 use carrick_sync::{Alerts, Current, Ended, Until, Word};
 use carrick_wire::Ticks;
 use core::convert::Infallible;
 use loom::sync::atomic::{
-    AtomicU32,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicU32, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::{boxed::Box, sync::Arc, vec::Vec};
 use table::{Awake, Moves, RetryLook, Table, WaitEnd, WakeTwo, Want};
@@ -25,6 +25,7 @@ mod table;
 
 scenarios! {
     a_store_then_a_wake = a_store_then_a_wake::<ONE>, None;
+    a_store_to_a_new_page = a_store_to_a_new_page::<ONE>, None;
     one_held_up_sees_the_change = one_held_up_sees_the_change::<ONE>, None;
     a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<ONE>, Some(3);
     a_wake_is_a_moment = a_wake_is_a_moment::<ONE>, None;
@@ -42,6 +43,7 @@ scenarios! {
     a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<ONE>, Some(2);
     a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<ONE>, Some(2);
     a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<ONE>, Some(2);
+    two_at_a_word_that_dies = two_at_a_word_that_dies::<ONE>, Some(3);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -226,6 +228,47 @@ fn a_store_then_a_wake<const ONE: bool>() {
     let it = Memory::<ONE>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     it.stores(1);
+    let woken = it.wakes(HERE, FutexBits::ANY, 1);
+    let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
+    assert_eq!(join(sleeper), want, "{woken} woken");
+}
+/// Row 14 of `SLICE4.md` section 5: a futex word moves to a second home (as on a copy-on-write
+/// fault), and the writer flushes the sleeper's CPU translation before calling the real futex wake.
+/// The sleeper reads through its CPU's translation and either sees `1` (`AnotherNumber`) or is
+/// woken (`Woken`).
+fn a_store_to_a_new_page<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let homes = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+    let tlb = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let (h, t) = (homes.clone(), tlb.clone());
+    let sleeper = go!([it] {
+        let me = it.me(0);
+        let look = || {
+            let home = t[0].load(Acquire);
+            Ok::<_, Refused>(FutexNumber(h[home].load(Relaxed)))
+        };
+        let whom = Want {
+            key: HERE,
+            bits: FutexBits::ANY,
+        };
+        match it
+            .table
+            .sleep(&mut top(), &me, whom, FOREVER, FutexNumber(0), look)
+        {
+            Ok(Ok(())) => Slept::Woken,
+            Ok(Err(Ended::TimedOut)) => Slept::TooLong,
+            Ok(Err(Ended::Killed(_))) => Slept::Killed,
+            Err(Awake::AnotherNumber) => Slept::AnotherNumber,
+            other => panic!("{other:?}"),
+        }
+    });
+    let old = homes[0].load(Relaxed);
+    homes[1].store(old, Relaxed);
+    homes[1].store(1, Release);
+    tlb[1].store(1, Release);
+    if !wrong!(AStoreToANewPageSkipsFlush) {
+        tlb[0].store(1, Release);
+    }
     let woken = it.wakes(HERE, FutexBits::ANY, 1);
     let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
     assert_eq!(join(sleeper), want, "{woken} woken");
@@ -776,4 +819,44 @@ fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
         }
         other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
     }
+}
+/// Row 18 of `SLICE4.md` section 5: the owner of a robust mutex dies and marks its word
+/// `FUTEX_OWNER_DIED` (preserving `FUTEX_WAITERS`, matching `farewell.rs::handle_futex_death`)
+/// before waking a waiter that has just looked at the word and is about to wait. In every order
+/// the waiter either sees the death mark or sleeps and is woken.
+fn two_at_a_word_that_dies<const ONE: bool>() {
+    const OWNER: u32 = 2;
+    let it = Memory::<ONE>::new();
+    let initial = OWNER | RobustList::FUTEX_WAITERS;
+    it.stores(initial);
+    let waiter = go!([it] it.sleeps(0, initial, FutexBits::ANY, FOREVER));
+    let mark_after = wrong!(MarkAfterWake);
+    let mut woken = 0;
+    let mut uval = it.number.load(Relaxed);
+    loop {
+        if (uval & RobustList::FUTEX_TID_MASK) == OWNER {
+            let waiters = uval & RobustList::FUTEX_WAITERS;
+            let nval = waiters | RobustList::FUTEX_OWNER_DIED;
+            if mark_after && waiters != 0 {
+                woken = it.wakes_as(1, HERE, FutexBits::ANY, 1);
+            }
+            if let Err(was) = it.number.compare_exchange(uval, nval, AcqRel, Acquire) {
+                uval = was;
+                continue;
+            }
+            if !mark_after && waiters != 0 {
+                woken = it.wakes_as(1, HERE, FutexBits::ANY, 1);
+            }
+        }
+        break;
+    }
+    let slept = join(waiter);
+    let final_word = it.number.load(Acquire);
+    assert_ne!(
+        final_word & RobustList::FUTEX_OWNER_DIED,
+        0,
+        "owner death mark must be set: {final_word:#x}"
+    );
+    let want = [Slept::AnotherNumber, Slept::Woken][woken as usize];
+    assert_eq!(slept, want, "{woken} woken, word {final_word:#x}");
 }

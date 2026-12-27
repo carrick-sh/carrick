@@ -9,7 +9,7 @@ use crate::{
     arguments,
     family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
-    memory,
+    memory, rseq,
     signal::{self, Cut, waits},
 };
 use carrick_arch::{Arch, UserVa};
@@ -533,7 +533,10 @@ where
         its_member.signals.loses_its_handlers(&mut cx.at)
     }
     if as_a.maker == Maker::Waits && !wrong!(TheLenderGoesOn) {
-        cx.has_it_back()?
+        cx.has_it_back()?;
+        if as_a.is_in_its_memory() {
+            rseq::has_its_memory_back(cx, me)?
+        }
     }
     Ok(child)
 }

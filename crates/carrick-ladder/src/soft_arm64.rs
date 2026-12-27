@@ -39,6 +39,7 @@ pub const RUN: [Part; 9] = [
             ladder("kernel_exec"),
             ladder("line"),
             ladder("load"),
+            ladder("often"),
             ladder("slice3"),
             ladder("stacks"),
         ],
@@ -149,6 +150,10 @@ pub const RUN: [Part; 9] = [
             (
                 ladder("children"),
                 "threads_leave_nothing::two_thousand_robust",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_rseq",
             ),
         ],
         libraries: &[],

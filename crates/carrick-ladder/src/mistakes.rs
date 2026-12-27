@@ -120,7 +120,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_stale_translation_is_used_until_the_flush"
             says "CPU 1 still has the old page",
         "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
-        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "it reads the old page"];
+        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "it reads the old page",
+        "carrick-ladder futexes::a_futex_in_a_page_that_a_fork_copies" says "Loaded"];
     /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
     /// before the entries change looks right.
     AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"
@@ -274,6 +275,18 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
+    ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
+    /// A run has tried a quarter of a case's places, and its last words don't say so.
+    APartLooksWhole => ["carrick-ladder named::tests::a_part_says_that_it_is_one" says "it looks like a whole run"];
+    /// The night leaves out a part of a long case, and nobody hears of it.
+    TheNightForgetsAPart => ["carrick-ladder part::tests::the_night_tries_each_part_of_the_long_cases" says "a part is never tried"];
+    /// A case has more places than the kernel can list. Each part tries a few by chance, and passes.
+    APartNeedsNoList => ["carrick-ladder a_part_without_a_list_is_wrong" says "a part passes without its places"];
+    /// Nearly all runs of a part never get to their places, and the part passes.
+    APartMayMissNearlyAll => ["carrick-ladder a_part_gets_to_some_of_its_places" says "a part passes that has missed nearly all"];
+    /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
+    APartLeavesPlacesOut => ["carrick-ladder the_parts_of_a_case_are_all_its_places" says "nobody has tried these"];
     /// The runner says a test which case is alone, and the test still tries only some of it.
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.
@@ -286,6 +299,8 @@ carrick_wire::mistakes! {
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.
     NobodyKnowsWhoIsNew => ["carrick-ladder reach::tests::a_change_of_facts_names_its_program" says "who has changed"];
+    /// Somebody changes a comment in a program, and all of its cases run alone, though not a byte of it is another one.
+    AnyWordIsAnotherProgram => ["carrick-ladder reach::tests::another_comment_is_no_other_program" says "its bytes are the same"];
     /// `ready.sh` calls a head ready that hasn't its base in it, so somebody reviews what never lands like that.
     AnOldBaseWillDo => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "an old base"];
     /// Somebody goes on working while `ready.sh` runs. So its tests see other files than the review will, and it says "ready" all the same.
@@ -689,4 +704,10 @@ carrick_wire::mistakes! {
     /// `agrees` (`native::ask_case`) calls `record_of` directly instead of `record_of_on_linux`, ignoring older-Linux records.
     AgreesIgnoresOlderLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "agrees must use the 6.12 record"];
+    /// A test takes nearly all of its time. Nobody hears of that before a slower machine needs more, and then it's red.
+    NobodyIsClose => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
+        "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
+        "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
+    /// A test has a limit of its own and says that it came close. The runner keeps what a test says, so nobody hears of it.
+    NobodyHearsTheTest => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "what a test says itself"];
 }

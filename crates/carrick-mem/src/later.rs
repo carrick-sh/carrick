@@ -63,9 +63,25 @@ impl State for Open {
 }
 impl Prompt for Open {}
 
+/// A planted-only lock representing a pipe's turn so `AForkTakesAPipesTurn` can deadlock a fork
+/// against a writer holding the pipe's turn.
+struct PipeTurnHeld(bool);
+impl State for PipeTurnHeld {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a pipe's turn";
+    fn ready(&self, _: &(), _: &()) -> bool {
+        !self.0
+    }
+    fn take(&mut self, _: &(), _: &()) {}
+}
+impl Prompt for PipeTurnHeld {}
+
 /// An always-open gate that only exists in a planted build.
 pub struct Later<S: Sys> {
     gate: Gate<Open, ObjectL, S>,
+    pipe_turn: Gate<PipeTurnHeld, ObjectL, S>,
 }
 impl<S: Sys> Later<S> {
     pub(crate) fn new() -> Later<S> {
@@ -75,7 +91,24 @@ impl<S: Sys> Later<S> {
                 one_shot: 0,
                 seen: [0; KINDS],
             }),
+            pipe_turn: Gate::new(PipeTurnHeld(false)),
         }
+    }
+    /// Whether `carrick_mem::AForkTakesAPipesTurn` is planted.
+    pub fn pipe_turn_mistake() -> bool {
+        carrick_wire::planted() == carrick_wire::mistake_number("carrick_mem::AForkTakesAPipesTurn")
+    }
+    /// Marks that a pipe writer currently holds a pipe's turn (for `AForkTakesAPipesTurn`).
+    pub fn enter_pipe_turn<L: Level>(&self, at: &mut At<'_, L>) {
+        self.pipe_turn.with(at, |turn, _| turn.0 = true)
+    }
+    /// Marks that a pipe writer has released a pipe's turn (for `AForkTakesAPipesTurn`).
+    pub fn leave_pipe_turn<L: Level>(&self, at: &mut At<'_, L>) {
+        self.pipe_turn.with(at, |turn, _| turn.0 = false)
+    }
+    /// Waits until no pipe writer holds a pipe's turn (for `AForkTakesAPipesTurn`).
+    pub fn wait_for_pipe_turn(&self, at: &mut At<'_, carrick_sync::ChangeL>, me: &Current<'_, S>) {
+        self.pipe_turn.wait_prompt(at, me, ());
     }
     /// Waits once for `kind`. Returns `Ended` if killed (including under `Spots::Late`) or if an
     /// accepted alert ends the wait while held.

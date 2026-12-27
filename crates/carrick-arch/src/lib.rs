@@ -177,6 +177,15 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called right after a space copy completes and before `duplicate_with`'s closure runs.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_COPY` is held.
     fn after_copy() {}
+    /// Called when a new anonymous shared memory object is allocated, with its pool address.
+    /// Real CPUs do nothing; `FakeCpu` records it so tests can assert slot reuse.
+    fn zero_object_at(_addr: usize) {}
+    /// Called inside `clear_tid` right after waking a joiner, before the leaving thread exits.
+    /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_CLEAR_TID` is held.
+    fn after_clear_tid() {}
+    /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
+    /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
+    fn told_in_one_hold(_count: usize) {}
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].

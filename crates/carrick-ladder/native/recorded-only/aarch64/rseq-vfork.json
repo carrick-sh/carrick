@@ -1,7 +1,7 @@
 {
   "program": "rseq",
   "arch": "aarch64",
-  "program_sha256": "ebc56a79408ab088cbf45b24d28875504af74eba47fbe43ed5f50d4b602fbdaa",
+  "program_sha256": "50b630fccaf3491efced3df1a1cd0b103105f7f226340e21504c0a216ad9fcb4",
   "args": [
     "vfork"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 536,
-  "stdout_sha256": "b0acbc3cbc1ef5b06765985cea3b2de443d73c34c76d319c9a9dfbffebae10c6",
-  "stdout": "a child in the same memory, and its parent waits for it\n  it goes from the child -22\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
+  "stdout_bytes": 627,
+  "stdout_sha256": "7c318ab03b82b678518a2e8d70f74b050a410adea5ec4850453561064493777b",
+  "stdout": "a child in the same memory, and its parent waits for it\n  it goes from the child -22\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the record of the parent says at once\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "fea67ca1ca9da20b68e109a150105623ff3b3c32fc20b5980cbccfe2879c15ec",
+    "by_sha256": "ce611d36971ccc3d2618cde914722a9c977bbac155e184fec4e5f2e9c0b5225e",
     "noticed": [
       64,
       122,
