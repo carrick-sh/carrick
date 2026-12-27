@@ -1,13 +1,13 @@
 {
   "program": "ends",
   "arch": "x86_64",
-  "program_sha256": "0908e182d09f43838a47883f9bda454b567af7f937f0973e694a3aa7e67a2d9d",
+  "program_sha256": "5f8805b8e4cffed886252501bdabf2c6305cecad2351295358850b3a986d0efc",
   "args": [
     "exec",
     "2000"
   ],
   "brings": {
-    "ends": "0908e182d09f43838a47883f9bda454b567af7f937f0973e694a3aa7e67a2d9d"
+    "ends": "5f8805b8e4cffed886252501bdabf2c6305cecad2351295358850b3a986d0efc"
   },
   "kernel": "7.0.0-1018-aws",
   "status": {
@@ -20,7 +20,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "37c9de53dabde47bb6fe6d0b6c82e10c444ca92ec033d0184011db062b783661",
+    "by_sha256": "86e45f87e4272a84de8695a00ad220aed80fa1b75239ca570a0c0051f0445f2f",
     "noticed": [
       1,
       3,
