@@ -2837,7 +2837,7 @@ fn each_thread_has_its_own_children() {
                         number += 1;
                         let ordinary = mixed.below(3) > 0;
                         let group = Group::made_by(pid(1 + mixed.below(2)));
-                        let place = super::Place::new(at).ok().expect("memory");
+                        let place = super::Place::new(at).expect("memory");
                         let sends = CHLD.filter(|_| ordinary);
                         (first.children).with(at, |all, _| {
                             all.gets(place, pid(number), sends, group, by)
@@ -2902,7 +2902,7 @@ fn a_threads_end_is_short() {
             const MANY: u32 = if cfg!(miri) { 40 } else { 3_000 };
             let [oldest, goes] = [Nth::FIRST, Nth::FIRST.after().expect("a second")];
             for number in 2..2 + MANY {
-                let place = super::Place::new(at).ok().expect("memory");
+                let place = super::Place::new(at).expect("memory");
                 let group = Group::made_by(Pid::FIRST);
                 (first.children)
                     .with(at, |all, _| all.gets(place, pid(number), CHLD, group, goes))
