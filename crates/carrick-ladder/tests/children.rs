@@ -1714,7 +1714,16 @@ fn a_start_costs_exactly_this() {
             });
             let name = format!("exec on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
@@ -1749,7 +1758,16 @@ fn a_pipe_costs_exactly_this() {
             let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 2], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
@@ -1790,6 +1808,12 @@ fn a_yield_costs_exactly_this() {
                 assert!(
                     gave <= target && gave + slices >= target,
                     "{name}: GaveWay={gave}, SliceEnd={slices}, expected {target} - SliceEnd <= GaveWay <= {target}"
+                );
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
                 );
             }
         }

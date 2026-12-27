@@ -169,17 +169,20 @@ impl<S: Sys> ThisCpu<S> {
             });
             let first = earlier_alarm(timer_first, slice);
             let set = self.alarm.get();
-            if set != first && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
+            // One that rings too early costs one look. Taking it back or moving it costs a trip out of the guest each time.
+            let early = !wrong!(EarlyAlarmIsReplaced)
+                && set.is_some_and(|set| first.is_none_or(|first| set <= first));
+            if set != first && !early && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
                 self.alarm.set(first);
                 if set.is_none() || !wrong!(AnEarlierAlarmIsOnlyNoted) {
+                    S::count(Count::Alarm);
                     S::A::alarm(first);
                 }
             }
             return first;
         }
     }
-    /// Arms a 3 ms slice on this CPU if it does not already have one in the future (point 6:
-    /// a slice belongs to the CPU, so leaving an existing alarm avoids extra KVM exits on switches).
+    /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
     pub(crate) fn arm_slice_if_unset(&self, slice_ticks: Ticks) {
         if self.slice_end.get().is_some() {
             return;
@@ -191,6 +194,7 @@ impl<S: Sys> ThisCpu<S> {
         if earlier && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
             self.alarm.set(Some(end));
             if set.is_none() || !wrong!(AnEarlierAlarmIsOnlyNoted) {
+                S::count(Count::Alarm);
                 S::A::alarm(Some(end));
             }
         }
@@ -240,7 +244,8 @@ impl<A: Arch> Sys for Real<A> {
     /// builders' gap list").
     fn pauses(at: &mut At<'_, ChangeL>) {
         catch_up::<Self>(at);
-        if !wrong!(LongLoopKeepsItsCpu) {
+        // A long call gives way when its slice is over (or an interrupt arrived), still dropping locks at each breath.
+        if ThisCpu::<Self>::mine().came.take() && !wrong!(LongLoopKeepsItsCpu) {
             give_way::<A>(at)
         }
     }
@@ -494,6 +499,8 @@ pub struct Seat {
     in_queue: Cell<Option<QueueOf>>,
     /// Which CPU took this seat out of the run queue, written in `take` under `CpuL` (point 1).
     taken_by: Cell<Option<CpuId>>,
+    /// True while this seat is hurried into the common line (killed or kernel thread, point 7).
+    hurried: Cell<bool>,
     cpu: OnCpu<AtomicU32>,
     /// Where it may run. It only changes under the run queue's lock (`CpuL`).
     allowed: Cell<CpuSet>,
@@ -536,6 +543,7 @@ impl Seat {
             order: Cell::new(Order(0)),
             in_queue: Cell::new(None),
             taken_by: Cell::new(None),
+            hurried: Cell::new(false),
             cpu: OnCpu::new(AtomicU32::new(0)),
             allowed: Cell::new(CpuSet(u64::MAX)),
         }
@@ -962,6 +970,7 @@ impl RunQueue {
             }
         };
         this.order.set(order);
+        this.hurried.set(joins == Joins::CommonFront);
         let allowed = this.allowed.get().0 & self.all;
         let best = this.cpu.last();
         // Point 7: killed and kernel threads go to the common line regardless of mask.
@@ -1012,7 +1021,7 @@ impl RunQueue {
         this.allowed.set(CpuSet(allowed));
         if let Some(old) = this.in_queue.get() {
             let must_move = match old {
-                QueueOf::Common => allowed != self.all,
+                QueueOf::Common => !this.hurried.get() && allowed != self.all,
                 QueueOf::Cpu(c) => allowed == self.all || allowed & bit(c) == 0,
             };
             let sleeper_waits = self.asleep & allowed != 0;
@@ -1141,6 +1150,7 @@ impl RunQueue {
         // SAFETY: it was in the queue.
         let this = unsafe { seat.as_ref() };
         this.in_queue.set(None);
+        this.hurried.set(false);
         this.state.set(SeatState::Saved);
         this.taken_by.set(Some(cpu));
         // Point 4: decide `sliced` where the thread is taken, in this same hold.
@@ -1207,6 +1217,7 @@ impl RunQueue {
             this.in_queue.set(Some(QueueOf::Common));
             self.common.push_front(seat);
         }
+        this.hurried.set(true);
         self.nobody_comes()
     }
     /// Then each CPU may have a program that never calls, and the first thread here would wait for that.
@@ -1350,7 +1361,7 @@ impl SwitchReason {
             SwitchReason::Slept => Some(Count::Slept),
             SwitchReason::SliceEnded => Some(Count::SliceEnd),
             SwitchReason::LeftCpu => Some(Count::LeftCpu),
-            SwitchReason::Preempted => None,
+            SwitchReason::Preempted => Some(Count::Preempted),
         }
     }
 }
@@ -1732,7 +1743,17 @@ impl<A: Arch> Desk<A> {
                     A::wake(cpu)
                 }
             }
-            PutAction::ArmOwnSlice => self.cpu.arm_slice_if_unset(self.slice_ticks),
+            PutAction::ArmOwnSlice => {
+                // Kernel threads never run user code and sleep as soon as their command finishes;
+                // a prompt wake already sets `came` so this CPU yields at the next breath/trap exit.
+                let on_program = self.seat.get().is_some_and(|seat| {
+                    // SAFETY: `self.seat` is the currently running thread on this CPU.
+                    unsafe { seat.as_ref().thread::<A>().as_ref().program.is_some() }
+                });
+                if on_program && !self.cpu.came.get() {
+                    self.cpu.arm_slice_if_unset(self.slice_ticks);
+                }
+            }
             PutAction::Wake(_) | PutAction::Nothing => {}
         }
     }
@@ -1785,10 +1806,15 @@ impl<A: Arch> Desk<A> {
                         }
                     } else {
                         let me = self.cpu.id();
-                        self.queue.with(&mut at, |_, _| {
+                        let allowed = self.queue.with(&mut at, |queue, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
-                            unsafe { seat.as_ref() }.taken_by.set(Some(me))
+                            let this = unsafe { seat.as_ref() };
+                            this.taken_by.set(Some(me));
+                            queue.may_run_on(this, me)
                         });
+                        if !allowed {
+                            self.cpu.came.set(true);
+                        }
                     }
                     (!sleeps).then_some(seat)
                 }
@@ -1820,6 +1846,10 @@ impl<A: Arch> Desk<A> {
                     if let Some(what) = SwitchReason::Slept.count() {
                         count::<Real<A>>(what);
                     }
+                    self.queue.with(&mut at, |queue, _| {
+                        // SAFETY: `seat` is still ours until `bury`.
+                        queue.clear_taken(unsafe { seat.as_ref() })
+                    });
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
                     None
@@ -1870,6 +1900,10 @@ impl<A: Arch> Desk<A> {
             if let Some(seat) = taken {
                 count::<Real<A>>(Count::Switch);
                 if needs_alarm {
+                    // A whole slice for each turn. The alarm stays if it rings before that.
+                    if !wrong!(TurnKeepsOldSlice) {
+                        self.cpu.slice_end.set(None);
+                    }
                     self.cpu.arm_slice_if_unset(self.slice_ticks);
                 } else {
                     // Nobody else waits for this CPU; drop the slice deadline without a hardware alarm exit.
@@ -1884,6 +1918,17 @@ impl<A: Arch> Desk<A> {
             // No program's flush interrupts a CPU that has no space. And its last one may end now.
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
+            }
+            // Before going idle, replace any leftover early alarm so this CPU sleeps until `first`
+            // (or indefinitely if `first` is `None`) instead of waking on a stale slice alarm.
+            if self.cpu.alarm.get() != first
+                && (self.cpu.alarm.get().is_none() || !wrong!(KeepsTheLaterAlarm))
+            {
+                self.cpu.alarm.set(first);
+                if !wrong!(AnEarlierAlarmIsOnlyNoted) {
+                    count::<Real<A>>(Count::Alarm);
+                    A::alarm(first);
+                }
             }
             // Nobody could name that later: whoever waits for a time waits rightly, until it comes.
             let rings_at = self.cpu.alarm.get();

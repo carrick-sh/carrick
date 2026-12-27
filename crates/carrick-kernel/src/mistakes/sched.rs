@@ -208,4 +208,10 @@ carrick_wire::mistakes! {
     /// A CPU goes to sleep without peeking at the front of other CPUs' pinned lines (subset rule 2).
     SleepsWithoutLookingAtOthers => ["carrick-kernel sched::tests::idle_cpu_steals_front_of_other_pinned_line"
         says "idle cpu must steal front of other pinned line"];
+    /// A new turn keeps the previous turn's remaining slice instead of getting a whole slice.
+    TurnKeepsOldSlice => ["carrick-ladder threads::each_turn_is_a_whole_slice"
+        says "each turn gets a fair share"];
+    /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
+    EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
+        says "pipe rounds write at most two alarms"];
 }

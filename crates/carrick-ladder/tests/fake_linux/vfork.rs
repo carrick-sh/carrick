@@ -312,6 +312,7 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     const HAS_FORKED: u64 = SECOND + 24;
     const HAS_WRITTEN: u64 = SECOND + 32;
     const GOES_ON: u64 = SECOND + 40;
+    const BEFORE_COPY: u64 = SECOND + 48;
     // A piece of a fork has 64 steps. First each mapping takes one: the program has about 50. Then a child gets the pages of each block
     // in one step. So the first block goes with the first piece, and the last with the second.
     const PAIRS: u64 = 22;
@@ -332,6 +333,7 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     all.comes_to(FORKS);
     all.waits_for_nobody();
     all.forks(waits_for_a_cpu, 6);
+    all.comes_to(BEFORE_COPY);
     all.forks(copy, 7);
     all.comes_to(HAS_FORKED);
     all.waits_for_a_good_one(6);
@@ -377,8 +379,9 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     // Lets go of the first, and then both CPUs are held at these.
     let steps = [
         (FIRST, vec![WRITER, FORKS]),
+        (FORKS, vec![WRITER, BEFORE_COPY]),
         // The fork isn't over, or it would be the forking one that is held.
-        (FORKS, vec![WRITER, GETS_THE_CPU]),
+        (BEFORE_COPY, vec![WRITER, GETS_THE_CPU]),
         // The writer waits, and that lets the fork go on.
         (WRITER, vec![GETS_THE_CPU, HAS_FORKED]),
         (GETS_THE_CPU, vec![HAS_FORKED, HAS_WRITTEN]),
@@ -387,11 +390,13 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
         (GOES_ON, vec![]),
     ];
     alone("vfork::a_long_fork_in_a_lent_memory_gives_way", || {
+        const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
         let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
         let places = [
             FIRST,
             WRITER,
             FORKS,
+            BEFORE_COPY,
             GETS_THE_CPU,
             HAS_FORKED,
             HAS_WRITTEN,
@@ -401,6 +406,10 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         for (at, then) in steps {
+            if at == BEFORE_COPY {
+                // Advance the stopped clock by one slice without ringing the alarm so the long fork gives way at its first breath.
+                host.time_passes(SLICE);
+            }
             host.let_go(at);
             slow.serve(&mut host, |_, _| ());
             let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();

@@ -218,7 +218,6 @@ fn apart_on(cpus: u32, program: &[u8]) -> (Host, Slow) {
 fn a_command_gets_a_cpu() {
     alone("a_command_gets_a_cpu", || {
         let mut busy = Busy::new();
-        busy.host.stop_the_clock();
         launch(&mut busy.host, 1, [0; 3], STUCK);
         busy.host.hold(busy.at);
         assert_eq!(busy.news(), None, "it loads for ever");
@@ -325,8 +324,10 @@ struct Busy {
 }
 impl Busy {
     fn new() -> Busy {
+        let mut host = boot(1);
+        host.stop_the_clock();
         Busy {
-            host: boot(1),
+            host,
             slow: Slow::new(PAGE),
             at: WAIT,
             last: None,
@@ -651,13 +652,18 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
         serve(&mut host, &mut slow);
         only_one_is_at(&host, THERE);
 
-        // Alone on its CPU: 30 ms passes, no alarm is armed and no slice ends.
+        // Alone on its CPU: 30 ms passes, no alarm is written or due, and no slice ends.
         host.time_passes(Ticks(10 * SLICE.0));
         assert_eq!(host.ring_due(), 0, "alone on its CPU arms no slice alarm");
         host.hold(HERE);
         host.let_go(THERE);
         serve(&mut host, &mut slow);
         only_one_is_at(&host, HERE);
+        assert_eq!(
+            host.counts()[Count::Alarm as usize],
+            0,
+            "alone on its CPU writes no alarm"
+        );
         assert_eq!(
             host.counts()[Count::SliceEnd as usize],
             0,
@@ -707,6 +713,19 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
                 round * 3
             );
         }
+
+        let counts = host.counts();
+        let reasons = counts[Count::GaveWay as usize]
+            + counts[Count::Slept as usize]
+            + counts[Count::SliceEnd as usize]
+            + counts[Count::LeftCpu as usize]
+            + counts[Count::Preempted as usize];
+        // One thread is currently running on this CPU (held at THERE), so Switch == reasons + 1.
+        assert_eq!(
+            reasons + 1,
+            counts[Count::Switch as usize],
+            "the five switch reasons plus the running thread add up to Switch"
+        );
 
         stop_beside(&mut host);
         host.let_go(HERE);
@@ -876,12 +895,13 @@ fn an_interrupt_for_nobody_is_no_switch() {
         host.wait_for_the_end()
     })
 }
-/// One CPU, and two programs that pass a token. Nothing interrupts them, so each count is exact: whoever takes it
-/// wakes the other one, which has taken it too then. The first one takes it once more, and sleeps.
+/// One CPU, and two programs that pass a token with the clock stopped. Nothing interrupts them, so each count is exact:
+/// whoever takes it wakes the other one, which has taken it too then. The first one takes it once more, and sleeps.
 #[test]
 fn a_switch_for_three_passes() {
     alone("a_switch_for_three_passes", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
         // The control thread's first switch isn't one of theirs.
         serve(&mut host, &mut slow);
         let mut switches = |times: u64| {

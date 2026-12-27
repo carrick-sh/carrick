@@ -1136,6 +1136,22 @@ impl<S: Sys> Member<S> {
     pub(crate) fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
         (self.family.known).with(at, |known, _| known.find(who))
     }
+    /// The kernel thread for `who` if it is a living process (or a second thread of one), `Some(None)` if
+    /// it has ended without being waited for, or `None` if nobody has that number.
+    pub(crate) fn thread(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Tid,
+    ) -> Option<Option<Ref<carrick_kernel::Thread<S>>>> {
+        (self.family.known).with(at, |known, _| {
+            let found = known.find(who)?;
+            match &known.people.get(&found.process)?.person {
+                Person::Lives { runs, .. } => Some(runs.as_ref().map(|f| f.thread.clone())),
+                Person::Left { .. } => Some(None),
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
     fn group_now(&self, known: &Known<S>) -> Group {
         must(known.belongs(self.pid), ASKS).group
     }

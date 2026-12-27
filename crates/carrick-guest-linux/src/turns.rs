@@ -26,6 +26,27 @@ arguments! {
     }
 }
 
+enum FoundThread<S: Sys> {
+    Self_,
+    Other(Option<carrick_mem::Ref<carrick_kernel::Thread<S>>>),
+}
+fn find_thread<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<FoundThread<S>, Errno> {
+    match who {
+        None => Ok(FoundThread::Self_),
+        Some(who) if who == me.family.tid => Ok(FoundThread::Self_),
+        Some(who) => me
+            .process
+            .family
+            .member
+            .thread(&mut cx.at, who)
+            .map(FoundThread::Other)
+            .ok_or(Errno::ESRCH),
+    }
+}
 fn exists<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Errno> {
     match who {
         None => Ok(()),
@@ -75,22 +96,22 @@ pub(crate) fn sched_getaffinity<S: Sys>(
     args: SchedGetaffinityArgs,
 ) -> Result<ByteCount, Early> {
     let SchedGetaffinityArgs { who, room, to } = args;
-    let who = if wrong!(NobodyComesBeforeTheRoom) {
+    let found = if wrong!(NobodyComesBeforeTheRoom) {
         let who = who.read()?;
-        exists(cx, me, who)?;
+        let found = find_thread(cx, me, who)?;
         room.read()?;
-        who
+        found
     } else {
         let _: RoomForCpus = room.read()?;
         let who = who.read()?;
-        exists(cx, me, who)?;
-        who
+        find_thread(cx, me, who)?
     };
-    let is_self = who.is_none() || who == Some(me.family.tid);
-    let set = if is_self {
-        cx.thread().allowed(&mut cx.at)
-    } else {
-        cx.kernel().cpus(&mut cx.at)
+    let set = match found {
+        FoundThread::Self_ => cx.thread().allowed(&mut cx.at),
+        FoundThread::Other(Some(thread)) if !wrong!(GetAffinityIgnoresTarget) => {
+            thread.allowed(&mut cx.at)
+        }
+        FoundThread::Other(_) => cx.kernel().cpus(&mut cx.at),
     };
     let mut cpus = set.each();
     if wrong!(TheFirstCpuIsForgotten) {

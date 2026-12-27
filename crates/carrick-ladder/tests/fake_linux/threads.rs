@@ -830,3 +830,135 @@ fn a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one() {
         },
     )
 }
+/// A parent pins itself to CPU 0, forks a child, and reads the child's affinity with `sched_getaffinity`.
+/// The answer is the child's mask (`1`, CPU 0 only), not all CPUs (`3`).
+#[test]
+fn a_childs_affinity_is_read_by_its_parent() {
+    const SET_AFFINITY: u64 = 203;
+    const GET_AFFINITY: u64 = 204;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(OWN, 1));
+    all.asks([SET_AFFINITY, with_a_third(0, OWN as u32), 8], ().into());
+    all.forks(child, 2);
+    all.0.push(Step::Store(OWN, 0));
+    all.0.push(Step::Call([GET_AFFINITY, with_a_third(0, OWN as u32), 8]));
+    all.finds_at(OWN, 1);
+    all.0.push(Step::Store(OWN, 0));
+    all.0.push(Step::Call([GET_AFFINITY, with_a_third(2, OWN as u32), 8]));
+    all.finds_at(OWN, 1);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::a_childs_affinity_is_read_by_its_parent", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// One CPU, clock moved by hand: one thread yields just before its slice ends, beside one that computes.
+/// Each turn gets a whole slice, so both threads receive comparable CPU time.
+#[test]
+fn each_turn_is_a_whole_slice() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    const COMPUTES: u64 = SECOND;
+    const YIELDS: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(COMPUTES);
+    all.0.push(Step::Until { back: 1, n: 1 });
+    let begins = all.here();
+    // Fault the page before fork so neither thread faults inside the loop.
+    all.0.push(Step::Store(COMPUTES, 0));
+    all.0.push(Step::Store(YIELDS, 0));
+    all.forks(child, 2);
+    all.comes_to(YIELDS);
+    all.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+    all.0.push(Step::Until { back: 2, n: 1 });
+    alone("threads::each_turn_is_a_whole_slice", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(COMPUTES);
+        host.hold(YIELDS);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let mut time = [0u64; 2];
+        let mut left = SLICE;
+        for _ in 0..100 {
+            let at = host.held()[0].1;
+            let runs = if at == YIELDS {
+                left.saturating_sub(SLICE / 100).max(1)
+            } else {
+                left.max(1)
+            };
+            host.time_passes(Ticks(runs));
+            time[usize::from(at == YIELDS)] += runs;
+            left = left.saturating_sub(runs);
+            let rang = host.ring_due();
+            let reset = rang != 0
+                || left == 0
+                || (at == COMPUTES && host.held().iter().any(|(_, p)| *p == COMPUTES));
+            if reset {
+                left = SLICE;
+            }
+            host.let_go(at);
+            host.hold(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        assert!(
+            time[0] * 2 >= time[1] && time[1] * 2 >= time[0],
+            "each turn gets a fair share: computes={} ticks, yields={} ticks (slice={SLICE})",
+            time[0],
+            time[1]
+        );
+        carrick_ladder::hosted::stop_beside(&mut host);
+        host.let_go(COMPUTES);
+        host.let_go(YIELDS);
+        slow.serve(&mut host, |_, _| ());
+        host.wait_for_the_end()
+    })
+}
+/// One CPU, clock stopped: two processes pass a byte to and fro through pipes 200 times.
+/// An alarm that rings earlier than needed stays, so the entire run writes at most one alarm.
+#[test]
+fn a_pipe_writes_no_extra_alarm() {
+    const TIMES: u64 = 200;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Call([READ, with_a_third(3, 1), OWN]));
+    all.0.push(Step::Call([WRITE, with_a_third(6, 1), OWN]));
+    all.0.push(Step::Repeat {
+        back: 2,
+        times: TIMES - 1,
+    });
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(child, 2);
+    all.0.push(Step::Call([WRITE, with_a_third(4, 1), OWN]));
+    all.0.push(Step::Call([READ, with_a_third(5, 1), OWN]));
+    all.0.push(Step::Repeat {
+        back: 2,
+        times: TIMES - 1,
+    });
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::a_pipe_writes_no_extra_alarm", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)));
+        let alarms = host.counts()[Count::Alarm as usize];
+        // One write to arm the slice alarm on fork, and one to clear it when the CPU goes idle;
+        // zero writes across the 200 pipe rounds.
+        assert!(
+            alarms <= 2,
+            "pipe rounds write at most two alarms (arm + idle disarm), got {alarms}"
+        );
+        stop(host)
+    })
+}
