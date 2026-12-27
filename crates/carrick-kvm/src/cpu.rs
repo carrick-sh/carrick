@@ -527,6 +527,17 @@ fn format_fail_entry(reason: u64, HostCpu(host_cpu): HostCpu) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KvmOptions;
+    use carrick_machine::{
+        Backend, Bell, CpuCount, Gpa, ImageFile, RegisterValue, Roster, VmConfig,
+    };
+    use carrick_wire::image::{BLOCK, PAGE};
+    use std::{
+        fs::File,
+        ops::Range,
+        os::{fd::FromRawFd, unix::fs::FileExt},
+        ptr::null_mut,
+    };
 
     /// What KVM adds to the host's counter for this CPU.
     fn added(cpu: &VcpuFd) -> u64 {
@@ -557,16 +568,79 @@ mod tests {
         );
     }
 
+    /// How the host has an image's 2 MiB in its memory. That depends on its settings and its files, so a test says itself what it wants.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Backed {
+        SmallPages,
+        /// If there is memory for one.
+        ALargePage,
+    }
+    /// This file as an image, where a large page could be. Elsewhere Linux may bring a few neighbours for this process, up to a
+    /// multiple of 64 KiB.
+    fn aligned(file: &File) -> ImageFile {
+        for _ in 0..16 {
+            let image = ImageFile::open(file).unwrap();
+            let behind = image.mapping().0.as_ptr() as usize % BLOCK as usize;
+            if behind == 0 {
+                return image;
+            }
+            drop(image);
+            // The next one begins before this.
+            let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            // SAFETY: it's new memory, and nobody uses it.
+            unsafe { libc::mmap(null_mut(), behind, libc::PROT_NONE, private, -1, 0) };
+        }
+        panic!("no image begins at a multiple of 2 MiB")
+    }
+    /// A new image, and nobody has touched it.
+    fn image_with(backed: Backed) -> ImageFile {
+        let file = match backed {
+            Backed::SmallPages => {
+                let path =
+                    std::env::temp_dir().join(format!("carrick-soon-{}", std::process::id()));
+                let new = File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path);
+                std::fs::remove_file(&path).unwrap();
+                new.unwrap()
+            }
+            // SAFETY: the name is a string, and nobody else has the descriptor.
+            Backed::ALargePage => unsafe {
+                let file = libc::memfd_create(c"image".as_ptr(), 0);
+                assert!(file >= 0, "{}", io::Error::last_os_error());
+                File::from_raw_fd(file)
+            },
+        };
+        for page in 0..BLOCK / PAGE {
+            file.write_all_at(&[1; PAGE as usize], page * PAGE).unwrap()
+        }
+        let image = aligned(&file);
+        let advise = |what| {
+            let (at, len) = image.mapping();
+            // SAFETY: the image's own mapping. None of these changes what somebody reads there.
+            unsafe { libc::madvise(at.as_ptr().cast(), len as usize, what) }
+        };
+        match backed {
+            Backed::SmallPages => {
+                let done = advise(libc::MADV_NOHUGEPAGE);
+                assert_eq!(done, 0, "{}", io::Error::last_os_error())
+            }
+            Backed::ALargePage => {
+                let is_large = advise(libc::MADV_COLLAPSE) == 0;
+                println!("the host has it in a large page: {is_large}");
+                assert_eq!(advise(libc::MADV_DONTNEED), 0, "nobody has touched it")
+            }
+        }
+        image
+    }
+    /// Which pages of such an image are there once the kernel has wanted the fourth stretch of it. Nothing if this host's KVM doesn't
+    /// bring them.
+    ///
     /// The host's own pages show it: `/proc/self/pagemap` has a word for each, and its highest bit says whether it is there. A page
     /// that KVM gives a guest comes there first. Nothing runs in the guest here, so nobody else brings one.
-    #[test]
-    fn a_wanted_stretch_comes_whole_and_alone() {
-        use crate::KvmOptions;
-        use carrick_machine::{
-            Backend, Bell, CpuCount, Gpa, ImageFile, RegisterValue, Roster, VmConfig,
-        };
-        use carrick_wire::image::{BLOCK, PAGE};
-        use std::{fs::File, os::unix::fs::FileExt};
+    fn there_after_a_wish(backed: Backed) -> Option<Vec<u64>> {
         struct Nobody;
         impl Bell for Nobody {
             fn ring(&self, _: CpuId) {}
@@ -581,19 +655,11 @@ mod tests {
         };
         let (kvm, facts) = Kvm::create(&config, own, Arc::new(Nobody)).unwrap();
         if facts.platform[0] & carrick_wire::x86::BRINGS_IMAGES == 0 {
-            return println!("this host's KVM brings one page after the other, and we say so");
+            println!("this host's KVM brings one page after the other, and we say so");
+            return None;
         }
-        let path = std::env::temp_dir().join(format!("carrick-soon-{}", std::process::id()));
-        let new = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path);
-        std::fs::remove_file(&path).unwrap();
-        let file = new.unwrap();
-        file.write_all_at(&vec![1; BLOCK as usize], 0).unwrap();
         let kvm = Arc::new(kvm);
-        let first = kvm.map_image(ImageFile::open(&file).unwrap()).unwrap();
+        let first = kvm.map_image(image_with(backed)).unwrap();
         let host = kvm.images.rest(first).unwrap().as_ptr() as u64;
         let there = || {
             let pages = File::open("/proc/self/pagemap").unwrap();
@@ -629,9 +695,32 @@ mod tests {
         let fourth = Gpa(first.0 + 3 * Soon::LEN);
         let wanted = Soon::with(&(first..Gpa(first.0 + BLOCK)), fourth);
         cpu.bring(wanted.unwrap()).unwrap();
-        let each = Soon::LEN / PAGE;
-        let wants: Vec<_> = (3 * each..4 * each).collect();
-        assert_eq!(there(), wants, "the pages of the stretch, and no other");
+        Some(there())
+    }
+    /// The fourth one.
+    const STRETCH: Range<u64> = 3 * (Soon::LEN / PAGE)..4 * (Soon::LEN / PAGE);
+    #[test]
+    fn a_wanted_stretch_comes_whole_and_alone() {
+        if let Some(there) = there_after_a_wish(Backed::SmallPages) {
+            let wants: Vec<_> = STRETCH.collect();
+            assert_eq!(there, wants, "the pages of the stretch, and no other")
+        }
+    }
+    /// The host has no smaller piece of it to give. So other stretches come with the one that the kernel wants. That costs nothing
+    /// more, and when the kernel wants those, they are there.
+    ///
+    /// No mistake: it says what a host does, and `OnlyHalfOfItComes` shows nothing here, because all of a large page comes.
+    #[test]
+    fn a_large_page_brings_other_stretches_too() {
+        if let Some(there) = there_after_a_wish(Backed::ALargePage) {
+            let comes = STRETCH.filter(|page| there.contains(page)).count() as u64;
+            assert_eq!(
+                comes,
+                Soon::LEN / PAGE,
+                "of the stretch, with {} pages in all",
+                there.len()
+            )
+        }
     }
 
     const SEVEN: u64 = INVALID_CONTROL_FIELDS;

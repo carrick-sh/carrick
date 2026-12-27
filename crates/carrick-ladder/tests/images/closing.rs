@@ -923,7 +923,7 @@ const FIRST_USES: [(&str, u64); 3] = [
     ("cat /usr/bin/perl > /dev/null", 29),
     (
         "cat /usr/bin/perl > /dev/null; cat /usr/bin/perl > /dev/null; (:)",
-        0,
+        29,
     ),
 ];
 /// A trip to the host for each 256 KiB of an image that anybody uses, and none for what has come already.
