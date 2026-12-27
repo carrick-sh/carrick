@@ -1,5 +1,5 @@
-//! Which planted mistakes a change can reach. A pull request tries only those (`scripts/mistakes.sh --since`), and a batch and the
-//! night try all of them.
+//! Which planted mistakes a change can reach. A full run of a pull request tries only those (`scripts/mistakes.sh --since`),
+//! a quick one those that the change is about (`--near`), and a batch and the night try all of them.
 //!
 //! **A file that nobody knows tries whatever it could have to do with** ([`What`]). A mistake is left out only if we know each file that
 //! has changed, and none of them reaches it. So a new helper is safe from its first day, and so is a new crate. Cargo knows whose
@@ -580,10 +580,18 @@ pub fn who_left_it_out(why: Option<&Why>) -> Option<String> {
                 .to_owned(),
         );
     };
-    let file = why.nobody_knows().filter(|_| !wrong!(ABatchIsOneChange))?;
+    if why.is_near() || wrong!(ABatchIsOneChange) {
+        return None;
+    }
+    let Some(file) = why.nobody_knows() else {
+        return Some(format!(
+            "PERHAPS NOBODY HAS TRIED THIS BEFORE: {why}, but no change is about it. So a quick run leaves it out. If no pull request in \
+             here had the full set, say it in #5011."
+        ));
+    };
     Some(format!(
-        "PERHAPS NOBODY HAS TRIED THIS BEFORE: it is in reach only because little is known of files like {file}. A pull request in \
-         here that didn't change such a file has left it out. If that's so, say it in #5011."
+        "PERHAPS NOBODY HAS TRIED THIS BEFORE: it is in reach only because little is known of files like {file}. A quick run has left \
+         it out, and so has each pull request in here that didn't change such a file. If that's so, say it in #5011."
     ))
 }
 
@@ -1197,6 +1205,21 @@ mod tests {
             perhaps.contains("Cargo.lock"),
             "nobody hears that a pull request left it out: {perhaps:?}"
         );
+        // A quick run leaves out all that isn't near, also if we know why it's in reach.
+        for why in [
+            Why::Part("a.rs".to_owned()),
+            Why::Names("a.rs".to_owned()),
+            Why::Program("a.rs".to_owned()),
+            Why::NoPlace,
+            Why::NoTest("a".to_owned()),
+        ] {
+            let perhaps = who_left_it_out(Some(&why)).unwrap_or_default();
+            let says = perhaps.contains(&why.to_string()) && perhaps.contains("quick run");
+            assert!(
+                says,
+                "nobody hears that a quick run left it out: {perhaps:?}"
+            )
+        }
         let nobody = who_left_it_out(None).unwrap_or_default();
         assert!(nobody.starts_with("NOBODY"), "{nobody}");
     }
