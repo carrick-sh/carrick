@@ -15,9 +15,14 @@
 //! `clone-vfork`). The other one still has the memory by then. Only the parent's end ends it here, so if nobody gives the loan back before
 //! the last thread goes, everybody sleeps for ever.
 //!
+//! That takes four CPUs with a kill, and each lock of its own is one more place to stop at. So there the limits are lower, and those with
+//! many locks and with one differ: a scenario with 0 still tries each order in which the CPUs can take turns wherever one of them sleeps,
+//! waits for a lock or is through, and so it's over in seconds. With 1, `a_borrowers_first_thread_leaves_beside_a_kill` with many locks
+//! has 68,071 orders and takes about two minutes. It held when that was tried by hand.
+//!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
 use super::{
-    family::{Its, add, knows_of_its_end, launch, leaves},
+    family::{Its, add, knows_of_its_end, launch, leaves, runs_where},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last, start,
         wait_for,
@@ -25,21 +30,21 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill};
-use carrick_linux_abi::{ExitCode, Status};
+use carrick_linux_abi::{ExitCode, Pid, Status};
 use carrick_mem::Space;
 use std::cell::Cell;
 
 scenarios! {
-    a_child_leaves = a_child_has_the_space::<false, false, ONE>, Some(3);
-    a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, Some(2);
-    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(1);
-    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(1);
-    a_borrowers_first_thread_leaves = a_borrower_has_two::<TheFirstLeaves, false, ONE>, Some(2);
-    a_borrowers_first_thread_leaves_beside_a_kill = a_borrower_has_two::<TheFirstLeaves, true, ONE>, Some(1);
-    a_borrowers_second_one_leaves = a_borrower_has_two::<TheSecondLeaves, false, ONE>, Some(1);
-    a_borrowers_threads_leave_at_once = a_borrower_has_two::<BothLeave, false, ONE>, Some(1);
-    a_borrowers_second_one_becomes_another = a_borrower_has_two::<TheSecondExecs, false, ONE>, Some(1);
-    a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<TheSecondExecs, true, ONE>, Some(1);
+    a_child_leaves = a_child_has_the_space::<false, false, ONE>, Some(3), Some(3);
+    a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, Some(2), Some(2);
+    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(1), Some(1);
+    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(1), Some(1);
+    a_borrowers_first_thread_leaves = a_borrower_has_two::<TheFirstLeaves, false, ONE>, Some(1), Some(1);
+    a_borrowers_first_thread_leaves_beside_a_kill = a_borrower_has_two::<TheFirstLeaves, true, ONE>, Some(0), Some(1);
+    a_borrowers_second_one_leaves = a_borrower_has_two::<TheSecondLeaves, false, ONE>, Some(1), Some(1);
+    a_borrowers_threads_leave_at_once = a_borrower_has_two::<BothLeave, false, ONE>, Some(1), Some(1);
+    a_borrowers_second_one_becomes_another = a_borrower_has_two::<TheSecondExecs, false, ONE>, Some(1), Some(1);
+    a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<TheSecondExecs, true, ONE>, Some(0), Some(0);
 }
 
 std::thread_local! {
@@ -163,16 +168,17 @@ impl Does for TheSecondExecs {
         }
     }
 }
-/// The child has two threads by the time that it does anything. `KILL`: somebody kills the parent meanwhile.
+/// The child has two threads by the time that it does anything. `KILL`: from then on, somebody
+/// may kill the parent.
 fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
     IS_THROUGH.set(false);
     start::<ONE>(add);
     let parent = launch(kernel::<ONE>(), |cx, its| {
         let child = its.lend(cx, |cx, its| {
-            // Its parent may have been killed.
-            let second = its.sibling(cx, D::second::<ONE>);
-            if its.adds(cx, second).is_err() {
-                return knows_of_its_end(cx);
+            its.gets_a_sibling(cx, D::second::<ONE>);
+            if KILL {
+                let parent = runs_where(its.member(), Pid::FIRST).process;
+                beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
             }
             beside::<ONE>(|| {
                 run_the_last::<ONE>();
@@ -182,10 +188,6 @@ fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
         });
         (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
         beside::<ONE>(run_the_last::<ONE>);
-        if KILL {
-            let parent = cx.process().clone();
-            beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
-        }
         match cx.has_it_back() {
             Ok(()) => assert!(
                 IS_THROUGH.get(),

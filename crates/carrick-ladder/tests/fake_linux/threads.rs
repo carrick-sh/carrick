@@ -24,7 +24,7 @@ const SIXTH: u64 = FIFTH + 8;
 const SEVENTH: u64 = SIXTH + 8;
 const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
-const NUMBER: u32 = GIVES;
+pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
 const WORD: u32 = GIVES + 0x40;
 const BESIDE: u32 = WORD + 8;
@@ -67,7 +67,7 @@ fn so_many(woken: u32) -> Answer {
 }
 impl Family {
     /// Another thread, which gets this number.
-    fn adds(&mut self, does: Begin, id: u32, number: u32) {
+    pub(super) fn adds(&mut self, does: Begin, id: u32, number: u32) {
         self.0.push(Step::Call(thread(0, number, 0)));
         self.back(does, id)
     }
@@ -76,7 +76,7 @@ impl Family {
         self.does(futex(number, WAIT, id))
     }
     /// Only this thread goes.
-    fn leaves(&mut self) {
+    pub(super) fn leaves(&mut self) {
         self.0.push(Step::Call([EXIT, 0, 0]))
     }
 }
