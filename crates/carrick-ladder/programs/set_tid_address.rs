@@ -301,7 +301,7 @@ fn processes() {
     // One of its threads is the last, but its parent has the same memory all the time.
     title(b"a child in its parent's memory has three threads. What is at the place of each when all have gone");
     static KEPT: [Place; 3] = [const { Place::new() }; 3];
-    static READY: AtomicU32 = AtomicU32::new(0);
+    static TELL: AtomicU64 = AtomicU64::new(0);
     extern "C" fn has_two_more(how: u64) {
         for place in &KEPT[1..] {
             must(clone_does(
@@ -312,11 +312,11 @@ fn processes() {
             ));
         }
         must(call(SET_TID_ADDRESS, [KEPT[0].at()]));
-        READY.store(1, Ordering::SeqCst);
-        match how {
-            0 => exit(0),
-            _ => sleep(),
+        if how == 0 {
+            exit(0)
         }
+        Writer(TELL.load(Ordering::SeqCst)).give(0);
+        sleep()
     }
     for (words, how) in [
         (&b"  it ends with `exit_group`"[..], 0),
@@ -324,12 +324,16 @@ fn processes() {
     ] {
         title(words);
         KEPT.iter().for_each(Place::begins);
-        READY.store(0, Ordering::SeqCst);
+        // The child has a copy of both ends. If it ends before it has said so, nobody is left who could, and its parent hears that.
+        let (told, tell) = Pipe::ends();
+        TELL.store(tell.0, Ordering::SeqCst);
         let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], has_two_more, how));
+        tell.close();
         if how == 1 {
-            until(|| READY.load(Ordering::SeqCst) == 1);
+            told.take();
             must(call(KILL, [child, SIGKILL]));
         }
+        told.close();
         say(b"    its end ", end_of(child).into());
         for place in &KEPT {
             say(b"    there ", place.get());
