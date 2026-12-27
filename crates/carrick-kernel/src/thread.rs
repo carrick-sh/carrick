@@ -1,10 +1,10 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    ContainerNr, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     process::{Goes, Lent},
     trace::{count, trace},
 };
-use carrick_arch::{Access, Arch, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
     AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Whose,
 };
@@ -641,11 +641,12 @@ impl<S: Sys> Exiting<'_, S> {
     pub fn space(&self) -> SpaceNr {
         self.space.number()
     }
+    pub fn container(&self) -> ContainerNr {
+        self.process.container().number()
+    }
     /// As [`Space::whose`].
-    pub fn whose(&mut self, at: UserVa) -> Option<Whose> {
-        self.space
-            .whose(&mut self.at, &self.me, at)
-            .map(|(whose, _)| whose)
+    pub fn whose(&mut self, at: UserVa) -> Option<(Whose, Rights)> {
+        self.space.whose(&mut self.at, &self.me, at)
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {

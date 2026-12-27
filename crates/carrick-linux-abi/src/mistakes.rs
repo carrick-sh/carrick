@@ -346,10 +346,12 @@ carrick_wire::mistakes! {
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.
     BlocksAreBytes => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 4096 bytes"];
-    /// Somebody asks futex(2) to wake 0, and nobody wakes. Linux wakes one.
-    NobodyIsWokenByZero => ["carrick-ladder threads::a_wake_finds_whom_it_means"
-        says "whom a wake finds"];
-    /// `FUTEX_WAIT_BITSET` with `FUTEX_CLOCK_REALTIME` is taken for an unwritten operation even without a time and with all bits set.
-    RealtimeBitsetIsUnwritten => ["carrick-ladder threads::a_wait_with_all_bits_sleeps_and_wakes"
-        says "how the first thread ended"];
+    /// `FUTEX_WAKE` and others that name the wall clock are taken. Linux has none, and says ENOSYS.
+    EveryOperationHasAClock => ["carrick-linux-abi an_operation_says_what_it_is" says "is there"];
+    /// Whoever wakes nobody wakes nobody. Linux wakes one.
+    ZeroWakesNobody => ["carrick-linux-abi whoever_wakes_nobody_wakes_one" says "0 wakes one"];
+    /// Whoever wakes only sleepers with some bits wakes the others too.
+    BitsDontMatter => ["carrick-linux-abi whoever_has_the_same_bit_meets" says "they have no bit together"];
+    /// The two small numbers of `FUTEX_WAKE_OP` have 12 bits, and the highest one is taken for 2048.
+    TwelveBitsHaveNoSign => ["carrick-linux-abi a_change_is_made_and_asks" says "-1"];
 }
