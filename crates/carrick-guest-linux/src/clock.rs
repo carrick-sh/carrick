@@ -54,15 +54,19 @@ pub(crate) fn clock_gettime<S: Sys>(
         ClockId::Monotonic | ClockId::MonotonicRaw | ClockId::Boottime | ClockId::BoottimeAlarm => {
             now.since_zero.into()
         }
-        ClockId::ProcessCpuTime if wrong!(TheProcessHearsItsThread) => {
-            cx.kernel().time_of(cx.used_by_the_thread().all()).into()
-        }
+        ClockId::ProcessCpuTime if wrong!(TheProcessHearsItsThread) => cx
+            .kernel()
+            .time_of(cx.used_by_the_thread().time.all())
+            .into(),
         ClockId::ProcessCpuTime => {
-            let used = cx.used_by_the_process().all();
+            let used = cx.used_by_the_process().time.all();
             cx.kernel().time_of(used).into()
         }
-        ClockId::ThreadCpuTime => cx.kernel().time_of(cx.used_by_the_thread().all()).into(),
-        // Those of others come with `getrusage`.
+        ClockId::ThreadCpuTime => cx
+            .kernel()
+            .time_of(cx.used_by_the_thread().time.all())
+            .into(),
+        // Those of others come with `getrusage` for children, later in slice 4.
         ClockId::CpuTimeOfOne => {
             if wrong!(AnyTimeIsCpuTime) {
                 now.since_zero.into()

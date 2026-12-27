@@ -43,9 +43,13 @@ impl<U: AtomU64> Counts<U> {
     /// If some come and go meanwhile, it may say less than there are, and never more. For that, the order of the looks is the other way
     /// round than whoever takes some out has written. And whoever sees a page that came later sees that another one has gone before.
     pub(crate) fn most(&self) -> Pages {
-        let beside = self.beside.sum();
-        let now = there(self.alone.load(Acquire).wrapping_add(beside));
+        let now = self.now();
         now.max(Pages(index(self.most.load(Relaxed))))
+    }
+    /// As for [`most`](Self::most), but without those that have gone.
+    pub(crate) fn now(&self) -> Pages {
+        let beside = self.beside.sum();
+        there(self.alone.load(Acquire).wrapping_add(beside))
     }
     /// Only whoever has the list alone calls these two, so nobody else writes.
     pub(crate) fn has_more(&self, Pages(n): Pages) {

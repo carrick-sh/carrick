@@ -1,6 +1,7 @@
 //! What a program calls a clock, and how the two older calls write what the wall clock shows: gettimeofday(2) and time(2).
 use crate::{FromAnyArg, FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
 use carrick_wire::{WallTime, low_half, record, wrong};
+use core::time::Duration;
 
 /// Which clock a program means: clock_gettime(2) has the names. Linux looks only at the low half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,15 @@ impl From<WallTime> for TimeVal {
             nanos / 1_000
         };
         TimeVal { secs, micros }
+    }
+}
+/// Rounded down too.
+impl From<Duration> for TimeVal {
+    fn from(so_long: Duration) -> TimeVal {
+        TimeVal {
+            secs: so_long.as_secs(),
+            micros: so_long.subsec_micros().into(),
+        }
     }
 }
 impl From<WallTime> for Seconds {

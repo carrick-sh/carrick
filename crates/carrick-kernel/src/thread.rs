@@ -6,7 +6,7 @@ use crate::{
     drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
-    worked::{Share, Used},
+    worked::{Share, Usage},
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
@@ -411,14 +411,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
     }
-    /// How long this thread has had a CPU, until now.
-    pub fn used_by_the_thread(&self) -> Used {
-        (self.kernel().sched.used_here)()
+    /// How long this thread has had a CPU, until now, and what else is counted of it.
+    pub fn used_by_the_thread(&self) -> Usage {
+        (self.kernel().sched.usage_here)()
     }
     /// The same for all threads of this process together, and those that have gone.
-    pub fn used_by_the_process(&mut self) -> Used {
-        let used = self.kernel().sched.used;
-        used(&self.program.process.account, &mut self.at.lend())
+    pub fn used_by_the_process(&mut self) -> Usage {
+        let usage = self.kernel().sched.usage;
+        usage(&self.program.process.account, &mut self.at.lend())
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
@@ -631,7 +631,8 @@ impl<'a, S: Sys> Cx<'a, S> {
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
-                    Ok(()) => {}
+                    Ok(()) if wrong!(AFaultIsntCounted) => {}
+                    Ok(()) => self.thread.share.has_got_a_page(),
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
                         role.trouble(self, Trouble::PastTheEnd { va, access })
                     }

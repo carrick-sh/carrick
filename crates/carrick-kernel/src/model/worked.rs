@@ -4,7 +4,7 @@
 //! **What it can't see:** a word of a thread's program that is read late. It isn't loom's. `worked::tests` has that.
 use crate::{
     sched::{Joins, RunQueue, Seat},
-    worked::{Account, Share},
+    worked::{Account, Leaves, Share},
 };
 use carrick_wire::{CpuId, Ticks};
 use loom::{
@@ -50,7 +50,10 @@ impl Machine {
         }
         share.goes_in(self.now());
         share.comes_out(self.now());
-        self.queue.lock().unwrap().lets_go(seat, || look(&to));
+        self.queue
+            .lock()
+            .unwrap()
+            .lets_go(seat, Leaves::ToSleep, || look(&to));
         to.get() - from.get()
     }
 }
@@ -70,7 +73,11 @@ fn look_beside_two() {
         let machine = machine.clone();
         spawn(move || machine.turn(n))
     });
-    let ask = || (machine.queue.lock().unwrap()).used(&machine.account, || machine.now());
+    let ask = || {
+        (machine.queue.lock().unwrap())
+            .usage(&machine.account, || machine.now())
+            .time
+    };
     let first = ask();
     let second = ask();
     assert!(

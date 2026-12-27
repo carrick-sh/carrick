@@ -23,4 +23,14 @@ carrick_wire::mistakes! {
     EachCpuIsAsked => ["carrick-kernel worked::tests::whoever_asks_looks_only_where_it_runs" says "looks at the clock"];
     /// Two looks at a process, and the second one says that its program has worked less than the first one did.
     TheProgramsShareGoesBack => ["carrick-kernel worked::tests::neither_half_ever_goes_back" says "the program's half went back"];
+    /// A thread is about to sleep, and what it waits for comes first. Its process hears that it has slept.
+    NoSleepIsASleep => ["carrick-kernel worked::tests::whoever_didnt_sleep_isnt_counted" says "nobody has slept"];
+    /// A thread's slice is over, and its process hears that it has slept.
+    ALostCpuIsASleep => ["carrick-kernel worked::tests::each_switch_has_its_reason" says "one of each"];
+    /// The kernel brings a page that a program has touched, and forgets that once the thread leaves its CPU.
+    AFaultIsLost => ["carrick-kernel worked::tests::a_fault_counts_before_its_thread_leaves_and_after" says "while it sleeps"];
+    /// The kernel brings a page, and the thread doesn't hear of it.
+    AFaultIsntCounted => ["carrick-ladder threads::a_touch_of_a_new_page_is_counted" says "how the parent ended"];
+    /// Somebody hears of a sleep that a thread is about to begin. That one goes on instead, and the next answer has one sleep less.
+    TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
 }

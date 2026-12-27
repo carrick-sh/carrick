@@ -275,6 +275,82 @@ fn a_thread_that_has_gone_has_worked() {
         stop(host)
     })
 }
+const GETRUSAGE: u64 = 98;
+const EVERYBODY: u64 = 0;
+const ITSELF: u64 = 1;
+/// Where getrusage(2) has its numbers, as words: whole seconds of both halves, faults, sleeps, and how often it gave way.
+const SECONDS: [u64; 2] = [0, 2];
+const FAULTS: u64 = 8;
+const SLEPT: u64 = 16;
+const GAVE_WAY: u64 = 17;
+impl Family {
+    fn has_used(&mut self, whose: u64, numbers: &[(u64, u64)]) {
+        self.does([GETRUSAGE, whose, GIVES.into()]);
+        for (which, number) in numbers {
+            self.finds_at(u64::from(GIVES) + 8 * which, *number)
+        }
+    }
+}
+/// Two threads work for a second, one after the other, and the first one sleeps once. It hears of its own second and its sleep. The
+/// process has both seconds, and that sleep.
+#[test]
+fn a_thread_hears_what_it_has_used() {
+    const NOWHERE: u64 = 0x1000;
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.has_used(ITSELF, &[(SECONDS[0], 1), (SECONDS[1], 0), (SLEPT, 0)]);
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    all.comes_to(SECOND);
+    let its = [(SECONDS[0], 1), (SECONDS[1], 0), (SLEPT, 1), (GAVE_WAY, 0)];
+    all.has_used(ITSELF, &its);
+    all.has_used(EVERYBODY, &[(SECONDS[0], 2), (SECONDS[1], 0), (SLEPT, 1)]);
+    all.asks([GETRUSAGE, 2, NOWHERE], Errno::EINVAL.into());
+    all.asks([GETRUSAGE, ITSELF, NOWHERE], Errno::EFAULT.into());
+    all.ends();
+    alone("threads::a_thread_hears_what_it_has_used", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, SECOND] {
+            only_one_is_at(&host, at);
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A new thread has had no fault. Then it touches a page that nobody has touched, and that is one.
+#[test]
+fn a_touch_of_a_new_page_is_counted() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.has_used(ITSELF, &[(FAULTS, 0)]);
+    all.0.push(Step::Store(FAR, 1));
+    all.has_used(ITSELF, &[(FAULTS, 1)]);
+    all.0.push(Step::Store(FAR, 2));
+    all.has_used(ITSELF, &[(FAULTS, 1)]);
+    all.ends();
+    let begins = all.here();
+    all.maps([FAR as u32, PAGE as u32], 3, 0, true);
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    alone("threads::a_touch_of_a_new_page_is_counted", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 /// sigaltstack(2): a new thread has none, and its maker keeps its own.
 #[test]
 fn a_new_thread_has_no_other_stack() {

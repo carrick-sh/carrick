@@ -1,0 +1,38 @@
+{
+  "program": "usages",
+  "arch": "x86_64",
+  "program_sha256": "2cf55a358ce8a351dfc8eea10e4bf3dc1aa36594543273302519728dd9522cba",
+  "args": [
+    "becomes"
+  ],
+  "brings": {
+    "usages": "2cf55a358ce8a351dfc8eea10e4bf3dc1aa36594543273302519728dd9522cba"
+  },
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 189,
+  "stdout_sha256": "6557cfcae962eaefed38b055f2f619460ae6d453e1a9a9c7932faa45d42cc4c0",
+  "stdout": "it has slept 20 times and touched memory, and becomes another program\n  the process \n    has slept 1\n    has had so much memory 1\n  the thread \n    has slept 1\n    has had so much memory 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "71da898f6b97cc33e304cebbd2b09b0731e1dd7515f28712ef7eb9712ac2ecd0",
+    "noticed": [
+      1,
+      9,
+      11,
+      35,
+      59,
+      98
+    ],
+    "unnoticed": []
+  }
+}

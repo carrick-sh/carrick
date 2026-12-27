@@ -11,10 +11,10 @@ use crate::{
     random::Random,
     sched::{
         CpuSet, Desk, Lengths, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry,
-        may_run, out_if_alone, prepare, restrict, runs_here, used, used_here,
+        may_run, out_if_alone, prepare, restrict, runs_here, usage, usage_here,
     },
     time::Times,
-    worked::{Account, Used},
+    worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -164,8 +164,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     pub(crate) allowed: fn(&S::Seat, &mut At<'_, Drain>) -> CpuSet,
     pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,
-    pub(crate) used: fn(&Account, &mut At<'_, Drain>) -> Used,
-    pub(crate) used_here: fn() -> Used,
+    pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_here: fn() -> Usage,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -206,8 +206,8 @@ impl<A: Arch> Real<A> {
         cpus: cpus::<A>,
         allowed: allowed::<A>,
         restrict: restrict::<A>,
-        used: used::<A>,
-        used_here: used_here::<A>,
+        usage: usage::<A>,
+        usage_here: usage_here::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,

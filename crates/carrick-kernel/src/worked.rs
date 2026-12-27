@@ -37,6 +37,96 @@ impl Used {
     pub fn all(self) -> Ticks {
         more(self.program, self.kernel)
     }
+    /// So much now, and neither half is less than what was shown before.
+    fn no_less_than(shown: Used, all: Ticks, program: Ticks) -> Used {
+        let all = if wrong!(TheSumGoesBack) {
+            all
+        } else {
+            all.max(shown.all())
+        };
+        let most = between(shown.kernel, all);
+        let program = if wrong!(TheProgramsShareGoesBack) {
+            program.min(all)
+        } else {
+            program.max(shown.program).min(most)
+        };
+        Used {
+            program,
+            kernel: between(program, all),
+        }
+    }
+}
+/// A count of what happened to somebody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HowOften(pub u64);
+impl HowOften {
+    const NEVER: HowOften = HowOften(0);
+    fn and(self, more: HowOften) -> HowOften {
+        HowOften(self.0.saturating_add(more.0))
+    }
+    fn since(self, before: HowOften) -> HowOften {
+        HowOften(self.0.saturating_sub(before.0))
+    }
+}
+/// How often a thread or the threads of a process have lost their CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switches {
+    /// It had to wait for something. If that came before it slept, nothing is counted.
+    pub slept: HowOften,
+    /// Somebody else got the CPU: its slice was over, or it gave way.
+    pub gave_way: HowOften,
+}
+impl Switches {
+    const NONE: Switches = Switches {
+        slept: HowOften::NEVER,
+        gave_way: HowOften::NEVER,
+    };
+    fn and(self, leaves: Leaves) -> Switches {
+        let once = HowOften(1);
+        match leaves {
+            Leaves::ToSleep => Switches {
+                slept: self.slept.and(once),
+                ..self
+            },
+            Leaves::ForAnother if wrong!(ALostCpuIsASleep) => Switches {
+                slept: self.slept.and(once),
+                ..self
+            },
+            Leaves::ForAnother => Switches {
+                gave_way: self.gave_way.and(once),
+                ..self
+            },
+            Leaves::ForGood => self,
+        }
+    }
+    fn without_the_last_sleep(self) -> Switches {
+        Switches {
+            slept: self.slept.since(HowOften(1)),
+            ..self
+        }
+    }
+}
+/// Why a thread leaves its CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    ToSleep,
+    ForAnother,
+    ForGood,
+}
+/// All that is counted of a thread or a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub time: Used,
+    /// Pages that the program touched, and that the kernel had to bring.
+    pub faults: HowOften,
+    pub switches: Switches,
+}
+impl Usage {
+    const NOTHING: Usage = Usage {
+        time: Used::NOTHING,
+        faults: HowOften::NEVER,
+        switches: Switches::NONE,
+    };
 }
 fn more(sum: Ticks, by: Ticks) -> Ticks {
     Ticks(sum.0.saturating_add(by.0))
@@ -57,9 +147,12 @@ fn between(earlier: Ticks, later: Ticks) -> Ticks {
     Ticks(later.0.saturating_sub(earlier.0))
 }
 
-/// How much of a thread's time was its program's. One word says it, so another CPU never reads half of a change. The thread itself writes
-/// it, at each way in and out of the kernel.
-pub(crate) struct Share<U: AtomU64>(U);
+/// How much of a thread's time was its program's, and how often that needed a page. One word says each, so another CPU never reads half of
+/// a change. The thread itself writes them, the first at each way in and out of the kernel.
+pub(crate) struct Share<U: AtomU64> {
+    stands: U,
+    faults: U,
+}
 #[derive(Clone, Copy)]
 enum Stands {
     /// The program doesn't run, and has had so much until now.
@@ -95,22 +188,33 @@ impl Stands {
 }
 impl<U: AtomU64> Share<U> {
     pub(crate) fn new() -> Self {
-        Share(U::new(Stands::InKernel(Ticks(0)).word()))
+        Share {
+            stands: U::new(Stands::InKernel(Ticks(0)).word()),
+            faults: U::new(0),
+        }
     }
     /// Relaxed: nobody goes by anything else that the thread has written before.
     fn stands(&self) -> Stands {
-        Stands::of(self.0.load(Relaxed))
+        Stands::of(self.stands.load(Relaxed))
     }
     /// The program goes on. Only the thread itself says so.
     pub(crate) fn goes_in(&self, now: Ticks) {
         let sum = self.stands().program(now);
         let since = between(sum, now);
-        self.0.store(Stands::InProgram(since).word(), Relaxed)
+        self.stands.store(Stands::InProgram(since).word(), Relaxed)
     }
     /// Something has stopped the program.
     pub(crate) fn comes_out(&self, now: Ticks) {
         let sum = self.stands().program(now);
-        self.0.store(Stands::InKernel(sum).word(), Relaxed)
+        self.stands.store(Stands::InKernel(sum).word(), Relaxed)
+    }
+    /// The program has got a page that it had touched. Only the thread itself says so.
+    pub(crate) fn has_got_a_page(&self) {
+        let HowOften(now) = self.faults().and(HowOften(1));
+        self.faults.store(now, Relaxed)
+    }
+    fn faults(&self) -> HowOften {
+        HowOften(self.faults.load(Relaxed))
     }
 }
 
@@ -118,9 +222,11 @@ impl<U: AtomU64> Share<U> {
 pub(crate) struct Account {
     all: Cell<Ticks>,
     program: Cell<Ticks>,
+    faults: Cell<HowOften>,
+    switches: Cell<Switches>,
     /// What was last said. The program's share is read beside the thread that changes it, so it may be off by a moment. And the CPU
     /// that asked last may be ahead of the one that asks now. This keeps either half from going back.
-    shown: Cell<Used>,
+    shown: Cell<Usage>,
     /// Where its threads run just now.
     on: Cell<CpuSet>,
 }
@@ -131,7 +237,9 @@ impl Account {
         Account {
             all: Cell::new(Ticks(0)),
             program: Cell::new(Ticks(0)),
-            shown: Cell::new(Used::NOTHING),
+            faults: Cell::new(HowOften::NEVER),
+            switches: Cell::new(Switches::NONE),
+            shown: Cell::new(Usage::NOTHING),
             on: Cell::new(CpuSet::EMPTY),
         }
     }
@@ -139,35 +247,43 @@ impl Account {
         self.on.get()
     }
     /// `runs` are its threads that have a CPU: [`on`](Account::on) says where.
-    pub(crate) fn used<'s>(
+    pub(crate) fn usage<'s>(
         &self,
         runs: impl Iterator<Item = &'s Worked>,
         clock: impl Fn() -> Ticks,
-    ) -> Used {
+    ) -> Usage {
         let (mut all, mut program) = (self.all.get(), self.program.get());
+        let mut faults = self.faults.get();
         for worked in runs {
             let part = worked.not_told(&clock);
-            all = more(all, part.all());
-            program = more(program, part.program);
+            all = more(all, part.time.all());
+            program = more(program, part.time.program);
+            faults = faults.and(part.faults)
         }
         let shown = self.shown.get();
-        let all = if wrong!(TheSumGoesBack) {
-            all
-        } else {
-            all.max(shown.all())
+        let time = Used::no_less_than(shown.time, all, program);
+        let mut switches = self.switches.get();
+        // Somebody may just have been about to sleep, and didn't.
+        if !wrong!(TheCountGoesBack) {
+            switches.slept = switches.slept.max(shown.switches.slept)
+        }
+        let usage = Usage {
+            time,
+            faults,
+            switches,
         };
-        let most = between(shown.kernel, all);
-        let program = if wrong!(TheProgramsShareGoesBack) {
-            program.min(all)
-        } else {
-            program.max(shown.program).min(most)
-        };
-        let used = Used {
-            program,
-            kernel: between(program, all),
-        };
-        self.shown.set(used);
-        used
+        self.shown.set(usage);
+        usage
+    }
+    /// One of its threads has left a CPU, and this is what it did there.
+    fn hears(&self, part: Usage, leaves: Leaves) {
+        self.all.set(more(self.all.get(), part.time.all()));
+        self.program
+            .set(more(self.program.get(), part.time.program));
+        if !wrong!(AFaultIsLost) {
+            self.faults.set(self.faults.get().and(part.faults))
+        }
+        self.switches.set(self.switches.get().and(leaves))
     }
 }
 
@@ -189,9 +305,11 @@ pub(crate) struct Worked {
     /// `None` for the kernel's own threads.
     whose: Cell<Option<Whose>>,
     stay: Cell<Option<Stay>>,
-    /// In all the stays that are over, and how much of that the program had. The process has been told of both.
+    /// In all the stays that are over, and how much of that the program had. The process has been told of all this.
     all: Cell<Ticks>,
     program: Cell<Ticks>,
+    faults: Cell<HowOften>,
+    switches: Cell<Switches>,
     /// When it last had no CPU any more.
     left: Cell<Ticks>,
 }
@@ -202,6 +320,8 @@ impl Worked {
             stay: Cell::new(None),
             all: Cell::new(Ticks(0)),
             program: Cell::new(Ticks(0)),
+            faults: Cell::new(HowOften::NEVER),
+            switches: Cell::new(Switches::NONE),
             left: Cell::new(Ticks(0)),
         }
     }
@@ -219,12 +339,11 @@ impl Worked {
             .get()
             .map(|whose| unsafe { whose.account.as_ref() })
     }
-    fn stands(&self) -> Stands {
-        let Some(whose) = self.whose.get() else {
-            return Stands::InKernel(Ticks(0));
-        };
+    fn share(&self) -> Option<&Share<AtomicU64>> {
         // SAFETY: `is_for`.
-        unsafe { whose.share.as_ref() }.stands()
+        self.whose
+            .get()
+            .map(|whose| unsafe { whose.share.as_ref() })
     }
     /// Which CPU has the thread, from the hold in which that took it to the one in which it lets it go.
     pub(crate) fn on(&self) -> Option<CpuId> {
@@ -255,7 +374,7 @@ impl Worked {
         }
     }
     /// It has none any more, and its process hears how long it had one. Whoever is woken had none either: that tells nothing.
-    pub(crate) fn ends(&self, clock: impl Fn() -> Ticks) {
+    pub(crate) fn ends(&self, leaves: Leaves, clock: impl Fn() -> Ticks) {
         let Some(stay) = self.stay.get() else {
             #[cfg(carrick_planted)]
             if wrong!(SleepCounts) && self.left.get() != Ticks(0) {
@@ -268,40 +387,61 @@ impl Worked {
         };
         let part = self.not_told(clock);
         self.stay.set(None);
-        self.left.set(more(stay.since, part.all()));
-        self.all.set(more(self.all.get(), part.all()));
-        self.program.set(more(self.program.get(), part.program));
+        self.left.set(more(stay.since, part.time.all()));
+        self.all.set(more(self.all.get(), part.time.all()));
+        self.program
+            .set(more(self.program.get(), part.time.program));
+        self.faults.set(self.faults.get().and(part.faults));
+        self.switches.set(self.switches.get().and(leaves));
         let Some(account) = self.account() else {
             return;
         };
         account.on.set(account.on.get().without(stay.on));
         if !wrong!(AStayIsForgotten) {
-            account.all.set(more(account.all.get(), part.all()));
-            account
-                .program
-                .set(more(account.program.get(), part.program))
+            account.hears(part, leaves)
+        }
+    }
+    /// It was about to sleep, and had left its CPU for that. What it waits for came first, so it goes on there.
+    pub(crate) fn didnt_sleep(&self) {
+        if wrong!(NoSleepIsASleep) {
+            return;
+        }
+        let take_back = |all: &Cell<Switches>| all.set(all.get().without_the_last_sleep());
+        take_back(&self.switches);
+        if let Some(account) = self.account() {
+            take_back(&account.switches)
         }
     }
     /// What its process hasn't heard of yet. The word comes before the clock: then the clock is no earlier than what the word says.
-    fn not_told(&self, clock: impl Fn() -> Ticks) -> Used {
-        let stands = self.stands();
+    fn not_told(&self, clock: impl Fn() -> Ticks) -> Usage {
+        let nobodys = (Stands::InKernel(Ticks(0)), HowOften::NEVER);
+        let share = self.share().map(|share| (share.stands(), share.faults()));
+        let (stands, faults) = share.unwrap_or(nobodys);
         let stay = must(self.stay.get(), "a thread without a CPU works");
         let now = clock();
         let all = between(stay.since, now);
         let program = between(self.program.get(), stands.program(now)).min(all);
-        Used {
-            program,
-            kernel: between(program, all),
+        Usage {
+            time: Used {
+                program,
+                kernel: between(program, all),
+            },
+            faults: faults.since(self.faults.get()),
+            switches: Switches::NONE,
         }
     }
     /// All that the thread has used, for itself.
-    pub(crate) fn used(&self, clock: impl Fn() -> Ticks) -> Used {
+    pub(crate) fn usage(&self, clock: impl Fn() -> Ticks) -> Usage {
         let part = self.not_told(clock);
-        let program = more(self.program.get(), part.program);
-        let all = more(self.all.get(), part.all());
-        Used {
-            program,
-            kernel: between(program, all),
+        let program = more(self.program.get(), part.time.program);
+        let all = more(self.all.get(), part.time.all());
+        Usage {
+            time: Used {
+                program,
+                kernel: between(program, all),
+            },
+            faults: self.faults.get().and(part.faults),
+            switches: self.switches.get(),
         }
     }
 }
@@ -357,11 +497,12 @@ mod tests {
         /// It sleeps or ends.
         fn leaves(&mut self, n: usize, now: u64) {
             self.at(now);
-            self.queue.lets_go(self.threads[n].0, || self.now.get())
+            self.queue
+                .lets_go(self.threads[n].0, Leaves::ToSleep, || self.now.get())
         }
         fn used(&self, now: u64) -> Used {
             self.at(now);
-            self.queue.used(self.account, || self.now.get())
+            self.queue.usage(self.account, || self.now.get()).time
         }
         #[track_caller]
         fn has_worked(&self, now: u64, ticks: u64, what: &str) {
@@ -402,7 +543,7 @@ mod tests {
         world.leaves(0, 610);
         world.at(613);
         let clock = || Ticks(613);
-        (world.queue).has_a_cpu(world.threads[0].0, CpuId(0), clock());
+        (world.queue).goes_on(world.threads[0].0, CpuId(0), clock());
         world.leaves(0, 620);
         world.has_worked(1000, 37, "a thread that has slept once");
     }
@@ -465,7 +606,7 @@ mod tests {
             looks.set(looks.get() + 1);
             Ticks(30)
         };
-        let all = world.queue.used(world.account, clock).all();
+        let all = world.queue.usage(world.account, clock).time.all();
         assert_eq!(all, Ticks(5 * 10 + 3 * 20), "all that it has worked");
         assert_eq!(looks.get(), 3, "looks at the clock");
     }
@@ -482,7 +623,7 @@ mod tests {
             share.comes_out(Ticks(100));
             Ticks(150)
         };
-        let first = world.queue.used(world.account, clock);
+        let first = world.queue.usage(world.account, clock).time;
         assert_eq!(first, used(150, 0), "it has read that the program runs");
         assert_eq!(
             world.used(160),
@@ -504,5 +645,71 @@ mod tests {
         world.has_worked(130, 50, "the one that is behind asks after it");
         world.leaves(0, 200);
         world.has_worked(140, 100, "in the end only its own CPU counts");
+    }
+    /// Its slice ends, it sleeps, and it ends. The last one is nothing that a process is told of.
+    #[test]
+    fn each_switch_has_its_reason() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 10);
+        world.is_ready(0, 20);
+        world.is_taken(0, 30);
+        world.leaves(0, 40);
+        world.is_ready(0, 50);
+        world.is_taken(0, 60);
+        let one_of_each = Switches {
+            slept: HowOften(1),
+            gave_way: HowOften(1),
+        };
+        let clock = || Ticks(70);
+        let its_own = world.threads[0].0.worked().usage(clock);
+        assert_eq!(its_own.switches, one_of_each, "one of each, for itself");
+        let seat = world.threads[0].0;
+        world.queue.lets_go(seat, Leaves::ForGood, clock);
+        let all = world.queue.usage(world.account, clock);
+        assert_eq!(all.switches, one_of_each, "one of each, once it has gone");
+    }
+    #[test]
+    fn whoever_didnt_sleep_isnt_counted() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 10);
+        world.leaves(0, 20);
+        let clock = || Ticks(30);
+        let seat = world.threads[0].0;
+        world.queue.goes_on(seat, CpuId(0), clock());
+        let its_own = seat.worked().usage(clock);
+        assert_eq!(its_own.switches, Switches::NONE, "nobody has slept");
+        let all = world.queue.usage(world.account, clock);
+        assert_eq!(all.switches, Switches::NONE, "nobody has slept");
+    }
+    /// Somebody asks while a thread is about to sleep, and hears of one sleep. It didn't sleep, but the count never goes back.
+    #[test]
+    fn a_count_that_was_shown_stays() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 10);
+        world.leaves(0, 20);
+        let clock = || Ticks(30);
+        let slept = |world: &World| world.queue.usage(world.account, clock).switches.slept;
+        assert_eq!(slept(&world), HowOften(1), "it's about to sleep");
+        world.queue.goes_on(world.threads[0].0, CpuId(0), clock());
+        assert_eq!(slept(&world), HowOften(1), "a count went back");
+    }
+    #[test]
+    fn a_fault_counts_before_its_thread_leaves_and_after() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 10);
+        let clock = || Ticks(30);
+        let faults = |world: &World| world.queue.usage(world.account, clock).faults;
+        world.threads[0].1.has_got_a_page();
+        assert_eq!(faults(&world), HowOften(1), "while it runs");
+        world.leaves(0, 20);
+        assert_eq!(faults(&world), HowOften(1), "while it sleeps");
+        world.is_ready(0, 25);
+        world.is_taken(0, 26);
+        world.threads[0].1.has_got_a_page();
+        assert_eq!(faults(&world), HowOften(2), "in its next turn");
     }
 }

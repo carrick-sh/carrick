@@ -53,6 +53,7 @@ mod signal;
 mod socket;
 mod stack;
 mod status;
+mod usage;
 
 pub use about::{
     AccessFlags, Control, ControlNumber, FileAdvice, PathFlags, StatFlags, StatxFlags, Wanted,
@@ -110,6 +111,7 @@ pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
+pub use usage::{InUse, Rusage, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.
 pub const HOST_NAME: &core::ffi::CStr = c"carrick";
