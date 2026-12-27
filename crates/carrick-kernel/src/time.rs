@@ -45,7 +45,10 @@ impl WallWaiters {
                 w.budget = WallWaiters::CHUNK;
             });
             let done = gate.with(at, |w, _| {
-                let done = w.budget > 0 || wrong!(WallWalkStopsAtOneChunk);
+                if wrong!(WallWalkStopsAtOneChunk) {
+                    return true;
+                }
+                let done = w.budget > 0;
                 if done {
                     w.budget = u32::MAX;
                 }

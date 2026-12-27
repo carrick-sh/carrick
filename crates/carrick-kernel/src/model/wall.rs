@@ -187,13 +187,15 @@ fn a_walk_wakes_more_than_one_chunk() {
                 },
             );
             drain();
-            assert_eq!(woken.load(Relaxed), 40, "all 40 sleepers wake");
-            assert_eq!(newer.load(Relaxed), 0, "newer sleepers stay asleep");
-            assert!(pauses >= 1, "walk paused between chunks of 32");
-            for c in &new_nodes {
+            let got_woken = woken.load(Relaxed);
+            let got_newer = newer.load(Relaxed);
+            for c in old_nodes.iter().chain(&new_nodes) {
                 let _ = gate.withdraw(&mut at, &c.node);
             }
             drain();
+            assert_eq!(got_woken, 40, "all 40 sleepers wake");
+            assert_eq!(got_newer, 0, "newer sleepers stay asleep");
+            assert!(pauses >= 1, "walk paused between chunks of 32");
         });
     });
 }
