@@ -4,7 +4,9 @@ carrick_wire::mistakes! {
     ABadClockIsABadAddress => [
         "carrick-ladder a_bad_clock_comes_before_a_bad_place" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "clocks: not as on Linux"];
-    /// A program asks how long it has worked, and hears what time it is.
+    /// A program asks how long all its threads have worked, and hears it only of the one that asks.
+    TheProcessHearsItsThread => ["carrick-ladder threads::a_thread_that_has_gone_has_worked" says "how the first thread ended"];
+    /// A program asks how long another one has worked, and hears what time it is.
     AnyTimeIsCpuTime => ["carrick-ladder a_clock_that_nobody_counts_is_unwritten" says "how the parent ended"];
     /// A coarse clock says that it's as fine as any other.
     EveryClockIsFine => [

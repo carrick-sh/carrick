@@ -1,0 +1,35 @@
+{
+  "program": "worked",
+  "arch": "x86_64",
+  "program_sha256": "21e6d890a66fa140ee9bcbf0c896722075dfb09d0318be23932f64ebac62d170",
+  "args": [
+    "becomes"
+  ],
+  "brings": {
+    "worked": "21e6d890a66fa140ee9bcbf0c896722075dfb09d0318be23932f64ebac62d170"
+  },
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 117,
+  "stdout_sha256": "4c5c3786e68c748ee1e53a4d5d04534db09ab607d329b8d9a0028dac3509773f",
+  "stdout": "it has worked for 20 ms, and becomes another program\n  the process still has worked for so long 1\n  the thread too 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1a01d57cf490f282361f27ec2387657d8203e649b230bbb5dde15b53d8f34f4f",
+    "noticed": [
+      1,
+      59,
+      228
+    ],
+    "unnoticed": []
+  }
+}

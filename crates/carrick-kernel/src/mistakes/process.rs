@@ -159,8 +159,11 @@ carrick_wire::mistakes! {
     EverybodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
         says "LEAVE: the last thread left a process that hadn't ended"];
     /// An end tells only a few threads, and nobody tells the others.
-    WhoLeavesTellsNobody => ["carrick-kernel model::threads::one::an_end_in_portions"
-        says "a process ends, and its thread goes on"];
+    WhoLeavesTellsNobody => [
+        "carrick-kernel model::threads::one::an_end_in_portions"
+            says "a process ends, and its thread goes on",
+        "carrick-ladder threads::each_one_is_told"
+            says "a process ends, and its thread hasn't heard of it"];
     /// A thread ends its process, and nobody has told it by the time it goes back to its program.
     WhoeverEndsItGoesOn => ["carrick-kernel model::threads::one::an_end_in_portions"
         says "a process was ended, and its thread hasn't heard of it"];
@@ -211,8 +214,11 @@ carrick_wire::mistakes! {
         "carrick-kernel model::threads::one::alone_beside_an_end"
             says "a thread sleeps for ever"];
     /// Somebody tells all others at once that they have to go, however many they are, and every CPU waits for the lock meanwhile.
-    AllHearInOneHold => ["carrick-ladder execs::the_holds_of_an_exec_are_short"
-        says "LOCK: too many steps in one hold"];
+    AllHearInOneHold => [
+        "carrick-ladder execs::the_holds_of_an_exec_are_short"
+            says "LOCK: too many steps in one hold",
+        "carrick-ladder threads::each_one_is_told"
+            says "expected more than one portion hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];
@@ -227,6 +233,8 @@ carrick_wire::mistakes! {
     ALeavingThreadStays => [
         "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)",
+        "carrick-ladder threads_leave_nothing::two_thousand_exit"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit)",
         "carrick-ladder threads_leave_nothing::two_thousand_exit_group"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit_group)",
         "carrick-ladder threads_leave_nothing::two_thousand_execve"

@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Relaxed, Release},
+        atomic::Ordering::{Acquire, Release},
     },
 };
 
@@ -105,8 +105,10 @@ impl Host {
     pub const AFTER_COPY: u64 = Host::ACTIVATES + MAX_CPUS as u64;
     /// Where a CPU is between chunks of copying an address space while `layout.is_forking` is true.
     pub const IN_FORK: u64 = Host::AFTER_COPY + 1;
+    /// Where a leaving thread is inside `clear_tid`, right after waking a joiner and before exiting.
+    pub const AFTER_CLEAR_TID: u64 = Host::IN_FORK + 1;
     /// The same for a CPU that has just refused a number of the program's to its kernel, and this for each CPU.
-    pub(super) const REFUSES: u64 = Host::IN_FORK + 1;
+    pub(super) const REFUSES: u64 = Host::AFTER_CLEAR_TID + 1;
     /// From here on the places are a test's own, for [`stops_at`].
     pub const A_TESTS_OWN: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
@@ -272,15 +274,27 @@ impl Host {
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
-        let Ticks(now) = self.machine.now();
-        let stands = now.max(1);
-        self.machine.stands.store(stands, Relaxed);
-        Ticks(stands)
+        let mut stands = self.machine.stands.write().expect("nobody panics here");
+        let now = stands.unwrap_or_else(|| self.machine.runs());
+        #[cfg(carrick_planted)]
+        if carrick_wire::wrong!(TheClockGoesBack) {
+            // A CPU looks at it after this one, and before it stands.
+            drop(stands);
+            let began = std::time::Instant::now();
+            while self.machine.seen.load(std::sync::atomic::Ordering::Relaxed) <= now.0 {
+                assert!(began.elapsed().as_secs() < 60, "no CPU looks at the clock");
+                std::thread::yield_now()
+            }
+            stands = self.machine.stands.write().expect("nobody panics here");
+        }
+        *stands = Some(now);
+        now
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
-        let before = self.machine.stands.fetch_add(by.0, Relaxed);
-        assert!(before != 0, "nobody has stopped the clock")
+        let mut stands = self.machine.stands.write().expect("nobody panics here");
+        let Ticks(before) = stands.expect("nobody has stopped the clock");
+        *stands = Some(Ticks(before + by.0))
     }
     /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
     pub fn ring_due(&mut self) -> usize {
@@ -384,6 +398,14 @@ impl Host {
     /// How often a CPU has rung for the host.
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
+    }
+    /// Pool addresses of anonymous shared `MemObject`s allocated since boot, in order.
+    pub fn zero_objects(&self) -> Vec<usize> {
+        self.machine.power().zero_objects.clone()
+    }
+    /// Number of threads told in each non-empty `Members::tells_more` hold since boot.
+    pub fn told_in_holds(&self) -> Vec<usize> {
+        self.machine.power().told_in_holds.clone()
     }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {

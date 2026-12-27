@@ -43,7 +43,7 @@ use std::{
     panic, process,
     ptr::{self, NonNull},
     sync::{
-        Condvar, Mutex, MutexGuard, OnceLock,
+        Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -89,8 +89,12 @@ pub struct Machine {
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
-    /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
-    stands: AtomicU64,
+    /// What time it is, once the [`Host`] has stopped the clock. Whoever looks at the clock has this lock from the first step to the last,
+    /// and so has the host while it stops it. Without that a CPU could look in between, and time would go back for it.
+    stands: RwLock<Option<Ticks>>,
+    /// The latest time that a CPU has seen. The thread that rings the alarms looks at the clock too, and that doesn't count.
+    #[cfg(carrick_planted)]
+    seen: AtomicU64,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -136,6 +140,10 @@ struct Power {
     halted: Vec<(CpuId, HaltCode)>,
     /// Without a [`Host`], nothing ever comes here.
     inbox: host::Inbox,
+    /// Pool addresses of anonymous shared `MemObject`s created so far, for reuse assertions.
+    zero_objects: Vec<usize>,
+    /// Number of threads told in each non-empty `Members::tells_more` hold so far.
+    told_in_holds: Vec<usize>,
 }
 impl Power {
     fn has_halted(&self, one: &One) -> bool {
@@ -194,7 +202,9 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
-            stands: AtomicU64::new(0),
+            stands: RwLock::new(None),
+            #[cfg(carrick_planted)]
+            seen: AtomicU64::new(0),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
@@ -216,6 +226,8 @@ impl Machine {
                 held: [None; MAX_CPUS],
                 halted: Vec::new(),
                 inbox: host::Inbox::default(),
+                zero_objects: Vec::new(),
+                told_in_holds: Vec::new(),
             }),
             over: Condvar::new(),
             threads: threads::Threads::new(setup.cpus),
@@ -306,14 +318,14 @@ impl Machine {
     }
     /// What time it is, if the [`Host`] has stopped the clock. Then no alarm rings.
     fn stands(&self) -> Option<Ticks> {
-        // Whoever sees the time sees nothing else by that.
-        let stands = self.stands.load(Relaxed);
-        (stands != 0).then_some(Ticks(stands))
+        *self.stands.read().expect("a panic ends the process")
     }
     fn now(&self) -> Ticks {
-        if let Some(stands) = self.stands() {
-            return stands;
-        }
+        let stands = self.stands.read().expect("a panic ends the process");
+        stands.unwrap_or_else(|| self.runs())
+    }
+    /// What the running clock says. Whoever asks has the lock of [`stands`](Machine::stands).
+    fn runs(&self) -> Ticks {
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
         Ticks(since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed))
@@ -984,7 +996,10 @@ unsafe impl Arch for FakeCpu {
     }
     /// Since the machine was made.
     fn now() -> Ticks {
-        machine().now()
+        let now = machine().now();
+        #[cfg(carrick_planted)]
+        machine().seen.fetch_max(now.0, Relaxed);
+        now
     }
     /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
     /// On arm64 that depends on when the interrupt comes, because it turns the timer off. If the clock stands still, it
@@ -1037,5 +1052,14 @@ unsafe impl Arch for FakeCpu {
     }
     fn after_copy() {
         machine().stop_if_held(Host::AFTER_COPY, 1)
+    }
+    fn zero_object_at(addr: usize) {
+        machine().power().zero_objects.push(addr)
+    }
+    fn after_clear_tid() {
+        machine().stop_if_held(Host::AFTER_CLEAR_TID, 1)
+    }
+    fn told_in_one_hold(count: usize) {
+        machine().power().told_in_holds.push(count)
     }
 }

@@ -1,0 +1,34 @@
+{
+  "program": "robust_killed",
+  "arch": "aarch64",
+  "program_sha256": "9d8a3204957adf9913afcec5701a4814c62110e807f889a10a53c518422dee8a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 82,
+  "stdout_sha256": "89ba874fe6b746fecd7901a04d921a296e3d0ae82895128f6b28b2d4175e02e8",
+  "stdout": "threads killed 1000\nmutexes marked 1000\nmutexes taken 1000\nmutexes still locked 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "553fb5c762cc74a51156f7e699d9d1b2f4d00ef0d44451e47d82a8a959719a36",
+    "noticed": [
+      64,
+      98,
+      99,
+      129,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

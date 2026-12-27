@@ -401,7 +401,10 @@ fn the_circle<const ONE: bool>() {
     let it = Machine::<ONE>::new(None, 3);
     it.is_killed(Who::C, Whose::Theirs);
     let c = go!([it] it.c());
-    let d = go!([it] drop(it.d()));
+    let d = go!([it] {
+        let forks = it.d();
+        assert!(matches!(forks, None | Some(Got::ItEnds)), "there is no frame for it: {forks:?}")
+    });
     it.picks();
     [c, d].into_iter().for_each(join);
     is_over(&it, 3, &[Whose::Theirs])

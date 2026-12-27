@@ -420,7 +420,16 @@ fn each_timed_program_runs() {
             stop(machine);
         }
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
-        assert_eq!(with_threads, ["contended", "contended-long", "trees"])
+        let want = [
+            "contended",
+            "contended-long",
+            "trees",
+            "phases-20",
+            "phases-100",
+            "phases-500",
+            "phases-change",
+        ];
+        assert_eq!(with_threads, want)
     })
 }
 /// What we expect of `trees` is what real Linux has said: with four threads, 8 levels and 20 trees.
