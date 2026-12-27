@@ -1,0 +1,36 @@
+{
+  "program": "stops_and_conts",
+  "arch": "x86_64",
+  "program_sha256": "86af513664cd1ab94659416d27403d3cb4867eec8ed096d9e76963118cb696cc",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 802,
+  "stdout_sha256": "39834e4b08989c3328e41b038903f3911a3b91f7e0151dd83de0bc3808db1838",
+  "stdout": "SIGTSTP and then SIGTTIN to the second\n  for the first 0\n  for the second 2\n      20\n      21\n  ignored once, still there 0\nSIGCONT to the second and then to the first\n  for the first 1\n      18\n  for the second 1\n      18\n  ignored once, still there 0\nSIGTSTP to the second, and then SIGCONT to the first\n  for the first 1\n      18\n  for the second 0\n  ignored once, still there 0\nSIGCONT to both, and then SIGTTIN to the process\n  for the first 1\n      21\n  for the second 1\n      21\n  ignored once, still there 0\nSIGTSTP to the second, SIGCONT to the first, SIGTTIN to the second\n  for the first 0\n  for the second 1\n      21\n  ignored once, still there 0\nSIGTSTP and SIGTTIN to the process, and then SIGCONT to the second\n  for the first 0\n  for the second 1\n      18\n  ignored once, still there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "68e36f0040ab0533943c87a8f131e66f250f8de231d2cc985bbcf7b21140e935",
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      39,
+      56,
+      62,
+      127,
+      202,
+      234
+    ],
+    "unnoticed": []
+  }
+}
