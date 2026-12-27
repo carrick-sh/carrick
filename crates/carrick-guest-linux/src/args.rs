@@ -491,8 +491,6 @@ fn copied_once<S: Sys, T: Record>(cx: &mut Cx<'_, S>, known: UserRange) -> Resul
     })
 }
 /// A record can be a page long, so nobody has all of it on the stack: only so many bytes of it at a time.
-///
-/// Bare: what an address is divided by.
 const PIECE: NonZeroU64 = NonZeroU64::new(64).unwrap();
 /// Whether a program has anything but zeros behind the last byte that this kernel knows of a record.
 ///
