@@ -157,7 +157,7 @@ impl<S: Sys> Its<S> {
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let roles = roles.expect("there is memory");
         let ready = cx
-            .fork_with(roles, |_| Goes::Too, maker, |_| (), |_| ())
+            .fork_with(roles, |_| Goes::Too, maker, |_, _| (), |_| ())
             .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
@@ -181,7 +181,9 @@ impl<S: Sys> Its<S> {
         );
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx.lend(roles.expect("there is memory"), maker, |_| ()).ok();
+        let ready = cx
+            .lend(roles.expect("there is memory"), maker, |_, _| ())
+            .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }

@@ -304,31 +304,34 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         whom: Want<K>,
         until: Until,
         expected: FutexNumber,
+        prev_look: RetryLook,
         look: impl FnOnce() -> Result<FutexNumber, Refused>,
         rearm: impl FnMut(
             &mut At<'_, H>,
             Ended,
         ) -> core::ops::ControlFlow<Ended, Option<carrick_wire::Ticks>>,
-    ) -> Result<Result<(), carrick_sync::RearmEnd>, Awake> {
+    ) -> Result<WaitEnd, Awake> {
         let futex = self.of(&whom.key);
         let looks = || match look()? {
             now if now == expected => Ok(()),
             _ => Err(Awake::AnotherNumber),
         };
-        futex.wait_with_rearm(
-            at,
-            me,
-            until,
-            |bucket, _| {
-                looks()?;
-                Ok(Waiter::Sleeps(Sleeps {
-                    key: whom.key,
-                    bits: whom.bits,
-                    born: bucket.epoch,
-                }))
-            },
-            rearm,
-        )
+        futex
+            .wait_with_rearm(
+                at,
+                me,
+                until,
+                |bucket, _| {
+                    looks()?;
+                    Ok(Waiter::Sleeps(Sleeps {
+                        key: whom.key,
+                        bits: whom.bits,
+                        born: bucket.epoch,
+                    }))
+                },
+                rearm,
+            )
+            .map(|res| finish_rearm(res, prev_look))
     }
     /// Wakes at most one sleeper, usable at any lock level (for a thread's farewell).
     ///
@@ -758,6 +761,57 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             release_two_turns(first, second, at);
         }
         Ok(total)
+    }
+}
+
+/// Whether a retry after an alert may skip re-reading the futex word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryLook {
+    /// Read the futex word again (first try, or alert arrived before queueing).
+    Read,
+    /// Assume the expected value without re-reading (woken after queueing).
+    Skip,
+}
+/// How a futex sleep ended.
+#[derive(Debug)]
+pub(crate) enum WaitEnd {
+    Woken,
+    TimedOut,
+    Ended { why: Ended, retry: RetryLook },
+}
+/// Converts a plain (non-rearmable) futex wait result into [`WaitEnd`].
+pub(crate) fn finish_plain(res: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
+    finish_rearm(res.map_err(carrick_sync::RearmEnd::AfterQueue), prev_look)
+}
+fn finish_rearm(res: Result<(), carrick_sync::RearmEnd>, prev_look: RetryLook) -> WaitEnd {
+    match res {
+        Ok(()) => WaitEnd::Woken,
+        Err(
+            carrick_sync::RearmEnd::BeforeQueue(Ended::TimedOut)
+            | carrick_sync::RearmEnd::AfterQueue(Ended::TimedOut),
+        ) => WaitEnd::TimedOut,
+        Err(carrick_sync::RearmEnd::BeforeQueue(why)) => {
+            // A before-queue alert (such as a wall-clock alert arriving between enrolling on
+            // `WallWaiters` and entering the futex bucket) never queued this thread, so the
+            // retry must re-read the futex word rather than assuming it is unchanged.
+            let retry = if wrong!(WallAlertBeforeQueueSkipsLook)
+                && prev_look == RetryLook::Read
+                && matches!(why, Ended::Attention(_))
+            {
+                RetryLook::Skip
+            } else {
+                RetryLook::Read
+            };
+            WaitEnd::Ended { why, retry }
+        }
+        Err(carrick_sync::RearmEnd::AfterQueue(why)) => {
+            let retry = if prev_look == RetryLook::Read && matches!(why, Ended::Attention(_)) {
+                RetryLook::Skip
+            } else {
+                RetryLook::Read
+            };
+            WaitEnd::Ended { why, retry }
+        }
     }
 }
 

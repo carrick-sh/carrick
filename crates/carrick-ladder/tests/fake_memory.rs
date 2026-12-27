@@ -36,9 +36,9 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Bytes, Counted, Goes, Leaves, Map, MapError, Mapped, Mark,
-    MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pool, Pooled, Ref, Source, Sys,
-    TouchError, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
+    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, PocketCpus, Pool,
+    Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -6047,6 +6047,112 @@ fn pocket_used_pages_are_zeroed() {
             drop(space);
             cx.drain();
             cx.round_done()
+        })
+    })
+}
+
+/// With a pocket wired and both the pocket and `free.runs` empty, a refill finds nothing and must
+/// fall back to `take_or_with` without calling `Sys::may_allocate` a second time.
+#[test]
+fn a_pocket_refill_asks_may_allocate_once() {
+    alone("a_pocket_refill_asks_may_allocate_once", || {
+        once(2 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let mut all = Vec::new();
+            while let Ok(frame) = frames.take(&mut cx.at) {
+                all.push(frame);
+            }
+            OneEach::set_pocket_limit(Pages(8));
+            frames.empty_pocket(&mut cx.at);
+
+            let (got, refused) = Refuse::Only(1).during(|| frames.take(&mut cx.at));
+            assert_eq!(got.map(drop), Err(NoMemory));
+            assert!(
+                !refused,
+                "a refill that found nothing asked may_allocate twice"
+            );
+
+            OneEach::set_pocket_limit(Pages(0));
+            drop(all);
+            cx.drain();
+            nothing_is_out(cx, "empty pocket refill")
+        })
+    })
+}
+
+/// Runs the same allocation-by-allocation refusal matrix as `memory_runs_out_at_each_allocation`,
+/// but with a per-CPU pocket enabled.
+#[test]
+fn memory_runs_out_at_each_allocation_with_a_pocket() {
+    alone("memory_runs_out_at_each_allocation_with_a_pocket", || {
+        once(8 << 20, |cx| {
+            OneEach::set_pocket_limit(Pages(8));
+            let mut hoard = Hoard(Default::default());
+            for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
+                memory().frames.empty_pocket(&mut cx.at);
+                let before = hoard.frames(cx);
+                let new = refuse_each(cx, &mut hoard, None, (what, make));
+                let frames = refuse_each(cx, &mut hoard, None, (what, make));
+                let stays = if new > frames {
+                    KernelStack::PAGES + 1
+                } else {
+                    0
+                };
+                let mut pieces = 0;
+                for size in 0..hoard.0.len() {
+                    let short = |few| Some((size, few));
+                    pieces += (0..)
+                        .take_while(|few| {
+                            refuse_each(cx, &mut hoard, short(*few), (what, make)) > frames
+                        })
+                        .count()
+                }
+                println!(
+                    "{what} (pocket): {new} frames and {pieces} pieces of the heap, each refused"
+                );
+                assert_eq!((new, pieces), asks, "{what} asks for something else");
+                memory().frames.empty_pocket(&mut cx.at);
+                let after = hoard.frames(cx) + stays;
+                assert_eq!(after, before, "{what}: frames got lost");
+            }
+            memory().frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
+            drop(hoard);
+            nothing_is_out(cx, "all that with a pocket")
+        })
+    })
+}
+
+/// Taking one frame refills the pocket, and a subsequent 64-frame request while `free.runs` still
+/// has room must leave the pocket untouched instead of emptying it before the first try.
+#[test]
+fn own_pocket_stays_on_multi_page_request() {
+    alone("own_pocket_stays_on_multi_page_request", || {
+        once(16 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            OneEach::set_pocket_limit(Pages(8));
+            let one = frames.take(&mut cx.at).expect("refills pocket of 8");
+            assert_eq!(
+                frames.pocket_mask(&mut cx.at),
+                PocketCpus::of(CpuId(0)),
+                "pocket must be marked after refill"
+            );
+
+            let big = Buffer::<Fake>::new(&mut cx.at, 6).expect("64 frames at once");
+            assert_eq!(
+                frames.pocket_mask(&mut cx.at),
+                PocketCpus::of(CpuId(0)),
+                "own pocket was emptied before the first try"
+            );
+            assert!(
+                frames.empty_pocket(&mut cx.at),
+                "own pocket had frames left after 64-frame request"
+            );
+
+            OneEach::set_pocket_limit(Pages(0));
+            drop((big, one));
+            cx.drain();
+            nothing_is_out(cx, "multi-page request with pocket")
         })
     })
 }
