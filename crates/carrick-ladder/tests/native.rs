@@ -1276,8 +1276,8 @@ fn who_listens_can_refuse_a_call() {
     }
 }
 
-/// Whoever listens can say to one call that there is no memory, or kill a child before one of its calls. `kill` ends with 1 if it can't
-/// make a child, and says how each one has ended.
+/// Whoever listens can say to one call that there is no memory, or kill a child before one of its calls. `kill` clones more than once
+/// and ends with 1 if it can't make a child; `users` waits for its child without signalling it, and says how that child has ended.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn who_listens_can_take_something_away() {
@@ -1290,11 +1290,13 @@ fn who_listens_can_take_something_away() {
         };
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::that_kills(arch).expect("a container with our programs");
-        let runs = |does| {
+        let runs_of = |name, does| {
             let most = std::time::Duration::from_secs(60);
-            let ran = linux.run_but(&Case::plain("kill"), does, most);
+            let ran = linux.run_but(&Case::plain(name), does, most);
             ran.expect("it ends")
         };
+        // `users` waits for its child without signalling it, so the child cannot die before `/kills_one` reaches it (#5205).
+        let runs = |does| runs_of("users", does);
         let clone = match arch {
             TargetArch::X86_64 => 56,
             TargetArch::Aarch64 => 220,
@@ -1302,9 +1304,11 @@ fn who_listens_can_take_something_away() {
         let (plain, whole) = runs(Does::Kills { time: 0 });
         assert_eq!((plain.status, whole.hit), (Exited(0), None));
         assert!(whole.of_others > 0, "{whole:?}");
-        let often = whole.calls[&clone];
+        let (_, forks) = runs_of("kill", Does::Kills { time: 0 });
+        let often = forks.calls[&clone];
+        assert!(often > 1, "the last time isn't the first");
         for time in [1, often] {
-            let (run, heard) = runs(Does::NoMemory { call: clone, time });
+            let (run, heard) = runs_of("kill", Does::NoMemory { call: clone, time });
             assert_eq!(heard.hit, Some(clone), "it had no memory");
             assert_eq!(run.status, Exited(1));
             assert!(heard.calls[&clone] <= often, "{heard:?}");
