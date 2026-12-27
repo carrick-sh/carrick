@@ -42,7 +42,7 @@ pub struct Space<S: Sys> {
 /// Tells a space from all others, as long as the machine lives. A copy of a space is another one.
 ///
 /// It keeps nothing: the space may have ended. An address would do as long as it's there, and then the next space gets that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpaceNr(Nr);
 /// The lock on a [`Layout`], and the only way to one.
 ///
@@ -655,7 +655,15 @@ impl<S: Sys> Layout<S> {
             pages: Pages(index(behind / PAGE as u64)),
             bytes: must((behind % PAGE as u64).try_into().ok(), "a page is small"),
         };
-        Some((mapping.what.whose(at)?, rights))
+        let whose = match mapping.what.whose(at)? {
+            Whose::CopyOf(_)
+                if self.front.has_own_page(va) && !wrong!(ACopiedFilePageIsStillTheFiles) =>
+            {
+                Whose::Own
+            }
+            whose @ (Whose::Own | Whose::CopyOf(_) | Whose::Shared(_)) => whose,
+        };
+        Some((whose, rights))
     }
     /// A mapping like the one that has this page, from there on, and so many `pages` long. That may be more than there is.
     fn goes_on_from(&self, start: UserVa, pages: Pages) -> Mapping<S> {
@@ -1423,6 +1431,17 @@ impl<S: Sys> Front<S> {
         let frame = self.slot(va).frame();
         must(frame, "PAGE: an entry for a page that isn't there")
     }
+    /// Whether this space has a RAM page of its own here (not an untouched image page).
+    fn has_own_page(&self, va: UserVa) -> bool {
+        let Some(block) = self.blocks.get(&BlockNr::of(va)) else {
+            return false;
+        };
+        block
+            .list
+            .slots()
+            .get(place(va))
+            .is_some_and(|slot| slot.counted().is_some())
+    }
     /// A new mapping begins with zeros. So whoever puts one there has taken out all pages.
     fn has_nothing_in(&self, range: VaRange) {
         let mut turns = Turns(Some(range), SLOTS);
@@ -1651,7 +1670,8 @@ impl<S: Sys> Space<S> {
     /// Whose the byte at this address is, and what may be done there. `None` if nobody may read it: nothing is mapped, or not for that, or
     /// what is mapped ends before.
     ///
-    /// It looks at the list of mappings, and at no page. If another thread changes what is mapped, the answer may be old at once.
+    /// It looks at the list of mappings and, for a private file mapping, whether this space already has its own RAM page there. If another
+    /// thread changes what is mapped, the answer may be old at once.
     pub fn whose<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,

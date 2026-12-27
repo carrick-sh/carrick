@@ -1,100 +1,134 @@
-//! futex(2): sleep until somebody says that a number in the program's memory has changed, and say so.
+//! futex(2): whoever finds the wrong number somewhere sleeps until somebody has changed it and says so. All that has to wait in a C library
+//! is made of this, such as a lock, a condition, or the end of a thread.
 //!
-//! The number is the program's own. The kernel looks at it once, as somebody is about to sleep, and otherwise only knows who sleeps where.
+//! Who sleeps is in `table.rs`. This file finds the number, and the [`Key`] by which its sleepers are known. With `FUTEX_PRIVATE_FLAG`
+//! that's the space and the address, so nobody looks at any memory. Without, it's the place in shared memory, wherever each has mapped it.
+//! The two never meet, not even for the same number (asked: `futex threads` in the ladder).
 //!
-//! **No wake is lost.** Whoever wakes has changed the number first, and then takes the lock that the sleepers are under. A sleeper looks at
-//! the number under that lock, in the hold in which it begins to sleep. If it still saw the old number, whoever wakes finds it there. The CPU
-//! may know an old page for the number, because a fork has copied that. But a page is replaced only once every CPU has forgotten the old
-//! one, and this one answers for that also under the lock. So a look at the old page came before the change too.
-//!
-//! Not written yet, and answered as an unknown call: a time, sets of bits, moving sleepers, and mutexes with priorities.
+//! **Nobody has written the operations for a lock that knows its owner** (`FUTEX_LOCK_PI` and its family). They answer ENOSYS, and are counted.
+//! The C library then says that there is no such lock.
 use crate::{
-    Arg,
-    args::{FutexPlace, not_copied},
-    arguments,
+    Arg, arguments,
     linux::{Early, LinuxThread},
-    signal::{self, Cut, NotYet},
+    signal::{self, Cut, NotYet, waits},
 };
-use carrick_arch::{Access, Arch, UserOp, UserVa};
-use carrick_kernel::Cx;
+use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
+use carrick_kernel::{ContainerNr, Cx, Kinds, Moment};
 use carrick_linux_abi::{
-    Errno, FutexBits, FutexCount, FutexNumber, FutexOf, FutexOperation, Woken, Word,
+    Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
+    FutexOperation, TimeSpec,
 };
-use carrick_mem::{AccessError, ObjectPlace, SpaceNr, Sys, TouchError, Whose};
-use carrick_sync::{At, Ended, Gate, Level, ObjectL, State};
-use carrick_wire::wrong;
-use core::mem;
+use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
+use carrick_sync::{At, Current, Ended, Level, MaySleep, Top, Until};
+use carrick_wire::{Ticks, WallTime, must, wrong};
+use table::{Awake, Moves, Rack, Table, WakeTwo, Want};
 
-/// Which number it is. Two sleepers with the same key sleep at the same number.
-///
-/// Whoever has a space's number here keeps that space: it sleeps in it. A shared place needs nobody to keep it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+mod table;
+#[cfg(test)]
+mod tests;
+
+/// In the model (`carrick-kernel/src/model/futexes.rs`) this becomes 1 so every multi-sleeper wake or move runs in portions.
+macro_rules! fewer_in_the_model {
+    ($n:expr) => {
+        $n
+    };
+}
+use fewer_in_the_model;
+
+/// Two who sleep with the same one sleep at the same number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
-    /// With `FUTEX_PRIVATE_FLAG`. Nobody looks what is mapped there.
-    Private(SpaceNr, UserVa),
-    /// Without it, though nobody else has that memory.
-    Own(SpaceNr, UserVa),
+    /// `FUTEX_PRIVATE_FLAG`: threads of this process, wherever the number is.
+    Private {
+        space: SpaceNr,
+        at: UserVa,
+    },
+    /// Without the flag, but nobody else has that memory.
+    Own {
+        space: SpaceNr,
+        at: UserVa,
+    },
+    /// A key of a file's page or the kernel's page also has its container.
+    InContainer {
+        container: ContainerNr,
+        place: ObjectPlace,
+    },
     Shared(ObjectPlace),
 }
 impl Key {
-    /// Without `FUTEX_PRIVATE_FLAG`, for whoever knows whose that place is.
-    pub(crate) fn of_all(space: SpaceNr, at: UserVa, whose: Whose) -> Key {
-        match whose {
-            Whose::Own | Whose::CopyOf(_) => Key::Own(space, at),
-            Whose::Shared(place) => Key::Shared(place),
+    /// `None` is EFAULT: nobody can have a number there. Linux looks for the memory to find out who else has it.
+    pub(crate) fn new<S: Sys, H: MaySleep>(
+        container: ContainerNr,
+        space: &Space<S>,
+        cpu: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        at: UserVa,
+        among: FutexAmong,
+    ) -> Option<Key> {
+        let nr = space.number();
+        if among == FutexAmong::OneProcess {
+            return Some(Key::Private { space: nr, at });
         }
-    }
-}
-/// Nobody finds a wake here later: it's there only as long as somebody wakes, in one hold.
-struct Sleepers(Option<Wake>);
-struct Wake {
-    key: Key,
-    /// So many more may go.
-    ///
-    /// Bare: a count of threads.
-    left: u32,
-    /// So many have been woken.
-    woken: Woken,
-}
-impl State for Sleepers {
-    type Want = Key;
-    type Got = ();
-    const NAME: &'static str = "a number in a program's memory";
-    fn ready(&self, want: &Key) -> bool {
-        let Some(wake) = &self.0 else { return false };
-        let is_there = wake.key == *want || wrong!(AWakeFindsAnybody);
-        is_there && (wake.left > 0 || wrong!(WakesOneTooMany) && wake.woken.0 < 2)
-    }
-    fn take(&mut self, _: &Key) {
-        if let Some(wake) = &mut self.0 {
-            wake.left = wake.left.saturating_sub(1);
-            wake.woken = Woken(wake.woken.0.saturating_add(1))
-        }
-    }
-}
-/// All who sleep at a number, in every container.
-///
-/// So far that is one gate for the machine, and whoever wakes looks at everybody who sleeps there. That is right, and slow with many.
-pub(crate) struct Futexes<S: Sys> {
-    all: Gate<Sleepers, ObjectL, S>,
-}
-impl<S: Sys> Futexes<S> {
-    pub(crate) fn new() -> Self {
-        let all = Gate::new(Sleepers(None));
-        Futexes { all }
-    }
-    /// Wakes those who sleep there, the first ones first. It can be called under the family's lock, and by a thread on its way out.
-    pub(crate) fn wake<H: Level>(&self, at: &mut At<'_, H>, key: Key, most: FutexCount) -> Woken {
-        let wake = Wake {
-            key,
-            left: most.get(),
-            woken: Woken(0),
+        let own = Key::Own { space: nr, at };
+        let Some((whose, rights)) = space.whose(cpu, me, at) else {
+            return wrong!(NobodyLooksForTheNumber).then_some(own);
         };
-        self.all.pulse(
-            at,
-            |now| now.0 = Some(wake),
-            |now| now.0.take().map_or(Woken(0), |wake| wake.woken),
-        )
+        Key::from_whose(container, nr, at, whose, rights)
+    }
+    /// Without `FUTEX_PRIVATE_FLAG`, for whoever already asked [`Space::whose`].
+    pub(crate) fn from_whose(
+        container: ContainerNr,
+        space: SpaceNr,
+        at: UserVa,
+        whose: Whose,
+        rights: Rights,
+    ) -> Option<Key> {
+        let own = Key::Own { space, at };
+        let shared = |place: ObjectPlace| {
+            if !place.is_shared_memory() && !wrong!(AFileKeyHasNoContainer) {
+                Key::InContainer { container, place }
+            } else {
+                Key::Shared(place)
+            }
+        };
+        Some(match whose {
+            Whose::Shared(_) if wrong!(SharedMemoryIsOnesOwn) => own,
+            Whose::Shared(place) => shared(place),
+            Whose::Own | Whose::CopyOf(_) if rights.write => own,
+            // Until somebody may write there, it's the file's own page.
+            Whose::CopyOf(place) => shared(place),
+            Whose::Own if wrong!(WhoCantWriteCanSleep) => own,
+            Whose::Own => return None,
+        })
+    }
+}
+
+/// On a stack frame of its own, which is gone again before the next one.
+#[inline(never)]
+fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, NoMemory> {
+    S::memory().keep(at, table::empty_rack())
+}
+/// All who sleep at a number, in every container of the machine.
+pub(crate) struct Futexes<S: Sys>(Table<Key, S>);
+impl<S: Sys> Futexes<S> {
+    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let table = Table::new([0; 2], || rack(at))?;
+        Ok(Futexes(table.with_secret(kinds.random(at))))
+    }
+    /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
+    ///
+    /// Bare: a count of sleepers.
+    pub(crate) fn wake<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        key: Key,
+        bits: FutexBits,
+        most: u32,
+    ) -> FutexFound {
+        if most == 0 {
+            return FutexFound(0);
+        }
+        FutexFound(self.0.wake_one(at, Want { key, bits }))
     }
 }
 
@@ -102,156 +136,276 @@ arguments! {
     pub(crate) struct FutexArgs {
         number: Arg,
         operation: FutexOperation,
-        /// What the number is, or how many to wake.
+        /// The number that a sleeper expects, or how many are woken.
         value: Arg,
-        /// How long to sleep. Whoever wakes passes anything.
-        time: Word,
-        /// A second number for operations that move sleepers. Unused here.
-        _second: Word,
-        /// Which bits a wake has to match (`FUTEX_WAIT_BITSET`).
-        bits: FutexBits,
+        /// A time, or for some operations a second count.
+        time_or_count: Arg,
+        /// A second number.
+        second: Arg,
+        /// Bits, a number, or a change.
+        last: Arg,
     }
 }
-/// Mistakes in this order: an operation that nobody has written (ENOSYS), a number that isn't at a multiple of 4 (EINVAL), and one that
-/// isn't in the user half (EFAULT).
+/// What they say. What most of them mean depends on the operation.
+struct Asked {
+    operation: FutexOperation,
+    number: Arg,
+    value: Arg,
+    time_or_count: Arg,
+    second: Arg,
+    last: Arg,
+}
+/// Mistakes come in this order (asked: `futex` and `futex_wake` in the ladder). A bad time (EFAULT, EINVAL). An operation that Linux doesn't
+/// have (ENOSYS). Bad counts and bits (EINVAL). Then for each number that it isn't at a multiple of 4 (EINVAL) or can't be there (EFAULT).
 pub(crate) fn futex<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: FutexArgs,
-) -> Result<Woken, Early> {
-    match args.operation.read() {
-        FutexOperation::Wait(of) => {
-            if args.time.read() != Word::ZERO {
-                return Err(Early::Unwritten);
-            }
-            let number = args.number.read().futex_number()?;
-            sleep(cx, me, number, of, args.value.read().any())
+) -> Result<FutexFound, Early> {
+    let args = Asked {
+        operation: args.operation.read(),
+        number: args.number.read(),
+        value: args.value.read(),
+        time_or_count: args.time_or_count.read(),
+        second: args.second.read(),
+        last: args.last.read(),
+    };
+    let operation = args.operation;
+    match operation.what {
+        FutexCommand::Wait | FutexCommand::WaitBits => sleeps(cx, me, args),
+        FutexCommand::OfAnOwner => Err(Early::Unwritten),
+        _ if !operation.is_there() => Err(Errno::ENOSYS.into()),
+        FutexCommand::Nothing => Err(Errno::ENOSYS.into()),
+        FutexCommand::Wake | FutexCommand::WakeBits => {
+            let bits = bits(operation, args.last)?;
+            let (_, key) = find(cx, args.number, operation.among)?;
+            let most = args.value.any::<FutexCount>().at_least_one();
+            let woken = me
+                .futexes()
+                .0
+                .wake(&mut cx.at, &cx.me, Want { key, bits }, most);
+            Ok(FutexFound(woken))
         }
-        FutexOperation::WaitBitset(of) => {
-            if args.time.read() != Word::ZERO
-                || args.bits.read() != FutexBits::ALL
-                || wrong!(WaitBitsetIsUnwritten)
-            {
-                return Err(Early::Unwritten);
-            }
-            let number = args.number.read().futex_number()?;
-            sleep(cx, me, number, of, args.value.read().any())
-        }
-        FutexOperation::Wake(of) => {
-            let number = args.number.read().futex_number()?;
-            wake(cx, me, number, of, args.value.read().any())
-        }
-        FutexOperation::Another => Err(Early::Unwritten),
+        FutexCommand::Requeue | FutexCommand::CompareRequeue => moves(cx, me, args),
+        FutexCommand::WakeOp => wakes_at_two(cx, me, args),
     }
 }
-/// If others may have the number too, it has to be there, or it's EFAULT. Linux looks for it to find out who they are. Of one that only this
-/// process means, the address says enough, so nobody looks.
-fn wake<S: Sys>(
+fn sleeps<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    number: FutexPlace,
-    of: FutexOf,
-    most: FutexCount,
-) -> Result<Woken, Early> {
-    if matches!(of, FutexOf::ThisProcess) && wrong!(ItsOwnNumberIsRead) {
-        let FutexNumber(_) = number.place().get(cx)?;
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let operation = args.operation;
+    let time = deadline(cx, operation, args.time_or_count)?;
+    if !operation.is_there() {
+        return Err(Errno::ENOSYS.into());
     }
-    let key = key(cx, number, of)?;
-    Ok(me.process.linux.futexes.wake(&mut cx.at, key, most))
+    let bits = bits(operation, args.last)?;
+    let whom = (args.number.futex_number()?, operation.among, bits);
+    wait(cx, me, whom, time, args.value.any())?;
+    Ok(FutexFound(0))
 }
-fn key<S: Sys>(cx: &mut Cx<'_, S>, number: FutexPlace, of: FutexOf) -> Result<Key, Errno> {
-    let (space, at) = (cx.space.number(), number.address());
-    match of {
-        FutexOf::ThisProcess if !wrong!(PrivateFindsAll) => Ok(Key::Private(space, at)),
-        FutexOf::All if wrong!(NobodyLooksForTheNumber) => Ok(Key::Private(space, at)),
-        FutexOf::ThisProcess | FutexOf::All => {
-            let (whose, _) = cx
-                .space
-                .whose(&mut cx.at, &cx.me, at)
-                .ok_or(Errno::EFAULT)?;
-            Ok(Key::of_all(space, at, whose))
+/// `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`: some wake, and some sleep on at another number.
+fn moves<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let count = |arg: Arg| arg.any::<FutexCount>().exactly();
+    let wakes = count(args.value).ok_or(Errno::EINVAL)?;
+    let moves = count(args.time_or_count).ok_or(Errno::EINVAL)?;
+    let (at, from) = find(cx, args.number, args.operation.among)?;
+    let (_, to) = find(cx, args.second, args.operation.among)?;
+    let how = Moves {
+        from,
+        to,
+        wakes,
+        moves,
+    };
+    let compares = args.operation.what == FutexCommand::CompareRequeue;
+    requeue(cx, me, &how, compares.then(|| (at, args.last.any())))
+}
+/// Why `FUTEX_WAKE_OP` stopped before waking anybody.
+enum WakeOpStop {
+    /// Another CPU changed the number between the load and the compare-and-swap.
+    Changed,
+    /// The CPU refused the load or compare-and-swap; repair the page outside the gate locks and try again.
+    Refused,
+    /// The comparison part of the operation is unknown (ENOSYS), after the number was changed.
+    UnknownCompare,
+}
+/// `FUTEX_WAKE_OP`: changes the second number, wakes at the first, and at the second too if its old value was right, all in one hold of both
+/// gates.
+fn wakes_at_two<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Asked,
+) -> Result<FutexFound, Early> {
+    let count = |arg: Arg| arg.any::<FutexCount>().at_least_one();
+    let (_, first) = find(cx, args.number, args.operation.among)?;
+    let (at, second) = find(cx, args.second, args.operation.among)?;
+    let change: FutexChange = args.last.read(Errno::ENOSYS)?;
+    let how = WakeTwo {
+        first,
+        second,
+        wakes_first: count(args.value),
+        wakes_second: count(args.time_or_count),
+    };
+    loop {
+        let step = || {
+            let old = in_one_step(change, |op| S::A::user_u32(at, op))
+                .map_err(|_| WakeOpStop::Refused)?
+                .ok_or(WakeOpStop::Changed)?;
+            change.wakes_too(old).ok_or(WakeOpStop::UnknownCompare)
+        };
+        match me.futexes().0.wake_op(&mut cx.at, &cx.me, &how, step) {
+            Ok(woken) => return Ok(FutexFound(woken)),
+            Err(WakeOpStop::Changed) => cx.me.word().alive()?,
+            Err(WakeOpStop::Refused) => repair(cx, at, Access::Write)?,
+            Err(WakeOpStop::UnknownCompare) => return Err(Errno::ENOSYS.into()),
         }
     }
 }
-/// Why nobody falls asleep.
-enum Awake {
-    /// The number is another one: EAGAIN.
-    IsAnother,
-    /// This CPU can't read it, and nobody has looked why.
-    NotReadable,
+/// `None` if it may take for ever. `Some(None)` if a time was given that is further than the counter can count.
+fn deadline<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    operation: FutexOperation,
+    at: Arg,
+) -> Result<Option<Option<Ticks>>, Early> {
+    let Some(at) = at.place_or_null::<TimeSpec>() else {
+        return Ok(None);
+    };
+    let time = at.get(cx)?.duration().ok_or(Errno::EINVAL)?;
+    let is_a_moment = operation.what == FutexCommand::WaitBits;
+    let moment = match (is_a_moment, operation.by_the_wall) {
+        (true, true) => cx
+            .kernel()
+            .moment_on_the_wall(WallTime(0).saturating_add(time)),
+        (true, false) => Moment::since_zero(time),
+        (false, _) => cx.kernel().moment_after(time),
+    };
+    Ok(Some(cx.kernel().deadline(moment)))
 }
-/// Sleeps until somebody wakes it, if the number is still `expected`. The answer is 0 then, also if the number hasn't changed: whoever sleeps
-/// looks again.
+fn bits(operation: FutexOperation, last: Arg) -> Result<FutexBits, Errno> {
+    let names_some = [FutexCommand::WaitBits, FutexCommand::WakeBits].contains(&operation.what);
+    if names_some {
+        return last.read(Errno::EINVAL);
+    }
+    Ok(FutexBits::ANY)
+}
+fn find<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    number: Arg,
+    among: FutexAmong,
+) -> Result<(UserVa, Key), Early> {
+    let at = number.futex_number()?;
+    let container = cx.process().container().number();
+    let key = Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among);
+    Ok((at, key.ok_or(Errno::EFAULT)?))
+}
+/// Sleeps until somebody wakes it (0), another number is there (EAGAIN), the time is over (ETIMEDOUT), or a handler has run (EINTR).
 ///
-/// A call that a signal has woken [looks once more](signal::waits). This one only looks whether somebody has woken it, and not at the number.
-/// Linux doesn't look at that a second time either, unless the call is made again.
-fn sleep<S: Sys>(
+/// With `SA_RESTART` it sleeps on behind the handler, but only if it has no time: signal(7).
+fn wait<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    number: FutexPlace,
-    of: FutexOf,
+    (at, among, bits): (UserVa, FutexAmong, FutexBits),
+    time: Option<Option<Ticks>>,
     expected: FutexNumber,
-) -> Result<Woken, Early> {
-    let key = key(cx, number, of)?;
+) -> Result<(), Early> {
+    let cut = if time.is_some() && !wrong!(ATimeBeginsAnew) {
+        Cut::Interrupted
+    } else {
+        Cut::Restarts
+    };
+    let until = Until {
+        deadline: time.flatten(),
+        ..signal::until_a_signal()
+    };
     let mut was_woken = false;
-    signal::waits(cx, me, Cut::Restarts, |cx| {
-        let is_again = mem::take(&mut was_woken) && !wrong!(ASignalReadsTheNumberAgain);
-        let expected = (!is_again).then_some(expected);
+    waits(cx, me, cut, |cx| {
+        let is_again = core::mem::take(&mut was_woken) && !wrong!(ASignalReadsTheNumberAgain);
         loop {
-            // Each round but the first comes after a repair that has worked. Only another thread can undo that.
-            match falls_asleep(cx, me, number, key, expected) {
-                Ok(Ok(())) => return Ok(Woken(0)),
+            let container = cx.process().container().number();
+            let key = Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among);
+            let key = key.ok_or(Errno::EFAULT)?;
+            let look = || {
+                if is_again {
+                    Ok(expected)
+                } else {
+                    S::A::user_u32(at, UserOp::Load).map(FutexNumber)
+                }
+            };
+            let whom = Want { key, bits };
+            match me
+                .futexes()
+                .0
+                .sleep(&mut cx.at, &cx.me, whom, until, expected, look)
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
                 Ok(Err(why)) => {
                     was_woken = !is_again && matches!(why, Ended::Attention(_));
-                    return Err(why.into());
+                    return Err(NotYet::Ended(why));
                 }
-                Err(Awake::IsAnother) if wrong!(AnotherNumberIsAWake) => return Ok(Woken(0)),
-                Err(Awake::IsAnother) => return Err(NotYet::Early(Errno::EAGAIN.into())),
-                Err(Awake::NotReadable) if wrong!(AnUnreadNumberIsNowhere) => {
-                    return Err(NotYet::Early(Errno::EFAULT.into()));
-                }
-                Err(Awake::NotReadable) => {
-                    let (space, at) = (&cx.space, &mut cx.at);
-                    let there = space.resolve(at, &cx.me, number.address(), Access::Read);
-                    there.map_err(|why| not_there(cx, why))?
-                }
+                Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
+                Err(Awake::Refused) => repair(cx, at, Access::Read)?,
             }
         }
     })
 }
-/// `None` if it doesn't matter what the number is. Then a signal has come, and with one nobody sleeps.
-fn falls_asleep<S: Sys>(
+/// `expected`: where a number has to be, and which one.
+fn requeue<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    number: FutexPlace,
-    key: Key,
-    expected: Option<FutexNumber>,
-) -> Result<Result<(), Ended>, Awake> {
-    let looks = || {
-        let Some(expected) = expected else {
-            return Ok(());
+    how: &Moves<Key>,
+    expected: Option<(UserVa, FutexNumber)>,
+) -> Result<FutexFound, Early> {
+    loop {
+        let look = || match expected {
+            None => Ok(()),
+            Some((at, expected)) => match S::A::user_u32(at, UserOp::Load)? {
+                now if FutexNumber(now) == expected => Ok(()),
+                _ => Err(Awake::AnotherNumber),
+            },
         };
-        match S::A::user_u32(number.address(), UserOp::Load) {
-            Ok(now) if FutexNumber(now) == expected => Ok(()),
-            Ok(_) => Err(Awake::IsAnother),
-            Err(_) => Err(Awake::NotReadable),
+        match me.futexes().0.requeue(&mut cx.at, &cx.me, how, look) {
+            Ok(found) => return Ok(FutexFound(found)),
+            Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
+            Err(Awake::Refused) => {
+                let (at, _) = must(expected, "only whoever looks is refused");
+                repair(cx, at, Access::Read)?
+            }
         }
-    };
-    let until = signal::until_a_signal();
-    let all = &me.process.linux.futexes.all;
-    if wrong!(LooksBeforeTheLock) {
-        looks()?;
-        // Just then others come, if there is only one CPU.
-        cx.give_way();
-        return Ok(all.wait(&mut cx.at, &cx.me, key, until));
     }
-    all.wait_unless(&mut cx.at, &cx.me, key, until, |_, _| looks())
 }
-fn not_there<S: Sys>(cx: &mut Cx<'_, S>, why: TouchError) -> NotYet {
-    let why = match why {
-        TouchError::Killed(why) => AccessError::Killed(why),
-        TouchError::NoMemory => AccessError::NoMemory,
-        TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
-    };
-    NotYet::Early(not_copied(cx, why).into())
+/// `None` if somebody else has changed the number between the look and the change. Then it's as if this had never been tried.
+///
+/// Bare: what `cpu` answers is what the CPU read there.
+fn in_one_step(
+    change: FutexChange,
+    mut cpu: impl FnMut(UserOp) -> Result<u32, Refused>,
+) -> Result<Option<FutexNumber>, Refused> {
+    let old = cpu(UserOp::Load)?;
+    let FutexNumber(new) = change.of(FutexNumber(old));
+    let there = cpu(UserOp::CompareAndSwap { old, new })?;
+    Ok((there == old || wrong!(ALostChangeCounts)).then_some(FutexNumber(old)))
+}
+/// The CPU has refused the number. This makes it possible, or says why it can't be. Then somebody has to look once more, because another
+/// thread may take the page away again.
+fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), Early> {
+    if wrong!(ARefusedLookIsAFault) {
+        return Err(Errno::EFAULT.into());
+    }
+    let done = cx.space.resolve(&mut cx.at, &cx.me, at, access);
+    done.map_err(|why| {
+        let why = match why {
+            TouchError::Killed(why) => AccessError::Killed(why),
+            TouchError::NoMemory => AccessError::NoMemory,
+            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+        };
+        crate::args::not_copied(cx, why)
+    })?;
+    // Nobody else takes it away for ever, but a kill has to end it.
+    Ok(cx.me.word().alive()?)
 }
