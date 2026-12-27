@@ -40,6 +40,8 @@ mod rights;
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
+#[path = "fake_linux/tgkills.rs"]
+mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]

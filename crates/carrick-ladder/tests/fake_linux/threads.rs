@@ -9,7 +9,7 @@ const GETTID: u64 = 186;
 const TKILL: u64 = 200;
 const FUTEX: u64 = 202;
 const SET_TID_ADDRESS: u64 = 218;
-const TGKILL: u64 = 234;
+pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
 const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
