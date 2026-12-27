@@ -229,6 +229,7 @@ mod rows {
         a_new_page_takes_few_holds: 2;
         new_pages_stay_in_their_place: 5;
         new_code_comes_page_by_page: 5;
+        the_most_pages_are_known: 5;
         new_pages_go_back_one_by_one: 5;
         a_block_goes_in_one: 1;
         a_child_has_new_pages_of_its_own: 20;
