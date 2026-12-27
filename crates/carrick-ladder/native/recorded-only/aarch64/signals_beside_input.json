@@ -1,0 +1,40 @@
+{
+  "program": "signals_beside_input",
+  "arch": "aarch64",
+  "program_sha256": "db3c99ec03f4a14a54fca7ad82bc118b10606d945c68742802f9644ce22a5641",
+  "input": "Letters",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "6a3f817d8ba7c87438bde47a8915f997744db95e5e208c8daee6315a615c7ca9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 476,
+  "stdout_sha256": "32f7e03536aea97555d832c8573302aad8ff6f73ec22541bbb9d96b0d3d400b6",
+  "stdout": "for the thread\n  what it answers -4\nfor the process\n  what it answers -4\nmore 1\n  the next letter 97\nfor the thread, with SA_RESTART\n  the read has ended 0\nmore 1\n  what it answers 98\nfor the process, with SA_RESTART\n  the read has ended 0\nmore 1\n  what it answers 99\nignored\n  the read has ended 0\nmore 1\n  what it answers 100\nheld back by the thread\n  the read has ended 0\nmore 1\n  what it answers 101\na handler has run in another thread 0\nthe end\n  nobody gives any more 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "105e1e7606c36930b9610d2a5c5e5597676f3b5fcf4fb9692ab855a9c0a9c49b",
+    "noticed": [
+      24,
+      63,
+      64,
+      98,
+      124,
+      129,
+      131,
+      134,
+      135,
+      172,
+      178,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}
