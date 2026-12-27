@@ -44,7 +44,12 @@ const LIMIT: HangLimit = HangLimit::secs(120);
 const HANGS: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
-    carrick_bare::alone(LIMIT, test)
+    alone_for(LIMIT, test)
+}
+fn alone_for(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
 }
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
@@ -1500,10 +1505,10 @@ mod threads_leave_nothing {
 
     /// What a pull request takes, and what each night does.
     fn two_thousand(how: &'static str) {
-        carrick_bare::alone(LIMIT, move || after(how, 1_000, 2_000))
+        alone_for(LIMIT, move || after(how, 1_000, 2_000))
     }
     fn ten_thousand(how: &'static str) {
-        carrick_bare::alone(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
+        alone_for(LIMIT_AT_NIGHT, move || after(how, 5_000, 10_000))
     }
 
     #[test]
@@ -1713,7 +1718,7 @@ fn reads_much(machine: &Machine, how: &'static str) -> (Running, PipeWriter) {
 ///
 /// Such a machine has room for two crowds and little more. So what stayed of each until the process ends would fill it, too.
 fn nothing_is_left_of_a_crowd(limit: HangLimit, cpus: &'static [u32], half: u32, all: u32) {
-    carrick_bare::alone(limit, move || {
+    alone_for(limit, move || {
         for &cpus in cpus {
             let machine = machine(cpus, 24 << 20);
             let mut before = in_use(&machine);
