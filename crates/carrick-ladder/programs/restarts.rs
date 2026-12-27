@@ -110,12 +110,17 @@ extern "C" fn works(which: u64) {
         goes_on: adds_nothing as *const () as u64,
     };
     must(rseq(area.at(), LEN, 0, SIGNATURE));
-    let (mut added, mut back) = (0, 0);
+    let (mut added, mut back) = (0, 0u32);
+    let end = time_by(MONOTONIC) + 60_000_000_000;
     // Nobody stops before all are done, or the last one would have a CPU for itself.
     while DONE.load(Ordering::Relaxed) < THREADS as u32 {
         // SAFETY: the record is this thread's, there is a number for each CPU, and the sequence uses only registers that a call may use.
         if unsafe { adds(area, NUMBERS.as_ptr(), &sequence, LONG) } == 0 {
             added += 1;
+            // It asks for the time only now and then: whoever loses its CPU in a call isn't sent back.
+            if added % 1024 == 0 && time_by(MONOTONIC) > end {
+                stop(b"  after a minute a thread has been sent back only so often ", back.into())
+            }
             continue;
         }
         back += 1;

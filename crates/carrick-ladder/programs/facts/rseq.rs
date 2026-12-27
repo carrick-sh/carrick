@@ -48,11 +48,8 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::AProgramNeedsIt,
-                why: "carrick has no child in the memory of a parent that doesn't wait for it",
-            },
+            // 4.10 brings a child in the memory of a parent that doesn't wait for it.
+            due: Due::With(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-vm",
@@ -80,7 +77,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(4),
                 until: Until::AProgramNeedsIt,
-                why: "carrick writes the numbers only after a move, and a broken sequence ends the program at once",
+                why: "carrick writes the numbers only after a move, a broken sequence ends the program at once, and nobody has written `userfaultfd`",
             },
             cpus: Cpus::Two("somebody writes the number of another one"),
             unheard: Some(NotYetHeard {
@@ -97,7 +94,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::With(Slice(4)),
             ..Facts::of(Case {
                 name: "rseq-signal",
                 args: &["signal"],
