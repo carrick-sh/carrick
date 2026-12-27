@@ -39,7 +39,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, exiting: &mut Exiting<'
         && let Some(key) =
             Key::from_whose(exiting.container(), exiting.space(), place, whose, rights)
     {
-        let _nobody_asks = me.futexes().wake(&mut exiting.at(), key, FutexBits::ANY, 1);
+        let _nobody_asks = me.futexes().wake(&mut exiting.at(), key, FutexBits::ANY);
     }
 }
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it
