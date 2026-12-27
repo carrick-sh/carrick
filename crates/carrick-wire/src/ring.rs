@@ -22,6 +22,8 @@ use core::{
 pub trait Shared<N = u32> {
     fn load(&self, order: Ordering) -> N;
     fn store(&self, value: N, order: Ordering);
+    fn fetch_add(&self, value: N, order: Ordering) -> N;
+    fn fetch_sub(&self, value: N, order: Ordering) -> N;
     /// A full fence. What comes before it is seen before what comes after it.
     fn fence();
 }
@@ -36,6 +38,16 @@ macro_rules! shared { ($($atomic:ident is $number:ident;)*) => { $(
         fn store(&self, value: $number, order: Ordering) {
             let relaxed = wrong!(RealStoresAreRelaxed);
             $atomic::store(self, value, if relaxed { Relaxed } else { order });
+        }
+        #[inline]
+        fn fetch_add(&self, value: $number, order: Ordering) -> $number {
+            let relaxed = wrong!(RealStoresAreRelaxed);
+            $atomic::fetch_add(self, value, if relaxed { Relaxed } else { order })
+        }
+        #[inline]
+        fn fetch_sub(&self, value: $number, order: Ordering) -> $number {
+            let relaxed = wrong!(RealStoresAreRelaxed);
+            $atomic::fetch_sub(self, value, if relaxed { Relaxed } else { order })
         }
         #[inline]
         fn fence() {

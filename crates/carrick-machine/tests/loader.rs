@@ -2,7 +2,7 @@
 use carrick_elf::*;
 use carrick_machine::{
     BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LOOKS, LoadError, Loaded, Start, Ticks,
-    WallTime, most_ram, wall_at_zero, wall_clock,
+    WallTime, most_ram, wall_at_zero, wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
@@ -280,6 +280,33 @@ fn the_closest_look_counts() {
     let mut far = [FAR.wrapping_neg(); LOOKS];
     far[2] = 10;
     assert_eq!(looks_like(far), 0, "another look was closer");
+}
+/// Once a second, a look where every sample was delayed past `max_span` is skipped instead of
+/// feeding a bogus jump to the wall clock.
+///
+/// No mistake: unit test of `wall_at_zero_if_prompt` span filtering.
+#[test]
+fn a_slow_look_is_skipped() {
+    let hz = NonZeroU64::new(1_000_000_000).unwrap();
+    let max_span = Duration::from_millis(200);
+    let step = Cell::new(0u64);
+    let slow = wall_at_zero_if_prompt(
+        hz,
+        max_span,
+        || {
+            let n = step.replace(step.get() + 1);
+            Some(Ticks(n * 300_000_000))
+        },
+        || SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+    );
+    assert_eq!(slow, None, "every look took 300 ms (> 200 ms)");
+    let fast = wall_at_zero_if_prompt(
+        hz,
+        max_span,
+        || Some(Ticks(1_000_000)),
+        || SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+    );
+    assert!(fast.is_some(), "a prompt look succeeds");
 }
 
 /// A soft CPU has to hear of each byte, and once it is there. Otherwise it could go on with what was there before.

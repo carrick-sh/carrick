@@ -5,7 +5,12 @@
 //!
 //! What a flag does is asked in `clone`. Here are the structure, the mistakes that only this call knows, and what only it can do.
 //!
-//! A user who has no rights gets EPERM for a namespace, a cgroup or a number of one's own choice, so nobody asks for them. In a
+//! - `clone3` asks for processes and threads.
+//! - `clone3 order` asks which of two mistakes the call finds first, and where some limits are.
+//! - `clone3 signals` asks what CLONE_CLEAR_SIGHAND makes of a signal that is held back, or that already waits.
+//! - `clone3 pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
+//!
+//! A user who has no rights gets EPERM for a new namespace, a cgroup or a number of one's own choice. So only the refusals are asked. In a
 //! container of Docker everybody gets ENOSYS for the whole call, because Docker's list of allowed calls says so.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -226,47 +231,49 @@ fn mistakes() {
     title(b"a wait for any child: none is left");
     say(b"  ", call(WAIT4, [u64::MAX, 0, WALL]));
 }
-/// `clone` has only one place for two of these.
+/// The child's number, for its parent and for itself.
 fn places() {
-    title(b"all three numbers at once");
-    let mut numbers = [7u32; 3];
-    let [parent_tid, child_tid, pidfd] = numbers.each_mut().map(|one| &raw mut *one as u64);
-    let next = must(call(DUP, [1]));
-    must(call(CLOSE, [next]));
+    title(b"both numbers at once");
+    // No child has this one.
+    let mut numbers = [NOBODY as u32; 2];
+    let [parent_tid, child_tid] = numbers.each_mut().map(|one| &raw mut *one as u64);
     let args = CloneArgs {
-        flags: CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_PIDFD,
+        flags: CLONE_PARENT_SETTID | CLONE_CHILD_SETTID,
         parent_tid,
         child_tid,
-        pidfd,
         ..FORK
-    };
-    let look = || {
-        // SAFETY: that is the array above.
-        [parent_tid, child_tid, pidfd]
-            .map(|at| u64::from(unsafe { (at as *const u32).read_volatile() }))
     };
     let child = call(CLONE3, [at(&args), LEN]);
     if child == 0 {
-        let [parent, own, pidfd] = look();
         let me = must(call(GETPID, []));
         say(
             b"  the child sees its number for its parent ",
-            (parent == me).into(),
+            (number_at(parent_tid) == me).into(),
         );
-        say(b"    its own ", (own == me).into());
-        say(b"    the descriptor ", (pidfd == next).into());
+        say(b"    its own ", (number_at(child_tid) == me).into());
         exit(0)
     }
     ended(must(child), 0);
-    let [parent, own, descriptor] = look();
     say(
         b"  its parent sees its own ",
-        (parent == child as u64).into(),
+        (number_at(parent_tid) == child as u64).into(),
     );
-    say(b"    the child's ", (own == child as u64).into());
-    say(b"    the descriptor ", (descriptor == next).into());
-    must(call(CLOSE, [next]));
-    title(b"there is no place for them");
+    say(
+        b"    the child's ",
+        (number_at(child_tid) == child as u64).into(),
+    );
+    no_place_for(&[
+        (b"    CLONE_PARENT_SETTID ", CLONE_PARENT_SETTID),
+        (b"    CLONE_CHILD_SETTID ", CLONE_CHILD_SETTID),
+    ]);
+}
+/// The kernel has written there, or this program has.
+fn number_at(place: u64) -> u64 {
+    // SAFETY: each caller gives a number of its own.
+    u64::from(unsafe { (place as *const u32).read_volatile() })
+}
+fn no_place_for(numbers: &[(&[u8], u64)]) {
+    title(b"there is no place for it");
     for (words, place) in [(&b"  nowhere"[..], NOWHERE), (b"  in the kernel", KERNELS)] {
         title(words);
         let args = CloneArgs {
@@ -275,14 +282,348 @@ fn places() {
             pidfd: place,
             ..FORK
         };
-        for (words, flags) in [
-            (&b"    CLONE_PARENT_SETTID "[..], CLONE_PARENT_SETTID),
-            (b"    CLONE_CHILD_SETTID ", CLONE_CHILD_SETTID),
-            (b"    CLONE_PIDFD ", CLONE_PIDFD),
-        ] {
+        for &(words, flags) in numbers {
             say(words, asks(CloneArgs { flags, ..args }));
         }
     }
+}
+/// `clone` has only one place for the descriptor and the child's number.
+fn pidfd() {
+    title(b"the descriptor and the child's number for its parent");
+    // No child has this one.
+    let mut numbers = [NOBODY as u32; 2];
+    let [parent_tid, pidfd] = numbers.each_mut().map(|one| &raw mut *one as u64);
+    let next = must(call(DUP, [1]));
+    must(call(CLOSE, [next]));
+    let args = CloneArgs {
+        flags: CLONE_PARENT_SETTID | CLONE_PIDFD,
+        parent_tid,
+        pidfd,
+        ..FORK
+    };
+    let child = call(CLONE3, [at(&args), LEN]);
+    if child == 0 {
+        say(
+            b"  the child sees its number ",
+            (number_at(parent_tid) == must(call(GETPID, []))).into(),
+        );
+        say(b"    the descriptor ", (number_at(pidfd) == next).into());
+        exit(0)
+    }
+    ended(must(child), 0);
+    say(
+        b"  its parent sees its number ",
+        (number_at(parent_tid) == child as u64).into(),
+    );
+    say(b"    the descriptor ", (number_at(pidfd) == next).into());
+    must(call(CLOSE, [next]));
+    say(
+        b"  one place for both ",
+        asks(CloneArgs {
+            parent_tid: pidfd,
+            ..args
+        }),
+    );
+    say(
+        b"    and none is asked for its number ",
+        asks(CloneArgs {
+            flags: CLONE_PIDFD | CLONE_DETACHED,
+            ..args
+        }),
+    );
+    no_place_for(&[(b"    CLONE_PIDFD ", CLONE_PIDFD)]);
+}
+/// Each of these has two things wrong with it, or is just beside a limit.
+fn order() {
+    const NEWTIME: u64 = 0x80;
+    const NEWNS: u64 = 0x2_0000;
+    title(b"something behind the 88 bytes, and");
+    let mut long = Long {
+        args: FORK,
+        rest: [1; PAGE - LEN as usize + 1],
+    };
+    let place = &raw const long as u64;
+    let mut with = |words: &[u8], args: CloneArgs| {
+        long.args = args;
+        say(words, clone3(place, PAGE as u64))
+    };
+    with(b"  nothing else ", FORK);
+    with(
+        b"  an unknown flag ",
+        CloneArgs {
+            flags: 1 << 63,
+            ..FORK
+        },
+    );
+    with(
+        b"  the signal 65 ",
+        CloneArgs {
+            exit_signal: LAST_SIGNAL + 1,
+            ..FORK
+        },
+    );
+
+    title(b"CLONE_INTO_CGROUP with a descriptor that is closed, and");
+    let gone = must(call(DUP, [1]));
+    must(call(CLOSE, [gone]));
+    let stack = Memory([0; 4096]);
+    let into = CloneArgs {
+        flags: CLONE_INTO_CGROUP,
+        cgroup: gone,
+        ..FORK
+    };
+    for (words, args) in [
+        (&b"  nothing else "[..], into),
+        (
+            b"  the signal 65 ",
+            CloneArgs {
+                exit_signal: LAST_SIGNAL + 1,
+                ..into
+            },
+        ),
+        (
+            b"  CLONE_SIGHAND without CLONE_VM ",
+            CloneArgs {
+                flags: CLONE_INTO_CGROUP | CLONE_SIGHAND,
+                ..into
+            },
+        ),
+        (
+            b"  a stack without a length ",
+            CloneArgs {
+                stack: &raw const stack as u64,
+                ..into
+            },
+        ),
+        (
+            b"  a list for `set_tid` that is nowhere ",
+            CloneArgs {
+                set_tid: NOWHERE,
+                set_tid_size: 1,
+                ..into
+            },
+        ),
+    ] {
+        say(words, asks(args));
+    }
+
+    title(b"`set_tid`: a list that is nowhere");
+    let nowhere = CloneArgs {
+        set_tid: NOWHERE,
+        ..FORK
+    };
+    for (words, set_tid_size) in [
+        (&b"  1 long "[..], 1),
+        (b"  2 ", 2),
+        (b"  31 ", 31),
+        (b"  32 ", 32),
+        (b"  33 ", 33),
+        (b"  2^32 + 1 ", HIGH + 1),
+    ] {
+        say(
+            words,
+            asks(CloneArgs {
+                set_tid_size,
+                ..nowhere
+            }),
+        );
+    }
+    let nowhere = CloneArgs {
+        set_tid_size: 1,
+        ..nowhere
+    };
+    for (words, args) in [
+        (
+            &b"  1 long, and the signal 65 "[..],
+            CloneArgs {
+                exit_signal: LAST_SIGNAL + 1,
+                ..nowhere
+            },
+        ),
+        (
+            b"  1 long, and an unknown flag ",
+            CloneArgs {
+                flags: 1 << 63,
+                ..nowhere
+            },
+        ),
+        (
+            b"  1 long, and a stack without a length ",
+            CloneArgs {
+                stack: &raw const stack as u64,
+                ..nowhere
+            },
+        ),
+    ] {
+        say(words, asks(args));
+    }
+    title(b"  a list that is there");
+    for (words, number) in [
+        (&b"    0 "[..], 0u32),
+        (b"    1, which somebody has ", 1),
+        (b"    -1 ", u32::MAX),
+    ] {
+        say(
+            words,
+            asks(CloneArgs {
+                set_tid: &raw const number as u64,
+                set_tid_size: 1,
+                ..FORK
+            }),
+        );
+    }
+
+    title(b"0x80, which is a part of the signal for `clone`, and a new kind of time here");
+    for (words, flags, exit_signal) in [
+        (&b"  alone "[..], NEWTIME, 0),
+        (b"  and SIGCHLD at the end ", NEWTIME, SIGCHLD),
+        (b"  and SIGCHLD in the flags ", NEWTIME | SIGCHLD, 0),
+        (b"  and the signal 65 at the end ", NEWTIME, LAST_SIGNAL + 1),
+        (b"  and CLONE_VM ", NEWTIME | CLONE_VM, SIGCHLD),
+    ] {
+        say(
+            words,
+            asks(CloneArgs {
+                flags,
+                exit_signal,
+                ..FORK
+            }),
+        );
+    }
+    title(b"CLONE_NEWNS");
+    for (words, flags) in [
+        (&b"  alone "[..], NEWNS),
+        (b"  and CLONE_FS ", NEWNS | CLONE_FS),
+        (b"  and a thread ", NEWNS | A_THREAD),
+    ] {
+        say(
+            words,
+            asks(CloneArgs {
+                flags,
+                exit_signal: 0,
+                ..FORK
+            }),
+        );
+    }
+
+    title(b"a stack whose end isn't a multiple of 16");
+    extern "C" fn leaves(_: u64) {
+        exit(0)
+    }
+    for (words, less) in [(&b"  it is "[..], 0), (b"  8 bytes less ", 8)] {
+        let child = FORK.does_lower(less, leaves, 0);
+        if child < 0 {
+            say(words, child);
+            continue;
+        }
+        let status = end_of(child as u64);
+        say(words, 0);
+        say(b"    the child's end ", status.into());
+    }
+}
+/// What the child finds of a signal that its parent holds back.
+fn signals() {
+    /// Its own, and that of a child of its own.
+    const SA_NOCLDWAIT: u64 = 2;
+    let handler_of = |signal: u64| {
+        let mut now = Action::UNKNOWN;
+        must(call(
+            RT_SIGACTION,
+            [signal, 0, &raw mut now as u64, SET_LEN],
+        ));
+        now.handler
+    };
+    for (words, flags) in [
+        (&b"CLONE_CLEAR_SIGHAND"[..], CLONE_CLEAR_SIGHAND),
+        (b"nothing", 0),
+    ] {
+        title(words);
+        Action::heard(0).set(SIGUSR1);
+        Action::plain(IGNORE).set(SIGUSR2);
+        block_only(only(SIGUSR1) | only(SIGUSR2));
+        send(SIGUSR1);
+        send(SIGUSR2);
+        say_set(b"  its parent holds back ", blocked());
+        say_set(b"    and there wait ", waiting());
+        let args = CloneArgs { flags, ..FORK };
+        let child = call(CLONE3, [at(&args), LEN]);
+        if child == 0 {
+            say_set(b"  the child holds back ", blocked());
+            say_set(b"    and there wait ", waiting());
+            say(
+                b"    the one with a handler has its default ",
+                (handler_of(SIGUSR1) == DEFAULT).into(),
+            );
+            say(
+                b"    the other one is ignored ",
+                (handler_of(SIGUSR2) == IGNORE).into(),
+            );
+            send(SIGUSR2);
+            block_only(only(SIGUSR1));
+            title(b"  it sends itself both, and lets them come. It lives after the ignored one");
+            send(SIGUSR1);
+            block_only(NONE_AT_ALL);
+            say(
+                b"  and after the other one, of which it has heard ",
+                how_many(),
+            );
+            exit(0)
+        }
+        say(b"  its end ", end_of(must(child)).into());
+        block_only(NONE_AT_ALL);
+        say_heard(b"  its parent hears of its own ");
+    }
+    title(b"its parent doesn't want to wait for children: SA_NOCLDWAIT");
+    for (words, flags) in [
+        (
+            &b"  CLONE_CLEAR_SIGHAND. The child waits for one of its own "[..],
+            CLONE_CLEAR_SIGHAND,
+        ),
+        (b"  nothing, and it does ", 0),
+    ] {
+        Action::heard(SA_NOCLDWAIT).set(SIGCHLD);
+        let args = CloneArgs { flags, ..FORK };
+        let child = call(CLONE3, [at(&args), LEN]);
+        if child == 0 {
+            block_only(only(SIGCHLD));
+            let own = fork();
+            if own == 0 {
+                exit(0)
+            }
+            // Its end can't cut the wait short, because that is held back.
+            say(words, is(call(WAIT4, [own]), own));
+            exit(0)
+        }
+        must(child);
+        // There is nothing to wait for here, so the wait only comes back when the child has gone.
+        let answer = retried(|| call(WAIT4, [child as u64]));
+        say(b"    its parent waits for it ", answer.min(0));
+        Action::plain(DEFAULT).set(SIGCHLD);
+    }
+    title(b"CLONE_CLEAR_SIGHAND, CLONE_VM and CLONE_VFORK. A C library begins another program like this");
+    static WHAT: AtomicU64 = AtomicU64::new(9);
+    extern "C" fn looks(_: u64) {
+        let mut now = Action::UNKNOWN;
+        must(call(
+            RT_SIGACTION,
+            [SIGUSR1, 0, &raw mut now as u64, SET_LEN],
+        ));
+        WHAT.store((now.handler == DEFAULT).into(), Ordering::SeqCst);
+    }
+    let args = CloneArgs {
+        flags: CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_VFORK,
+        ..FORK
+    };
+    let child = must(args.does(looks, 0));
+    say(
+        b"  the child has the default ",
+        WHAT.load(Ordering::SeqCst) as i64,
+    );
+    ended(child, 0);
+    say(
+        b"  its parent has its handler still ",
+        (handler_of(SIGUSR1) == Action::heard(0).handler).into(),
+    );
 }
 /// A child with the memory of its parent, and a stack of its own: that begins at its lowest address.
 fn stacks() {
@@ -410,6 +751,9 @@ fn main(start: Start) {
             stacks();
             handlers();
         }
+        b"order" => without_children(order),
+        b"signals" => signals(),
+        b"pidfd" => pidfd(),
         _ => no_such_part(),
     }
 }
