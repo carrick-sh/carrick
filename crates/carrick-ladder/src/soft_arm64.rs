@@ -39,6 +39,7 @@ pub const RUN: [Part; 9] = [
             ladder("kernel_exec"),
             ladder("line"),
             ladder("load"),
+            ladder("often"),
             ladder("slice3"),
             ladder("stacks"),
         ],
