@@ -1286,6 +1286,9 @@ fn sleep<H: MaySleep, P: Platform>(
     if wrong!(LeavesThisCpusClock) {
         timer.move_to(P::clock())
     }
+    if wrong!(AKilledSleeperLeavesItsTime) && me.word().alive().is_err() {
+        return;
+    }
     leave(timer, at);
 }
 

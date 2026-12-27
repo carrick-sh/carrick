@@ -5,7 +5,8 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "fork_beside",
     &[Facts {
-        due: Due::With(Slice(4)),
+        due: Due::AlreadyIn(Slice(4)),
+        stumbles: Stumbles::AtNight("one run takes up to 8 seconds"),
         ..Facts::of(Case::plain("fork_beside"))
     }],
 );
