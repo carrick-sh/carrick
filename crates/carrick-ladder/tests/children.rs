@@ -2008,7 +2008,12 @@ fn a_vfork_costs_exactly_this() {
         for cpus in [1, 2] {
             for (what, records) in [("vfork", 0), ("clone3", 1)] {
                 let name = format!("{what} on {cpus} CPUs");
-                let rounds = Rounds::of(cpus, what, &[], rounds::OF_A_VFORK, |_| ([0, 0], 0));
+                let rounds = Rounds::of(cpus, what, &[], rounds::OF_A_VFORK, |_| Shared {
+                    // Both are in one memory, so no page has two owners.
+                    copied: [0, 0],
+                    rights_back: 0,
+                    both_write: 0,
+                });
                 rounds.each_cost(&name, &cost(records));
                 rounds.on(cpus, &name, TURNS)
             }
