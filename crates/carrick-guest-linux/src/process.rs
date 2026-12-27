@@ -486,7 +486,9 @@ where
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
-            if !wrong!(FailedForkKeepsTheNumber) {
+            let is_refused = matches!(why, Early::Refused(_));
+            let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
+            if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
             if wrong!(RefusedForkEndsItsCaller) {
@@ -567,8 +569,8 @@ fn expects<S: Sys>(
         if wrong!(TheParentsHandlersGo) {
             member.signals.loses_its_handlers(&mut cx.at)
         }
-        let too_late = wrong!(HandlersComeAlong) || wrong!(TheHandlersGoAfterwards);
-        if !too_late {
+        let stay = [wrong!(HandlersComeAlong), wrong!(TheHandlersGoAfterwards)];
+        if !stay.contains(&true) {
             child.member().signals.loses_its_handlers(&mut cx.at)
         }
     }
