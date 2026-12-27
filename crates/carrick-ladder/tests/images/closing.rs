@@ -9,8 +9,10 @@ use carrick_ladder::{
     early::{self, SLICES},
     gets_on::{GetsOn, Limits, Work},
     images::Official,
+    lines,
     native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
-    programs::{self, Case, Rounds, Runs, TargetArch, Timed},
+    packed::with_the_lines,
+    programs::{self, Case, Finds, Rounds, Runs, TargetArch, Timed},
     run::{last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
@@ -43,19 +45,26 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine(cpus: u32) -> Machine {
+    machine_with(cpus, 256 << 20)
+}
+fn machine_with(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     watched(machine.start(FOR_EVER.time()).expect("a machine"))
 }
 /// Nothing is left of its programs, and none of them has asked for anything that nobody has written.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
+    stop_with(machine, Unwritten::NONE)
+}
+#[track_caller]
+fn stop_with(machine: Machine, fine: Unwritten) -> Counts {
     let stopped = machine.shutdown_counted(Duration::ZERO);
     let counts = stopped.expect("every CPU halts");
     let count = |what: Count| counts.kernel[what as usize];
     assert_eq!(
-        count(Count::UnknownCall),
-        0,
+        Unwritten(count(Count::UnknownCall)),
+        fine,
         "calls that nobody has written"
     );
     assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
@@ -140,7 +149,21 @@ fn says(output: &Output, want: &Said, what: &str) {
 /// Waits until it is `over`, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program
 /// that asks for something that nobody has written may ask for it again and again, so that one is over at once.
 #[track_caller]
-fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
+fn waits(machine: &Machine, over: impl FnMut() -> bool) {
+    waits_with(machine, Unwritten::NONE, over)
+}
+/// How many calls of a machine nobody has written, and its programs go on without them. Each of those has to say why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unwritten(u64);
+impl Unwritten {
+    const NONE: Unwritten = Unwritten(0);
+    /// glibc 2.41 asks for `clone3` once in a program that makes threads, and takes `clone` then. It's written in 4.10.
+    const fn clone3_of(sorts: u64) -> Unwritten {
+        Unwritten(sorts)
+    }
+}
+#[track_caller]
+fn waits_with(machine: &Machine, fine: Unwritten, mut over: impl FnMut() -> bool) {
     let work = || {
         let all = [Count::Call, Count::Fault].map(|what| machine.count_so_far(what));
         Work(all.iter().sum())
@@ -155,7 +178,7 @@ fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
             let why = last_words(machine.give_up());
             panic!("the machine still ran {stuck}. {why}")
         }
-        if machine.count_so_far(Count::UnknownCall) != 0 {
+        if machine.count_so_far(Count::UnknownCall) > fine.0 {
             let why = last_words(machine.give_up());
             panic!("a program makes a call that nobody has written. {why}")
         }
@@ -164,12 +187,16 @@ fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
 /// Waits for its end.
 #[track_caller]
 fn ends(machine: &Machine, running: Running) -> Output {
+    ends_with(machine, Unwritten::NONE, running)
+}
+#[track_caller]
+fn ends_with(machine: &Machine, fine: Unwritten, running: Running) -> Output {
     let (tell, over) = channel::<()>();
     let its = thread::spawn(move || {
         let _tell = tell;
         running.wait_with_output()
     });
-    waits(machine, || {
+    waits_with(machine, fine, || {
         over.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout)
     });
     let output = its.join().unwrap_or_else(|panic| resume_unwind(panic));
@@ -386,6 +413,22 @@ fn each_timed_line_runs() {
                 rounds: Some(Rounds(3)),
                 ..*timed
             };
+            if timed.finds == Finds::TheLines {
+                // It says nothing but how often. `four_million_lines_are_sorted` looks at what it writes.
+                let each = Unwritten::clone3_of(3);
+                let machine = machine_with(2, SORTS_IN);
+                let running = machine.run(launch_timed(&few).expect("its image"));
+                let output = ends_with(&machine, each, running.expect("a launch"));
+                let right = Said {
+                    end: RecordStatus::Exited(0),
+                    out: "3 rounds\n".into(),
+                    err: String::new(),
+                };
+                says(&output, &right, few.name);
+                stop_with(machine, each);
+                all.push(few.name);
+                continue;
+            }
             let (demonstration, says_once) = demonstration(image);
             let once = match line {
                 "/bin/true" => String::new(),
@@ -404,7 +447,12 @@ fn each_timed_line_runs() {
             stop(machine);
             all.push(few.name)
         }
-        let lines = ["debian-true", "debian-pipeline", "alpine-pipeline"];
+        let lines = [
+            "debian-true",
+            "debian-pipeline",
+            "alpine-pipeline",
+            "debian-sort",
+        ];
         assert_eq!(all, lines)
     })
 }
@@ -891,7 +939,9 @@ fn debians_sort_with_threads() {
             let counts1 = stop(m1);
 
             let m2 = machine(cpus);
-            let two = does(&m2, sh(&debian, parallel));
+            let one_ask = Unwritten::clone3_of(1);
+            let running = m2.run(sh(&debian, parallel)).expect("a launch");
+            let two = ends_with(&m2, one_ask, running);
             assert_eq!(
                 status(two.end),
                 RecordStatus::Exited(0),
@@ -906,26 +956,8 @@ fn debians_sort_with_threads() {
                 "{cpus} CPUs parallel stderr: {:?}",
                 two.stderr.bytes
             );
-            let counts2 = m2
-                .shutdown_counted(Duration::ZERO)
-                .expect("every CPU halts");
+            let counts2 = stop_with(m2, one_ask);
             let count = |counts: &Counts, what: Count| counts.kernel[what as usize];
-            // glibc 2.41 tries `clone3` (not written yet) before falling back to `clone`.
-            assert_eq!(
-                count(&counts2, Count::UnknownCall),
-                1,
-                "{cpus} CPUs: only glibc's clone3 probe is unwritten"
-            );
-            assert_eq!(
-                count(&counts2, Count::HandlerMissed),
-                0,
-                "{cpus} CPUs: handlers that never ran"
-            );
-            assert_eq!(
-                Out::of(|what| count(&counts2, what)),
-                Some(Out::NOTHING),
-                "{cpus} CPUs: what is left"
-            );
             let single_stacks = count(&counts1, Count::StackOut);
             let parallel_stacks = count(&counts2, Count::StackOut);
             assert!(
@@ -934,4 +966,109 @@ fn debians_sort_with_threads() {
             );
         }
     })
+}
+
+/// Of the machine that sorts [`lines`]. `sort` has up to 461 MB in use.
+const SORTS_IN: u64 = 1 << 30;
+/// Four threads, on two CPUs too. The buffer is named, because `sort` writes files if it doesn't believe that all fits.
+const SORTS: &str = "sort --parallel=4 -S 600M";
+/// The shell, `sort`, `sha256sum`, and three more threads of `sort`. If it got none, it would sort alone and say nothing.
+const A_SORT: u64 = 6;
+/// The control thread's.
+const KERNELS: u64 = 1;
+/// Where `sort` gets its lines from.
+#[derive(Clone, Copy, Debug)]
+enum From {
+    /// A file of its image.
+    TheImage,
+    /// Its standard input, and the embedder writes there.
+    TheEmbedder,
+}
+/// The goal of slice 4: `docs/design/SLICE4.md`, 4.16. So many times in each way, one after the other in one machine for each way and number
+/// of CPUs. Nothing is left of any of them.
+fn four_million_lines(times: u64, beside: fn() -> Option<Busy>) {
+    for (cpus, from) in [
+        (2, From::TheImage),
+        (2, From::TheEmbedder),
+        (4, From::TheImage),
+        (4, From::TheEmbedder),
+    ] {
+        // Each way has a turn of its own, or 500 of them on a busy host would come near its limit.
+        alone(move || {
+            let image = with_the_lines(Official::Debian, host()).expect("its image");
+            let machine = machine_with(cpus, SORTS_IN);
+            let busy = beside();
+            for n in 1..=times {
+                sorts_them(
+                    &machine,
+                    &image,
+                    from,
+                    n,
+                    &format!("number {n} on {cpus} CPUs"),
+                )
+            }
+            drop(busy);
+            let counts = stop_with(machine, Unwritten::clone3_of(times));
+            let threads = counts.kernel[Count::StackOut as usize];
+            // The kernel's own ones, for the whole machine, and then a stack for each thread of a program.
+            assert_eq!(
+                threads,
+                KERNELS + times * A_SORT,
+                "the threads there have been"
+            );
+            // A test that runs for hours shows how far it is.
+            eprintln!("{times} times on {cpus} CPUs, from {from:?}")
+        })
+    }
+}
+/// It's the `n`th time in this machine.
+#[track_caller]
+fn sorts_them(machine: &Machine, image: &Image, from: From, n: u64, what: &str) {
+    let (line, stdin) = match from {
+        From::TheImage => {
+            let line = format!("{SORTS} /{} | sha256sum", lines::PATH);
+            (line, Stdin::Null)
+        }
+        From::TheEmbedder => {
+            let all = Stdin::Bytes(lines::in_no_order().to_vec());
+            (format!("{SORTS} | sha256sum"), all)
+        }
+    };
+    let launch = LaunchSpec {
+        stdin,
+        ..sh(image, &line)
+    };
+    let running = machine.run(launch).expect("a launch");
+    let output = ends_with(machine, Unwritten::clone3_of(n), running);
+    let right = Said {
+        end: RecordStatus::Exited(0),
+        out: lines::said_in_order(),
+        err: String::new(),
+    };
+    says(&output, &right, &format!("{what}, from {from:?}"))
+}
+/// So often in each of the four ways, each night. Together that takes some minutes.
+const EACH_NIGHT: u64 = 5;
+/// No mistake: it is the whole of slice 4 at once, and `mistakes.sh` runs no test that is ignored. Tried by hand, `AThreadCloneSaysAgain`
+/// turns it red: "the threads there have been". `ALineIsForgotten` is about the file.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn four_million_lines_are_sorted() {
+    four_million_lines(EACH_NIGHT, || None)
+}
+/// No mistake: as above.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn four_million_lines_are_sorted_on_a_busy_host() {
+    four_million_lines(EACH_NIGHT, || Some(Busy::new()))
+}
+/// What slice 4 closes with, on KVM and on a Mac. It may take hours, so no night does it.
+///
+/// No mistake: as above.
+#[test]
+#[ignore = "it takes hours, and it may ask a registry on the internet"]
+fn four_million_lines_are_sorted_a_thousand_times() {
+    const HALF: u64 = 500;
+    four_million_lines(HALF / 4, || None);
+    four_million_lines(HALF / 4, || Some(Busy::new()))
 }

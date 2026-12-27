@@ -732,7 +732,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::programs::Runs;
+    use crate::programs::{Finds, Runs};
     use crate::{alone::alone, folder::Folder};
     use std::{collections::BTreeSet, num::NonZeroUsize};
 
@@ -943,6 +943,7 @@ mod tests {
             "forks-512-mib",
             "rewrite",
             "forks-64-mib-read",
+            "debian-sort",
         ];
         assert_eq!(need, want, "who needs huge pages");
     }
@@ -970,6 +971,7 @@ mod tests {
                 touches: None,
                 pairs: None,
                 starts: Starts(1),
+                finds: Finds::OnlyItsOwn,
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
             (judged.answer, judged.why)

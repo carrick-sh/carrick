@@ -1,10 +1,10 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    packed::tree,
+    packed::{tree, with_the_lines},
     programs::{
-        Case, Files, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought, committed_bytes,
-        named,
+        Case, Files, Finds, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought,
+        committed_bytes, named,
     },
     toy::TOY,
 };
@@ -251,7 +251,11 @@ pub(crate) fn by_its_name(
 pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
     let words = timed.words();
     if let Runs::Line(image, _) = timed.runs {
-        let container = Container::new(image.packed(host())?).command(words);
+        let image = match timed.finds {
+            Finds::OnlyItsOwn => image.packed(host())?,
+            Finds::TheLines => with_the_lines(image, host())?,
+        };
+        let container = Container::new(image).command(words);
         return container
             .launch()
             .map(with_output)

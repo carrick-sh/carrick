@@ -81,8 +81,12 @@ pub fn lacks<'a>(
 }
 
 // The number inside the `HVC` instruction says what the guest wants.
-/// The doorbell. The CPU goes on after it.
+/// The doorbell. The CPU goes on after it. X0 has [`BELL_X0`].
 pub const HVC_BELL: u16 = 0;
+/// What X0 says at a doorbell. The host's hypervisor may look there first, because Arm's calling convention (DEN 0028) puts a
+/// function's number there. With one of the numbers for services of the CPU, a Mac's keeps the call for itself: nobody here
+/// hears the bell, and the guest goes on as if somebody had (#5233). 0 is no such number.
+pub const BELL_X0: u64 = 0;
 /// The machine is over. X0 has the [`HaltCode`](crate::HaltCode).
 pub const HVC_HALT: u16 = 1;
 

@@ -3046,3 +3046,74 @@ fn a_child_that_ends_first() {
 fn a_parent_hears_the_low_byte() {
     two_children([0x1234, u32::MAX], false)
 }
+/// In a real guest (and on native Linux), a glibc-like thread that masks all signals and exits does not block its sibling:
+/// the process still dies of SIGTERM and of SIGPIPE, and a sibling's mask stays its own.
+#[test]
+fn a_thread_that_masks_all_and_exits_leaves_siblings_open() {
+    const CLOSE: u64 = if X86 { 3 } else { 57 };
+    const RT_SIGPROCMASK: u64 = if X86 { 14 } else { 135 };
+    const KILL: u64 = if X86 { 62 } else { 129 };
+    const SETPGID: u64 = if X86 { 109 } else { 154 };
+    const PIPE2: u64 = if X86 { 293 } else { 59 };
+    const SIGPIPE: u64 = 13;
+    const SIGTERM: u64 = 15;
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = bit(Signal::SIGUSR1);
+    let usr2 = bit(Signal::SIGUSR2);
+    let all_blockable = !(bit(Signal::SIGKILL) | bit(Signal::SIGSTOP)) as i64;
+    let buf = *END - LEN;
+
+    // 1. After a thread masks all signals and exits, SIGTERM still kills the process.
+    let dies_of_sigterm = Case {
+        err: format!("0\n0\n{all_blockable}\n{SIGTERM}\n"),
+        ..Case::asks([
+            "child:3".to_owned(),
+            format!("call:{SETPGID:x},0,0"),
+            "thread-mask:ffffffffffffffff".to_owned(),
+            format!("call:{KILL:x},0,{SIGTERM:x}"),
+        ])
+    };
+    // 2. After a thread masks all signals and exits, writing to a broken pipe still kills the process with SIGPIPE.
+    let dies_of_sigpipe = Case {
+        err: format!("0\n{all_blockable}\n0\n0\n{SIGPIPE}\n"),
+        ..Case::asks([
+            "child:4".to_owned(),
+            "thread-mask:ffffffffffffffff".to_owned(),
+            format!("call:{PIPE2:x},{buf:x},0"),
+            format!("call:{CLOSE:x},3"),
+            format!("call:{WRITE:x},4,{buf:x},1"),
+        ])
+    };
+    // 3. A sibling inherits its maker's mask and changes only its own.
+    let sibling_mask_isolated = Case {
+        err: format!("0\n{usr1}\n{}\n0\n{usr1}\n0\n", usr1 | usr2),
+        ..Case::asks([
+            "child:5".to_owned(),
+            format!("put:{buf:x},{usr1:x}"),
+            format!("call:{RT_SIGPROCMASK:x},0,{buf:x},0,8"),
+            format!("thread-mask:{usr2:x}"),
+            format!("call:{RT_SIGPROCMASK:x},0,0,{buf:x},8"),
+            format!("get:{buf:x}"),
+        ])
+    };
+    let cases = [dies_of_sigterm, dies_of_sigpipe, sibling_mask_isolated];
+    #[cfg(target_os = "linux")]
+    for case in &cases {
+        natively::check(case);
+    }
+    for cpus in [1, 2] {
+        carrick::check_alone_on(
+            cpus,
+            cases
+                .iter()
+                .map(|c| Case {
+                    args: c.args.clone(),
+                    env: c.env.clone(),
+                    out: Out::Bytes(Vec::new()),
+                    err: c.err.clone(),
+                    status: c.status,
+                })
+                .collect(),
+        );
+    }
+}
