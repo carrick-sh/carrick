@@ -92,6 +92,16 @@ impl State for WallWaiters {
     type Want = WallVersion;
     type Got = ();
     const NAME: &'static str = "wall clock";
+    const SORTED: bool = true;
+    fn cmp_want(a: &WallVersion, b: &WallVersion) -> core::cmp::Ordering {
+        if a.is_older_than(*b) {
+            core::cmp::Ordering::Less
+        } else if b.is_older_than(*a) {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    }
     fn ready(&self, _: &(), want: &WallVersion) -> bool {
         #[cfg(test)]
         self.looks
@@ -360,13 +370,16 @@ mod tests {
             }
         }
         struct Counted {
+            id: usize,
             woken: Arc<AtomicUsize>,
+            just_woken: Arc<std::sync::Mutex<Vec<usize>>>,
             node: Node<WallWaiters, ObjectL, Alone>,
         }
         impl Observer<WallWaiters> for Counted {
             type Ref = Ref<Self>;
             fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
                 this.woken.fetch_add(1, Relaxed);
+                this.just_woken.lock().expect("lock").push(this.id);
             }
         }
         let drain = || {
@@ -378,10 +391,13 @@ mod tests {
         let mut at = unsafe { At::<Top>::enter() };
         let gate: Gate<WallWaiters, ObjectL, Alone> = Gate::new(WallWaiters::new());
         let woken = Arc::new(AtomicUsize::new(0));
+        let just_woken = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut nodes = Vec::with_capacity(1000);
-        for _ in 0..1000 {
+        for id in 0..1000 {
             let c = Ref(Arc::new(Counted {
+                id,
                 woken: woken.clone(),
+                just_woken: just_woken.clone(),
                 node: Node::new(),
             }));
             gate.enrol(&mut at, &c, |it: &Counted| &it.node, WallVersion(0));
@@ -390,23 +406,40 @@ mod tests {
         let _ = gate.with(&mut at, |w, _| w.take_looks());
         let idle_looks = gate.with(&mut at, |w, _| w.take_looks());
         let mut pauses = 0usize;
+        let mut max_looks = 0usize;
         WallWaiters::wake_older(
             &gate,
             &mut at,
             || WallVersion(1),
-            |_| {
+            |at| {
+                let hold_looks = gate.with(at, |w, _| w.take_looks());
+                max_looks = max_looks.max(hold_looks);
                 drain();
+                let batch: Vec<usize> = core::mem::take(&mut *just_woken.lock().expect("lock"));
+                for id in batch {
+                    let c = &nodes[id];
+                    gate.enrol(at, c, |it: &Counted| &it.node, WallVersion(1));
+                }
+                let _ = gate.with(at, |w, _| w.take_looks());
                 pauses += 1;
             },
         );
+        let last_looks = gate.with(&mut at, |w, _| w.take_looks());
+        max_looks = max_looks.max(last_looks);
         drain();
+        let got_woken = woken.load(Relaxed);
         for c in &nodes {
             let _ = gate.withdraw(&mut at, &c.node);
         }
         drain();
         // Only now, with nobody enrolled: a gate that goes away with sleepers stops the whole program, and nobody would hear why.
         assert_eq!(idle_looks, 0, "idle hold walked the wall-clock queue");
-        assert_eq!(woken.load(Relaxed), 1000, "all 1,000 sleepers wake");
+        assert_eq!(got_woken, 1000, "all 1,000 sleepers wake");
         assert_eq!(pauses, 31, "1,000 sleepers take 32 chunks (31 pauses)");
+        assert!(
+            max_looks <= WallWaiters::CHUNK as usize + 1,
+            "longest hold looked at {max_looks} sleepers (limit {})",
+            WallWaiters::CHUNK + 1
+        );
     }
 }

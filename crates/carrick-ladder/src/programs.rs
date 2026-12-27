@@ -972,24 +972,24 @@ pub const TIMED: &[Timed] = &[
     ),
     // What slice 4 brings: a process with threads has children too. In the old carrick a `vfork` beside busy threads took 600 times as long
     // as on Linux (#3275). Each side has a CPU for each of the two threads.
-    Timed::beside("forks-beside-maps", Child::Fork, Busy::Maps, Rounds(15_000)),
+    Timed::beside("forks-beside-maps", Child::Fork, Busy::Maps, Rounds(30_000)),
     Timed::beside(
         "forks-beside-writes",
         Child::Fork,
         Busy::Writes,
-        Rounds(15_000),
+        Rounds(30_000),
     ),
     Timed::beside(
         "vforks-beside-maps",
         Child::Vfork,
         Busy::Maps,
-        Rounds(40_000),
+        Rounds(60_000),
     ),
     Timed::beside(
         "vforks-beside-writes",
         Child::Vfork,
         Busy::Writes,
-        Rounds(60_000),
+        Rounds(100_000),
     ),
     // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
     Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
@@ -1592,10 +1592,10 @@ mod tests {
             Some(format!("{}: {}", timed.name, timed.args().join(" / ")))
         });
         let want = [
-            "forks-beside-maps: 15000 fork maps 1",
-            "forks-beside-writes: 15000 fork writes 1",
-            "vforks-beside-maps: 40000 vfork maps 1",
-            "vforks-beside-writes: 60000 vfork writes 1",
+            "forks-beside-maps: 30000 fork maps 1",
+            "forks-beside-writes: 30000 fork writes 1",
+            "vforks-beside-maps: 60000 vfork maps 1",
+            "vforks-beside-writes: 100000 vfork writes 1",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }
