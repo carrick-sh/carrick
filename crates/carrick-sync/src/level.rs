@@ -124,6 +124,7 @@ impl<L: Level> At<'_, L> {
         const {
             check(L::RANK <= To::RANK, "a token lent as an earlier level");
             check(!spins::<To>() || spins::<L>(), "no spinlock is held here");
+            check(!own::<L>() || own::<To>(), "lent from a lock of its own to the one lock");
         }
         At(PhantomData)
     }
@@ -131,6 +132,7 @@ impl<L: Level> At<'_, L> {
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
         const { check(L::RANK < To::RANK, "lock taken out of order") };
+        const { check(!own::<L>() || own::<To>(), "a level with a lock of its own, then the one lock") };
         At(PhantomData)
     }
 
@@ -143,4 +145,9 @@ impl<L: Level> At<'_, L> {
 /// Does `At<L>` say that a spinlock is held?
 pub(crate) const fn spins<L: Level>() -> bool {
     L::RANK > Drain::RANK
+}
+
+/// TRIAL. Each lock of these levels is a lock of its own. All other spinlocks are the one lock.
+pub(crate) const fn own<L: Level>() -> bool {
+    L::RANK == ObjectL::RANK || L::RANK == NodeL::RANK
 }
