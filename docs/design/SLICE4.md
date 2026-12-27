@@ -1022,7 +1022,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 - **What can be registered.** A size below 32 bytes is EINVAL, and so are a place that isn't at a multiple of 32, and an unknown flag. A size above 32 needs a place at a multiple of 64, and then any size will do. 6.12 takes every size at a multiple of 32. All of this comes before EFAULT.
 - **Once more.** An unknown flag, another place or another size is EINVAL, then another signature is EPERM, and the same again is EBUSY.
 - **What is written.** `rseq_cs` is 0 once a place is registered, whatever was there. When it's taken back, `cpu_id` is −1, and `cpu_id_start`, `node_id` and `mm_cid` are 0.
-- **A named piece of code.** If the thread lost its CPU inside it, or gets a signal there, it goes on at the address given, but only if the four bytes before that are the signature. The name is cleared in any case. Nobody looks at the version, the flags or whether the length makes sense. 6.12 ends a program for these.
+- **A named piece of code.** If the thread lost its CPU inside it, or gets a signal there, it goes on at the address given, but only if the four bytes before that are the signature. The name is cleared in any case. Nobody looks at the version, the flags or whether the length makes sense. 6.12 ends a program for these. A thread that lost its CPU in a call goes on behind the call, even if that is inside such a piece of code. 6.12 sends it back there. A program must not make a call there anyway.
 - **Who has it.** A `fork`'s child keeps the registration. A new thread, a new program and a child in its parent's memory have none. An `execve` that fails keeps it.
 - **Something is wrong with the record or the piece of code.** The program ends with SIGSEGV, also if that is blocked. With a handler it still ends, but the handler may run once before that. If it's a signal that finds a wrong piece of code, 7.0 runs both handlers and the program goes on, and 6.12 ends it. If the record or the description can't be read, it always ends. *We end it at once in each of these cases.* Nobody is promised that handler: a thread that loses its CPU once more before it begins doesn't get there on Linux either.
 
@@ -1030,7 +1030,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Tests:* our own `restarts`: each thread adds to its CPU's number with such a piece of code, no atomic operation and no lock, with more threads than CPUs. The sum is right. *Planted:* `AStaleCpu`, `NobodyIsSentBack`, `AnySignatureWillDo`, `TheNameStays`, `SentBackOutsideIt`.
 
-*Done when* `restarts` is right a thousand times on both hosts, and the feature is on for everybody.
+*Done when* `restarts` is right a thousand times on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU, and the feature is on for everybody. x86-64's soft CPU doesn't run carrick yet, so nothing waits for it.
 
 ---
 
