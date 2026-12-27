@@ -1742,6 +1742,44 @@ fn an_idle_cpu_keeps_its_alarm() {
         stop(host)
     })
 }
+/// One CPU, and its old alarm rings after 3 ms. Meanwhile a program sleeps for 10 ms. The old alarm comes first and wakes nobody, the CPU
+/// sets another one then, and the program goes on in time.
+#[test]
+fn an_old_alarm_before_a_sleepers_time() {
+    const MS: u64 = FakeCpu::HZ / 1000;
+    let mut forks = Family::new();
+    let child = forks.here();
+    forks.ends();
+    let forks_begins = forks.here();
+    forks.forks(child, 2);
+    forks.waits_for_a_good_one(2);
+    forks.ends();
+    let mut sleeps = Family::new();
+    let sleeps_begins = sleeps.here();
+    sleeps.puts(&[0, 10_000_000]);
+    sleeps.does([super::sleeping::NANOSLEEP, TAKES.into(), 0]);
+    sleeps.ends();
+    alone("threads::an_old_alarm_before_a_sleepers_time", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&forks.0, forks_begins.0));
+        slow.serve(&mut host, |_, _| ());
+        launch_linux(&mut host, 2, [0; 3], &program(&sleeps.0, sleeps_begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let mut rang = Vec::new();
+        for ms in 1..=12 {
+            host.time_passes(Ticks(MS));
+            if host.ring_due() == 1 {
+                rang.push(ms)
+            }
+            slow.serve(&mut host, |_, _| ());
+            let is_over = slow.news.contains(&(2, EXITED));
+            assert_eq!(is_over, ms >= 10, "whether it's over after {ms} ms");
+        }
+        assert_eq!(rang, [3, 10], "when an alarm rang");
+        assert_eq!(host.counts()[Count::Alarm as usize], 2, "alarms");
+        stop(host)
+    })
+}
 /// A second thread pins itself to CPU 0 while the first thread may use both CPUs.
 /// The first thread asks `sched_getaffinity` for the sibling's TID and gets CPU 0 only,
 /// while its own mask remains both CPUs.

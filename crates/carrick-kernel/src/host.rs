@@ -333,15 +333,24 @@ impl<S: Sys> HostPort<S> {
     pub(crate) fn has_requests_out(&self) -> bool {
         self.out.get() != 0
     }
-    /// Hands each reply to its owner. False if there was none.
-    pub(crate) fn drain(&self, at: &mut At<'_, Drain>) -> bool {
+    /// Hands each reply to its owner, and says before the first one that something has [come](crate::sched::ThisCpu::came). So whoever is
+    /// woken by it isn't woken by the program that runs here. False if there was none.
+    pub(crate) fn drain(&self, at: &mut At<'_, Drain>, came: &Cell<bool>) -> bool {
         let mut any = false;
         loop {
             let next = self.rings().replies.pop();
             let Some(slot) = must(next.ok(), "SLOT: the host answered what isn't a slot") else {
                 return any;
             };
+            let is_late = wrong!(TheHostsWakeIsTheProgramsOwn);
+            if !(is_late || wrong!(OnlyInterruptsCount)) {
+                // The host may see that we have it, and then it sends no interrupt.
+                came.set(true)
+            }
             self.hand_over(at, slot);
+            if is_late {
+                came.set(true)
+            }
             any = true
         }
     }

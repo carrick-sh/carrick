@@ -596,12 +596,15 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if ThisCpu::<S>::mine().came.take() {
+            if ThisCpu::<S>::mine().has_to_look() {
                 (self.kernel().sched.give_way)(&mut self.at.lend());
                 continue;
             }
             // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after
             // that. So it's cleared first, and all of this begins again.
+            //
+            // The call is over by then: `has_to_look` ends it once. So a wake that this CPU still owes stays owed while the role does its
+            // part, and if that sleeps, it's paid as the CPU takes the next thread.
             let got_a_cpu = &self.thread.got_a_cpu;
             if got_a_cpu.load(Relaxed) == 0 {
                 return true;
@@ -618,6 +621,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         match trap {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
+                ThisCpu::<S>::mine().calls.set(true);
                 role.syscall(self, imm)
             }
             Trap::PageFault { va, access } => {
@@ -675,6 +679,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
+        if !wrong!(WhoLeavesOwesToo) {
+            ThisCpu::<S>::mine().calls.set(false)
+        } // whoever it wakes from here on isn't for its CPU to keep: it may still have much to do
         let Cx {
             mut at,
             me,

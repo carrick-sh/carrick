@@ -39,6 +39,10 @@ never_early=a_slice_ends_each_three_ms_and_never_alone
 so_many=threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one
 # It wants as much time for a thread that computes as for one that yields just before the end of each slice.
 whole=threads::each_turn_is_a_whole_slice
+# It wants the alarm of a slice, 3 ms after that began, before the one of a sleeper.
+old_alarm=threads::an_old_alarm_before_a_sleepers_time
+# It ends a slice in the middle of a debt by itself, and that has to begin just before.
+in_a_debt=debts::a_slice_ends_in_the_middle_of_a_debt
 
 red=0
 cargo test --locked --no-fail-fast -p carrick-guest-linux --lib || red=1
@@ -49,7 +53,8 @@ while [ "$round" -lt "$rounds" ]; do
     round=$((round + 1))
     cargo test --locked --no-fail-fast -p carrick-ladder "$@" \
         -- --exact --skip "$one_real" --skip "$other_real" \
-        --skip "$never_early" --skip "$so_many" --skip "$whole" ||
+        --skip "$never_early" --skip "$so_many" --skip "$whole" \
+        --skip "$old_alarm" --skip "$in_a_debt" ||
         { echo "round $round of $rounds is red" >&2; red=1; }
 done
 said=$(mktemp)
@@ -70,5 +75,7 @@ fails() {
 fails jobs "$never_early" "no slice alarm before 3 ms"
 fails fake_linux "$so_many" "no alarm due at SLICE-1"
 fails fake_linux "$whole" "each turn gets a fair share"
+fails fake_linux "$old_alarm" "when an alarm rang"
+fails fake_linux "$in_a_debt" "alarms at the end of a slice"
 [ "$red" = 0 ] || { echo "red: see above" >&2; exit 1; }
-echo "all of these tests do without a slice, and three measure one"
+echo "all of these tests do without a slice, and the named ones measure one"
