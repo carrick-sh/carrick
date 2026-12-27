@@ -3,15 +3,25 @@
 //! This lies beside the list, so nobody has to wait for whoever has that: a program that ends asks too, and another one may still use its
 //! memory.
 #![deny(clippy::todo)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "a count's partner is whoever asks for it without the list: `whoever_asks_never_hears_of_too_many`"
+)]
 use carrick_arch::{CpuId, Pages};
 use carrick_sync::AtomU64;
 use carrick_wire::{check, index, must, wrong};
 use core::{
     array,
     mem::offset_of,
-    sync::atomic::Ordering::{Acquire, Relaxed, Release},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
+/// Those of a space, on every platform, also in a model. Nobody there goes by them, and as steps of their own they would make each model of
+/// a space try many more orders. A model of the counts alone, below, tries all of theirs.
+pub(crate) type OfASpace = Counts<AtomicU64>;
 pub(crate) struct Counts<U: AtomU64> {
     /// So many have come from threads that touched a page beside others.
     beside: Beside<U>,
@@ -135,16 +145,16 @@ mod tests {
     use loom::{
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{self, Ordering},
         },
         thread::spawn,
     };
 
     /// Loom's, so that it finds each order in which CPUs may see these numbers.
-    struct Atom(AtomicU64);
+    struct Atom(atomic::AtomicU64);
     impl AtomU64 for Atom {
         fn new(v: u64) -> Self {
-            Atom(AtomicU64::new(v))
+            Atom(atomic::AtomicU64::new(v))
         }
         fn load(&self, o: Ordering) -> u64 {
             self.0.load(o)

@@ -1,8 +1,7 @@
 //! Address spaces.
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    Vacant, Whose,
-    counts::Counts,
+    Vacant, Whose, counts,
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
@@ -59,7 +58,7 @@ pub struct SpaceNr(Nr);
 )]
 pub(crate) struct LayoutLock<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,
-    counts: Counts<S::U64>,
+    counts: counts::OfASpace,
     /// So many [`Shootdown`]s have changes that not every CPU has heard of. Only a test build counts them. The kernel that ships has
     /// the field too, and never uses it.
     unheard: atomic::AtomicUsize,
@@ -68,7 +67,7 @@ impl<S: Sys> LayoutLock<S> {
     fn new(tables: Tables<S>) -> LayoutLock<S> {
         LayoutLock {
             layout: RwMutex::new(Layout::new(tables)),
-            counts: Counts::new(),
+            counts: counts::OfASpace::new(),
             unheard: 0.into(),
         }
     }
@@ -94,7 +93,7 @@ impl<S: Sys> LayoutLock<S> {
                 done
             })
     }
-    pub(crate) fn counts(&self) -> &Counts<S::U64> {
+    pub(crate) fn counts(&self) -> &counts::OfASpace {
         &self.counts
     }
     fn try_read<H: MaySleep, R>(

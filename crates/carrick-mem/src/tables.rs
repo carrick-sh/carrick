@@ -5,8 +5,7 @@
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
 use crate::{
-    Array, Counted, NoMemory, PageRef, Space, Sys,
-    counts::Counts,
+    Array, Counted, NoMemory, PageRef, Space, Sys, counts,
     frames::gives_soon,
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
@@ -102,7 +101,7 @@ impl<S: Sys> Tables<S> {
         }
     }
     /// Before anybody else can have the list, and before anything goes.
-    pub(crate) fn tells(&mut self, counts: &Counts<S::U64>) {
+    pub(crate) fn tells(&mut self, counts: &counts::OfASpace) {
         counts.has_more(mem::replace(&mut self.come, Pages(0)))
     }
     /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
