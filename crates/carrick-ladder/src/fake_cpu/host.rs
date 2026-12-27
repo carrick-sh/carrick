@@ -250,10 +250,7 @@ impl Host {
     }
     /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
     pub fn ring_due(&mut self) -> usize {
-        let now = self
-            .machine
-            .stands()
-            .expect("nobody has stopped the clock");
+        let now = self.machine.stands().expect("nobody has stopped the clock");
         let mut rang = 0;
         for one in &self.machine.cpus {
             let alarm = one.alarm();

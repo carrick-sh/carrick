@@ -885,7 +885,7 @@ fn an_execve_closes_its_descriptors_before_its_parent_goes_on() {
     alone(
         "vfork::an_execve_closes_its_descriptors_before_its_parent_goes_on",
         || {
-            let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
             launch_linux(&mut host, 1, [0; 3], &payload);
             slow.serve(&mut host, |_, _| ());
             assert_eq!(

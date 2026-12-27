@@ -691,12 +691,7 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
         for round in 1..=3u64 {
             let delta = if round == 1 { Ticks(1) } else { SLICE };
             host.time_passes(delta);
-            assert_eq!(
-                host.ring_due(),
-                1,
-                "one slice alarm at {} ms",
-                round * 3
-            );
+            assert_eq!(host.ring_due(), 1, "one slice alarm at {} ms", round * 3);
             host.hold(THERE);
             host.let_go(HERE);
             serve(&mut host, &mut slow);

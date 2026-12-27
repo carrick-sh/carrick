@@ -197,7 +197,7 @@ fn a_new_thread_has_no_other_stack() {
     alone("threads::a_new_thread_has_no_other_stack", || {
         assert_eq!(
             // The new one waits for the only CPU until its maker sleeps.
-            OneByOne::on(linux_with(1)).gaps_and_stops(&all, begins),
+            OneByOne::on(linux_then(1)).gaps_and_stops(&all, begins),
             Gaps::NONE,
             "nothing here is unwritten"
         )
@@ -265,7 +265,7 @@ fn nobody_comes_between_the_look_and_the_sleep() {
     all.ends();
     let name = "threads::nobody_comes_between_the_look_and_the_sleep";
     alone(name, || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         let (end, _) = one.goes_through(&all, begins, &[]);
         assert_eq!(end, EXITED, "a wake has missed the sleeper");
         stop(one.host)
@@ -449,7 +449,7 @@ fn what_isnt_written_is_counted() {
     };
     let file = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone("threads::what_isnt_written_is_counted", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &file);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -474,7 +474,7 @@ fn only_one_thread_sleeps_with_a_mask() {
     all.asks(a_sleep, Errno::ENOSYS.into());
     all.ends();
     alone("threads::only_one_thread_sleeps_with_a_mask", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -525,7 +525,7 @@ fn an_exec_clears_a_siblings_temporary_mask() {
     };
     let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone("threads::an_exec_clears_a_siblings_temporary_mask", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &image);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -576,7 +576,7 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
     }
     all.ends();
     alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
