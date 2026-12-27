@@ -243,6 +243,10 @@ carrick_wire::mistakes! {
     AllCpusAreOneCount => ["carrick-ladder a_program_alone_may_miss_many_places" says "one CPU hides it"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
+    /// On one CPU a kill misses its place, though no slice ended there, and nobody minds. So a wait could go missing unseen.
+    AMissNeedsNoCut => ["carrick-ladder a_kill_may_miss_its_place_only_after_a_cut" says "nobody cut its order"];
+    /// Slices end in most runs, and then every kill may miss its place.
+    ACutExcusesAll => ["carrick-ladder a_kill_may_miss_its_place_only_after_a_cut" says "a cut excuses more than a few"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.

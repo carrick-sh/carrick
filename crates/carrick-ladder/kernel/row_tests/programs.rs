@@ -1,8 +1,8 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
-    RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
-    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG,
+    RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
+    rounds, rounds_done, shared, spin_until, spin_until_or, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -96,7 +96,6 @@ impl Row<'_, '_, '_> {
             loop {
                 shared().out[1].fetch_add(1, Relaxed);
                 let keeper = self.keep_a_cpu();
-                spin_until(|| IS_KEPT.load(Acquire));
                 // Or it would end at its first call, and nothing would run while we sleep.
                 self.give_turn_to(NOBODYS);
                 let process = self.launch(Does::Calls);
@@ -171,8 +170,14 @@ impl Row<'_, '_, '_> {
     /// others it may come just before that.
     ///
     /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
+    ///
+    /// An alarm of the other CPU would bring the program back too, whether the kill finds it or not. It rings at the end of a slice, even
+    /// if nobody waits any more. So that CPU sleeps first, which takes back its alarm. And the program is launched when that CPU is
+    /// kept, or it could wait while the CPU takes the keeper, and then there would be an alarm again.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
         for n in 0..rounds() {
+            let there = 1 - Cpu::cpu().id.0;
+            spin_until(|| last_event(there) == Event::Idle as u32);
             let keeper = self.keep_a_cpu();
             let process = self.launch(Does::SleepAndCompute);
             self.wait_for_turn(FIRST);

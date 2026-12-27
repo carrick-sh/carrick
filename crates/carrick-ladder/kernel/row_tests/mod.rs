@@ -267,13 +267,15 @@ impl Row<'_, '_, '_> {
         let end = process.closed(self.at, self.me, Until::default());
         end.expect("nobody kills the first thread")
     }
-    /// Somebody keeps a CPU from soon on, until [`Self::let_go`] or until a program runs.
+    /// Somebody keeps a CPU from now on, until [`Self::let_go`] or until a program runs.
     fn keep_a_cpu(&mut self) -> Ref<Process<Machine>> {
         BEGAN_ON.store(NOWHERE, Relaxed);
         RUNS_ON.store(NOWHERE, Relaxed);
         IS_KEPT.store(false, Relaxed);
         KEEPS.store(true, Relaxed);
-        self.launch(Does::KeepsACpu)
+        let keeper = self.launch(Does::KeepsACpu);
+        spin_until(|| IS_KEPT.load(Acquire));
+        keeper
     }
     /// We go on where we are.
     fn let_go(&mut self) {
@@ -946,8 +948,7 @@ impl ThreadRole<Machine> for Role {
                 spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
             }
             Does::SleepAndCompute => {
-                // Whoever we wake can only go on where we sleep then.
-                spin_until(|| IS_KEPT.load(Acquire));
+                // Somebody keeps the other CPU. So whoever we wake can only go on here.
                 self.sleep_once(cx)?;
                 load_code(cx, toy!("toy_spins"))?;
                 RUNS_ON.store(Cpu::cpu().id.0, Release);
