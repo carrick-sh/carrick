@@ -413,7 +413,7 @@ fn a_poll_lets_a_signal_through() {
 #[test]
 fn a_byte_wins_over_what_a_poll_lets_through() {
     alone("polls::a_byte_wins_over_what_a_poll_lets_through", || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         for lets_through in [true, false] {
             let (before, meanwhile): (&[Signal], &'static [Signal]) = if lets_through {
                 (&[SIGHUP, USR1], &[SIGHUP])

@@ -20,9 +20,9 @@ use crate::{CpuOf, LinuxRegs, linux::Early};
 use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, ChildTid, Cpu, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg,
-    FutexNumber, Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
-    WaitidBounds, WaitsFor, Word,
+    ByteCount, ChildNews, ChildTid, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg,
+    FromArg, FutexNumber, Gives, InMemory, Iovec, Many, PollFd, Refusal, Rlimit, SigInfo, ToGroup,
+    WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -356,6 +356,39 @@ impl Argument<2> for ToGroup {
         ToGroup::new(who.word(), group.word())
     }
 }
+/// `sched_setaffinity`'s length and pointer: a mask that may be shorter or longer than a [`CpuMask`].
+/// If `len` is 0, nothing is read from user memory and the mask is empty (so `ESRCH` comes before `EINVAL`,
+/// and no fault is raised).
+pub struct MaskBytes {
+    at: Arg,
+    /// Bare: byte length from the caller, truncated to `u32` as on Linux.
+    len: u32,
+}
+impl Argument<2> for MaskBytes {
+    type Read = MaskBytes;
+    fn read([len, at]: [Arg; 2]) -> MaskBytes {
+        MaskBytes {
+            at,
+            len: low_half(len.0),
+        }
+    }
+}
+impl MaskBytes {
+    pub(crate) fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<CpuMask, NotCopied> {
+        if self.len == 0 {
+            return Ok(CpuMask::from_bytes(&[]));
+        }
+        let n = (self.len as usize).min(size_of::<CpuMask>());
+        let range = range(self.at.0, n).ok_or(NotCopied::Fault)?;
+        let mut buf = [0u8; size_of::<CpuMask>()];
+        let slice = must(buf.get_mut(..n), "capped at CpuMask size");
+        Transfer::new(&cx.space, range)
+            .get(&mut cx.at, &cx.me, &Racy::of(slice))
+            .map_err(|why| not_copied(cx, why))?;
+        Ok(CpuMask::from_bytes(slice))
+    }
+}
+
 /// How long the program thinks that a record is: [`Arg::length_of`].
 pub struct LengthOf<T>(PhantomData<T>);
 impl<T: Record> Argument<1> for LengthOf<T> {

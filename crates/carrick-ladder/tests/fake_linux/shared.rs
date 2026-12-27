@@ -78,7 +78,7 @@ fn many_concurrent_forks_stay_within_hold_limit() {
     alone(
         "shared::many_concurrent_forks_stay_within_hold_limit",
         || {
-            let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+            let (mut host, mut slow) = (linux_then(4), Slow::new(PAGE));
             host.hold(FIRST);
             host.hold(SECOND);
             launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
