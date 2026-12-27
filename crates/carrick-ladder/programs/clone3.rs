@@ -348,6 +348,21 @@ fn takes_the_number(number: u32) -> i64 {
 fn rights() {
     title(b"`set_tid`");
     say(b"  1, which somebody has ", takes_the_number(1));
+    // Two numbers, one for each of two namespaces. No process can have the 0.
+    for (words, numbers) in [
+        (&b"  1, and then 0 "[..], [1u32, 0]),
+        (b"  0, and then 1 ", [0, 1]),
+    ] {
+        let set_tid = numbers.as_ptr() as u64;
+        say(
+            words,
+            asks(CloneArgs {
+                set_tid,
+                set_tid_size: 2,
+                ..FORK
+            }),
+        );
+    }
     for (words, flags, exit_signal) in [
         (&b"0x80, a new kind of time "[..], NEWTIME, 0),
         (b"  and SIGCHLD at the end ", NEWTIME, SIGCHLD),
@@ -390,6 +405,32 @@ fn order() {
             exit_signal: LAST_SIGNAL + 1,
             ..FORK
         },
+    );
+
+    title(
+        b"two pages, and nobody may use one of them. Something other than 0 is behind the 88 bytes",
+    );
+    const MMAP_PRIVATE: u64 = 0x22;
+    let pages = must(call(
+        MMAP,
+        [0, 2 * PAGE as u64, 3, MMAP_PRIVATE, u64::MAX, 0],
+    ));
+    let next = pages + PAGE as u64;
+    let with_8_more = next - LEN - 8;
+    for at in [next - 8, next] {
+        // SAFETY: both pages are there, they're this program's, and nobody else has them.
+        unsafe { (at as *mut u64).write(1) }
+    }
+    must(call(MPROTECT, [next, PAGE as u64, 0]));
+    say(
+        b"  the second one, and it's still in the first ",
+        clone3(with_8_more, LEN + 16),
+    );
+    must(call(MPROTECT, [next, PAGE as u64, 3]));
+    must(call(MPROTECT, [pages, PAGE as u64, 0]));
+    say(
+        b"  the first one, with the 88 bytes ",
+        clone3(next - LEN, LEN + 8),
     );
 
     title(b"CLONE_INTO_CGROUP with a descriptor that is closed, and");

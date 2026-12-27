@@ -3,7 +3,10 @@ use crate::{AccessError, Space, Sys, TouchError};
 use carrick_arch::{Access, Arch, PAGE, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
 use carrick_wire::{Count, Racy, check, index, must, wrong};
-use core::iter::{Empty, empty};
+use core::{
+    iter::{Empty, empty},
+    num::NonZeroU64,
+};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +42,12 @@ impl UserRange {
             len: self.len.checked_sub(n)?,
         };
         Some((UserRange { len: n, ..self }, rest))
+    }
+    /// How many bytes from its first one to the next address behind it that can be divided by `n`: 1 to `n`.
+    ///
+    /// Bare: what an address is divided by, and a count of bytes.
+    pub fn to_a_multiple_of(self, n: NonZeroU64) -> u64 {
+        n.get().saturating_sub(self.start % n)
     }
 }
 
