@@ -70,15 +70,13 @@ carrick_wire::mistakes! {
     /// The list names the place, and the test goes wherever chance wants all the same.
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
     /// The budget of a program ends before all of its places have had their turn, and chance decides which ones have.
-    APlaceIsLeftToChance => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "chance decides about"];
-    /// Most places of a program are never reached, and the test is green.
-    ManyPlacesMayBeLeft => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "nobody minds how many are left"];
-    /// The run that makes the list went a rare way, so its places never come again, and nobody makes another list.
-    ARareListIsTheOnlyOne => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "a rare order has made the only list"];
-    /// A program that runs the same way each time doesn't get to its place, and nobody finds that odd.
-    AnyRunMayMiss => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "nobody minds that no run got there"];
-    /// A run never gets to its place, and that counts as tried.
-    AMissedPlaceIsTried => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "it says that it was at"];
+    APlaceIsLeftToChance => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "chance decides about"];
+    /// A run doesn't get to its place, and nobody finds that odd.
+    AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
+    /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
+    AProgramLosesItsMark => [
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];

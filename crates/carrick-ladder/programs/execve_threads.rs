@@ -7,6 +7,7 @@
 //!
 //! - `execve_threads` asks while the others sleep in calls or compute: [`Sleepers`].
 //! - `execve_threads fails` asks what becomes of them if there is no new program.
+//! - `execve_threads takes-turns` and `execve_threads fails-in-turns` ask the same, and nobody computes for long: [`TAKE_TURNS`].
 //! - `execve_threads together` asks what comes of two threads that do it at once, and of one that does it beside a `fork` or the end of
 //!   the process. Which of them is first is luck. So it asks many times, and only for what holds in each case.
 //! - `execve_threads pair-…` asks once for one of these pairs: [`PAIRS`]. That is short enough for a test that makes it stumble at each place.
@@ -15,7 +16,7 @@
 
 use core::{
     ffi::CStr,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 mod shared;
@@ -52,6 +53,9 @@ fn another_does(does: extern "C" fn(u64)) -> ! {
     Thread::new(does, 0);
     sleep()
 }
+/// `takes-turns` and `fails-in-turns` do what the program does with no argument and with `fails`. But no thread of theirs computes for as
+/// long as the others want something, so with one CPU they run the same way each time, and a test can go to each of their places.
+static TAKE_TURNS: AtomicBool = AtomicBool::new(false);
 fn sleep() -> ! {
     let word = AtomicU32::new(0);
     loop {
@@ -62,7 +66,7 @@ fn sleep() -> ! {
 /// The new program asks what is left. Before that, its process has given it its number, its parent's, and those of its threads.
 fn beside_sleepers() {
     fn becomes_another() -> ! {
-        let sleepers = Sleepers::begin();
+        let sleepers = Sleepers::begin(TAKE_TURNS.load(Ordering::SeqCst));
         let me = must(call(GETPID, []));
         let mut numbers = [0; Sleepers::ALL + 4];
         numbers[0] = me as i64;
@@ -210,7 +214,7 @@ fn fails() {
     /// One text can't be longer than 32 pages.
     static mut LONG: Memory<{ 33 * PAGE }> = Memory([0; 33 * PAGE]);
     fn tries() {
-        let sleepers = Sleepers::begin();
+        let sleepers = Sleepers::begin(TAKE_TURNS.load(Ordering::SeqCst));
         let me = must(call(GETPID, []));
         let mine = must(call(GETTID, []));
         let is_there = |thread: u64| i64::from(call(TGKILL, [me, thread, 0]) == 0);
@@ -473,14 +477,15 @@ extern "C" fn makes_processes(_: u64) {
 
 fn main(start: Start) {
     PATH.store(&raw const start.path as u64, Ordering::SeqCst);
+    TAKE_TURNS.store(start.part.ends_with(b"turns"), Ordering::SeqCst);
     match start.part {
-        b"" => {
+        b"" | b"takes-turns" => {
             beside_sleepers();
             whose_signals();
         }
         b"after" => after(),
         b"signals" => signals_after(),
-        b"fails" => fails(),
+        b"fails" | b"fails-in-turns" => fails(),
         b"together" => together(),
         b"begins" => begins(),
         b"takes-children" => takes_children(),

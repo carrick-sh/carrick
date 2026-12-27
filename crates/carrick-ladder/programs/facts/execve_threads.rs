@@ -39,17 +39,35 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
-            stumbles: OF_THREADS_THAT_COMPUTE,
             after: AFTER,
             ..Facts::of(Case::plain("execve_threads"))
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
-            stumbles: OF_THREADS_THAT_COMPUTE,
             after: AFTER,
             ..Facts::of(Case {
                 name: "execve_threads-fails",
                 args: &["fails"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-takes-turns",
+                args: &["takes-turns"],
+                ..Case::plain("execve_threads")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            after: AFTER,
+            stumbles: OF_THREADS,
+            ..Facts::of(Case {
+                name: "execve_threads-fails-in-turns",
+                args: &["fails-in-turns"],
                 ..Case::plain("execve_threads")
             })
         },

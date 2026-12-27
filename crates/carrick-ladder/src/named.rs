@@ -132,7 +132,7 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
         Stumbles::Nowhere(_) | Stumbles::AtNight(_) => true,
         Stumbles::AsTimeAllows
         | Stumbles::Everywhere(_)
-        | Stumbles::EachPlaceToo { .. }
+        | Stumbles::EachPlaceToo(_)
         | Stumbles::InParts(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
@@ -217,12 +217,7 @@ pub fn has_time_for_all(only: Option<&str>) -> bool {
 }
 /// Runs a test with nothing planted: all of its cases, and then each of these alone. The first run that doesn't pass is the last one.
 pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
-    let says_what_is_left = |ran: &Ran| {
-        let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
-        left_out.for_each(|line| println!("{line}"))
-    };
     let mut all = run(None);
-    says_what_is_left(&all);
     for case in alone {
         if all.how != How::Passed {
             break;
@@ -233,7 +228,8 @@ pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
             case.name,
             ran.took.as_secs_f64()
         );
-        says_what_is_left(&ran);
+        let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
+        left_out.for_each(|line| println!("{line}"));
         all = Ran {
             how: if wrong!(NobodyHearsOfARunAlone) {
                 all.how

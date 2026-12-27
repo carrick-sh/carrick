@@ -802,8 +802,7 @@ pub fn a_moment() {
     until(|| time_by(MONOTONIC) >= end);
 }
 const F_SETPIPE_SZ: u64 = 1031;
-/// Threads of this process that wait for what never comes, each in another call, and one that only computes. If one of them comes back,
-/// its process ends with 98.
+/// Threads that wait for what never comes, each in another call, and one that computes. If one comes back, its process ends with 98.
 pub struct Sleepers {
     pub threads: [Thread; Sleepers::ALL],
     /// The one that a thread waits for. It ends when this process does, or runs another program.
@@ -813,9 +812,9 @@ static ABOUT_TO_SLEEP: AtomicUsize = AtomicUsize::new(0);
 static NEVER_WOKEN: AtomicU32 = AtomicU32::new(0);
 impl Sleepers {
     pub const ALL: usize = 6;
-    /// They are all there when this comes back.
+    /// All are there when this comes back. If they take turns, nobody computes for long or looks at a clock, and one CPU needs no slices.
     #[track_caller]
-    pub fn begin() -> Sleepers {
+    pub fn begin(take_turns: bool) -> Sleepers {
         /// For a sleeper: its call has come back.
         fn back(answer: i64) -> ! {
             say(
@@ -833,8 +832,7 @@ impl Sleepers {
         }
         extern "C" fn reads(from: u64) {
             is_ready();
-            let mut number = 0;
-            back(call(READ, [from, &raw mut number as u64, 8]))
+            back(call(READ, [from, &mut 0u64 as *mut u64 as u64, 8]))
         }
         extern "C" fn writes(to: u64) {
             static ROOM: Memory<PAGE> = Memory([0; PAGE]);
@@ -849,13 +847,14 @@ impl Sleepers {
         }
         extern "C" fn sleeps(_: u64) {
             is_ready();
-            let long = [1000u64, 0];
-            back(call(NANOSLEEP, [long.as_ptr() as u64]))
+            back(call(NANOSLEEP, [[1000u64, 0].as_ptr() as u64]))
         }
-        extern "C" fn computes(_: u64) {
+        extern "C" fn computes(take_turns: u64) {
             is_ready();
             loop {
-                core::hint::spin_loop()
+                if take_turns != 0 {
+                    must(call(SCHED_YIELD, []));
+                }
             }
         }
         ABOUT_TO_SLEEP.store(0, Ordering::SeqCst);
@@ -868,8 +867,7 @@ impl Sleepers {
         if child == 0 {
             // Its parent has the other end alone, so this comes back when that one has gone.
             must(call(CLOSE, [stays[1]]));
-            let mut number = 0;
-            must(call(READ, [stays[0], &raw mut number as u64, 8]));
+            must(call(READ, [stays[0], &mut 0u64 as *mut u64 as u64, 8]));
             exit(0)
         }
         must(call(FCNTL, [full[1], F_SETPIPE_SZ, PAGE as u64]));
@@ -879,11 +877,13 @@ impl Sleepers {
             Thread::new(writes, full[1]),
             Thread::new(waits_for, child),
             Thread::new(sleeps, 0),
-            Thread::new(computes, 0),
+            Thread::new(computes, take_turns.into()),
         ];
-        until(|| ABOUT_TO_SLEEP.load(Ordering::SeqCst) == Sleepers::ALL);
-        until(|| Sleepers::on_the_number() == 1);
-        a_moment();
+        let are_ready = || ABOUT_TO_SLEEP.load(Ordering::SeqCst) == Sleepers::ALL;
+        until(|| are_ready() && Sleepers::on_the_number() == 1);
+        if !take_turns {
+            a_moment()
+        }
         Sleepers { threads, child }
     }
     /// How many of them sleep at the futex: 1, as long as they live.
