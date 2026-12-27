@@ -33,11 +33,50 @@ use core::{
     ptr::NonNull,
     slice,
     sync::atomic::{
-        AtomicU32, AtomicU64,
+        AtomicU32, AtomicU64, AtomicUsize,
         Ordering::{self, AcqRel, Acquire, Relaxed, Release},
         fence,
     },
 };
+
+/// A TRIAL, only to measure. A few free frames for each CPU, which takes from there and gives back there without a
+/// lock. For the rest of the kernel they are out. Nobody gets them back when memory is short, and no model checks it.
+/// Only its own CPU touches one, and never while it sleeps, as with the drain list.
+#[repr(align(128))]
+struct Magazine {
+    /// Bare: a count of frames.
+    len: AtomicUsize,
+    /// Twice the frame's number, and one more if somebody has had it.
+    frames: [AtomicU64; Magazine::ROOM],
+}
+static MAGAZINES: [Magazine; 64] = [const {
+    Magazine {
+        len: AtomicUsize::new(0),
+        frames: [const { AtomicU64::new(0) }; Magazine::ROOM],
+    }
+}; 64];
+impl Magazine {
+    const ROOM: usize = 32;
+    const HALF: usize = 16;
+    fn mine<S: Sys>() -> &'static Magazine {
+        &MAGAZINES[S::A::cpu().id.0 as usize]
+    }
+    fn push(&self, frame: Frame, used: bool) -> bool {
+        let len = self.len.load(Relaxed);
+        if len >= Self::ROOM {
+            return false;
+        }
+        self.frames[len].store(frame.0 * 2 + u64::from(used), Relaxed);
+        self.len.store(len + 1, Relaxed);
+        true
+    }
+    fn pop(&self) -> Option<(Frame, bool)> {
+        let len = self.len.load(Relaxed).checked_sub(1)?;
+        self.len.store(len, Relaxed);
+        let word = self.frames[len].load(Relaxed);
+        Some((Frame(word / 2), word % 2 == 1))
+    }
+}
 
 /// Memory ran out. Always possible, and never fatal by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -948,6 +987,9 @@ impl<S: Sys> Frames<S> {
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
         may_run_out::<S>()?;
+        if let Some(run) = self.from_magazine(at) {
+            return Ok(self.counts(run));
+        }
         let may = match self.take_from_pocket(at) {
             PocketTry::Got(frame) => return Ok(frame),
             PocketTry::NoPocket => None,
@@ -971,6 +1013,28 @@ impl<S: Sys> Frames<S> {
     ) -> Result<Counted<S>, NoMemory> {
         why.may_come()?;
         Ok(self.counts(self.take_run(at, 0)?))
+    }
+    /// One frame of this CPU's [`Magazine`], which gets more in one hold if it has none.
+    fn from_magazine<H: MaySleep>(&self, at: &mut At<'_, H>) -> Option<Run<S>> {
+        let found = Magazine::mine::<S>().pop();
+        let (first, used) = match found {
+            Some(found) => found,
+            None => {
+                let some = Pages(Magazine::HALF);
+                let (run, used) = self.free.with(at, |free, _| free.pocket_there_now(some))?;
+                let (many, first) = (run.frames(), run.into_first());
+                // Nothing sleeps from here on, so this is one CPU's.
+                let mine = Magazine::mine::<S>();
+                for frame in (first.0 + 1..first.0 + many as u64).rev().map(Frame) {
+                    self.set(frame, Now::Nothing);
+                    must(mine.push(frame, used).then_some(()), "it was empty")
+                }
+                (first, used)
+            }
+        };
+        self.set(first, Now::Out);
+        let from = PhantomData;
+        Some(self.begins((Run { first, n: 0, from }, used)))
     }
     /// Takes one frame from this CPU's [`Pocket`], refilling it in one aligned run under `HeapL`
     /// if it is empty and no waiter stands in line. Checks whether a pocket is wired before asking
@@ -1168,6 +1232,9 @@ impl<S: Sys> Frames<S> {
     ) -> Result<Singles<S>, NoMemory> {
         may_run_out::<S>()?;
         let may = if many == Pages(1) {
+            if let Some(run) = self.from_magazine(at) {
+                return Ok(Singles::of(self.counts(run)));
+            }
             match self.take_from_pocket(at) {
                 PocketTry::Got(frame) => return Ok(Singles::of(frame)),
                 PocketTry::NoPocket => None,
@@ -1218,6 +1285,9 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
         if !S::may_allocate() {
             return Err(NoMemory.into());
+        }
+        if let Some(run) = self.from_magazine(at) {
+            return Ok(run);
         }
         let found = (self.free).with(at, |free, _| free.there_now(Lengths([0, 0]), Owners::One));
         found
@@ -2212,10 +2282,55 @@ impl<S: Sys> Drop for Counted<S> {
             if wrong!(TheLastCountForgetsTheFrame) {
                 return;
             }
+            let mine = Magazine::mine::<S>();
+            if mine.len.load(Relaxed) < Magazine::ROOM {
+                // SAFETY: that was the last count.
+                unsafe { poison(S::A::window(self.frame), PAGE) };
+                mine.push(self.frame, true);
+                return;
+            }
             // SAFETY: that was the last count.
-            unsafe { bury::<S>(self.frame, 0) }
+            unsafe { bury_half::<S>(self.frame, mine) }
         }
     }
+}
+/// The magazine is full. Half of it goes back with this one, in one hold.
+///
+/// # Safety
+/// As for [`bury`].
+unsafe fn bury_half<S: Sys>(first: Frame, mine: &Magazine) {
+    #[repr(C)]
+    struct Dead {
+        errand: Errand,
+        all: [Frame; Magazine::HALF + 1],
+    }
+    unsafe fn give_back<S: Sys>(dead: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: it was written below, and an errand runs once.
+        let Dead { all, .. } = unsafe { dead.cast::<Dead>().read() };
+        // SAFETY: nobody uses the frame.
+        unsafe { poison(dead.cast(), PAGE) };
+        let frames = &S::memory().frames;
+        frames.free.with(at, |free, _| {
+            for frame in all {
+                frames.give(free, frame, 0);
+                free.came_back(1, 1);
+            }
+            // SAFETY: looking doesn't sleep.
+            if unsafe { S::drain_list(|list| list.is_the_end()) } {
+                gave_all(free)
+            }
+        })
+    }
+    let mut all = [first; Magazine::HALF + 1];
+    for frame in &mut all[1..] {
+        *frame = must(mine.pop(), "it was full").0
+    }
+    let errand = Errand {
+        next: Cell::new(None),
+        run: give_back::<S>,
+    };
+    // SAFETY: the caller's, and the errand comes first.
+    unsafe { leave_errand::<S, _>(first, Dead { errand, all }) }
 }
 
 /// Proof that one owner count has been taken on a [`List`](crate::list::List)'s frame.
