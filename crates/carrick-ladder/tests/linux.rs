@@ -2300,8 +2300,7 @@ mod on_carrick {
                 let machine = start(kernel, None);
                 runs(&machine, &Case::into_nothing(&all));
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
-                // `rseq` is off at first, so that is how the program was meant to find it.
-                let want = (all.len() - calls_of(Feature::Rseq).count()) as u64;
+                let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
             // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
