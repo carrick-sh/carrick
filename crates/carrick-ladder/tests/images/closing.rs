@@ -13,6 +13,7 @@ use carrick_ladder::{
     native::{Linux, NativeRecord, RecordStatus, early_record_of, record_of},
     packed::with_the_lines,
     programs::{self, Case, Finds, Rounds, Runs, TargetArch, Timed},
+    rounds::{self, Cut, Did},
     run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
@@ -696,6 +697,9 @@ fn the_plainest() -> &'static str {
         TargetArch::Aarch64 => "GLIBC_TUNABLES=glibc.cpu.name=generic",
     }
 }
+/// The one line whose child and parent have the same pages and go on at once. For a program dash lends its memory and sleeps until its child has
+/// another one. So there a cut changes nothing.
+const A_FORK: &str = "(:)";
 /// The image has a digest, there is one CPU, and the C library takes [`the_plainest`]. So each number is the same each time. They are
 /// what `DESIGN.md`, section 7, "Speed", and `SLICE3.md`, 3.6, ask for:
 ///
@@ -731,7 +735,7 @@ const COSTS: [Line; 8] = [
         }),
     },
     Line {
-        does: "(:)",
+        does: A_FORK,
         x86_64: Some(Cost {
             calls: 9,
             faults: 27,
@@ -864,11 +868,12 @@ const COSTS: [Line; 8] = [
         }),
     },
 ];
-/// So many rounds, in the shell, on one CPU, where nothing depends on who is faster. What twice as many cost more is what so many
-/// cost.
-fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
-    const ROUNDS: u64 = 100;
-    let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
+/// So often is each line done, and then twice as often.
+const LINES: u64 = 100;
+/// So many rounds, in the shell, on one CPU, and twice as many. Nothing depends on who is faster there. What the clock may change is what
+/// `cut` says, and nothing if nobody was cut: [`carrick_ladder::rounds`]. Says what each round costs, and that's what is `listed` if it can be.
+fn each_round(image: &Image, does_it: &str) -> impl Fn(Count, Option<u64>, Cut) -> u64 {
+    let [some, twice] = [LINES, 2 * LINES].map(|rounds| {
         let machine = machine(1);
         // Both numbers have as many digits, and so have all that the shell counts with.
         let (from, to) = (1_000, 1_000 + rounds);
@@ -880,15 +885,20 @@ fn each_round(image: &Image, does_it: &str) -> impl Fn(Count) -> u64 {
         stop(machine)
     });
     let does_it = does_it.to_owned();
-    move |what| {
-        let [some, twice] = [&some, &twice].map(|all| all.kernel[what as usize]);
-        let more = twice - some;
+    move |what, listed, cut| {
+        let runs = [&some, &twice].map(|all| Did::of(&all.kernel, what));
+        let is_right = |each: &u64| cut.each_did(LINES as i64, runs, *each as i64).is_ok();
+        if let Some(listed) = listed.filter(is_right) {
+            return listed;
+        }
+        let more = twice.kernel[what as usize] - some.kernel[what as usize];
+        let cuts = runs.map(|run| run.cuts);
         assert_eq!(
-            more % ROUNDS,
+            more % LINES,
             0,
-            "{does_it}: not each round costs the same {what:?}"
+            "{does_it}: not each round costs the same {what:?}, and {cuts:?} cuts can't explain that"
         );
-        more / ROUNDS
+        more / LINES
     }
 }
 #[test]
@@ -906,26 +916,40 @@ fn what_a_start_costs() {
                 Count::FrameUnused,
                 Count::WantedSoon,
             ] {
-                assert_eq!(each(nothing), 0, "{nothing:?} for {}", line.does)
+                let each = each(nothing, Some(0), Cut::CHANGES_NOTHING);
+                assert_eq!(each, 0, "{nothing:?} for {}", line.does)
             }
-            assert_eq!(
-                each(Count::FrameBack),
-                each(Count::FrameOut),
-                "{}",
-                line.does
-            );
             let listed = match host() {
                 TargetArch::X86_64 => line.x86_64,
                 TargetArch::Aarch64 => line.aarch64,
             };
+            let of = |one: fn(&Cost) -> u64| listed.as_ref().map(one);
+            let exact = |what, listed| each(what, listed, Cut::CHANGES_NOTHING);
+            let rights = |cost: &Cost| cost.rights.unwrap_or(0);
+            let [copied, back] =
+                [of(|cost| cost.copied), of(rights)].map(|n| n.unwrap_or(0) as i64);
+            let with_cuts = |what, listed| {
+                let cut = match line.does {
+                    A_FORK => rounds::of_a_shells_fork(copied, back, what),
+                    _ => Cut::CHANGES_NOTHING,
+                };
+                each(what, listed, cut)
+            };
+            let frames = of(|cost| cost.frames);
+            assert_eq!(
+                exact(Count::FrameBack, frames),
+                exact(Count::FrameOut, frames),
+                "{}",
+                line.does
+            );
             let asked = listed.is_none_or(|listed| listed.rights.is_some());
             let costs = Cost {
-                calls: each(Count::Call),
-                faults: each(Count::Fault),
-                flushes: each(Count::Flush),
-                rights: asked.then(|| each(Count::RightBack)),
-                copied: each(Count::PageCopied),
-                frames: each(Count::FrameOut),
+                calls: exact(Count::Call, of(|cost| cost.calls)),
+                faults: with_cuts(Count::Fault, of(|cost| cost.faults)),
+                flushes: with_cuts(Count::Flush, of(|cost| cost.flushes)),
+                rights: asked.then(|| with_cuts(Count::RightBack, of(rights))),
+                copied: exact(Count::PageCopied, of(|cost| cost.copied)),
+                frames: exact(Count::FrameOut, frames),
             };
             if listed != Some(costs) {
                 wrong.push(format!(

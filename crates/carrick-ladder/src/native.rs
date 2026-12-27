@@ -296,6 +296,35 @@ pub fn records_dir() -> PathBuf {
 pub fn record_path(name: &str, arch: TargetArch) -> PathBuf {
     records_dir().join(arch.name()).join(format!("{name}.json"))
 }
+/// The record for an older Linux release, beside the main one.
+pub fn older_record_path(name: &str, version: &str, arch: TargetArch) -> PathBuf {
+    records_dir()
+        .join(arch.name())
+        .join(format!("{name}-linux-{version}.json"))
+}
+/// Whether `kernel` (from `/proc/sys/kernel/osrelease`) is release `version` (`MAJOR.MINOR`).
+pub fn kernel_is_version(kernel: &str, version: &str) -> bool {
+    kernel == version
+        || kernel
+            .strip_prefix(version)
+            .is_some_and(|rest| rest.starts_with(['.', '-']))
+}
+/// The older Linux release whose record should be used when running `case` on `kernel`, if any.
+pub fn older_linux_for(case: &Case, kernel: &str) -> Option<&'static str> {
+    crate::facts::otherwise_on_linux(case.name)
+        .iter()
+        .find_map(|older| {
+            let matches = kernel_is_version(kernel, older.version) || wrong!(OlderRecordOnAnyLinux);
+            matches.then_some(older.version)
+        })
+}
+/// The record path to compare real Linux on `kernel` against for `case`.
+pub fn record_path_for_linux(case: &Case, arch: TargetArch, kernel: &str) -> PathBuf {
+    match older_linux_for(case, kernel) {
+        Some(version) => older_record_path(case.name, version, arch),
+        None => record_path(case.name, arch),
+    }
+}
 /// The same for a slice that hasn't begun: [`early`]. They have a folder of their own, so that nobody takes one of
 /// them for something that carrick can do.
 pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
@@ -325,6 +354,29 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
     record_in(&kept(case, &record_path(case.name, arch))?, case, arch)
+}
+/// What real Linux on `kernel` said to `case`: the main record unless `case` names an older
+/// Linux version that matches `kernel`.
+pub fn record_of_on_linux(
+    case: &Case,
+    arch: TargetArch,
+    kernel: &str,
+) -> Result<NativeRecord, RecordError> {
+    let Some(version) = older_linux_for(case, kernel) else {
+        return record_of(case, arch);
+    };
+    let path = older_record_path(case.name, version, arch);
+    let record = record_in(&kept(case, &path)?, case, arch)?;
+    if !kernel_is_version(&record.kernel, version) {
+        return Err(RecordError::OutputMismatch {
+            detail: format!(
+                "{} was recorded on kernel {:?}, not Linux {version}",
+                path.display(),
+                record.kernel
+            ),
+        });
+    }
+    Ok(record)
 }
 fn kept(case: &Case, path: &Path) -> Result<String, RecordError> {
     fs::read_to_string(path).map_err(|why| {

@@ -28,6 +28,8 @@ carrick_wire::mistakes! {
         "carrick-ladder nothing_is_left_after_a_program"
             says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
             says "STACK: the threads don't have the stacks that are out"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
@@ -168,13 +170,19 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// Whoever computes loses its CPU at once if somebody else wants it.
+    ///
+    /// No other test may count on a whole slice. So with this planted all others still pass: `scripts/short-slices.sh`.
+    ASliceIsNothing => ["carrick-ladder a_slice_ends_each_three_ms_and_never_alone"
+        says "no slice alarm before 3 ms"];
     /// A thread that computes never has its slice ended.
     ASliceNeverEnds => [
         "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
-        says "alone on CPU must set no alarm"];
+        says "alone on CPU must set no alarm",
+        "carrick-ladder what_nobody_waits_for_costs_exactly_this" says "Alarm: "];
     /// Each queued thread interrupts a busy CPU instead of waiting for slices.
     EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
         says "no interrupt"];

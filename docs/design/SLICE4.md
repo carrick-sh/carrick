@@ -401,9 +401,11 @@ One lock more took away four fifths of what all of them together do. It is the l
 | The child of a `vfork` has a thread | its parent goes on when the child's *first* thread has left, even if the other one still has the memory. If only the other one leaves, the parent goes on waiting |
 | The parent of a `vfork` is killed while it waits | it ends at once, and the child goes on in the same memory |
 | Its siblings meanwhile | run. If one calls `exit_group`, the process ends, and the child goes on |
-| The same parent gets SIGSTOP | nobody stops and nobody hears of a stop until the child has let go. Its other threads run on. Then all of them stop, before the first one goes on *(record `lent-stops`)* |
+| The parent's first thread waits, and the process gets SIGSTOP | nobody stops and nobody hears of a stop until the child has let go. Its other threads run on. Then all of them stop, before the first one goes on *(record `lent-stops`)* |
 | Only another thread of it gets that, with `tgkill` | that one stops at once. Its parent hears of the stop only when the child has let go *(the same)* |
 | SIGCONT comes after that, before the child lets go | there never was a stop, and nobody hears of one *(the same)* |
+| *Another* thread of the parent waits, and the process gets SIGSTOP | its first thread stops at once. Its parent hears of the stop only when the child has let go *(record `lent-stops-beside`)* |
+| SIGCONT comes after that, before the child lets go | the first thread runs on, and its parent hears at once that the process goes on *(the same)* |
 | The child of such a parent is stopped | the parent sleeps on. Its other threads hear of the stop *(the same)* |
 | `CLONE_VM`, and the parent ends first | the child goes on in the memory, and has another parent *(record `lent`)* |
 | Robust list of a child | none, whatever it shares *(record `lent`)* |
@@ -787,7 +789,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 
 1. **The robust list** (set_robust_list(2). The list's form is in musl's source, and what Linux does with it was asked). For each entry, at most 2,048, and at last the one that was in the making: if the word has this thread's number, it becomes `FUTEX_OWNER_DIED`, with `FUTEX_WAITERS` as it was, by compare-and-swap. If somebody waits, one is woken, by the key that isn't private. The first bad address ends the walk. An entry marked as a mutex with priorities is changed, and nobody is woken.
 2. **The word** becomes 0, and one is woken by the key that isn't private. **Only if somebody else has this memory.**
-3. **The number is free** (`thread_goes`), and not before: whoever got it while a mutex still says it would seem to own that mutex.
+3. **The number is free** (`thread_goes`), and not before: whoever got it while a mutex still says it would seem to own that mutex. **There is one exception:** a thread that isn't the first and calls `execve` has the process's number before its farewell (4.9), as on Linux. A mutex with its old number stays as it is *(record `execve_shared`)*.
 
 - **What if a page is missing, and there is no memory for it?** `DESIGN.md:494` wants a reserve that only leaving threads may use. *I'd leave it out:* the process ends as `OutOfMemory`, which is what slice 2 decided for a page fault without memory. If the word is in private memory, everybody who could wait there ends with it. If it's in shared memory, other processes may wait for a robust mutex. But that word's page and its entry are there, because this thread has written to it to take the mutex. So it takes no memory. The walk only has to go on behind a word that it couldn't write. Then nobody waits for ever, and a mechanism with its own tests goes away. **This changes the design's words** (section 4).
 - **A list in a loop can't hold up a CPU:** 2,048 entries are one long stretch without a call. After each 64 it drains and gives way.
@@ -893,7 +895,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 1. **All that can fail.** The others still run, and notice nothing. If it fails, nobody has been hurt *(record `execve_threads fails`)*.
 2. **`narrow`:** no thread can join any more, and everybody but T is told to go, 16 in one hold (4.3). T waits until it is the only one, and holds nothing meanwhile. If the process ends, or if another thread was first, T goes like the rest: its `execve` never returns.
-3. **The names.** If T isn't F, it takes F's number, and its own is free. That is one hold of the family's lock, and T's robust list moves with it. T's signals don't move: they are kept by a number that each process gives its own threads, and no two of them ever get the same one.
+3. **The names.** If T isn't F, it takes F's number, and its own is free. That is one hold of the family's lock, and T's robust list moves with it. T's signals don't move: they are kept by `Nth`, which each process counts for itself and gives to one thread only, and the entry of a number says which `Nth` it means. If they moved, a signal's walk could miss T (`model/names.rs`).
 4. **The farewell** (4.6), in the old memory, with proof that T is alone. **It comes after the names:** Linux marks a lock in T's list that has the *process's* number, and leaves one with T's old number as it is *(record `execve_shared`)*. T's word for `CLONE_CHILD_CLEARTID` is cleared only if another process still has this memory *(the same record)*.
 5. `commit_space`. Then handlers, the other stack, and the registers.
 6. `reopen`. **From here on the process may have threads again.**
@@ -903,13 +905,15 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 **`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's *first thread* has the other side, and nobody else takes it from there. It goes back when that thread leaves, or with the new program if that thread is the one that calls `execve`. The child's other threads may still be in the memory then *(record `clone-vfork`)*. If the first thread is also the last, the process lets go of the memory before that. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(record `vforks`)*.
 
-**What is there:** `narrow`, `commit_space` and `reopen`, and the models below. **What is missing:** steps 3 and 4. So `execve` from any thread but the first is still an unwritten case.
+**What is there:** all steps but one half of step 4: the robust list, which comes with #5197 and then moves with the name. So any thread may call `execve`, and `execve_shared` disagrees with its record only about locks.
 
-*Tests on `main`,* in the kernel's model: `threads.rs` has one sibling that leaves by itself, ends the process, makes a thread, or wants to be alone too, and a kill. `forks.rs` has one that forks. `alone.rs` has two that want to be alone beside a kill, a sibling that has lent its memory, and two that lend it at once. `lends.rs` has a child with two threads that has borrowed memory: either of them leaves or becomes another program, also beside a kill. On the fake CPU: `a_borrowers_first_thread_leaves` and `a_borrowers_second_one_leaves`. On real CPUs: `a_thread_is_alone_and_makes_others_again` and `sleepers_hear_that_one_wants_to_be_alone`.
+*Tests on `main`,* in the kernel's model: `threads.rs` has one sibling that leaves by itself, ends the process, makes a thread, or wants to be alone too, and a kill. `forks.rs` has one that forks. `alone.rs` has two that want to be alone beside a kill, a sibling that has lent its memory, and two that lend it at once. `lends.rs` has a child with two threads that has borrowed memory: either of them leaves or becomes another program, also beside a kill. On the fake CPU: `a_borrowers_first_thread_leaves` and `a_borrowers_second_one_leaves`. On real CPUs: `a_thread_is_alone_and_makes_others_again`, `sleepers_hear_that_one_wants_to_be_alone` and `one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone`.
 
-*Tests to come,* with steps 3 and 4: `execve_threads`, `execve_shared`, `forkexecpthread`. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `an_exec_from_each_thread`, `a_kill_at_each_step_of_an_exec`, `a_siblings_open_pipe_is_closed`, `the_holds_of_an_exec_are_short`, `execs_leave_nothing`. In the model: `a_name_beside_a_signal`, `a_name_beside_a_fork_elsewhere`.
+*With steps 3 and 4:* all cases of `execve_threads`. On the fake CPU, in `execs.rs`, and each for the first thread and for another one: `an_exec_waits_for_a_sibling_in_each_wait`, `a_kill_at_each_step_of_an_exec`, `a_siblings_open_pipe_is_closed`, `an_exec_says_farewell_to_whoever_has_the_memory`, a farewell at a bad place and one without memory. For another thread than the first: `the_holds_of_an_exec_are_short` and `execs_leave_nothing`. In the model, `names.rs`: signals and a fork elsewhere beside the new name.
 
-*Planted, on `main`:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `ALoanWakesTheProcess`, `ADeadLenderKeepsTheChild`, `ALoanGoesBeforeTheMemory`, `ALoanGoesWithTheLastThread`, `AnyThreadGivesALoanBack`. A kill beside somebody who waits to be alone has two: `TheLoneOneIsForgotten`, where nobody tells that one, and `AnExecCantBeKilled`, where nobody writes it down. *To come:* `TheOldNumberStays`, `TheNewProgramHasItsThreadsNumber`, `TheNameComesInTwoHolds`, `TheFirstOnesSignalsStay`, `AFarewellUnderTheOldNumber`. That nothing closes beside a sibling needs none: the type `Sole` holds it.
+*Tests to come:* `execve_shared`, with the robust list.
+
+*Planted, on `main`:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `ALoanWakesTheProcess`, `ADeadLenderKeepsTheChild`, `ALoanGoesBeforeTheMemory`, `ALoanGoesWithTheLastThread`, `AnyThreadGivesALoanBack`, `AThreadGoesWithItsLoan`, `TheLoneOneHasToGoToo`, `AllHearInOneHold`, `TheOldNumberStays`, `TheNewProgramHasItsThreadsNumber`, `TheNameComesInTwoHolds`, `AThreadKeepsItsOldNumber`, `SignalsMoveWithAName`, `AnExecSaysNoFarewell`, `ABadPlaceEndsTheProcess`. A kill beside somebody who waits to be alone has two: `TheLoneOneIsForgotten`, where nobody tells that one, and `AnExecCantBeKilled`, where nobody writes it down. *To come,* with the robust list: `AFarewellUnderTheOldNumber`. That nothing closes beside a sibling needs none: the type `Sole` holds it.
 
 **The idle check** looks for a thread that has to go because another one wants to be alone, and hasn't heard of it. `NarrowTellsNobody` has to be found with its words, so nobody can take that look away unnoticed.
 
@@ -934,9 +938,11 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 - **`clone3`** reads its record like any other argument of a program's: its size says how much is there. What it can refuse, and in which order, is in 4.0's list. A thread made by `clone3` may not name a signal for its end.
 - **The child has its own signals, descriptors and numbers,** as any other process. Only the memory is shared. So its `execve` narrows its own process, and its `close` closes only its own.
 - **Its other stack:** kept with `CLONE_VFORK`, none with `CLONE_VM` alone (sigaltstack(2)).
+- **Whose memory it is, and whether its parent waits, are two values.** `Cx::fork_with` copies the memory and `Cx::lend` shares it, and each hears from `Maker` whether this thread waits. A `Loan` only says that somebody waits for this child, and nothing of the memory.
+- **No child can close its parent's descriptors:** the table is a field of its own process, and nobody else can have it. So there is no mistake to plant for that until `CLONE_FILES` comes for a process.
 - **ENOSYS to `clone3` isn't a way out.** glibc then uses `clone`, and works *(asked)*, but the call would be counted each time.
 
-*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AChildClosesItsParentsFiles`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
+*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkAloneShares`, `VmAloneWaits`, `ACopysMakerGoesOn`, `AStackWithTwoOwners`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
 
 *Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`, and `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. No C library starts a program with one of them, as the table above shows *(decided 27 December, #5247)*. So `clone shares`, `clone parent` and `clone3 pidfd` wait for slice 5: `DESIGN.md`, section 7, says what it has to bring together.
 
@@ -1098,20 +1104,25 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 - **All 36 programs and ours,** also as a second container beside one that ends.
 - **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
 
-**Counts that must be exact before a timing is worth taking.** *(These are my predictions, but for the zeros, which are fixed.)*
+**Counts that must be exact before a timing is worth taking.** The program is `thread_costs`, and the tests are those in `tests/children.rs` that end with `costs_exactly_this` and are about threads.
 
 | What | Calls | Faults | Flushes | Copied pages | Switches | Wakes |
 |---|---|---|---|---|---|---|
 | A lock that nobody else wants, taken and given back | 0 | 0 | 0 | 0 | 0 | 0 |
 | A wake that finds nobody | 1 | 0 | 0 | 0 | 0 | 0 |
 | From one thread to another and back, on one CPU | 4 | 0 | 0 | 0 | 2 | 0 |
-| … on two | 4 | 0 | 0 | 0 | 2 at most, for the thread that sleeps each time | 2 at most |
-| A thread's whole life in memory that has been touched: made, ends, is waited for | 3 at most | 0 | 0 | 0 | 2 at most | 2 at most |
+| … on two | 4, and 6 at most | 0 | 0 | 0 | 2 at most, for the thread that sleeps each time | 2 at most |
+| A thread's whole life in memory that has been touched: made, ends, is waited for | 3, and on two CPUs 4 at most | 0 | 0 | 0 | 2 at most | 2 at most |
 | A new page, whatever number of threads there is | 0 | 1 | 0 | 0 | 0 | 0 |
+| 64 new pages in order, from the first one up, once 64 before them are touched | 0 | 1 | 0 | 0 | 0 | 0 |
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each turn also pays for the first read of the file, as somebody who starts a container does. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too. A process with threads has children too: `forks-beside-maps`, `forks-beside-writes`, `vforks-beside-maps` and `vforks-beside-writes` count the time of the children, one after the other, while another thread maps memory or writes. They don't say how much that thread gets done meanwhile (#5243).
+Two of these were predicted lower for two CPUs. A number is new before anybody is woken for it. So a wake may come late, find somebody who sleeps for the next one already, and make it ask once more. **No alarm** is a count too since #5195: `Count::Alarm` is 0 over the machine's whole life.
+
+**The clock may change three of them on one CPU:** calls, switches and `GaveWay`. If others wait, a thread loses its CPU after 3 ms, wherever it is, and on a busy host that comes at any moment. Without such a cut the numbers are exact. `carrick-ladder/src/rounds.rs` has the one rule for how far each cut may move one, with the reason, and every test in `children.rs` that asks for exact numbers goes through it. `fake_linux/clocks.rs` stops the clock and cuts each of these programs at every moment, at every two and at every three. So these bounds aren't guessed, and none is too large.
+
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: two sorts in each turn, each on a machine of its own. So each of carrick's sorts pays for the first read of the file, as somebody who starts a machine does. Docker's sorts don't, but for the first one: they share one host, and it keeps the file in its memory. That counts against us, and we leave it so. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too. A process with threads has children too: `forks-beside-maps`, `forks-beside-writes`, `vforks-beside-maps` and `vforks-beside-writes` count the time of the children, one after the other, while another thread maps memory or writes. They don't say how much that thread gets done meanwhile (#5243).
 
 **The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
 
@@ -1120,7 +1131,9 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | 2 | 1.88 | 1.21 |
 | 4 | 2.36 | 1.71 |
 
-The largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
+On an M4 with macOS 27 the same line took 1.04 times as long as in Docker with 2 CPUs, and 1.09 times with 4 *(the director's run of #5221)*.
+
+On KVM the largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 
@@ -1129,7 +1142,7 @@ The largest part of the difference is no thread and no lock. It's the first read
 - **Futexes:** 799 to 1,010 calls, and the number hardly grows with the lines. At 50 µs each, all of them would be about 4% of the time.
 - **Flushes:** none. Nothing that several threads have touched is unmapped before the end, but for a stack at each thread's end.
 
-*Planted:* `ACountIsRounded`.
+*Planted:* `ACountIsRounded`, `ACutExcusesEverything`, `ACutIsNoExcuse`, `AnAlarmForNobody`, `AWakeTakesTwoMore`, `AThreadTakesTwoMore`, `WhatNobodyTouchedIsFlushed`.
 
 *Done when* all of it holds on both hosts.
 

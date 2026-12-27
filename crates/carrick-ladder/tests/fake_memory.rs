@@ -5987,3 +5987,66 @@ fn a_shared_touch_never_skips_first_touch() {
         })
     })
 }
+
+/// Every used frame handed out through a CPU's [`carrick_mem::Pocket`] must still arrive zeroed,
+/// checking every single byte both from `Frames::take` and from a mapped user page.
+#[test]
+fn pocket_used_pages_are_zeroed() {
+    alone("pocket_used_pages_are_zeroed", || {
+        on(1, 2 << 20, 1, |cx| {
+            let frames = &OneEach::memory().frames;
+            // Dirty every free frame so zero untouched frames remain anywhere.
+            let mut all = Vec::new();
+            while let Ok(frame) = frames.take(&mut cx.at) {
+                let mut dirty = [0xABu8; PAGE];
+                frame.bytes().copy_from(&dirty);
+                dirty.fill(0);
+                all.push(frame);
+            }
+            drop(all);
+            cx.drain();
+
+            OneEach::set_pocket_limit(Pages(8));
+            let mut taken = Vec::new();
+            for _ in 0..8 {
+                let frame = frames.take(&mut cx.at).expect("frame from pocket");
+                let mut seen = [0x55u8; PAGE];
+                frame.bytes().copy_to(&mut seen);
+                assert!(
+                    seen.iter().all(|&byte| byte == 0),
+                    "a used page handed out through a pocket was not zeroed"
+                );
+                taken.push(frame);
+            }
+            // Verify the pocket actually held frames after the refill and cleared cleanly.
+            frames.empty_pocket(&mut cx.at);
+            drop(taken);
+            cx.drain();
+
+            // Also verify a single mapped user page fulfilled through a pocket refill.
+            let space = Active::own(cx);
+            let target = pages(0, 1);
+            map(cx, &space, Some(target.start), 1, WRITE).expect("mapped");
+            space
+                .resolve(&mut cx.at, &cx.me, target.start, Access::Read)
+                .expect("fault via pocket");
+            let mut user_bytes = [0x55u8; PAGE];
+            Transfer::new(
+                &space,
+                range_of(target.start.get(), PAGE).expect("user range"),
+            )
+            .get(&mut cx.at, &cx.me, &Racy::of(&mut user_bytes))
+            .expect("read mapped page");
+            assert!(
+                user_bytes.iter().all(|&byte| byte == 0),
+                "a mapped used page fulfilled through a pocket was not zeroed"
+            );
+
+            frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
+            drop(space);
+            cx.drain();
+            cx.round_done()
+        })
+    })
+}

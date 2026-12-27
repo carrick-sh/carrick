@@ -1,0 +1,230 @@
+//! What one round of some work costs, if every round costs the same, and how far the clock may change that.
+//!
+//! A thread keeps its CPU for one time slice if others wait for it. Then it's cut: another one goes on, wherever the first one just was.
+//! The clock decides where, and on a busy host those 3 ms go on while the host runs somebody else. So a cut may cost a switch more, or save
+//! a call. Without any the numbers are exact. With some, each may change a number by as much as its test says and gives a reason for, and
+//! nothing else may.
+use carrick_wire::{Count, wrong};
+
+/// What one machine has done, over its whole life.
+///
+/// Bare: both are counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Did {
+    pub times: i64,
+    /// So often has a thread lost its CPU without wanting to.
+    pub cuts: i64,
+}
+impl Did {
+    /// From all that it has counted.
+    pub fn of(counts: &[u64; Count::ALL], what: Count) -> Did {
+        let [times, slices, others] =
+            [what, Count::SliceEnd, Count::Preempted].map(|what| counts[what as usize] as i64);
+        Did {
+            times,
+            cuts: slices + others,
+        }
+    }
+}
+/// So much at most does a single cut change a number.
+///
+/// Bare: both are counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    pub less: i64,
+    pub more: i64,
+}
+impl Cut {
+    /// It's the same number, wherever a cut comes.
+    pub const CHANGES_NOTHING: Cut = Cut { less: 0, more: 0 };
+
+    /// Whether so many rounds have done something exactly `want` times each, but for the cuts. One machine has done some rounds, and
+    /// another one so many more. What both do once isn't asked for. If not, this is how often one round did it.
+    pub fn each_did(self, rounds: i64, [some, more]: [Did; 2], want: i64) -> Result<(), f64> {
+        let did = more.times - some.times;
+        let cuts = if wrong!(ACutIsNoExcuse) {
+            [0; 2]
+        } else {
+            [some.cuts, more.cuts]
+        };
+        // A cut in the shorter run changes the difference the other way round.
+        let least = want * rounds - self.less * cuts[1] - self.more * cuts[0];
+        let most = want * rounds + self.more * cuts[1] + self.less * cuts[0];
+        let mut is_right = (least..=most).contains(&did);
+        if wrong!(ACountIsRounded) {
+            is_right = did / rounds == want
+        }
+        if wrong!(ACutExcusesEverything) {
+            is_right |= cuts != [0; 2]
+        }
+        if is_right {
+            return Ok(());
+        }
+        Err(did as f64 / rounds as f64)
+    }
+    /// So much more than its most may a machine with so many cuts have done.
+    pub fn allows(self, cuts: i64) -> i64 {
+        self.more * cuts
+    }
+}
+/// Which numbers a cut may change, and how far. Each other one stays exact.
+///
+/// On one CPU each switch follows a thread that has left it: it was cut, went to sleep, or ended. So a cut costs one switch itself. It costs
+/// another one if somebody sleeps for that thread who wouldn't have, and it saves one if the thread finds something done that it would have
+/// slept for. `clocks` in `tests/fake_linux` cuts each of these programs at every moment, and at every two and three. No bound here is larger
+/// than it has to be.
+///
+/// With more CPUs a test asks for the most that any order can cost. A cut makes no new order, so there it only costs its own switch, and maybe a
+/// wake for that.
+pub type Cuts = &'static [(Count, Cut)];
+const fn switches(more: i64) -> (Count, Cut) {
+    (Count::Switch, Cut { less: 0, more })
+}
+
+/// Whether a page that only gets its right to write back is flushed on every CPU here, as on arm64: `Arch::may_write_now`. The fake CPU does it
+/// as x86-64 does, wherever it runs.
+pub const TELLS_OF_A_RIGHT: bool = cfg!(target_arch = "aarch64");
+/// After a fork both write to their stack, and the parent has an entry for it. If the parent is first, that entry has to go from every CPU.
+/// If it's cut before that, the child gets the copy, and has no entry that could go. Then only the parent's right comes back. The lists here
+/// are for x86-64, where nobody is told of that, so the cut saves a flush.
+const CHILD_IS_FIRST: [(Count, Cut); 2] = [
+    (Count::Flush, Cut { less: 1, more: 0 }),
+    (Count::RightBack, Cut { less: 0, more: 1 }),
+];
+/// The same on the CPU that this is built for. Where every CPU is told of a right, no cut saves a flush.
+pub fn cut_here(cuts: Cuts, what: Count) -> Cut {
+    let cut = cut_of(cuts, what);
+    match what {
+        Count::Flush if TELLS_OF_A_RIGHT => Cut { less: 0, ..cut },
+        _ => cut,
+    }
+}
+/// How far it changes this one.
+pub fn cut_of(cuts: Cuts, what: Count) -> Cut {
+    let known = cuts
+        .iter()
+        .find(|(count, _)| *count as usize == what as usize);
+    known.map_or(Cut::CHANGES_NOTHING, |(_, cut)| *cut)
+}
+
+/// There is only one thread, so nobody ever waits for its CPU, and nothing cuts it.
+pub const NOBODY_ELSE: Cuts = &[];
+/// If the parent is cut before it has sent the byte, its child has to sleep for that. All calls are made, whoever comes first.
+pub const OF_A_FORK: Cuts = &[switches(2), CHILD_IS_FIRST[0], CHILD_IS_FIRST[1]];
+/// On x86-64 the first thing after `clone` in `first_child` is a `ret`, which only reads the stack. The parent has an entry for that still, and
+/// its child has none. If the parent is cut before it has written there, the child finds a page that both have. It gets an entry to read, and
+/// then the write is a second fault, and that entry has to go. Then the parent only gets its right back, so there are as many flushes as if
+/// it had been first. If it was, the page is the child's alone, and one fault is enough. `costs` writes there first, so none of its forks can
+/// cost this.
+pub const OF_A_FIRST_CHILD: Cuts = &[switches(1), READS_FIRST[0], READS_FIRST[1]];
+const READS_FIRST: [(Count, Cut); 2] = [
+    (Count::Fault, Cut { less: 0, more: 1 }),
+    (Count::RightBack, Cut { less: 0, more: 1 }),
+];
+/// The same for each page that a shell has written to, as its child reads some of those before it writes there. Each of them is one that is
+/// copied without a cut too, so there are no more than those. One cut has cost up to 4 of the 10 on x86-64.
+///
+/// Without a cut, `rights_back` of them were copied by the child, and only the parent's right came back. A cut may turn that round, for these
+/// and for the others. On x86-64 each of the others then saves its flush, and each of these needs one.
+///
+/// Bare: counts of pages.
+pub const fn of_a_shells_fork(copied: i64, rights_back: i64, what: Count) -> Cut {
+    let (less, more) = match what {
+        Count::Fault => (0, copied),
+        Count::Flush if TELLS_OF_A_RIGHT => (0, copied),
+        Count::Flush => (copied - rights_back, rights_back),
+        Count::RightBack => (rights_back, copied - rights_back),
+        _ => (0, 0),
+    };
+    Cut { less, more }
+}
+/// If the child is cut after its byte, the parent takes that and sleeps once more, for the end of the pipe. All calls are made here too.
+pub const OF_A_START: Cuts = &[switches(2), CHILD_IS_FIRST[0], CHILD_IS_FIRST[1]];
+/// If the parent is cut before its first byte, its child has to sleep for that, as after any fork. Later each of the two sleeps once at most
+/// in a round, with a cut or without. All calls are made here too.
+pub const OF_A_PIPE: Cuts = &[switches(2), CHILD_IS_FIRST[0], CHILD_IS_FIRST[1]];
+/// Whoever is cut may leave the other one alone at its end, and that one's last yield finds nobody to give way to. And it begins with a fork.
+pub const OF_A_YIELD: Cuts = &[
+    (Count::GaveWay, Cut { less: 1, more: 0 }),
+    CHILD_IS_FIRST[0],
+    CHILD_IS_FIRST[1],
+];
+/// If somebody is cut between the new number and the wake, that wake comes when the other one sleeps for the next number already. So it
+/// wakes for nothing, and the other one asks and sleeps once more.
+pub const OF_THERE_AND_BACK: Cuts = &[switches(2), (Count::Call, Cut { less: 0, more: 1 })];
+/// If the maker is cut before it has looked, the new thread has gone by then, and the maker saves the call and the sleep. If the thread is
+/// cut too, before its end, the maker has to sleep after all.
+pub const OF_A_THREADS_LIFE: Cuts = &[switches(1), (Count::Call, Cut { less: 1, more: 0 })];
+/// The threads that sleep beside whoever touches new pages. If one is cut before it sleeps, the first thread, which waits for that, gives
+/// way and asks once more. If it is cut itself before it gives way, nobody is left for whom it could. All
+/// of that comes before the first round.
+pub const OF_SLEEPERS: Cuts = &[
+    switches(2),
+    (Count::Call, Cut { less: 0, more: 2 }),
+    (Count::GaveWay, Cut { less: 1, more: 1 }),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUNDS: i64 = 100;
+    const WANT: i64 = 4;
+    /// It has done so much once, beside its rounds.
+    const ONCE: i64 = 7;
+    /// The longer run has done so many more than it should, and both had so many cuts.
+    fn run(cut: Cut, more: i64, [some, twice]: [i64; 2]) -> Result<(), f64> {
+        let one = |rounds, more, cuts| Did {
+            times: ONCE + rounds * WANT + more,
+            cuts,
+        };
+        cut.each_did(
+            ROUNDS,
+            [one(ROUNDS, 0, some), one(2 * ROUNDS, more, twice)],
+            WANT,
+        )
+    }
+    const CUT: Cut = Cut { less: 1, more: 2 };
+
+    /// A single one in all rounds is one that nobody has explained. It doesn't matter what a cut could do, because there was none.
+    #[test]
+    fn one_more_in_a_hundred_rounds_shows() {
+        for cut in [Cut::CHANGES_NOTHING, CUT] {
+            assert_eq!(run(cut, 0, [0, 0]), Ok(()));
+            for (more, each) in [(1, 4.01), (-1, 3.99)] {
+                let said = run(cut, more, [0, 0]);
+                assert_eq!(said, Err(each), "{each} is as good as {WANT} each");
+            }
+        }
+    }
+    /// Each cut explains as much as it can do, whichever run had it, and not one more.
+    #[test]
+    fn a_cut_explains_so_much_and_no_more() {
+        for (cuts, least, most) in [
+            ([0, 1], -1, 2),
+            ([0, 3], -3, 6),
+            ([1, 0], -2, 1),
+            ([1, 1], -3, 3),
+        ] {
+            for more in [least, most] {
+                let said = run(CUT, more, cuts);
+                assert_eq!(said, Ok(()), "{cuts:?} cuts may do {more:+}");
+            }
+            for more in [least - 1, most + 1] {
+                let said = run(CUT, more, cuts);
+                assert!(said.is_err(), "{cuts:?} cuts can't do {more:+}");
+            }
+        }
+    }
+    /// Where a cut changes nothing, a number is exact with any number of them.
+    #[test]
+    fn a_cut_that_changes_nothing_explains_nothing() {
+        assert_eq!(run(Cut::CHANGES_NOTHING, 0, [5, 9]), Ok(()));
+        for more in [1, -1] {
+            let said = run(Cut::CHANGES_NOTHING, more, [5, 9]);
+            assert!(said.is_err(), "14 cuts can't do {more:+}");
+        }
+        assert_eq!(Cut::CHANGES_NOTHING.allows(9), 0);
+        assert_eq!(CUT.allows(9), 18);
+    }
+}
