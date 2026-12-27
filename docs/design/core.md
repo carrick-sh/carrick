@@ -697,7 +697,7 @@ A zombie keeps its pid record and its group until it is reaped, so `kill(-pgid)`
 
 The signal check means `kill(-pgid, SIGKILL)` can't miss the child. The sender walks the group under the same lock, so either the child is in the group, or the parent has the signal.
 
-**vfork** puts a `Loan` beside the child's space. It names the thread that made the call. It can't be dropped, only given back, which opens that thread's gate. The child has two ways to let go of its space, exec and exit. Both return the old space by value, so both must deal with the loan.
+**vfork** gives the child's first thread a `Loan`. It names the thread that made the call. It must be given back, which opens that thread's gate. The child's first thread does so when it becomes another program, or when it leaves. If the child has made more threads, they may go on in the space beside the parent: Linux doesn't wait for them (record `clone-vfork`).
 
 **Exec:** build the whole new space and a private descriptor table. Then `narrow`. Then, as the only thread: commit the space, move the pid if a sibling had it, reset handlers, close `CLOEXEC` descriptors, `reopen`. One thing can still fail after `narrow`: another *process* that shares the descriptor table grew it meanwhile, and there's no memory to copy the rest. The process then dies, as there's nothing to go back to.
 

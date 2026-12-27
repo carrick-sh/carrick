@@ -880,13 +880,13 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 4. `commit_space`. **The process's number:** if the caller isn't the first thread, it takes that one's number, and its own is free (execve(2)). That is one hold of the family's lock, and its place among the signals gets the new number in the same hold.
 5. Handlers, the other stack, the registers, and then what closes at an `execve`. This is the first moment at which no sibling could open anything in between.
 6. `reopen`. **From here on the process may have threads again.**
-7. The old memory goes, and a loan goes back.
+7. The old memory goes, and a loan goes back. If the caller isn't the process's first thread, the loan went back in step 2, as the first one left.
 
 *What a thread's going costs `execve`:* it waits for all of them. A sibling that is in the middle of a long call goes as soon as that call looks for a kill, as at any end.
 
-**`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's process has the other side. It goes back when that process has let go of the memory: with its new program, or with its last thread, after the CPU has left the space. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(asked)*.
+**`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's *first thread* has the other side, and nobody else takes it from there. It goes back when that thread leaves, or with the new program if that thread is the one that calls `execve`. The child's other threads may still be in the memory then *(record `clone-vfork`)*. If the first thread is also the last, the process lets go of the memory before that. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(asked)*.
 
-*Tests:* `replaced`, `forkexecpthread`, and `exec_witness`'s rows with threads. **S2 of `core.md` 8, in every order,** in the kernel's model: the sibling is on its way out, has just gone, calls `exit_group(7)`, calls `execve` too, or somebody kills the process, before and after the caller is alone. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `two_lend_at_once`, `a_lender_is_killed`. *Planted:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `AKillWhileNarrowing`, `ClosesBesideASibling`, `TheOldNumberStays`, `ALoanWakesTheProcess`, `ALoanComesBackTooSoon`, `ADeadLenderKeepsTheChild`.
+*Tests:* `replaced`, `forkexecpthread`, and `exec_witness`'s rows with threads. **S2 of `core.md` 8, in every order,** in the kernel's model: the sibling is on its way out, has just gone, calls `exit_group(7)`, calls `execve` too, or somebody kills the process, before and after the caller is alone. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `two_lend_at_once`, `a_lender_is_killed`. *Planted:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `AKillWhileNarrowing`, `ClosesBesideASibling`, `TheOldNumberStays`, `ALoanWakesTheProcess`, `ALoanGoesBeforeTheMemory`, `ALoanGoesWithTheLastThread`, `AnyThreadGivesALoanBack`, `ADeadLenderKeepsTheChild`.
 
 *Leaves out:* the Linux calls that lend memory (4.10).
 
