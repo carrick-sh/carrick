@@ -407,6 +407,12 @@ impl Host {
     pub fn told_in_holds(&self) -> Vec<usize> {
         self.machine.power().told_in_holds.clone()
     }
+    /// How often the CPUs have taken the kernel's lock. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of locks.
+    pub fn locks(&self) -> u64 {
+        super::LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())

@@ -416,8 +416,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         ThisCpu::<S>::mine().id()
     }
     /// How long this thread has had a CPU, until now, and what else is counted of it.
-    pub fn used_by_the_thread(&mut self) -> Usage {
-        self.thread().used(&mut self.at)
+    /// Nobody waits for that: it's read without the queue's lock.
+    pub fn used_by_the_thread(&self) -> Usage {
+        (self.kernel().sched.usage_here)()
     }
     /// The same for all threads of this process together, and those that have gone.
     pub fn used_by_the_process(&mut self) -> Usage {

@@ -186,6 +186,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
+    /// This CPU has taken the kernel's lock. Only a checked build calls it.
+    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks`.
+    fn has_the_lock() {}
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].

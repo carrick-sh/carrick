@@ -11,7 +11,7 @@ use crate::{
     random::Random,
     sched::{
         CpuSet, Desk, Lengths, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry,
-        may_run, out_if_alone, prepare, restrict, runs_here, usage, usage_of,
+        may_run, out_if_alone, prepare, restrict, runs_here, usage, usage_here, usage_of,
     },
     time::Times,
     worked::{Account, Usage},
@@ -166,6 +166,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,
     pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_here: fn() -> Usage,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -208,6 +209,7 @@ impl<A: Arch> Real<A> {
         restrict: restrict::<A>,
         usage: usage::<A>,
         usage_of: usage_of::<A>,
+        usage_here: usage_here::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,

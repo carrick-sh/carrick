@@ -35,6 +35,8 @@ carrick_wire::mistakes! {
     TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
     /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
     AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
+    /// Two CPUs say at one moment how long a thread has worked. The one that is behind has the last word, and the next answer is less.
+    TheLastAnswerCounts => ["carrick-kernel model::worked::two_answers_at_one_moment" says "the sum went back"];
     /// A program goes on, and its thread doesn't say so. All its time seems to be the kernel's.
     NobodySaysThatItGoesIn => ["carrick-ladder threads::a_programs_second_and_the_kernels" says "how the parent ended"];
     /// A program makes a call, and its thread doesn't say so. What the kernel does for it seems to be the program's own time.

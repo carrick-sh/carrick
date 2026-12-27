@@ -621,6 +621,7 @@ impl<A: Arch> RawLock for KernelLock<A> {
         };
         let f = || {
             desk.checker.takes_it(desk);
+            A::has_the_lock();
             desk.steps.set(0);
             let r = f();
             let few = desk.steps.get() <= STEPS_IN_ONE_HOLD;
@@ -2090,6 +2091,12 @@ pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage
 /// See [`Thread::used`](crate::Thread::used).
 pub(crate) fn usage_of<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> Usage {
     (Desk::<A>::here().queue).with(at, |_, _| seat.worked.usage(A::now))
+}
+/// What the thread that runs here has used. It has no token, so it can't take a lock.
+pub(crate) fn usage_here<A: Arch>() -> Usage {
+    let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+    // SAFETY: it's ours, and we run.
+    unsafe { seat.as_ref() }.worked.usage(A::now)
 }
 /// See [`Thread::restrict`](crate::Thread::restrict).
 pub(crate) fn restrict<A: Arch>(seat: &Seat, set: CpuSet, at: &mut At<'_, Top>) -> bool {

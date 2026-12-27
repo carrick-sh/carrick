@@ -10,7 +10,8 @@
 #![deny(clippy::todo)]
 #![expect(
     clippy::disallowed_types,
-    reason = "a share's partner is a reader with the run queue's lock. The only writer is the thread itself, on its CPU"
+    reason = "a share's partner is a reader with the run queue's lock. The only writer is the thread itself, on its CPU. What was shown of a \
+              thread has two partners: that thread, and whoever has the lock"
 )]
 use crate::CpuSet;
 use carrick_sync::AtomU64;
@@ -312,8 +313,70 @@ pub(crate) struct Worked {
     switches: Cell<Switches>,
     /// When it last had no CPU any more.
     left: Cell<Ticks>,
-    /// What was last said of its time, as in [`Account`]: any thread of its process may ask.
-    shown: Cell<Used>,
+    /// What was said of its time. The thread itself asks without the lock, so this is no cell.
+    shown: Shown<AtomicU64>,
+}
+/// What was said of a thread's time, so that no later answer is less. Two CPUs may answer at one moment: the thread's own, and one that
+/// has the run queue's lock. Each word only ever rises, whoever comes last.
+///
+/// The sum never goes back, and never says more than there was. Of its two halves that holds for answers that come one after the other. If
+/// two come at one moment, one CPU may still have read that the program runs, and the next answer splits the sum as it can.
+pub(crate) struct Shown<U: AtomU64> {
+    all: U,
+    program: U,
+    kernel: U,
+}
+impl Shown<AtomicU64> {
+    const fn nothing_yet() -> Self {
+        Shown {
+            all: AtomicU64::new(0),
+            program: AtomicU64::new(0),
+            kernel: AtomicU64::new(0),
+        }
+    }
+}
+impl<U: AtomU64> Shown<U> {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        let [all, program, kernel] = [(); 3].map(|()| U::new(0));
+        Shown {
+            all,
+            program,
+            kernel,
+        }
+    }
+    /// So much now, or what was said before.
+    ///
+    /// Relaxed: whoever has heard an answer from a thread, and asks after that, finds each word as it was then or later.
+    pub(crate) fn no_less(&self, now: Used) -> Used {
+        let before = |word: &U| Ticks(word.load(Relaxed));
+        let all = now.all().max(before(&self.all));
+        let most = Ticks(all.0.saturating_sub(before(&self.kernel).0));
+        let program = now.program.max(before(&self.program)).min(most);
+        let time = Used {
+            program,
+            kernel: between(program, all),
+        };
+        if !wrong!(AThreadsSumGoesBack) {
+            rises_to(&self.all, all);
+            rises_to(&self.program, time.program);
+            rises_to(&self.kernel, time.kernel)
+        }
+        time
+    }
+}
+/// The word is no less than this from now on. If it changes meanwhile, it has risen, so this ends.
+fn rises_to<U: AtomU64>(word: &U, Ticks(to): Ticks) {
+    let mut now = word.load(Relaxed);
+    if wrong!(TheLastAnswerCounts) {
+        return word.store(to.max(now), Relaxed);
+    }
+    while now < to {
+        match word.cas(now, to, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(later) => now = later,
+        }
+    }
 }
 impl Worked {
     pub(crate) const fn new() -> Worked {
@@ -325,7 +388,7 @@ impl Worked {
             faults: Cell::new(HowOften::NEVER),
             switches: Cell::new(Switches::NONE),
             left: Cell::new(Ticks(0)),
-            shown: Cell::new(Used::NOTHING),
+            shown: Shown::nothing_yet(),
         }
     }
     /// Before anybody may run the thread.
@@ -433,17 +496,18 @@ impl Worked {
             switches: Switches::NONE,
         }
     }
-    /// All that the thread has used. It may be on another CPU, or on none.
+    /// All that the thread has used. Whoever asks has the run queue's lock, or is the thread itself. If it has the lock, the thread may be on
+    /// another CPU, or on none.
     pub(crate) fn usage(&self, clock: impl Fn() -> Ticks) -> Usage {
         let runs = self.stay.get().is_some();
         let part = runs.then(|| self.not_told(clock));
         let part = part.unwrap_or(Usage::NOTHING);
         let program = more(self.program.get(), part.time.program);
         let all = more(self.all.get(), part.time.all());
-        let time = Used::no_less_than(self.shown.get(), all, program);
-        if !wrong!(AThreadsSumGoesBack) {
-            self.shown.set(time)
-        }
+        let time = self.shown.no_less(Used {
+            program,
+            kernel: between(program, all),
+        });
         Usage {
             time,
             faults: self.faults.get().and(part.faults),
