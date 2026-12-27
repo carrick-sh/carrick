@@ -1,7 +1,7 @@
 {
   "program": "pipe_efault",
   "arch": "x86_64",
-  "program_sha256": "ffc1a31668902659af1f40d19f638345f23ea47fb085b408669926668c72975a",
+  "program_sha256": "1ba944f272d17c40b429a8d7c1bdda4f34c850cd020191be0b37759f59195f5f",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,17 +14,16 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "994176fab22943aee89ab1a81a977ef19a6acffde4af677bb76f845af60617f0",
+    "by_sha256": "6022e6a3bffa898007d3ec37eb9e3091baf98e7c33a1735dd82d74f26c86a47e",
     "noticed": [
       1,
+      3,
       9,
       10,
       72,
       271,
       293
     ],
-    "unnoticed": [
-      3
-    ]
+    "unnoticed": []
   }
 }
