@@ -328,7 +328,7 @@ jobs:
           sudo dmesg | tail -300
 
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
-  # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
+  # than 60% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'

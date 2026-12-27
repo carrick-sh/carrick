@@ -6,6 +6,8 @@ carrick_wire::mistakes! {
     /// A program sleeps until a time, and a handler ends that. It hears how much was left of so many seconds since the clock began.
     AnAbsoluteSleepSaysWhatIsLeft => [
         "carrick-ladder sleeping::a_handler_ends_a_sleep_and_says_what_is_left" says "until, with SA_RESTART: how the parent ended"];
+    /// A sleep is over at once, and the program goes on too early.
+    ASleepEndsEarly => ["carrick-ladder cases_that_run_already" says "short_sleeps: not as on Linux"];
     /// A time that there isn't is no time at all, and nobody hears that it's wrong.
     ABadTimeSleeps => [
         "carrick-ladder sleeping::a_bad_sleep_is_refused_in_linuxs_order" says "how the parent ended"];

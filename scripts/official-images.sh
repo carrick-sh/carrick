@@ -28,7 +28,7 @@ its slice3 programs_of_an_official_image
 # What has to hold before slice 3 closes.
 its images closing::debians_line_a_thousand_times closing::alpines_line_a_thousand_times
 its images closing::debians_line_on_a_busy_host closing::alpines_line_on_a_busy_host closing::lines_that_need_a_handler
-its images closing::debians_sort_with_threads
+its images closing::debians_sort_with_threads closing::debians_sort_goes_on_without_rseq
 # What has to hold before slice 4 closes.
 its images closing::four_million_lines_are_sorted closing::four_million_lines_are_sorted_on_a_busy_host
 its images closing::a_loop_reads_all_of_a_pipeline closing::a_loop_waits_for_the_embedder

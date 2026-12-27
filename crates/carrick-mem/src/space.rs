@@ -2612,6 +2612,10 @@ impl<S: Sys> Space<S> {
             // Not if it has failed: then it ends first.
             if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
                 S::in_fork();
+                #[cfg(carrick_planted)]
+                if wrong!(AForkTakesAPipesTurn) {
+                    S::memory().later.wait_for_pipe_turn(at, me);
+                }
                 gives_way(at, me)
             }
         }

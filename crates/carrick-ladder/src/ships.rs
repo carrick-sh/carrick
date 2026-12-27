@@ -174,6 +174,11 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_rseq",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
         test: "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec",
         why: COUNTS,
         says: NOBODY_COUNTS,
