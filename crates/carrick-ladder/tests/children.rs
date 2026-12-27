@@ -343,11 +343,14 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            match timed.memory {
-                Some(memory) => {
+            match (timed.memory, timed.beside) {
+                (Some(memory), _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
                 }
-                None => others.push(few.name),
+                (None, Some(beside)) => {
+                    assert_eq!(says, beside.says(programs::Rounds(5)), "{}", few.name)
+                }
+                (None, None) => others.push(few.name),
             }
             stop(machine);
         }

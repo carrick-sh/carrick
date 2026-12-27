@@ -488,6 +488,9 @@ carrick_wire::mistakes! {
     /// stand in line.
     ThreadsAreTimedAsProcesses => ["carrick-ladder programs::tests::whoever_touches_is_told_all"
         says "what they are told"];
+    /// A `vfork` beside a busy thread is what the old carrick was so slow at, and a `fork` is timed in its place.
+    AVforkIsTimedAsAFork => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
+        says "what they are told"];
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];

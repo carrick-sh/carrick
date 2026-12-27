@@ -967,6 +967,7 @@ mod tests {
                 takes: mib,
                 touches: None,
                 pairs: None,
+                beside: None,
                 starts: Starts(1),
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
