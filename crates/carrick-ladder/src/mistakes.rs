@@ -292,6 +292,8 @@ carrick_wire::mistakes! {
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.
     NobodyKnowsWhoIsNew => ["carrick-ladder reach::tests::a_change_of_facts_names_its_program" says "who has changed"];
+    /// Somebody changes a comment in a program, and all of its cases run alone, though not a byte of it is another one.
+    AnyWordIsAnotherProgram => ["carrick-ladder reach::tests::another_comment_is_no_other_program" says "its bytes are the same"];
     /// `ready.sh` calls a head ready that hasn't its base in it, so somebody reviews what never lands like that.
     AnOldBaseWillDo => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "an old base"];
     /// Somebody goes on working while `ready.sh` runs. So its tests see other files than the review will, and it says "ready" all the same.
