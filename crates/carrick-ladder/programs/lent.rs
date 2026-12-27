@@ -15,9 +15,11 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod shared;
+mod shared_caught;
 mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_caught::*;
 use shared_proc::*;
 use shared_signals::*;
 
@@ -65,7 +67,8 @@ fn ends() {
     }
     let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], answers, 0));
     set(&WORD, 5);
-    until(|| get(&ANSWER) != 0);
+    // If somebody kills it, nobody answers.
+    until(|| get(&ANSWER) != 0 || has_gone(child));
     say(b"  the child has seen a 5, and says ", get(&ANSWER) as i64);
     ended(child, 0);
 
@@ -99,7 +102,7 @@ fn ends() {
         let with = &raw const ends as u64;
         let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], outlives, with));
         // Its child has to know who its parent was.
-        until(|| get(&ANSWER) == 1 || not_yet(child) != 0);
+        until(|| get(&ANSWER) == 1 || has_gone(child));
         set(&WORD, 8);
         exit(9)
     }
@@ -278,21 +281,28 @@ fn zero(path: &'static CStr) {
         its(zero).is_ready();
         send(SIGKILL)
     }
-    extern "C" fn fails(_: u64) {
+    extern "C" fn fails(zero: u64) {
         let nothing = [0u64];
         let nothing = nothing.as_ptr() as u64;
         call(
             EXECVE,
             [c"/there/is/none".as_ptr() as u64, nothing, nothing],
         );
-        // It ends, and doesn't write the 0 itself.
-        exit(1)
+        // It ends with what is there after the call, and doesn't write the 0 itself.
+        exit(get(&its(zero).place).into())
     }
     extern "C" fn runs_another(zero: u64) {
         let zero = its(zero);
         zero.is_ready();
         must(call(DUP3, [zero.says.descriptor(), FOR_LATER, 0]));
         again(zero.path, c"later")
+    }
+    /// The child has ended. If its call has failed, its end says what was there after it.
+    fn tells(child: u64) {
+        let was = end_of(child) >> 8;
+        if was != 0 {
+            say(b"    after the call that failed it was ", was.into());
+        }
     }
     /// The child, what is there for it, and the end of a pipe where its new program says that it runs. If the child goes before, whoever
     /// reads there hears that: nobody else has the other end.
@@ -332,7 +342,7 @@ fn zero(path: &'static CStr) {
                     hear.take();
                 }
                 hear.close();
-                end_of(child);
+                tells(child);
                 continue;
             }
             if runs {
@@ -343,7 +353,7 @@ fn zero(path: &'static CStr) {
             }
             say(words, get(&zero.place) as i64);
             hear.close();
-            end_of(child);
+            tells(child);
         }
     }
     title(b"CLONE_VM. Its parent sleeps there, and is woken when the child");

@@ -401,6 +401,20 @@ One lock more took away four fifths of what all of them together do. It is the l
 | The child of a `vfork` has a thread | its parent goes on when the child's *first* thread has left, even if the other one still has the memory. If only the other one leaves, the parent goes on waiting |
 | The parent of a `vfork` is killed while it waits | it ends at once, and the child goes on in the same memory |
 | Its siblings meanwhile | run. If one calls `exit_group`, the process ends, and the child goes on |
+| The same parent gets SIGSTOP | nobody stops and nobody hears of a stop until the child has let go. Its other threads run on. Then all of them stop, before the first one goes on *(record `lent-stops`)* |
+| Only another thread of it gets that, with `tgkill` | that one stops at once. Its parent hears of the stop only when the child has let go *(the same)* |
+| SIGCONT comes after that, before the child lets go | there never was a stop, and nobody hears of one *(the same)* |
+| The child of such a parent is stopped | the parent sleeps on. Its other threads hear of the stop *(the same)* |
+| `CLONE_VM`, and the parent ends first | the child goes on in the memory, and has another parent *(record `lent`)* |
+| Robust list of a child | none, whatever it shares *(record `lent`)* |
+| Its number, with `CLONE_VM` | whoever is asked finds it: also the child, at its first look *(record `lent-numbers`)* |
+| `CLONE_CHILD_CLEARTID` with `CLONE_VM` | 0 at an end, at a kill and at an `execve`, before a parent in `vfork` goes on. Whoever sleeps there is woken. An `execve` that fails writes nothing. In a copy nobody sees it *(record `lent-zero`)* |
+| `CLONE_SETTLS` for a process | its own pointer, and the parent keeps its. Refused: no number and no child *(record `lent-register`)* |
+| `clone3` with two mistakes | first the size and what is behind the 88 bytes. Then the length of `set_tid`, the signal at the end and the range of `cgroup`, all before the list of `set_tid` is read. Then the flags and the stack. A closed `cgroup` comes last *(record `clone3-order`)* |
+| `set_tid` | 32 numbers at most: more is EINVAL. A number below 1 too *(the same)* |
+| `clone3` with 0x80, or with `CLONE_NEWNS` | EPERM without rights. `CLONE_NEWNS` with `CLONE_FS` is EINVAL *(the same)* |
+| `clone3` on arm64 with a stack whose end isn't a multiple of 16 | there is a child, and SIGBUS ends it. `clone` says EINVAL to that: clone(2) *(the same)* |
+| `CLONE_CLEAR_SIGHAND` | what is held back stays so, and nothing waits in the child. The flags of an action go too, so also `SA_NOCLDWAIT` *(record `clone3-signals`)* |
 
 *Numbers:* a thread's number is as good as its process's for `kill`, `getpgid`, `getsid`, `tkill`, `prlimit64`, `get_robust_list` and `sched_getaffinity`. For `waitpid` it's ECHILD, for `setpgid` EINVAL. `tgkill` wants the right pair, or it's ESRCH. Both take the number of a first thread that has ended by itself, and say 0. After an `execve` from another thread that one has the process's number.
 
