@@ -134,15 +134,16 @@ impl<S: Sys> Process<S> {
         place: Vacant<ThreadId, Ref<Thread<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
-        let not_here = [
-            wrong!(ABorrowerIsntCounted),
-            wrong!(ABorrowerCountsTooEarly),
-        ];
-        let not_here = not_here.contains(&true) && thread.loan.with(at, |its, _| its.0.is_some());
         self.space.with(at, |now, at| {
             let space = must(now.0.as_ref(), HAS_A_SPACE);
-            if !not_here {
-                space.is_for_one_more(at)
+            space.is_for_one_more(at);
+            // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
+            let isnt_counted = [
+                wrong!(ABorrowerIsntCounted),
+                wrong!(ABorrowerCountsTooEarly),
+            ];
+            if isnt_counted.contains(&true) && space.others_have_it(at) {
+                space.lets_go(at, None)
             }
         });
         self.members.with(at, |members, _| {
@@ -430,8 +431,9 @@ impl<S: Sys> Cx<'_, S> {
             loan: self.thread().gives_back(&mut self.at),
         }
     }
-    /// Waits until the child has let go of this thread's space, if it has [lent](Cx::lend) it to one. Only a kill ends that
-    /// earlier. The child then goes on in the space, and it's the child's alone once this process has left.
+    /// Waits until the child has let go of the space that it has, if this thread has made one that it [waits](crate::Maker::Waits)
+    /// for. Only a kill ends that earlier. If that space is this thread's own, the child then goes on in it, and it's the child's alone
+    /// once this process has left.
     pub fn has_it_back(&mut self) -> Result<(), Killed> {
         let lent = &self.thread().lent;
         match lent.wait(&mut self.at, &self.me, (), Until::default()) {
@@ -849,7 +851,7 @@ impl Drop for Sole {
     }
 }
 
-/// What `exec` or an exit has let go of. A vfork parent may be waiting for it.
+/// What `exec` or an exit has let go of. The parent may be waiting for that.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release` or `leaves`"]
 pub struct OldSpace<S: Sys> {
     /// Until it's released.
@@ -865,7 +867,7 @@ impl<S: Sys> OldSpace<S> {
             loan.release(at)
         }
     }
-    /// The space goes now, and whoever has lent it still waits until the [`Loan`] is released.
+    /// The space goes now, and whoever has made this process still waits until the [`Loan`] is released.
     pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
         let space = self.space.take();
         if let Some(space) = &space
@@ -890,9 +892,13 @@ impl<S: Sys> Drop for OldSpace<S> {
     }
 }
 
-/// A child's use of its parent's space. The thread that made the child waits until it is given back.
+/// The thread that made this child waits for it: [`Maker::Waits`](crate::Maker::Waits). That goes on until the child lets go of the
+/// space that it has, and it's the same whether that is its parent's or a copy.
 ///
-/// It names that thread and no process. So the parent's other threads go on, and each may lend the space to a child of its own.
+/// So whether two processes have one space is nothing that this can say. A child may have a loan and a copy, or its parent's space and
+/// no loan.
+///
+/// It names that thread and no process. So the parent's other threads go on, and each may wait for a child of its own.
 ///
 /// **The child's first thread has it,** and nobody else takes it from there. It gives it back as it becomes another program, or as it
 /// leaves. If the child has more threads, they may still be in the space then: Linux does so (record `clone-vfork`).
@@ -900,7 +906,7 @@ impl<S: Sys> Drop for OldSpace<S> {
 pub struct Loan<S: Sys> {
     lender: Ref<Thread<S>>,
 }
-/// The [`Loan`] that a thread has, if its process has its space from another one. Only the thread itself takes it.
+/// The [`Loan`] that a thread has, if somebody waits for its process. Only the thread itself takes it.
 pub(crate) struct Borrowed<S: Sys>(Option<Loan<S>>);
 impl<S: Sys> Borrowed<S> {
     pub(crate) const NOTHING: Self = Borrowed(None);
@@ -913,21 +919,18 @@ impl<S: Sys> carrick_sync::Law for Borrowed<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Thread<S> {
-    /// It's the first of a child that has the space of `lender`, which sleeps until this one gives that back. It doesn't run yet, so it
-    /// can't do that before.
+    /// It's the first of a child that `lender` has made, which sleeps until this one gives the loan back. It doesn't run yet, so it can't
+    /// do that before.
     pub(crate) fn borrows(&self, at: &mut At<'_, ContainerL>, lender: &Ref<Thread<S>>) {
         lender.lent.with(at, |lent, _| {
-            check(!lent.0, "a thread that has lent its space makes a child");
+            check(!lent.0, "a thread that waits for a child makes another");
             lent.0 = true
         });
         let loan = Loan {
             lender: lender.clone(),
         };
         let before = self.loan.with(at, |its, _| its.0.replace(loan));
-        check(
-            before.is_none(),
-            "a new process has borrowed its space twice",
-        )
+        check(before.is_none(), "two wait for one new process")
     }
     /// For this thread itself. What it doesn't release now, nobody ever will.
     pub(crate) fn gives_back<H: Level>(&self, at: &mut At<'_, H>) -> Option<Loan<S>> {
@@ -947,13 +950,13 @@ impl<S: Sys> Loan<S> {
         self.lender.lent.with(at, |lent, _| lent.0 = false)
     }
 }
-/// Whether a child has this thread's space. There is one such child at most, because the thread waits for it.
+/// Whether this thread waits until a child lets go of the space that it has. There is one such child at most.
 pub(crate) struct Lent(pub(crate) bool);
 impl State for Lent {
     type Shared = ();
     type Want = ();
     type Got = ();
-    const NAME: &'static str = "the space that a thread has lent";
+    const NAME: &'static str = "a child whose maker waits for it";
     fn ready(&self, _: &(), _: &()) -> bool {
         !self.0
     }

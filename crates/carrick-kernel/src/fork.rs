@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | make everything that can fail | [`Cx::fork`] | nobody can see the child. Drop it |
 //! | may it be there at all? | [`ForkReady::commit`] asks the personality, which holds its family's lock | as above |
-//! | it has its parent's space, if that lends it | the same call, once nothing can fail | as in the next step |
+//! | whoever made it waits for it, if that is asked | the same call, once nothing can fail | as in the next step |
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{
@@ -33,14 +33,17 @@ pub struct ForkReady<'a, S: Sys> {
     child: Ref<Thread<S>>,
     /// Its own in the container, and its thread's in it.
     places: Places<S>,
-    gets: Gets,
+    maker: Maker,
 }
-/// Which space a child has.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Gets {
-    ACopy,
-    /// Its parent's own, until it lets go of that.
-    ItsParents,
+/// What the thread that makes a child does once that is there. Whether the child has a memory of its own is another question, and says
+/// nothing about this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maker {
+    /// Both run.
+    GoesOn,
+    /// It waits until the child's first thread lets go of the memory that it has, whosever that is: [`has_it_back`](Cx::has_it_back).
+    /// The child has a [`Loan`](crate::Loan) for that.
+    Waits,
 }
 /// Both halves of a child that is in its container and will run, for the family that it belongs to.
 ///
@@ -65,15 +68,16 @@ impl<'a, S: Sys> Cx<'a, S> {
         goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.fork_with(child, goes, change, |_| ())
+        self.fork_with(child, goes, Maker::GoesOn, change, |_| ())
     }
-    /// As [`fork`](Cx::fork), and also runs `beside` inside the same hold of
+    /// As [`fork`](Cx::fork), but `maker` says whether this thread goes on beside the child. It also runs `beside` inside the same hold of
     /// [`Space::change`](carrick_mem::Space::change) once the memory has been copied.
     /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
     pub fn fork_with(
         &mut self,
         child: Roles<S>,
         goes: impl FnMut(&Part) -> Goes,
+        maker: Maker,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
         beside: impl FnOnce(&mut At<'_, Drain>),
     ) -> Result<ForkReady<'a, S>, NoFork> {
@@ -86,16 +90,21 @@ impl<'a, S: Sys> Cx<'a, S> {
         let space = self
             .space
             .duplicate_with(&mut self.at, &self.me, goes, beside)?;
-        self.finish_child(copied, space, child, change, Gets::ACopy)
+        let maker = if wrong!(ACopysMakerGoesOn) {
+            Maker::GoesOn
+        } else {
+            maker
+        };
+        self.finish_child(copied, space, child, change, maker)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.
     ///
-    /// Whoever commits it then waits for that: [`has_it_back`](Cx::has_it_back). Both are on one stack, so the program can't go on
-    /// beside its child.
+    /// If both are on one stack too, the program can't go on beside its child. Then `maker` has to say so.
     pub fn lend(
         &mut self,
         child: Roles<S>,
+        maker: Maker,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]
@@ -113,7 +122,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.space
                 .duplicate(&mut self.at, &self.me, |_| Goes::Too)?
         };
-        self.finish_child(copied, space, child, change, Gets::ItsParents)
+        self.finish_child(copied, space, child, change, maker)
     }
     fn finish_child(
         &mut self,
@@ -121,7 +130,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         space: Ref<Space<S>>,
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
-        gets: Gets,
+        maker: Maker,
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let container = self.process().container().clone();
@@ -151,7 +160,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             parent: self.thread(),
             child,
             places,
-            gets,
+            maker,
         })
     }
     /// Another thread of this process, with a copy of this one's registers and vector state as `change` leaves them. It has all that the
@@ -243,7 +252,7 @@ impl<S: Sys> ForkReady<'_, S> {
             parent,
             child,
             places,
-            gets,
+            maker,
         } = self;
         match look(at) {
             Err(_) if wrong!(RefusalIsIgnored) => {}
@@ -263,7 +272,7 @@ impl<S: Sys> ForkReady<'_, S> {
             if wrong!(OnlyTheFirstForks) && !census.is_the_first(parent) {
                 return Err(Killed::for_nothing());
             }
-            if gets == Gets::ItsParents {
+            if maker == Maker::Waits {
                 child.borrows(at, parent)
             }
             census.add(at, places, &child);

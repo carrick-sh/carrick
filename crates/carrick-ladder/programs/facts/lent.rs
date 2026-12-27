@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "lent",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says who has gone on and how each child has ended, and goes on",
@@ -43,6 +43,18 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "lent-stops",
                 args: &["stops"],
+                ..Case::plain("lent")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each process has ended, and goes on",
+            ),
+            ..Facts::of(Case {
+                name: "lent-stops-beside",
+                args: &["stops-beside"],
                 ..Case::plain("lent")
             })
         },

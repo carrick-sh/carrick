@@ -317,9 +317,9 @@ fn no_memory_for_a_child() {
                 failed
             };
             // Its actions for signals, its first thread's signal state, what is said of its memory, what others may ask about it,
-            // two pieces for its place with its parent, one for its number, one for the number's place, and itself. A lent memory
-            // has its first owner's.
-            let failed = [Memory::Copied, Memory::Lent].map(|memory| places(at, memory));
+            // two pieces for its place with its parent, one for its number, one for the number's place, and itself. A shared
+            // memory has its first owner's.
+            let failed = [Memory::Copied, Memory::Shared].map(|memory| places(at, memory));
             assert_eq!(failed, [9, 8], "places where a family needs memory");
         })
     })

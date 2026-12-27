@@ -237,6 +237,8 @@ const DUP: u64 = 32;
 const GETPID: u64 = 39;
 const CLONE: u64 = 56;
 const VFORK: [u64; 3] = [58, 0, 0];
+/// The child is in its parent's memory.
+const CLONE_VM: u64 = 0x100;
 const EXECVE: u64 = 59;
 const WAIT4: u64 = 61;
 const GETRANDOM: u64 = 318;
@@ -1523,8 +1525,18 @@ const TELLS_CHILD: u32 = 0x100_0000;
 const TELLS_PARENT: u32 = 0x10_0000;
 impl Family {
     /// Its first two arguments and its last two.
-    fn forks_like_glibc(&mut self, child: Begin, number: u32, [parents, childs]: [u32; 2]) {
-        let mut flags = SIGCHLD as u32 | CLEARS | TELLS_CHILD;
+    fn forks_like_glibc(&mut self, child: Begin, number: u32, places: [u32; 2]) {
+        self.asks_for_the_number(SIGCHLD as u32, child, number, places)
+    }
+    /// The same with these flags beside that.
+    fn asks_for_the_number(
+        &mut self,
+        beside: u32,
+        child: Begin,
+        number: u32,
+        [parents, childs]: [u32; 2],
+    ) {
+        let mut flags = beside | CLEARS | TELLS_CHILD;
         if parents != 0 {
             flags |= TELLS_PARENT
         }
@@ -5606,12 +5618,13 @@ impl ShortThread {
             self.fails_at(cx, imm)
         });
         all.give_back(&mut cx.at);
-        let (want, own) = if cx.regs().call[1] == SIGCHLD {
-            (PLACES, HAS_ITS_OWN)
-        } else if threads::number_of(&cx.regs().call).is_some() {
+        let shares_memory = cx.regs().call[1] & CLONE_VM != 0;
+        let (want, own) = if threads::number_of(&cx.regs().call).is_some() {
             (threads::PLACES, threads::HAS_ITS_OWN)
-        } else {
+        } else if shares_memory {
             (PLACES_OF_A_VFORK, HAS_ITS_OWN_IN_A_VFORK)
+        } else {
+            (PLACES, HAS_ITS_OWN)
         };
         assert_eq!(
             places,
