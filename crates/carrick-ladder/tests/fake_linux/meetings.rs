@@ -83,9 +83,10 @@ impl Gives {
 /// A call has waited and is about to write to private memory, and then another thread forks. So the page is read-only at once, and the CPU
 /// refuses the write. The kernel makes the page ready, and at that moment the other thread wants to fork again.
 ///
-/// The bytes come in the same hold of the list of mappings as the repair. So the second fork finds them there, and nobody comes back to
-/// the page. The first child has the page as it was before: fork(2). It lives on in one case, so the page has two owners and is copied. In the
-/// other one it has gone, and the page is only opened again.
+/// The bytes come in the same hold of the list of mappings as the repair. So the second fork has to wait for them, and nobody comes back to
+/// the page: that is what the test looks at. The second child doesn't look at the bytes, because Linux may show it half of them. The first
+/// child has the page as it was before: fork(2). It lives on in one case, so the page has two owners and is copied. In the other one it has
+/// gone, and the page is only opened again.
 #[test]
 fn a_call_gives_its_answer_beside_forks() {
     const FORKS: u64 = SECOND;

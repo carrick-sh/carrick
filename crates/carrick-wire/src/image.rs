@@ -14,8 +14,10 @@
 //!
 //! The file may be damaged, so nobody gets a number out of it unchecked. A [`Piece`] is inside the file, and only a check
 //! makes one.
-use crate::{Record, WallTime, bytes_of, check, filled, laid_out, numbered, record, wrong};
-use core::{fmt, mem::offset_of, num::NonZeroU32};
+use crate::{
+    Gpa, Record, WallTime, bytes_of, check, filled, laid_out, numbered, record, wrong, x86,
+};
+use core::{fmt, mem::offset_of, num::NonZeroU32, ops::Range};
 
 /// Raise it whenever the same files would give other bytes. That is so with another layout, but also if carrick puts other
 /// files of its own over each image, if [`OwnerBytes`] mean something else, or if a rule for layers is mended.
@@ -39,6 +41,44 @@ record! {
     /// A [`NameNr`] in a record. 0 is no name.
     struct NameOrNone(u32);
 }
+record! {
+    /// A stretch of the area for images, of which the kernel will soon want some pages: 256 KiB that begin at a multiple of that.
+    /// Whoever maps images may bring all of it at once. So nobody can ask for more than this with one request.
+    ///
+    /// Images are whole [`BLOCK`]s, so it never lies in two of them.
+    pub struct Soon(u32);
+}
+impl Soon {
+    /// Bare: a count of bytes.
+    pub const LEN: u64 = 256 << 10;
+    /// So many there are at most.
+    pub const MANY: usize = (MOST / Soon::LEN) as usize;
+    /// The one that has this place. `None` if that isn't in the area for `images`.
+    pub fn with(images: &Range<Gpa>, at: Gpa) -> Option<Soon> {
+        let inside = at.0.checked_sub(images.start.0)?;
+        let number = u32::try_from(inside / Soon::LEN).ok()?;
+        let number = if wrong!(TheNextStretchIsMeant) {
+            number.saturating_add(1)
+        } else {
+            number
+        };
+        (at < images.end).then_some(Soon(number))
+    }
+    /// Which one it is, counted from the beginning of the area.
+    pub fn number(self) -> u32 {
+        self.0
+    }
+    /// Where it is, if the area for images begins at `first`. `None` if no address is so high.
+    pub fn place(self, first: Gpa) -> Option<Range<Gpa>> {
+        let start = u64::from(self.0).checked_mul(Soon::LEN)?;
+        let start = start.checked_add(first.0)?;
+        Some(Gpa(start)..Gpa(start.checked_add(Soon::LEN)?))
+    }
+}
+const _: () = check(
+    BLOCK.is_multiple_of(Soon::LEN) && Soon::MANY < x86::NEVER_BRINGS as usize,
+    "no stretch lies in two images, and none has the number that means no",
+);
 /// A name's place in its table, plus 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NameNr(NonZeroU32);

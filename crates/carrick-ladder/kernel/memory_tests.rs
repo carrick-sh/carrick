@@ -7,7 +7,7 @@ use carrick_mem::{
     Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
 };
 use carrick_sync::{At, Drain, Keep, Law, Level, Locked, ObjectL};
-use carrick_wire::Count;
+use carrick_wire::{Count, image::Soon};
 use core::{
     array,
     ptr::{self, null_mut},
@@ -75,10 +75,11 @@ pub fn free_frames(cx: &mut Cx) -> usize {
     n
 }
 
-/// What `free_frames` finds if no frame is missing: every one, but for the two tables and that list.
+/// What `free_frames` finds if no frame is missing: every one, but for the three tables and that list.
 fn all_frames(cx: &Cx) -> usize {
     let stacks = Cpu::STACKS.div_ceil(8 * PAGE);
-    let given = (cx.free.end.0 - cx.free.start.0) as usize - stacks;
+    let wanted = Soon::MANY.div_ceil(8 * PAGE);
+    let given = (cx.free.end.0 - cx.free.start.0) as usize - stacks - wanted;
     given - given.div_ceil(1 + PAGE / 4) - 64
 }
 

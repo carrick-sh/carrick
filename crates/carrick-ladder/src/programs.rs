@@ -485,6 +485,8 @@ pub struct Timed {
     pub touches: Option<Touches>,
     /// So many pairs of threads wake each other in turn, and only `pairs` hears of them.
     pub pairs: Option<u32>,
+    /// What its children come beside, and only `forks_busy` hears of it.
+    pub beside: Option<Beside>,
     /// What its threads want of each other, and only `contended` and `trees` hear of that.
     pub threads: Option<InTheWay>,
     pub starts: Starts,
@@ -496,6 +498,45 @@ pub enum Finds {
     OnlyItsOwn,
     /// `/lines` too: [`lines`](crate::lines).
     TheLines,
+}
+/// A process with one more thread, which is busy with its memory for as long as children come and go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Beside {
+    pub child: Child,
+    pub busy: Busy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Child {
+    Fork,
+    Vfork,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
+    /// It maps a little memory, writes to it and gives it back.
+    Maps,
+    /// It writes to the same memory, so after a fork that has to be copied.
+    Writes,
+}
+impl Beside {
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        let child = match self.child {
+            Child::Fork => "fork",
+            Child::Vfork if wrong!(AVforkIsTimedAsAFork) => "fork",
+            Child::Vfork => "vfork",
+        };
+        let busy = match self.busy {
+            Busy::Maps => "maps",
+            Busy::Writes => "writes",
+        };
+        format!("{rounds} {child} {busy} 1")
+    }
+    /// What it writes if all has gone well.
+    pub fn says(self, Rounds(rounds): Rounds) -> String {
+        format!(
+            "children that came and went: {rounds}\nthreads that were busy meanwhile: 1\npages that had something else: 0\n"
+        )
+    }
 }
 /// New memory that several sides write to at the same time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,6 +709,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            beside: None,
             threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
@@ -687,6 +729,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            beside: None,
             threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
@@ -724,6 +767,13 @@ impl Timed {
             name,
             pairs: Some(pairs),
             ..Timed::plain("pairs", Some(Rounds(200_000)))
+        }
+    }
+    const fn beside(name: &'static str, child: Child, busy: Busy, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            beside: Some(Beside { child, busy }),
+            ..Timed::plain("forks_busy", Some(rounds))
         }
     }
     /// Four, because the slice is about that many. On two CPUs, two of them wait for a CPU too.
@@ -781,11 +831,13 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
-        let rounds = rounds.map(|rounds| match (self.touches, self.pairs, self.threads) {
-            (Some(touches), _, _) => touches.word(&rounds),
-            (None, Some(pairs), _) => format!("{rounds} {pairs}"),
-            (None, None, Some(threads)) => threads.word(&rounds),
-            (None, None, None) => rounds,
+        let rest = (self.pairs, self.beside, self.threads);
+        let rounds = rounds.map(|rounds| match (self.touches, rest) {
+            (Some(touches), _) => touches.word(&rounds),
+            (None, (Some(pairs), _, _)) => format!("{rounds} {pairs}"),
+            (None, (None, Some(beside), _)) => beside.word(&rounds),
+            (None, (None, None, Some(threads))) => threads.word(&rounds),
+            (None, (None, None, None)) => rounds,
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -834,7 +886,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, those of slice 2, four of slice 3 and the last three of slice 4. In Docker each of them has to take a second at least, on every machine that we time.
+/// Two of slice 1, those of slice 2, four of slice 3, and those of slice 4 at the end. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -883,6 +935,27 @@ pub const TIMED: &[Timed] = &[
         Official::Alpine,
         "seq 1000 | sort -rn | head -3",
         Rounds(1_000),
+    ),
+    // What slice 4 brings: a process with threads has children too. In the old carrick a `vfork` beside busy threads took 600 times as long
+    // as on Linux (#3275). Each side has a CPU for each of the two threads.
+    Timed::beside("forks-beside-maps", Child::Fork, Busy::Maps, Rounds(15_000)),
+    Timed::beside(
+        "forks-beside-writes",
+        Child::Fork,
+        Busy::Writes,
+        Rounds(15_000),
+    ),
+    Timed::beside(
+        "vforks-beside-maps",
+        Child::Vfork,
+        Busy::Maps,
+        Rounds(40_000),
+    ),
+    Timed::beside(
+        "vforks-beside-writes",
+        Child::Vfork,
+        Busy::Writes,
+        Rounds(60_000),
     ),
     // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
     Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
@@ -1432,6 +1505,21 @@ mod tests {
             "touches-8-processes-apart: 60 256 8 processes apart",
             "pairs-1: 200000 1",
             "pairs-4: 200000 4",
+        ];
+        assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
+    }
+    /// Whoever is told of the wrong kind of child is as fast as that one, on both sides.
+    #[test]
+    fn whoever_has_a_busy_thread_is_told_all() {
+        let told = TIMED.iter().filter_map(|timed| {
+            timed.beside?;
+            Some(format!("{}: {}", timed.name, timed.args().join(" / ")))
+        });
+        let want = [
+            "forks-beside-maps: 15000 fork maps 1",
+            "forks-beside-writes: 15000 fork writes 1",
+            "vforks-beside-maps: 40000 vfork maps 1",
+            "vforks-beside-writes: 60000 vfork writes 1",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }

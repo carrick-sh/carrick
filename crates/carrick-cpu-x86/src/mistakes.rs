@@ -1,6 +1,9 @@
 //! What can go wrong in this crate, and who notices. It builds everywhere, unlike the rest, so that the
 //! runner can read it.
 carrick_wire::mistakes! {
+    /// The host says that it can't bring many pages at once, and the kernel goes on asking.
+    ANoIsntHeard => ["carrick-ladder a_host_that_cant_bring_an_image_is_asked_once"
+        says "the kernel thinks that the host has brought something"] only_on "x86_64";
     /// A system call doesn't switch interrupts off on its way in, so one can come while the stack
     /// pointer is still the program's (#4431).
     SyscallLeavesInterruptsOn => ["carrick-bare user_registers_survive_a_trap"
