@@ -1,0 +1,425 @@
+//! Two or more threads sharing one descriptor table and one address space.
+use super::*;
+
+const EXIT: u64 = 60;
+const FUTEX: u64 = 202;
+/// What pthread_create(3) shares: memory, folders, descriptors, signal actions, and process.
+const A_THREAD: u32 = 0x1_0f00;
+const WAIT: u32 = 0;
+/// Where sibling threads' TID words live.
+const NUMBER: u32 = GIVES;
+
+fn spawn_thread(number: u32) -> [u64; 3] {
+    let flags = A_THREAD | TELLS_PARENT | CLEARS;
+    [
+        with_a_fifth(CLONE, 0),
+        with_a_third(flags, number),
+        with_a_fourth(0, number),
+    ]
+}
+
+fn futex_wait(number: u32, value: u32) -> [u64; 3] {
+    [FUTEX, with_a_third(number, value), with_a_fourth(WAIT, 0)]
+}
+
+/// Ten sibling threads (more than `MOST_COPIES` = 8) fork concurrently on a 70-descriptor table
+/// while thread 1 mutates the table with `dup3` and `close`. Every fork completes cleanly and
+/// every child exits 0.
+#[test]
+fn many_concurrent_forks_stay_within_hold_limit() {
+    const WORKERS: u32 = 10;
+    let mut all = Family::new();
+    let done = all.here();
+    all.0.push(Step::Call([EXIT, 0, 0]));
+    let worker = all.here();
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+    // Parent gets the child PID (non-zero) and leaves; child gets 0 and exits its process.
+    all.back(done, 0);
+    all.0.push(Step::Call([EXIT_GROUP, 0, 0]));
+
+    let begins = all.here();
+    // Open 70 descriptors (exceeding AT_ONCE = 64 so every fork takes multiple holds).
+    all.0.push(Step::Call([DUP, 0, 0]));
+    all.0.push(Step::Repeat { back: 1, times: 69 });
+    // Spawn 10 sibling threads; each pauses at FIRST until all 10 are ready to fork together.
+    for id in 2..(2 + WORKERS) {
+        let word = NUMBER + 8 * id;
+        all.0.push(Step::Call(spawn_thread(word)));
+        all.back(worker, id);
+    }
+    all.comes_to(SECOND);
+    // Mutate the shared descriptor table while the sibling forks contend for copy slots.
+    all.0.push(Step::Call([DUP3, with_a_third(0, 0), 80]));
+    all.0.push(Step::Call([CLOSE, 80, 0]));
+    all.0.push(Step::Repeat { back: 2, times: 19 });
+    // Wait for every sibling thread to finish and clear its TID word.
+    for id in 2..(2 + WORKERS) {
+        let word = NUMBER + 8 * id;
+        all.0.push(Step::Call(futex_wait(word, id)));
+        all.finds_at(word.into(), 0);
+    }
+    // Reap all 10 forked children and check that each exited 0.
+    all.0.push(Step::Store(OWN, u64::MAX << 32 | 1));
+    all.0.push(Step::Call([WAIT4, ANY.into(), OWN]));
+    all.0.push(Step::Load(OWN));
+    let back = all.here().0 - WRONG.0;
+    all.0.push(Step::Until {
+        back,
+        n: u64::MAX << 32,
+    });
+    all.0.push(Step::Repeat {
+        back: 4,
+        times: u64::from(WORKERS - 1),
+    });
+    all.asks([WAIT4, ANY.into(), 0], Errno::ECHILD.into());
+    all.ends();
+
+    alone(
+        "shared::many_concurrent_forks_stay_within_hold_limit",
+        || {
+            let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+            host.hold(FIRST);
+            host.hold(SECOND);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            // Wait until thread 1 reaches SECOND (meaning all 10 workers have been spawned).
+            // Release FIRST and SECOND together so all 10 workers fork beside thread 1's dup3/close.
+            slow.serve(&mut host, |_, _| ());
+            assert!(
+                host.held().iter().any(|(_, at)| *at == SECOND),
+                "thread 1 did not reach SECOND: {:x?}",
+                host.held()
+            );
+            host.let_go(FIRST);
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            let last = slow.news.last();
+            assert_eq!(
+                last,
+                Some(&(1, EXITED)),
+                "concurrent sibling forks failed: {:?}",
+                slow.news
+            );
+            stop(host)
+        },
+    )
+}
+
+type Fakes = Real<FakeCpu>;
+
+const HOLD_CHANGE: u64 = 1_000;
+const HOLD_SPACE: u64 = Host::A_TESTS_OWN + 1;
+const THIRD: u64 = SECOND + 8;
+const FREE: u32 = 0x1000_0000;
+const READ_PROT: u32 = 1;
+const WRITE_PROT: u32 = 2;
+const EXEC_PROT: u32 = 4;
+const LOCKED: u32 = 0x2000;
+const SET_MDWE: u64 = 65;
+const RLIMIT_DATA: u32 = 2;
+const RLIMIT_MEMLOCK: u32 = 8;
+const RLIMIT_AS: u32 = 9;
+
+/// Wraps `Linux` so the initial thread can hold `Space::change` at `HOLD_SPACE`, forcing a
+/// sibling's memory syscall to queue on `ChangeL` deterministically.
+struct HoldChange {
+    linux: Linux<Fakes>,
+    threads: Pool<HoldChangeThread>,
+}
+struct HoldChangeThread(Ref<dyn ThreadRole<Fakes>>);
+
+impl Pooled for HoldChangeThread {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Personality<Fakes> for HoldChange {
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Fakes>,
+    ) -> Result<Roles<Fakes>, StartError> {
+        let Roles { process, thread } = self.linux.admit(at, what)?;
+        let thread = Ref::new(at, &self.threads, HoldChangeThread(thread))?;
+        Ok(Roles {
+            process,
+            thread: as_dyn!(thread, dyn ThreadRole<Fakes>),
+        })
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Fakes>) -> Result<(), Finding> {
+        self.linux.audit(idle)
+    }
+}
+impl ThreadRole<Fakes> for HoldChangeThread {
+    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, what)
+    }
+    fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
+        if cx.regs().call[0] == HOLD_CHANGE {
+            cx.space
+                .change(&mut cx.at, &cx.me, |_, _| {
+                    stops_at(HOLD_SPACE);
+                    Ok::<_, carrick_sync::Killed>(())
+                })
+                .expect("nobody kills thread 1");
+            cx.regs().call[0] = 0;
+            return;
+        }
+        self.0.syscall(cx, imm)
+    }
+    fn trouble(&self, cx: &mut Cx<'_, Fakes>, trouble: Trouble) {
+        self.0.trouble(cx, trouble)
+    }
+    fn attention(&self, cx: &mut Cx<'_, Fakes>, alerts: Alerts) {
+        self.0.attention(cx, alerts)
+    }
+    fn ending(&self, exiting: &mut Exiting<'_, Fakes>) {
+        self.0.ending(exiting)
+    }
+}
+
+fn hold_change_host(cpus: u32) -> Host {
+    boot_with(cpus, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            kinds.add(
+                at,
+                HoldChange {
+                    linux: Linux::default(),
+                    threads: Pool::new::<Fakes>(),
+                },
+            )
+        })
+    })
+}
+
+/// Runs a 3-thread scenario where thread 1 holds `Space::change` at `HOLD_SPACE`, thread 2
+/// starts `queued` (and sleeps on `ChangeL`), then thread 3 runs `policy` to completion before
+/// thread 1 releases `Space::change`.
+fn run_while_change_held(
+    host: &mut Host,
+    job: u32,
+    what: &str,
+    setup: impl FnOnce(&mut Family),
+    queued: impl FnOnce(&mut Family),
+    policy: impl FnOnce(&mut Family),
+) {
+    let mut all = Family::new();
+    let worker = all.here();
+    all.comes_to(FIRST);
+    queued(&mut all);
+    all.0.push(Step::Call([EXIT, 0, 0]));
+
+    let setter = all.here();
+    all.comes_to(SECOND);
+    policy(&mut all);
+    all.comes_to(THIRD);
+    all.0.push(Step::Call([EXIT, 0, 0]));
+
+    let begins = all.here();
+    setup(&mut all);
+    let w2 = NUMBER + 16;
+    let w3 = NUMBER + 24;
+    all.0.push(Step::Call(spawn_thread(w2)));
+    all.back(worker, 2);
+    all.0.push(Step::Call(spawn_thread(w3)));
+    all.back(setter, 3);
+    all.does([HOLD_CHANGE, 0, 0]);
+    all.0.push(Step::Call(futex_wait(w2, 2)));
+    all.finds_at(w2.into(), 0);
+    all.0.push(Step::Call(futex_wait(w3, 3)));
+    all.finds_at(w3.into(), 0);
+    all.ends();
+
+    let mut slow = Slow::new(PAGE);
+    for place in [HOLD_SPACE, FIRST, SECOND, THIRD] {
+        host.hold(place);
+    }
+    launch_linux(host, job, [0; 3], &program(&all.0, begins.0));
+    slow.serve(host, |_, _| ());
+    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    places.sort();
+    let mut want_initial = vec![HOLD_SPACE, FIRST, SECOND];
+    want_initial.sort();
+    assert_eq!(places, want_initial, "{what}: initial holds");
+
+    // Let thread 2 run until it sleeps on Space::change (held by thread 1 at HOLD_SPACE).
+    host.let_go(FIRST);
+    slow.serve(host, |_, _| ());
+    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    places.sort();
+    let mut want_queued = vec![HOLD_SPACE, SECOND];
+    want_queued.sort();
+    assert_eq!(places, want_queued, "{what}: thread 2 queued on ChangeL");
+
+    // Now let thread 3 update MDWE or rlimit and return 0 while thread 2 is still queued.
+    host.let_go(SECOND);
+    slow.serve(host, |_, _| ());
+    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    places.sort();
+    let mut want_set = vec![HOLD_SPACE, THIRD];
+    want_set.sort();
+    assert_eq!(places, want_set, "{what}: thread 3 finished policy update");
+
+    // Release Space::change and thread 3; thread 2 must observe the updated policy.
+    host.let_go(HOLD_SPACE);
+    host.let_go(THIRD);
+    slow.serve(host, |_, _| ());
+    assert_eq!(
+        slow.news.last(),
+        Some(&(job, EXITED)),
+        "{what}: queued call used stale policy: {:?}",
+        slow.news
+    );
+}
+
+/// `PR_SET_MDWE` set by a sibling thread while another thread is queued on `Space::change`
+/// must stop the queued `mmap(RWX)` or `mprotect(RW->RX)` with `EACCES`.
+#[test]
+fn mdwe_is_checked_inside_space_change() {
+    alone("shared::mdwe_is_checked_inside_space_change", || {
+        let mut host = hold_change_host(3);
+        let len = with_a_fourth(PAGE as u32, PRIVATE | FIXED | ANONYMOUS);
+        run_while_change_held(
+            &mut host,
+            1,
+            "mmap RWX after PR_SET_MDWE",
+            |_| {},
+            |all| {
+                all.asks(
+                    [
+                        MMAP,
+                        with_a_third(FREE, READ_PROT | WRITE_PROT | EXEC_PROT),
+                        len,
+                    ],
+                    Errno::EACCES.into(),
+                );
+            },
+            |all| {
+                all.asks([PRCTL, SET_MDWE, 1], ().into());
+            },
+        );
+        run_while_change_held(
+            &mut host,
+            2,
+            "mprotect RW->RX after PR_SET_MDWE",
+            |all| {
+                all.maps([FREE, PAGE as u32], READ_PROT | WRITE_PROT, 0, true);
+            },
+            |all| {
+                all.asks(
+                    [
+                        MPROTECT,
+                        with_a_third(FREE, READ_PROT | EXEC_PROT),
+                        PAGE as u64,
+                    ],
+                    Errno::EACCES.into(),
+                );
+            },
+            |all| {
+                all.asks([PRCTL, SET_MDWE, 1], ().into());
+            },
+        );
+        stop(host)
+    })
+}
+
+/// `RLIMIT_MEMLOCK`, `RLIMIT_AS`, and `RLIMIT_DATA` lowered by a sibling thread while another
+/// thread is queued on `Space::change` must hold for `mmap`, `mprotect`, `brk`, and `mremap`.
+#[test]
+fn memory_limits_are_checked_inside_space_change() {
+    alone(
+        "shared::memory_limits_are_checked_inside_space_change",
+        || {
+            let mut host = hold_change_host(3);
+            let locked_len = with_a_fourth(PAGE as u32, PRIVATE | FIXED | ANONYMOUS | LOCKED);
+            run_while_change_held(
+                &mut host,
+                1,
+                "mmap MAP_LOCKED after RLIMIT_MEMLOCK=0",
+                |all| {
+                    all.puts(&[0, 0]);
+                },
+                |all| {
+                    all.asks(
+                        [MMAP, with_a_third(FREE, READ_PROT | WRITE_PROT), locked_len],
+                        Errno::EPERM.into(),
+                    );
+                },
+                |all| {
+                    all.does(limit(RLIMIT_MEMLOCK, TAKES, 0));
+                },
+            );
+            let plain_len = with_a_fourth(PAGE as u32, PRIVATE | FIXED | ANONYMOUS);
+            run_while_change_held(
+                &mut host,
+                2,
+                "mmap after RLIMIT_AS lowered",
+                |all| {
+                    all.puts(&[PAGE as u64, u64::MAX]);
+                },
+                |all| {
+                    all.asks(
+                        [MMAP, with_a_third(FREE, READ_PROT | WRITE_PROT), plain_len],
+                        Errno::ENOMEM.into(),
+                    );
+                },
+                |all| {
+                    all.does(limit(RLIMIT_AS, TAKES, 0));
+                },
+            );
+            run_while_change_held(
+                &mut host,
+                3,
+                "mprotect R->RW after RLIMIT_DATA lowered",
+                |all| {
+                    all.maps([FREE, PAGE as u32], READ_PROT, 0, true);
+                    all.puts(&[PAGE as u64, PAGE as u64]);
+                },
+                |all| {
+                    all.allows([FREE, PAGE as u32], READ_PROT | WRITE_PROT, false);
+                },
+                |all| {
+                    all.does(limit(RLIMIT_DATA, TAKES, 0));
+                },
+            );
+            let heap_start = FAR + MOST as u64 + PAGE as u64;
+            let heap_va = UserVa::new(heap_start).expect("heap address");
+            run_while_change_held(
+                &mut host,
+                4,
+                "brk after RLIMIT_DATA lowered",
+                |all| {
+                    all.asks([BRK, 0, 0], heap_va.into());
+                    all.puts(&[1, 1]);
+                },
+                |all| {
+                    all.asks([BRK, heap_start + PAGE as u64, 0], heap_va.into());
+                },
+                |all| {
+                    all.does(limit(RLIMIT_DATA, TAKES, 0));
+                },
+            );
+            run_while_change_held(
+                &mut host,
+                5,
+                "mremap grow after RLIMIT_AS lowered",
+                |all| {
+                    all.maps([FREE, PAGE as u32], READ_PROT | WRITE_PROT, 0, true);
+                    all.puts(&[PAGE as u64, u64::MAX]);
+                },
+                |all| {
+                    all.moves_it(
+                        [[FREE, PAGE as u32], [0, 2 * PAGE as u32]],
+                        0,
+                        Err(Errno::ENOMEM),
+                    );
+                },
+                |all| {
+                    all.does(limit(RLIMIT_AS, TAKES, 0));
+                },
+            );
+            stop(host)
+        },
+    )
+}
