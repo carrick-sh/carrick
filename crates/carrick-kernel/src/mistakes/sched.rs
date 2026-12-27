@@ -173,10 +173,10 @@ carrick_wire::mistakes! {
         says "sleeps for ever"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
-        says "alarm"];
+        says "alone on CPU must set no alarm"];
     /// Each queued thread interrupts a busy CPU instead of waiting for slices.
     EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
-        says "interrupt"];
+        says "second arrival must not interrupt"];
     /// At the end of a slice, no other busy CPU without a slice is interrupted.
     OnlyOneCpuTakesTurns => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
         says "other busy CPU"];
@@ -188,7 +188,7 @@ carrick_wire::mistakes! {
         says "woken"];
     /// A slice end hides an earlier timer on the same CPU.
     ASliceForgetsTheTimers => ["carrick-kernel sched::tests::a_slice_keeps_an_earlier_timer"
-        says "timer"];
+        says "earlier timer must win over later slice"];
     /// `restrict` asks `seat.cpu` instead of `taken_by` written under CpuL (point 1).
     RestrictAsksSeatCpu => ["carrick-kernel model::turns::a_thread_is_moved_wherever_it_is"
         says "sleeps for ever"];

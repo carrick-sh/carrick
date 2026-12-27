@@ -61,7 +61,7 @@ pub struct ThisCpu<S: Sys> {
     /// `RunQueue::sliced` under `CpuL` is the sole truth of whether a slice is needed (point 4).
     slice_end: Cell<Option<Ticks>>,
     /// True once `slice_end` expired in `catch_up`, so `give_way` shares work only at slice end.
-    slice_ended: Cell<bool>,
+    pub(crate) slice_ended: Cell<bool>,
     drain_list: DrainList,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,

@@ -4952,7 +4952,7 @@ fn a_signal_comes_just_after_a_wait() {
     all.ends();
     alone("a_signal_comes_just_after_a_wait", || {
         let places = [LAUNCHED, BEFORE, FIRST, AFTER, OTHERS];
-        let (news, _) = goes_through_on(boot_linux(2), all, begins, &places);
+        let (news, _) = goes_through_on(at_that_time(boot_linux(2)), all, begins, &places);
         assert!(
             news.contains(&(1, EXITED)),
             "how the parent ended: {news:?}"
