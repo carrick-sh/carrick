@@ -234,7 +234,9 @@ impl<const ONE: bool> Machine<ONE> {
                             .with(&mut top(), |line, _| line.of_mut(whose).ends = true)
                     }
                 }
-                other => unreachable!("the picker got {other:?}"),
+                other @ (Got::AFrame | Got::ItEnds) => {
+                    unreachable!("the picker got {other:?}")
+                }
             }
         }
     }
