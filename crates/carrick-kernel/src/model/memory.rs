@@ -1549,3 +1549,17 @@ fn pocket_refill_beside_look<const ONE: bool>() {
     drop((got0, space));
     pocket_over(all);
 }
+
+#[test]
+#[should_panic(expected = "PAGE: a pocket was emptied during its own refill")]
+fn pocket_cannot_empty_during_refill() {
+    loom::model(|| {
+        let (_world, _all) = with_pocket_12::<false>(4);
+        fn empty_mid_refill() {
+            on_before_pocket_fill(None);
+            Loom::<false>::memory().frames.empty_pocket(&mut top());
+        }
+        on_before_pocket_fill(Some(empty_mid_refill));
+        let _ = take::<false>();
+    });
+}

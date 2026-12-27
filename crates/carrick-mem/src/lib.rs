@@ -84,8 +84,7 @@ pub trait Sys: Platform {
     /// so tests can assert a bound on exclusive fault holds.
     fn exclusive_touch() {}
     /// Lends `f` this CPU's [`Pocket`]. Only the current CPU ever touches it, and it must not sleep
-    /// while the borrow lasts. Returns `None` while no pocket is wired (the kernel doesn't wire one
-    /// yet, so callers go straight to `FreeFrames`).
+    /// or empty itself while the borrow lasts. Returns `None` when a machine wires no pocket.
     fn with_pocket<R>(_: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         None
     }

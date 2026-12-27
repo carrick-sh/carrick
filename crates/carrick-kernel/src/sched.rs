@@ -65,6 +65,8 @@ pub struct ThisCpu<S: Sys> {
     /// True when the current `give_way` came from a voluntary `Cx::give_way` (`sched_yield`).
     pub(crate) voluntary_yield: Cell<bool>,
     drain_list: DrainList,
+    /// This CPU's take-only pocket of neighbouring free frames. Only this CPU ever touches it.
+    pocket: UnsafeCell<carrick_mem::Pocket<S>>,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
@@ -104,6 +106,7 @@ impl<S: Sys> ThisCpu<S> {
             slice_ended: Cell::new(false),
             voluntary_yield: Cell::new(false),
             drain_list: DrainList::new(),
+            pocket: UnsafeCell::new(carrick_mem::Pocket::empty()),
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
@@ -288,6 +291,11 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn after_copy() {
         A::after_copy()
+    }
+    fn with_pocket<R>(f: impl FnOnce(&mut carrick_mem::Pocket<Self>) -> R) -> Option<R> {
+        // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps,
+        // switches CPUs, or calls `catch_up`.
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(

@@ -1011,6 +1011,7 @@ impl<S: Sys> Frames<S> {
             };
             let (first, total, used) = refilled;
             if total > 1 {
+                let _ = S::with_pocket(Pocket::begin_fill);
                 S::before_pocket_fill();
                 let rest = Singles {
                     next: Frame(first.0 + 1),
@@ -1758,6 +1759,9 @@ pub struct Pocket<S: Sys> {
     /// True if this CPU's bit may be set in `FreeFrames.pockets` (so `empty_pocket` clears it under
     /// `HeapL` even after the last frame has already been popped).
     may_be_marked: bool,
+    /// True between releasing `HeapL` on refill and calling `fill` (test builds only).
+    #[cfg(debug_assertions)]
+    filling: bool,
 }
 impl<S: Sys> Pocket<S> {
     pub const fn empty() -> Pocket<S> {
@@ -1765,10 +1769,24 @@ impl<S: Sys> Pocket<S> {
             pages: Singles::none(),
             contents: Contents::Untouched,
             may_be_marked: false,
+            #[cfg(debug_assertions)]
+            filling: false,
         }
     }
     pub fn is_empty(&self) -> bool {
         self.pages.left == 0
+    }
+    /// Marks that a refill hold has set this CPU's bit in `FreeFrames.pockets` and `fill` has not
+    /// stored the frames yet. Nothing may empty this pocket until `fill` runs.
+    fn begin_fill(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            check(
+                !self.filling,
+                "PAGE: a pocket began refilling while already refilling",
+            );
+            self.filling = true;
+        }
     }
     /// Pops the next frame and whether it must be poison-checked and cleared.
     fn pop_one(&mut self) -> Option<(Frame, bool)> {
@@ -1790,9 +1808,18 @@ impl<S: Sys> Pocket<S> {
             contents
         };
         self.may_be_marked = true;
+        #[cfg(debug_assertions)]
+        {
+            self.filling = false;
+        }
     }
     /// Takes every remaining frame and clears the pocket's flags.
     fn take_all(&mut self) -> (Singles<S>, bool) {
+        #[cfg(debug_assertions)]
+        check(
+            !self.filling,
+            "PAGE: a pocket was emptied during its own refill",
+        );
         let pages = mem::replace(&mut self.pages, Singles::none());
         self.contents = Contents::Untouched;
         let may_be_marked = mem::take(&mut self.may_be_marked);
