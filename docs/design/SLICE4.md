@@ -1017,7 +1017,14 @@ A page may be missing there. Then it's brought, and because that can sleep, the 
 fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 ```
 
-**The rules** *(asked, and gVisor's documentation and code, Apache-2.0)*: too short, or not a multiple of 32, is EINVAL. The same again is EBUSY, another place is EINVAL, a wrong signature EPERM. Taking it back writes 0 and −1. If the piece of code is named, and the thread was inside it, it goes to the address given, but only if the four bytes before that are the signature: otherwise SIGSEGV. The name is cleared in any case. A `fork`'s child keeps the registration, and a new thread and an `execve` have none *(record)*.
+**The rules** *(record: the cases of `rseq`, on Linux 7.0 and both CPUs)*:
+
+- **What can be registered.** A size below 32 bytes is EINVAL, and so are a place that isn't at a multiple of 32, and an unknown flag. A size above 32 needs a place at a multiple of 64, and then any size will do. 6.12 takes every size at a multiple of 32. All of this comes before EFAULT.
+- **Once more.** An unknown flag, another place or another size is EINVAL, then another signature is EPERM, and the same again is EBUSY.
+- **What is written.** `rseq_cs` is 0 once a place is registered, whatever was there. When it's taken back, `cpu_id` is −1, and `cpu_id_start`, `node_id` and `mm_cid` are 0.
+- **A named piece of code.** If the thread lost its CPU inside it, or gets a signal there, it goes on at the address given, but only if the four bytes before that are the signature. The name is cleared in any case. Nobody looks at the version, the flags or whether the length makes sense. 6.12 ends a program for these.
+- **Who has it.** A `fork`'s child keeps the registration. A new thread, a new program and a child in its parent's memory have none. An `execve` that fails keeps it.
+- **Something is wrong with the record or the piece of code.** The program ends with SIGSEGV, also if that is blocked. With a handler it still ends, but the handler may run once before that. If it's a signal that finds a wrong piece of code, 7.0 runs both handlers and the program goes on, and 6.12 ends it. If the record or the description can't be read, it always ends. *We end it at once in each of these cases.* Nobody is promised that handler: a thread that loses its CPU once more before it begins doesn't get there on Linux either.
 
 - **We promise only the first form of the record.** 7.0 told glibc of a longer one with a "number within the process" *(asked: it registers 33 bytes)*. Without the entry in the auxiliary vector, a program uses the first form *(inferred, record)*.
 
