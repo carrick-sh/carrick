@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "lent",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says who has gone on and how each child has ended, and goes on",

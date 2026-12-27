@@ -50,6 +50,12 @@ carrick_wire::mistakes! {
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
         says "a wait takes them in the order in which they came"];
+    /// `CLONE_VFORK` alone makes a child in its parent's memory.
+    AVforkAloneShares => [
+        "carrick-ladder vfork::a_parent_waits_for_a_copy" says "how the first one ended",
+        "carrick-ladder cases_that_run_already" says "clone-lends: not as on Linux"];
+    /// `CLONE_VM` alone makes a child that its parent waits for. No program that only waits for the child's end notices.
+    VmAloneWaits => ["carrick-ladder vfork::two_run_in_one_memory" says "who runs beside whom"];
     /// A program with much memory can't make a child even in its own.
     AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];

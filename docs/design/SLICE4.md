@@ -934,9 +934,11 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 - **`clone3`** reads its record like any other argument of a program's: its size says how much is there. What it can refuse, and in which order, is in 4.0's list. A thread made by `clone3` may not name a signal for its end.
 - **The child has its own signals, descriptors and numbers,** as any other process. Only the memory is shared. So its `execve` narrows its own process, and its `close` closes only its own.
 - **Its other stack:** kept with `CLONE_VFORK`, none with `CLONE_VM` alone (sigaltstack(2)).
+- **Whose memory it is, and whether its parent waits, are two values.** `Cx::fork_with` copies the memory and `Cx::lend` shares it, and each hears from `Maker` whether this thread waits. A `Loan` only says that somebody waits for this child, and nothing of the memory.
+- **No child can close its parent's descriptors:** the table is a field of its own process, and nobody else can have it. So there is no mistake to plant for that until `CLONE_FILES` comes for a process.
 - **ENOSYS to `clone3` isn't a way out.** glibc then uses `clone`, and works *(asked)*, but the call would be counted each time.
 
-*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AChildClosesItsParentsFiles`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
+*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkAloneShares`, `VmAloneWaits`, `ACopysMakerGoesOn`, `AStackWithTwoOwners`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
 
 *Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`, and `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. No C library starts a program with one of them, as the table above shows *(decided 27 December, #5247)*. So `clone shares`, `clone parent` and `clone3 pidfd` wait for slice 5: `DESIGN.md`, section 7, says what it has to bring together.
 

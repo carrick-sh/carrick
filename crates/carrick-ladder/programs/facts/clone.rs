@@ -42,7 +42,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says what `fcntl` has answered, and goes on",
@@ -106,7 +106,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
@@ -129,7 +129,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "clone-vfork",
                 args: &["vfork"],

@@ -22,30 +22,41 @@
 //! and takes more than three. Both held when that was tried by hand. The latter with many locks wasn't through after ten minutes.
 //!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
+//!
+//! **The two flags one at a time.** A parent waits in the same way for a child that has a copy (`CLONE_VFORK` alone), so the endings
+//! are here once more with that. And with `CLONE_VM` alone nobody waits: the two are in one space and leave at the same time, and one
+//! of them is the last one there (`two_run_in_one_space`).
 use super::{
-    family::{Its, add, knows_of_its_end, launch, leaves, runs_where},
+    family::{Its, Program, Ready, add, knows_of_its_end, launch, leaves, runs_where},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last, start,
         wait_for,
     },
     platform::{Loom, top, whole},
 };
-use crate::{Cx, Kill};
+use crate::{Cx, Kill, Maker};
 use carrick_linux_abi::{ExitCode, Pid, Status};
 use carrick_mem::Space;
 use std::cell::Cell;
 
 scenarios! {
-    a_child_leaves = a_child_has_the_space::<false, false, ONE>, Some(3), Some(3);
-    a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, Some(2), Some(2);
-    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(1), Some(1);
-    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(1), Some(1);
-    a_borrowers_first_thread_leaves = a_borrower_has_two::<TheFirstLeaves, false, ONE>, Some(1), Some(1);
-    a_borrowers_first_thread_leaves_beside_a_kill = a_borrower_has_two::<TheFirstLeaves, true, ONE>, Some(0), Some(1);
-    a_borrowers_second_one_leaves = a_borrower_has_two::<TheSecondLeaves, false, ONE>, Some(1), Some(1);
-    a_borrowers_threads_leave_at_once = a_borrower_has_two::<BothLeave, false, ONE>, Some(1), Some(1);
-    a_borrowers_second_one_becomes_another = a_borrower_has_two::<TheSecondExecs, false, ONE>, Some(1), Some(1);
-    a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<TheSecondExecs, true, ONE>, Some(0), Some(0);
+    a_child_leaves = a_child_has_the_space::<false, false, false, ONE>, Some(3), Some(3);
+    a_child_becomes_another = a_child_has_the_space::<false, true, false, ONE>, Some(2), Some(2);
+    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, false, true, ONE>, Some(1), Some(1);
+    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<false, true, true, ONE>, Some(1), Some(1);
+    a_borrowers_first_thread_leaves = a_borrower_has_two::<false, TheFirstLeaves, false, ONE>, Some(1), Some(1);
+    a_borrowers_first_thread_leaves_beside_a_kill = a_borrower_has_two::<false, TheFirstLeaves, true, ONE>, Some(0), Some(1);
+    a_borrowers_second_one_leaves = a_borrower_has_two::<false, TheSecondLeaves, false, ONE>, Some(1), Some(1);
+    a_borrowers_threads_leave_at_once = a_borrower_has_two::<false, BothLeave, false, ONE>, Some(1), Some(1);
+    a_borrowers_second_one_becomes_another = a_borrower_has_two::<false, TheSecondExecs, false, ONE>, Some(1), Some(1);
+    a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<false, TheSecondExecs, true, ONE>, Some(0), Some(0);
+    a_copy_leaves = a_child_has_the_space::<true, false, false, ONE>, Some(2), Some(2);
+    a_copy_becomes_another = a_child_has_the_space::<true, true, false, ONE>, Some(1), Some(1);
+    a_copy_leaves_beside_a_kill = a_child_has_the_space::<true, false, true, ONE>, Some(1), Some(1);
+    a_copys_first_thread_leaves = a_borrower_has_two::<true, TheFirstLeaves, false, ONE>, Some(1), Some(1);
+    a_copys_second_one_becomes_another = a_borrower_has_two::<true, TheSecondExecs, false, ONE>, Some(1), Some(1);
+    two_run_in_one_space = two_run_in_one_space::<false, ONE>, Some(2), Some(2);
+    one_of_two_in_one_space_becomes_another = two_run_in_one_space::<true, ONE>, Some(1), Some(1);
 }
 
 std::thread_local! {
@@ -67,12 +78,25 @@ fn is_through<const EXEC: bool, const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its
     IS_THROUGH.set(true);
     leaves(cx, its)
 }
+/// A child that its parent waits for. `COPY`: it has a copy of its parent's space, and otherwise that space itself.
+fn is_waited_for<'a, const COPY: bool, const ONE: bool>(
+    cx: &mut Cx<'a, Loom<ONE>>,
+    its: &Its<Loom<ONE>>,
+    does: Program<Loom<ONE>>,
+) -> Ready<'a, Loom<ONE>> {
+    if COPY {
+        its.copies(cx, Maker::Waits, does)
+    } else {
+        its.shares(cx, Maker::Waits, does)
+    }
+}
 /// `EXEC`: the child becomes another program, and that one ends. Otherwise it just ends. `KILL`: somebody kills the parent meanwhile.
-fn a_child_has_the_space<const EXEC: bool, const KILL: bool, const ONE: bool>() {
+/// `COPY` is as in [`is_waited_for`].
+fn a_child_has_the_space<const COPY: bool, const EXEC: bool, const KILL: bool, const ONE: bool>() {
     IS_THROUGH.set(false);
     start::<ONE>(add);
     let parent = launch(kernel::<ONE>(), |cx, its| {
-        let child = its.lend(cx, is_through::<EXEC, ONE>);
+        let child = is_waited_for::<COPY, ONE>(cx, its, is_through::<EXEC, ONE>);
         (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
         beside::<ONE>(run_the_last::<ONE>);
         if KILL {
@@ -170,12 +194,12 @@ impl Does for TheSecondExecs {
     }
 }
 /// The child has two threads by the time that it does anything. `KILL`: from then on, somebody
-/// may kill the parent.
-fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
+/// may kill the parent. `COPY` is as in [`is_waited_for`].
+fn a_borrower_has_two<const COPY: bool, D: Does, const KILL: bool, const ONE: bool>() {
     IS_THROUGH.set(false);
     start::<ONE>(add);
     let parent = launch(kernel::<ONE>(), |cx, its| {
-        let child = its.lend(cx, |cx, its| {
+        let child = is_waited_for::<COPY, ONE>(cx, its, |cx, its| {
             its.gets_a_sibling(cx, D::second::<ONE>);
             if KILL {
                 let parent = runs_where(its.member(), Pid::FIRST).process;
@@ -205,6 +229,25 @@ fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
     run_the_first::<ONE>();
     join_all::<ONE>();
     // The child may have given its second thread a CPU only after that look.
+    join_all::<ONE>();
+    drop(parent);
+    nothing_is_left::<ONE>()
+}
+
+/// Two processes are in one space, and nobody waits for anybody. Both leave it at the same time, and one of them is the last one there.
+/// `EXEC`: the child leaves it for a space of its own.
+///
+/// The parent is the first process of the container. So its end is the child's too, if that comes first.
+fn two_run_in_one_space<const EXEC: bool, const ONE: bool>() {
+    IS_THROUGH.set(false);
+    start::<ONE>(add);
+    let parent = launch(kernel::<ONE>(), |cx, its| {
+        let child = its.shares(cx, Maker::GoesOn, is_through::<EXEC, ONE>);
+        (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
+        beside::<ONE>(run_the_last::<ONE>);
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
     join_all::<ONE>();
     drop(parent);
     nothing_is_left::<ONE>()

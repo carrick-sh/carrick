@@ -2,8 +2,8 @@
 //! CPU. The programs are the toy's.
 use carrick_arch::{PAGE, Pages, Rights, Ticks, UserVa, VaRange};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Personality, Process, ProcessRole,
-    Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
+    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Personality, Process,
+    ProcessRole, Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -802,7 +802,9 @@ where
         };
         let lend_at = |cx: &mut Cx<'_, S>, pc: u64| -> Ref<Process<S>> {
             let roles = self.kind.roles(&mut cx.at, stdio.clone()).expect("roles");
-            let ready = cx.lend(roles, |regs| regs.pc = pc).expect("lend");
+            let ready = cx
+                .lend(roles, Maker::Waits, |regs| regs.pc = pc)
+                .expect("lend");
             let forked = self
                 .kind
                 .family

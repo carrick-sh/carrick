@@ -92,6 +92,7 @@ impl<S: Sys> LinuxThread<S> {
         cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
         family: process::OfThread<S>,
+        as_a: &process::AsAChild,
     ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -130,7 +131,12 @@ impl<S: Sys> LinuxThread<S> {
             paths: paths.copy(at),
             memory: memory.clone(),
         };
-        let signal = self.signal.copy(at);
+        // Two that run beside each other can't have one other stack: sigaltstack(2).
+        let signal = if as_a.runs_beside_in_one_memory() && !wrong!(AStackWithTwoOwners) {
+            signal::OfThread::default()
+        } else {
+            self.signal.copy(at)
+        };
         let thread = |process| LinuxThread {
             process,
             family,

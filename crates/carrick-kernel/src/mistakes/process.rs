@@ -91,8 +91,11 @@ carrick_wire::mistakes! {
         says "a parent goes on, and its child still counts as one that has its space"];
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.
-    ABorrowerIsntCounted => ["carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
-        says "a program lets go of a space twice"];
+    ABorrowerIsntCounted => [
+        "carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
+            says "a program lets go of a space twice",
+        "carrick-ladder vfork::two_run_in_one_memory"
+            says "a program lets go of a space twice"];
     /// A program becomes another one, and still counts as one that has its old space.
     AnOldSpaceStaysCounted => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
         says "LEAVE: a space goes, and a program still has it"];

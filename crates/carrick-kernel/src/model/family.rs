@@ -138,6 +138,15 @@ impl<S: Sys> Its<S> {
     }
     /// As `fork` asks.
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
+        self.copies(cx, Maker::GoesOn, program)
+    }
+    /// The child has a copy of the memory.
+    pub fn copies<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
         let child = self.member.expects(
             &mut cx.at,
             Nth::FIRST,
@@ -146,20 +155,33 @@ impl<S: Sys> Its<S> {
         );
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
+        let roles = roles.expect("there is memory");
         let ready = cx
-            .fork(roles.expect("there is memory"), |_| Goes::Too, |_| ())
+            .fork_with(roles, |_| Goes::Too, maker, |_| (), |_| ())
             .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
     /// As `vfork` asks.
     pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let child =
-            self.member
-                .expects(&mut cx.at, Nth::FIRST, Some(Signal::SIGCHLD), Memory::Lent);
+        self.shares(cx, Maker::Waits, program)
+    }
+    /// The child is in this process's memory.
+    pub fn shares<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let child = self.member.expects(
+            &mut cx.at,
+            Nth::FIRST,
+            Some(Signal::SIGCHLD),
+            Memory::Shared,
+        );
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx.lend(roles.expect("there is memory"), |_| ()).ok();
+        let ready = cx.lend(roles.expect("there is memory"), maker, |_| ()).ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
