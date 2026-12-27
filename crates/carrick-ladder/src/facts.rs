@@ -218,6 +218,16 @@ pub enum Cpus {
     /// At least two.
     Two(&'static str),
 }
+impl Cpus {
+    /// With so many it runs, once each.
+    pub fn counts(self) -> &'static [u32] {
+        match self {
+            Cpus::Any => &[1, 2],
+            Cpus::One(_) => &[1],
+            Cpus::Two(_) => &[2],
+        }
+    }
+}
 /// Where it stumbles when memory runs out or a wait takes a while: `tests/stumble.rs`.
 #[derive(Clone, Copy, Debug)]
 pub enum Stumbles {

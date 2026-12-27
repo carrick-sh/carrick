@@ -294,8 +294,8 @@ impl Feature {
 /// ```compile_fail,E0423
 /// let _ = carrick_linux_abi::Features(0);
 /// ```
-/// The default is everything but [`Feature::Rseq`]. Nobody has written that yet, and a C library asks for it at each start. So a program
-/// finds a Linux that was built without it, which is nothing new to it.
+/// The default is everything but [`Feature::Rseq`]. It works, but no C library has run with it on every backend yet, and one asks for it at
+/// each start. So a program finds a Linux that was built without it, which is nothing new to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features(
     /// Those that are off.

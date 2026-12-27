@@ -402,6 +402,9 @@ impl AsAChild {
         maker: Maker::Waits,
         ..Self::OF_FORK
     };
+    pub(crate) fn is_in_its_memory(&self) -> bool {
+        self.memory == Memory::Shared
+    }
     pub(crate) fn runs_beside_in_one_memory(&self) -> bool {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }

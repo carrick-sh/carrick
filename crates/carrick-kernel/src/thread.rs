@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    WallWaiters,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Process, ThisCpu, ThreadRole,
+    Trouble, WallWaiters,
     drain::catch_up,
     drain_here,
     process::{Borrowed, Goes, Lent, Sole},
@@ -62,6 +62,9 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
+    /// uses it.
+    pub(crate) got_a_cpu: S::U64,
     /// Whether its program ends because it was refused a page.
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
@@ -168,6 +171,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            got_a_cpu: S::U64::new(1),
             note: Note::default(),
             errand: Errand::new(),
         }
@@ -528,7 +532,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
-        while self.may_go_on() {
+        let mut left_at = LeftAt::ACall;
+        while self.may_go_on(left_at) {
             check(
                 self.space.is_active(),
                 "a CPU runs a program, and has another space than the program's",
@@ -541,12 +546,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
     /// the thread something after that look ends the program's turn before it begins.
-    fn may_go_on(&mut self) -> bool {
+    fn may_go_on(&mut self, left_at: LeftAt) -> bool {
         loop {
             let early = wrong!(LooksBeforeItDrains).then(|| self.me.word().alive());
             // A call or a fault may have let an object go, and that one may end this very program. If it has set a
@@ -573,10 +579,21 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if !ThisCpu::<S>::mine().came.take() {
+            if ThisCpu::<S>::mine().came.take() {
+                (self.kernel().sched.give_way)(&mut self.at.lend());
+                continue;
+            }
+            // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after
+            // that. So it's cleared first, and all of this begins again.
+            let got_a_cpu = &self.thread.got_a_cpu;
+            if got_a_cpu.load(Relaxed) == 0 {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at.lend())
+            got_a_cpu.store(0, Relaxed);
+            let may_have_slept = self.program.role.comes_back(self, left_at);
+            if !may_have_slept || wrong!(ComesBackOnlyOnce) {
+                return true;
+            }
         }
     }
     fn see_to(&mut self, trap: Trap) {
