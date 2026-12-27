@@ -92,15 +92,15 @@ const CHILD_IS_FIRST: [(Count, Cut); 2] = [
     (Count::RightBack, Cut { less: 0, more: 1 }),
 ];
 /// The same on the CPU that this is built for. Where every CPU is told of a right, no cut saves a flush.
-pub fn cut_here(cuts: Cuts, what: Count) -> Cut {
-    let cut = cut_of(cuts, what);
-    match what {
-        Count::Flush if TELLS_OF_A_RIGHT => Cut { less: 0, ..cut },
-        _ => cut,
+pub fn cut_here(cuts: &[(Count, Cut)], what: Count) -> Cut {
+    let mut cut = cut_of(cuts, what);
+    if matches!(what, Count::Flush) && TELLS_OF_A_RIGHT {
+        cut.less = 0
     }
+    cut
 }
 /// How far it changes this one.
-pub fn cut_of(cuts: Cuts, what: Count) -> Cut {
+pub fn cut_of(cuts: &[(Count, Cut)], what: Count) -> Cut {
     let known = cuts
         .iter()
         .find(|(count, _)| *count as usize == what as usize);
@@ -128,15 +128,36 @@ const READS_FIRST: [(Count, Cut); 2] = [
 /// and for the others. On x86-64 each of the others then saves its flush, and each of these needs one.
 ///
 /// Bare: counts of pages.
-pub const fn of_a_shells_fork(copied: i64, rights_back: i64, what: Count) -> Cut {
-    let (less, more) = match what {
-        Count::Fault => (0, copied),
-        Count::Flush if TELLS_OF_A_RIGHT => (0, copied),
-        Count::Flush => (copied - rights_back, rights_back),
-        Count::RightBack => (rights_back, copied - rights_back),
-        _ => (0, 0),
+pub const fn of_a_shells_fork(copied: i64, rights_back: i64) -> [(Count, Cut); 3] {
+    let others = copied - rights_back;
+    let flushes = if TELLS_OF_A_RIGHT {
+        copied
+    } else {
+        rights_back
     };
-    Cut { less, more }
+    [
+        (
+            Count::Fault,
+            Cut {
+                less: 0,
+                more: copied,
+            },
+        ),
+        (
+            Count::Flush,
+            Cut {
+                less: others,
+                more: flushes,
+            },
+        ),
+        (
+            Count::RightBack,
+            Cut {
+                less: rights_back,
+                more: others,
+            },
+        ),
+    ]
 }
 /// If the child is cut after its byte, the parent takes that and sleeps once more, for the end of the pipe. All calls are made here too.
 pub const OF_A_START: Cuts = &[switches(2), CHILD_IS_FIRST[0], CHILD_IS_FIRST[1]];

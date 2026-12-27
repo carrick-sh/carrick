@@ -928,13 +928,13 @@ fn what_a_start_costs() {
             let rights = |cost: &Cost| cost.rights.unwrap_or(0);
             let [copied, back] =
                 [of(|cost| cost.copied), of(rights)].map(|n| n.unwrap_or(0) as i64);
-            let with_cuts = |what, listed| {
-                let cut = match line.does {
-                    A_FORK => rounds::of_a_shells_fork(copied, back, what),
-                    _ => Cut::CHANGES_NOTHING,
-                };
-                each(what, listed, cut)
+            let of_a_fork = rounds::of_a_shells_fork(copied, back);
+            let cuts = if line.does == A_FORK {
+                &of_a_fork[..]
+            } else {
+                &[]
             };
+            let with_cuts = |what, listed| each(what, listed, rounds::cut_here(cuts, what));
             let frames = of(|cost| cost.frames);
             assert_eq!(
                 exact(Count::FrameBack, frames),
