@@ -306,19 +306,20 @@ fn a_look_on_another_cpu_doesnt_count() {
     };
     const NOWHERE: u32 = u32::MAX;
     static LOOKED_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+    static IS_CALLED: AtomicBool = AtomicBool::new(false);
     static HAS_MOVED: AtomicBool = AtomicBool::new(false);
-    static CALLED: AtomicBool = AtomicBool::new(false);
     let it = Test {
         first: |row| {
             let process = row.launch(0);
             assert_eq!(row.end_of(&process), EXITED);
-            assert!(CALLED.load(Relaxed), "the program has made its call")
+            assert!(HAS_MOVED.load(Relaxed), "it has moved in its look")
         },
-        program: |cx, _| load_code(cx, &code(&[Step::Call([0; 3])])),
+        program: |cx, _| load_code(cx, &code(&[Step::Call([0; 3]); 2])),
         comes_back: |cx| {
             let here = cx.cpu();
             LOOKED_ON.store(here.0, Relaxed);
-            if !HAS_MOVED.swap(true, Relaxed) {
+            // Behind the first call its code is there. Before that, the fault for it brings a look too.
+            if IS_CALLED.load(Relaxed) && !HAS_MOVED.swap(true, Relaxed) {
                 let other = CpuId(1 - here.0);
                 assert!(
                     cx.thread()
@@ -335,8 +336,15 @@ fn a_look_on_another_cpu_doesnt_count() {
                 cx.cpu().0,
                 "its role looked on another CPU than its program ran on"
             );
-            CALLED.store(true, Relaxed);
-            cx.end_process(EXITED)
+            if IS_CALLED.swap(true, Relaxed) {
+                return cx.end_process(EXITED);
+            }
+            // It loses its CPU, so somebody looks before it goes on.
+            let other = CpuId(1 - cx.cpu().0);
+            assert!(
+                cx.thread()
+                    .restrict(&mut cx.at, [other].into_iter().collect())
+            )
         },
         ..PLAIN
     };
