@@ -24,4 +24,10 @@ carrick_wire::mistakes! {
     WallWaitersNeverOver => [
         "carrick-kernel time::tests::a_thousand_sleepers_are_not_walked_at_rest"
             says "idle hold walked the wall-clock queue"];
+    /// `WallWaiters::arm_wait` ignores a refusal from `enrol_if_current`, so a late waiter misses a clock setting.
+    WallRefusalIgnored => [
+        "carrick-kernel model::wall::many::arming_beside_two_settings"
+            says "missed a setting",
+        "carrick-kernel model::wall::one::arming_beside_two_settings"
+            says "missed a setting"];
 }

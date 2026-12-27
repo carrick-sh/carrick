@@ -12,11 +12,19 @@
 //! - so many threads. The first one, which makes the children, isn't among them. Each gives way once in each round,
 //!   because it never sleeps: without time slices, or on a single CPU, the others would wait for ever.
 //!
-//! A thread counts as busy once it has finished a round after the first child began. If one hasn't by the last child, more children come
-//! until it has, and nobody counts those. So the answer is never luck, and a thread that does nothing keeps the program from its end.
+//! With `every 300` behind that the number says how many rounds each thread does, and a child comes each time that all of them have done 300
+//! more. So `against-docker` times what the threads get done, and not how fast the children come (#5243). Both numbers are fixed. Otherwise a
+//! kernel whose forks are slow would disturb the threads less often, and look better.
+//!
+//! Without that, a thread counts as busy once it has finished a round after the first child began. If one hasn't by the last child, more
+//! children come until it has, and nobody counts those. So the answer is never luck, and a thread that does nothing keeps the program from its
+//! end.
+//!
+//! It says how much was done, and never more than it was told, because that would depend on who was faster.
 
 use core::{
     arch::asm,
+    num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -40,10 +48,13 @@ enum Busy {
     Writes,
 }
 struct Work {
-    children: u64,
+    /// Of children, or of rounds if there is an `every`.
+    many: u64,
     child: Child,
     busy: Busy,
     threads: usize,
+    /// So many rounds are there for each child.
+    every: Option<NonZeroU64>,
 }
 impl Work {
     fn of(part: &[u8]) -> Option<Work> {
@@ -55,7 +66,7 @@ impl Work {
             word.iter().try_fold(0, add)
         };
         let mut words = part.split(|&byte| byte == b' ');
-        let children = number(words.next()?)?;
+        let many = number(words.next()?)?;
         let child = match words.next()? {
             b"fork" => Child::Fork,
             b"vfork" => Child::Vfork,
@@ -67,11 +78,17 @@ impl Work {
             _ => return None,
         };
         let threads = number(words.next()?)? as usize;
+        let every = match words.next() {
+            None => None,
+            Some(b"every") => Some(NonZeroU64::new(number(words.next()?)?)?),
+            Some(_) => return None,
+        };
         (threads <= MOST && words.next().is_none()).then_some(Work {
-            children,
+            many,
             child,
             busy,
             threads,
+            every,
         })
     }
 }
@@ -111,16 +128,19 @@ fn finishes_one(thread: u64) {
 /// How many threads are at work, and whether they may stop.
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicU64 = AtomicU64::new(0);
+/// A thread ends after so many rounds.
+static ENOUGH: AtomicU64 = AtomicU64::new(u64::MAX);
 static WRONG: AtomicU64 = AtomicU64::new(0);
 /// Others may have a turn here.
-fn goes_on() -> bool {
+fn goes_on(thread: u64) -> bool {
     must(call(SCHED_YIELD, []));
-    STOP.load(Ordering::Relaxed) == 0
+    let has_enough = finished(thread as usize) >= ENOUGH.load(Ordering::Relaxed);
+    STOP.load(Ordering::Relaxed) == 0 && !has_enough
 }
 extern "C" fn maps(thread: u64) {
     let mut wrong = 0;
     BEGUN.fetch_add(1, Ordering::SeqCst);
-    while goes_on() {
+    while goes_on(thread) {
         let at = new();
         wrong += writes(at, [0, 1]);
         must(call(MUNMAP, [at, (PAGES * PAGE) as u64]));
@@ -132,7 +152,7 @@ extern "C" fn writes_again(thread: u64) {
     let (at, mut wrong) = (new(), 0);
     BEGUN.fetch_add(1, Ordering::SeqCst);
     for round in 0.. {
-        if !goes_on() {
+        if !goes_on(thread) {
             break;
         }
         wrong += writes(at, [round, round + 1]);
@@ -183,6 +203,9 @@ fn main(start: Start) {
         Busy::Maps => maps,
         Busy::Writes => writes_again,
     };
+    if work.every.is_some() {
+        ENOUGH.store(work.many, Ordering::Relaxed)
+    }
     let mut threads = [const { None }; MOST];
     for (number, thread) in threads[..work.threads].iter_mut().enumerate() {
         *thread = Some(Thread::new(does, number as u64))
@@ -190,21 +213,49 @@ fn main(start: Start) {
     while BEGUN.load(Ordering::SeqCst) < work.threads as u64 {
         must(call(SCHED_YIELD, []));
     }
-    let before: [u64; MOST] = core::array::from_fn(finished);
-    for _ in 0..work.children {
-        one(work.child)
-    }
-    let was_busy = |thread: usize| finished(thread) != before[thread];
-    let busy = || (0..work.threads).filter(|&thread| was_busy(thread)).count();
-    while busy() < work.threads {
-        one(work.child)
-    }
-    let busy = busy();
-    STOP.store(1, Ordering::SeqCst);
+    let all = 0..work.threads;
+    let mut children = 0;
+    let mut child = || {
+        one(work.child);
+        children += 1
+    };
+    let before = match work.every {
+        None => {
+            let before: [u64; MOST] = core::array::from_fn(finished);
+            for _ in 0..work.many {
+                child()
+            }
+            while !all.clone().all(|thread| finished(thread) != before[thread]) {
+                child()
+            }
+            before
+        }
+        Some(every) => {
+            for nth in 1..=work.many / every {
+                let so_many = nth * every.get();
+                while !all.clone().all(|thread| finished(thread) >= so_many) {
+                    must(call(SCHED_YIELD, []));
+                }
+                child()
+            }
+            [0; MOST]
+        }
+    };
+    // Those that count their rounds do them all, and nobody else would ever end.
+    STOP.store(work.every.is_none().into(), Ordering::SeqCst);
     for thread in threads.into_iter().flatten() {
         thread.join()
     }
-    say(b"children that came and went: ", work.children as i64);
+    let busy = all
+        .clone()
+        .filter(|&thread| finished(thread) != before[thread]);
+    let busy = busy.count();
+    if work.every.is_some() {
+        let rounds = all.map(finished).min();
+        say(b"rounds that each thread did: ", rounds.unwrap_or(0) as i64);
+    }
+    let told = work.every.map_or(work.many, |every| work.many / every);
+    say(b"children that came and went: ", told.min(children) as i64);
     say(b"threads that were busy meanwhile: ", busy as i64);
     say(
         b"pages that had something else: ",

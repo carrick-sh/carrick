@@ -242,6 +242,49 @@ fn both_find_the_numbers_of_a_vfork() {
         both_find_the_numbers(LIKE_POSIX_SPAWN, &[FIRST])
     })
 }
+/// The child's number becomes 0 as it ends, in the memory of both. A parent that has waited finds that at its first look (`lent zero`).
+#[test]
+fn a_waiting_parent_finds_the_zero() {
+    alone("vfork::a_waiting_parent_finds_the_zero", || {
+        finds_the_zero(LIKE_POSIX_SPAWN, false)
+    })
+}
+/// One that has gone on sleeps at the number, and is woken.
+#[test]
+fn a_parent_is_woken_at_the_number() {
+    alone("vfork::a_parent_is_woken_at_the_number", || {
+        finds_the_zero(VM_ALONE, true)
+    })
+}
+fn finds_the_zero([_, flags, _]: [u64; 3], sleeps_there: bool) {
+    const FUTEX: u64 = 202;
+    /// Beside the parent's word.
+    const CHILDS: u32 = GIVES + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.finds_at(CHILDS.into(), 2);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    let flags = flags as u32 | TELLS_CHILD | CLEARS;
+    all.asks_for_the_number(flags, child, 2, [GIVES, CHILDS]);
+    if sleeps_there {
+        // The child has written its number before it's held.
+        all.comes_to(THIRD);
+        let woken = carrick_linux_abi::FutexFound(0).into();
+        all.asks([FUTEX, with_a_third(CHILDS, 2), 0], woken)
+    }
+    all.finds_at(CHILDS.into(), 0);
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    if sleeps_there {
+        let then: [(u64, &[u64]); 3] = [(THIRD, &[FIRST]), (FIRST, &[SECOND]), (SECOND, &[])];
+        both_are_at(all, begins, &[FIRST, THIRD], &then)
+    } else {
+        both_are_at(all, begins, &[FIRST], &[(FIRST, &[SECOND]), (SECOND, &[])])
+    }
+}
 /// These are somewhere while the child is held.
 fn both_find_the_numbers([_, flags, _]: [u64; 3], meanwhile: &[u64]) {
     /// Beside the parent's word.

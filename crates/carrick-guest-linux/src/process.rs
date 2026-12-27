@@ -5,6 +5,7 @@
 use crate::{
     Arg, LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
     about::{EVERYBODY, Memory},
+    args::{CloneAsked, PlaceOfCloneRecord},
     arguments,
     family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
@@ -95,6 +96,7 @@ impl From<NotAsked> for Early {
     fn from(why: NotAsked) -> Self {
         match why {
             NotAsked::Refused => Errno::EINVAL.into(),
+            NotAsked::NoSuchCgroup => Errno::EBADF.into(),
             NotAsked::Unwritten => Early::Unwritten,
         }
     }
@@ -125,35 +127,75 @@ pub(crate) fn clone<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    let asked = CloneAsked {
+        asked: args.flags.read().asked()?,
+        stack: args.stack.read(),
+        parent_tid: args.parent_tid.read(),
+        child_tid: args.child_tid.read(),
+        tls: args.tls.read(),
+    };
+    makes_one(cx, me, asked)
+}
+arguments! {
+    pub(crate) struct Clone3Args {
+        record(at, len): PlaceOfCloneRecord,
+    }
+}
+/// `clone3`, on clone(2)'s page. What it makes is the same.
+pub(crate) fn clone3<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Clone3Args,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let asked = args.record.read().get(cx)?;
+    makes_one(cx, me, asked)
+}
+/// A process or a thread, as `clone` or `clone3` has asked.
+fn makes_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    asked: CloneAsked,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let CloneAsked {
+        asked,
+        stack,
+        parent_tid,
+        child_tid,
+        tls,
+    } = asked;
     let Asked {
         makes,
         tells_the_parent,
         tells_the_child,
         clears_the_number,
         sets_the_thread_pointer,
-    } = args.flags.read().asked()?;
+        loses_its_handlers,
+    } = asked;
     let mut regs = cx.regs().clone();
-    let child_tid = args.child_tid.read();
     let ends = child_tid.to_clear().filter(|_| clears_the_number);
     let mut told = Told {
-        to_its_parent: tells_the_parent.then(|| args.parent_tid.read()),
+        to_its_parent: tells_the_parent.then_some(parent_tid),
         to_itself: tells_the_child.then_some(child_tid),
         as_it_ends: ends,
     };
     if wrong!(TheParentHearsNoNumber) {
         told.to_its_parent = None
     }
-    let pointer = sets_the_thread_pointer.then(|| args.tls.read());
+    let pointer = sets_the_thread_pointer.then_some(tls);
+    if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
+        told.as_it_ends = None
+    }
     let (memory, maker, at_its_end) = match makes {
         Makes::Thread => {
-            regs.moves_to(args.stack.read());
+            regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
         }
-        // Slice 4: a 0 in a shared memory. An `execve` has to write it too, and doesn't yet (4.9).
-        Makes::Process {
-            shares_memory: true,
-            ..
-        } if told.as_it_ends.is_some() => return Err(Early::Unwritten),
         Makes::Process {
             shares_memory,
             waits,
@@ -172,7 +214,7 @@ where
             (memory, maker, at_its_end)
         }
     };
-    regs.moves_to(args.stack.read());
+    regs.moves_to(stack);
     let at_its_end = if wrong!(EveryCloneIsAFork) {
         Some(Signal::SIGCHLD)
     } else {
@@ -182,6 +224,7 @@ where
         memory,
         maker,
         at_its_end,
+        loses_its_handlers,
     };
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
@@ -344,12 +387,15 @@ pub(crate) struct AsAChild {
     maker: Maker,
     /// What its parent gets when it ends.
     at_its_end: Option<Signal>,
+    /// `CLONE_CLEAR_SIGHAND`
+    loses_its_handlers: bool,
 }
 impl AsAChild {
     const OF_FORK: Self = AsAChild {
         memory: Memory::Copied,
         maker: Maker::GoesOn,
         at_its_end: Some(Signal::SIGCHLD),
+        loses_its_handlers: false,
     };
     const OF_VFORK: Self = AsAChild {
         memory: Memory::Shared,
@@ -447,7 +493,9 @@ where
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
-            if !wrong!(FailedForkKeepsTheNumber) {
+            let is_refused = matches!(why, Early::Refused(_));
+            let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
+            if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
             if wrong!(RefusedForkEndsItsCaller) {
@@ -480,6 +528,9 @@ where
     // the number before the call is back.
     if let Some(place) = to_its_parent {
         tell_parent(cx, place, child, &its_member)?;
+    }
+    if as_a.loses_its_handlers && wrong!(TheHandlersGoAfterwards) {
+        its_member.signals.loses_its_handlers(&mut cx.at)
     }
     if as_a.maker == Maker::Waits && !wrong!(TheLenderGoesOn) {
         cx.has_it_back()?;
@@ -522,6 +573,17 @@ fn expects<S: Sys>(
     let nth = me.family.called.nth();
     let child = member.expects(&mut cx.at, nth, as_a.at_its_end, as_a.memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
+    // Before anybody can find the child, on its own copy. A signal that came to it before that would run its parent's handler, maybe in
+    // its parent's memory.
+    if as_a.loses_its_handlers {
+        if wrong!(TheParentsHandlersGo) {
+            member.signals.loses_its_handlers(&mut cx.at)
+        }
+        let stay = [wrong!(HandlersComeAlong), wrong!(TheHandlersGoAfterwards)];
+        if !stay.contains(&true) {
+            child.member().signals.loses_its_handlers(&mut cx.at)
+        }
+    }
     if told.to_itself.is_some() {
         child.begins_with_an_alert()
     }
