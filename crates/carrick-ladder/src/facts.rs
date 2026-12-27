@@ -118,6 +118,9 @@ pub struct Facts {
     pub otherwise_in_a_child: Option<&'static str>,
     /// Why real Linux says something else to it on arm64 than on x86-64.
     pub otherwise_on_arm64: Option<&'static str>,
+    /// Older Linux releases whose answer differs from the main record. Each listed release may
+    /// have its own record from that real Linux, used only when testing on that release.
+    pub otherwise_on_linux: &'static [OlderLinux],
     /// Why it takes too long on our own arm64 CPU. `tests/forms.rs` leaves it out there, and there only.
     pub too_slow_on_soft_arm64: Option<&'static str>,
     pub stumbles: Stumbles,
@@ -147,6 +150,7 @@ impl Facts {
             cpus: Cpus::Any,
             otherwise_in_a_child: None,
             otherwise_on_arm64: None,
+            otherwise_on_linux: &[],
             too_slow_on_soft_arm64: None,
             stumbles: Stumbles::AsTimeAllows,
             after: None,
@@ -342,10 +346,23 @@ pub fn cases() -> impl Iterator<Item = &'static Facts> {
     let ours = programs().flat_map(|program| program.cases);
     ours.chain(images::theirs::ALL)
 }
+/// An older Linux release whose answer for a case differs from the main record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OlderLinux {
+    /// The kernel's `MAJOR.MINOR` release, such as `"6.12"`.
+    pub version: &'static str,
+    pub why: &'static str,
+}
 /// The cases of which this says something, and what.
 pub fn each<T>(says: impl Fn(&'static Facts) -> Option<T>) -> Vec<(&'static str, T)> {
     let its = cases().filter_map(|facts| Some((facts.case.name, says(facts)?)));
     its.collect()
+}
+/// The older Linux releases whose answers differ for this case.
+pub fn otherwise_on_linux(case: &str) -> &'static [OlderLinux] {
+    cases()
+        .find(|facts| facts.case.name == case)
+        .map_or(&[], |facts| facts.otherwise_on_linux)
 }
 /// The cases of which this is so.
 pub fn names(is_so: impl Fn(&'static Facts) -> bool) -> Vec<&'static str> {
@@ -461,6 +478,24 @@ pub mod check {
                 return false;
             }
             miss += 1
+        }
+        let mut older = 0;
+        while older < facts.otherwise_on_linux.len() {
+            let entry = &facts.otherwise_on_linux[older];
+            if entry.version.is_empty() || entry.why.is_empty() {
+                return false;
+            }
+            let mut other = 0;
+            while other < older {
+                if same(
+                    entry.version.as_bytes(),
+                    facts.otherwise_on_linux[other].version.as_bytes(),
+                ) {
+                    return false;
+                }
+                other += 1
+            }
+            older += 1
         }
         let all = [
             due,

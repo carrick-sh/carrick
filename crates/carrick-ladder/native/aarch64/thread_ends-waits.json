@@ -1,0 +1,32 @@
+{
+  "program": "thread_ends",
+  "arch": "aarch64",
+  "program_sha256": "a9cc3c2fb8f50da7db845419dc0fe88fad167f0f59ddaafeb222b4a9be15d77d",
+  "args": [
+    "waits",
+    "0"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 7
+  },
+  "stdout_bytes": 17,
+  "stdout_sha256": "0d558fcd536f1718275ef58634f0b6806837f7df948ea0d7baadce321907dd7b",
+  "stdout": "all are there: 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2a48f8402a6d56063cbf1feb3d9de2c6cc7fb2a130dcd59c6910513deb9ea98f",
+    "noticed": [
+      63,
+      64,
+      98,
+      124,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

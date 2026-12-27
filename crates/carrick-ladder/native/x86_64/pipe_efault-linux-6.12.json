@@ -1,0 +1,29 @@
+{
+  "program": "pipe_efault",
+  "arch": "x86_64",
+  "program_sha256": "1ba944f272d17c40b429a8d7c1bdda4f34c850cd020191be0b37759f59195f5f",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 234,
+  "stdout_sha256": "a6647af2761cb3280fceb9dad77ca55e7cf91efbfff351dd1a0e220731307034",
+  "stdout": "empty.efault -14\nempty.ppoll.ret 1\nempty.ppoll.revents 1\nempty.setpipe4k 4096\nonepage.setpipe4k 4096\nonepage.efault -14\nonepage.write4097 1\nhalf.efault -14\nhalf.write4097 1\nnonempty.write5 5\nnonempty.efault -14\nnonempty.setpipe4k -16\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6022e6a3bffa898007d3ec37eb9e3091baf98e7c33a1735dd82d74f26c86a47e",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      72,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}
