@@ -11,13 +11,21 @@
 //! - **Beside a kill: 1.** A third CPU brings the kill, so it can come at any step of one of the other two. A second switch would take about
 //!   a minute here too.
 //!
+//! **The child may have two threads.** Then its *first* one has the loan, and its parent goes on once that one has left (record
+//! `clone-vfork`). The other one still has the memory by then. Only the parent's end ends it here, so if nobody gives the loan back before
+//! the last thread goes, everybody sleeps for ever.
+//!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
 use super::{
     family::{Its, add, knows_of_its_end, launch, leaves},
-    machine::{beside, join_all, kernel, nothing_is_left, run_the_first, run_the_last, start},
+    machine::{
+        beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last, start,
+        wait_for,
+    },
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill};
+use carrick_linux_abi::{ExitCode, Status};
 use carrick_mem::Space;
 use std::cell::Cell;
 
@@ -26,6 +34,12 @@ scenarios! {
     a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, Some(2);
     a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(1);
     a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(1);
+    a_borrowers_first_thread_leaves = a_borrower_has_two::<TheFirstLeaves, false, ONE>, Some(2);
+    a_borrowers_first_thread_leaves_beside_a_kill = a_borrower_has_two::<TheFirstLeaves, true, ONE>, Some(1);
+    a_borrowers_second_one_leaves = a_borrower_has_two::<TheSecondLeaves, false, ONE>, Some(1);
+    a_borrowers_threads_leave_at_once = a_borrower_has_two::<BothLeave, false, ONE>, Some(1);
+    a_borrowers_second_one_becomes_another = a_borrower_has_two::<TheSecondExecs, false, ONE>, Some(1);
+    a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<TheSecondExecs, true, ONE>, Some(1);
 }
 
 std::thread_local! {
@@ -60,10 +74,17 @@ fn a_child_has_the_space<const EXEC: bool, const KILL: bool, const ONE: bool>() 
             beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
         }
         match cx.has_it_back() {
-            Ok(()) => assert!(
-                IS_THROUGH.get(),
-                "a parent goes on, and its child has its space"
-            ),
+            Ok(()) => {
+                assert!(
+                    IS_THROUGH.get(),
+                    "a parent goes on, and its child has its space"
+                );
+                // If it ended now, the space would have to go with it.
+                assert!(
+                    !cx.space.others_have_it(&mut cx.at),
+                    "a parent goes on, and its child still counts as one that has its space"
+                )
+            }
             Err(_) => {
                 assert!(KILL, "nobody has killed it");
                 knows_of_its_end(cx)
@@ -73,6 +94,114 @@ fn a_child_has_the_space<const EXEC: bool, const KILL: bool, const ONE: bool>() 
     });
     // Only the parent: its child has a CPU of its own, which may come later than the parent's end.
     run_the_first::<ONE>();
+    join_all::<ONE>();
+    drop(parent);
+    nothing_is_left::<ONE>()
+}
+
+/// What the two threads of a child do that has its parent's space.
+trait Does {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>);
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>);
+}
+/// The second thread has left, and nothing of it is on its way any more.
+const THE_SECOND_HAS_LEFT: u32 = 1;
+/// The child's first thread gives the space back from now on.
+fn the_first_goes<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>) {
+    IS_THROUGH.set(true);
+    goes(cx)
+}
+fn goes<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>) {
+    cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
+}
+/// The second one goes on in the space. It sleeps, and only the end of the child's parent ends that.
+struct TheFirstLeaves;
+impl Does for TheFirstLeaves {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, _: &Its<Loom<ONE>>) {
+        the_first_goes(cx)
+    }
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        its.sleeps(cx)
+    }
+}
+/// That changes nothing for the parent.
+struct TheSecondLeaves;
+impl Does for TheSecondLeaves {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, _: &Its<Loom<ONE>>) {
+        wait_for::<ONE>(THE_SECOND_HAS_LEFT);
+        the_first_goes(cx)
+    }
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, _: &Its<Loom<ONE>>) {
+        goes(cx)
+    }
+}
+/// Either of them may be the last, and the first one has the loan all the same.
+struct BothLeave;
+impl Does for BothLeave {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, _: &Its<Loom<ONE>>) {
+        the_first_goes(cx)
+    }
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, _: &Its<Loom<ONE>>) {
+        goes(cx)
+    }
+}
+/// The first one has to go, and takes the loan with it. The new program has none, and sleeps until the parent's end.
+struct TheSecondExecs;
+impl Does for TheSecondExecs {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        its.sleeps(cx);
+        IS_THROUGH.set(true)
+    }
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        let new = Space::new(&mut cx.at).expect("there is memory");
+        // Its parent may have been killed, and that one is the first process of the container.
+        if let Ok(sole) = cx.narrow() {
+            let old = cx.commit_space(&sole, new);
+            cx.reopen(sole);
+            old.release(&mut cx.at);
+            its.sleeps(cx)
+        }
+    }
+}
+/// The child has two threads by the time that it does anything. `KILL`: somebody kills the parent meanwhile.
+fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
+    IS_THROUGH.set(false);
+    start::<ONE>(add);
+    let parent = launch(kernel::<ONE>(), |cx, its| {
+        let child = its.lend(cx, |cx, its| {
+            // Its parent may have been killed.
+            let second = its.sibling(cx, D::second::<ONE>);
+            if its.adds(cx, second).is_err() {
+                return knows_of_its_end(cx);
+            }
+            beside::<ONE>(|| {
+                run_the_last::<ONE>();
+                reach::<ONE>(THE_SECOND_HAS_LEFT)
+            });
+            D::first(cx, its)
+        });
+        (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
+        beside::<ONE>(run_the_last::<ONE>);
+        if KILL {
+            let parent = cx.process().clone();
+            beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
+        }
+        match cx.has_it_back() {
+            Ok(()) => assert!(
+                IS_THROUGH.get(),
+                "a parent goes on, and its child's first thread has its space"
+            ),
+            Err(_) => {
+                assert!(KILL, "nobody has killed it");
+                knows_of_its_end(cx)
+            }
+        }
+        // It's the first of the container, so this ends the child too.
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    // The child may have given its second thread a CPU only after that look.
     join_all::<ONE>();
     drop(parent);
     nothing_is_left::<ONE>()

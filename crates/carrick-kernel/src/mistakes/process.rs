@@ -76,6 +76,16 @@ carrick_wire::mistakes! {
         "carrick-kernel model::lends::one::a_child_becomes_another" says "a thread sleeps for ever",
         "carrick-ladder vfork::an_execve_gives_the_memory_back"
             says "the new program and its parent run beside each other"];
+    /// A child gives its parent's space back only with its last thread, and the first one has left long before.
+    ALoanGoesWithTheLastThread => ["carrick-kernel model::lends::one::a_borrowers_first_thread_leaves"
+        says "a thread sleeps for ever"];
+    /// A child's second thread leaves, and the parent goes on beside the first one.
+    AnyThreadGivesALoanBack => ["carrick-kernel model::lends::one::a_borrowers_second_one_leaves"
+        says "a parent goes on, and its child's first thread has its space"];
+    /// A parent goes on, and its child, which ends, still counts as one more program in its space. If the parent ends just then, the
+    /// space isn't its own to take apart.
+    ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::one::a_child_leaves"
+        says "a parent goes on, and its child still counts as one that has its space"];
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.
     ABorrowerIsntCounted => ["carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
