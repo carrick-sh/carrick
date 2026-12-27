@@ -679,9 +679,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
                 || IMAGE.contains(&args[1])
                 || STACK.contains(&args[1])
         }
-        // Nobody has written these.
         // A record in its image would be written over each time that the program gets a CPU.
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // Nobody has written these.
         Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
