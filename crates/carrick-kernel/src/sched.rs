@@ -55,9 +55,13 @@ pub struct ThisCpu<S: Sys> {
     timers: Timers<S>,
     /// What this CPU's alarm is set to, until it has rung. On x86-64 each change leaves the machine.
     alarm: Cell<Option<Ticks>>,
+    /// The earliest timer deadline on this CPU's clock, so a late timer counts even without an interrupt.
+    timer_alarm: Cell<Option<Ticks>>,
     /// When this CPU's current 3 ms slice ends (belongs to the CPU, not each thread: point 6).
     /// `RunQueue::sliced` under `CpuL` is the sole truth of whether a slice is needed (point 4).
     slice_end: Cell<Option<Ticks>>,
+    /// True once `slice_end` expired in `catch_up`, so `give_way` shares work only at slice end.
+    slice_ended: Cell<bool>,
     drain_list: DrainList,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
@@ -93,7 +97,9 @@ impl<S: Sys> ThisCpu<S> {
             host: HostPort::new(ground.requests, S::A::cpu().id),
             timers: Timers::new(Clock::new(now)),
             alarm: Cell::new(None),
+            timer_alarm: Cell::new(None),
             slice_end: Cell::new(None),
+            slice_ended: Cell::new(false),
             drain_list: DrainList::new(),
             space: Cell::new(None),
             ground,
@@ -139,16 +145,19 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
             }
             let now = S::A::now();
+            let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
+            if timer_due && !wrong!(LateAlarmsDontCount) {
+                self.came.set(true); // it hasn't rung yet, and now it won't
+            }
             let timer_first = self.timers.tick(at, now);
+            self.timer_alarm.set(timer_first);
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
-                if !wrong!(LateAlarmsDontCount) {
-                    self.came.set(true);
-                }
                 continue; // it was an object's time
             }
             let slice = self.slice_end.get().and_then(|end| {
                 if end <= now {
                     self.slice_end.set(None);
+                    self.slice_ended.set(true);
                     self.came.set(true);
                     None
                 } else {
@@ -1317,6 +1326,29 @@ impl Checker {
     }
 }
 
+/// Why a thread left its CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchReason {
+    /// Gave way itself (`sched_yield` or a long-loop breath).
+    GaveWay,
+    /// Went to sleep or ended.
+    Slept,
+    /// Its 3 ms time slice ended.
+    SliceEnded,
+    /// Had to leave this CPU because its affinity mask no longer allowed it.
+    LeftCpu,
+}
+impl SwitchReason {
+    fn count(self) -> Count {
+        match self {
+            SwitchReason::GaveWay => Count::GaveWay,
+            SwitchReason::Slept => Count::Slept,
+            SwitchReason::SliceEnded => Count::SliceEnd,
+            SwitchReason::LeftCpu => Count::LeftCpu,
+        }
+    }
+}
+
 /// How a thread has left its CPU.
 enum Left {
     /// It goes to sleep. What it has left on its stack is still to be called, and only once.
@@ -1324,8 +1356,8 @@ enum Left {
         park: unsafe fn(*mut ()) -> bool,
         what: *mut (),
     },
-    /// It could go on, but others are ready too. So it goes behind them.
-    GivesWay,
+    /// It could go on, but others are ready too, its slice ended, or this CPU is no longer allowed.
+    GivesWay(SwitchReason),
     /// The same, for a test. It goes behind everybody even if it's [prompt](Thread::is_prompt).
     #[cfg(carrick_planted)]
     StepsBack,
@@ -1366,29 +1398,44 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
     let desk = Desk::<A>::here();
     let seat = must(desk.seat.get(), "nobody runs here");
     let me = desk.cpu.id();
-    let (somebody_waits, wake) = desk.queue.with(at, |queue, _| {
+    let (reason, wake) = desk.queue.with(at, |queue, _| {
         // SAFETY: `seat` is the running thread's seat.
-        let goes = queue.goes(me, unsafe { seat.as_ref() });
-        let wake = if goes && desk.cpu.slice_end.get().is_none() {
+        let this = unsafe { seat.as_ref() };
+        let disallowed = queue.allowed(this).0 & bit(me) == 0;
+        let goes = queue.goes(me, this);
+        let from_slice = desk.cpu.slice_ended.take();
+        let wake = if goes && from_slice {
             queue.share_work_from(me)
         } else {
             None
         };
-        (goes, wake)
+        let reason = if !goes {
+            None
+        } else if disallowed {
+            Some(SwitchReason::LeftCpu)
+        } else if from_slice {
+            Some(SwitchReason::SliceEnded)
+        } else {
+            Some(SwitchReason::GaveWay)
+        };
+        (reason, wake)
     });
     if let Some(other) = wake {
         A::wake(other);
     }
-    let gives_way = somebody_waits || wrong!(GivesWayToNobody);
-    if !gives_way || wrong!(ProgramKeepsItsCpu) {
+    let reason = reason.or_else(|| wrong!(GivesWayToNobody).then_some(SwitchReason::GaveWay));
+    let Some(reason) = reason else {
+        return;
+    };
+    if wrong!(ProgramKeepsItsCpu) {
         return;
     }
     if wrong!(GivesWayWithoutItsRegisters) {
         // SAFETY: as below. That's the mistake.
-        return unsafe { leave::<A>(seat.as_ptr(), Left::GivesWay) };
+        return unsafe { leave::<A>(seat.as_ptr(), Left::GivesWay(reason)) };
     }
     // SAFETY: it's the running thread's, which has its own token and no spinlock.
-    unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+    unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay(reason)) }
 }
 /// See [`Kernel::cpus`](crate::Kernel::cpus).
 pub(crate) fn cpus<A: Arch>(at: &mut At<'_, Top>) -> CpuSet {
@@ -1723,7 +1770,9 @@ impl<A: Arch> Desk<A> {
                     // If that says yes, the thread may be gone.
                     // SAFETY: `switch_away` left it there, and nobody has called it.
                     let sleeps = unsafe { park(what) };
-                    if !sleeps {
+                    if sleeps {
+                        count::<Real<A>>(SwitchReason::Slept.count());
+                    } else {
                         let me = self.cpu.id();
                         self.queue.with(&mut at, |_, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
@@ -1732,7 +1781,8 @@ impl<A: Arch> Desk<A> {
                     }
                     (!sleeps).then_some(seat)
                 }
-                Left::GivesWay => {
+                Left::GivesWay(reason) => {
+                    count::<Real<A>>(reason.count());
                     // SAFETY: we're off its stack now, and nobody else runs it: it isn't in the queue.
                     unsafe {
                         seat.as_ref().state.set(SeatState::Saved);
@@ -1754,6 +1804,7 @@ impl<A: Arch> Desk<A> {
                     None
                 }
                 Left::Gone => {
+                    count::<Real<A>>(SwitchReason::Slept.count());
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
                     None
@@ -1796,6 +1847,7 @@ impl<A: Arch> Desk<A> {
                 return Ok(again);
             }
             self.cpu.came.set(false);
+            self.cpu.slice_ended.set(false);
             let (taken, needs_alarm) = self.queue.with(at, |queue, _| {
                 let seat = queue.take(id);
                 (seat, queue.needs_alarm(id))

@@ -248,6 +248,22 @@ impl Host {
         let before = self.machine.stands.fetch_add(by.0, Relaxed);
         assert!(before != 0, "nobody has stopped the clock")
     }
+    /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
+    pub fn ring_due(&mut self) -> usize {
+        let now = self
+            .machine
+            .stands()
+            .expect("nobody has stopped the clock");
+        let mut rang = 0;
+        for one in &self.machine.cpus {
+            let alarm = one.alarm();
+            if alarm.is_some_and(|at| at <= now) {
+                self.machine.ring(one, alarm);
+                rang += 1;
+            }
+        }
+        rang
+    }
     /// Sets the wall clock, as the host's clock thread does.
     pub fn set_wall(&mut self, to: carrick_wire::Setting) {
         let wall = place(Frame(self.machine.record().wall / PAGE as u64));

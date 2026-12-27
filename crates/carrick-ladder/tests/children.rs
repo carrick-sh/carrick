@@ -1741,8 +1741,8 @@ fn a_pipe_costs_exactly_this() {
         }
     })
 }
-/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
-/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+/// `sched_yield` lets another process go on if one is ready. Whatever the clock does (time slices on slow CPUs),
+/// each round has exactly two voluntary yields (`Count::GaveWay`).
 #[test]
 fn a_yield_costs_exactly_this() {
     let cost = [
@@ -1765,8 +1765,9 @@ fn a_yield_costs_exactly_this() {
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);
             // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            // Count voluntary yields (`GaveWay`), not total `Switch`, because slice ends depend on wall time.
             if cpus == 1 {
-                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+                rounds.each_cost(&name, &[(Count::GaveWay, 2), (Count::Wake, 0)])
             }
         }
     })

@@ -629,6 +629,95 @@ fn a_time_comes_before_its_alarm() {
         host.wait_for_the_end()
     })
 }
+/// One CPU, clock moved by hand: a program alone never gets a slice alarm, and with two runnable
+/// programs each 3 ms produces one slice alarm and one `Count::SliceEnd` (none before 3 ms).
+#[test]
+fn a_slice_ends_each_three_ms_and_never_alone() {
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    // Loops through `THERE`, a no-op trap into the kernel, and `HERE`.
+    let spin = [
+        Step::Load(THERE),
+        Step::Call([99, 0, 0]),
+        Step::Load(HERE),
+        Step::Until { back: 3, n: 1 },
+    ];
+    alone("a_slice_ends_each_three_ms_and_never_alone", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
+        host.hold(THERE);
+        launch(&mut host, 1, [0; 3], &code(&spin));
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+
+        // Alone on its CPU: 30 ms passes, no alarm is armed and no slice ends.
+        host.time_passes(Ticks(10 * SLICE.0));
+        assert_eq!(host.ring_due(), 0, "alone on its CPU arms no slice alarm");
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        assert_eq!(
+            host.counts()[Count::SliceEnd as usize],
+            0,
+            "alone on its CPU pays no slice end"
+        );
+        assert_eq!(
+            host.counts()[Count::GaveWay as usize],
+            0,
+            "alone on its CPU never gives way"
+        );
+
+        // A second runnable program joins; while 1 runs, its slice is armed for 3 ms.
+        launch(&mut host, 2, [0; 3], &code(&spin));
+        host.hold(THERE);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+
+        // Before 3 ms: no alarm is due and no slice ends.
+        host.time_passes(Ticks(SLICE.0 - 1));
+        assert_eq!(host.ring_due(), 0, "no slice alarm before 3 ms");
+        host.hold(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        assert_eq!(
+            host.counts()[Count::SliceEnd as usize],
+            0,
+            "no slice end before 3 ms"
+        );
+
+        // At 3 ms, 6 ms, 9 ms: one alarm rings and one slice ends each time.
+        for round in 1..=3u64 {
+            let delta = if round == 1 { Ticks(1) } else { SLICE };
+            host.time_passes(delta);
+            assert_eq!(
+                host.ring_due(),
+                1,
+                "one slice alarm at {} ms",
+                round * 3
+            );
+            host.hold(THERE);
+            host.let_go(HERE);
+            serve(&mut host, &mut slow);
+            host.hold(HERE);
+            host.let_go(THERE);
+            serve(&mut host, &mut slow);
+            assert_eq!(
+                host.counts()[Count::SliceEnd as usize],
+                round,
+                "slice ends after {} ms",
+                round * 3
+            );
+        }
+
+        stop_beside(&mut host);
+        host.let_go(HERE);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
 /// A personality for [`a_machine_stops_before_an_old_alarm`]. Its first program starts three more, and each of the four leaves an
 /// object that waits for an hour, on the clock of a CPU of its own. The fifth takes them all back. Then each is the toy's.
 struct Leaver {

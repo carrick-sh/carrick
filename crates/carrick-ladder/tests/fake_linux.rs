@@ -3177,7 +3177,7 @@ fn a_pipeline_waits_for_the_memory_of_an_old_program() {
 fn whoever_closes_many_gives_way() {
     let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]].map(closes_many);
     alone("whoever_closes_many_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         let each = ways.iter().flat_map(|way| [(way, false), (way, true)]);
         for (job, (way, is_killed)) in (1..).zip(each) {
             let mut slow = Slow::new(PAGE);
@@ -3672,7 +3672,7 @@ fn a_signal_after_a_breath() {
     }
     all.ends();
     alone("a_signal_after_a_breath", || {
-        let (news, _) = goes_through_on(linux_with(1), all, begins, &[FIRST]);
+        let (news, _) = goes_through_on(linux_then(1), all, begins, &[FIRST]);
         assert!(
             news.contains(&(1, EXITED)),
             "how the parent ended: {news:?}"
@@ -3839,7 +3839,7 @@ fn a_long_write_breathes() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("a_long_write_breathes", || {
-        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+        in_this_order_on(linux_then(1), all, begins, &[FIRST]);
     })
 }
 /// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
@@ -3866,7 +3866,7 @@ fn who_breathes_goes_behind_the_others() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("who_breathes_goes_behind_the_others", || {
-        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+        in_this_order_on(linux_then(1), all, begins, &[FIRST]);
     })
 }
 /// What a program has so much of that a fork takes more than one piece.
@@ -4046,7 +4046,7 @@ fn long_calls(
 #[test]
 fn a_long_fork_gives_way() {
     alone("a_long_fork_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(&mut host, long_forks(), &[FIRST], EXITED, |_, _, _| ());
         stop(host)
     })
@@ -4059,7 +4059,7 @@ fn a_long_change_gives_way() {
         Unmaps, MapsOver, Closes, Moves, Empties, Advises, Looks, CountsAll,
     ]);
     alone("a_long_change_gives_way", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
         stop(host)
     })
@@ -4072,7 +4072,7 @@ fn a_kill_ends_a_long_change() {
     use Changes::*;
     let each = long_changes(&[Unmaps, MapsOver, Moves, Empties]);
     alone("a_kill_ends_a_long_change", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         let flushes = |host: &Host| host.counts()[Count::Flush as usize];
         long_calls(
             &mut host,
@@ -4101,7 +4101,7 @@ fn a_kill_ends_a_long_change() {
 #[test]
 fn a_kill_ends_a_long_fork() {
     alone("a_kill_ends_a_long_fork", || {
-        let mut host = linux_with(1);
+        let mut host = linux_then(1);
         long_calls(
             &mut host,
             long_forks(),
@@ -4139,7 +4139,7 @@ fn a_kill_stops_a_fork_of_very_many_mappings() {
     all.forks(child, 3);
     all.ends();
     alone("a_kill_stops_a_fork_of_very_many_mappings", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         for at in [FIRST, SECOND, THIRD] {
             host.hold(at)
         }
@@ -4197,7 +4197,7 @@ fn a_signal_ends_a_long_fork() {
     all.waits_for_one_that(2, SIGQUIT);
     all.ends();
     alone("a_signal_ends_a_long_fork", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
