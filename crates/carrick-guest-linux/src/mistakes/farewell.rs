@@ -9,4 +9,7 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread's last word, and nobody hears of that. Whoever joins it sleeps for ever.
     AFarewellMayGoMissing => ["carrick-ladder threads::a_farewell_without_memory_ends_the_process"
         says "a child without memory is killed, and the first one hears so"];
+    /// A thread becomes another program, and whoever still has its old memory hears nothing of that.
+    AnExecSaysNoFarewell => ["carrick-ladder execs::an_exec_says_farewell_to_whoever_has_the_memory"
+        says "whose word it clears, by TheFirst"];
 }

@@ -10,7 +10,7 @@ use super::{
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{ForkReady, Forked, Process, SiblingReady};
+use carrick_kernel::{ForkReady, Forked, Process, SiblingReady, Sole};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Group, Itself, Orphans, Pid, Sees, Session, Signal, Status, Tid,
     ToGroup, WaitOptions, Whom,
@@ -1076,13 +1076,11 @@ impl<S: Sys> Called<S> {
     fn number(&self) -> Pid {
         must(Pid::new(low_half(self.number.load(Relaxed))), IS_A_NUMBER)
     }
-    #[cfg(test)]
     fn has_the_name_of(&self, process: Pid) {
         self.number.store(process.get().into(), Relaxed)
     }
 }
 /// Its process's name is for another thread of that process than the first, and this isn't one.
-#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NotAnother;
 /// How a new thread comes to its program's first instruction.
@@ -1758,23 +1756,42 @@ impl<S: Sys> Member<S> {
     /// nobody else had it. That is what an execve(2) by another thread than the first has to do, all in one hold of the family's lock. The
     /// signals of the thread stay where they are.
     ///
-    /// Only another thread of this process can get the name. If `its` is any other, nothing changes.
+    /// Only another thread of this process can get the name. If `its` is any other, nothing changes. The models show that a signal may come
+    /// beside it (`model/names.rs`).
     ///
-    /// No call does this yet (slice 4, 4.9). The models already show that a signal may come beside it.
-    #[cfg(test)]
+    /// The proof says that the caller is the only thread left, so the first one has gone and nobody else can want the name.
     pub(crate) fn gives_its_name_to(
+        &self,
+        at: &mut At<'_, Top>,
+        _: &Sole,
+        its: &Called<S>,
+    ) -> Result<(), NotAnother> {
+        self.is_the_name_of(at, its)
+    }
+    /// The same for the models and the tests here, where a thread's end is only what the family and the signals see of it.
+    #[cfg(test)]
+    pub(crate) fn gives_its_name_unproven(
         &self,
         at: &mut At<'_, Top>,
         its: &Called<S>,
     ) -> Result<(), NotAnother> {
-        let place = Vacant::new(at).expect("memory");
+        self.is_the_name_of(at, its)
+    }
+    fn is_the_name_of(&self, at: &mut At<'_, Top>, its: &Called<S>) -> Result<(), NotAnother> {
+        #[cfg(carrick_planted)]
+        let place = wrong!(SignalsMoveWithAName).then(|| Vacant::new(at));
         let nth = its.nth;
-        let before = self.family.known.with(at, |known, at| {
+        if wrong!(TheNameComesInTwoHolds) {
+            let number = its.number();
+            drop((self.family.known).with(at, |known, _| known.forgets(number)))
+        }
+        let before = (self.family.known).with(at, |known, _at| {
             let number = its.number();
             let person = known.people.get(&number).map(|number| &number.person);
             let is_another = matches!(person, Some(Person::Thread { of, nth: known })
                 if *of == self.pid && *known == nth);
-            if !is_another && !wrong!(AnybodyGetsTheName) {
+            let is_checked = !wrong!(AnybodyGetsTheName) && !wrong!(TheNameComesInTwoHolds);
+            if !is_another && is_checked {
                 return Err(NotAnother);
             }
             let own = known.people.get_mut(&self.pid);
@@ -1785,14 +1802,16 @@ impl<S: Sys> Member<S> {
             if !wrong!(ANameStaysWithTheFirst) {
                 *main = nth
             }
-            if wrong!(SignalsMoveWithAName) {
+            #[cfg(carrick_planted)]
+            if let Some(Ok(place)) = place {
                 *main = Nth::FIRST;
-                self.signals.move_to_the_first(at, nth, place)
+                self.signals.move_to_the_first(_at, nth, place)
             }
             if !wrong!(AThreadKeepsItsOldNumber) {
                 its.has_the_name_of(self.pid)
             }
-            Ok(known.forgets(number))
+            let forgets = !wrong!(TheOldNumberStays) && !wrong!(TheNameComesInTwoHolds);
+            Ok(forgets.then(|| known.forgets(number)))
         });
         before.map(drop)
     }

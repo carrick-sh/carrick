@@ -59,7 +59,7 @@ fn has_the_name_beside<const ONE: bool>(
     let its_process = member.clone();
     beside::<ONE>(move || sends(&its_process, tid));
     (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
-    let named = member.gives_its_name_to(&mut cx.at, &other);
+    let named = member.gives_its_name_unproven(&mut cx.at, &other);
     assert_eq!(named, Ok(()), "it's another thread of this process");
     join_all::<ONE>();
     let waits = member.signals.first_waits_for(&mut cx.at);

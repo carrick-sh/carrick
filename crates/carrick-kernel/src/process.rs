@@ -452,7 +452,7 @@ impl<S: Sys> Cx<'_, S> {
         let members = &self.process().members;
         members.with(&mut self.at, |members, _| members.reopen(sole.spend()))
     }
-    fn is_ours(&self, sole: &Sole) {
+    pub(crate) fn is_ours(&self, sole: &Sole) {
         let ours = sole.thread == self.thread().id();
         check(
             ours || wrong!(AnyonesSoleWillDo),

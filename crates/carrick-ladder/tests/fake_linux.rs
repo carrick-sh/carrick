@@ -30,6 +30,8 @@ use carrick_wire::{
 };
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/execs.rs"]
+mod execs;
 #[path = "fake_linux/futexes.rs"]
 mod futexes;
 #[path = "fake_linux/handlers.rs"]

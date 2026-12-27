@@ -1,6 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    ContainerNr, First, Kernel, Kill, Launch, Process, Sole, ThisCpu, ThreadRole, Trouble,
+    drain_here,
     process::{Borrowed, Goes, Lent},
     trace::{count, trace},
 };
@@ -319,6 +320,25 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that in [`ThreadRole::ending`], or the two keep each other for ever.
     pub fn thread(&self) -> &'a Ref<Thread<S>> {
         self.thread
+    }
+    /// As [`Exiting::user_u32`], for the only thread of a process that is about to become another program.
+    ///
+    /// Bare: a word of the program's, that means something only to its personality.
+    pub fn user_u32_sole(
+        &mut self,
+        sole: &Sole,
+        at: UserVa,
+        op: UserOp,
+    ) -> Result<u32, AccessError> {
+        self.is_ours(sole);
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
@@ -645,25 +665,14 @@ impl<S: Sys> Exiting<'_, S> {
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        let access = match op {
-            UserOp::Load => Access::Read,
-            UserOp::CompareAndSwap { .. } => Access::Write,
-        };
-        // Each round but the first comes after a repair that has worked. Only another thread can undo that.
-        loop {
-            if let Ok(before) = S::A::user_u32(at, op) {
-                return Ok(before);
-            }
-            if self.thread.note.is_here() {
-                return Err(AccessError::NoMemory);
-            }
-            let done = self.space.resolve(&mut self.at, &self.me, at, access);
-            done.map_err(|why| match why {
-                TouchError::Killed(why) => AccessError::Killed(why),
-                TouchError::NoMemory => AccessError::NoMemory,
-                TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
-            })?
-        }
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
@@ -678,5 +687,36 @@ impl<S: Sys> Exiting<'_, S> {
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
+    }
+}
+/// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
+///
+/// Bare: a word of the program's, that means something only to its personality.
+fn user_u32_in<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    space: &ActiveSpace<S>,
+    note: &Note<S>,
+    place: UserVa,
+    op: UserOp,
+) -> Result<u32, AccessError> {
+    let access = match op {
+        UserOp::Load => Access::Read,
+        UserOp::CompareAndSwap { .. } => Access::Write,
+    };
+    // Each round but the first comes after a repair that has worked. Only another thread can undo that.
+    loop {
+        if let Ok(before) = S::A::user_u32(place, op) {
+            return Ok(before);
+        }
+        if note.is_here() {
+            return Err(AccessError::NoMemory);
+        }
+        let done = space.resolve(at, me, place, access);
+        done.map_err(|why| match why {
+            TouchError::Killed(why) => AccessError::Killed(why),
+            TouchError::NoMemory => AccessError::NoMemory,
+            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+        })?
     }
 }

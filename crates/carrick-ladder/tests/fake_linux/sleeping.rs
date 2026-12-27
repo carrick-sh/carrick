@@ -2,7 +2,7 @@
 //! wakes up at the very tick, or it doesn't. `nanosleep` and `clock_nanosleep` in `programs` ask real Linux, which can't say that.
 use super::*;
 
-const NANOSLEEP: u64 = 35;
+pub(super) const NANOSLEEP: u64 = 35;
 const CLOCK_NANOSLEEP: u64 = 230;
 const RESTART_SYSCALL: u64 = 219;
 /// clock_gettime(2) has their names. Nobody else can wake a program so far.

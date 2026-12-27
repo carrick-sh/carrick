@@ -1,5 +1,6 @@
 use crate::facts::*;
 
+/// Two of the cases have a thread that computes for ever. So with one CPU nobody else gets a turn before time slices are there (4.7).
 pub const PROGRAM: Program = Program::manual(
     "execve_threads",
     &[
@@ -16,7 +17,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "execve_threads-together",
                 args: &["together"],

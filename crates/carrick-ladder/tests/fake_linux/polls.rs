@@ -15,7 +15,7 @@ const MEANWHILE: u32 = (OWN + 0x480) as u32;
 
 /// Who asks, and what a thread holds back meanwhile.
 #[derive(Clone, Copy, Debug)]
-enum Which {
+pub(super) enum Which {
     Poll,
     Ppoll,
     /// `ppoll` with a set, as Busybox's `read` asks.
@@ -44,7 +44,7 @@ impl Family {
         self.finds_at(LIST, one | found << 48)
     }
     /// It sleeps until this is there.
-    fn sleeps_until(&mut self, which: Which, fd: u32, asked: u64, found: u64) {
+    pub(super) fn sleeps_until(&mut self, which: Which, fd: u32, asked: u64, found: u64) {
         self.asks_poll(which, [fd.into(), asked], bytes(1), found)
     }
     /// A handler ends its sleep. The list says that nothing was found.
