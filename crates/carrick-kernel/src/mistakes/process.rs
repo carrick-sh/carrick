@@ -80,6 +80,9 @@ carrick_wire::mistakes! {
     ALoanGoesWithTheLastThread => [
         "carrick-kernel model::lends::one::a_borrowers_first_thread_leaves" says "a thread sleeps for ever",
         "carrick-ladder vfork::a_borrowers_first_thread_leaves" says "who is where once one of them has left"];
+    /// A child's first thread leaves, and says nothing of the loan that it still has.
+    AThreadGoesWithItsLoan => ["carrick-ladder vfork::a_borrowers_first_thread_leaves"
+        says "a thread went and kept its loan"];
     /// A child's second thread leaves, and the parent goes on beside the first one.
     AnyThreadGivesALoanBack => [
         "carrick-kernel model::lends::one::a_borrowers_second_one_leaves"
@@ -166,6 +169,9 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-ladder sleepers_hear_that_one_wants_to_be_alone"
             says "a thread wants to be alone, and another hasn't heard of it"];
+    /// The idle check finds that the thread that wants to be alone hasn't heard that it has to go. It doesn't have to.
+    TheLoneOneHasToGoToo => ["carrick-ladder one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone"
+        says "a thread wants to be alone, and another hasn't heard of it"];
     /// Two threads want to be alone, and the second takes the place of the first. Each of them has told the other to go.
     BothBecomeAlone => ["carrick-kernel model::threads::one::two_want_to_be_alone"
         says "the last thread left a process that hadn't ended"];

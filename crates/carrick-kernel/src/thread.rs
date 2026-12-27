@@ -121,6 +121,10 @@ impl<S: Sys> Pooled for Thread<S> {
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
+        check(
+            self.loan.last_look(|its| its.is_nothing()),
+            "a thread went and kept its loan",
+        );
         if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
         {
@@ -590,6 +594,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         match process.retires(&mut at, thread.id()) {
             // The others may still be in its space. A lender doesn't wait for them, and it isn't alone there when it goes on.
             Goes::Others => {
+                #[cfg(carrick_planted)]
+                if wrong!(AThreadGoesWithItsLoan) {
+                    return;
+                }
                 let loan = thread.gives_back(&mut at);
                 #[cfg(carrick_planted)]
                 let loan = if wrong!(AnyThreadGivesALoanBack) {

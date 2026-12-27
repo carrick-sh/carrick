@@ -762,7 +762,7 @@ impl<S: Sys> Members<S> {
         let mut last = ThreadId::NONE;
         let (mut unaware, mut somebody_knows) = (None, false);
         while let Some((&id, thread)) = self.all.starting_at(&last.next()) {
-            if alone == Some(id) {
+            if alone == Some(id) && !wrong!(TheLoneOneHasToGoToo) {
                 // It stays, so nobody tells it, and it tells nobody.
             } else if thread.word().alive().is_err() {
                 somebody_knows = true
@@ -898,6 +898,9 @@ pub struct Loan<S: Sys> {
 pub(crate) struct Borrowed<S: Sys>(Option<Loan<S>>);
 impl<S: Sys> Borrowed<S> {
     pub(crate) const NOTHING: Self = Borrowed(None);
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.0.is_none()
+    }
 }
 impl<S: Sys> carrick_sync::Law for Borrowed<S> {
     /// Nothing waits for it.
