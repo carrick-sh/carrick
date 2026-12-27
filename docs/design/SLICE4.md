@@ -428,7 +428,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 
 *Sleeping:* section 4.12 has it.
 
-**Still to ask** *(record)*: `ld.so`'s calls on arm64, with a library whose parts begin at 64 KiB; the steps of the coarse clocks; what a program finds in the auxiliary vector about `rseq` (4.13).
+**Still to ask** *(record)*: `ld.so`'s calls on arm64, with a library whose parts begin at 64 KiB; the steps of the coarse clocks.
 
 *Tests:* those of slice 2's 2.0, for more programs. `schedaffinitysibling` and `schedaffinitythreads` need two CPUs and say so.
 
