@@ -1455,8 +1455,9 @@ fn nothing_is_left_after_two_thousand_children() {
 }
 /// How threads end in `programs/thread_ends.rs`. The first is one process that makes threads and ends them again and again, and the
 /// others are many processes with five threads each, which are in all kinds of places when the end comes.
-const THREADS_END: [&str; 6] = [
+const THREADS_END: [&str; 7] = [
     "return",
+    "clone3",
     "exit",
     "exit_group",
     "kill",
@@ -1465,8 +1466,7 @@ const THREADS_END: [&str; 6] = [
 ];
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
 /// `threads_that_wait_for_a_piece` says that it belongs to [`THREADS_END`] now.
-const THREADS_WAIT: [(&str, &str); 3] = [
-    ("clone3", "clone3: 4.10"),
+const THREADS_WAIT: [(&str, &str); 2] = [
     ("rseq", "rseq: #5238"),
     (
         "robust",
