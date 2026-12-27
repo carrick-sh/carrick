@@ -51,7 +51,7 @@ fn a_file_that_is_read_twice_is_wanted_once() {
             let space = Active::own(cx);
             let to = pages(0, LONG.div_ceil(PAGE));
             map(cx, &space, Some(to.start), to.pages.0, WRITE).expect("room");
-            let mut reads_all = |cx: &mut Cx, step: usize| {
+            let reads_all = |cx: &mut Cx, step: usize| {
                 for from in (0..LONG).step_by(step) {
                     let to = range_of(place(0) + from as u64, step.min(LONG - from));
                     let mut to = Transfer::new(&space, to.expect("in the user half"));

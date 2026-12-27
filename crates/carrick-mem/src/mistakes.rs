@@ -13,7 +13,7 @@ carrick_wire::mistakes! {
     AFileGoesOnForEver => ["carrick-ladder a_piece_ends_with_its_image" says "page 514 of 514"];
     /// Each use of an image's page is a trip to the host, and not only the first in its stretch.
     EachUseAsksAgain => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once"
-        says "the second time",
+        says "its first stretch was named before",
         "carrick-ladder objects::soon::whoever_shares_an_image_finds_what_was_wanted"
         says "the last page of the same stretch"];
     /// The bit isn't set before the host has answered, so another CPU asks for the same pages meanwhile.
