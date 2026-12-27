@@ -134,6 +134,11 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
+        test: "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
         test: "carrick-ladder storm",
         why: "only a checked kernel notes that a CPU waits for another one, and `storm` counts who has met whom. \
             `a_storm_on_one_cpu_and_on_many` has the same programs, and doesn't count",
