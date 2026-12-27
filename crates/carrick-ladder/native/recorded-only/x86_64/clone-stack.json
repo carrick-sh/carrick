@@ -1,0 +1,34 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "c7dc63947ad3792b7a434ded77c57bc8d173fda399609292bd42dfb16ef084bb",
+  "args": [
+    "stack"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 119,
+  "stdout_sha256": "9deafb6e4a10cca2b0ed9aeb457f9ab4da8f88a586c755c76dd0380624b117df",
+  "stdout": "a stack for handlers. Whether the child has one\n  a `fork` 1\n  CLONE_VM 0\n  CLONE_VM and CLONE_VFORK 1\n  CLONE_VFORK 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4c599f1dfd94e5c07cf6ac20b8ad655432fd21e90561884009cc82ae1c7f216c",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      131
+    ],
+    "unnoticed": []
+  }
+}

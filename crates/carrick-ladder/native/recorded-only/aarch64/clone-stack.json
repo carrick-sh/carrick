@@ -1,0 +1,34 @@
+{
+  "program": "clone",
+  "arch": "aarch64",
+  "program_sha256": "481fe46df8bd607825a021f10d48861c33b0db6eae29bffaabd00ba37212710e",
+  "args": [
+    "stack"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 119,
+  "stdout_sha256": "9deafb6e4a10cca2b0ed9aeb457f9ab4da8f88a586c755c76dd0380624b117df",
+  "stdout": "a stack for handlers. Whether the child has one\n  a `fork` 1\n  CLONE_VM 0\n  CLONE_VM and CLONE_VFORK 1\n  CLONE_VFORK 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d4370d3e72c7972949931e29b13442e13237648a094adf011cd8b1aaa30ae919",
+    "noticed": [
+      64,
+      132,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
