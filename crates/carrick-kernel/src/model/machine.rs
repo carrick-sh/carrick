@@ -11,11 +11,11 @@ use crate::{
     drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Ref, Sys};
+use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
-    sync::atomic::{AtomicU32, fence},
+    sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
 };
 use std::{
@@ -80,12 +80,36 @@ std::thread_local! {
     /// This order's [`Home`]. What is in it is never dropped, because loom has forgotten its locks by then.
     static KEPT: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
     static HOME: Cell<*const ()> = const { Cell::new(null()) };
+    /// Wake lines for `Cpu::wake` and `idle_until_wake`, reset on each `start_with`.
+    static WAKES: RefCell<Option<std::sync::Arc<WakeLines>>> = const { RefCell::new(None) };
     /// The frames of each stack that is mapped, by its place.
     static PAGES_OF: RefCell<[Option<[Frame; KernelStack::PAGES]>; STACKS]> = const { RefCell::new([None; STACKS]) };
     /// Each new thread's stack, by its seat.
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
     /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
+}
+/// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
+struct WakeLines {
+    pending: [LoomBool; CPUS],
+    threads: [std::sync::OnceLock<loom::thread::Thread>; CPUS],
+}
+impl WakeLines {
+    fn new() -> Self {
+        WakeLines {
+            pending: [(); CPUS].map(|_| LoomBool::new(false)),
+            threads: [(); CPUS].map(|_| std::sync::OnceLock::new()),
+        }
+    }
+    fn wake(&self, cpu: usize) {
+        let Some(flag) = self.pending.get(cpu) else {
+            return;
+        };
+        flag.store(true, SeqCst);
+        if let Some(t) = self.threads.get(cpu).and_then(std::sync::OnceLock::get) {
+            t.unpark();
+        }
+    }
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
@@ -99,6 +123,7 @@ loom::thread_local! {
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
     static ON_BEFORE_CLAIM: Cell<Option<fn()>> = Cell::new(None);
+    static ON_BEFORE_POCKET_FILL: Cell<Option<fn()>> = Cell::new(None);
 }
 
 /// All that one order's machine has.
@@ -107,6 +132,9 @@ struct Home<S: Sys> {
     lock: SpinLock<S>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
+    /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
+    pockets: [UnsafeCell<Pocket<S>>; CPUS],
+    pocket_limit: Cell<Pages>,
     kernel: OnceCell<&'static Kernel<S>>,
     program: OnceCell<Program<S>>,
     /// What was out before there was any program.
@@ -164,6 +192,8 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         // SAFETY: zeros are what `Owners` begins with.
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
         cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
+        pockets: [(); CPUS].map(|_| UnsafeCell::new(Pocket::empty())),
+        pocket_limit: Cell::new(Pages(0)),
         kernel: OnceCell::new(),
         program: OnceCell::new(),
         before: Cell::new([0; 3]),
@@ -172,6 +202,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         shared_touch_point: AtomicU32::new(0),
         first: current(),
     }));
+    WAKES.with_borrow_mut(|w| *w = Some(std::sync::Arc::new(WakeLines::new())));
     HOME.set((&raw const **new).cast());
     KEPT.set(Some(new));
     sit_down::<ONE>(0);
@@ -249,6 +280,47 @@ pub fn on_before_claim(f: Option<fn()>) {
 pub fn on_claim(f: Option<fn()>) {
     ON_CLAIM.with(|slot| slot.set(f))
 }
+/// Enables per-CPU pockets with the given refill limit for the current scenario.
+pub fn enable_pockets<const ONE: bool>(limit: Pages) {
+    home::<Loom<ONE>>().pocket_limit.set(limit);
+}
+/// Registers a hook called between releasing `HeapL` after a pocket refill and storing the tail.
+pub fn on_before_pocket_fill(f: Option<fn()>) {
+    ON_BEFORE_POCKET_FILL.with(|slot| slot.set(f))
+}
+/// Registers this CPU's loom thread for `Cpu::wake` and `idle_until_wake`.
+pub fn register_wake() {
+    let cpu = HERE.with(Cell::get);
+    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+    if let Some(slot) = wakes.threads.get(cpu) {
+        let _ = slot.set(current());
+    }
+}
+/// Clears and returns this CPU's simulated wake bit (`CpuHead::pending.swap(0, SeqCst)`).
+pub fn take_wake() -> bool {
+    let cpu = HERE.with(Cell::get);
+    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+    wakes
+        .pending
+        .get(cpu)
+        .is_some_and(|flag| flag.swap(false, SeqCst))
+}
+/// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`).
+pub fn idle_until_wake() {
+    let cpu = HERE.with(Cell::get);
+    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+    while !wakes
+        .pending
+        .get(cpu)
+        .is_some_and(|flag| flag.swap(false, SeqCst))
+    {
+        park();
+    }
+}
+/// Sends a simulated `Arch::wake` to `cpu`.
+pub fn wake_cpu(cpu: usize) {
+    Cpu::wake(CpuId(cpu as u32));
+}
 /// The next CPU does this.
 pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
     let others = &home::<Loom<ONE>>().others;
@@ -298,13 +370,20 @@ pub fn run_the_first<const ONE: bool>() {
 }
 /// The one that this CPU has started last gets a CPU of its own. Unlike [`run_the_last`], that is right beside others that start threads.
 pub fn runs_beside<const ONE: bool>() {
+    runs_beside_and::<ONE>(|| ())
+}
+/// The same, and that CPU does `then` once the thread is through.
+pub fn runs_beside_and<const ONE: bool>(then: impl FnOnce() + 'static) {
     let here = HERE.with(Cell::get);
     let mine = STARTED.with_borrow_mut(|all| {
         let place = all.iter().rposition(|(cpu, _)| *cpu == here)?;
         all.remove(place)
     });
     let (_, mine) = mine.expect("this CPU has started one");
-    beside::<ONE>(move || run::<ONE>(mine))
+    beside::<ONE>(move || {
+        run::<ONE>(mine);
+        then()
+    })
 }
 /// Only the one that has started last.
 pub fn run_the_last<const ONE: bool>() {
@@ -452,6 +531,20 @@ impl<const ONE: bool> Sys for Loom<ONE> {
             .shared_touch_point
             .fetch_add(1, loom::sync::atomic::Ordering::Relaxed);
         if let Some(f) = ON_CLAIM.with(Cell::get) {
+            f()
+        }
+    }
+    fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
+        let cpu = HERE.with(Cell::get);
+        let pocket = home::<Self>().pockets.get(cpu)?;
+        // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps.
+        Some(f(unsafe { &mut *pocket.get() }))
+    }
+    fn pocket_limit(_all: Pages) -> Pages {
+        home::<Self>().pocket_limit.get()
+    }
+    fn before_pocket_fill() {
+        if let Some(f) = ON_BEFORE_POCKET_FILL.with(Cell::get) {
             f()
         }
     }
@@ -605,8 +698,9 @@ unsafe impl Arch for Cpu {
     fn idle() {
         unreachable!("a CPU stops when it has nothing to do")
     }
-    fn wake(_: CpuId) {
-        unreachable!("the platform's `nudge` wakes")
+    fn wake(cpu: CpuId) {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.wake(cpu.0 as usize);
     }
     fn doorbell() {
         assert!(HOST_USED.load(Relaxed), "nobody asks the host for anything")
