@@ -2414,10 +2414,31 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         goes: impl FnMut(&Part) -> Goes,
     ) -> Result<Ref<Space<S>>, NoFork> {
+        self.duplicate_with(at, me, goes, |_| ())
+    }
+    /// As [`duplicate`](Space::duplicate), and also runs `beside` inside the same hold of
+    /// [`Space::change`](Space::change) once the memory has been copied, so personality state
+    /// tied to the memory sees the exact same moment as the copied mappings and pages.
+    /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
+    pub fn duplicate_with(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        goes: impl FnMut(&Part) -> Goes,
+        beside: impl FnOnce(&mut At<'_, Drain>),
+    ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
-            return self.copy(&mut at.lend(), me, None, goes);
+            let space = self.copy(&mut at.lend(), me, None, goes)?;
+            S::after_copy();
+            beside(&mut at.lend());
+            return Ok(space);
         }
-        self.change(at, me, |ours, at| self.copy(at, me, *ours.notes, goes))
+        self.change(at, me, |ours, at| {
+            let space = self.copy(at, me, *ours.notes, goes)?;
+            S::after_copy();
+            beside(&mut at.lend());
+            Ok(space)
+        })
     }
     fn copy(
         &self,

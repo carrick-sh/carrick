@@ -378,7 +378,7 @@ fn a_seek_in_the_middle_waits_for_the_copy() {
     )
 }
 /// The same while the parent copies nothing. There is one CPU, and the child waits for a byte from its parent, which lists right
-/// after that. No time passes, and the host has nothing to say. So the child's turn comes when the parent gives way, and not before.
+/// after that. While the first stretch copies, a slice passes so the parent gives way at the pause, and the child seeks back.
 #[test]
 fn a_seek_in_the_pause_ends_a_list() {
     alone("folders::tests::a_seek_in_the_pause_ends_a_list", || {
@@ -396,6 +396,9 @@ fn a_child_seeks_back(when: When) {
         When::InTheCopy => 2,
         When::InThePause => 1,
     });
+    if matches!(when, When::InThePause) {
+        host.stop_the_clock();
+    }
     let image = tree((0..600).map(|n| format!("{n}")));
     let mut texts = Texts::default();
     let (path, gate) = (texts.at("/all"), DATA + 1024);
@@ -409,7 +412,7 @@ fn a_child_seeks_back(when: When) {
         When::InTheCopy => (vec![stop_here], vec![]),
         When::InThePause => (
             vec![call(SYS_READ, [reading, byte, 1])],
-            vec![stop_here, call(SYS_WRITE, [writing, byte, 1])],
+            vec![call(SYS_WRITE, [writing, byte, 1])],
         ),
     };
     let back = [call(SYS_LSEEK, [FOLDER, 0, SET]), Step::Load(behind.into())];
@@ -428,8 +431,15 @@ fn a_child_seeks_back(when: When) {
     let program = linux_files(Features::default(), &[File::unnamed(&program)]);
     // 256 names take 6 KiB.
     let second = to + 2 * PAGE as u32;
-    host.hold(gate.into());
-    host.hold(second.into());
+    match when {
+        When::InTheCopy => {
+            host.hold(gate.into());
+            host.hold(second.into());
+        }
+        When::InThePause => {
+            host.hold(to.into());
+        }
+    }
     let mut slow = Slow::new(hosted::ROOM);
     launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
     slow.serve(&mut host, |_, _| ());
@@ -444,10 +454,11 @@ fn a_child_seeks_back(when: When) {
             host.let_go(second.into())
         }
         When::InThePause => {
-            only_one_is_at(&host, gate.into());
-            host.stop_the_clock();
-            host.let_go(second.into());
-            host.let_go(gate.into())
+            only_one_is_at(&host, to.into());
+            host.time_passes(carrick_wire::Ticks(
+                3 * carrick_ladder::fake_cpu::FakeCpu::HZ / 1000,
+            ));
+            host.let_go(to.into())
         }
     }
     slow.serve(&mut host, |_, _| ());

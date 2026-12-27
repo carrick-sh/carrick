@@ -78,7 +78,7 @@ where
     }
     let memory = new_memory(cx, me, &space)?;
     // Slice 4: it takes the process's number then, and the first thread has to go like all others.
-    if me.family.tid != Tid::first_of(me.process.family.member.pid()) {
+    if me.family.called.tid() != Tid::first_of(me.process.family.member.pid()) {
         return Err(Early::Unwritten);
     }
     let sole = cx.narrow().map_err(|_| {

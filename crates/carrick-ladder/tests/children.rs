@@ -757,7 +757,15 @@ fn storm() {
 fn programs_from_the_manuals() {
     alone(|| {
         for case in named::asked(named::from_the_manuals(host())) {
-            for cpus in [1, 2] {
+            let cpus_of = carrick_ladder::facts::cases()
+                .find(|its| its.case.name == case.name)
+                .map_or(carrick_ladder::facts::Cpus::Any, |its| its.cpus);
+            let counts_of_cpus: &[u32] = match cpus_of {
+                carrick_ladder::facts::Cpus::Any => &[1, 2],
+                carrick_ladder::facts::Cpus::One(_) => &[1],
+                carrick_ladder::facts::Cpus::Two(_) => &[2],
+            };
+            for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
                 assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
@@ -1861,7 +1869,16 @@ fn a_start_costs_exactly_this() {
             });
             let name = format!("exec on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
@@ -1896,12 +1913,21 @@ fn a_pipe_costs_exactly_this() {
             let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 2], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
-            rounds.on(cpus, &name, TURNS)
+            rounds.on(cpus, &name, TURNS);
+            if cpus == 1 {
+                let whole = rounds.whole.kernel;
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
+            }
         }
     })
 }
-/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
-/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+/// `sched_yield` lets another process go on if one is ready. Whatever the clock does (time slices on slow CPUs),
+/// each round has exactly two voluntary yields (`Count::GaveWay`).
 #[test]
 fn a_yield_costs_exactly_this() {
     let cost = [
@@ -1924,8 +1950,27 @@ fn a_yield_costs_exactly_this() {
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);
             // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            // Each slice end or preemption can let one thread finish a round early so the other's last yield runs alone,
+            // costing at most one GaveWay each: `2*N - SliceEnd - Preempted <= GaveWay <= 2*N`.
+            // The exact `2*N` with 0 slice ends (and `2*N - k` with `k` forced slice ends) is held by
+            // `fake_linux::threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one`.
             if cpus == 1 {
-                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+                rounds.each_cost(&name, &[(Count::Wake, 0)]);
+                let whole = rounds.whole.kernel;
+                let gave = whole[Count::GaveWay as usize];
+                let slices = whole[Count::SliceEnd as usize];
+                let preempted = whole[Count::Preempted as usize];
+                let target = 2 * 2 * ROUNDS;
+                assert!(
+                    gave <= target && gave + slices + preempted >= target,
+                    "{ROUNDS} rounds of {name}: GaveWay={gave}, SliceEnd={slices}, Preempted={preempted}, expected {target} - SliceEnd - Preempted <= GaveWay <= {target}"
+                );
+                let alarms = whole[Count::Alarm as usize];
+                let switches = whole[Count::Switch as usize];
+                assert!(
+                    alarms < switches,
+                    "{ROUNDS} rounds of {name}: Alarm={alarms} should stay well below Switch={switches}"
+                );
             }
         }
     })
