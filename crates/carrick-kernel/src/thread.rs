@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    WallWaiters,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Process, ThisCpu, ThreadRole,
+    Trouble, WallWaiters,
     drain::catch_up,
     drain_here,
     process::{Borrowed, Goes, Lent, Sole},
@@ -9,8 +9,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Sys, TouchError, Transfer, UserRange,
-    Whose,
+    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Staying, Sys, TouchError, Transfer,
+    UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -62,6 +62,9 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
+    /// uses it.
+    pub(crate) got_a_cpu: S::U64,
     /// Whether its program ends because it was refused a page.
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
@@ -168,6 +171,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            got_a_cpu: S::U64::new(1),
             note: Note::default(),
             errand: Errand::new(),
         }
@@ -501,7 +505,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_sole(sole),
+            sole.staying(),
             at,
             op,
         )
@@ -521,14 +525,15 @@ impl<'a, S: Sys> Cx<'a, S> {
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_sole(sole),
+            sole.staying(),
             range,
             to,
         )
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
-        while self.may_go_on() {
+        let mut left_at = LeftAt::ACall;
+        while self.may_go_on(left_at) {
             check(
                 self.space.is_active(),
                 "a CPU runs a program, and has another space than the program's",
@@ -541,12 +546,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
     /// the thread something after that look ends the program's turn before it begins.
-    fn may_go_on(&mut self) -> bool {
+    fn may_go_on(&mut self, left_at: LeftAt) -> bool {
         loop {
             let early = wrong!(LooksBeforeItDrains).then(|| self.me.word().alive());
             // A call or a fault may have let an object go, and that one may end this very program. If it has set a
@@ -573,10 +579,21 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if !ThisCpu::<S>::mine().came.take() {
+            if ThisCpu::<S>::mine().came.take() {
+                (self.kernel().sched.give_way)(&mut self.at.lend());
+                continue;
+            }
+            // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after
+            // that. So it's cleared first, and all of this begins again.
+            let got_a_cpu = &self.thread.got_a_cpu;
+            if got_a_cpu.load(Relaxed) == 0 {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at.lend())
+            got_a_cpu.store(0, Relaxed);
+            let may_have_slept = self.program.role.comes_back(self, left_at);
+            if !may_have_slept || wrong!(ComesBackOnlyOnce) {
+                return true;
+            }
         }
     }
     fn see_to(&mut self, trap: Trap) {
@@ -712,7 +729,7 @@ pub struct Exiting<'a, S: Sys> {
     thread: &'a Ref<Thread<S>>,
     process: &'a Ref<Process<S>>,
 }
-impl<S: Sys> Exiting<'_, S> {
+impl<'a, S: Sys> Exiting<'a, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
@@ -734,29 +751,34 @@ impl<S: Sys> Exiting<'_, S> {
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        user_u32_in(
-            &mut self.at,
-            &self.me,
-            &self.space,
-            &self.thread.note,
-            Staying::from_exiting(),
-            at,
-            op,
-        )
+        let (to, me, space, note, staying) = self.staying_parts();
+        user_u32_in(to, me, space, note, staying, at, op)
     }
     /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
     ///
     /// A program that was refused memory reads its list without asking for more: tries the CPU's
     /// own copy first, and if that fails while [`Note`] is set, returns [`AccessError::NoMemory`].
     pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
-        read_user_in(
+        let (at, me, space, note, staying) = self.staying_parts();
+        read_user_in(at, me, space, note, staying, range, to)
+    }
+    fn staying_parts<'b>(
+        &'b mut self,
+    ) -> (
+        &'b mut At<'a, Top>,
+        &'b Current<'a, S>,
+        &'b Space<S>,
+        &'b Note<S>,
+        Staying<'b>,
+    ) {
+        // SAFETY: `Exiting` exists only for a thread that is leaving its space.
+        let staying = unsafe { Staying::new() };
+        (
             &mut self.at,
             &self.me,
             &self.space,
             &self.thread.note,
-            Staying::from_exiting(),
-            range,
-            to,
+            staying,
         )
     }
     pub fn space(&self) -> SpaceNr {
@@ -776,19 +798,6 @@ impl<S: Sys> Exiting<'_, S> {
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
-    }
-}
-
-/// Proof that this thread is leaving its current address space (via [`Exiting`] or [`Sole`]) and
-/// may stay in a wait on `Space::change` even if killed. Cannot be constructed by normal calls.
-#[derive(Clone, Copy)]
-struct Staying(());
-impl Staying {
-    fn from_exiting() -> Self {
-        Staying(())
-    }
-    fn from_sole(_sole: &Sole) -> Self {
-        Staying(())
     }
 }
 
@@ -817,7 +826,7 @@ fn user_u32_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
-    _staying: Staying,
+    staying: Staying<'_>,
     addr: UserVa,
     op: UserOp,
 ) -> Result<u32, AccessError> {
@@ -831,7 +840,7 @@ fn user_u32_in<S: Sys>(
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
             || {
-                let done = space.resolve_staying(at, me, addr, access);
+                let done = space.resolve_staying(at, me, staying, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
@@ -850,7 +859,7 @@ fn read_user_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
-    _staying: Staying,
+    staying: Staying<'_>,
     range: UserRange,
     to: &Racy<'_>,
 ) -> Result<(), AccessError> {
@@ -874,6 +883,6 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get_staying(at, me, to),
+        || Transfer::new(space, range).get_staying(at, me, staying, to),
     )
 }

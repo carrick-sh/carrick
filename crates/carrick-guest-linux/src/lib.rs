@@ -63,6 +63,7 @@ mod prctl;
 mod process;
 mod read;
 mod regs;
+mod rseq;
 mod signal;
 mod sleep;
 mod sockets;

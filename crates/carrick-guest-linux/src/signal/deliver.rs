@@ -13,6 +13,7 @@ use crate::{
     SigreturnStep,
     linux::{Early, LinuxThread},
     regs::FrameSlice,
+    rseq,
 };
 use carrick_arch::{Arch, PAGE, UserVa};
 use carrick_kernel::Cx;
@@ -145,6 +146,8 @@ where
             Next::Nothing => return,
             Next::Ends(signal) => return leaves_no_core(cx, me, signal),
             Next::Runs(_) if wrong!(AHandlerNeverRuns) => return,
+            // Before its frame: that keeps where the program goes on.
+            Next::Runs(_) if !wrong!(SignalSkipsRseq) && !rseq::before_a_handler(cx, me) => return,
             Next::Runs(taken) => {
                 if !deliver_one(cx, me, taken) {
                     return;

@@ -16,7 +16,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it chooses the CPUs of another thread or process, which slice 5 brings",
+            },
             ..Facts::of(Case {
                 name: "sched_setaffinity-others",
                 args: &["others"],
@@ -24,7 +28,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it chooses the CPUs of another thread or process, which slice 5 brings",
+            },
             ..Facts::of(Case {
                 name: "sched_setaffinity-threads",
                 args: &["threads"],

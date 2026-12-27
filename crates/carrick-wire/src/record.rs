@@ -48,6 +48,16 @@ impl Event {
     }
 }
 
+/// Why a CPU wrote [`Event::Wake`], stored in the note's second number (`and` / `b`).
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeKind {
+    /// A thread was queued on the target CPU.
+    Queued = 0,
+    /// A running thread on the target CPU was nudged to look at its word.
+    Nudge = 1,
+}
+
 /// What each CPU counts, for tests that want exact numbers. One that says "back" or "ended" pairs
 /// with the one before it, and the difference over all CPUs is what is out.
 #[repr(usize)]

@@ -1661,6 +1661,23 @@ pub(crate) enum OnKill {
     Stay,
 }
 
+/// Proof that the calling thread is leaving its address space (either exiting or the sole thread
+/// replacing it in `execve`), so a wait on `Space::change` stays until an in-progress change
+/// finishes even after a kill. It cannot leave the thread and cannot be constructed in safe code.
+#[derive(Clone, Copy)]
+pub struct Staying<'a> {
+    _here: core::marker::PhantomData<(&'a (), *mut ())>,
+}
+impl Staying<'_> {
+    /// # Safety
+    /// Only constructed by `carrick-kernel` from an `Exiting` thread or a `Sole` proof.
+    pub unsafe fn new() -> Self {
+        Staying {
+            _here: core::marker::PhantomData,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PageWant {
     va: UserVa,
@@ -2774,11 +2791,12 @@ impl<S: Sys> Space<S> {
         done
     }
     /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
-    /// thread is killed. Intended only for the kernel's leaving/`Sole` helpers.
+    /// thread is killed. Requires a [`Staying`] proof from the kernel's leaving/`Sole` helpers.
     pub fn resolve_staying<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
+        _staying: Staying<'_>,
         va: UserVa,
         access: Access,
     ) -> Result<(), TouchError> {

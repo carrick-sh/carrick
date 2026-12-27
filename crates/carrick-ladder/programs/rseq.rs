@@ -1393,6 +1393,7 @@ fn main(start: Start) {
         b"wrong" => {
             no_core_dumps();
             let (cpus, _) = two_cpus();
+            gives_up_what_it_cant_write_to();
             title(b"it loses its CPU, and the kernel looks at the record");
             wrong_ones(cpus);
             title(b"a signal with a handler comes, and SIGSEGV has none");
@@ -1420,7 +1421,6 @@ fn main(start: Start) {
             touches();
             waits_for_a_page(cpus);
             no_core_dumps();
-            gives_up_what_it_cant_write_to();
             // Since 7.0 it also asks for a little more time in the middle of something, and that flag switches this on at once.
             const MORE_TIME: u64 = 2;
             let answer = rseq(AREA.at(), LEN, MORE_TIME, SIGNATURE);
