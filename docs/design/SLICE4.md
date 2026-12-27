@@ -408,6 +408,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | SIGCONT comes after that, before the child lets go | the first thread runs on, and its parent hears at once that the process goes on *(the same)* |
 | The child of such a parent is stopped | the parent sleeps on. Its other threads hear of the stop *(the same)* |
 | `CLONE_VM`, and the parent ends first | the child goes on in the memory, and has another parent *(record `lent`)* |
+| `CLONE_VM` alone, and one wakes the other at a number | they meet, with `FUTEX_PRIVATE_FLAG` too, though futex(2) says that it's for threads of one process *(record `lent-wakes`)* |
 | Robust list of a child | none, whatever it shares *(record `lent`)* |
 | Its number, with `CLONE_VM` | whoever is asked finds it: also the child, at its first look *(record `lent-numbers`)* |
 | `CLONE_CHILD_CLEARTID` with `CLONE_VM` | 0 at an end, at a kill and at an `execve`, before a parent in `vfork` goes on. Whoever sleeps there is woken. An `execve` that fails writes nothing. In a copy nobody sees it *(record `lent-zero`)* |
@@ -415,7 +416,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | `clone3` with two mistakes | first the size and what is behind the 88 bytes. Then the length of `set_tid`, the signal at the end and the range of `cgroup`, all before the list of `set_tid` is read. Then the flags and the stack. A closed `cgroup` comes last *(record `clone3-order`)* |
 | `set_tid` | 32 numbers at most: more is EINVAL. A number below 1 too *(the same)* |
 | `clone3` with 0x80, or with `CLONE_NEWNS` | EPERM without rights. `CLONE_NEWNS` with `CLONE_FS` is EINVAL *(the same)* |
-| `clone3` on arm64 with a stack whose end isn't a multiple of 16 | there is a child, and SIGBUS ends it. `clone` says EINVAL to that: clone(2) *(the same)* |
+| A stack on arm64 whose end isn't a multiple of 16 | there is a child, and SIGBUS ends it, for `clone3` and for `clone`. clone(2) says EINVAL *(records `clone3-order`, `clone3-by-clone`)* |
 | `CLONE_CLEAR_SIGHAND` | what is held back stays so, and nothing waits in the child. The flags of an action go too, so also `SA_NOCLDWAIT` *(record `clone3-signals`)* |
 
 *Numbers:* a thread's number is as good as its process's for `kill`, `getpgid`, `getsid`, `tkill`, `prlimit64`, `get_robust_list` and `sched_getaffinity`. For `waitpid` it's ECHILD, for `setpgid` EINVAL. `tgkill` wants the right pair, or it's ESRCH. Both take the number of a first thread that has ended by itself, and say 0. After an `execve` from another thread that one has the process's number.
@@ -816,6 +817,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 - When a thread is queued and no CPU sleeps that could take it, the CPU that queued it sets its own alarm, unless it has one for this already. If the thread may not run there, one that is allowed is interrupted instead.
 - At the end of a slice the running thread goes behind the others by `give_way`, as it does today when something has come. If still more wait, this CPU gives the next one a new slice, and interrupts *one* other CPU that has no end yet. So after a few slices every busy CPU takes turns, and nobody is interrupted by each new thread.
 - The alarm is the earlier of the slice's end and the CPU's next time. `catch_up` already sets one alarm for all (`sched.rs:115–131`).
+- An alarm that nobody waits for any more stays, also when the CPU goes to sleep. It rings at most once for nothing. Taking it back and setting the next one would be two trips out of the guest for each sleep (#5236).
 - `give_way` also leaves a CPU that the thread may no longer run on, even if nobody waits.
 
 **Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.
@@ -939,10 +941,12 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 - **The child has its own signals, descriptors and numbers,** as any other process. Only the memory is shared. So its `execve` narrows its own process, and its `close` closes only its own.
 - **Its other stack:** kept with `CLONE_VFORK`, none with `CLONE_VM` alone (sigaltstack(2)).
 - **Whose memory it is, and whether its parent waits, are two values.** `Cx::fork_with` copies the memory and `Cx::lend` shares it, and each hears from `Maker` whether this thread waits. A `Loan` only says that somebody waits for this child, and nothing of the memory.
+- **The numbers go where the flags say, also if there is only one memory.** The parent's comes first, as for a copy, and the child waits for it. `CLONE_CHILD_CLEARTID` in a shared memory waits for the last part of `execve` (4.9), which has to write the 0 too. Until then it's ENOSYS, and counted.
+- **A child can have a thread pointer of its own:** `CLONE_SETTLS`. If no program can have that one, there is no child, and nobody waits for one.
 - **No child can close its parent's descriptors:** the table is a field of its own process, and nobody else can have it. So there is no mistake to plant for that until `CLONE_FILES` comes for a process.
 - **ENOSYS to `clone3` isn't a way out.** glibc then uses `clone`, and works *(asked)*, but the call would be counted each time.
 
-*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkAloneShares`, `VmAloneWaits`, `ACopysMakerGoesOn`, `AStackWithTwoOwners`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
+*Tests:* `lent`, `clone3`, the cases `lends`, `clears`, `stack` and `vfork` of `clone`, `vforkexecthread`, `vforkvmshare`, `x86_vfork_lender_exits`'s cases (`forkexecstorm` waits for slice 5, because of `setpgid`), and our own `system("true")` on glibc and musl. *Planted:* `AVforkAloneShares`, `VmAloneWaits`, `ACopysMakerGoesOn`, `AStackWithTwoOwners`, `AChildHasItsParentsThreadPointer`, `ARefusedPointerIsForgotten`, `HandlersComeAlong`, `ALongerRecordIsRefused`, `NonsenseBehindTheEndIsFine`.
 
 *Leaves out:* `set_tid` in `clone3`, cgroups, `CLONE_PIDFD`, and `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. No C library starts a program with one of them, as the table above shows *(decided 27 December, #5247)*. So `clone shares`, `clone parent` and `clone3 pidfd` wait for slice 5: `DESIGN.md`, section 7, says what it has to bring together.
 
@@ -1037,13 +1041,22 @@ A page may be missing there. Then it's brought, and because that can sleep, the 
 fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 ```
 
-**The rules** *(asked, and gVisor's documentation and code, Apache-2.0)*: too short, or not a multiple of 32, is EINVAL. The same again is EBUSY, another place is EINVAL, a wrong signature EPERM. Taking it back writes 0 and −1. If the piece of code is named, and the thread was inside it, it goes to the address given, but only if the four bytes before that are the signature: otherwise SIGSEGV. The name is cleared in any case. A `fork`'s child keeps the registration, and a new thread and an `execve` have none *(record)*.
+**The rules** *(record: the cases of `rseq`, on Linux 7.0 and both CPUs)*:
+
+- **What can be registered.** A size below 32 bytes is EINVAL, and so are a place that isn't at a multiple of 32, and an unknown flag. A size above 32 needs a place at a multiple of 64, and then any size will do. 6.12 takes every size at a multiple of 32. All of this comes before EFAULT.
+- **Once more.** An unknown flag, another place or another size is EINVAL, then another signature is EPERM, and the same again is EBUSY.
+- **What is written.** `rseq_cs` is 0 once a place is registered, whatever was there. When it's taken back, `cpu_id` is −1, and `cpu_id_start`, `node_id` and `mm_cid` are 0.
+- **A named piece of code.** If the thread lost its CPU inside it, or gets a signal there, it goes on at the address given, but only if the four bytes before that are the signature. The name is cleared then, and also if the thread was somewhere else in its own code. Nobody looks at the version, the flags or whether the length makes sense. 6.12 ends a program for these. **A page fault counts as the thread's own code:** if somebody has to fetch the page and the thread sleeps for it, it is sent back, on the same CPU too. **Only a call is different.** A thread that lost its CPU in a call goes on behind the call, even if that is inside such a piece of code. The name stays, so the thread is still sent back if it loses its CPU a moment later. 6.12 clears the name and sends it back at once. A program must not make a call there anyway.
+- **Who has it.** A `fork`'s child keeps the registration. So does one that `CLONE_VFORK` alone has made, with a copy of the memory. A new thread, a new program and a child in its parent's memory have none. An `execve` that fails keeps it.
+- **Something is wrong with the record or the piece of code.** The program ends with SIGSEGV, also if that is blocked. With a handler it still ends, but the handler may run once before that. If it's a signal that finds a wrong piece of code, 7.0 runs both handlers and the program goes on, and 6.12 ends it. If the record or the description can't be read, it always ends. When a signal finds a description that can't be read, both run the handler for SIGSEGV once before the end. When the record itself has gone, 7.0 runs none, and 6.12 runs that one. *We end it at once in each of these cases.* Nobody is promised that handler: a thread that loses its CPU once more before it begins doesn't get there on Linux either.
 
 - **We promise only the first form of the record.** 7.0 told glibc of a longer one with a "number within the process" *(asked: it registers 33 bytes)*. Without the entry in the auxiliary vector, a program uses the first form *(inferred, record)*.
 
+*What holds carrick to 7.0:* where the two versions differ, the program `rseq` takes 6.12's answer only from a real Linux. carrick says that it's 6.12, and that answer is wrong there all the same.
+
 *Tests:* our own `restarts`: each thread adds to its CPU's number with such a piece of code, no atomic operation and no lock, with more threads than CPUs. The sum is right. *Planted:* `AStaleCpu`, `NobodyIsSentBack`, `AnySignatureWillDo`, `TheNameStays`, `SentBackOutsideIt`.
 
-*Done when* `restarts` is right a thousand times on both hosts, and the feature is on for everybody.
+*Done when* `restarts` is right a thousand times on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU, and the feature is on for everybody. x86-64's soft CPU doesn't run carrick yet, so nothing waits for it. Once it does, `restarts` has to pass there too.
 
 ---
 

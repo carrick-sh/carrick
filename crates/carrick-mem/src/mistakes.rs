@@ -88,6 +88,17 @@ carrick_wire::mistakes! {
     ALostClaimKeepsItsPage => [
         "carrick-kernel model::memory::many::two_shared_touches_same_page"
             says "what is out"];
+    /// A page that a thread touches beside others isn't counted, so a program with threads seems to have less memory than it has.
+    ASharedTouchIsntCounted => [
+        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after a page that came alone",
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    /// Two threads touch a page each at the same time, and both write down the same new count.
+    TwoTouchesCountOnce => [
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    /// Memory goes, and nobody has noted how much there was.
+    ThePeakGoesWithItsPages => [
+        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap",
+        "carrick-ladder the_most_pages_are_known" says "the most pages after an unmap"];
     /// On the shared-list touch path, the new page-table entry is written without publishing it.
     ASharedTouchForgetsPublish => [
         "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"
@@ -1137,6 +1148,26 @@ carrick_wire::mistakes! {
             says "no memory, and a refill passed the line",
         "carrick-kernel model::memory::one::a_refill_beside_a_line"
             says "no memory, and a refill passed the line"];
+    /// A pocket refill ignores `free.looking` and refills while another CPU looks for unused pages.
+    RefillWhileLooking => [
+        "carrick-kernel model::memory::many::a_refill_beside_a_look"
+            says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::memory::one::a_refill_beside_a_look"
+            says "PAGE: a pocket appeared while looking for unused pages"];
+    /// A pocket refill that finds nothing drops its `may_allocate` answer, so the fallback asks twice.
+    PocketRefillAsksMayAllocateTwice => [
+        "carrick-ladder a_pocket_refill_asks_may_allocate_once"
+            says "a refill that found nothing asked may_allocate twice"];
+    /// `take_or_with` empties this CPU's own pocket before its first try on `free.runs`.
+    OwnPocketEmptiedBeforeFirstTry => [
+        "carrick-ladder own_pocket_stays_on_multi_page_request"
+            says "own pocket was emptied before the first try"];
+    /// `take_or_with` skips emptying this CPU's own pocket after its first try fails, so it asks itself.
+    OwnPocketNotEmptiedBeforeWait => [
+        "carrick-kernel model::memory::many::own_pocket_is_emptied_before_wait"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::own_pocket_is_emptied_before_wait"
+            says "a thread sleeps for ever"];
     /// `empty_pocket` leaves this CPU's bit set in `asks_pocket`, so a second round never wakes it.
     AsksPocketStaysSet => [
         "carrick-kernel model::memory::many::two_rounds_ask_the_same_pocket"
