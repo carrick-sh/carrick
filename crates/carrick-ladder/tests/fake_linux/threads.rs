@@ -2026,8 +2026,9 @@ fn a_child_that_has_ended_comes_into_a_group() {
     all.adds_on_stack(second, 4, NUMBER, (FAR as u32) + 0x800);
     all.moves(READ, [5, 1], OWN, bytes(1));
     all.asks([SETPGID, MOVED.into(), STAYS.into()], ().into());
-    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    // The sleeper has it now, and not only once the other child has ended too.
     all.moves(READ, [5, 1], OWN, bytes(1));
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.waits_for_a_good_one(STAYS);
     all.ends();
     alone("threads::a_child_that_has_ended_comes_into_a_group", || {

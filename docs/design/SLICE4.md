@@ -127,7 +127,7 @@ That means: programs with threads run, whether they use glibc or musl. Threads w
 
 ### 3.3 The rule for what isn't written yet
 
-As in slices 2 and 3: an unwritten *case* of a call answers ENOSYS and counts as `UnknownCall`. No program on the slice's list may cause one. New in this slice: **`clone`'s flags in any combination that 4.4 and 4.10 don't name,** the futex operations with a priority, `clock_nanosleep` on a clock of CPU time, and `__WNOTHREAD`. What Linux itself refuses is an answer and isn't counted.
+As in slices 2 and 3: an unwritten *case* of a call answers ENOSYS and counts as `UnknownCall`. No program on the slice's list may cause one. New in this slice: **`clone`'s flags in any combination that 4.4 and 4.10 don't name,** the futex operations with a priority, and `clock_nanosleep` on a clock of CPU time. What Linux itself refuses is an answer and isn't counted.
 
 ---
 
@@ -1019,7 +1019,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 **So: none in this slice.** The count of `clock_gettime` in each timed program goes into its report, and slice 5 looks again, because servers and Go ask more often.
 
-*Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Five programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. `forkcowwaitoutput` sleeps too, and asks `wait4` for the usage (#5316). On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
+*Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Five programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. `forkcowwaitoutput` sleeps too, and asks `wait4` for the usage, which is slice 5's (owner, 2026-12-27). On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
 
 *Done when* `sleeps` agrees with its record but for what it names, and no sleep ends before its time in a million: `a_million_sleeps_and_none_ends_early` in `tests/often.rs`.
 
