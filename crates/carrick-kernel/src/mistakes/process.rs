@@ -128,6 +128,12 @@ carrick_wire::mistakes! {
     /// A thread makes another one, and the process has ended by then.
     AThreadJoinsAnEnd => ["carrick-kernel model::threads::one::a_thread_joins_beside_an_end"
         says "a thread comes after its process has ended"];
+    /// The same, but only if nobody has told the thread that makes it. An end tells a few at once, so there may be some who don't know yet.
+    AnUntoldMakerGoesOn => [
+        "carrick-kernel model::threads::one::a_thread_joins_beside_a_siblings_end"
+            says "a thread goes on as before, and its sibling has ended the process",
+        "carrick-kernel model::forks::one::a_siblings_end"
+            says "a thread goes on as before, and its sibling has ended the process"];
     /// Two threads leave at the same moment, and each sees that the other one is still there. So nobody ends the process.
     NobodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
         says "all threads have gone, and the process hasn't ended"];
@@ -154,15 +160,21 @@ carrick_wire::mistakes! {
         says "a process leaves a container that it isn't in"];
     /// A thread wants to be the only one, and the others never hear of it.
     NarrowTellsNobody => [
-        "carrick-kernel model::threads::one::a_thread_joins_beside_one_who_wants_to_be_alone" says "a thread sleeps for ever",
+        "carrick-kernel model::threads::one::a_thread_joins_beside_one_who_wants_to_be_alone"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::forks::one::a_sibling_that_wants_to_be_alone"
+            says "a thread sleeps for ever",
         "carrick-ladder sleepers_hear_that_one_wants_to_be_alone"
             says "a thread wants to be alone, and another hasn't heard of it"];
     /// Two threads want to be alone, and the second takes the place of the first. Each of them has told the other to go.
     BothBecomeAlone => ["carrick-kernel model::threads::one::two_want_to_be_alone"
         says "the last thread left a process that hadn't ended"];
     /// A thread is the only one, and others are still there.
-    AloneTooSoon => ["carrick-kernel model::threads::one::alone_beside_one_who_goes"
-        says "a thread is alone, and another is still there"];
+    AloneTooSoon => [
+        "carrick-kernel model::threads::one::alone_beside_one_who_goes"
+            says "a thread is alone, and another is still there",
+        "carrick-kernel model::forks::one::a_sibling_that_wants_to_be_alone"
+            says "a thread is alone, and another is still there"];
     /// A child gives back what one thread has lent it, and all other threads of that one's process go on too.
     ALoanWakesTheProcess => ["carrick-kernel model::alone::one::two_lend_at_once"
         says "a thread goes on, and its own child has the space"];
@@ -170,8 +182,11 @@ carrick_wire::mistakes! {
     ADeadLenderKeepsTheChild => ["carrick-ladder vfork::a_killed_parent_leaves_its_memory"
         says "nobody has come to place 1"];
     /// Somebody ends a process while one thread waits to be the only one. That one was left out before, and nobody tells it now.
-    TheLoneOneIsForgotten => ["carrick-kernel model::threads::one::alone_and_a_kill"
-        says "a thread sleeps for ever"];
+    TheLoneOneIsForgotten => [
+        "carrick-kernel model::threads::one::alone_and_a_kill"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::threads::one::alone_beside_an_end"
+            says "a thread sleeps for ever"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];

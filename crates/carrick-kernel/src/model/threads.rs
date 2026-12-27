@@ -38,6 +38,8 @@ scenarios! {
     alone_and_a_kill = alone_and_a_kill::<ONE>, Some(1);
     two_want_to_be_alone = two_want_to_be_alone::<ONE>, Some(2);
     alone_beside_one_who_goes = alone_beside_one_who_goes::<ONE>, Some(2);
+    alone_beside_an_end = ends_one_way::<ONE>, Some(2);
+    a_thread_joins_beside_a_siblings_end = beside_a_siblings_end::<MakesAnother, ONE>, Some(2);
 }
 
 type Machine<const ONE: bool> = Loom<ONE>;
@@ -45,6 +47,8 @@ type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
 std::thread_local! {
     /// How many threads were alone in this order.
     static WAS_ALONE: Cell<u32> = const { Cell::new(0) };
+    /// A thread has ended its own process in this order.
+    static HAS_ENDED: Cell<bool> = const { Cell::new(false) };
 }
 fn exited(code: u32) -> End {
     Status::Exited(ExitCode::new(code).expect("a small one")).into()
@@ -153,6 +157,62 @@ fn a_thread_joins_beside<W: Ends, const ONE: bool>() {
     let end = code_of(process);
     assert_eq!(end.how, How::Killed, "how it ended")
 }
+/// What the second thread of a process does.
+pub(super) trait Does {
+    fn does<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Machine<ONE>>);
+}
+/// The first thread ends the process as `exit_group` does, just as the second one does this. An end tells only one thread at once, and
+/// here that is the first one itself. It doesn't leave before the second one has got its answer (step 2). So nobody has told that one
+/// anything, and it hears by what it does. All that comes before it is ready when the end may come (step 1).
+///
+/// Whoever has begun beside it runs last, and has to go by then.
+pub(super) fn beside_a_siblings_end<D: Does, const ONE: bool>() {
+    HAS_ENDED.set(false);
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, D::does::<ONE>);
+        beside::<ONE>(run_the_last::<ONE>);
+        wait_for::<ONE>(1);
+        cx.end_process(exited(7));
+        HAS_ENDED.set(true);
+        knows_of_its_end(cx);
+        wait_for::<ONE>(2)
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    run_all::<ONE>();
+    assert_eq!(code_of(process), exited(7), "how it ended")
+}
+/// What the second thread wanted has come true or not, and it could only if nobody had ended the process before it asked.
+pub(super) fn is_as_the_end_says<const ONE: bool>(
+    cx: Cpu<'_, '_, ONE>,
+    had_ended: bool,
+    done: bool,
+) {
+    assert!(
+        !(had_ended && done),
+        "a thread goes on as before, and its sibling has ended the process"
+    );
+    if !done {
+        knows_of_its_end(cx)
+    }
+}
+struct MakesAnother;
+impl Does for MakesAnother {
+    fn does<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Machine<ONE>>) {
+        let ready = its.sibling(cx, never_runs::<ONE>);
+        reach::<ONE>(1);
+        let had_ended = has_ended();
+        let done = its.adds(cx, ready).is_ok();
+        reach::<ONE>(2);
+        is_as_the_end_says(cx, had_ended, done);
+        its.sleeps(cx)
+    }
+}
+/// The first thread has ended its process, and knows it.
+pub(super) fn has_ended() -> bool {
+    HAS_ENDED.get()
+}
 
 /// This thread wants to be alone. It says whether it was, or its process had to go.
 pub(super) fn is_alone<const ONE: bool>(cx: Cpu<'_, '_, ONE>) -> bool {
@@ -248,6 +308,54 @@ fn alone_beside_one_who_goes<const ONE: bool>() {
     run_the_first::<ONE>();
     join_all::<ONE>();
     assert_eq!(code_of(process), exited(1), "how it ended")
+}
+/// The other thread calls `exit_group` just as the first wants to be alone. If that comes first, the first one goes too. If the first one was
+/// first, the other goes without a word, or its end still counts: whoever waits to be alone has nothing yet that it couldn't lose.
+fn alone_beside_an_end<const ONE: bool>() -> u32 {
+    WAS_ALONE.set(0);
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, |cx, _| {
+            cx.end_process(exited(7));
+            knows_of_its_end(cx)
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        if is_alone(cx) {
+            goes::<1, ONE>(cx, its)
+        }
+    });
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    let code = if WAS_ALONE.get() == 1 { 1 } else { 7 };
+    assert_eq!(code_of(process), exited(code), "how it ended");
+    code
+}
+fn ends_one_way<const ONE: bool>() {
+    alone_beside_an_end::<ONE>();
+}
+/// Both ends come up. Otherwise the scenario would only show one of them, and nobody would know.
+mod each_end {
+    use super::{super::platform::whole, alone_beside_an_end};
+    const LIKE_THIS: &str = "it has ended like this";
+    fn comes_up<const CODE: u32>() {
+        whole(|| {
+            if alone_beside_an_end::<true>() == CODE {
+                panic!("{LIKE_THIS}")
+            }
+        })
+    }
+    /// No mistake: it says that the scenario beside it comes to this, and asks nothing of the kernel.
+    #[test]
+    fn the_lone_one_is_first() {
+        let test = concat!(module_path!(), "::the_lone_one_is_first");
+        carrick_model::stops_within(test, Some(2), LIKE_THIS, comes_up::<1>)
+    }
+    /// No mistake: it says that the scenario beside it comes to this, and asks nothing of the kernel.
+    #[test]
+    fn the_other_one_is_first() {
+        let test = concat!(module_path!(), "::the_other_one_is_first");
+        carrick_model::stops_within(test, Some(2), LIKE_THIS, comes_up::<7>)
+    }
 }
 fn has_no_memory<const ONE: bool>(thread: &Thread<Machine<ONE>>) -> bool {
     use carrick_sync::AtomPtr;

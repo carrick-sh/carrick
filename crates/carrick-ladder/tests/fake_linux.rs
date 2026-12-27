@@ -38,10 +38,14 @@ mod handlers;
 mod meetings;
 #[path = "fake_linux/polls.rs"]
 mod polls;
+#[path = "fake_linux/rights.rs"]
+mod rights;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
+#[path = "fake_linux/tgkills.rs"]
+mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]
@@ -959,6 +963,16 @@ impl OneByOne {
         begins: Begin,
         places: &[(u64, Ticks)],
     ) -> (News, Gaps) {
+        self.goes_through_and_looks(all, begins, places, |_, _| ())
+    }
+    /// The same. `looks` hears of each place just before it lets go of it, and of all where somebody is held then.
+    fn goes_through_and_looks(
+        &mut self,
+        all: &Family,
+        begins: Begin,
+        places: &[(u64, Ticks)],
+        looks: impl Fn(u64, &[u64]),
+    ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
             [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
@@ -976,6 +990,7 @@ impl OneByOne {
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
+            looks(at, &held);
             if passes != Ticks(0) {
                 self.host.time_passes(passes)
             }
