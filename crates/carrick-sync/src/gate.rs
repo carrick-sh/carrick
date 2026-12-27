@@ -31,10 +31,16 @@ pub trait State: Send + 'static {
     const NAME: &'static str;
     /// Nobody overtakes the first waiter.
     const FIFO: bool = false;
+    /// True when fast-path holders may release `Shared` without taking the gate's lock.
+    const EXTERNAL_RELEASE: bool = false;
     /// May a waiter with this want go now? It may look only at `self`, `shared` and `want`.
     fn ready(&self, shared: &Self::Shared, want: &Self::Want) -> bool;
     /// Called only when `ready` has just said yes, under the same lock.
     fn take(&mut self, shared: &Self::Shared, want: &Self::Want) -> Self::Got;
+    /// Called at the start of every gate hold (before `catch_up`) to fence out fast-path entrants.
+    fn enter_hold(&self, _shared: &Self::Shared) {}
+    /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue is empty.
+    fn leave_hold(&self, _shared: &Self::Shared, _queue_empty: bool) {}
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
     fn is_over(&self) -> bool {
@@ -218,6 +224,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         #[cfg(carrick_planted)]
                         true if wrong!(GrantOutsideLock) => self.owed = Some(place.into()),
                         true => {
+                            if self.queue.is_empty() && wrong!(ParkedClearedBeforeLastGrant) {
+                                self.state.leave_hold(shared, true);
+                            }
                             let got = self.state.take(shared, &want);
                             // SAFETY: as above.
                             unsafe { place.inner(|i| i.got = Some(got)) };
@@ -268,8 +277,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
-            let overlooked = self.could_go(shared, place, &want);
-            check(!overlooked, "I2: somebody waits for what is there");
+            if !T::EXTERNAL_RELEASE {
+                let overlooked = self.could_go(shared, place, &want);
+                check(!overlooked, "I2: somebody waits for what is there");
+            }
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
@@ -432,10 +443,23 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
     ) -> R {
         self.inner.hold(at, |w, at| {
+            let late_enter = T::EXTERNAL_RELEASE && wrong!(SlowPathChecksBeforeSettingParked);
+            if !late_enter {
+                w.state.enter_hold(&self.shared);
+            }
             #[cfg(carrick_planted)]
             w.catch_up(&self.shared, at);
             let r = f(w, at);
+            if late_enter {
+                w.state.enter_hold(&self.shared);
+            }
             w.audit(&self.shared);
+            #[cfg(carrick_planted)]
+            let forget_late = w.late && wrong!(LateForgetsParked);
+            #[cfg(not(carrick_planted))]
+            let forget_late = false;
+            w.state
+                .leave_hold(&self.shared, w.queue.is_empty() || forget_late);
             r
         })
     }

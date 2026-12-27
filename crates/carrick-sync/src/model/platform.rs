@@ -3,7 +3,7 @@
 //!
 //! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
 use super::{queues, sync::*};
-use carrick_wire::CpuId;
+use carrick_wire::{CpuId, Stumble};
 use loom::{
     cell::UnsafeCell,
     sync::{
@@ -42,6 +42,11 @@ std::thread_local! {
     static CLOCKS: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
     /// How often a sleeping lock tries before it queues.
     static TRIES: Cell<u32> = const { Cell::new(0) };
+    /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
+    static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// Optional Loom atomic flag set when `others_run` runs (for `Goes::Late` tests).
+    #[cfg(carrick_planted)]
+    static LATE_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 // These belong to one CPU.
 loom::thread_local! {
@@ -273,6 +278,17 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         yield_now();
         tries < TRIES.get()
     }
+    fn stumbles(what: Stumble) -> bool {
+        matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
+    }
+    #[cfg(carrick_planted)]
+    fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
+        note!("late");
+        if let Some(flag) = LATE_FLAG.with(|f| f.borrow().clone()) {
+            flag.store(true, Release);
+        }
+        yield_now();
+    }
 }
 
 // ---- each CPU -----------------------------------------------------------------------------------
@@ -314,6 +330,15 @@ pub fn join<T>(t: loom::thread::JoinHandle<T>) -> T {
 pub fn set_tries(n: u32) {
     TRIES.set(n)
 }
+#[allow(dead_code)]
+pub fn set_wait_once() {
+    WAIT_ONCE.set(true)
+}
+#[cfg(carrick_planted)]
+#[allow(dead_code)]
+pub fn set_late_flag(flag: Arc<AtomicBool>) {
+    LATE_FLAG.with(|f| *f.borrow_mut() = Some(flag));
+}
 
 /// Before and after each run.
 /// One order of a scenario, on a machine of its own.
@@ -330,6 +355,9 @@ fn begin() {
     LIVE.set(0);
     ENROLLED.set(0);
     TRIES.set(0);
+    WAIT_ONCE.set(false);
+    #[cfg(carrick_planted)]
+    LATE_FLAG.with(|f| *f.borrow_mut() = None);
 }
 fn finish() {
     cpu(|| ());

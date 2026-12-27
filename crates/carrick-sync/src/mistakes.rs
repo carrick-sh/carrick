@@ -247,6 +247,51 @@ carrick_wire::mistakes! {
     /// `RwMutex::read_or_write` forgets to release and wake waiters after an in-place upgrade.
     UpgradeForgetsToWake => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_writer"
         says "a thread sleeps for ever"];
+    /// Fast-path read release ignores `PARKED` and fails to wake queued waiters.
+    ReadReleaseIgnoresParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Fast-path write release stores 0 instead of CAS, losing `PARKED`.
+    FastWriteReleaseClearsParked => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
+        says "Causality violation"];
+    /// Slow path checks readiness before setting `PARKED`, opening a lost-wakeup race.
+    SlowPathChecksBeforeSettingParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Fast-path read ignores `PARKED`, letting a reader enter while a writer is queued/entering.
+    FastReadIgnoresParked => ["carrick-sync model::locks::many::rw_mutex"
+        says "Causality violation"];
+    /// Slow-path grant loads and stores `RwWord` instead of an atomic RMW, losing a concurrent fast reader leave.
+    GrantLoadsAndStores => ["carrick-sync model::locks::many::rw_mutex_readers_granted_beside_fast_leave"
+        says "the word at the end"];
+    /// Slow-path `ready` and `take` use `Relaxed` instead of `Acquire`/`AcqRel` on `RwWord`.
+    ReadyReadsRelaxed => ["carrick-sync model::locks::many::rw_mutex_try_write_beside_reader"
+        says "Causality violation"];
+    /// Fast-path read release uses `Relaxed` instead of `Release`.
+    ReadReleaseRelaxed => ["carrick-sync model::locks::many::rw_mutex"
+        says "Causality violation"];
+    /// Non-sole upgrade gives up its read without settling waiters.
+    UpgradeGivesUpBlind => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_reader_and_writer"
+        says "a thread sleeps for ever"];
+    /// Slow-path `leave_hold` clears `PARKED` while waiters remain in the queue.
+    ParkedClearedWithWaiters => ["carrick-sync model::locks::many::rw_mutex"
+        says "a thread sleeps for ever"];
+    /// Slow-path `leave_hold` never clears `PARKED` when the queue becomes empty.
+    ParkedNeverCleared => ["carrick-sync model::locks::many::rw_mutex"
+        says "the word at the end"];
+    /// Gate hold looks and takes without setting `PARKED` first.
+    HoldLooksWithoutParked => ["carrick-sync model::locks::many::rw_mutex_try_write_beside_reader"
+        says "Causality violation"];
+    /// Upgrade checks sole-reader status without `PARKED` set.
+    UpgradeLooksWithoutParked => ["carrick-sync model::locks::many::rw_mutex_upgrade_beside_reader"
+        says "Causality violation"];
+    /// `PARKED` is cleared before the last queued waiter is granted.
+    ParkedClearedBeforeLastGrant => ["carrick-sync model::locks::many::rw_mutex_late_beside_fast_writer"
+        says "Causality violation"];
+    /// A `Goes::Late` waiter queues without keeping `PARKED` set.
+    LateForgetsParked => ["carrick-sync model::locks::many::rw_mutex_late_beside_fast_writer"
+        says "fast writer overtook late reader"];
+    /// Writer's slow release clears `WRITER` without calling `settle`.
+    WriterSlowReleaseForgetsSettle => ["carrick-sync model::locks::many::rw_mutex_write_release_vs_parked"
+        says "a thread sleeps for ever"];
     /// Whoever waits for a sleeping lock can't be killed there.
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
