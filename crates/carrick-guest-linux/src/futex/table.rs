@@ -115,10 +115,11 @@ impl<K> Bucket<K> {
     }
 }
 impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
+    type Shared = ();
     type Want = Waiter<K>;
     type Got = ();
     const NAME: &'static str = "a futex";
-    fn ready(&self, it: &Waiter<K>) -> bool {
+    fn ready(&self, _: &(), it: &Waiter<K>) -> bool {
         match it {
             Waiter::Turn => !self.turn_held && self.wake.is_none(),
             Waiter::Sleeps(it) => self.wake.as_ref().is_some_and(|wake| {
@@ -129,7 +130,7 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
             }),
         }
     }
-    fn take(&mut self, it: &Waiter<K>) {
+    fn take(&mut self, _: &(), it: &Waiter<K>) {
         match it {
             Waiter::Turn => {
                 self.turn_held = true;

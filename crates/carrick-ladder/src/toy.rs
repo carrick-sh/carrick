@@ -289,15 +289,16 @@ struct Handed {
     meetings: u64,
 }
 impl State for Token {
+    type Shared = ();
     /// The number of the thread that wants it.
     type Want = u64;
     type Got = Handed;
     const NAME: &'static str = "the toy's token";
-    fn ready(&self, who: &u64) -> bool {
+    fn ready(&self, _: &(), who: &u64) -> bool {
         self.last != *who
     }
     /// Whoever gets it has handed it on at once.
-    fn take(&mut self, who: &u64) -> Handed {
+    fn take(&mut self, _: &(), who: &u64) -> Handed {
         self.last = *who;
         self.passes += 1;
         Handed {
@@ -309,13 +310,14 @@ impl State for Token {
 /// What a load waits for that is stuck.
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "a toy program's code";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         false
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 impl<S: Sys> Personality<S> for Toy<S>
 where
@@ -572,7 +574,7 @@ impl<S: Sys> ToyThread<S> {
             refuses,
             ..
         } = self.toy;
-        if token.with(&mut cx.at, |token, _| token.ready(&self.number)) {
+        if token.with(&mut cx.at, |token, _| token.ready(&(), &self.number)) {
             coming.fetch_add(1, Relaxed);
             // It keeps its CPU, or whoever has the lock would wait for a thread that doesn't run.
             for _ in (0..LOOKS).take_while(|_| !refuses.load(Relaxed)) {
@@ -587,7 +589,7 @@ impl<S: Sys> ToyThread<S> {
         }
         let look = |token: &mut Token, at: &mut At<'_, ObjectL>| {
             let others = coming.fetch_sub(1, Relaxed) > 1;
-            if others && !token.ready(&self.number) {
+            if others && !token.ready(&(), &self.number) {
                 refuses.store(true, Relaxed);
                 while !ThisCpu::<S>::others_want_the_lock(at) {
                     spin_loop()

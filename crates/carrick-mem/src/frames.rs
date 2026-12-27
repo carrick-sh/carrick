@@ -661,6 +661,7 @@ enum Answer<S: Sys> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CameAlong(u64);
 impl<S: Sys> State for FreeFrames<S> {
+    type Shared = ();
     type Want = Wish;
     type Got = Answer<S>;
     const NAME: &'static str = "memory that is on its way back";
@@ -668,7 +669,7 @@ impl<S: Sys> State for FreeFrames<S> {
     /// For the first in line. A frame is there, or none was on its way: [`Line`].
     ///
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
-    fn ready(&self, wish: &Wish) -> bool {
+    fn ready(&self, _: &(), wish: &Wish) -> bool {
         let Lengths([least, _]) = wish.lengths;
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
@@ -686,7 +687,7 @@ impl<S: Sys> State for FreeFrames<S> {
             || looks_again
             || waits_for == 0 && self.line.waits_pockets == 0 && self.line.ends == 0 && nobody_looks
     }
-    fn take(&mut self, wish: &Wish) -> Answer<S> {
+    fn take(&mut self, _: &(), wish: &Wish) -> Answer<S> {
         let found = self.longest(wish.lengths, wish.owners);
         self.line
             .next(S::memory().frames.gives.load(Relaxed), self.pockets);

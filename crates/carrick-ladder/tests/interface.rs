@@ -52,16 +52,17 @@ enum Got {
     ToSend { slot: OwnedSlot, len: usize },
 }
 impl State for Outgoing {
+    type Shared = ();
     type Want = Want;
     type Got = Got;
     const NAME: &'static str = "a console's output";
-    fn ready(&self, want: &Want) -> bool {
+    fn ready(&self, _: &(), want: &Want) -> bool {
         match want {
             Want::Room => !self.writing && self.queued < SIZE,
             Want::ToSend => !self.writing && self.queued > 0 && self.slot.is_some(),
         }
     }
-    fn take(&mut self, want: &Want) -> Got {
+    fn take(&mut self, _: &(), want: &Want) -> Got {
         match want {
             Want::Room => {
                 self.writing = true;

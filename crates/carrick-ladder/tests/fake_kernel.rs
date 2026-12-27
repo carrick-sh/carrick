@@ -221,13 +221,14 @@ impl ProcessRole<Machine> for Role {
 
 struct Never;
 impl State for Never {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "something that never comes";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         false
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
     let never = Gate::<Never, ObjectL, Machine>::new(Never);
@@ -244,13 +245,14 @@ fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
 /// Whose turn it is to pass it on.
 struct Token(u8);
 impl State for Token {
+    type Shared = ();
     type Want = u8;
     type Got = ();
     const NAME: &'static str = "the token";
-    fn ready(&self, who: &u8) -> bool {
+    fn ready(&self, _: &(), who: &u8) -> bool {
         self.0 == *who
     }
-    fn take(&mut self, who: &u8) {
+    fn take(&mut self, _: &(), who: &u8) {
         self.0 = 1 - who
     }
 }
@@ -800,13 +802,14 @@ const RETRY_36: u8 = 9;
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
 impl State for AdmitGo {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "admit after Open";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         self.0
     }
-    fn take(&mut self, (): &()) {
+    fn take(&mut self, _: &(), (): &()) {
         self.0 = false
     }
 }

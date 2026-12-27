@@ -46,7 +46,9 @@ scenarios! {
     a_child_ends_beside_a_fork = child_ends_beside_fork::<ONE>, Some(2), Some(2);
     two_shared_touches_same_page = shared_touches_same_page::<ONE>, Some(2), Some(2);
     two_shared_touches_different_pages = shared_touches_different_pages::<ONE>, Some(2), Some(2);
-    a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<ONE>, Some(2), Some(2);
+    // With RwWord, Some(2) explores >530k orders (~300s); Some(1) runs in ~11-14s and still
+    // catches ASharedTouchClaimsAfterEntry (Some(0) does not).
+    a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<ONE>, Some(1), Some(1);
     a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<ONE>, Some(2), Some(2);
     a_shared_touch_beside_munmap = shared_touch_beside_munmap::<ONE>, Some(2), Some(2);
     a_shared_touch_beside_fork = shared_touch_beside_fork::<ONE>, Some(2), Some(2);

@@ -25,11 +25,17 @@ carrick_wire::mistakes! {
     /// A long write has breathed and stands in line again, and there it hears no signal.
     WhoGoesOnIsDeaf => ["carrick-ladder a_signal_after_a_breath" says "how the parent ended"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
-    PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    PipeForgetsItsFlags => [
+        "carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// `pipe` marks both ends close-on-exec.
-    PipeMarksItsEnds => ["carrick-ladder pipe_makes_plain_ends" says "how a program with a plain pipe ended"];
+    PipeMarksItsEnds => [
+        "carrick-ladder pipe_makes_plain_ends" says "how a program with a plain pipe ended",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// `O_NONBLOCK` goes to the reading end only.
-    AWriterForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    AWriterForgetsItsFlags => [
+        "carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// A program asks for a pipe of packets, gets an ordinary one, and nobody counts it.
     PacketsAreBytes => ["carrick-ladder what_a_pipe_cant_do_is_counted" says "a pipe of packets"];
     /// A writer sleeps on in the middle of its bytes although its end has `O_NONBLOCK` by now.
@@ -41,10 +47,13 @@ carrick_wire::mistakes! {
     /// A pipe grows, and a writer that waits for room sleeps on.
     ANewSizeTellsNobody => ["carrick-ladder a_pipe_grows_and_its_writer_goes_on" says "a wait takes them in the order"];
     /// A pipe gets smaller than what is in it, and the last pages are gone.
-    ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
+    ASmallPipeLosesPages => [
+        "carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
-        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0"];
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
@@ -57,5 +66,13 @@ carrick_wire::mistakes! {
     /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
     APollStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3"];
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
-    OnlyTheFirstPageIsReady => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read"];
+    OnlyTheFirstPageIsReady => [
+        "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+    /// After a `write` to a pipe fails with EFAULT, `poll` never reports the pipe readable again, even after bytes are written.
+    PollBlindAfterFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    /// A blocking `read` of an empty pipe answers EAGAIN instead of waiting.
+    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    /// `poll` hides readable bytes once the last writer has closed (reports only POLLHUP).
+    PollHidesBytesAfterHangUp => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
 }

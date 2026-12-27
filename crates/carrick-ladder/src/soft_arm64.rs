@@ -63,7 +63,7 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("shared")],
+        files: &[ladder("random_calls"), ladder("shared")],
         long: &[],
         libraries: &[],
     },

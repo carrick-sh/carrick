@@ -571,6 +571,7 @@ mod tests {
         const TESTS: &[Witness] = &[Witness {
             test: "carrick-ladder named",
             says: "",
+            only_on: None,
         }];
         const ALL: [Planted; 1] = [Planted {
             name: "a::Mistake",
