@@ -49,7 +49,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
-            cpus: Cpus::Two("somebody on another one sends a signal"),
+            cpus: Cpus::Two("its parent waits on the other one"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
@@ -61,23 +61,10 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
-            cpus: Cpus::Two("somebody on another one sends a signal"),
-            unheard: Some(NotYetHeard {
-                until: Slice(4),
-                why: "whoever listens to its calls takes its CPU away in each of them",
-            }),
-            ..Facts::of(Case {
-                name: "rseq-gone",
-                args: &["gone"],
-                ..Case::plain("rseq")
-            })
-        },
-        Facts {
             due: Due::Later {
                 slice: Slice(4),
                 until: Until::AProgramNeedsIt,
-                why: "carrick writes the numbers only when the thread has gone to another CPU",
+                why: "carrick writes the numbers only after a move, and a broken sequence ends the program at once",
             },
             cpus: Cpus::Two("somebody writes the number of another one"),
             unheard: Some(NotYetHeard {
@@ -85,8 +72,8 @@ pub const PROGRAM: Program = Program::manual(
                 why: "whoever listens to its calls takes its CPU away in each of them",
             }),
             ..Facts::of(Case {
-                name: "rseq-again",
-                args: &["again"],
+                name: "rseq-otherwise",
+                args: &["otherwise"],
                 ..Case::plain("rseq")
             })
         },

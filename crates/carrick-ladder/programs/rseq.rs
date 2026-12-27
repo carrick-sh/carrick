@@ -13,8 +13,9 @@
 //! - `rseq sequence` asks when a sequence is left. It's an endless loop, so nothing else ends it.
 //! - `rseq signal` asks what a handler makes of a sequence.
 //! - `rseq vfork` and `rseq vm` ask what a child has of it that shares its parent's memory.
-//! - `rseq wrong` asks how a program ends that has broken its record or its sequence, and whether a handler can hear of that.
-//! - `rseq again` asks whether the kernel writes its numbers again on the same CPU.
+//! - `rseq wrong` asks how a program ends that has broken its record or its sequence.
+//! - `rseq otherwise` asks what carrick does in another way on purpose, and what nobody can ask who listens to the calls: whether the
+//!   kernel writes its numbers again on the same CPU, and what a program's handlers hear of a broken sequence.
 //!
 //! All but `signal` need two CPUs.
 //!
@@ -32,6 +33,7 @@ const RSEQ: u64 = number(334, 293);
 const GETCPU: u64 = number(309, 168);
 const SETAFFINITY: u64 = number(203, 122);
 const GETAFFINITY: u64 = number(204, 123);
+const EINVAL: i64 = -22;
 /// The only flag that the call has.
 const UNREGISTER: u64 = 1;
 /// "This structure size needs to be at least 32 bytes."
@@ -165,7 +167,6 @@ fn two_mistakes() {
         (b"  nowhere, and 8 bytes further ", nowhere + 8, LEN, 0),
         (b"  it goes from nowhere ", nowhere, LEN, UNREGISTER),
         (b"  it goes with a flag ", at, LEN, UNREGISTER | FLAG),
-        (b"  DBG flag 2 ", at, LEN, 2),
     ] {
         say(words, rseq(at, len, flags, SIGNATURE))
     }
@@ -186,7 +187,6 @@ fn two_mistakes() {
     for (words, at, len, flags, signature) in [
         (&b"  the same, and a flag "[..], at, LEN, FLAG, SIGNATURE),
         (b"  another place, and a flag ", other, LEN, FLAG, SIGNATURE),
-        (b"  DBG same flag 2 ", at, LEN, 2, SIGNATURE),
         (b"  another place and signature ", other, LEN, 0, !SIGNATURE),
         (b"  another size and signature ", at, 2 * LEN, 0, !SIGNATURE),
         (b"  nowhere ", nowhere, LEN, 0, SIGNATURE),
@@ -221,38 +221,36 @@ fn two_mistakes() {
 fn is_so_at_last(ask: impl Fn() -> bool) -> i64 {
     (0..100).any(|_| ask()).into()
 }
+/// What was in `rseq_cs` before, wherever it leads.
+fn forgets() {
+    title(b"rseq_cs is 0 once a place is registered");
+    let sequence = Sequence::new();
+    for (words, was) in [
+        (&b"  if a sequence was there "[..], at(&sequence)),
+        (b"  if it led nowhere ", NOWHERE),
+    ] {
+        AREA.sequence.store(was, Ordering::SeqCst);
+        must(AREA.registers());
+        let is_zero = AREA.sequence.load(Ordering::SeqCst) == 0;
+        say(words, is_zero.into());
+        must(AREA.unregisters());
+    }
+}
 /// What the kernel leaves alone if the thread keeps its CPU. **Whoever listens to a program's calls makes it wait in each of them,** so
 /// nobody may listen while this asks about one.
 fn stays() {
     let sequence = Sequence::new();
     let its = at(&sequence);
-    title(b"rseq_cs stays as it is");
-    let is_there = || AREA.sequence.load(Ordering::SeqCst) == its;
-    let registers = || {
-        AREA.sequence.store(its, Ordering::SeqCst);
-        must(AREA.registers());
-        let is_so = is_there();
-        must(AREA.unregisters());
-        is_so
-    };
-    say(b"  if it's there already ", is_so_at_last(registers));
-    let child = fork();
-    if child == 0 {
-        AREA.sequence.store(NOWHERE, Ordering::SeqCst);
-        must(AREA.registers());
-        exit((AREA.sequence.load(Ordering::SeqCst) == 0).into())
-    }
-    say(
-        b"  and if it leads nowhere, the program ends with ",
-        end_of(child).into(),
-    );
     must(AREA.registers());
     let calls = || {
         AREA.sequence.store(its, Ordering::SeqCst);
         must(call(GETPID, []));
-        is_there()
+        AREA.sequence.load(Ordering::SeqCst) == its
     };
-    say(b"  in a call that keeps the CPU ", is_so_at_last(calls));
+    say(
+        b"rseq_cs stays as it is in a call that keeps the CPU ",
+        is_so_at_last(calls),
+    );
     must(AREA.unregisters());
 }
 /// The same for a fault, which nobody hears.
@@ -297,9 +295,31 @@ fn registered() {
 
     title(b"every length up to 160, at a multiple of 64");
     lengths(ROOM.0[0].at());
-    title(b"every length up to 160, at a multiple of 32 that is none of 64");
-    lengths(ROOM.0[1].at());
+    title(b"at a multiple of 32 that is none of 64");
+    let takes = |len| {
+        let area = &ROOM.0[1];
+        let answer = rseq(area.at(), len, 0, SIGNATURE);
+        if answer == 0 {
+            must(rseq(area.at(), len, UNREGISTER, SIGNATURE));
+        }
+        answer
+    };
+    say(b"  with 32 bytes ", takes(LEN));
+    let refused = (LEN + 1..=160).filter(|len| takes(*len) == EINVAL).count();
+    let all = 160 - LEN as u32;
+    as_seven(
+        b"  1 if every length up to 160 beyond that is EINVAL, as in 7.0 ",
+        refused as u32,
+        all,
+        0,
+    );
     two_mistakes();
+    title(b"the upper halves of the size, the flags and the signature");
+    const UPPER: u64 = 1 << 40;
+    let args = [at, UPPER | LEN, UPPER, UPPER | u64::from(SIGNATURE)];
+    say(b"  don't count ", call(RSEQ, args));
+    must(AREA.unregisters());
+    forgets();
     touches();
     AREA.clear();
 
@@ -426,6 +446,20 @@ core::arch::global_asm!(
     "goes_on_here:",
     "mov eax, 1",
     "ret",
+    ".globl sends_itself",
+    "sends_itself:",
+    "mov [rdi], rsi",
+    "mov rdi, rdx",
+    "mov rsi, rcx",
+    "mov eax, 62",
+    ".globl sends_itself_from",
+    "sends_itself_from:",
+    "syscall",
+    "nop",
+    ".globl sends_itself_to",
+    "sends_itself_to:",
+    "xor eax, eax",
+    "ret",
     // This CPU's instructions may begin anywhere.
     ".p2align 2",
     "nop",
@@ -457,6 +491,20 @@ core::arch::global_asm!(
     "goes_on_here:",
     "mov x0, #1",
     "ret",
+    ".globl sends_itself",
+    "sends_itself:",
+    "str x1, [x0]",
+    "mov x0, x2",
+    "mov x1, x3",
+    "mov x8, #129",
+    ".globl sends_itself_from",
+    "sends_itself_from:",
+    "svc #0",
+    "nop",
+    ".globl sends_itself_to",
+    "sends_itself_to:",
+    "mov x0, #0",
+    "ret",
     // And this one's may not.
     ".byte 0",
     ".long 0x5ca1ab1e",
@@ -475,6 +523,10 @@ unsafe extern "C" {
     ) -> u64;
     fn goes_round_from();
     fn goes_round_to();
+    /// A sequence of one kill(2), so that the signal comes in the middle of it and nobody else has to be quick. Otherwise it's the same.
+    fn sends_itself(place: *const AtomicU64, which: u64, who: u64, signal: u64) -> u64;
+    fn sends_itself_from();
+    fn sends_itself_to();
     fn goes_on_here();
     fn goes_on_at_an_odd_place();
 }
@@ -490,12 +542,15 @@ struct Sequence {
 }
 impl Sequence {
     fn new() -> Sequence {
-        let from = goes_round_from as *const () as u64;
+        Sequence::of(goes_round_from, goes_round_to)
+    }
+    fn of(from: unsafe extern "C" fn(), to: unsafe extern "C" fn()) -> Sequence {
+        let from = from as *const () as u64;
         Sequence {
             version: 0,
             flags: 0,
             from,
-            len: goes_round_to as *const () as u64 - from,
+            len: to as *const () as u64 - from,
             goes_on: goes_on_here as *const () as u64,
         }
     }
@@ -677,6 +732,7 @@ struct Left {
     heard: [[AtomicI64; 5]; 8],
 }
 const READ_WRITE: u64 = 3;
+const GETRUSAGE: u64 = number(98, 165);
 /// Memory that a child has together with its parent.
 #[track_caller]
 fn shared(len: usize) -> u64 {
@@ -715,7 +771,7 @@ enum Segv {
 enum By {
     /// Another thread computes on the same CPU.
     ALostCpu,
-    /// Its parent is on another CPU, and sends it a signal that has a handler.
+    /// It sends itself a signal that has a handler.
     ASignal,
 }
 static LEFT: AtomicU64 = AtomicU64::new(0);
@@ -794,7 +850,10 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
         block_only(only(SIGSEGV))
     }
 
-    let mut sequence = Sequence::new();
+    let mut sequence = match by {
+        By::ALostCpu => Sequence::new(),
+        By::ASignal => Sequence::of(sends_itself_from, sends_itself_to),
+    };
     let mut which = at(&sequence);
     match wrong {
         Wrong::NoSignature => sequence.goes_on = goes_round_to as *const () as u64,
@@ -820,32 +879,33 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
         Wrong::RecordReadOnly => must(call(MPROTECT, [first.at(), page, 1])),
         _ => 0,
     };
-    if by == By::ASignal {
-        // From here on, it mustn't lose its CPU. Its parent looks whether it has.
-        let mut usage = [0u64; 18];
-        const GETRUSAGE: u64 = number(98, 165);
-        must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
-        left.switches.store(switches(&usage), Ordering::SeqCst);
-    }
-    let [number, place, limit] = [&left.rounds, &second.sequence, &LIMIT].map(|at| &raw const *at);
-    // SAFETY: all of these places are there, and the sequence uses only registers that a call may use.
-    let how = unsafe { goes_round(number, place, which, limit) };
+    let place = &raw const second.sequence;
+    // SAFETY: all of these places are there, and the sequences use only registers that a call may use.
+    let how = unsafe {
+        match by {
+            By::ALostCpu => goes_round(&raw const left.rounds, place, which, &raw const LIMIT),
+            By::ASignal => {
+                let who = must(call(GETPID, []));
+                // From here on it mustn't lose its CPU. Its parent looks whether it has.
+                let mut usage = [0u64; 18];
+                must(call(GETRUSAGE, [0, usage.as_mut_ptr() as u64]));
+                left.switches.store(switches(&usage), Ordering::SeqCst);
+                sends_itself(place, which, who, SIGUSR1 as u64)
+            }
+        }
+    };
     left.far.store(2, Ordering::SeqCst);
     exit(how)
 }
-/// A child breaks something. How does it end, and what do its handlers hear before that?
+/// A child breaks something. How does it end? `left` says what its handlers have heard before that.
 #[track_caller]
-fn a_victim(words: &[u8], wrong: Wrong, segv: Segv, by: By, cpus: [u32; 2]) {
-    let page = shared(PAGE);
-    // SAFETY: the page is there, and all of it is atomic.
-    let left = unsafe { &*(page as *const Left) };
+fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u32 {
     let end = time_by(MONOTONIC) + 60_000_000_000;
-    let status = loop {
+    // Its parent waits on another CPU than its own, or its end would be one more time that it's off.
+    loop {
+        goes_to(0, cpus[0]);
         left.count.store(0, Ordering::SeqCst);
         left.far.store(0, Ordering::SeqCst);
-        left.rounds.store(0, Ordering::SeqCst);
-        left.switches.store(u64::MAX, Ordering::SeqCst);
-        goes_to(0, cpus[0]);
         let child = fork();
         if child == 0 {
             is_a_victim(wrong, segv, by, left)
@@ -853,22 +913,9 @@ fn a_victim(words: &[u8], wrong: Wrong, segv: Segv, by: By, cpus: [u32; 2]) {
         goes_to(0, cpus[1]);
         let (mut status, mut usage) = (0u32, [0u64; 18]);
         let places = [&raw mut status as u64, usage.as_mut_ptr() as u64];
-        let wait = |how| must(call(WAIT4, [child, places[0], how, places[1]]));
-        // It may have ended before anybody could send it anything.
-        let mut has_ended = false;
-        while by == By::ASignal && !has_ended && left.rounds.load(Ordering::SeqCst) <= 1000 {
-            has_ended = wait(1) == child
-        }
-        if !has_ended {
-            if by == By::ASignal {
-                must(call(TKILL, [child, SIGUSR1]));
-            }
-            wait(0);
-        }
+        must(call(WAIT4, [child, places[0], 0, places[1]]));
         // Somebody else on this machine may have wanted its CPU. Then nobody knows whether that or the signal has ended it.
-        let is_sure =
-            by == By::ALostCpu || switches(&usage) == left.switches.load(Ordering::SeqCst);
-        if is_sure {
+        if by == By::ALostCpu || switches(&usage) == left.switches.load(Ordering::SeqCst) {
             break status;
         }
         if time_by(MONOTONIC) > end {
@@ -877,46 +924,105 @@ fn a_victim(words: &[u8], wrong: Wrong, segv: Segv, by: By, cpus: [u32; 2]) {
                 -1,
             )
         }
-    };
-    say(words, status.into());
-    let count = left.count.load(Ordering::SeqCst) as usize;
-    for [signal, code, is_zero, waits, is_kept] in &left.heard[..count.min(8)] {
-        say(
-            b"      a handler hears signal ",
-            signal.load(Ordering::SeqCst),
-        );
-        say(b"        with the code ", code.load(Ordering::SeqCst));
-        say(b"        and rseq_cs is 0 ", is_zero.load(Ordering::SeqCst));
-        say(
-            b"        another SIGSEGV waits ",
-            waits.load(Ordering::SeqCst),
-        );
-        say(
-            b"        and would have the handler ",
-            is_kept.load(Ordering::SeqCst),
-        );
     }
-    if count != 0 {
-        say(
-            b"      0 no handler has come back, 1 one has, 2 the sequence is over ",
-            left.far.load(Ordering::SeqCst) as i64,
-        );
-    }
-    must(call(MUNMAP, [page, PAGE as u64]));
 }
-fn wrong_ones(cpus: [u32; 2], by: By, all: &[(&[u8], Wrong)]) {
-    for &(words, wrong) in all {
+/// Room for what a child leaves behind.
+fn left_there() -> &'static Left {
+    // SAFETY: the page is there for good, and all of it is atomic.
+    unsafe { &*(shared(PAGE) as *const Left) }
+}
+/// It loses its CPU, and the kernel looks at the record. How it ends is the same with a handler for SIGSEGV and without.
+fn wrong_ones(cpus: [u32; 2]) {
+    let left = left_there();
+    for &(words, wrong) in WRONG_ONES {
         title(words);
         for (words, segv) in [
             (&b"    SIGSEGV has no handler. The end "[..], Segv::Default),
             (b"    it has one ", Segv::Handled),
             (b"    it has one, and is blocked ", Segv::HeldBack),
         ] {
-            a_victim(words, wrong, segv, by, cpus)
+            say(
+                words,
+                a_victim(cpus, wrong, segv, By::ALostCpu, left).into(),
+            )
         }
     }
 }
-const WRONG_SEQUENCES: &[(&[u8], Wrong)] = &[
+/// A program that has a handler for SIGSEGV hears of its broken sequence. What it hears isn't the same in all versions, so of an older one
+/// this only says that it's what 6.12 does.
+fn last_words(cpus: [u32; 2], by: By) {
+    let left = left_there();
+    for &(words, wrong) in WRONG_ONES {
+        title(words);
+        let is_first = matches!(wrong, Wrong::SequenceNowhere | Wrong::SequenceInTheKernel);
+        let is_later = matches!(wrong, Wrong::RecordGone | Wrong::RecordReadOnly);
+        let may_hear =
+            by == By::ALostCpu && !is_first && !is_later && wrong != Wrong::GoesOnAtAnOddPlace;
+        let mut end = a_victim(cpus, wrong, Segv::Handled, by, left);
+        // Nobody promises it that. If it loses its CPU once more before its handler begins, it ends at once (6.12, x86-64, 1 of 40 on a
+        // busy machine).
+        for _ in 0..100 {
+            if !may_hear || left.count.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            end = a_victim(cpus, wrong, Segv::Handled, by, left)
+        }
+        let count = left.count.load(Ordering::SeqCst) as usize;
+        if by == By::ASignal && !is_first && !is_later && wrong != Wrong::GoesOnAtAnOddPlace {
+            // In 6.12 only the handler for SIGSEGV runs, and then the program ends.
+            let lives = end == 0 && count == 2;
+            as_seven(
+                b"    both handlers run and the program goes on ",
+                lives.into(),
+                1,
+                0,
+            );
+            continue;
+        }
+        say(b"    the end ", end.into());
+        if is_first || is_later {
+            as_seven(b"    no handler has run ", count as u32, 0, 1);
+            continue;
+        }
+        for [signal, code, _, waits, is_kept] in &left.heard[..count.min(8)] {
+            say(
+                b"    a handler hears signal ",
+                signal.load(Ordering::SeqCst),
+            );
+            say(b"      with the code ", code.load(Ordering::SeqCst));
+            say(
+                b"      another SIGSEGV waits ",
+                waits.load(Ordering::SeqCst),
+            );
+            say(
+                b"      and would have the handler ",
+                is_kept.load(Ordering::SeqCst),
+            );
+        }
+        if count != 0 {
+            let far = left.far.load(Ordering::SeqCst);
+            say(
+                b"    1 a handler has come back, 2 the sequence is over ",
+                far as i64,
+            );
+        }
+    }
+}
+/// It can't give up a record that it can't write to any more. Does it still have it then?
+fn gives_up_what_it_cant_write_to() {
+    let page = shared(PAGE);
+    let ours = |rights| must(call(MPROTECT, [page, PAGE as u64, rights]));
+    must(rseq(page, LEN, 0, SIGNATURE));
+    ours(1);
+    let answer = rseq(page, LEN, UNREGISTER, SIGNATURE);
+    ours(READ_WRITE);
+    say(b"a record goes that one may only read ", answer);
+    say(
+        b"  and it goes once more ",
+        rseq(page, LEN, UNREGISTER, SIGNATURE),
+    );
+}
+const WRONG_ONES: &[(&[u8], Wrong)] = &[
     (
         b"  the sequence goes on where no signature is",
         Wrong::NoSignature,
@@ -933,8 +1039,6 @@ const WRONG_SEQUENCES: &[(&[u8], Wrong)] = &[
     ),
     (b"  the sequence is nowhere", Wrong::SequenceNowhere),
     (b"  it is in the kernel", Wrong::SequenceInTheKernel),
-];
-const WRONG_RECORDS: &[(&[u8], Wrong)] = &[
     (b"  the record has gone", Wrong::RecordGone),
     (b"  one may only read the record", Wrong::RecordReadOnly),
 ];
@@ -973,8 +1077,7 @@ fn in_one_memory(flags: u64) {
 }
 /// Somebody has overwritten the numbers. Are they right again once the thread has slept, or its child in the same memory has written its
 /// own there?
-fn again_on_the_same_cpu() {
-    let (cpus, _) = two_cpus();
+fn again_on_the_same_cpu(cpus: [u32; 2]) {
     goes_to(0, cpus[0]);
     must(AREA.registers());
     AREA.cpu.store(4321, Ordering::SeqCst);
@@ -1054,23 +1157,41 @@ fn main(start: Start) {
             no_core_dumps();
             let (cpus, _) = two_cpus();
             title(b"it loses its CPU, and the kernel looks at the record");
-            wrong_ones(cpus, By::ALostCpu, WRONG_SEQUENCES);
-            wrong_ones(cpus, By::ALostCpu, WRONG_RECORDS);
-            title(b"a signal with a handler comes, and the kernel looks at the record");
-            wrong_ones(cpus, By::ASignal, WRONG_SEQUENCES)
+            wrong_ones(cpus);
+            title(b"a signal with a handler comes, and SIGSEGV has none");
+            let left = left_there();
+            let end = a_victim(cpus, Wrong::NoSignature, Segv::Default, By::ASignal, left);
+            say(b"  the end ", end.into());
+            say(
+                b"  the handler has run so often ",
+                left.count.load(Ordering::SeqCst) as i64,
+            );
         }
-        b"gone" => {
-            no_core_dumps();
-            let (cpus, _) = two_cpus();
-            title(b"a signal with a handler comes, and the kernel looks at the record");
-            wrong_ones(cpus, By::ASignal, WRONG_RECORDS)
-        }
-        b"again" => {
+        b"otherwise" => {
             title(b"numbers that somebody has overwritten are right again on the same CPU");
-            again_on_the_same_cpu();
+            let (cpus, _) = two_cpus();
+            again_on_the_same_cpu(cpus);
             must(AREA.unregisters());
+            AREA.clear();
+            stays();
             no_core_dumps();
-            stays()
+            gives_up_what_it_cant_write_to();
+            // Since 7.0 it also asks for a little more time in the middle of something, and that flag switches this on at once.
+            const MORE_TIME: u64 = 2;
+            let answer = rseq(AREA.at(), LEN, MORE_TIME, SIGNATURE);
+            as_seven(
+                b"1 if there is a flag for more time, as 7.0 has it ",
+                (answer == 0).into(),
+                1,
+                0,
+            );
+            if answer == 0 {
+                must(AREA.unregisters());
+            }
+            title(b"it loses its CPU, and its handler hears of a broken sequence");
+            last_words(cpus, By::ALostCpu);
+            title(b"the same, but a signal comes that has a handler too");
+            last_words(cpus, By::ASignal)
         }
         _ => no_such_part(),
     }
