@@ -187,6 +187,40 @@ fn a_threads_number_goes_last() {
         stop(host)
     })
 }
+/// Two threads work for a second. One of them ends, and the other works for another one. So the process has worked for three.
+#[test]
+fn a_thread_that_has_gone_has_worked() {
+    let [of_the_process, of_the_thread] = CPU_TIMES;
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.sees(of_the_thread, [1, 0]);
+    all.sees(of_the_process, [2, 0]);
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.comes_to(SECOND);
+    all.sees(of_the_thread, [2, 0]);
+    all.sees(of_the_process, [3, 0]);
+    all.ends();
+    alone("threads::a_thread_that_has_gone_has_worked", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 2, "both work");
+        for place in [FIRST, SECOND] {
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(place);
+            slow.serve(&mut host, |_, _| ())
+        }
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
+        stop(host)
+    })
+}
 /// sigaltstack(2): a new thread has none, and its maker keeps its own.
 #[test]
 fn a_new_thread_has_no_other_stack() {
