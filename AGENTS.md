@@ -48,9 +48,9 @@ commit messages and the dated documents in `docs/design` still say it that way.
   here, find out why, and delete that record only if you mean the change.
   GitHub's machines run Linux 7.0, so a second record for an older release (such
   as `pipe_efault-linux-6.12.json`) must be renewed on a machine running that
-  release: delete the stale older record, run `scripts/ask-linux.sh --here NAME`
-  saving its output to a log, and pipe that log into
-  `cargo run --locked -p carrick-ladder --bin take_records`.
+  release: delete the stale older record, run
+  `scripts/ask-linux.sh --here NAME > log 2>&1`, and then
+  `cargo run --locked -p carrick-ladder --bin take_records < log`.
 - **No speed-up without a measurement that asks for it.**
 - **Trace the running program to find where time goes** (owner, 2026-12-26), and
   put the script and its output into the issue or pull request. A total time says
