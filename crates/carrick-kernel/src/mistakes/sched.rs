@@ -221,7 +221,7 @@ carrick_wire::mistakes! {
         says "each turn gets a fair share"];
     /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
     EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
-        says "pipe rounds write at most two alarms"];
+        says "pipe rounds write one alarm"];
     /// A CPU puts off a wake, and its thread stands with all others. Whoever comes for another one takes this one.
     TheOwedOneWaitsWithAllOthers => ["carrick-kernel model::turns::one_wakes_two_beside_two_sleepers"
         says "a CPU sleeps, and a thread waits that nobody comes for or owes"];
@@ -252,4 +252,26 @@ carrick_wire::mistakes! {
     /// A program becomes another one and gives back the memory that it had from its parent. Its CPU puts off the parent's wake.
     ALoansEndIsOwedToo => ["carrick-ladder debts::a_lender_goes_on_at_once"
         says "wakes for the lender"];
+    /// A CPU owes a wake and sets no limit, and its program computes.
+    ADebtHasNoLimit => ["carrick-ladder debts::the_brake_rings"
+        says "alarms for a CPU that owes a wake"];
+    /// A long call pauses, and its CPU still owes a wake.
+    ALongCallKeepsItsDebt => ["carrick-ladder debts::a_long_call_pays_at_its_first_pause"
+        says "wakes before a long call is over"];
+    /// A thread sleeps, whenever that is, and it counts as soon.
+    EachSleepIsSoon => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
+        says "wakes for one that sleeps late"];
+    /// A thread has slept soon after one wake, and that's enough.
+    OnceIsEnough => ["carrick-ladder debts::the_first_two_wakes_cross"
+        says "wakes in the first two rounds"];
+    /// A thread has shown nothing, and its CPU puts off its wake.
+    EverybodyMayOwe => ["carrick-ladder debts::the_first_two_wakes_cross"
+        says "wakes in the first two rounds"];
+    /// A CPU has put off a wake for nothing, and does it again at the next one.
+    AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
+        says "wakes after a wrong guess"];
+    /// A CPU has nothing to do, and turns off the alarm that nobody waits for any more. The next thread sets it again.
+    AnIdleCpuTakesItsAlarmBack => [
+        "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",
+        "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
 }

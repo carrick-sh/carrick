@@ -348,14 +348,17 @@ impl<const CPUS: usize> Machine<CPUS> {
                     }
                 }
             };
-            if ends && !owes {
+            if ends {
                 break false;
             }
-            // `may_go_on`: the last look before the program.
             // A debt goes into the program with an alarm. That may ring at any time.
-            let looks = self.hears(id) || alarm;
-            alarm |= mem::take(&mut owes);
-            if looks {
+            if mem::take(&mut owes) {
+                alarm = true;
+                yield_now();
+                continue;
+            }
+            // `may_go_on`: the last look before the program.
+            if self.hears(id) || alarm {
                 match self.looks(n, id) {
                     Look::Leaves => {
                         // Or two programs could take turns for ever, and no other CPU would come.
