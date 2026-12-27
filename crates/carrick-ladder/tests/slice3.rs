@@ -13,6 +13,7 @@ use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     early::{Image, RUN_ALREADY, SLICES, verdict},
+    facts::cases,
     named,
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
@@ -105,13 +106,13 @@ fn looks_at(
     )
 }
 /// Each of these in its image.
-fn all_of(cases: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {
+fn all_of(which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
         let mut wrong = Vec::new();
-        let ours = cases(arch);
+        let ours = which(arch);
         for early in SLICES.iter() {
             let is_ours = |case: &&Case| ours.iter().any(|one| one.name == case.name);
             let its: Vec<_> = early.run(arch).filter(is_ours).collect();
@@ -122,9 +123,11 @@ fn all_of(cases: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static)
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
             for case in its {
                 let linux = early_record_of(case, arch, &now).expect("its record");
+                let mut facts = cases();
+                let its = facts.find(|its| its.case.name == case.name);
                 // Whatever isn't written yet is missing on one CPU as on two.
                 let cpus = if RUN_ALREADY.contains(&case.name) {
-                    &[1, 2][..]
+                    its.expect("its facts").cpus.counts()
                 } else {
                     &[2]
                 };

@@ -156,10 +156,12 @@ carrick_wire::mistakes! {
     NoBitIsTooMany => [
         "carrick-linux-abi there_is_room_for_the_cpus_or_not" says "0x20000000",
         "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
-    /// A C library asks for `rseq` at each start, and each time that counts as a gap in carrick.
+    /// A C library asks for `rseq` at each start, and finds it before it has run with that on every backend.
     RseqIsOnAtFirst => [
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first",
         "carrick-ladder a_call_that_is_off_is_no_gap" says "`rseq` is off at first"];
+    /// A thread has a sequence and isn't in it, and is sent out of it all the same.
+    SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
     GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.

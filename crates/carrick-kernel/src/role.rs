@@ -1,10 +1,10 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
-use carrick_arch::{Access, UserFault, UserVa};
+use carrick_arch::{Access, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must};
+use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -26,6 +26,14 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble);
     /// These alerts were posted, and have been cleared. Look at your own state.
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts);
+    /// The thread has got a CPU since its program last ran, maybe another one, and is about to go back. Whatever this does may sleep: if
+    /// the thread gets a CPU again meanwhile, this is called once more.
+    ///
+    /// Never for a page fault or a call that has kept its CPU. The answer is whether it has done anything at all: only then may it have
+    /// slept, and the kernel looks at everything again.
+    fn comes_back(&self, _: &mut Cx<'_, S>, _: LeftAt) -> bool {
+        false
+    }
     fn ending(&self, cx: &mut Exiting<'_, S>);
     /// Alerts that may mean a fatal signal arrived while waiting for a page of an object (3.12 / slice 9).
     #[cfg(carrick_planted)]
@@ -130,6 +138,25 @@ pub struct Launch<S: Sys> {
 pub struct Roles<S: Sys> {
     pub process: Ref<dyn ProcessRole<S>>,
     pub thread: Ref<dyn ThreadRole<S>>,
+}
+
+/// Where a program was when it last stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftAt {
+    /// It asked for something, or it hasn't run yet.
+    ACall,
+    /// Anywhere. It can't know that it stopped.
+    AnyPlace,
+}
+impl LeftAt {
+    pub(crate) fn of(trap: &Trap) -> LeftAt {
+        match trap {
+            Trap::Syscall { .. } => LeftAt::ACall,
+            // The page may have to be fetched, and then the thread has lost its CPU in the middle of its own code.
+            Trap::PageFault { .. } if wrong!(AFaultIsLikeACall) => LeftAt::ACall,
+            Trap::PageFault { .. } | Trap::Fault(_) | Trap::Pending => LeftAt::AnyPlace,
+        }
+    }
 }
 
 /// A fault that the core couldn't resolve.

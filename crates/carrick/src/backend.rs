@@ -104,6 +104,9 @@ mod here {
         fn entry_moves(&self) -> u64 {
             match *self {}
         }
+        fn image_misses(&self) -> u64 {
+            match *self {}
+        }
         fn exits(&self) -> u64 {
             match *self {}
         }
