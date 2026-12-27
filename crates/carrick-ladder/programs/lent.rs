@@ -720,10 +720,7 @@ fn wakes() {
         say(b"  the child is woken ", numbers.sleep(&numbers.childs));
         say(b"  it wakes ", numbers.wake(&numbers.parents));
     }
-    for (words, flag) in [
-        (&b"FUTEX_PRIVATE_FLAG"[..], PRIVATELY),
-        (b"without it", 0),
-    ] {
+    for (words, flag) in [(&b"FUTEX_PRIVATE_FLAG"[..], PRIVATELY), (b"without it", 0)] {
         title(words);
         let numbers = Numbers {
             flag,
