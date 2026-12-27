@@ -23,6 +23,9 @@ carrick_wire::mistakes! {
     /// KVM can't bring any pages, and the kernel makes a trip for each stretch all the same.
     ANoIsALater => ["carrick-kvm a_kvm_that_never_brings_images_says_so"
         says "the kernel asks again and again"] only_on "x86_64";
+    /// KVM is busy, or a signal waits for the CPU's thread, and that ends the machine.
+    ALaterEndsTheMachine => ["carrick-kvm the_guest_goes_on_after_it_wanted_an_image"
+        says "can't bring an image's pages"] only_on "x86_64";
     /// An image is cut short, or the kernel names a wrong place, and nobody hears of it.
     AnyErrorIsALater => ["carrick-kvm a_request_that_goes_wrong_ends_the_machine"
         says "nobody hears of it"] only_on "x86_64";

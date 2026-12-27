@@ -335,7 +335,7 @@ impl Brought {
         };
         match why.raw_os_error() {
             // Something changed the machine's memory map meanwhile, or a signal waits for this thread.
-            Some(libc::EAGAIN | libc::EINTR) => Brought::NotNow,
+            Some(libc::EAGAIN | libc::EINTR) if !wrong!(ALaterEndsTheMachine) => Brought::NotNow,
             // There is no second table of pages that KVM could fill before the guest has a program.
             Some(libc::EOPNOTSUPP) if !wrong!(ANoIsALater) => Brought::Never,
             Some(libc::EOPNOTSUPP) => Brought::NotNow,
