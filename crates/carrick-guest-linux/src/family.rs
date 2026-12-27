@@ -1478,17 +1478,13 @@ impl<S: Sys> Member<S> {
             let Some((next, told)) = hold else {
                 break;
             };
-            let next = if told.is_some() && wrong!(AWalkCountsForTheNextToo) {
-                next.after().unwrap_or(next)
-            } else {
-                next
-            };
+            let is_the_last = told.is_some() && wrong!(AKillEndsWithALongOne);
             if let Some((member, rest)) = told {
                 let done = rest.finishes(at, &member.signals, signal::others_go_first::<S>);
                 sent = sent.and(done)
             }
             means = means.map(|(_, last, group)| (next, last, group));
-            if means.is_some_and(|(next, last, _)| next > last) {
+            if is_the_last || means.is_some_and(|(next, last, _)| next > last) {
                 break;
             }
             signal::others_go_first::<S>(at)

@@ -116,8 +116,8 @@ carrick_wire::mistakes! {
     OnlyFatalTakesCaughtSignal => [
         "carrick-kernel model::sleeps::many::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever",
         "carrick-kernel model::sleeps::one::two_wait_only_fatal_and_one_pauses" says "a thread sleeps for ever"];
-    /// `kill` hasn't finished one process of a group when its hold ends, and takes the next one for finished too.
-    AWalkCountsForTheNextToo => [
+    /// `kill` hasn't finished one process of a group when its hold ends. It finishes that one, and forgets everybody behind it.
+    AKillEndsWithALongOne => [
         "carrick-kernel model::exits::many::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by",
         "carrick-kernel model::exits::one::a_group_signal_beside_an_end" says "3 was in the group all the time, and the signal passed it by"];
     /// A portioned `SIG_IGN` clear keeps deleting `for_thread` signals in later holds after a handler was installed.
