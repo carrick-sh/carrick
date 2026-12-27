@@ -915,7 +915,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 *With the robust list:* `execve_shared`, alone and with its memory lent, on one CPU and on two. With one CPU it stumbles at each place where it can. On the fake CPU, in `robust.rs`: `another_ones_exec_reads_its_list_under_the_new_name`, and a kill between the new name and the new memory, `a_kill_between_the_new_name_and_the_new_memory`.
 
-*Still to come:* `execve` beside 100 threads, 100,000 times.
+*Beside a crowd:* `execve_crowd` becomes itself again and again, on real CPUs, and each time a hundred other threads are there. Some compute, some make threads that leave at once, some are just leaving, and one has hardly begun. In a pull request `nothing_is_left_of_a_crowd_beside_an_exec` finds as much in use after 200 times as after 100, on one CPU and on four. `a_hundred_thousand_execs_beside_a_crowd` is the whole one, for the night.
 
 *Planted, on `main`:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `ALoanWakesTheProcess`, `ADeadLenderKeepsTheChild`, `ALoanGoesBeforeTheMemory`, `ALoanGoesWithTheLastThread`, `AnyThreadGivesALoanBack`, `AThreadGoesWithItsLoan`, `TheLoneOneHasToGoToo`, `AllHearInOneHold`, `TheOldNumberStays`, `TheNewProgramHasItsThreadsNumber`, `TheNameComesInTwoHolds`, `AThreadKeepsItsOldNumber`, `SignalsMoveWithAName`, `AnExecSaysNoFarewell`, `ABadPlaceEndsTheProcess`. A kill beside somebody who waits to be alone has two: `TheLoneOneIsForgotten`, where nobody tells that one, and `AnExecCantBeKilled`, where nobody writes it down. With the robust list: `AFarewellUnderTheOldNumber` and `ExecveWalkEndsOnKill`. That nothing closes beside a sibling needs none: the type `Sole` holds it.
 
