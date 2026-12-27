@@ -3212,9 +3212,11 @@ impl<S: Sys> State for Children<S> {
     }
     /// Nothing has happened that a sleeper could mean.
     fn is_over(&self) -> bool {
-        self.news.is_nothing()
-            && !wrong!(WhoeverLeavesIsGone)
-            && !wrong!(OrphansComeBeforeTheirParentGoes)
+        // Whoever shows orphans too early shows them to whoever sleeps, too.
+        if wrong!(OrphansComeBeforeTheirParentGoes) {
+            return false;
+        }
+        self.news.is_nothing() && !wrong!(WhoeverLeavesIsGone)
     }
     fn take(&mut self, _: &(), wants: &Wants<Means>) -> Got {
         let whom = if wrong!(AnyChildWillDo) {
