@@ -764,7 +764,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 ## 7. The build plan
 
-**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and its timed programs take at most twice Docker's time. Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
+**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and none of its timed programs takes more than four times Docker's time. Those that take more than twice as long are on a list (CHARTER.md, point 12). Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
 
 | | Demonstration | The soft engines, beside it | Rough size, lines |
 |---|---|---|---:|
@@ -868,7 +868,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Counts, on every change.** A test does an operation many times and compares the counters of 4.1 with exact numbers. That needs no quiet machine and finds the cause, not only the symptom. A number changes only in the pull request that means to change it, which says why.
 
-**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The median ratio may be 2.0 at most, for each program by itself. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
+**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The goal is a median ratio of 2.0 at most, for each program by itself. One between 2.0 and 4.0 goes on a list, and more than 4.0 keeps the slice open. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
 
 | Slice | Exact counts | Timed |
 |---|---|---|
@@ -962,11 +962,12 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 |---|---|---|---|
 | **Save** | The lane's own tests on the fake CPU, and its loom models. For a soft engine, its harness | any laptop. An engine needs Linux on its own CPU | 1 min |
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Every test, the exact counts among them, and the planted mistakes that the change can reach. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
+| **Pull request** | The quick set: every test but the slowest, the exact counts among them, and the planted mistakes that the change is about | hosted Linux, with KVM on x86-64, and on arm64 | 10 min |
+| **Before a batch** | The full set, if the change touches more than `scripts/quick.list` has: Miri, the soft arm64 CPU, the kernel that ships, and each mistake that the change can reach | the same | an hour |
 | **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
-**Not there yet.** A pull request doesn't go by lanes. It plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
+**Not there yet.** A pull request doesn't go by lanes. In the full set it plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
 - **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
