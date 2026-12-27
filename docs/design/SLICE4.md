@@ -1337,9 +1337,10 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 
 It closes when
 
-- the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs, and takes at most twice Docker's time,
+- the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
 - all 36 programs and ours say what their records say, with an `UnknownCall` count of 0,
-- the exact counts of 4.16 hold, and `contended` and `trees` take at most twice Docker's time,
+- the exact counts of 4.16 hold,
+- the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
 - no row of 3.4 is open,

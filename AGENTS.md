@@ -76,11 +76,12 @@ commit messages and the dated documents in `docs/design` still say it that way.
 - **Before each push,** run `scripts/lint.sh` and the tests that your change is
   about. GitHub runs the rest.
 - **Checks come in tiers** (owner, 2026-12-27).
-  - Each push to a pull request gets the quick set, about ten minutes: the lints,
-    the tests, and the planted mistakes that the change is about.
+  - Each push to a draft gets the quick set, about ten minutes: the lints, the
+    tests, and the planted mistakes that the change is about.
   - A change of locks, memory, signals, CPU code or the checks gets the full set
-    too, before it joins a batch. So does all else that `scripts/quick.list`
-    doesn't name. Mark the pull request as ready, and run all jobs again.
+    and a Mac's run too, before it joins a batch. So does all else that
+    `scripts/quick.list` doesn't name, but for text. Mark the pull request as
+    ready, and run all jobs again. From then on each push gets the full set.
   - A `batch/` branch gets everything, with every planted mistake. `main` moves
     only from there, after a Mac's run and a review. The night runs stay.
     Text alone has a job of its own, `documents`.

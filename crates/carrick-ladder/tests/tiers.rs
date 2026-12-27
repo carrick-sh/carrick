@@ -15,6 +15,8 @@ const LIST: &str = "\
 
 docs/
 crates/a/src/quick.rs
+crates/a/tests/
+not crates/a/tests/check.rs
 ";
 
 fn root() -> PathBuf {
@@ -23,13 +25,15 @@ fn root() -> PathBuf {
 /// A folder with our script, with this list, and with the files that `LIST` names. Each test needs a name of its own for it.
 fn folder(name: &str, list: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    for inside in ["scripts", "docs", "crates/a/src"] {
+    for inside in ["scripts", "docs", "crates/a/src", "crates/a/tests"] {
         fs::create_dir_all(folder.join(inside)).expect("our own directory");
     }
     let script = "scripts/tier.sh";
     fs::copy(root().join(script), folder.join(script)).expect("the script");
     fs::write(folder.join("scripts/quick.list"), list).expect("our own directory");
-    fs::write(folder.join("crates/a/src/quick.rs"), "").expect("our own directory");
+    for file in ["crates/a/src/quick.rs", "crates/a/tests/check.rs"] {
+        fs::write(folder.join(file), "").expect("our own directory");
+    }
     folder
 }
 /// What the script says to a change of these files, or `None` if it refuses.
@@ -92,6 +96,17 @@ fn each_change_has_its_tier() {
         ("a new file.md\n", LATER, FULL, FULL),
         ("crates/a/src/quick.rs.new\n", LATER, FULL, FULL),
         ("crates/a/src/quicker.rs\n", LATER, FULL, FULL),
+        // Text is never sensitive, whether anybody knows it or not.
+        ("NEW.md\n", TEXT, TEXT, TEXT),
+        (
+            "NEW.md\ndocs/new.md\ncrates/a/src/quick.rs\n",
+            QUICK,
+            QUICK,
+            FULL,
+        ),
+        ("crates/a/tests/new.rs\n", QUICK, QUICK, FULL),
+        ("crates/a/tests/check.rs\n", LATER, FULL, FULL),
+        ("crates/a/tests/check/more.rs\n", LATER, FULL, FULL),
         // A commit that changes nothing.
         ("", LATER, FULL, FULL),
     ] {
@@ -122,7 +137,9 @@ fn what_nobody_understands_is_an_error() {
         ("tiers-a-file-as-folder", "docs/\ncrates/a/src/quick.rs/\n"),
         // Without its `/` it would mean only the folder itself, and no file in it.
         ("tiers-a-folder-as-file", "docs\n"),
+        ("tiers-not-gone", "docs/\nnot crates/a/tests/gone.rs\n"),
         ("tiers-empty", "# nothing\n"),
+        ("tiers-only-not", "not docs/\n"),
     ] {
         let bad = folder(name, list);
         assert_eq!(says(&bad, READY, file), None, "{list:?}");
@@ -134,7 +151,7 @@ fn what_nobody_understands_is_an_error() {
 fn ours() -> Vec<String> {
     let list = fs::read_to_string(root().join("scripts/quick.list")).expect("our list");
     let lines = list.lines().filter(|line| !line.is_empty());
-    let lines = lines.filter(|line| !line.starts_with('#'));
+    let lines = lines.filter(|line| !line.starts_with('#') && !line.starts_with("not "));
     lines.map(str::to_owned).collect()
 }
 /// Our own list and script, with what the owner has named: locks, memory, signals, CPUs and the checks (2026-12-27).
@@ -177,6 +194,15 @@ fn our_own_list_leaves_out_what_is_sensitive() {
         "crates/carrick-ladder/src/plant.rs",
         "crates/carrick-ladder/src/reach.rs",
         "crates/carrick-ladder/src/bin/mistakes.rs",
+        "crates/carrick-guest-linux/src/about.rs",
+        "crates/carrick-guest-linux/src/args.rs",
+        "crates/carrick-guest-linux/src/files.rs",
+        "crates/carrick-guest-linux/src/paths.rs",
+        "crates/carrick-guest-linux/src/prctl.rs",
+        "crates/carrick-ladder/tests/limits.rs",
+        "crates/carrick-ladder/tests/plant.rs",
+        "crates/carrick-ladder/tests/tiers.rs",
+        "crates/carrick-ladder/tests/workflows.rs",
         ".github/workflows/checks.yml",
         "scripts/quick.list",
         "scripts/tier.sh",
@@ -211,51 +237,155 @@ fn files_of(line: &str) -> Vec<PathBuf> {
     files.retain(|file| file.extension().is_some_and(|it| it == "rs"));
     files
 }
-/// The first line of code that has to do with other CPUs or with bare memory.
+/// What says that code has to do with other CPUs, with memory or with signals. Whoever holds one of our locks names `carrick_sync`, or
+/// calls something that takes one or waits.
+const SENSITIVE: [&str; 20] = [
+    "unsafe",
+    "asm!",
+    "global_asm!",
+    "carrick_sync",
+    "Mutex",
+    "RwMutex",
+    "RwLock",
+    "Condvar",
+    "SpinLock",
+    "RwWord",
+    "Locked",
+    "Gate",
+    // A program's memory.
+    "Space",
+    "Transfer",
+    "Racy",
+    // A wait that a signal ends, and what a signal finds.
+    "waits",
+    "wait_any",
+    "wait_until_fatal",
+    "breathe",
+    "signals",
+];
+/// The first line of code that has one of them.
 fn is_sensitive(code: &str) -> Option<&str> {
-    let words = |line: &str| {
-        let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '!');
-        words.any(|word| {
-            ["unsafe", "Mutex", "RwMutex", "asm!", "global_asm!"].contains(&word)
-                || word.starts_with("Atomic")
-        })
+    let has = |line: &str| {
+        // What stands between quotes is no code.
+        let code: Vec<_> = line.split('"').step_by(2).collect();
+        let code = code.join(" ");
+        let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '!');
+        // `Space::change`, and what the kernel lends of its lists.
+        code.contains(".change(")
+            || code.contains(".lend(")
+            || words.any(|word| SENSITIVE.contains(&word) || word.starts_with("Atomic"))
     };
     let mut lines = code.lines().map(str::trim);
-    lines.find(|line| !line.starts_with("//") && words(line))
+    lines.find(|line| !line.starts_with("//") && has(line))
+}
+/// Whether it reads our scripts or workflows, or runs what plants mistakes. Then it's a test of the checks.
+fn is_of_the_checks(code: &str) -> bool {
+    let lines = code.lines().map(str::trim);
+    let mut lines = lines.filter(|line| !line.starts_with("//"));
+    lines.any(|line| {
+        [
+            "scripts/",
+            "scripts\"",
+            ".github",
+            "carrick_ladder::plant",
+            "    plant::",
+        ]
+        .iter()
+        .any(|it| line.contains(it))
+    })
+}
+/// Which files this line of the list may not stand for, each with the reason.
+fn refused(line: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for file in files_of(line) {
+        let code = fs::read_to_string(&file).expect("text");
+        let name = file.strip_prefix(root()).expect("a file of ours");
+        let name = name.to_str().expect("UTF-8");
+        let is_a_test = name.contains("/tests/");
+        if is_a_test && is_of_the_checks(&code) {
+            wrong.push(format!("{name}: a test of the checks"))
+        }
+        // The ladder's programs and tests may do anything: they are what looks at the others.
+        if !is_a_test
+            && !name.starts_with("crates/carrick-ladder/")
+            && let Some(line) = is_sensitive(&code)
+        {
+            wrong.push(format!("{name}: {line}"))
+        }
+    }
+    wrong
 }
 /// A file is quick today, and somebody puts a lock into it. Then its line has to go.
 #[test]
-fn what_is_quick_has_no_lock() {
-    assert_eq!(is_sensitive("// a Mutex\n#![forbid(unsafe_code)]\n"), None);
+fn what_is_quick_has_nothing_sensitive() {
+    let harmless = "// a Mutex\n#![forbid(unsafe_code)]\nsays \"it waits\"\n";
+    assert_eq!(is_sensitive(harmless), None);
+    for word in SENSITIVE {
+        let code = format!("a({word}, 1)");
+        assert_eq!(
+            is_sensitive(&format!("fn a() {{}}\n  {code}")),
+            Some(&code[..])
+        )
+    }
     for code in [
-        "use x::{A, Mutex};",
-        "unsafe { it() }",
         "AtomicU32::new(0)",
-        "asm!(\"\")",
+        "cx.space.change(at, me)",
+        "free(&mut cx.at.lend())",
     ] {
         assert_eq!(is_sensitive(&format!("fn a() {{}}\n  {code}")), Some(code))
     }
-    let mut looked = 0;
-    // The ladder's programs and tests may do anything: they are what looks at the others.
-    for line in ours()
-        .iter()
-        .filter(|line| !line.starts_with("crates/carrick-ladder/"))
-    {
-        for file in files_of(line) {
-            if file.components().any(|it| it.as_os_str() == "tests") {
-                continue;
-            }
-            let code = fs::read_to_string(&file).expect("text");
-            let name = file.display();
-            assert_eq!(
-                is_sensitive(&code),
-                None,
-                "{name} is no longer quick: {line} has to go"
-            );
-            looked += 1
-        }
+    let is_quick = |line: &str| {
+        let file = line.split(':').next().expect("a name");
+        says(&root(), READY, &format!("{file}\n")).as_deref() == Some(QUICK)
+    };
+    let ours = ours();
+    assert!(ours.iter().any(|line| !files_of(line).is_empty()));
+    let mut wrong: Vec<_> = ours.iter().flat_map(|line| refused(line)).collect();
+    // A line with `not` has taken care of the others.
+    wrong.retain(|line| is_quick(line));
+    assert_eq!(wrong, [""; 0], "these are no longer quick");
+}
+/// The same rule finds each of these. If one were on the list, the test above would name it.
+#[test]
+fn a_wrong_line_is_noticed() {
+    for (line, why) in [
+        // Our own locks, by the crate that has them.
+        ("crates/carrick-guest-linux/src/about.rs", "carrick_sync"),
+        ("crates/carrick-guest-linux/src/files.rs", "waits"),
+        ("crates/carrick-guest-linux/src/paths.rs", "carrick_sync"),
+        ("crates/carrick-guest-linux/src/prctl.rs", "carrick_sync"),
+        ("crates/carrick-guest-linux/src/args.rs", "Space"),
+        // It asks the list of free frames.
+        ("crates/carrick-guest-linux/src/machine.rs", ".lend("),
+        (
+            "crates/carrick-guest-linux/src/descriptors.rs",
+            "carrick_sync",
+        ),
+        ("crates/carrick-kernel/src/sched.rs", "Space"),
+        (
+            "crates/carrick-ladder/tests/limits.rs",
+            "a test of the checks",
+        ),
+        (
+            "crates/carrick-ladder/tests/plant.rs",
+            "a test of the checks",
+        ),
+        (
+            "crates/carrick-ladder/tests/tiers.rs",
+            "a test of the checks",
+        ),
+        (
+            "crates/carrick-ladder/tests/workflows.rs",
+            "a test of the checks",
+        ),
+    ] {
+        let said = refused(line);
+        assert!(
+            said.iter()
+                .any(|it| it.starts_with(line) && it.contains(why)),
+            "{line} passes ({why}): {said:?}"
+        );
     }
-    assert!(looked > 0, "it has looked at nothing")
 }
 
 /// The workflow asks the script, and every job is of a kind that `scripts/limits.sh` knows. With any other `if` it would take a job that

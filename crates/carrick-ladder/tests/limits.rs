@@ -265,6 +265,8 @@ fn only_a_quick_run_leaves_jobs_out() {
     assert!(good && !said.contains("::error::"), "{said}");
     let quick = "This was a QUICK run, and not the full set: nobody ran ships.";
     assert!(last(&said).contains(quick), "{said}");
+    let mistakes = "Most planted mistakes were left out too";
+    assert!(last(&said).contains(mistakes), "{said}");
     assert!(!said.contains("before it joins a batch"), "{said}");
 
     let (said, good) = with_tier(&of("false", "true"), &ends("skipped"));
@@ -276,7 +278,10 @@ fn only_a_quick_run_leaves_jobs_out() {
     assert!(!good && said.contains(skipped), "it passes: {said}");
     assert!(!said.contains("QUICK"), "{said}");
     let (said, good) = with_tier(&of("true", "false"), &ends("success"));
-    assert!(good && last(&said) == "This was the full set.", "{said}");
+    assert!(
+        good && last(&said).starts_with("This was the full set for this branch."),
+        "{said}"
+    );
 
     // A quick run excuses only what it left out.
     for result in ["failure", "cancelled"] {

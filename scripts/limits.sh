@@ -70,11 +70,11 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
             else if (result[job] == "skipped" && job in for_full && says["full"] == "false") left_out = left_out " " job
             else if (result[job] != "success") wrong(job " did not pass: " result[job])
         }
-        if (tiers && says["full"] == "true") print "This was the full set."
+        if (tiers && says["full"] == "true") print "This was the full set for this branch. Only a batch tries every planted mistake."
         if (tiers && says["full"] == "false") {
             what_next = "Only a batch gets all of it."
             if (says["later"] == "true") what_next = "This change needs the full set before it joins a batch: mark the pull request as ready, and re-run all jobs."
-            print "::notice title=Quick run::This was a QUICK run, and not the full set: nobody ran" left_out ". " what_next
+            print "::notice title=Quick run::This was a QUICK run, and not the full set: nobody ran" left_out ". Most planted mistakes were left out too: only those that the change is about were tried, and none of the arm64 CPU. " what_next
         }
         exit bad
     }' "$workflow" -

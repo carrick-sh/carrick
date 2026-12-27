@@ -10,7 +10,7 @@
 #   later=true    this run is quick, and the change needs the full set before it joins a batch.
 #
 # A batch always gets the full set, because `main` moves only from there. So does a change of anything that `scripts/quick.list` doesn't
-# name, as soon as its pull request is no draft any more. A draft gets the quick set at each push (owner, 2026-12-27).
+# name, and that is no text, as soon as its pull request is no draft any more. A draft gets the quick set at each push (owner, 2026-12-27).
 #
 # A list that names something that isn't there is an error, and so is a word that nobody understands. `tests/tiers.rs` tries all this.
 set -eu
@@ -31,10 +31,13 @@ some=
 while IFS= read -r line; do
     case $line in
     '' | '#'*) continue ;;
+    'not '*) line=${line#not } ;;
+    *) some=yes ;;
+    esac
+    case $line in
     */) [ -d "$line" ] || wrong "$list has \"$line\", and there is no such folder" ;;
     *) [ -f "$line" ] || wrong "$list has \"$line\", and there is no such file" ;;
     esac
-    some=yes
 done < "$list"
 [ -n "$some" ] || wrong "$list names nothing"
 
@@ -42,21 +45,27 @@ done < "$list"
 kind=$(awk -F '\t' '
     FNR == NR {
         if ($0 == "" || /^#/) next
-        if (/\/$/) folder[$0]
+        is = sub(/^not /, "") ? "not" : "quick"
+        if (/\/$/) folder[$0] = is
         else {
-            file[$0]
+            file[$0] = is
             # The folder that belongs to `b.rs` is `b/`.
-            if (sub(/\.rs$/, "/")) folder[$0]
+            if (sub(/\.rs$/, "/")) folder[$0] = is
         }
         next
     }
     {
         for (i = 1; i <= NF; i++) {
             any = 1
-            if ($i !~ /^(docs\/.*|[A-Z]+)\.md$/) code = 1
-            known = $i in file
-            for (its in folder) if (index($i, its) == 1) known = 1
-            if (!known) sensitive = 1
+            if ($i ~ /^(docs\/.*|[A-Z]+)\.md$/) continue
+            code = 1
+            known = $i in file && file[$i] == "quick"
+            refused = $i in file && file[$i] == "not"
+            for (its in folder) if (index($i, its) == 1) {
+                if (folder[its] == "not") refused = 1
+                else known = 1
+            }
+            if (!known || refused) sensitive = 1
         }
     }
     END { print !any ? "sensitive" : !code ? "text" : sensitive ? "sensitive" : "quick" }' "$list" -)
