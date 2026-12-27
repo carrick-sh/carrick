@@ -9,6 +9,9 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it counts the calls and the children that say something else",
             ),
+            stumbles: Stumbles::InParts(
+                "with slow waits its 2,235 places took 1,060 s on one CPU, and a test alone may take 960 s",
+            ),
             may_never_end: Some("it waits until half of a thread's `write` has come"),
             ..Facts::of(Case::plain("descriptors_beside"))
         },

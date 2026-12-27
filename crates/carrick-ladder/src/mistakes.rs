@@ -266,6 +266,14 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
+    ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
+    /// A run has tried a quarter of a case's places, and its last words don't say so.
+    APartLooksWhole => ["carrick-ladder named::tests::a_part_says_that_it_is_one" says "it looks like a whole run"];
+    /// The night leaves out a part of a long case, and nobody hears of it.
+    TheNightForgetsAPart => ["carrick-ladder part::tests::the_night_tries_each_part_of_the_long_cases" says "a part is never tried"];
+    /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
+    APartLeavesPlacesOut => ["carrick-ladder the_parts_of_a_case_are_all_its_places" says "nobody has tried these"];
     /// The runner says a test which case is alone, and the test still tries only some of it.
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.

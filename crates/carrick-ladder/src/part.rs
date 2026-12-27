@@ -25,14 +25,12 @@ pub fn gone(list: &str, tests: &[&'static str]) -> Vec<&'static str> {
     tests.iter().copied().filter(has_gone).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Part {
+    #[default]
     All,
     /// Counted from 1.
-    OneOf {
-        this: usize,
-        of: usize,
-    },
+    OneOf { this: usize, of: usize },
     /// Another job asks.
     Elsewhere,
 }
@@ -57,16 +55,21 @@ impl Part {
     /// Its cases out of all of them: each one goes to the next part in turn, so that neighbours, which are often of one
     /// kind and equally slow, don't meet in one.
     pub fn of<T>(self, all: impl IntoIterator<Item = T>) -> Vec<T> {
-        let is_ours = |at: usize| match self {
+        let all = all.into_iter().enumerate();
+        all.filter(|&(at, _)| self.has(at))
+            .map(|(_, one)| one)
+            .collect()
+    }
+    /// Whether what has this number is in it.
+    ///
+    /// Bare: a place in a row, or anything else that spreads well.
+    pub fn has(self, at: usize) -> bool {
+        match self {
             Part::All => true,
             Part::OneOf { this, of } if wrong!(ThePartsLeaveOneOut) => at % (of + 1) == this - 1,
             Part::OneOf { this, of } => at % of == this - 1,
             Part::Elsewhere => false,
-        };
-        let all = all.into_iter().enumerate();
-        all.filter(|&(at, _)| is_ours(at))
-            .map(|(_, one)| one)
-            .collect()
+        }
     }
 }
 
@@ -222,6 +225,42 @@ fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
     jobs
 }
 
+/// What the night's job for the long cases has to say, beside these cases and their parts.
+const LONG_CASES: [&str; 6] = [
+    "fail-fast: false",
+    "RUSTFLAGS: --cfg carrick_planted",
+    "CARGO_TARGET_DIR: target/planted",
+    "CARRICK_CASE: ${{ matrix.case }}",
+    "CARRICK_ALONE: ${{ matrix.part }}",
+    "- run: cargo test --locked -p carrick-ladder --test stumble -- --exact memory_may_run_out_anywhere every_wait_may_take_a_while --test-threads=1",
+];
+/// What keeps the night from trying each of these cases at every place: [`Stumbles::InParts`](crate::facts::Stumbles::InParts). Each run
+/// has only a part of them, and is green without the others.
+pub fn long_cases_not_tried(night: &str, cases: &[&str]) -> Vec<String> {
+    let jobs = jobs(night);
+    let Some((_, its)) = jobs.iter().find(|(name, _)| *name == "long-cases") else {
+        return vec!["there is no job `long-cases`".to_owned()];
+    };
+    let lacks = LONG_CASES.iter().filter(|line| !its.contains(line));
+    let mut wrong: Vec<_> = lacks.map(|line| format!("it lacks `{line}`")).collect();
+    if parts_of(its).is_none() {
+        wrong.push("it doesn't have all parts".to_owned())
+    }
+    let line = |line: &&str| Some(line.strip_prefix("case: [")?.strip_suffix(']')?.to_owned());
+    let line = its.iter().find_map(line).unwrap_or_default();
+    let has: BTreeSet<_> = line.split(", ").filter(|case| !case.is_empty()).collect();
+    let wants: BTreeSet<_> = cases.iter().copied().collect();
+    if has != wants {
+        wrong.push(format!("it has the cases {has:?}, and not {wants:?}"))
+    }
+    let excuses = ["if:", "exclude:", "continue-on-error:"];
+    let all = its.iter().map(|line| line.trim_start_matches("- "));
+    let bad = all.filter(|line| excuses.iter().any(|excuse| line.starts_with(excuse)));
+    wrong.extend(bad.map(|line| format!("it has `{line}`")));
+    wrong.retain(|_| !wrong!(TheNightForgetsAPart));
+    wrong
+}
+
 /// The files below a folder `tests` that nobody compiles, though they look like tests. Cargo and rustc say nothing about those: a folder
 /// without a `main.rs`, or a file that no `mod` names. `files` has all our Rust files with what is in them, and cargo's `programs`
 /// begin with these ones.
@@ -312,7 +351,10 @@ fn without_dots(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crash;
+    use crate::{
+        crash,
+        facts::{self, Stumbles},
+    };
     use std::fs;
 
     #[test]
@@ -576,6 +618,56 @@ jobs:
                 "{instead:?} instead of {part:?}"
             );
         }
+    }
+
+    /// Every night tries every part of each long case, or a mistake there stays for good.
+    #[test]
+    fn the_night_tries_each_part_of_the_long_cases() {
+        let good = format!(
+            "\
+jobs:
+  long-cases:
+    strategy:
+      matrix:
+        case: [one, other]
+        part: [1/2, 2/2]
+{}
+",
+            LONG_CASES.map(|line| format!("      {line}")).join("\n")
+        );
+        let not_tried = |night: &str| long_cases_not_tried(night, &["other", "one"]);
+        assert_eq!(not_tried(&good), [""; 0]);
+        for (part, instead) in [
+            ("[1/2, 2/2]", "[1/2]"),
+            ("[1/2, 2/2]", "[1/3, 2/3]"),
+            ("[one, other]", "[one]"),
+            ("[one, other]", "[one, other, third]"),
+            ("  long-cases:", "  others:"),
+            ("    strategy:", "    if: false\n    strategy:"),
+            (
+                "    strategy:",
+                "    continue-on-error: true\n    strategy:",
+            ),
+            (
+                "        part:",
+                "        exclude: [{part: 1/2}]\n        part:",
+            ),
+        ]
+        .into_iter()
+        .chain(LONG_CASES.map(|line| (line, "# gone")))
+        {
+            let bad = good.replacen(part, instead, 1);
+            assert_ne!(bad, good, "{part:?} isn't there");
+            let wrong = not_tried(&bad);
+            assert_eq!(
+                wrong.len(),
+                1,
+                "a part is never tried: {instead:?}, {wrong:?}"
+            )
+        }
+        let night = include_str!("../../../.github/workflows/night.yml");
+        let long = facts::names(|its| matches!(its.stumbles, Stumbles::InParts(_)));
+        assert_eq!(long_cases_not_tried(night, &long), [""; 0], "night.yml")
     }
 
     /// Two ways to lose a file of tests, beside all the ways to have one.

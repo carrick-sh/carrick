@@ -11,6 +11,7 @@
 use crate::{
     early::{Image, RUN_ALREADY, SLICES},
     facts::{self, Stumbles},
+    part::Part,
     plant::{How, Ran},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
 };
@@ -20,7 +21,8 @@ use std::{env, fmt};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
-/// Our runner sets this beside it if it wants one case with nothing planted. It knows that the others don't run.
+/// Our runner sets this beside it if it wants one case with nothing planted. It knows that the others don't run. If it's `1/4`, the run
+/// takes only the first of four parts of the case's places: [`asked_part`].
 pub const ALONE: &str = "CARRICK_ALONE";
 /// A line that begins like this says what a run hasn't tried. It goes to whoever asked for the run, also if all is well.
 pub const LEFT_OUT: &str = "left out: ";
@@ -126,7 +128,7 @@ pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static C
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
         Stumbles::Nowhere(_) | Stumbles::AtNight(_) => true,
-        Stumbles::AsTimeAllows | Stumbles::Everywhere(_) => false,
+        Stumbles::AsTimeAllows | Stumbles::Everywhere(_) | Stumbles::InParts(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
@@ -179,6 +181,17 @@ pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Cas
     let by = by.filter(|by| by.tries == Tries::Some && !wrong!(ChanceDecidesAboutNewOnes));
     let mut cases = by.map_or(Vec::new(), |by| (by.cases)(arch));
     cases.retain(|case| new.contains(&case.program));
+    let long = facts::names(|its| matches!(its.stumbles, Stumbles::InParts(_)));
+    cases.retain(|case| {
+        let is_long = long.contains(&case.name) && !wrong!(ALongOneRunsAlone);
+        if is_long {
+            println!(
+                "{LEFT_OUT}most places of {}, because all of them take longer than a test may. The night tries them in parts",
+                case.name
+            )
+        }
+        !is_long
+    });
     if cases.len() > TOO_MANY {
         println!(
             "{LEFT_OUT}most places of {} new cases, because each of them alone would take too long. Chance says where they stumble",
@@ -297,6 +310,36 @@ pub fn asked(all: Vec<&'static Case>) -> Vec<&'static Case> {
 /// Where [`asked`] does. And [`ALONE`] is no reason for a [`Spot`]: one place says nothing about a healthy kernel.
 pub fn asked_spot() -> (Option<String>, Option<Spot>) {
     spot(case().as_deref(), plants_one(), is_alone()).unwrap_or_else(|why| panic!("{why}"))
+}
+/// Which of its places a case that is [`ALONE`] tries in this run.
+///
+/// # Panics
+/// If nobody understands what the variable says, or if a part is asked for and no case. Either way a test would pass that has tried less
+/// than somebody thinks.
+pub fn asked_part() -> Part {
+    let alone = env::var_os(ALONE).map(|alone| alone.to_string_lossy().into_owned());
+    part(alone.as_deref(), case().as_deref()).unwrap_or_else(|why| panic!("{why}"))
+}
+fn part(alone: Option<&str>, case: Option<&str>) -> Result<Part, String> {
+    let Some(text) = alone.filter(|alone| !["yes", "1"].contains(alone)) else {
+        return Ok(Part::All);
+    };
+    match Part::named(text) {
+        Some(part @ Part::OneOf { .. }) if case.is_some() => Ok(part),
+        Some(Part::OneOf { .. }) => Err(format!(
+            "{ALONE} is {text:?}, and {CASE} doesn't say of which case"
+        )),
+        _ => Err(format!("{ALONE} is {text:?}, and not `yes` or `1/4`")),
+    }
+}
+/// The last words of a run that has taken only a part of a case's places. `None` if it has taken all.
+pub fn only_a_part(part: Part, case: &str) -> Option<String> {
+    match part {
+        Part::OneOf { this, of } if !wrong!(APartLooksWhole) => Some(format!(
+            "NOT A WHOLE RUN, only the part {this}/{of} of the places of {case}"
+        )),
+        _ => None,
+    }
 }
 /// What the runner has put into the environment, or somebody by hand.
 fn case() -> Option<String> {
@@ -452,11 +495,36 @@ mod tests {
             both,
             "chance decides about a new one"
         );
+        assert_eq!(
+            names(STUMBLES, &["descriptors_beside"]),
+            ["descriptors_beside-exec"],
+            "a long one would run into the limit"
+        );
         // This one does all of it at once, and another test has no cases.
         assert_eq!(names(MANUAL, &new), [""; 0]);
         assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
         let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
         assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+    }
+
+    #[test]
+    fn a_part_says_that_it_is_one() {
+        let first = Part::OneOf { this: 1, of: 4 };
+        for whole in [None, Some("yes"), Some("1")] {
+            assert_eq!(part(whole, Some("forks")), Ok(Part::All));
+            assert_eq!(part(whole, None), Ok(Part::All))
+        }
+        assert_eq!(part(Some("1/4"), Some("forks")), Ok(first));
+        part(Some("1/4"), None).expect_err("each case would lack three parts");
+        for wrong in ["", "5/4", "0/4", "elsewhere", "no"] {
+            part(Some(wrong), Some("forks")).expect_err(wrong);
+        }
+        assert_eq!(only_a_part(Part::All, "forks"), None);
+        assert_eq!(
+            only_a_part(first, "forks").as_deref(),
+            Some("NOT A WHOLE RUN, only the part 1/4 of the places of forks"),
+            "it looks like a whole run"
+        )
     }
 
     #[test]

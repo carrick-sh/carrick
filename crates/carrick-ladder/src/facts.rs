@@ -226,6 +226,9 @@ pub enum Stumbles {
     Everywhere(&'static str),
     /// Only if there is more time than in a pull request, because one run of it takes seconds.
     AtNight(&'static str),
+    /// As time allows in a pull request. Alone, all of its places take longer than a test may, so the night tries them in parts, on a
+    /// machine each: `CARRICK_ALONE=1/4`.
+    InParts(&'static str),
     Nowhere(&'static str),
 }
 #[derive(Clone, Copy, Debug)]
@@ -505,9 +508,10 @@ pub mod check {
         };
         let stumbles = match facts.stumbles {
             Stumbles::AsTimeAllows => None,
-            Stumbles::Everywhere(why) | Stumbles::AtNight(why) | Stumbles::Nowhere(why) => {
-                Some(why)
-            }
+            Stumbles::Everywhere(why)
+            | Stumbles::AtNight(why)
+            | Stumbles::InParts(why)
+            | Stumbles::Nowhere(why) => Some(why),
         };
         let lacks = match facts.lacks {
             None => None,
