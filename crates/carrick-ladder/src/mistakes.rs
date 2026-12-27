@@ -716,10 +716,6 @@ carrick_wire::mistakes! {
     /// `agrees` (`native::ask_case`) calls `record_of` directly instead of `record_of_on_linux`, ignoring older-Linux records.
     AgreesIgnoresOlderLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "agrees must use the 6.12 record"];
-    /// A test takes nearly all of its time. Nobody hears of that before a slower machine needs more, and then it's red.
-    NobodyIsClose => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
-        "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
-        "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
     /// A test has a limit of its own and says that it came close. The runner keeps what a test says, so nobody hears of it.
     NobodyHearsTheTest => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "what a test says itself"];
 }

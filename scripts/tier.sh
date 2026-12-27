@@ -40,6 +40,9 @@ while IFS= read -r line; do
     esac
 done < "$list"
 [ -n "$some" ] || wrong "$list names nothing"
+# `b.rs` stands for the folder `b/` too. With both, or with a line and its `not`, nobody would know which one counts.
+twice=$(sed -n '/^#/d; s/^not //; s/\.rs$/\//; /./p' "$list" | sort | uniq -d)
+[ -z "$twice" ] || wrong "$list says more than once what these are: $twice"
 
 # `text`, `quick` or `sensitive`: the worst of all files. No file at all is something that nobody knows.
 kind=$(awk -F '\t' '
