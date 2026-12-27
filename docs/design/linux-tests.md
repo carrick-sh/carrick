@@ -570,8 +570,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `rtsigqueueinfoxthread` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid`, `rt_sigqueueinfo`, `rt_sigreturn` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `rtsigtimedwaitsiginfo` | 5 | `getpid`, `getuid`, `rt_sigqueueinfo`, `rt_sigtimedwait` | — | yes, exit [0] | — | — | keep | — |
 | `saresethand` | 5 | `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
-| `schedaffinitysibling` | 4 | `clock_gettime`, `clone`, `futex`, `getpid`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `schedaffinitythreads` | 4 | `clock_gettime`, `clone`, `futex`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `schedaffinitysibling` | 5 | `clock_gettime`, `clone`, `futex`, `getpid`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `schedaffinitythreads` | 5 | `clock_gettime`, `clone`, `futex`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `schedgetattr` | later | `sched_getattr` | — | yes, exit [0] | — | — | keep | — |
 | `schedparam` | later | `sched_get_priority_max`, `sched_get_priority_min`, `sched_getparam`, `sched_getscheduler`, `sched_rr_get_interval` | — | yes, exit [0] | — | — | keep | — |
 | `schedprio` | later | `getpriority`, `sched_getparam`, `sched_getscheduler`, `sched_setparam`, `sched_setscheduler`, `setpriority` | — | yes, exit [0] | — | — | keep | — |
@@ -690,7 +690,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `vfs_mount_rw` | 6 | `close`, `fcntl`, `fstat`, `getdents64`, `link`, `lseek`, `open`, `read`, `rename`, `unlink` | `/dev`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
 | `vmsplicepipe` | 6 | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
 | `waitexitstorm` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `waitidcputime` | 4 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | — |
+| `waitidcputime` | 5 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitidspec` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitpgid` | 2 | `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `wait4` in `crates/carrick-ladder/programs`. |
