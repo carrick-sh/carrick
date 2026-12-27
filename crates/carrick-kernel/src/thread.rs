@@ -228,6 +228,9 @@ impl<S: Sys> Thread<S> {
     /// Returns once this thread isn't on the CPU any more that [`restrict`](Self::restrict) has forbidden, or once the caller is
     /// killed. The caller itself has [a way of its own](Cx::may_run_on).
     ///
+    /// If this thread has just let go of its CPU to sleep, and then needn't, it goes on with its own call there until its next look. Its
+    /// program doesn't.
+    ///
     /// It waits for a call of this thread only until that looks at its CPU again, and never for the end of the call. The caller has a
     /// turn or a loan of nothing.
     pub fn leaves(&self, at: &mut At<'_, Top>, moved: Moved) {

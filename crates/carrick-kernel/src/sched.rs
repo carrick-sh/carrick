@@ -3359,7 +3359,6 @@ mod tests {
             Rest::No
         );
     }
-    /// A slice end never hides an earlier timer deadline.
     /// Thread 0 runs on CPU 0, and may no longer be there. Thread 1 comes from CPU 1 to wait for that. Two others are in line for CPU 0.
     /// The queue points at the seats, so they stay where the test has them.
     fn a_visit(queue: &mut RunQueue, all: &[Seat; 4]) {
@@ -3437,7 +3436,7 @@ mod tests {
             "it has its own CPUs again"
         );
     }
-
+    /// A slice end never hides an earlier timer deadline.
     #[test]
     fn a_slice_keeps_an_earlier_timer() {
         assert_eq!(

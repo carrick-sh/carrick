@@ -1672,11 +1672,13 @@ fn whoever_has_ended_keeps_its_cpus() {
     all.ends();
     let begins = all.here();
     all.forks(child, 2);
+    // Its parent is held at the next place, and mustn't have the child's CPU there, or that one never ends.
+    all.may_run_on(0, 0b10);
     all.comes_to(FIRST);
     all.runs_where(2, 0b01);
     all.may_run_on(2, 0b10);
     all.runs_where(2, 0b10);
-    all.runs_where(0, 0b11);
+    all.runs_where(0, 0b10);
     all.waits_for_a_good_one(2);
     all.0.push(Step::Store(OWN, 0b01));
     all.asks(
