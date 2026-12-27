@@ -1118,21 +1118,15 @@ impl<'a> Trial<'a> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
-    /// To each of its places, whatever the budget says. If no slice ends, each run has to get there. Otherwise a run that never got there says
-    /// nothing about its place, so others go there after it. Each of those has to do what it does on Linux too.
-    fn goes_to_each(&mut self, its: &Places) -> ControlFlow<()> {
-        /// So many runs for one place. With slices, about one of 100 misses its place.
-        const TURNS: u32 = 3;
-        let Some(list) = &its.list else {
-            let why = format!("its {} places are too many for a list", its.all);
-            self.goes_wrong(&self.who(), &why);
-            return ControlFlow::Break(());
-        };
-        for _ in 0..TURNS {
-            for &place in list {
-                if self.got_to.contains(&place) {
-                    continue;
-                }
+    /// To each of its places, whatever the budget says, and says which of them no run got to. If no slice ends, each run has to get there.
+    /// Otherwise a run that never got there says nothing about its place, and the list itself may come from a rare order. So then there is
+    /// another list, and runs go to whatever is left of both. Each of those has to do what it does on Linux too.
+    fn goes_to_each(&mut self, its: &Places) -> ControlFlow<(), Vec<Place>> {
+        /// So many lists. With slices, about one of 100 runs misses its place.
+        const LISTS: u32 = 3;
+        let mut left = self.lists(its)?;
+        for more in (0..LISTS).rev() {
+            for &place in &left {
                 if wrong!(APlaceIsLeftToChance) && !self.budget.has_room() {
                     break;
                 }
@@ -1144,14 +1138,26 @@ impl<'a> Trial<'a> {
                     return ControlFlow::Break(());
                 }
             }
+            left.retain(|place| !self.got_to.contains(place));
+            if left.is_empty() {
+                break;
+            }
+            if more > 0 && !wrong!(ARareListIsTheOnlyOne) {
+                let again = self.looks()?;
+                left.extend(self.lists(&again)?);
+                left.retain(|place| !self.got_to.contains(place))
+            }
         }
-        ControlFlow::Continue(())
+        ControlFlow::Continue(left.into_iter().collect())
     }
-    /// All of its places that no run got to.
-    fn not_tried(&self, its: &Places) -> Vec<Place> {
-        let mut left = its.list.clone().unwrap_or_default();
-        left.retain(|place| !self.got_to.contains(place));
-        left
+    /// All places, or it's a mistake.
+    fn lists(&mut self, its: &Places) -> ControlFlow<(), BTreeSet<Place>> {
+        if let Some(list) = &its.list {
+            return ControlFlow::Continue(list.iter().copied().collect());
+        }
+        let why = format!("its {} places are too many for a list", its.all);
+        self.goes_wrong(&self.who(), &why);
+        ControlFlow::Break(())
     }
     /// The places that nobody has tried.
     fn leaves_out(&self, its: &Places) -> String {
@@ -1269,9 +1275,15 @@ fn stumbles(
             return trial.wrong;
         }
         // Either way it has said what is wrong.
-        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = match together.goes {
-            Goes::AsTimeAllows => trial.goes(&its, spot),
-            Goes::ToEachPlace => trial.goes_to_each(&its),
+        let left = match together.goes {
+            Goes::AsTimeAllows => {
+                let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes(&its, spot);
+                Vec::new()
+            }
+            Goes::ToEachPlace => match trial.goes_to_each(&its) {
+                ControlFlow::Continue(left) => left,
+                ControlFlow::Break(()) => Vec::new(),
+            },
         };
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
@@ -1280,8 +1292,8 @@ fn stumbles(
             trial.all,
             begin.elapsed()
         );
-        if together.goes == Goes::ToEachPlace && trial.wrong.is_empty() {
-            for place in trial.not_tried(&its) {
+        if together.goes == Goes::ToEachPlace {
+            for place in left {
                 let place = its.name(Spots::At(place));
                 writeln!(io::stderr(), "{LEFT_OUT}{name}, {what:?}, at {place}")
                     .expect("our own stderr")
@@ -1565,20 +1577,23 @@ fn a_place_that_nobody_got_to_is_named() {
                 errand: 1,
                 step: 0,
             };
-            its.list.as_mut().expect("it has few places").push(nobodys);
-            let is_on = trial.goes_to_each(&its).is_continue();
-            assert!(is_on && trial.wrong.is_empty(), "{:?}", trial.wrong);
-            let left = trial.not_tried(&its);
+            // It is as if the first list came from an order that never comes again.
+            let real = its.list.replace(vec![nobodys]).expect("it has few places");
+            let ControlFlow::Continue(left) = trial.goes_to_each(&its) else {
+                panic!("{:?}", trial.wrong)
+            };
             println!("{what:?}: {} of {} places are left", left.len(), its.all);
             assert!(left.contains(&nobodys), "it says that it was at {nobodys}");
             // Another one may be left if its thread was slower, but only after some runs that wanted to go there.
             let is_missed = |place| trial.missed.contains(place);
             assert!(left.iter().all(is_missed), "chance decides about {left:?}");
+            let is_tried = |place| trial.got_to.contains(place) || is_missed(place);
+            let is_all = real.iter().all(is_tried);
+            assert!(is_all, "a rare order has made the only list");
             // If no slice ends, that is no luck, and something is wrong.
             let together = Together::default();
             let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
             trial.slices_end = false;
-            its.list = Some(vec![nobodys]);
             let is_over = trial.goes_to_each(&its).is_break();
             assert!(is_over, "nobody minds that no run got there");
             assert_eq!(trial.wrong.len(), 1, "{:?}", trial.wrong)

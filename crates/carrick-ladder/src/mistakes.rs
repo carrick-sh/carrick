@@ -66,6 +66,8 @@ carrick_wire::mistakes! {
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
     /// The budget of a program ends before all of its places have had their turn, and chance decides which ones have.
     APlaceIsLeftToChance => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "chance decides about"];
+    /// The run that makes the list went a rare way, so its places never come again, and nobody makes another list.
+    ARareListIsTheOnlyOne => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "a rare order has made the only list"];
     /// A program that runs the same way each time doesn't get to its place, and nobody finds that odd.
     AnyRunMayMiss => ["carrick-ladder a_place_that_nobody_got_to_is_named" says "nobody minds that no run got there"];
     /// A run never gets to its place, and that counts as tried.

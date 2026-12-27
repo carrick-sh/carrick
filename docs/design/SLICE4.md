@@ -1122,7 +1122,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 **What isn't tried for certain:**
 
-- *A place of `execve_threads` or `execve_threads fails` that a run doesn't get to.* They have a thread that computes, so slices have to end, and one may end somewhere else. Two more runs go there. If they miss it too, the test names it, and is green.
+- *A place of `execve_threads` or `execve_threads fails` that a run doesn't get to.* They have a thread that computes, so slices have to end, and one may end somewhere else. The list may come from a rare order too. So if places are missed, another list is made, and runs go to what is left of both, up to three times. What is left then is named, and the test is green.
 - *A place that comes up only with two CPUs, or only if the threads come in a rare order.* The list is made by one run on one CPU, so nobody names these. With two CPUs, chance picks a few places among them: `memory_may_run_out_anywhere` and `every_wait_may_take_a_while`. The models and `tests/fake_linux` make some of these meetings happen.
 - *Memory that is missing for good from one place on.* The same two tests try that as time allows.
 
