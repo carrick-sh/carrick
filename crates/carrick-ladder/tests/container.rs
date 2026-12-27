@@ -268,6 +268,8 @@ fn a_container_ends_for_one_reason() {
         let mut host = boot_with(4, 64 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
         });
+        // A CPU that is held for longer than a slice would run whoever has just been killed before it goes on with the second end.
+        host.stop_the_clock();
         let mut slow = Slow::new(PAGE);
         let mut serve = |host: &mut Host| slow.serve(host, |_, _| ());
         ENDERS.iter().for_each(|(_, at)| host.hold(*at));

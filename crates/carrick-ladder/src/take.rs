@@ -160,19 +160,23 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
     } else if let Some(case) = recorded(arch).find(|case| case.name == name) {
         let record = record_in(&json, &case, arch);
         (record_path(case.name, arch), case, record)
-    } else if let Some((case_name, version)) = name.split_once("-linux-") {
+    } else if let Some((case_name, version_text)) = name.split_once("-linux-") {
+        let version = crate::facts::OlderLinuxVersion::parse(version_text).ok_or_else(|| {
+            format!("invalid older Linux version {version_text:?} (must be MAJOR.MINOR before 7.0)")
+        })?;
         let case = named(case_name, recorded(arch))?;
         if !crate::facts::otherwise_on_linux(case.name)
             .iter()
-            .any(|older| older.version == version)
+            .any(|older| older.version == version && older.archs.contains(&arch))
         {
             return Err(format!(
-                "{case_name} does not list Linux {version} in `otherwise_on_linux`"
+                "{case_name} does not list Linux {version} for {} in `otherwise_on_linux`",
+                arch.name()
             ));
         }
         let record = record_in(&json, &case, arch);
         if let Ok(ref record) = record
-            && !crate::native::kernel_is_version(&record.kernel, version)
+            && !version.matches(&record.kernel)
         {
             return Err(format!(
                 "the record of {name}: kernel {:?} is not Linux {version}",
@@ -677,6 +681,42 @@ mod tests {
         fs::create_dir_all(taken.parent().expect("a folder")).expect("a folder");
         fs::write(&taken, "somebody else's").expect("a file");
         refused(&log(&must, &early), &folder, "epoll.json.new");
+    }
+
+    #[test]
+    fn an_older_linux_record_must_be_named_and_match_its_kernel() {
+        let folder = Folder::new("take-older").expect("a folder");
+        let pipe = crate::programs::Case::plain("pipe_efault");
+        let v612 = crate::facts::OlderLinuxVersion::new(6, 12);
+        let record = crate::native::record_of_on_linux(
+            &pipe,
+            TargetArch::X86_64,
+            "6.12.115+deb13.1-cloud-amd64",
+        )
+        .expect("pipe_efault 6.12 record");
+        // Named on x86_64, matching kernel: accepted.
+        let good_path = crate::native::older_record_path("pipe_efault", v612, TargetArch::X86_64);
+        let good_log = format!("{}\n", line_at(&good_path, &record));
+        assert!(take(&good_log, &folder).is_ok());
+        // 7.0 or bare major rejected.
+        let bad_ver = PathBuf::from("native/x86_64/pipe_efault-linux-7.0.json");
+        let why = take(&format!("{}\n", line_at(&bad_ver, &record)), &folder)
+            .expect_err("7.0 must be refused");
+        assert!(why.contains("invalid older Linux version"), "{why}");
+        // Unnamed case rejected.
+        let unnamed = PathBuf::from("native/x86_64/hello-linux-6.12.json");
+        let why = take(&format!("{}\n", line_at(&unnamed, &record)), &folder)
+            .expect_err("unnamed case must be refused");
+        assert!(why.contains("does not list Linux 6.12"), "{why}");
+        // Wrong kernel release rejected.
+        let mut wrong_kernel = record;
+        wrong_kernel.kernel = "7.0.0-1020-azure".into();
+        let why = take(
+            &format!("{}\n", line_at(&good_path, &wrong_kernel)),
+            &folder,
+        )
+        .expect_err("wrong kernel must be refused");
+        assert!(why.contains("is not Linux 6.12"), "{why}");
     }
 
     #[test]

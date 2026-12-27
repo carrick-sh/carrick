@@ -9,7 +9,7 @@ use super::{
 };
 use carrick_arch::Refused;
 use carrick_linux_abi::{FromArg, FutexBits, FutexNumber};
-use carrick_sync::{Alerts, Current, Ended, RearmEnd, Until, Word};
+use carrick_sync::{Alerts, Current, Ended, Until, Word};
 use carrick_wire::Ticks;
 use core::convert::Infallible;
 use loom::sync::atomic::{
@@ -17,7 +17,7 @@ use loom::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::{boxed::Box, sync::Arc, vec::Vec};
-use table::{Awake, Moves, Table, WakeTwo, Want};
+use table::{Awake, Moves, RetryLook, Table, WaitEnd, WakeTwo, Want};
 
 #[path = "../../../carrick-guest-linux/src/futex/table.rs"]
 #[expect(dead_code, reason = "`with_secret` and `wake_one` are for the kernel")]
@@ -519,11 +519,11 @@ fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
     let sleeper = go!([it] {
         let mut at = top();
         let me = it.me(0);
-        let mut was_woken = false;
+        let mut retry = RetryLook::Read;
         loop {
-            let is_again = core::mem::take(&mut was_woken);
+            let prev_look = core::mem::replace(&mut retry, RetryLook::Read);
             let look = || {
-                if is_again {
+                if prev_look == RetryLook::Skip {
                     Ok(FutexNumber(0))
                 } else {
                     Ok(FutexNumber(it.number.load(Relaxed)))
@@ -542,6 +542,7 @@ fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
                 },
                 until,
                 FutexNumber(0),
+                prev_look,
                 look,
                 |_, ended| match ended {
                     Ended::Attention(a)
@@ -551,25 +552,29 @@ fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
                         let _ = me.word().take_alert(WALL_CLOCK_ALERT);
                         Continue(None)
                     }
-                    other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
+                    other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => {
+                        Break(other)
+                    }
                 },
             );
             match res {
-                Ok(Ok(())) => return Slept::Woken,
-                Ok(Err(
-                    RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
-                )) => return Slept::TooLong,
-                Ok(Err(
-                    RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
-                )) => return Slept::Killed,
-                Ok(Err(RearmEnd::BeforeQueue(Ended::Attention(_)))) => {
+                Ok(WaitEnd::Woken) => return Slept::Woken,
+                Ok(WaitEnd::TimedOut) => return Slept::TooLong,
+                Ok(WaitEnd::Ended {
+                    why: Ended::Killed(_),
+                    ..
+                }) => return Slept::Killed,
+                Ok(WaitEnd::Ended {
+                    why: Ended::Attention(_),
+                    retry: next,
+                }) => {
                     let _ = me.word().take_attention();
-                    was_woken = wrong!(WallAlertBeforeQueueSkipsLook) && !is_again;
+                    retry = next;
                 }
-                Ok(Err(RearmEnd::AfterQueue(Ended::Attention(_)))) => {
-                    let _ = me.word().take_attention();
-                    was_woken = !is_again;
-                }
+                Ok(WaitEnd::Ended {
+                    why: Ended::TimedOut,
+                    ..
+                }) => return Slept::TooLong,
                 Err(Awake::AnotherNumber) => return Slept::AnotherNumber,
                 Err(Awake::Refused) => unreachable!("model look never faults"),
             }
@@ -609,6 +614,7 @@ fn a_wake_counts_a_rearming_sleeper<const ONE: bool>() {
             },
             until,
             FutexNumber(0),
+            RetryLook::Read,
             || {
                 let n = it.number.load(Relaxed);
                 if n == 0 {
@@ -628,17 +634,22 @@ fn a_wake_counts_a_rearming_sleeper<const ONE: bool>() {
             },
         );
         match res {
-            Ok(Ok(())) => Slept::Woken,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
-            )) => Slept::TooLong,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
-            )) => Slept::Killed,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::Attention(_))
-                | RearmEnd::AfterQueue(Ended::Attention(_)),
-            )) => Slept::AnotherNumber,
+            Ok(WaitEnd::Woken) => Slept::Woken,
+            Ok(
+                WaitEnd::TimedOut
+                | WaitEnd::Ended {
+                    why: Ended::TimedOut,
+                    ..
+                },
+            ) => Slept::TooLong,
+            Ok(WaitEnd::Ended {
+                why: Ended::Killed(_),
+                ..
+            }) => Slept::Killed,
+            Ok(WaitEnd::Ended {
+                why: Ended::Attention(_),
+                ..
+            }) => Slept::AnotherNumber,
             Err(Awake::AnotherNumber) => Slept::AnotherNumber,
             Err(Awake::Refused) => unreachable!("model look never faults"),
         }
@@ -687,6 +698,7 @@ fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
             },
             until,
             FutexNumber(0),
+            RetryLook::Read,
             || {
                 let n = it.number.load(Relaxed);
                 if n == 0 {
@@ -706,17 +718,22 @@ fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
             },
         );
         match res {
-            Ok(Ok(())) => Slept::Woken,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
-            )) => Slept::TooLong,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::Killed(_)) | RearmEnd::AfterQueue(Ended::Killed(_)),
-            )) => Slept::Killed,
-            Ok(Err(
-                RearmEnd::BeforeQueue(Ended::Attention(_))
-                | RearmEnd::AfterQueue(Ended::Attention(_)),
-            )) => Slept::AnotherNumber,
+            Ok(WaitEnd::Woken) => Slept::Woken,
+            Ok(
+                WaitEnd::TimedOut
+                | WaitEnd::Ended {
+                    why: Ended::TimedOut,
+                    ..
+                },
+            ) => Slept::TooLong,
+            Ok(WaitEnd::Ended {
+                why: Ended::Killed(_),
+                ..
+            }) => Slept::Killed,
+            Ok(WaitEnd::Ended {
+                why: Ended::Attention(_),
+                ..
+            }) => Slept::AnotherNumber,
             Err(Awake::AnotherNumber) => Slept::AnotherNumber,
             Err(Awake::Refused) => unreachable!("model look never faults"),
         }
