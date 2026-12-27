@@ -175,6 +175,10 @@ pub(crate) fn futex<S: Sys>(
             let bits = bits(operation, args.last)?;
             let (_, key) = find(cx, me, args.number, operation.among)?;
             let most = args.value.any::<FutexCount>().at_least_one();
+            #[cfg(carrick_planted)]
+            if wrong!(AWakeTakesTwoMore) {
+                cx.turns_for_nothing(2)
+            }
             let woken = me
                 .futexes()
                 .0
