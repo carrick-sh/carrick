@@ -116,18 +116,12 @@ impl<S: Sys> Futexes<S> {
         Ok(Futexes(table.with_secret(kinds.random(at))))
     }
     /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
-    ///
-    /// Bare: a count of sleepers.
     pub(crate) fn wake<H: Level>(
         &self,
         at: &mut At<'_, H>,
         key: Key,
         bits: FutexBits,
-        most: u32,
     ) -> FutexFound {
-        if most == 0 {
-            return FutexFound(0);
-        }
         FutexFound(self.0.wake_one(at, Want { key, bits }))
     }
 }

@@ -1,0 +1,37 @@
+{
+  "program": "read_beside_fork",
+  "arch": "x86_64",
+  "program_sha256": "c5b0747b351d3369aecb138a29dcf4ef923f2d3b132ce44195793172de75e64c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 141,
+  "stdout_sha256": "7e57170db34788aceceada2e5aad3bb257af0f332094e19c9700b10c07c00d29",
+  "stdout": "`read` waits, and another thread gives it bytes and forks\n  so many answers were wrong 0\nthe same for `ppoll`\n  so many answers were wrong 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a881ccb645e688f2c84410a223fc197406b7e1205b6ead5529e6d5aa6692bcc0",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      56,
+      61,
+      202,
+      204,
+      228,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}

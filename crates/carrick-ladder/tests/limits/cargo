@@ -1,3 +1,5 @@
 #!/bin/sh
-# Instead of cargo, for a test that asks what a script wants of it: each word on a line of its own.
-printf '%s\n' "$@"
+# Instead of cargo, for a test that asks what a script wants of it: `cargo`, the variable that counts, and each word on a line of its
+# own. With CARGO_IS_RED it fails, as it does after a red test.
+printf '%s\n' cargo "RUSTC_BOOTSTRAP=${RUSTC_BOOTSTRAP-}" "$@"
+[ -z "${CARGO_IS_RED-}" ]
