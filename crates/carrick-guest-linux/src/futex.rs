@@ -295,13 +295,13 @@ fn key_of<S: Sys>(
     at: UserVa,
     among: FutexAmong,
 ) -> Option<Key> {
-    let is_private = among == FutexAmong::OneProcess;
-    if is_private
-        && wrong!(EachProcessHasItsOwnNumbers)
-        && me.process.family.member.pid() != Pid::FIRST
-    {
+    if wrong!(EachProcessHasItsOwnNumbers) && me.process.family.member.pid() != Pid::FIRST {
+        // Nobody else has either of these for the same number.
         let space = cx.space.number();
-        return Some(Key::Own { space, at });
+        return Some(match among {
+            FutexAmong::OneProcess => Key::Own { space, at },
+            FutexAmong::Everybody => Key::Private { space, at },
+        });
     }
     let container = cx.process().container().number();
     Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among)
