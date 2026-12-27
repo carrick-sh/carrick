@@ -131,6 +131,9 @@ impl Backend for Hvf {
     fn entry_moves(&self) -> u64 {
         0
     }
+    fn image_misses(&self) -> u64 {
+        0
+    }
     fn exits(&self) -> u64 {
         self.exits.load(Relaxed)
     }
