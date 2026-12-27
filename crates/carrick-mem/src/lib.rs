@@ -82,6 +82,9 @@ pub trait Sys: Platform {
     /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
     /// so tests can assert a bound on exclusive fault holds.
     fn exclusive_touch() {}
+    /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
+    /// runs, so tests on a fake CPU can stop at that boundary.
+    fn after_copy() {}
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

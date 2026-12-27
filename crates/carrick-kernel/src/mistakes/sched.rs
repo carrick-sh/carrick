@@ -168,4 +168,50 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// A thread that computes never has its slice ended.
+    ASliceNeverEnds => [
+        "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
+        "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
+    /// A thread alone on its CPU sets an alarm for a slice anyway.
+    AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
+        says "alone on CPU must set no alarm"];
+    /// Each queued thread interrupts a busy CPU instead of waiting for slices.
+    EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
+        says "no interrupt"];
+    /// At the end of a slice, no other busy CPU without a slice is interrupted.
+    OnlyOneCpuTakesTurns => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
+        says "other busy CPU"];
+    /// A CPU takes a thread that may not run on it.
+    TakesWhomItMayNot => ["carrick-kernel model::turns::a_thread_is_moved_wherever_it_is"
+        says "a CPU takes a thread that may not run there"];
+    /// The only CPU that may run a thread stays asleep when it is queued.
+    ALonelyCpuSleepsOn => ["carrick-kernel sched::tests::the_only_allowed_cpu_sleeps"
+        says "a thread waits while all CPUs sleep"];
+    /// A slice end hides an earlier timer on the same CPU.
+    ASliceForgetsTheTimers => ["carrick-kernel sched::tests::a_slice_keeps_an_earlier_timer"
+        says "earlier timer must win over later slice"];
+    /// `restrict` asks `seat.cpu` instead of `taken_by` written under CpuL (point 1).
+    RestrictAsksSeatCpu => ["carrick-kernel model::turns::a_thread_is_moved_wherever_it_is"
+        says "sleeps for ever"];
+    /// `restrict` leaves a queued thread in its old disallowed line (point 2).
+    RestrictStaysInOldLine => ["carrick-kernel model::turns::a_thread_is_moved_wherever_it_is"
+        says "a CPU takes a thread that may not run there"];
+    /// `notify_for` treats any coming CPU as covering a bound thread (point 3).
+    AnyCpuComingWillDo => ["carrick-kernel model::turns::a_bound_thread_ends_the_turn_of_a_common_one"
+        says "sleeps for ever"];
+    /// `goes` fails to clear `sliced` inside the CpuL hold (point 4).
+    SlicedClearedOutsideLock => ["carrick-kernel sched::tests::goes_clears_sliced_when_alone"
+        says "goes must clear sliced when alone"];
+    /// `hurry` mistakes the first thread of a pinned line for unqueued (point 2).
+    HurryTakesFirstForNotQueued => ["carrick-kernel sched::tests::hurry_moves_first_of_pinned_line"
+        says "hurry must move first of pinned line"];
+    /// A CPU goes to sleep without peeking at the front of other CPUs' pinned lines (subset rule 2).
+    SleepsWithoutLookingAtOthers => ["carrick-kernel sched::tests::idle_cpu_steals_front_of_other_pinned_line"
+        says "idle cpu must steal front of other pinned line"];
+    /// A new turn keeps the previous turn's remaining slice instead of getting a whole slice.
+    TurnKeepsOldSlice => ["carrick-ladder threads::each_turn_is_a_whole_slice"
+        says "each turn gets a fair share"];
+    /// An alarm that rings earlier than needed is rewritten on every switch instead of staying.
+    EarlyAlarmIsReplaced => ["carrick-ladder threads::a_pipe_writes_no_extra_alarm"
+        says "pipe rounds write at most two alarms"];
 }

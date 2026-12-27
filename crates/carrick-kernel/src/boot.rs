@@ -10,12 +10,12 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, Real, RunQueue, cpus, give_way, hurry, may_run, out_if_alone, prepare,
-        runs_here,
+        CpuSet, Desk, PinnedQueues, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry, may_run,
+        out_if_alone, prepare, restrict, runs_here,
     },
     time::Times,
 };
-use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
+use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
     At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
@@ -25,6 +25,7 @@ use carrick_wire::{
     must, wrong,
 };
 use core::{
+    num::NonZeroU64,
     ptr::NonNull,
     sync::atomic::{
         AtomicU32,
@@ -160,6 +161,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, ChangeL>),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
+    pub(crate) allowed: fn(&S::Seat, &mut At<'_, Drain>) -> CpuSet,
+    pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -198,6 +201,8 @@ impl<A: Arch> Real<A> {
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
         cpus: cpus::<A>,
+        allowed: allowed::<A>,
+        restrict: restrict::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -346,6 +351,8 @@ struct Home<A: Arch> {
     owners: Owners,
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
+    /// Never written: zeros will do (`Queue::new()` is two `None`s and `0`).
+    pinned: PinnedQueues,
     /// Zeros will do.
     checker: Checker,
     kernel: &'static Kernel<Real<A>>,
@@ -388,7 +395,8 @@ impl<A: Arch> Home<A> {
             (&raw mut (*home).lock).write(SpinLock::new());
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
-            (&raw mut (*home).queue).write(Locked::new(RunQueue::new(record.cpus)));
+            let pinned = &mut (*home).pinned;
+            (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, pinned)));
         }
     }
     /// With a frame of its own, because each of these states is on the stack for a moment.
@@ -422,7 +430,12 @@ impl<A: Arch> Home<A> {
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
             let (queue, checker) = (&(*home).queue, &(*home).checker);
-            Desk::install(desk, ground, queue, checker, crash.as_ref())
+            let hz = must(
+                NonZeroU64::new(record.counter_hz),
+                "the host says that the counter stands still",
+            );
+            let slice_ticks = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
+            Desk::install(desk, ground, queue, checker, crash.as_ref(), slice_ticks)
         }
     }
 }

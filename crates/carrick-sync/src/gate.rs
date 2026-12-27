@@ -22,13 +22,13 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 
-/// Something to wait for.
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
     Empty,
     Waiting,
 }
+/// Something to wait for.
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
@@ -894,6 +894,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clear: impl FnOnce(&mut T) -> R,
         finish: impl FnOnce(&mut T, Option<&mut T>, &R, u32),
     ) -> Result<(R, u32), E> {
+        const {
+            check(
+                !T::EXTERNAL_RELEASE,
+                "a pair hold doesn't support external release",
+            )
+        };
         self.inner.hold_pair(&to.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
             {
@@ -949,6 +955,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clear_second: impl FnOnce(&mut T) -> R2,
         finish: impl FnOnce(&mut T, Option<&mut T>, &R1, &Option<R2>),
     ) -> Result<(R1, Option<R2>), E> {
+        const {
+            check(
+                !T::EXTERNAL_RELEASE,
+                "a pair hold doesn't support external release",
+            )
+        };
         self.inner.hold_pair(&other.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
             {

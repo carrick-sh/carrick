@@ -100,8 +100,11 @@ impl Host {
     pub(super) const RINGS: u64 = Host::WOKEN + MAX_CPUS as u64;
     /// The same for a CPU that is about to activate a space, and this for each CPU.
     pub(super) const ACTIVATES: u64 = Host::RINGS + MAX_CPUS as u64;
+    /// Where a CPU is that has just finished copying an address space, before `duplicate_with`'s
+    /// closure runs.
+    pub const AFTER_COPY: u64 = Host::ACTIVATES + MAX_CPUS as u64;
     /// From here on the places are a test's own, for [`stops_at`].
-    pub const A_TESTS_OWN: u64 = Host::ACTIVATES + MAX_CPUS as u64;
+    pub const A_TESTS_OWN: u64 = Host::AFTER_COPY + 1;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
     pub fn hold_activates(&mut self, cpu: CpuId) {
         self.hold(Host::ACTIVATES + u64::from(cpu.0))
@@ -256,6 +259,19 @@ impl Host {
     pub fn time_passes(&mut self, by: Ticks) {
         let before = self.machine.stands.fetch_add(by.0, Relaxed);
         assert!(before != 0, "nobody has stopped the clock")
+    }
+    /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
+    pub fn ring_due(&mut self) -> usize {
+        let now = self.machine.stands().expect("nobody has stopped the clock");
+        let mut rang = 0;
+        for one in &self.machine.cpus {
+            let alarm = one.alarm();
+            if alarm.is_some_and(|at| at <= now) {
+                self.machine.ring(one, alarm);
+                rang += 1;
+            }
+        }
+        rang
     }
     /// Sets the wall clock, as the host's clock thread does.
     pub fn set_wall(&mut self, to: carrick_wire::Setting) {

@@ -1,7 +1,7 @@
 //! A thread comes to a new page just as another one takes the rights to it away. In the old carrick the page and the rights were asked for
 //! one after the other, so the thread could hear the wrong reason (#5204, #3170). Here the page comes in one hold of the list of
 //! mappings, or it never comes.
-use super::threads::{NUMBER, THIRD};
+use super::threads::{FOURTH, NUMBER, THIRD};
 use super::*;
 
 /// What the thread does with the page.
@@ -85,7 +85,7 @@ fn family(
     all.moves(WRITE, [INTO, 2 * LEN], OWN + 0x600, bytes(2 * LEN as usize));
     comes(&mut all);
     all.adds(begins_second, 2, NUMBER);
-    all.comes_to(FIRST);
+    all.comes_to(FOURTH);
     all.allows(from, may[0], true);
     all.comes_to(THIRD);
     then(&mut all);
@@ -105,7 +105,7 @@ fn a_touch_begins_before_the_rights_go() {
             // The first thread sleeps until the second one has gone, or the process has.
             let joins = |all: &mut Family| all.joins(2, NUMBER);
             let (all, begins) = family(|_| (), [from, [may, 0]], does, joins);
-            let (end, _) = one.goes_through(&all, begins, &[SECOND, FIRST, NEW]);
+            let (end, _) = one.goes_through(&all, begins, &[SECOND, FOURTH, NEW]);
             assert_eq!(end, touches.end(may), "{touches:?} with only {may} left")
         }
         stop(one.host)
@@ -119,8 +119,9 @@ fn a_touch_in_the_middle_of_a_change() {
     const LEN: u32 = 10 * BLOCK;
     const DONE: u64 = MANY_PAGES as u64 + PAGE as u64;
     const AHEAD: u64 = (MANY_PAGES + LEN) as u64 - PAGE as u64;
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
     alone("rights::a_touch_in_the_middle_of_a_change", || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         for (touches, may) in EACH {
             let comes = |all: &mut Family| {
                 Much::Pages.comes(all);
@@ -130,13 +131,18 @@ fn a_touch_in_the_middle_of_a_change() {
             let does = |at| move |all: &mut Family| touches.does(all, at, may);
             let end = touches.end(may);
             let (all, begins) = family(comes, rights, does(DONE), |_| ());
-            let places = [FIRST, SECOND, THIRD];
+            let places = [
+                (FIRST, Ticks(0)),
+                (FOURTH, SLICE),
+                (SECOND, Ticks(0)),
+                (THIRD, Ticks(0)),
+            ];
             let there = if end == EXITED {
                 &places[..]
             } else {
-                &places[..2]
+                &places[..3]
             };
-            let (here, _) = one.goes_through(&all, begins, there);
+            let (here, _) = one.goes_through_in_time(&all, begins, there);
             one.host.let_go(THIRD);
             assert_eq!(
                 here, end,
@@ -144,7 +150,7 @@ fn a_touch_in_the_middle_of_a_change() {
             );
             let works = |all: &mut Family| touches.works(all, AHEAD);
             let (all, begins) = family(comes, rights, works, does(AHEAD));
-            let (here, _) = one.goes_through(&all, begins, &places);
+            let (here, _) = one.goes_through_in_time(&all, begins, &places);
             assert_eq!(
                 here, end,
                 "{touches:?} ahead of the change, with only {may} left"

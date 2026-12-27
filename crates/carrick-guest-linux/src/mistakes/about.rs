@@ -54,4 +54,7 @@ carrick_wire::mistakes! {
     /// `execve` reads `OfTheMemory` once before checking MDWE and again when committing the new program's memory rules.
     TheRuleIsReadTwice => ["carrick-ladder vfork::an_execve_reads_the_mdwe_rule_once"
         says "the RWX program ran with PR_GET_MDWE set"];
+    /// `OfTheMemory::for_a_child` copies `Said` verbatim instead of applying `ItsMemory::copied()`, so `PR_MDWE_NO_INHERIT` leaks into the child.
+    CopyMemoryIgnoresNoInherit => ["carrick-ladder shared::mdwe_no_inherit_is_cleared_on_fork"
+        says "PR_MDWE_NO_INHERIT leaked across fork"];
 }
