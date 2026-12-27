@@ -170,10 +170,14 @@ fn end_of_any() -> u32 {
     must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
     status
 }
-/// Until it is so. Meanwhile the others get the CPU, if they need this one.
+/// Until it is so. Meanwhile the others get the CPU, if they need this one. It gives the CPU away at least once, so that each run
+/// makes the call, and notices if it's refused.
 fn until(is_so: impl Fn() -> bool) {
-    while !is_so() {
+    loop {
         must(call(SCHED_YIELD, []));
+        if is_so() {
+            return;
+        }
     }
 }
 
