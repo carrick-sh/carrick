@@ -6,15 +6,15 @@
 )]
 use crate::{
     Array, Counted, NoMemory, PageRef, Space, Sys,
+    counts::Counts,
     frames::gives_soon,
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, AtomU64, MayAllocate, MaySleep};
+use carrick_sync::{At, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
-    array,
     mem::{self, ManuallyDrop},
     sync::atomic::{
         AtomicU64,
@@ -43,97 +43,6 @@ pub(crate) struct Tables<S: Sys> {
     unpublished: bool,
     /// So many entries have come that [`Counts`] hasn't heard of yet.
     come: Pages,
-}
-/// How many entries there are, and how many there were at most. It lies beside the list, so nobody has to wait for whoever has that: a program
-/// that ends asks too, and another one may still use its memory.
-pub(crate) struct Counts<S: Sys> {
-    /// So many have come from threads that touched a page beside others.
-    beside: Beside<S>,
-    /// So many have come while somebody had the list alone, less all that have gone. If pages go that came one beside the other, that's less
-    /// than nothing.
-    alone: S::U64,
-    /// The most that there were before some of them went. It's only brought up to date then: at no other moment, but for now, can
-    /// there be more than ever.
-    most: S::U64,
-}
-impl<S: Sys> Counts<S> {
-    pub(crate) fn new() -> Self {
-        Counts {
-            beside: Beside::new(),
-            alone: S::U64::new(0),
-            most: S::U64::new(0),
-        }
-    }
-    /// If some come and go meanwhile, it may say less than there are, and never more. For that, the order of the looks is the other way
-    /// round than whoever takes some out has written.
-    pub(crate) fn most(&self) -> Pages {
-        let beside = self.beside.sum();
-        let now = self.alone.load(Acquire).wrapping_add(beside).cast_signed();
-        let now = Pages(index(now.max(0).cast_unsigned()));
-        now.max(Pages(index(self.most.load(Relaxed))))
-    }
-    /// Only whoever has the list alone calls these two, so nobody else writes.
-    fn has_more(&self, Pages(n): Pages) {
-        let all = self.alone.load(Relaxed).wrapping_add(n as u64);
-        self.alone.store(all, Relaxed)
-    }
-    fn has_fewer(&self, Pages(n): Pages) {
-        if n == 0 {
-            return;
-        }
-        if !wrong!(ThePeakGoesWithItsPages) {
-            self.most.store(self.most().0 as u64, Relaxed)
-        }
-        let left = self.alone.load(Relaxed).wrapping_sub(n as u64);
-        check(
-            left.wrapping_add(self.beside.sum()).cast_signed() >= 0,
-            "PAGE: more entries went than came",
-        );
-        self.alone.store(left, Release)
-    }
-    /// One more has come beside others.
-    pub(crate) fn has_one_beside(&self) {
-        if !wrong!(ASharedTouchIsntCounted) {
-            self.beside.has_one_more()
-        }
-    }
-}
-/// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all,
-/// `touches-4-apart` seemed to take longer: 1.19 times as long as without a count, and somewhere from 1.02 to 1.55 (#5146).
-struct Beside<S: Sys>([OfACpu<S>; 8]);
-/// As far from the next one as a line of an x86-64's cache is long. An M4's is twice as long, so two CPUs share one there. All of
-/// this goes over the stack once, as a new space, and there's no room for more.
-///
-/// `had` is a count of pages, which only grows.
-struct OfACpu<S: Sys> {
-    had: S::U64,
-    _far: [u64; 7],
-}
-impl<S: Sys> Beside<S> {
-    fn new() -> Self {
-        Beside(array::from_fn(|_| OfACpu {
-            had: S::U64::new(0),
-            _far: [0; 7],
-        }))
-    }
-    /// Relaxed: whoever takes some out has the list, and that brings with it what others did there.
-    fn has_one_more(&self) {
-        let cpu = S::A::cpu().id.0 as usize;
-        let place = must(self.0.get(cpu % self.0.len()), "one of the places");
-        #[cfg(carrick_planted)]
-        if wrong!(TwoTouchesCountOnce) {
-            let all = &self.0[0].had;
-            let had = all.load(Relaxed);
-            // Here another CPU comes in between, in the model.
-            S::between_claim_and_entry();
-            return all.store(had + 1, Relaxed);
-        }
-        place.had.add(1, Relaxed);
-    }
-    /// Bare: a count of pages.
-    fn sum(&self) -> u64 {
-        self.0.iter().map(|cpu| cpu.had.load(Acquire)).sum()
-    }
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;
 fn entries<'t, S: Sys>(table: Frame) -> &'t [AtomicU64; ENTRIES] {
@@ -191,7 +100,7 @@ impl<S: Sys> Tables<S> {
         }
     }
     /// Before anybody else can have the list, and before anything goes.
-    pub(crate) fn tells(&mut self, counts: &Counts<S>) {
+    pub(crate) fn tells(&mut self, counts: &Counts<S::U64>) {
         counts.has_more(mem::replace(&mut self.come, Pages(0)))
     }
     /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
