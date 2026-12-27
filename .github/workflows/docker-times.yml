@@ -26,7 +26,7 @@ jobs:
           - calls lines forks pingpong
           - rewrite forks-1-mib forks-64-mib forks-64-mib-written
           - forks-64-mib-written-beside forks-512-mib forks-64-mib-read
-          - starts debian-true debian-pipeline alpine-pipeline
+          - starts=16000 debian-true debian-pipeline alpine-pipeline
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |
