@@ -97,14 +97,21 @@ fn gives() {
 static SUM: AtomicU64 = AtomicU64::new(0);
 static INSIDE: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU64 = AtomicU64::new(0);
+/// How often each thread actually held the lock.
+static HAD: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 fn adds(to: &AtomicU64, more: i64) {
     let is = to.load(Ordering::Relaxed);
     to.store(is.wrapping_add_signed(more), Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy)]
+struct Turn {
+    work: Work,
+    which: usize,
+}
 extern "C" fn works(this: u64) {
     // SAFETY: `main` has it on its stack, and waits for this thread.
-    let work = unsafe { *(this as *const Work) };
+    let Turn { work, which } = unsafe { *(this as *const Turn) };
     for _ in 0..work.times {
         takes();
         adds(&INSIDE, 1);
@@ -113,6 +120,7 @@ extern "C" fn works(this: u64) {
             adds(&WRONG, 1)
         }
         adds(&SUM, 1);
+        adds(&HAD[which], 1);
         adds(&INSIDE, -1);
         gives();
         work.does()
@@ -123,14 +131,22 @@ fn main(start: Start) {
         no_such_part()
     };
     takes();
+    let turns = core::array::from_fn::<_, MOST, _>(|which| Turn { work, which });
     let threads = core::array::from_fn::<_, MOST, _>(|which| {
-        (which < work.threads).then(|| Thread::new(works, &raw const work as u64))
+        (which < work.threads).then(|| Thread::new(works, &raw const turns[which] as u64))
     });
     until(|| must(sleep_at(at(), PRIVATE)) == work.threads as u64);
     gives();
     threads.into_iter().flatten().for_each(Thread::join);
     let all = work.times * work.threads as u64;
-    say(b"so often each has had the lock: ", work.times as i64);
+    let first = HAD[0].load(Ordering::Relaxed);
+    let same = HAD[..work.threads]
+        .iter()
+        .all(|one| one.load(Ordering::Relaxed) == first);
+    say(
+        b"so often each has had the lock: ",
+        if same { first as i64 } else { -1 },
+    );
     say(
         b"the sum is right: ",
         (SUM.load(Ordering::Relaxed) == all).into(),
