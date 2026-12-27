@@ -1291,7 +1291,8 @@ fn who_listens_can_take_something_away() {
         let linux = Linux::that_kills(arch).expect("a container with our programs");
         let runs = |does| {
             let most = std::time::Duration::from_secs(60);
-            let ran = linux.run_but(&Case::plain("kill"), does, most);
+            // `users` waits for its child without signalling it, so the child cannot die before `/kills_one` reaches it (#5205).
+            let ran = linux.run_but(&Case::plain("users"), does, most);
             ran.expect("it ends")
         };
         let clone = match arch {
