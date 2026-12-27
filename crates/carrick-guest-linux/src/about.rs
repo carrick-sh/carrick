@@ -84,6 +84,21 @@ impl<S: Sys> OfTheMemory<S> {
     fn way_back(&self, at: &mut At<'_, SignalsL>) -> Option<UserVa> {
         self.said.with(at, |said, _| said.way_back)
     }
+    /// What a child with a copy of this memory gets: `ItsMemory::copied()` (clearing
+    /// `PR_MDWE_NO_INHERIT`, keeping `dumpable` and `huge_pages`) together with `way_back`.
+    fn for_a_child(&self, at: &mut At<'_, SignalsL>) -> Said {
+        self.said.with(at, |said, _| {
+            if wrong!(CopyMemoryIgnoresNoInherit) {
+                return *said;
+            }
+            let mut its = said.its.copied();
+            if wrong!(EveryChildMayLeaveACore) {
+                its.dumpable = Dumpable::Yes;
+            }
+            let way_back = said.way_back.filter(|_| !wrong!(AChildHasNoWayBack));
+            Said { its, way_back }
+        })
+    }
 }
 /// Whose word on the memory goes for a process.
 enum Whose<S: Sys> {
@@ -165,18 +180,11 @@ impl<S: Sys> About<S> {
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, said, way_back, list) = self.all.with(at, |all, at| {
+        let (mut limits, its, for_child, list) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
-            let way_back = its.way_back(at).filter(|_| !wrong!(AChildHasNoWayBack));
-            (
-                all.limits,
-                its,
-                all.memory.now(at),
-                way_back,
-                all.robust_list,
-            )
+            let for_child = its.for_a_child(at);
+            (all.limits, its, for_child, all.robust_list)
         });
-        let mut copy = said.copied();
         let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
         if wrong!(AChildHasNoName) {
             name = ThreadName::new(&[])
@@ -187,9 +195,6 @@ impl<S: Sys> About<S> {
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
         }
-        if wrong!(EveryChildMayLeaveACore) {
-            copy.dumpable = Dumpable::Yes
-        }
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
@@ -197,8 +202,7 @@ impl<S: Sys> About<S> {
         let its = if is_lent || wrong!(ACopyHasItsParentsWord) {
             its
         } else {
-            let its = copy;
-            OfTheMemory::that_says(at, all, Said { its, way_back })?
+            OfTheMemory::that_says(at, all, for_child)?
         };
         let itself = self.itself(at, |itself| *itself).for_a_child();
         let child = About::new(limits, its, name, more_rights, itself);
@@ -207,21 +211,19 @@ impl<S: Sys> About<S> {
         }
         Ok(child)
     }
-    /// Copies the memory-tied state (`OfTheMemory`: `PR_SET_MDWE`, `way_back`, etc.) from `self`
-    /// into `child`'s already-allocated `OfTheMemory`. Runs inside `Space::change` at [`Drain`]
-    /// (cannot sleep, allocate, or fail) so the child sees the same moment as its copied memory.
+    /// Copies the memory-tied state (`OfTheMemory`: `PR_SET_MDWE`, `way_back`, `dumpable`,
+    /// `huge_pages`) for a child into `child`'s already-allocated `OfTheMemory`. Runs inside
+    /// `Space::change` at [`Drain`] (cannot sleep, allocate, or fail) so the child sees the same
+    /// moment as its copied memory.
     pub(crate) fn copy_memory_to(&self, at: &mut At<'_, Drain>, child: &About<S>) {
-        let mut said = self.all.with(at, |all, at| {
-            all.memory.memory().said.with(at, |said, _| *said)
-        });
-        if wrong!(AChildHasNoWayBack) {
-            said.way_back = None;
-        }
-        if wrong!(EveryChildMayLeaveACore) {
-            said.its.dumpable = Dumpable::Yes;
-        }
+        let for_child = self
+            .all
+            .with(at, |all, at| all.memory.memory().for_a_child(at));
         child.all.with(at, |all, at| {
-            all.memory.memory().said.with(at, |dest, _| *dest = said)
+            all.memory
+                .memory()
+                .said
+                .with(at, |dest, _| *dest = for_child)
         });
     }
     pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {

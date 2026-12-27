@@ -808,3 +808,48 @@ fn action_beside_a_fork() {
         stop(host)
     })
 }
+
+/// `PR_SET_MDWE` with `PR_MDWE_NO_INHERIT` (3) must be cleared to 0 in a forked child and in a
+/// second fork of that child; `PR_SET_MDWE` without `PR_MDWE_NO_INHERIT` (1) is inherited as 1.
+#[test]
+fn mdwe_no_inherit_is_cleared_on_fork() {
+    const GET_MDWE: u64 = 66;
+    const NO_INHERIT: u64 = 3;
+    const INHERIT: u64 = 1;
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.asks([PRCTL, GET_MDWE, 0], NewCode::May.into());
+    all.ends();
+    let child_no_inherit = all.here();
+    all.asks([PRCTL, GET_MDWE, 0], NewCode::May.into());
+    all.forks(grandchild, 4);
+    all.waits_for_a_good_one(4);
+    all.ends();
+    let case_no_inherit = all.here();
+    all.asks([PRCTL, SET_MDWE, NO_INHERIT], ().into());
+    all.forks(child_no_inherit, 3);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    let child_inherit = all.here();
+    all.asks([PRCTL, GET_MDWE, 0], NewCode::Never.into());
+    all.ends();
+    let begins = all.here();
+    all.forks(case_no_inherit, 2);
+    all.waits_for_a_good_one(2);
+    all.asks([PRCTL, SET_MDWE, INHERIT], ().into());
+    all.forks(child_inherit, 5);
+    all.waits_for_a_good_one(5);
+    all.ends();
+    alone("shared::mdwe_no_inherit_is_cleared_on_fork", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "PR_MDWE_NO_INHERIT leaked across fork: {:?}",
+            slow.news
+        );
+        stop(host)
+    })
+}
