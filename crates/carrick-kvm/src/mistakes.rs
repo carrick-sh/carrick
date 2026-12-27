@@ -26,7 +26,16 @@ carrick_wire::mistakes! {
     /// KVM is busy, or a signal waits for the CPU's thread, and that ends the machine.
     ALaterEndsTheMachine => ["carrick-kvm the_guest_goes_on_after_it_wanted_an_image"
         says "can't bring an image's pages"] only_on "x86_64";
-    /// An image is cut short, or the kernel names a wrong place, and nobody hears of it.
+    /// The host can't read a page that perhaps nobody needs, and the machine ends.
+    ABadPageEndsTheMachine => ["carrick-kvm a_bad_page_that_nobody_uses_ends_nothing"
+        says "a page that nobody uses ends the machine"] only_on "x86_64";
+    /// The machine goes on, and the embedder doesn't hear that a file or a disk is broken.
+    NobodyCountsABadPage => ["carrick-kvm a_bad_page_that_nobody_uses_ends_nothing"
+        says "what the embedder hears of it"] only_on "x86_64";
+    /// Whoever wants to stop the machine does so while KVM brings pages, and its signal is taken for one that is over.
+    AWishTakesTheKick => ["carrick-kvm a_stop_waits_until_kvm_has_brought_the_pages"
+        says "the guest goes on after it was stopped"] only_on "x86_64";
+    /// The kernel names a wrong place, or KVM fails in a way that nobody knows, and nobody hears of it.
     AnyErrorIsALater => ["carrick-kvm a_request_that_goes_wrong_ends_the_machine"
         says "nobody hears of it"] only_on "x86_64";
     /// `sched_yield` alone, as it was. The thread waits for its turn on the CPU that refuses (#4436).

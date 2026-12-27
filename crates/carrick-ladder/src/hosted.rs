@@ -111,6 +111,9 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+    fn goes_on_at(&mut self, at: UserVa) {
+        self.pc = at.get()
+    }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None

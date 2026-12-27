@@ -1,0 +1,31 @@
+{
+  "program": "last_word",
+  "arch": "x86_64",
+  "program_sha256": "fdbec6edb0445370861d35a8bf4e99a0289fd3ed86abd43de681d13da3ebc377",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "f10c9d3e12a0440b17966c82fa514105796e539b00d9ee61a1134234ccc8efb4",
+  "stdout": "a thread's last word is the first write to its page\n  the end of its process 1024\n  its parent still finds 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5c19ebb4739aed651302466eb2e3bade771d8a0256eb1a9b73150beaff529d89",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      202
+    ],
+    "unnoticed": []
+  }
+}

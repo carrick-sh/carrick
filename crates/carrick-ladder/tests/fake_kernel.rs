@@ -1,8 +1,9 @@
 //! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
 use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run, run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Personality,
+    Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run,
+    run_with,
 };
 use carrick_ladder::{
     alone::alone,
@@ -48,6 +49,10 @@ struct Test {
     program: fn(&mut Cx<'_, Machine>, u8) -> Result<(), StartError>,
     /// What a program's calls do.
     call: fn(&mut Cx<'_, Machine>),
+    /// Before a program goes on behind another turn of its CPU.
+    comes_back: fn(&mut Cx<'_, Machine>, LeftAt) -> bool,
+    /// What becomes of a fault that the core can't resolve.
+    trouble: fn(&mut Cx<'_, Machine>, Trouble),
     audit: fn(),
     cpus: u32,
     runs_clock: bool,
@@ -58,6 +63,8 @@ const PLAIN: Test = Test {
     begins: |_| {},
     program: |_, _| Err(StartError::BadProgram),
     call: |_| unreachable!("no program ever loads"),
+    comes_back: |_, _| false,
+    trouble: |_, _| unreachable!("no program makes a mistake"),
     audit: || {},
     cpus: 2,
     runs_clock: false,
@@ -204,11 +211,14 @@ impl ThreadRole<Machine> for Role {
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
     }
-    fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
-        unreachable!("no program makes a mistake")
+    fn trouble(&self, cx: &mut Cx<'_, Machine>, trouble: Trouble) {
+        (test().trouble)(cx, trouble)
     }
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts one")
+    }
+    fn comes_back(&self, cx: &mut Cx<'_, Machine>, left_at: LeftAt) -> bool {
+        (test().comes_back)(cx, left_at)
     }
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}
 }
@@ -292,6 +302,119 @@ fn a_thread_is_whole_on_the_next_cpu() {
         ..PLAIN
     };
     runs("a_thread_is_whole_on_the_next_cpu", it)
+}
+
+/// What a role looks at before its program goes on can take long, such as a page that has to come first. The thread is on another CPU then,
+/// and what the role has found is about the old one. So it looks again, and only then the program goes on.
+#[test]
+fn a_look_on_another_cpu_doesnt_count() {
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    const NOWHERE: u32 = u32::MAX;
+    static LOOKED_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+    static IS_CALLED: AtomicBool = AtomicBool::new(false);
+    static HAS_MOVED: AtomicBool = AtomicBool::new(false);
+    let it = Test {
+        first: |row| {
+            let process = row.launch(0);
+            assert_eq!(row.end_of(&process), EXITED);
+            assert!(HAS_MOVED.load(Relaxed), "it has moved in its look")
+        },
+        program: |cx, _| load_code(cx, &code(&[Step::Call([0; 3]); 2])),
+        comes_back: |cx, _| {
+            let here = cx.cpu();
+            LOOKED_ON.store(here.0, Relaxed);
+            // Behind the first call its code is there. Before that, the fault for it brings a look too.
+            if IS_CALLED.load(Relaxed) && !HAS_MOVED.swap(true, Relaxed) {
+                let other = CpuId(1 - here.0);
+                assert!(
+                    cx.thread()
+                        .restrict(&mut cx.at, [other].into_iter().collect())
+                );
+                assert_eq!(cx.cpu(), other, "it has gone to the other one")
+            }
+            true
+        },
+        call: |cx| {
+            let on = LOOKED_ON.load(Relaxed);
+            assert_eq!(
+                on,
+                cx.cpu().0,
+                "its role looked on another CPU than its program ran on"
+            );
+            if IS_CALLED.swap(true, Relaxed) {
+                return cx.end_process(EXITED);
+            }
+            // It loses its CPU, so somebody looks before it goes on.
+            let other = CpuId(1 - cx.cpu().0);
+            assert!(
+                cx.thread()
+                    .restrict(&mut cx.at, [other].into_iter().collect())
+            )
+        },
+        ..PLAIN
+    };
+    runs("a_look_on_another_cpu_doesnt_count", it)
+}
+
+/// A program may be anywhere in its own code when a page is missing, and its thread may lose the CPU until the page is there. So its role
+/// hears that, and not that the program has made a call. Behind a call it hears of the call.
+#[test]
+fn a_fault_that_takes_the_cpu_is_no_call() {
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    /// Nothing is mapped there.
+    const MISSING: u64 = 8;
+    static STOPS: AtomicU32 = AtomicU32::new(0);
+    static LEFT_AT: Mutex<Vec<LeftAt>> = Mutex::new(Vec::new());
+    fn goes_to_the_other_cpu(cx: &mut Cx<'_, Machine>) {
+        LEFT_AT.lock().expect("a panic ends the process").clear();
+        let other = CpuId(1 - cx.cpu().0);
+        assert!(
+            cx.thread()
+                .restrict(&mut cx.at, [other].into_iter().collect())
+        )
+    }
+    fn has_left_at() -> Option<LeftAt> {
+        let all = LEFT_AT.lock().expect("a panic ends the process");
+        all.first().copied()
+    }
+    let it = Test {
+        first: |row| {
+            let process = row.launch(0);
+            assert_eq!(row.end_of(&process), EXITED)
+        },
+        program: |cx, _| {
+            let steps = [Step::Call([0; 3]), Step::Load(MISSING)];
+            load_code(cx, &code(&steps))
+        },
+        comes_back: |_, left_at| {
+            let mut all = LEFT_AT.lock().expect("a panic ends the process");
+            all.push(left_at);
+            false
+        },
+        call: |cx| {
+            STOPS.fetch_add(1, Relaxed);
+            goes_to_the_other_cpu(cx)
+        },
+        // The program does the same step again when this comes back, so it faults a second time.
+        trouble: |cx, _| {
+            if STOPS.fetch_add(1, Relaxed) == 1 {
+                let left_at = has_left_at();
+                assert_eq!(left_at, Some(LeftAt::ACall), "behind a call");
+                return goes_to_the_other_cpu(cx);
+            }
+            let left_at = has_left_at();
+            assert_eq!(left_at, Some(LeftAt::AnyPlace), "behind a fault");
+            cx.end_process(EXITED)
+        },
+        ..PLAIN
+    };
+    runs("a_fault_that_takes_the_cpu_is_no_call", it)
 }
 
 /// One CPU. A program's call wakes a thread of the kernel's own, and that one gets the CPU before the program goes on.
