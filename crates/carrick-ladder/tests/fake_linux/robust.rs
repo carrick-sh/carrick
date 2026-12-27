@@ -259,15 +259,16 @@ fn a_robust_list_runs_before_clear_tid() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, word);
-        host.let_go(word);
-        // Second hold of `NUMBER` catches `clear_tid` during `owner`'s exit.
-        host.hold(word);
+        // Only that store goes on. The hold stays, and catches `clear_tid` during `owner`'s exit.
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         held.sort();
         assert_eq!(held, [word, FIRST], "owner reached clear_tid");
         // Release thread 1 while owner is still held at `clear_tid`: lock0 must ALREADY be marked!
+        // It has looked before `owner` goes on, or `owner` could still mark it in time.
         host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
         host.let_go(word);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
