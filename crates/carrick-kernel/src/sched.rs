@@ -1420,10 +1420,10 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
             None
         } else if disallowed {
             Some(SwitchReason::LeftCpu)
-        } else if from_slice {
-            Some(SwitchReason::SliceEnded)
         } else if voluntary {
             Some(SwitchReason::GaveWay)
+        } else if from_slice {
+            Some(SwitchReason::SliceEnded)
         } else {
             Some(SwitchReason::Preempted)
         };
@@ -2350,6 +2350,63 @@ mod tests {
             queue.common.first,
             Some(NonNull::from(&thread)),
             "hurry must move first of pinned line"
+        );
+    }
+    /// `goes` clears `sliced` inside the lock when no other thread waits for this CPU (point 4).
+    #[test]
+    fn goes_clears_sliced_when_alone() {
+        let mut queue = RunQueue::new(2);
+        let a = seat(CpuId(0));
+        let b = seat(CpuId(0));
+        // SAFETY: `a` and `b` live for the test.
+        unsafe {
+            assert!(
+                queue
+                    .restrict_from(NonNull::from(&a), CpuSet::only(CpuId(0)), None)
+                    .is_some()
+            );
+            assert!(
+                queue
+                    .restrict_from(NonNull::from(&b), CpuSet::only(CpuId(0)), None)
+                    .is_some()
+            );
+        }
+        put_from(&mut queue, &a, CpuId(0));
+        assert_eq!(queue.take(CpuId(0)), Some(NonNull::from(&a)));
+        put_from(&mut queue, &b, CpuId(0));
+        assert!(queue.needs_alarm(CpuId(0)));
+        // Move `b` to CPU 1 so CPU 0 is now alone while `sliced(0)` is still set.
+        // SAFETY: `b` lives for the test.
+        unsafe {
+            assert!(
+                queue
+                    .restrict_from(NonNull::from(&b), CpuSet::only(CpuId(1)), None)
+                    .is_some()
+            );
+        }
+        assert!(!queue.goes(CpuId(0), &a));
+        assert!(
+            !queue.needs_alarm(CpuId(0)),
+            "goes must clear sliced when alone"
+        );
+    }
+    /// An idle CPU checks the front of other CPUs' pinned lines before sleeping (subset rule 2).
+    #[test]
+    fn idle_cpu_steals_front_of_other_pinned_line() {
+        let mut queue = RunQueue::new(3);
+        let thread = seat(CpuId(0));
+        let set = CpuSet(0b011);
+        // SAFETY: `thread` lives for the test.
+        assert!(unsafe {
+            queue
+                .restrict_from(NonNull::from(&thread), set, None)
+                .is_some()
+        });
+        put_from(&mut queue, &thread, CpuId(0));
+        assert_eq!(
+            queue.take(CpuId(1)),
+            Some(NonNull::from(&thread)),
+            "idle cpu must steal front of other pinned line"
         );
     }
 }

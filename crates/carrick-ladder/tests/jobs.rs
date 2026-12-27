@@ -445,6 +445,7 @@ fn a_command_without_an_interrupt() {
 fn an_answer_without_an_interrupt() {
     alone("an_answer_without_an_interrupt", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
         // The stream is full, so the last byte waits until the host has taken the first page.
         let full = Step::Repeat {
             back: 1,

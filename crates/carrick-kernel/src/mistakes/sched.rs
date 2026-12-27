@@ -177,7 +177,7 @@ carrick_wire::mistakes! {
         says "alone on CPU must set no alarm"];
     /// Each queued thread interrupts a busy CPU instead of waiting for slices.
     EachArrivalInterrupts => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
-        says "second arrival must not interrupt"];
+        says "no interrupt"];
     /// At the end of a slice, no other busy CPU without a slice is interrupted.
     OnlyOneCpuTakesTurns => ["carrick-kernel sched::tests::one_interrupt_for_each_slice"
         says "other busy CPU"];
@@ -200,12 +200,12 @@ carrick_wire::mistakes! {
     AnyCpuComingWillDo => ["carrick-kernel model::turns::a_bound_thread_ends_the_turn_of_a_common_one"
         says "sleeps for ever"];
     /// `goes` fails to clear `sliced` inside the CpuL hold (point 4).
-    SlicedClearedOutsideLock => ["carrick-kernel model::turns::an_arrival_beside_a_slices_end"
-        says "sleeps for ever"];
+    SlicedClearedOutsideLock => ["carrick-kernel sched::tests::goes_clears_sliced_when_alone"
+        says "goes must clear sliced when alone"];
     /// `hurry` mistakes the first thread of a pinned line for unqueued (point 2).
     HurryTakesFirstForNotQueued => ["carrick-kernel sched::tests::hurry_moves_first_of_pinned_line"
         says "hurry must move first of pinned line"];
     /// A CPU goes to sleep without peeking at the front of other CPUs' pinned lines (subset rule 2).
-    SleepsWithoutLookingAtOthers => ["carrick-kernel model::turns::an_idle_cpu_beside_two_of_three"
-        says "sleeps for ever"];
+    SleepsWithoutLookingAtOthers => ["carrick-kernel sched::tests::idle_cpu_steals_front_of_other_pinned_line"
+        says "idle cpu must steal front of other pinned line"];
 }

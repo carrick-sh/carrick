@@ -3043,7 +3043,7 @@ fn one_cpu_is_enough_for_an_end() {
     all.ends();
     let program = program(&all.0, begins.0);
     alone("one_cpu_is_enough_for_an_end", || {
-        let (mut host, mut slow) = (with_a_thief(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (at_that_time(with_a_thief(1)), Slow::new(PAGE));
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
         launch(&mut host, 1, [0; 3], &code(&takes));
         slow.serve(&mut host, |_, _| ());
