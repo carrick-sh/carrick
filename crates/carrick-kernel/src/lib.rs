@@ -28,6 +28,7 @@ mod stream;
 mod thread;
 mod time;
 mod trace;
+mod worked;
 
 pub use audit::*;
 pub use boot::*;
@@ -44,3 +45,4 @@ pub use sched::*;
 pub use stream::*;
 pub use thread::*;
 pub use time::{Moment, Now};
+pub use worked::Used;

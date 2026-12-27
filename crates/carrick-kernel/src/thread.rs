@@ -4,6 +4,7 @@ use crate::{
     drain_here,
     process::{Borrowed, Goes, Lent},
     trace::{count, trace},
+    worked::{Share, Used},
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
@@ -53,6 +54,8 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// How much of its time was its program's. Only the thread itself writes it.
+    pub(crate) share: Share<S::U64>,
     /// Whether its program ends because it was refused a page.
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
@@ -148,6 +151,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            share: Share::new(),
             note: Note::default(),
             errand: Errand::new(),
         }
@@ -383,6 +387,15 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
     }
+    /// How long this thread has had a CPU, until now.
+    pub fn used_by_the_thread(&self) -> Used {
+        (self.kernel().sched.used_here)()
+    }
+    /// The same for all threads of this process together, and those that have gone.
+    pub fn used_by_the_process(&mut self) -> Used {
+        let used = self.kernel().sched.used;
+        used(&self.program.process.account, &mut self.at.lend())
+    }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
     pub fn turns_for_nothing(&mut self, turns: u32) {
@@ -467,9 +480,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                 !self.thread.note.is_here(),
                 "PAGE: a program goes on, and it was refused a page",
             );
-            trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            let now = trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            self.thread.share.goes_in(now);
             let trap = S::A::enter_user(self.regs);
-            trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            let now = trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            self.thread.share.comes_out(now);
             self.see_to(trap)
         }
     }

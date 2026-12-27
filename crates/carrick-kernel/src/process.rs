@@ -4,6 +4,7 @@ use crate::{
     ThisCpu, Thread, ThreadId,
     container::Places,
     drain::{drain_here, drain_quietly},
+    worked::Account,
 };
 use carrick_mem::{Map, Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
@@ -45,6 +46,8 @@ pub struct Process<S: Sys> {
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
     container: Ref<Container<S>>,
+    /// How long its threads have worked.
+    pub(crate) account: Account,
 }
 
 /// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
@@ -107,6 +110,7 @@ impl<S: Sys> Process<S> {
             space: Locked::new(CurrentSpace(Some(space))),
             role,
             container,
+            account: Account::new(),
         }
     }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
