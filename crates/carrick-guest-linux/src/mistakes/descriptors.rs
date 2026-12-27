@@ -157,4 +157,13 @@ carrick_wire::mistakes! {
     /// One end of a pipe is there before the other, and a fork comes in between.
     FillsOneByOne => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
         says "a child has one of two files"];
+    /// Concurrent sibling forks are not bounded by `MOST_COPIES`, letting `Table::each_copy` grow unboundedly.
+    UnlimitedCopies => ["carrick-guest-linux descriptors::tests::concurrent_copies_are_bounded"
+        says "extra fork did not wait for a copy slot"];
+    /// A fork that runs out of memory before registering its copy forgets to release its copy slot.
+    NoMemoryKeepsCopySlot => ["carrick-guest-linux descriptors::tests::failed_copy_releases_its_slot"
+        says "slot leaked after NoMemory"];
+    /// A fork that breaks off in the middle forgets to release its copy slot.
+    BrokenCopyKeepsCopySlot => ["carrick-guest-linux descriptors::tests::failed_copy_releases_its_slot"
+        says "slot leaked after breaks_off"];
 }

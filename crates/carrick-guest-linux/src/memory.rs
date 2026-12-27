@@ -4,7 +4,9 @@
 //! `maps`, which makes every mistake it can, and of `mappings`. Each declaration has its call's arguments in the order of
 //! its man page.
 use crate::{
-    CpuOf, LinuxRegs, arguments,
+    CpuOf, LinuxRegs,
+    about::About,
+    arguments,
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
     load::STACK,
@@ -15,13 +17,13 @@ use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewCode, NewRights, PageSize, Resource, Rlimit, Stretch,
+    MoveFlags, NewCode, NewRights, PageSize, Rlimit, Stretch,
 };
 use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
     Ref, Shows, Source, Space, Sys,
 };
-use carrick_sync::{At, ChangeL, Current, Killed, Top};
+use carrick_sync::{At, ChangeL, Current, Killed, Level, Top};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -190,11 +192,14 @@ impl Most {
         (self.addresses, self.data) == (Limit::INFINITY, Limit::INFINITY)
     }
     pub(crate) fn for_the_caller<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Most {
+        Most::of_about(me.about(), &mut cx.at)
+    }
+    fn of_about<S: Sys, H: Level>(about: &About<S>, at: &mut At<'_, H>) -> Most {
         if wrong!(MemoryHasNoLimit) {
             return Most::ANYTHING;
         }
-        let addresses = me.about().limit(&mut cx.at, Resource::AddressSpace);
-        Most::of(addresses, me.about().limit(&mut cx.at, Resource::Data))
+        let (addresses, data) = about.memory_limits(at);
+        Most::of(addresses, data)
     }
     pub fn of(addresses: Rlimit, data: Rlimit) -> Most {
         // The page doesn't say that 0 is no limit of its own, and that then the hard one holds *(record)*.
@@ -219,14 +224,41 @@ fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
     let is_new = runs(rights) && gains;
     !both && !is_new
 }
-fn new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NewCode {
+fn new_code<S: Sys, H: Level>(about: &About<S>, at: &mut At<'_, H>) -> NewCode {
     if wrong!(NewCodeIsAlwaysWelcome) {
         return NewCode::May;
     }
-    me.about().its_memory(&mut cx.at, |its| its.new_code())
+    about.its_memory(at, |its| its.new_code())
 }
-fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
-    new_code(cx, me) != NewCode::May
+fn gets_no_new_code<S: Sys, H: Level>(about: &About<S>, at: &mut At<'_, H>) -> bool {
+    new_code(about, at) != NewCode::May
+}
+/// Carries any policy value read early by a planted mistake into `Space::change` by reference,
+/// keeping the `change` closure's stack frame small on bare targets.
+struct EarlyPolicy {
+    most: Option<Most>,
+    locked: Option<Limit>,
+    no_new_code: Option<bool>,
+}
+impl EarlyPolicy {
+    fn most<S: Sys>(&self, about: &About<S>, at: &mut At<'_, ChangeL>) -> Most {
+        match self.most {
+            Some(most) => most,
+            None => Most::of_about(about, at),
+        }
+    }
+    fn locked<S: Sys>(&self, about: &About<S>, at: &mut At<'_, ChangeL>) -> Limit {
+        match self.locked {
+            Some(locked) => locked,
+            None => about.locked_memory(at),
+        }
+    }
+    fn no_new_code<S: Sys>(&self, about: &About<S>, at: &mut At<'_, ChangeL>) -> bool {
+        match self.no_new_code {
+            Some(no) => no,
+            None => gets_no_new_code(about, at),
+        }
+    }
 }
 /// Whether a new program is one that this process may become, if its new memory gets no new code: no part of it can be written and run.
 /// Its stack may, as on Linux.
@@ -483,7 +515,17 @@ pub fn move_heap<S: Sys>(
     to: Option<UserVa>,
     most: Most,
 ) -> Result<UserVa, Killed> {
+    move_heap_with(space, at, me, to, |_| most)
+}
+fn move_heap_with<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    to: Option<UserVa>,
+    most: impl FnOnce(&mut At<'_, ChangeL>) -> Most,
+) -> Result<UserVa, Killed> {
     space.change(at, me, |all, at| {
+        let most = most(at);
         let [start, end, stack] = must(
             *all.notes,
             "a program's heap begins when the program is loaded",
@@ -565,9 +607,12 @@ pub(crate) fn brk<S: Sys>(
     me: &LinuxThread<S>,
     args: BrkArgs,
 ) -> Result<UserVa, Early> {
-    let most = Most::for_the_caller(cx, me);
+    let about = me.about();
+    let early = wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, &mut cx.at));
     let to = args.end.read();
-    Ok(move_heap(&cx.space, &mut cx.at, &cx.me, to, most)?)
+    Ok(move_heap_with(&cx.space, &mut cx.at, &cx.me, to, |at| {
+        early.unwrap_or_else(|| Most::of_about(about, at))
+    })?)
 }
 arguments! {
     pub(crate) struct MmapArgs<C: Cpu> {
@@ -816,15 +861,19 @@ where
         }
     };
     let MapRights(rights) = args.rights.read();
-    let locked = me.about().locked_memory(&mut cx.at);
-    let no_new_code = gets_no_new_code(cx, me);
-    let most = Most::for_the_caller(cx, me);
+    let about = me.about();
+    let early = EarlyPolicy {
+        most: wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, &mut cx.at)),
+        locked: wrong!(LockedLimitReadBeforeChange).then(|| about.locked_memory(&mut cx.at)),
+        no_new_code: wrong!(NewCodeReadBeforeChange).then(|| gets_no_new_code(about, &mut cx.at)),
+    };
     let who = &cx.me;
     let done = cx.space.change(&mut cx.at, who, |all, at| {
         let range = goes_to(all, at, who, wanted, (place, pages))?;
         if flags.is_locked() {
-            may_lock(pages, locked)?
+            may_lock(pages, early.locked(about, at))?
         }
+        let most = early.most(about, at);
         let is_too_early = match its_pages {
             Pages(1) => wrong!(TheLimitsComeBeforeTheFile),
             _ => wrong!(TheLimitsComeBeforeTheOffset),
@@ -835,8 +884,7 @@ where
         }
         reaches(file.as_ref(), its_pages, offset, pages)?;
         let kind = flags.kind()?;
-        let is_private = kind == MapKind::Private;
-        let is_new_code = no_new_code && !is_old_code(rights, None);
+        let is_new_code = early.no_new_code(about, at) && !is_old_code(rights, None);
         if is_new_code && wrong!(NewCodeComesBeforeTheFile) {
             return Err(Errno::EACCES.into());
         }
@@ -850,35 +898,53 @@ where
         } else {
             Promise::NotYet
         };
-        let kept = Kept {
-            over_a_file: is_private && source.is_some(),
-            is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
-            ..promise.into()
-        };
-        let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
-        if !is_too_late && !may_map(all, at, who, most, range, rights, kept)? {
-            if wrong!(ALimitMakesRoomFirst) {
-                all.unmap(at, who, range).map_err(refused)?
-            }
-            return Err(Errno::ENOMEM.into());
-        }
-        if its_pages != Pages(1) {
-            let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
-            return Err(why.into());
-        }
-        let what = match source {
-            source if is_private => Mapped::Private(source),
-            Some(source) => Mapped::Shared(source),
-            None => Mapped::Shared(shared(all, at, who, range, promise)?),
-        };
-        put(all, at, who, range, (rights, what), kept)?;
-        Ok(range.start)
+        mmap_put(
+            all,
+            at,
+            who,
+            (most, range, rights),
+            (promise, kind, offset, its_pages),
+            source,
+        )
     });
     done.map_err(|why| match why {
         Denied::Early(why) => why,
         // It's a file, so it can't be of another kind.
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
+}
+fn mmap_put<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    who: &Current<'_, S>,
+    (most, range, rights): (Most, VaRange, Option<Rights>),
+    (promise, kind, offset, its_pages): (Promise, MapKind, MapOffset, Pages),
+    source: Option<Source<S>>,
+) -> Result<UserVa, Denied> {
+    let is_private = kind == MapKind::Private;
+    let kept = Kept {
+        over_a_file: is_private && source.is_some(),
+        is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
+        ..promise.into()
+    };
+    let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
+    if !is_too_late && !may_map(all, at, who, most, range, rights, kept)? {
+        if wrong!(ALimitMakesRoomFirst) {
+            all.unmap(at, who, range).map_err(refused)?
+        }
+        return Err(Errno::ENOMEM.into());
+    }
+    if its_pages != Pages(1) {
+        let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
+        return Err(why.into());
+    }
+    let what = match source {
+        source if is_private => Mapped::Private(source),
+        Some(source) => Mapped::Shared(source),
+        None => Mapped::Shared(shared(all, at, who, range, promise)?),
+    };
+    put(all, at, who, range, (rights, what), kept)?;
+    Ok(range.start)
 }
 /// Maps it there, if there is a promise for all that the program may write to.
 fn put<S: Sys>(
@@ -1037,10 +1103,17 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
-    let no_new_code = gets_no_new_code(cx, me);
-    let most = Most::for_the_caller(cx, me);
+    let about = me.about();
+    let early = EarlyPolicy {
+        most: wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, &mut cx.at)),
+        locked: None,
+        no_new_code: wrong!(MprotectNewCodeReadBeforeChange)
+            .then(|| gets_no_new_code(about, &mut cx.at)),
+    };
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
+        let no_new_code = early.no_new_code(about, at);
+        let most = early.most(about, at);
         let (range, rights) = match rights {
             NewRights::These(rights) => (range, rights),
             NewRights::GrowsDown(rights) => (and_all_below(all, at, who, range)?, rights),
@@ -1149,6 +1222,18 @@ pub(crate) fn mremap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    mremap_in(&cx.space, &mut cx.at, &cx.me, me.about(), args)
+}
+fn mremap_in<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    about: &About<S>,
+    args: MremapArgs<CpuOf<S>>,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let (flags, from) = (args.flags.read()?, args.at.read());
     let (old, new) = (args.old.read().or_none(), args.new.read().or_none());
     let is_other = matches!(flags, MoveFlags::LeavesZeros { .. }) && new != old;
@@ -1156,10 +1241,13 @@ where
         return Err(Errno::EINVAL.into());
     }
     let start = from.start().ok_or(Errno::EFAULT)?;
-    let most = Most::for_the_caller(cx, me);
-    let about = me.about();
-    let me = &cx.me;
-    let (goes, moved) = cx.space.change(&mut cx.at, me, |all, at| {
+    let early = EarlyPolicy {
+        most: wrong!(LimitsReadBeforeChange).then(|| Most::of_about(about, at)),
+        locked: None,
+        no_new_code: None,
+    };
+    let (goes, moved) = space.change(at, me, |all, at| {
+        let most = early.most(about, at);
         let page = VaRange {
             start,
             pages: Pages(1),
@@ -1182,36 +1270,61 @@ where
         if new == old && place.is_none() {
             return Ok((start, None));
         }
-        let Stretch::Whole(range) = stretch else {
-            let why = if new < old {
-                Errno::EINVAL
-            } else {
-                Errno::EFAULT
-            };
-            return Err(why.into());
-        };
-        let pages = new.pages();
-        let its = VaRange {
-            pages: pages.map_or(range.pages, |new| new.min(range.pages)),
-            ..range
-        };
-        let goes = match place {
-            Some(to) => elsewhere(all, at, me, most, its, to, flags)?,
-            None if new < old => start,
-            None => longer(all, at, me, most, its, pages.ok_or(Errno::ENOMEM), flags)?,
-        };
-        // Last, because it needs no memory any more: it's in no mapping with what goes.
-        let cut_off = UserVa::new(its.end()).map(|start| VaRange::up_to(start, range.end()));
-        let cut_off = cut_off.filter(|cut_off| cut_off.pages.0 > 0);
-        if let Some(cut_off) = cut_off.filter(|_| !wrong!(WhatIsCutOffStays)) {
-            all.unmap(at, me, cut_off).map_err(refused)?
-        }
-        Ok::<_, Early>((goes, Some(its)))
+        mremap_move(
+            all,
+            at,
+            me,
+            about,
+            most,
+            (start, stretch, old, new),
+            (place, flags),
+        )
     })?;
-    if let Some(pages) = moved {
-        about.its_way_back_moves(&mut cx.at, pages, goes)
+    if let Some(pages) = moved.filter(|_| wrong!(WayBackMovesOutsideChange)) {
+        about.its_way_back_moves(at, pages, goes)
     }
     Ok(goes)
+}
+fn mremap_move<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    about: &About<S>,
+    most: Most,
+    (start, stretch, old, new): (UserVa, Stretch, Length, Length),
+    (place, flags): (Option<VaRange>, MoveFlags),
+) -> Result<(UserVa, Option<VaRange>), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let Stretch::Whole(range) = stretch else {
+        let why = if new < old {
+            Errno::EINVAL
+        } else {
+            Errno::EFAULT
+        };
+        return Err(why.into());
+    };
+    let pages = new.pages();
+    let its = VaRange {
+        pages: pages.map_or(range.pages, |new| new.min(range.pages)),
+        ..range
+    };
+    let goes = match place {
+        Some(to) => elsewhere(all, at, me, most, its, to, flags)?,
+        None if new < old => start,
+        None => longer(all, at, me, most, its, pages.ok_or(Errno::ENOMEM), flags)?,
+    };
+    if !wrong!(WayBackMovesOutsideChange) {
+        about.its_way_back_moves(at, its, goes)
+    }
+    // Last, because it needs no memory any more: it's in no mapping with what goes.
+    let cut_off = UserVa::new(its.end()).map(|start| VaRange::up_to(start, range.end()));
+    let cut_off = cut_off.filter(|cut_off| cut_off.pages.0 > 0);
+    if let Some(cut_off) = cut_off.filter(|_| !wrong!(WhatIsCutOffStays)) {
+        all.unmap(at, me, cut_off).map_err(refused)?
+    }
+    Ok((goes, Some(its)))
 }
 /// An old length of 0: shared memory gets a second place, and stays at the first one. mremap(2) has that under its bugs, and says
 /// that programs use it. `first` is the first page. All pages of the new place count for the limits *(record: `remaps shared`)*.
