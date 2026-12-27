@@ -439,16 +439,16 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
-    /// `settle` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_WAKE` returns 0.
+    /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
     WakeSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
-            says "FUTEX_WAKE must count a rearming sleeper as woken",
+            says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
-            says "FUTEX_WAKE must count a rearming sleeper as woken"];
-    /// `shift` skips a `wait_with_rearm` waiter whose word was claimed by an alert, so `FUTEX_REQUEUE` fails to move it.
+            says "I3: a re-arming waiter left its queue without a result"];
+    /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
     RequeueSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
-            says "FUTEX_REQUEUE must move a rearming sleeper",
+            says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
-            says "FUTEX_REQUEUE must move a rearming sleeper"];
+            says "I3: a re-arming waiter left its queue without a result"];
 }
