@@ -1,7 +1,7 @@
 {
   "program": "taken_away",
   "arch": "aarch64",
-  "program_sha256": "3c5e63744f1f7610610c472cc83e13697e32e0439c1da25e7a430855f10fc583",
+  "program_sha256": "48c17272d10681fec9154fc1976d2b9155baae6dcd7d8ed3eab3fc567493e73b",
   "args": [
     "reads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b196b5ef873bc09b5a18fd508927e9439f6ed3a1bb1182b4967b6cd71076085b",
+    "by_sha256": "cd6a3765a8ff395f62ea41a9093f2a4df1ae2161979136cc29bb2b139e9614d4",
     "noticed": [
       57,
       59,

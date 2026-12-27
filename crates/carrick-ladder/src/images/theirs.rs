@@ -58,6 +58,15 @@ pub const ALL: &[Facts] = &[
         theirs("debian-grep", "usr/bin/grep", &["root", "/etc/passwd"]),
     ),
     as_on_linux(Debian, theirs("debian-id", "usr/bin/id", &[])),
+    // glibc's `popen`, so its `posix_spawn` with `clone3`: a child in its parent's memory. The shells here use `vfork` or `fork`.
+    as_on_linux(
+        Debian,
+        theirs(
+            "debian-sed_starts",
+            "usr/bin/sed",
+            &["1e echo from a child", "/etc/debian_version"],
+        ),
+    ),
     // A script of Debian's own.
     as_on_linux(
         Debian,
@@ -146,6 +155,17 @@ pub const ALL: &[Facts] = &[
     as_on_linux(Alpine, shell("alpine-waits_behind", WAITS_BEHIND)),
     as_on_linux(Alpine, shell("alpine-waits_for_it", WAITS_FOR_IT)),
     as_on_linux(Alpine, shell("alpine-traps", TRAPS)),
+    // musl's `system` and `popen`, in both directions, so its `posix_spawn` with `clone`. Not `cat`: that asks for `sendfile` first.
+    as_on_linux(
+        Alpine,
+        theirs(
+            "alpine-awk_starts",
+            "usr/bin/awk",
+            &[
+                "BEGIN { print system(\"exit 3\"); \"echo from a child\" | getline x; print x; print \"to a child\" | \"head -1\" }",
+            ],
+        ),
+    ),
     lists_all(Alpine, "alpine-lists"),
 ];
 const _: () = assert!(

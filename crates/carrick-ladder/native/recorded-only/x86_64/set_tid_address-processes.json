@@ -1,11 +1,11 @@
 {
   "program": "set_tid_address",
   "arch": "x86_64",
-  "program_sha256": "27d4c0f0f19ffee151e578ab182c4b9865e62fd6fc9d6261f0ade4a24ebed293",
+  "program_sha256": "20ab7a2ffa106e9c214e5ea748acb448b9d27e0aeb07e84bd32d59e8e5f98dd5",
   "args": [
     "processes"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f340e4c3a7d712ff8b49b3c915ee364a2f85485bd53adddca0159c92d0119d33",
+    "by_sha256": "dc5598c2d7723518511444697b7c36310829e8af570c34d6311a71ba7e264192",
     "noticed": [
       0,
       1,

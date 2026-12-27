@@ -206,8 +206,19 @@ impl<S: Sys> Process<S> {
         // In a hold of its own, and the other one may do the same just now.
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
-        let (its, goes) = self.members.with(at, |members, at| members.retires(at, me));
-        if wrong!(ALeavingThreadStays) && matches!(goes, Goes::Others) {
+        let (its, goes, stays) = self.members.with(at, |members, at| {
+            let (its, goes) = members.retires(at, me);
+            // One of each process, or there would be no memory left before anybody counts.
+            let only_one_is_left = || {
+                let first = members.all.starting_at(&ThreadId::NONE);
+                first.is_some_and(|(id, _)| members.has_only(*id))
+            };
+            let was_killed =
+                || matches!(members.phase, Phase::Ending(end) if end.how != How::Exited);
+            let one_stays = wrong!(AKilledThreadStays) && was_killed() && only_one_is_left();
+            (its, goes, wrong!(ALeavingThreadStays) || one_stays)
+        });
+        if stays && matches!(goes, Goes::Others) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             core::mem::forget(its);
         } else {

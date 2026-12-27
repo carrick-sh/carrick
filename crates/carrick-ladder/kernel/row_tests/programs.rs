@@ -2,7 +2,7 @@
 use super::{
     BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
     RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
-    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, turn,
+    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -133,9 +133,17 @@ impl Row<'_, '_, '_> {
             let computes = self.toy(toy!("toy_spins"));
             self.has_loaded(&computes);
             if n % 2 == 0 {
-                the_other_cpu_computes()
+                the_other_cpu_computes();
+                let other = 1 - Cpu::cpu().id.0;
+                self.kill_and_check_rung(
+                    &computes,
+                    other,
+                    n,
+                    "the kill did not ring the computing CPU",
+                );
+            } else {
+                self.kill_it_computes(&computes, n);
             }
-            self.kill_it_computes(&computes, n);
             // It loads, and waits meanwhile.
             let loads = self.launch(Does::SleepOnce);
             self.wait_for_turn(FIRST);
@@ -166,9 +174,25 @@ impl Row<'_, '_, '_> {
             "how a killed program ended"
         );
     }
+    /// Kills a program already computing on `other`, asserts at the kill itself that `other` was
+    /// rung (so a leftover alarm cannot mask a missing or misdirected nudge), and still checks
+    /// that the program ends in time.
+    fn kill_and_check_rung(&mut self, process: &Process<Machine>, other: u32, n: u32, msg: &str) {
+        loiter(n as i32 % 64 * 64);
+        let before = trace_heads();
+        process.end(self.at, Kill::Asked);
+        let after = trace_heads();
+        assert!(rung_between(before, after, other), "{msg}");
+        assert_eq!(
+            self.end_in_time(process),
+            KILLED,
+            "how a killed program ended"
+        );
+    }
     /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
-    /// interrupt at its new CPU. In every second round the kill waits until it computes for certain, and in the
-    /// others it may come just before that.
+    /// interrupt at its new CPU. In every second round we assert at the kill itself that its new CPU was
+    /// rung (even if a leftover alarm rescues the round), and in the others the kill may come just before
+    /// it enters user mode.
     ///
     /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
@@ -188,11 +212,20 @@ impl Row<'_, '_, '_> {
             spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
             assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
             if n % 2 == 0 {
-                the_other_cpu_computes()
+                self.end_of(&keeper);
+                the_other_cpu_computes();
+                let other = 1 - Cpu::cpu().id.0;
+                self.kill_and_check_rung(
+                    &process,
+                    other,
+                    n,
+                    "the kill did not ring the program's new CPU",
+                );
+            } else {
+                self.kill_it_computes(&process, n);
+                self.end_of(&keeper);
             }
-            self.kill_it_computes(&process, n);
             self.give_turn_to(NOBODYS);
-            self.end_of(&keeper);
             round_done();
         }
     }
@@ -296,4 +329,32 @@ fn the_other_cpu_computes() {
     let other = 1 - Cpu::cpu().id.0;
     let computes = || last_event(other) == Event::EnterUser as u32;
     spin_until_or("a program has loaded, and never computes", computes)
+}
+
+fn trace_heads() -> [u64; 2] {
+    [
+        trace_of(0).next.load(Acquire),
+        trace_of(1).next.load(Acquire),
+    ]
+}
+
+/// True if `nudge` wrote `Event::Wake(cpu, 1)` on either CPU's trace ring between `before` and `after`.
+fn rung_between(before: [u64; 2], after: [u64; 2], cpu: u32) -> bool {
+    for src in 0..2u32 {
+        let ring = trace_of(src);
+        let len = ring.entries.len();
+        let mut idx = before[src as usize];
+        let end = after[src as usize];
+        while idx < end {
+            let entry = &ring.entries[idx as usize % len];
+            if entry.event.load(Relaxed) == Event::Wake as u32
+                && entry.a.load(Relaxed) == cpu as u64
+                && entry.b.load(Relaxed) == 1
+            {
+                return true;
+            }
+            idx += 1;
+        }
+    }
+    false
 }
