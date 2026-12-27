@@ -261,6 +261,10 @@ impl<S: Sys> Kernel<S> {
         }
         self.times.at(now)
     }
+    /// So long is this many ticks of the counter.
+    pub fn time_of(&self, ticks: Ticks) -> Duration {
+        ticks.since_zero(self.times.hz)
+    }
     /// So much later than now.
     pub fn moment_after(&self, time: Duration) -> Moment {
         Moment::since_zero(self.now().since_zero.saturating_add(time))

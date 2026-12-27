@@ -93,8 +93,9 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::the_most_pages_are_known" says "the most pages after a page that came alone",
         "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
     /// Two threads touch a page each at the same time, and both write down the same new count.
-    TwoTouchesCountOnce => [
-        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    TwoTouchesCountOnce => ["carrick-mem counts::tests::two_come_at_once" says "both count"];
+    /// One page goes and another one comes. Whoever asks beside that sees the second, and doesn't see that the first has gone.
+    ALaterPageIsSeenAlone => ["carrick-mem counts::tests::whoever_asks_never_hears_of_too_many" says "more than there ever were"];
     /// Memory goes, and nobody has noted how much there was.
     ThePeakGoesWithItsPages => [
         "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap",
@@ -770,10 +771,12 @@ carrick_wire::mistakes! {
     /// A fork keeps the list from its first mapping to its last page, and never gives way.
     AForkIsOnePiece => [
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
-        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_fork" says "a long fork on one CPU"];
     /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
     AForkKeepsItsCpu => [
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way",
+        "carrick-ladder a_kill_comes_in_the_middle_of_a_long_fork" says "a long fork on one CPU",
         "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
     ATouchGoesOnBesideAFork => [

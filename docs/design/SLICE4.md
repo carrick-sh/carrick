@@ -836,7 +836,7 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 
 **Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.
 
-**Processor time.** At each switch the clock is read once and the thread's sum grows: that is exact. How much of it was the *program's* needs a look at the clock at each way in and out of the kernel. The trace makes these today (`trace.rs:13–25`), and #4742 wants to save them on arm64. **Whoever does #4742 has to know that this uses them.** Without them the split would come from where each slice's end found the thread, which is coarser, and getrusage(2) promises no more.
+**Processor time.** At each switch the clock is read once and the thread's sum grows: that is exact. How much of it was the *program's* needs a look at the clock at each way in and out of the kernel. The trace makes these today (`trace.rs:13–25`), and #4742 wants to save them on arm64. **Whoever does #4742 has to know that this uses them.** Without them the split would come from where each slice's end found the thread, which is coarser, and getrusage(2) promises no more. `carrick-kernel/src/worked.rs` keeps the sums. The clock is read in the hold of the run queue's lock in which a thread gets a CPU or leaves it, a process has one sum of its own, and whoever asks looks only at the CPUs that run a thread of it.
 
 | Call | What we say |
 |---|---|
@@ -846,9 +846,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | `getcpu` | the CPU, and node 0. Either place may be null |
 | `getrusage` | for the process and the thread: both times. The children that somebody has waited for are slice 5's (owner, 2026-12-27). A thread that has gone still counts for its process *(asked)*. The other fields are 0 where we don't count, which getrusage(2) knows of real Linux too |
 | the times in `wait4` and `waitid` | slice 5, with the children's (owner, 2026-12-27) |
-| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one |
+| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. The clocks of other processes, by their numbers, come with `getrusage` |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 
@@ -1124,6 +1124,8 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
 
+**How it was built (2026-12-27).** `replaced` is called `execve_threads`. A program comes to thousands of places, and most are alike: the same thread, about the same call, at the same step. `stumble.rs` lists these kinds by itself, sends a run to the first place of each, and names any kind that it has left out (`EACH_KIND`).
+
 ---
 
 ### 4.16 The demonstration, the counts and Docker (A)
@@ -1351,9 +1353,10 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 
 It closes when
 
-- the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs, and takes at most twice Docker's time,
+- the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
 - all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Three of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`,
-- the exact counts of 4.16 hold, and `contended` and `trees` take at most twice Docker's time,
+- the exact counts of 4.16 hold,
+- the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
 - no row of 3.4 is open,

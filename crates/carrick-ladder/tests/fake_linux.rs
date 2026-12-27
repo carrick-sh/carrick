@@ -2279,12 +2279,12 @@ fn a_bad_place_for_the_zone_keeps_the_time() {
         )
     })
 }
-/// Nobody counts yet how long a thread has worked. So a program that asks for that hears that nobody has written it, and we do
-/// too: for its own two clocks, and for that of process 1 by its number.
+/// Nobody says yet how long another process has worked. So a program that asks for that hears that nobody has written it, and we do
+/// too: here for process 1 by its number.
 #[test]
 fn a_clock_that_nobody_counts_is_unwritten() {
     const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
-    let clocks = [2, 3, OF_PROCESS_1];
+    let clocks = [OF_PROCESS_1];
     let mut all = Family::new();
     let begins = all.here();
     for clock in clocks {
@@ -2300,6 +2300,78 @@ fn a_clock_that_nobody_counts_is_unwritten() {
             Gaps::unwritten(each),
             "calls that nobody has written"
         )
+    })
+}
+/// How long the process has had a CPU, and how long the thread.
+pub(crate) const CPU_TIMES: [u64; 2] = [2, 3];
+impl Family {
+    /// It has worked for so many seconds, and so has its only thread.
+    fn has_worked(&mut self, seconds: u64) {
+        for clock in CPU_TIMES {
+            self.sees(clock, [seconds, 0])
+        }
+    }
+}
+/// There is one CPU. A parent has it for a second, and its child waits for it. Then its slice is over. The child has the CPU for another
+/// second, and now the parent waits. The clock moves only then, so each of them has worked for exactly one. `worked` asks real Linux, where
+/// nobody can hold them like this.
+#[test]
+fn only_a_cpu_makes_time() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.has_worked(0);
+    all.comes_to(SECOND);
+    all.has_worked(1);
+    all.ends();
+    let begins = all.here();
+    all.has_worked(0);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.has_worked(1);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("only_a_cpu_makes_time", || {
+        let mut host = linux_then(1);
+        let mut slow = Slow::new(PAGE);
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, SECOND] {
+            only_one_is_at(&host, at);
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A parent sleeps until its child has worked for a second, on another CPU.
+#[test]
+fn a_sleep_makes_no_time() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.has_worked(1);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.has_worked(0);
+    all.ends();
+    alone("a_sleep_makes_no_time", || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        host.hold(FIRST);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // Then the parent sleeps, and the child is there.
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.time_passes(Ticks(FakeCpu::HZ));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
     })
 }
 /// Where a process is about to end, which has something in the page there. So nothing takes it into the kernel in between, where it
@@ -3228,18 +3300,23 @@ fn whoever_closes_many_gives_way() {
             const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
             const THIRD: u64 = SECOND + 16;
             let mut slow = Slow::new(PAGE);
-            host.hold(FIRST);
-            host.hold(SECOND);
-            host.hold(THIRD);
+            for at in [FIRST, SECOND, THIRD, BEFORE_CLOSING] {
+                host.hold(at)
+            }
             launch_linux(&mut host, job, [0, 1, 2], way);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, THIRD);
             host.let_go(THIRD);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, SECOND);
+            // The host has answered all by now. The child takes that interrupt on its way to the next place. If it came later, the child
+            // could lose its CPU for it, and begin to close with a new slice.
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, BEFORE_CLOSING);
             // Advance the stopped clock by one slice so closing gives way at its first breath.
             host.time_passes(SLICE);
-            host.let_go(SECOND);
+            host.let_go(BEFORE_CLOSING);
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, FIRST);
             if is_killed {
@@ -3263,6 +3340,8 @@ fn whoever_closes_many_gives_way() {
         stop(host)
     })
 }
+/// The child of [`closes_many`] is here when it has nothing more to do than to close.
+const BEFORE_CLOSING: u64 = SECOND + 24;
 /// The launch of a parent whose child makes this call, and has all of them. The parent comes to [`FIRST`] in the middle.
 /// Afterwards the child, or its new program, has none of them.
 fn closes_many(closes: [u64; 3]) -> LinuxLaunch {
@@ -3302,9 +3381,16 @@ fn closes_many(closes: [u64; 3]) -> LinuxLaunch {
     // Fault SECOND's page in `child` before stopping at SECOND so resuming does not page-fault before `closes`.
     all.0.push(Step::Load(SECOND + 8));
     all.comes_to(SECOND);
+    all.waits_for_nobody();
+    all.comes_to(BEFORE_CLOSING);
     all.asks(closes, ().into());
     has_none(&mut all);
+    // It wants the CPU again and again until its parent has collected the child, so somebody is always there for whom the child's slice ends.
     let helper = all.here();
+    all.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+    all.0.push(Step::Call([KILL, 2, 0]));
+    let gone = Answer::from(Errno::ESRCH).register();
+    all.0.push(Step::Until { back: 2, n: gone });
     all.ends();
     let begins = all.here();
     all.moves(WRITE, [1, 1], FAR, bytes(1));
@@ -4045,17 +4131,27 @@ impl Much {
             }
             Much::Pages => {
                 all.maps([AT, 10 * BLOCK], READ_AND_WRITE, 0, true);
-                let each = (0..10).map(|n| Step::Store((AT + n * BLOCK).into(), 1));
-                all.0.extend(each)
+                self.is_used(all)
             }
+        }
+    }
+    /// After a fork nobody may write to a page any more, and the next fork has nothing to do there. Then it can be over in one piece. So
+    /// a program that is to fork for long writes to each block again.
+    fn is_used(self, all: &mut Family) {
+        if let Much::Pages = self {
+            let each = (0..10).map(|n| Step::Store((MANY_PAGES + n * BLOCK).into(), 1));
+            all.0.extend(each)
         }
     }
 }
 /// There is one CPU. A program with much of something has a child that waits for the CPU, and makes a call that takes long. The child
 /// writes a byte into a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the call gives way,
 /// the byte is there right after it.
+///
+/// `uses` comes after the fork and before the clock moves. In the call itself the program is to be in the kernel only once.
 fn a_long_call(
     comes: impl FnOnce(&mut Family),
+    uses: impl FnOnce(&mut Family),
     child_check: impl FnOnce(&mut Family),
     calls: impl FnOnce(&mut Family, Begin),
 ) -> (Family, Begin) {
@@ -4072,6 +4168,7 @@ fn a_long_call(
     comes(&mut all);
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
+    uses(&mut all);
     // Hold after the fork so the child is queued (arming the slice) and the test can advance the clock.
     all.comes_to(BEFORE_LONG_CALL);
     calls(&mut all, grandchild);
@@ -4086,6 +4183,7 @@ fn long_forks() -> [(String, (Family, Begin)); 3] {
     EACH.map(|much| {
         let forks = a_long_call(
             |all| much.comes(all),
+            |all| much.is_used(all),
             |all| all.asks([GETPGID, 3, 0], Errno::ESRCH.into()),
             |all, grandchild| all.forks(grandchild, 3),
         );
@@ -4159,7 +4257,7 @@ impl Changes {
 /// It changes its memory.
 fn long_changes(all: &[Changes]) -> Vec<(String, (Family, Begin))> {
     let each = all.iter().map(|how| {
-        let changes = a_long_call(|all| how.comes(all), |_| (), |all, _| how.does(all));
+        let changes = a_long_call(|all| how.comes(all), |_| (), |_| (), |all, _| how.does(all));
         (format!("a long change gives way: {how:?}"), changes)
     });
     each.collect()

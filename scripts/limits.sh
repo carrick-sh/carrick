@@ -3,7 +3,8 @@
 # nobody hears what it would have said. So a job that comes close has to be split before that.
 #
 # And it fails if another job has failed, was cancelled or never began. So whoever lands something has one job to look at.
-# RESULTS says how each of them ended, as `toJSON(needs)` in the workflow. Only a job that is for documents alone may be skipped.
+# RESULTS says how each of them ended, as `toJSON(needs)` in the workflow. Only a job that is for documents alone may be skipped,
+# and in a quick run those that only the full set has. `scripts/tier.sh` says which of the two a run is, and the last line here repeats it.
 #
 # In CI it is the job `limits`, the last one of checks.yml. `limits.sh RUN` looks at any run, with the limits that this
 # tree has. `limits.sh - WORKFLOW` takes the times from its input, a line for each job: the seconds, or `-`, and its name.
@@ -31,6 +32,7 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
         if (in_jobs && /^  [a-z0-9-]+:$/) { job = $1; sub(/:/, "", job); limit[job] = 0 }
         if (/^    timeout-minutes: [0-9]+/) limit[job] = $2
         if (/^    if: needs.what.outputs.code == .false.$/) for_documents[job] = 1
+        if (/^    if: needs.what.outputs.full == .true.$/) { for_full[job] = 1; tiers = 1 }
         if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
         next
     }
@@ -58,12 +60,21 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
             split(line[i], word, "\"")
             if (line[i] ~ /^  "[a-z0-9-]+": [{]$/) job = word[2]
             if (line[i] ~ /^    "result": "/) result[job] = word[4]
+            if (job == "what" && line[i] ~ /^      "(full|later)": "/) says[word[2]] = word[4]
         }
+        if (tiers && (ours || lines) && says["full"] !~ /^(true|false)$/) wrong("nobody says whether this was the full set")
         for (job in limit) {
             if (job == "limits" || !(ours || lines)) continue
             if (!(job in result)) wrong("nobody says how " job " ended")
             else if (result[job] == "skipped" && job in for_documents) continue
+            else if (result[job] == "skipped" && job in for_full && says["full"] == "false") left_out = left_out " " job
             else if (result[job] != "success") wrong(job " did not pass: " result[job])
+        }
+        if (tiers && says["full"] == "true") print "This was the full set for this branch. Only a batch tries every planted mistake."
+        if (tiers && says["full"] == "false") {
+            what_next = "Only a batch gets all of it."
+            if (says["later"] == "true") what_next = "This change needs the full set before it joins a batch: mark the pull request as ready, and re-run all jobs."
+            print "::notice title=Quick run::This was a QUICK run, and not the full set: nobody ran" left_out ". Most planted mistakes were left out too: only those that the change is about were tried, and none of the arm64 CPU. " what_next
         }
         exit bad
     }' "$workflow" -

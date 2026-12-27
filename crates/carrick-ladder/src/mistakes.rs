@@ -64,6 +64,10 @@ carrick_wire::mistakes! {
         says "a call that this CPU hasn't got"];
     /// The list names the place, and the test goes wherever chance wants all the same.
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
+    /// The budget of a program ends before all kinds of its places have had their turn, and chance decides which ones have.
+    AKindIsLeftToChance => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "chance decides about these"];
+    /// No run was sent to some kind of place, and the test is green.
+    NobodyMissesAKind => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "nobody hears of a kind"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -191,6 +195,9 @@ carrick_wire::mistakes! {
     /// That is a few nanoseconds, so the mistake waits there until one has come.
     AWakeFallsInTheGap => ["carrick-ladder no_wake_falls_between_the_last_look_and_the_sleep"
         says "a wake got lost"];
+    /// The test stops the clock in two steps: it looks at the time, and then it says that the clock stands there. A CPU looks in between,
+    /// and hears of an earlier time after that. It waits there until one has.
+    TheClockGoesBack => ["carrick-ladder a_clock_that_stops_never_goes_back" says "time went back"];
     /// Every CPU sets CPU 0's alarm.
     OneAlarmForAll => ["carrick-ladder each_cpu_has_an_alarm_of_its_own"
         says "it has another's alarm"];

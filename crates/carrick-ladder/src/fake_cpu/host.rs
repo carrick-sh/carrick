@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Relaxed, Release},
+        atomic::Ordering::{Acquire, Release},
     },
 };
 
@@ -272,15 +272,27 @@ impl Host {
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
-        let Ticks(now) = self.machine.now();
-        let stands = now.max(1);
-        self.machine.stands.store(stands, Relaxed);
-        Ticks(stands)
+        let mut stands = self.machine.stands.write().expect("nobody panics here");
+        let now = stands.unwrap_or_else(|| self.machine.runs());
+        #[cfg(carrick_planted)]
+        if carrick_wire::wrong!(TheClockGoesBack) {
+            // A CPU looks at it after this one, and before it stands.
+            drop(stands);
+            let began = std::time::Instant::now();
+            while self.machine.seen.load(std::sync::atomic::Ordering::Relaxed) <= now.0 {
+                assert!(began.elapsed().as_secs() < 60, "no CPU looks at the clock");
+                std::thread::yield_now()
+            }
+            stands = self.machine.stands.write().expect("nobody panics here");
+        }
+        *stands = Some(now);
+        now
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
-        let before = self.machine.stands.fetch_add(by.0, Relaxed);
-        assert!(before != 0, "nobody has stopped the clock")
+        let mut stands = self.machine.stands.write().expect("nobody panics here");
+        let Ticks(before) = stands.expect("nobody has stopped the clock");
+        *stands = Some(Ticks(before + by.0))
     }
     /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
     pub fn ring_due(&mut self) -> usize {
