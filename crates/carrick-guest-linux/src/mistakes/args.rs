@@ -38,4 +38,10 @@ carrick_wire::mistakes! {
     /// Even a short `writev` or `readv` list asks the heap for memory instead of staying on the stack.
     SmallPiecesNeedMemory => ["carrick-guest-linux calls::small_writev_and_readv_need_no_memory"
         says "small writev and readv must take no heap pieces"];
+    /// A bad length of `clone3`'s record is EFAULT if the place is bad too.
+    TheSizeComesAfterThePlace => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    /// Whoever has a longer record than this kernel knows can't ask for anything, though the rest of it is 0.
+    ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    /// A program asks `clone3` for something that this kernel hasn't heard of, and never learns that it hasn't got it.
+    NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
 }

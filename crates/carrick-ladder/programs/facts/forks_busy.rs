@@ -35,5 +35,14 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("forks_busy")
             })
         },
+        // The number is the thread's rounds here, and there are 10 children.
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            ..Facts::of(Case {
+                name: "forks_busy-rounds",
+                args: &["3000 fork writes 1 every 300"],
+                ..Case::plain("forks_busy")
+            })
+        },
     ],
 );

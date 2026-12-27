@@ -23,8 +23,8 @@ use carrick_sync::{
     At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL, Timers, Top,
 };
 use carrick_wire::{
-    Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
-    Verb, bytes_of,
+    Command, Count, CpuId, Cursor, End, HostError, How, News, Offer, PersonalityName, Request,
+    StartError, Verb, bytes_of,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -530,8 +530,29 @@ fn a_killer_keeps_its_cpu() {
         serve(&mut host, &mut slow);
         for n in 1..=TIMES {
             let cpu = only_one_is_at(&host, NEXT);
+            let other = CpuId(1 - cpu.0);
             let before = host.counts()[Count::Switch as usize];
-            goes_on(&mut host, &mut slow, NEXT, THERE);
+            // Hold the sleeping CPU before it leaves idle so it cannot pop the child before the
+            // killer decides whether to give way; otherwise `EachWakerGivesWay` can slip through.
+            host.hold_woken(other);
+            host.hold(THERE);
+            host.let_go(NEXT);
+            serve(&mut host, &mut slow);
+            let mut want = [(cpu, THERE), (other, Host::WOKEN + u64::from(other.0))];
+            want.sort_by_key(|&(id, _)| id.0);
+            let mut got = host.held();
+            got.sort_by_key(|&(id, _)| id.0);
+            assert_eq!(
+                got, want,
+                "killer at THERE and sleeping CPU held at WOKEN for kill {n}"
+            );
+            assert_eq!(
+                host.counts()[Count::Switch as usize] - before,
+                0,
+                "only the child needs a CPU, kill {n}"
+            );
+            host.let_go_woken(other);
+            serve(&mut host, &mut slow);
             let switches = host.counts()[Count::Switch as usize] - before;
             assert_eq!(switches, 1, "only the child needs a CPU, kill {n}");
             assert_eq!(only_one_is_at(&host, THERE), cpu, "the killer's CPU");

@@ -382,6 +382,38 @@ pub fn record_of_on_linux(
     }
     Ok(record)
 }
+/// Compares one run of `case` on `arch` and `kernel` against the kept record (or calls `on_new`
+/// if no record exists yet or a `Form::First` record has nothing refused yet). Used directly by
+/// `tests/native.rs::agrees`, and tested on a fake Linux 6.12 kernel with a 7.0 run digest so
+/// `AgreesIgnoresOlderLinux` watches `agrees`'s real record lookup on every machine.
+pub fn ask_case(
+    case: &Case,
+    arch: TargetArch,
+    kernel: &str,
+    run: &RunDigest,
+    on_new: impl FnOnce(&Case, NativeRecord, RecordError) -> Result<ask::Answer, RecordError>,
+) -> Result<ask::Answer, RecordError> {
+    let (form, recorded) = (case.form, case.recorded_as());
+    let record = if wrong!(AgreesIgnoresOlderLinux) {
+        record_of(&recorded, arch)
+    } else {
+        record_of_on_linux(&recorded, arch, kernel)
+    };
+    let record = match record {
+        // It may say something else than its case does as process 1. So this is no record of that.
+        Err(why) if why.is_a_gap() && form != recorded.form => return Ok(ask::Answer::Waits),
+        Err(why) if why.is_a_gap() => {
+            let observed = record_from_run(&recorded, arch, kernel.to_owned(), run)?;
+            return on_new(&recorded, observed, why);
+        }
+        record => record?,
+    };
+    compare_run(&record, kernel, run)?;
+    if form == Form::First && !is_asked(&record, arch)? {
+        return on_new(&recorded, record, RecordError::NothingRefused);
+    }
+    Ok(ask::Answer::Same)
+}
 fn kept(case: &Case, path: &Path) -> Result<String, RecordError> {
     fs::read_to_string(path).map_err(|why| {
         if why.kind() != io::ErrorKind::NotFound {

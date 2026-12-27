@@ -95,7 +95,20 @@ pub fn not_in_one(all: &[String], parts: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Refuses any word before `--` that is neither a flag, the value of `-p`/`--test`/`--exclude`,
+/// Flags that `scripts/checks.sh` may pass to `cargo test` before `--`.
+const ALLOWED_FLAGS: &[&str] = &[
+    "--locked",
+    "--no-fail-fast",
+    "--all-targets",
+    "--workspace",
+    "--lib",
+    "--bins",
+    "--examples",
+    "--benches",
+    "--doc",
+];
+
+/// Refuses any word before `--` that is neither an allowed flag, the value of `-p`/`--test`/`--exclude`,
 /// nor the `test` subcommand immediately following `RUSTC_BOOTSTRAP=...`.
 fn check_before_dash(asked: &[String]) -> Result<(), String> {
     if wrong!(ABareWordIsFine) {
@@ -122,10 +135,13 @@ fn check_before_dash(asked: &[String]) -> Result<(), String> {
             expects_value = true;
             continue;
         }
-        if word.starts_with('-') {
+        if ALLOWED_FLAGS.contains(&word.as_str()) {
             continue;
         }
-        return Err(format!("{asked:?} chooses by bare word {word:?}"));
+        return Err(format!("{asked:?} chooses by {word:?}"));
+    }
+    if expects_value {
+        return Err(format!("{asked:?} ends without a value"));
     }
     Ok(())
 }

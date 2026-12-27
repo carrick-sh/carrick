@@ -19,7 +19,8 @@
 #
 # GitHub's machines run Linux 7.0, so they cannot renew a second record for an older release (such as `*-linux-6.12.json`).
 # On a machine running that release, delete the stale older record, run `scripts/ask-linux.sh --here NAME > log 2>&1` (the
-# records go to stderr), and then `cargo run --locked -p carrick-ladder --bin take_records < log`.
+# records go to stderr), and then `cargo run --locked -p carrick-ladder --bin take_records < log`. To add the first
+# older-Linux record for a CPU, add the version and CPU to `otherwise_on_linux` first.
 set -eu
 cd "$(dirname "$0")/.."
 name=carrick-sh/carrick

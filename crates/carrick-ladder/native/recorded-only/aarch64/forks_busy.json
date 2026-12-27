@@ -1,7 +1,7 @@
 {
   "program": "forks_busy",
   "arch": "aarch64",
-  "program_sha256": "48ab408e28320ce4d2afbc57dc18fec51740868c8fe42040f979fb2962e77f51",
+  "program_sha256": "8099f0c2fc678a2fb23bb8c78cdf36f71d456f6a7bbe625fd01527a8d8e6f42e",
   "args": [
     "20 fork maps 1"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c345dd8fb74cf412cd59dc05db928899808528ca9fc4adcdf11bf226bf5340b2",
+    "by_sha256": "778733bc237129e4e4c75b624d02e366264639653d6e5119262847ac82414dbe",
     "noticed": [
       64,
       98,

@@ -90,7 +90,10 @@ pub(crate) fn set_robust_list<S: Sys>(
 ) -> Result<(), Early> {
     args.len.read()?;
     let head = args.head.read();
-    me.about().sets_robust_list(&mut cx.at, head);
+    me.process
+        .family
+        .member
+        .sets_robust_list(&mut cx.at, me.family.called.tid(), head);
     Ok(())
 }
 arguments! {
@@ -111,12 +114,12 @@ pub(crate) fn get_robust_list<S: Sys>(
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    let head = match about(cx, me, args.who.read()?)? {
-        FoundAbout::Mine(its) => its.robust_list(&mut cx.at),
-        FoundAbout::Another(its) => its
-            .robust_list_for_another(&mut cx.at)
-            .ok_or(Errno::EPERM)?,
-    };
+    let who = args.who.read()?;
+    let head = me
+        .process
+        .family
+        .member
+        .robust_list(&mut cx.at, who, me.family.called.tid())?;
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
     args.head.read().put(cx, head)?;
