@@ -102,6 +102,7 @@ carrick_wire::mistakes! {
     /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
     NobodyPassesItOn => [
         "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "somebody could take a signal, and never hears of it",
+        "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on",
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "exiting thread passed the signal to its sibling"];
     /// Another thread has its process's name from now on, and its signals have moved along with that. A walk on its way through the process has

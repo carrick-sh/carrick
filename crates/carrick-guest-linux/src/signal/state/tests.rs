@@ -709,6 +709,9 @@ impl Crowd {
     }
     fn holds_back(&mut self, at: &mut At<'_, Top>, who: Nth) {
         let these = self.some();
+        self.changes_mask(at, who, these)
+    }
+    fn changes_mask(&mut self, at: &mut At<'_, Top>, who: Nth, these: SignalSet) {
         let orphan = self.it.all.with(at, |all, at| {
             let shared = all.for_process;
             let one = all.one_mut(who);
@@ -852,3 +855,109 @@ fn walks_that_take_turns_miss_nobody() {
     })
 }
 const ROUNDS: u32 = 2_000;
+/// SIGCONT or a stop signal is on its way through a process, and the last thread, which it hasn't reached yet, makes another one. The walk
+/// doesn't go to that one. Then its maker is gone for the signal: it leaves, holds it back or sleeps. This tries every moment for both.
+/// In the end everybody else leaves too. The new thread has heard of the signal, and what the signal takes back doesn't wait for it.
+///
+/// Or the opposite signal comes for the new thread alone, at the same moment. That one is newer, so only that one waits.
+#[test]
+fn a_thread_made_beside_a_walk_misses_nothing() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Then {
+        Leaves,
+        HoldsItBack,
+        Sleeps,
+        TheOppositeComes,
+    }
+    const THREADS: u64 = 7;
+    const STOP: Signal = Signal::SIGTSTP;
+    const CONT: Signal = Signal::SIGCONT;
+    alone("signal::state::tests::a_thread_made_beside_a_walk_misses_nothing", || {
+        Fake::run(SETUP, |_, at, _| {
+            let mut meetings = 0;
+            for (signal, opposite) in [(CONT, STOP), (STOP, CONT)] {
+                for then in [Then::Leaves, Then::HoldsItBack, Then::Sleeps, Then::TheOppositeComes] {
+                    for (made, gone) in (0..6).flat_map(|made| (made..6).map(move |gone| (made, gone))) {
+                        let both = SignalSet::from(signal).with(opposite.into());
+                        let it = with_threads(at, THREADS, both);
+                        it.wants(at, STOP, catches());
+                        it.wants(at, CONT, catches());
+                        // Each has one that the signal takes back.
+                        for n in 1..=THREADS {
+                            let walk = it.is_sent_one(at, opposite, To::Thread(nth(n)));
+                            assert!(walk.is_over(), "this few threads take one hold")
+                        }
+                        let maker = nth(THREADS);
+                        it.holds_back_only(at, maker, opposite.into());
+                        let live = (1..=THREADS).map(nth).collect();
+                        let (sleep, walks) = (Vec::new(), Vec::new());
+                        let mut all = Crowd { it, live, sleep, walks, dice: Dice(1) };
+                        let small = &mut Budget(Crowd::LOOKS);
+                        let walk = all.it.is_told(at, None, (signal, To::Process), small);
+                        all.keeps(walk.ok().expect("each has a handler"));
+                        let mut new = None;
+                        for hold in 0..6 {
+                            if hold == made {
+                                meetings += usize::from(!all.walks.is_empty());
+                                all.makes_one(at, maker);
+                                new = all.live.last().copied()
+                            }
+                            if hold == gone {
+                                match then {
+                                    Then::Leaves => all.leaves(at, maker),
+                                    Then::HoldsItBack => all.changes_mask(at, maker, both),
+                                    Then::Sleeps => all.sleep.push(maker),
+                                    Then::TheOppositeComes => {
+                                        let to = To::Thread(new.expect("it's there"));
+                                        let small = &mut Budget(Crowd::LOOKS);
+                                        let walk = all.it.is_told(at, None, (opposite, to), small);
+                                        all.keeps(walk.ok().expect("each has a handler"))
+                                    }
+                                }
+                            }
+                            all.a_walk_goes_on(at);
+                            // If it sleeps and was told, it finds that it can't take the signal.
+                            if all.sleep.contains(&maker) {
+                                all.looks(at, maker)
+                            }
+                        }
+                        while !all.walks.is_empty() {
+                            all.a_walk_goes_on(at)
+                        }
+                        let new = new.expect("it's there");
+                        // Before the others leave, because whoever does passes on what it could have taken.
+                        let is_told = (all.it.all).with(at, |all, _| all.one(new).is_told.get());
+                        for one in all.live.clone() {
+                            if one != new {
+                                all.leaves(at, one)
+                            }
+                        }
+                        let (for_process, for_it) = (all.it.all)
+                            .with(at, |all, _| (all.for_process, all.one(new).for_thread));
+                        assert!(all.walks.is_empty(), "nobody has anything to pass on");
+                        let Crowd { it, .. } = all;
+                        drop(it);
+                        own_errands(&mut at.lend());
+                        let wants = match then {
+                            Then::TheOppositeComes => (SignalSet::EMPTY, opposite.into()),
+                            Then::Leaves | Then::HoldsItBack | Then::Sleeps => {
+                                (signal.into(), SignalSet::EMPTY)
+                            }
+                        };
+                        let when = "made and gone after so many holds";
+                        assert_eq!(
+                            (for_process, for_it),
+                            wants,
+                            "what waits for a new thread behind {signal:?}, {then:?}, {when}: {made}, {gone}"
+                        );
+                        assert!(
+                            is_told || then == Then::TheOppositeComes,
+                            "a new thread never hears of {signal:?}, {then:?}, {when}: {made}, {gone}"
+                        )
+                    }
+                }
+            }
+            assert!(meetings > 40, "only {meetings} were made beside a walk")
+        });
+    })
+}
