@@ -16,10 +16,7 @@ pub(crate) enum Leaves<'a, 'b, S: Sys> {
     /// The thread is exiting for good (`ThreadRole::ending`).
     ForGood(&'a mut Exiting<'b, S>),
     /// The sole remaining thread is replacing its memory with a new program (`execve`).
-    ForAnotherProgram(
-        &'a mut Cx<'b, S>,
-        #[expect(dead_code, reason = "proves sole thread")] &'a Sole,
-    ),
+    ForAnotherProgram(&'a mut Cx<'b, S>, &'a Sole),
 }
 impl<S: Sys> Leaves<'_, '_, S> {
     fn at(&mut self) -> At<'_, Drain> {
@@ -46,14 +43,20 @@ impl<S: Sys> Leaves<'_, '_, S> {
     fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
         match self {
             Leaves::ForGood(exiting) => exiting.read_user(range, to),
-            Leaves::ForAnotherProgram(cx, _) => cx.read_user(range, to),
+            Leaves::ForAnotherProgram(cx, sole) => {
+                if wrong!(ExecveWalkEndsOnKill) {
+                    carrick_mem::Transfer::new(&cx.space, range).get(&mut cx.at, &cx.me, to)
+                } else {
+                    cx.read_user_sole(sole, range, to)
+                }
+            }
         }
     }
     /// Bare: a word of the program's, that means something only to its personality.
     fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
         match self {
             Leaves::ForGood(exiting) => exiting.user_u32(at, op),
-            Leaves::ForAnotherProgram(cx, _) => cx.user_u32(at, op),
+            Leaves::ForAnotherProgram(cx, sole) => cx.user_u32_sole(sole, at, op),
         }
     }
     fn has_no_memory(&mut self) {

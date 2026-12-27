@@ -171,7 +171,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, Ours::Put(*from))
+        self.copy(at, me, Ours::Put(*from), crate::space::OnKill::End)
     }
     /// All of `from`, or nothing: a number, which Linux writes in one go. It may begin in one page and end in the next. Both pages
     /// are made ready before the first byte goes there, the first page first: if that one is missing or read-only, the second stays
@@ -216,7 +216,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         me: &Current<'_, S>,
         from: &[u8],
     ) -> Result<(), AccessError> {
-        self.copy(at, me, Ours::PutBytes(from))
+        self.copy(at, me, Ours::PutBytes(from), crate::space::OnKill::End)
     }
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
@@ -225,7 +225,17 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, Ours::Get(*to))
+        self.copy(at, me, Ours::Get(*to), crate::space::OnKill::End)
+    }
+    /// Fills `to` from the program, staying in any wait on `Space::change` even if this thread is
+    /// killed. Intended only for the kernel's leaving/`Sole` helpers.
+    pub fn get_staying<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        self.copy(at, me, Ours::Get(*to), crate::space::OnKill::Stay)
     }
     /// Piece by piece.
     fn copy<H: MayWaitForever>(
@@ -233,6 +243,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         ours: Ours<'_>,
+        on_kill: crate::space::OnKill,
     ) -> Result<(), AccessError> {
         let len = ours.len();
         check(len <= self.left, "a copy longer than what is left");
@@ -244,7 +255,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             }
             let some = self.piece.len.min(len - copied);
             let part = must(ours.part(copied, some), "a part of what is left");
-            self.copy_in_one(at, me, part)?;
+            self.copy_in_one(at, me, part, on_kill)?;
             copied += some
         }
         Ok(())
@@ -257,6 +268,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         ours: Ours<'_>,
+        on_kill: crate::space::OnKill,
     ) -> Result<(), AccessError> {
         let (len, access) = (ours.len(), ours.access());
         if len > 0 {
@@ -297,7 +309,10 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                 part(copied, piece).by_hand(&theirs);
                 piece
             };
-            match self.space.with_page(at, me, place(copied), access, held) {
+            match self
+                .space
+                .with_page_on_kill(at, me, place(copied), access, on_kill, held)
+            {
                 Ok(_) if wrong!(RepairForgetsTheRest) => copied = len,
                 Ok(done) => copied += done,
                 Err(why) => break Err(why),

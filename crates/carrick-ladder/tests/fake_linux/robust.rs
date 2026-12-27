@@ -686,3 +686,322 @@ fn a_pending_lock_is_marked_when_an_entry_has_no_memory() {
         || without_memory_from(SECOND, &program(&all.0, begins.0)),
     )
 }
+
+/// What the owner's process has done with the pages of its robust list before ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Before {
+    /// Its page table has no entry for the list's page yet.
+    NothingTouched,
+    /// The list starts with a private COW lock that needs a copy before the shared lock.
+    PrivateLockFirst,
+}
+
+/// A thread owns a robust lock that another process waits for and ends its whole process while a
+/// sibling is in the middle of a long fork holding `Space::change`.
+fn an_owner_ends_beside_a_fork(before: Before) {
+    let head = u64::from(AREA);
+    let shared = head + 0x40;
+    let word = shared + WORD_OFFSET;
+    let private = FAR;
+    let first = if before == Before::PrivateLockFirst {
+        private
+    } else {
+        shared
+    };
+    let mut all = Family::new();
+    let copy = all.here();
+    all.ends();
+    let owner = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
+    let child = all.here();
+    if before != Before::NothingTouched {
+        all.0.push(Step::Store(head + 16, 0));
+        all.finds_at(private + WORD_OFFSET, 3);
+    }
+    super::very_many_mappings(&mut all, 100);
+    all.adds(owner, 3, NUMBER);
+    all.forks(copy, 4);
+    all.ends();
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    for (at, what) in [
+        (head, first),
+        (head + 8, WORD_OFFSET),
+        (head + 16, 0),
+        (private, shared),
+        (private + WORD_OFFSET, 3),
+        (shared, head),
+        (word, 3 | FUTEX_WAITERS),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(child, 2);
+    all.does(futex(word as u32, WAIT, (3 | FUTEX_WAITERS) as u32));
+    all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_one_that(2, 5 << 8);
+    all.ends();
+    let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    let &(_, news) = slow.news.last().expect("the launch");
+    assert_eq!(
+        news, EXITED,
+        "the other process still waits for the lock: {before:?}"
+    );
+    stop(host)
+}
+
+#[test]
+fn a_killed_owner_marks_its_lock_beside_a_fork() {
+    alone(
+        "robust::a_killed_owner_marks_its_lock_beside_a_fork",
+        || {
+            an_owner_ends_beside_a_fork(Before::NothingTouched);
+        },
+    )
+}
+
+#[test]
+fn a_killed_owner_with_private_lock_first_beside_a_fork() {
+    alone(
+        "robust::a_killed_owner_with_private_lock_first_beside_a_fork",
+        || {
+            an_owner_ends_beside_a_fork(Before::PrivateLockFirst);
+        },
+    )
+}
+
+/// `execve` with a `Sole` in hand walks its robust list while another thread sharing the same
+/// space (via `vfork`) is in the middle of a long fork, and a `SIGKILL` arrives during the walk.
+/// The lock must still be marked `FUTEX_OWNER_DIED | FUTEX_WAITERS` and the sleeper woken.
+#[test]
+fn an_execve_marks_its_lock_beside_a_vfork_child() {
+    const VFORK: u64 = 0x4111; // CLONE_VM | CLONE_VFORK | SIGCHLD
+    let head = u64::from(AREA);
+    let shared = head + 0x40;
+    let word = shared + WORD_OFFSET;
+    let wake_b = RO_PAGE;
+    let wake_k = RO_PAGE + 8;
+
+    let mut next = Family::new();
+    let starts = next.here();
+    next.ends();
+
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
+
+    // `vfork` child (`pid = 5`, sole thread of its process): touches `FAR`, registers robust list
+    // (on untouched `AREA`), waits on `wake_b`, then calls `execve` (gets `Sole` immediately and
+    // hits `Space::change` held by `forker`).
+    let borrower = all.here();
+    all.0.push(Step::Load(FAR));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.does(futex(wake_b, WAIT, 0));
+    all.does([EXECVE, FAR, 0]);
+    all.ends();
+
+    // Second thread of `child` (`tid = 4`): waits at `FIRST` until `parent`, `killer`, and
+    // `borrower` are all asleep, then wakes `borrower` and `killer` and immediately starts a long
+    // fork (holding `Space::change` across its first yield).
+    let forker = all.here();
+    all.comes_to(FIRST);
+    all.asks(futex(wake_b, WAKE, 1), so_many(1));
+    all.asks(futex(wake_k, WAKE, 1), so_many(1));
+    all.forks(grandchild, 6);
+    all.leaves();
+
+    // `child` (`pid = 2`): creates many mappings, spawns `forker`, then `vfork`s `borrower`.
+    let child = all.here();
+    super::very_many_mappings(&mut all, 100);
+    all.adds(forker, 4, NUMBER);
+    all.0.push(Step::Call([CLONE, VFORK, 0]));
+    all.back(borrower, 5);
+    all.waits_for_one_that(5, SIGKILL);
+    all.0.push(Step::Call(futex(NUMBER, WAIT, 4)));
+    all.finds_at(NUMBER.into(), 0);
+    all.ends();
+
+    // Killer thread in parent (`tid = 3`): sleeps on `wake_k`, then kills `borrower` (`pid = 5`).
+    let killer = all.here();
+    all.does(futex(wake_k, WAIT, 0));
+    all.does([KILL, 5, SIGKILL]);
+    all.leaves();
+
+    // Parent (`pid = 1`): maps shared `AREA` and `RO_PAGE`, writes list owned by `pid = 5`,
+    // forks `child`, spawns `killer`, sleeps on `word`.
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.asks(
+        [MMAP, with_a_third(RO_PAGE, 3), len],
+        UserVa::new(u64::from(RO_PAGE))
+            .expect("a user address")
+            .into(),
+    );
+    for (at, what) in [
+        (head, shared),
+        (head + 8, WORD_OFFSET),
+        (head + 16, 0),
+        (shared, head),
+        (word, 5 | FUTEX_WAITERS),
+        (u64::from(wake_b), 0),
+        (u64::from(wake_k), 0),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(child, 2);
+    let num_killer = NUMBER + 0x20;
+    all.adds(killer, 3, num_killer);
+    all.does(futex(word as u32, WAIT, (5 | FUTEX_WAITERS) as u32));
+    all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_a_good_one(2);
+    all.0.push(Step::Call(futex(num_killer, WAIT, 3)));
+    all.finds_at(num_killer.into(), 0);
+    all.ends();
+
+    let first = file(b"/other\0", &all.0, begins.0);
+    let other = file(b"", &next.0, starts.0);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&other)
+    };
+    let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    alone(
+        "robust::an_execve_marks_its_lock_beside_a_vfork_child",
+        || {
+            let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &image);
+            slow.serve(&mut host, |_, _| ());
+            // `parent`, `killer`, and `borrower` are all asleep; only `forker` is held at `FIRST`.
+            // Releasing `FIRST` lets `forker` queue `borrower`, queue `killer`, and immediately hold
+            // `Space::change` in `fork`.
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let &(_, news) = slow.news.last().expect("the launch");
+            assert_eq!(news, EXITED, "execve beside vfork child marked the lock");
+            stop(host)
+        },
+    )
+}
+
+/// A program that was refused memory checks its note BEFORE waiting on `Space::change`: even while
+/// a sibling holds `Space::change` in a long fork, the refused thread returns `NoMemory` without
+/// entering that wait.
+#[test]
+fn a_refused_owner_does_not_wait_for_a_change() {
+    const LIST: u32 = 0x5000_0000;
+    const OTHER: u32 = 0x6000_0000;
+    let wake = NUMBER + 0x40;
+    let mut all = Family::new();
+    let copy = all.here();
+    all.ends();
+    let owner = all.here();
+    all.does([SET_ROBUST_LIST, LIST.into(), HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.asks(futex(wake, WAKE, 1), so_many(1));
+    all.0.push(Step::Store(OTHER.into(), 1));
+    all.leaves();
+    let child = all.here();
+    for at in [LIST, OTHER] {
+        all.maps([at, PAGE as u32], 3, 0, true);
+    }
+    super::very_many_mappings(&mut all, 100);
+    all.0.push(Step::Store(wake.into(), 0));
+    all.adds(owner, 3, NUMBER);
+    all.does(futex(wake, WAIT, 0));
+    all.forks(copy, 4);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.ends();
+    alone("robust::a_refused_owner_does_not_wait_for_a_change", || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+
+/// Waits for time slices (#5195) on `main`: on one CPU, computing programs stand ahead of a
+/// `vfork` child in a long fork (and in a second round, 17+ siblings), while the killed parent
+/// needs a page repair for its robust lock. Without time slices, the computing programs never
+/// yield the CPU to the `Space::change` holder.
+#[test]
+#[ignore = "waits for time slices (#5195) on main"]
+fn a_killed_owner_ends_behind_computing_programs() {
+    const VFORK: u64 = 0x4111; // CLONE_VM | CLONE_VFORK | SIGCHLD
+    let head = u64::from(AREA);
+    let shared = head + 0x40;
+    let word = shared + WORD_OFFSET;
+    let mut all = Family::new();
+
+    // Computing program: tight loop until killed by parent after waking from the robust lock.
+    let spinner = all.here();
+    let loop_here = all.here();
+    all.0.push(Step::Until {
+        back: loop_here.0 - loop_here.0,
+        n: 0,
+    });
+    all.ends();
+
+    let copy = all.here();
+    all.ends();
+    let borrower = all.here();
+    all.forks(copy, 6);
+    all.ends();
+
+    let owner = all.here();
+    super::very_many_mappings(&mut all, 100);
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.0.push(Step::Call([CLONE, VFORK, 0]));
+    all.back(borrower, 5);
+    all.ends();
+
+    let killer = all.here();
+    all.does([KILL, 4, SIGKILL]);
+    all.leaves();
+
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    for (at, what) in [
+        (head, shared),
+        (head + 8, WORD_OFFSET),
+        (head + 16, 0),
+        (shared, head),
+        (word, 4 | FUTEX_WAITERS),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(spinner, 2);
+    all.forks(spinner, 3);
+    all.forks(owner, 4);
+    let num_killer = NUMBER + 0x20;
+    all.adds(killer, 7, num_killer);
+    all.does(futex(word as u32, WAIT, (4 | FUTEX_WAITERS) as u32));
+    all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.does([KILL, 2, SIGKILL]);
+    all.does([KILL, 3, SIGKILL]);
+    all.waits_for_one_that(2, SIGKILL);
+    all.waits_for_one_that(3, SIGKILL);
+    all.waits_for_one_that(4, SIGKILL);
+    all.ends();
+
+    alone(
+        "robust::a_killed_owner_ends_behind_computing_programs",
+        || {
+            let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let &(_, news) = slow.news.last().expect("the launch");
+            assert_eq!(news, EXITED, "killed owner ended behind computing programs");
+            stop(host)
+        },
+    )
+}

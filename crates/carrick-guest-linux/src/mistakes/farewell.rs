@@ -33,4 +33,8 @@ carrick_wire::mistakes! {
     /// Running out of memory on one lock word stops the robust list walk instead of continuing to later locks.
     NoMemoryEndsTheWalk => ["carrick-ladder robust::a_robust_list_goes_on_without_memory"
         says "a child without memory is killed, and the first one hears so"];
+    /// During `execve`, walking the robust list ends on a kill instead of staying through an
+    /// in-progress `Space::change`.
+    ExecveWalkEndsOnKill => ["carrick-ladder robust::an_execve_marks_its_lock_beside_a_vfork_child"
+        says "execve beside vfork child marked the lock"];
 }

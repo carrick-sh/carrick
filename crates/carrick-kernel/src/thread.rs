@@ -3,7 +3,7 @@ use crate::{
     First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
     drain::catch_up,
     drain_here,
-    process::{Goes, Lent},
+    process::{Goes, Lent, Sole},
     trace::{count, trace},
 };
 use carrick_arch::{Access, Arch, Trap, UserOp, UserRegs, UserVa};
@@ -433,27 +433,42 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         true
     }
-    /// One word of the program's memory, in one step. Same as [`Exiting::user_u32`].
+    /// One word of the program's memory, in one step, while the sole remaining thread is leaving
+    /// its old space (`execve`). Same as [`Exiting::user_u32`], staying through kills on
+    /// `Space::change`.
     ///
     /// Bare: a word of the program's, that means something only to its personality.
-    pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
+    pub fn user_u32_sole(
+        &mut self,
+        sole: &Sole,
+        at: UserVa,
+        op: UserOp,
+    ) -> Result<u32, AccessError> {
         user_u32_in(
             &mut self.at,
             &self.me,
             &self.space,
             &self.thread.note,
+            Staying::from_sole(sole),
             at,
             op,
         )
     }
-    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy. Same as
-    /// [`Exiting::read_user`].
-    pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
+    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy, while the sole
+    /// remaining thread is leaving its old space (`execve`). Same as [`Exiting::read_user`],
+    /// staying through kills on `Space::change`.
+    pub fn read_user_sole(
+        &mut self,
+        sole: &Sole,
+        range: UserRange,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
         read_user_in(
             &mut self.at,
             &self.me,
             &self.space,
             &self.thread.note,
+            Staying::from_sole(sole),
             range,
             to,
         )
@@ -651,6 +666,7 @@ impl<S: Sys> Exiting<'_, S> {
             &self.me,
             &self.space,
             &self.thread.note,
+            Staying::from_exiting(),
             at,
             op,
         )
@@ -665,6 +681,7 @@ impl<S: Sys> Exiting<'_, S> {
             &self.me,
             &self.space,
             &self.thread.note,
+            Staying::from_exiting(),
             range,
             to,
         )
@@ -688,9 +705,22 @@ impl<S: Sys> Exiting<'_, S> {
     }
 }
 
+/// Proof that this thread is leaving its current address space (via [`Exiting`] or [`Sole`]) and
+/// may stay in a wait on `Space::change` even if killed. Cannot be constructed by normal calls.
+#[derive(Clone, Copy)]
+struct Staying(());
+impl Staying {
+    fn from_exiting() -> Self {
+        Staying(())
+    }
+    fn from_sole(_sole: &Sole) -> Self {
+        Staying(())
+    }
+}
+
 /// Tries the CPU's own access first. If that fails and the thread's program was already refused
-/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more; otherwise
-/// runs `repair`.
+/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
+/// before entering any wait on `Space::change`); otherwise runs `repair`.
 fn user_access<S: Sys, T>(
     note: &Note<S>,
     try_cpu: impl FnOnce() -> Option<T>,
@@ -711,6 +741,7 @@ fn user_u32_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
+    _staying: Staying,
     addr: UserVa,
     op: UserOp,
 ) -> Result<u32, AccessError> {
@@ -724,7 +755,7 @@ fn user_u32_in<S: Sys>(
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
             || {
-                let done = space.resolve(at, me, addr, access);
+                let done = space.resolve_staying(at, me, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
@@ -743,6 +774,7 @@ fn read_user_in<S: Sys>(
     me: &Current<'_, S>,
     space: &Space<S>,
     note: &Note<S>,
+    _staying: Staying,
     range: UserRange,
     to: &Racy<'_>,
 ) -> Result<(), AccessError> {
@@ -766,6 +798,6 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get(at, me, to),
+        || Transfer::new(space, range).get_staying(at, me, to),
     )
 }

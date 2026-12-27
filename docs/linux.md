@@ -632,6 +632,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If walking a thread's robust list needs a page and the machine has none, the whole process ends with `SIGKILL` (`OutOfMemory`), including during `execve`. A program that was refused memory reads its list without asking for more, and the walk continues past entries or locks that need memory so locks on already-mapped shared pages are still marked and woken.
   *Why:* Every waiter in private memory ends with the process, while waiters in other processes share a lock whose page is already mapped because this thread wrote to it to take the lock. Continuing without a separate kernel reserve keeps other processes from hanging.
 
+- **How long a killed thread's end can take beside a `vfork` child.**
+  While a leaving thread (or `execve` with its `Sole`) walks its robust list, each page access that needs a repair waits for any in-progress mapping or `fork` change on that address space without ending on its own kill. Across up to 2,048 entries (about 6,000 accesses), a `vfork` child that keeps starting long mapping changes can delay its killed parent for minutes, though never for ever. Stopping the machine kills the `vfork` child too, so the machine can still be stopped promptly.
+  *Why:* Ending the wait on the leaving thread's own kill would leave shared robust locks unmarked and hang waiters in other processes; taking the change lock once per page avoids holding it across the whole walk.
+
 - **`poll` at the last bytes of an input.**
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
