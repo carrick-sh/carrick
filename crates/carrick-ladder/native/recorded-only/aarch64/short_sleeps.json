@@ -1,0 +1,36 @@
+{
+  "program": "short_sleeps",
+  "arch": "aarch64",
+  "program_sha256": "df26e8f2cd9da705947aebae21ffee3b2e519979f75d5c3f410db9b7aaa5cb5d",
+  "args": [
+    "40"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "9cbe0d09b8bd0f6f8eca511372dc26aca1105335b956bcd55370cef472e8f6ae",
+  "stdout": "so many sleeps 40\n  ended too early 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "76101769d0dba4a006196bc1f1f6aa0c6a19ef6d0673e8edc1fa557cda752b34",
+    "noticed": [
+      64,
+      98,
+      101,
+      113,
+      115,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

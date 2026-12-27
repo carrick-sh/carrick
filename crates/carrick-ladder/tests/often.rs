@@ -49,7 +49,7 @@ const LIMIT: HangLimit = HangLimit::secs(24 * 60 * 60);
 ///
 /// No mistake: it is `cases_that_run_already` with more runs, and that one has them.
 #[test]
-#[ignore = "@@TWO@@"]
+#[ignore = "it takes about 4 minutes on KVM"]
 fn two_threads_a_hundred_thousand_times() {
     very_often("two_threads", 100_000)
 }
@@ -60,7 +60,7 @@ fn two_threads_a_hundred_thousand_times() {
 ///
 /// No mistake: it is `cases_that_run_already` with more rounds, and that one has them.
 #[test]
-#[ignore = "@@MUTEX@@"]
+#[ignore = "it takes about 6 minutes on KVM"]
 fn a_million_rounds_with_a_mutex() {
     in_one_process("mutex_rounds", 1_000_000, "rounds, and none was wrong")
 }
@@ -68,7 +68,7 @@ fn a_million_rounds_with_a_mutex() {
 ///
 /// No mistake: it is `cases_that_run_already` with more sleeps, and that one has them.
 #[test]
-#[ignore = "@@SLEEPS@@"]
+#[ignore = "it takes about half a minute on KVM"]
 fn a_million_sleeps_and_none_ends_early() {
     in_one_process(
         "short_sleeps",
@@ -82,6 +82,8 @@ fn a_million_sleeps_and_none_ends_early() {
 fn in_one_process(name: &'static str, times_in_all: u64, words: &'static str) {
     // Each of four threads has as many as the others.
     let half = times(times_in_all).div_ceil(2).next_multiple_of(4);
+    // Its build is no part of what a test takes.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let (case, linux) = already(name);
         let [fewer] = case.args else {
@@ -115,6 +117,8 @@ fn in_one_process(name: &'static str, times_in_all: u64, words: &'static str) {
 /// So many runs of a case, half of them in each machine. Each does what it does on Linux.
 fn very_often(name: &'static str, times_in_all: u64) {
     let all = times(times_in_all);
+    // Its build is no part of what a test takes.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let (case, linux) = already(name);
         let begin = Instant::now();
