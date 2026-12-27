@@ -326,7 +326,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 2. The same rows are measured again with 4 and with 8 CPUs: `touches`, apart and together, with threads and with processes. One more row counts wakes between threads.
 3. If more than 10% of the time on 8 CPUs is still waiting, the free frames get a lock of their own first (`HeapL`). Then it's measured again. The run queue, the gates and an object's pages come after that, and the counts by level say which.
 
-**Steps 2 and 3 were done on 2026-12-27, and step 3 brings nothing any more.** It's still far over 10%, but with a lock of their own the free frames are no faster. 4.14 has the numbers. So the one lock stays for this slice, each CPU keeps a few free pages instead (#5295), and slice 5 splits, `ObjectL` first (director, 2026-12-27).
+**Steps 2 and 3 were done on 2026-12-27, and step 3 brings nothing any more.** It's still far over 10%, but with a lock of their own the free frames are no faster. 4.14 has the numbers. So the free frames stay under the one lock, and each CPU keeps a few free pages instead (#5295). `ObjectL` is what has to go first (4.14).
 
 *Why the plan had the free frames first:* they gave the most for the least. Four processes touched new memory on 4 CPUs, before step 1. It took this long for a page *(KVM in a virtual machine, x86-64, the median of 6 runs, #5146)*:
 
@@ -1127,8 +1127,10 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 **What is decided** (director, 2026-12-27):
 
 1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU keeps a few free pages (#5295). The rows of `touches` are measured again with it, and this slice doesn't wait for that.
-2. **The split comes with slice 5, and `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
-3. **This bends the design's rule,** which says to split above 10%, or when eight processes get under 3 times the rate of one. Nearly every row with 8 CPUs is above the first mark, and the second is missed. The alarm stays as it is: slice 5 can't close while the lock is over that mark.
+2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
+3. **Both of the design's marks are missed:** nearly every row with 8 CPUs waits over 10%, and eight processes with a pipe each get under 3 times the rate of one.
+
+**What is open:** whether this slice can close with the row in bold. The owner is asked. The alarm stays as it is either way: slice 5 can't close while the lock is over that mark.
 
 **What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed for a judgement of D7. Not measured: a Mac, bare KVM, and `storm`.
 
@@ -1207,7 +1209,7 @@ On KVM the largest part of the difference is no thread and no lock. It's the fir
 | | Question | How it's decided | Until then |
 |---|---|---|---|
 | **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. 4.11's first remedy is already on `main` (#4821); these numbers decide *whether* another remedy is built, and a trace of the same row decides *what* (see below) | none of the remaining remedies is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
-| **2** | Must a lock be split, and which? | 4.14. **Answered on 2026-12-27:** not in this slice. By the design's rule it would have to be, and 4.14 says why it isn't | one lock |
+| **2** | Must a lock be split, and which? | 4.14. **Answered on 2026-12-27:** by both of the design's rules, yes: `ObjectL` first, and not the free frames. **Open: whether this slice can close before that** (4.14) | one lock |
 | **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
 | **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
 | **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
