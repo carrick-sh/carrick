@@ -587,6 +587,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Fstatfs
         | Call::Getgroups
         | Call::Mincore
+        | Call::Sigaltstack
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -656,8 +657,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,
-        // The mask and the actions are its own, and it never asks for them.
-        Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
+        // Both want a length as their fourth argument. It passes three, so they are refused before they write anything.
+        Call::RtSigaction | Call::RtSigprocmask => false,
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
@@ -704,6 +705,8 @@ fn no_random_call_silences_its_program() {
     ];
     // A run has met this one: it leaves three pages of the image, and the program isn't in them.
     assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
+    // The second argument is where the old stack is written to.
+    assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
     for cpu in [OnX86, OnArm] {
         let (mut left_out, mut others) = (0, [0; 8]);
         for seed in (0..500).chain([MET]) {
