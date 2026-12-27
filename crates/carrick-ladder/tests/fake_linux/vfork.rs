@@ -306,6 +306,7 @@ fn ends_while_it_is_lent(cpus: u32) {
 /// And the first one sleeps until that is given back, and then has both writes.
 #[test]
 fn a_long_fork_in_a_lent_memory_gives_way() {
+    const SET_AFFINITY: u64 = 203;
     const WRITER: u64 = SECOND;
     const FORKS: u64 = SECOND + 8;
     const GETS_THE_CPU: u64 = SECOND + 16;
@@ -313,6 +314,8 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     const HAS_WRITTEN: u64 = SECOND + 32;
     const GOES_ON: u64 = SECOND + 40;
     const BEFORE_COPY: u64 = SECOND + 48;
+    const WRITER_READY: u64 = SECOND + 56;
+    const WRITER_ARM: u64 = SECOND + 64;
     // A piece of a fork has 64 steps. First each mapping takes one: the program has about 50. Then a child gets the pages of each block
     // in one step. So the first block goes with the first piece, and the last with the second.
     const PAIRS: u64 = 22;
@@ -340,6 +343,24 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     all.waits_for_a_good_one(7);
     all.ends();
     let writes = all.here();
+    // Pin WRITER to CPU 0 before WRITER_READY while killer is pinned to CPU 1 at FIRST.
+    all.0.push(Step::Store(OWN + 8, 1));
+    all.asks(
+        [SET_AFFINITY, with_a_third(0, (OWN + 8) as u32), 8],
+        ().into(),
+    );
+    all.comes_to(WRITER_READY);
+    // Yield on CPU 0 so killer (now pinned to CPU 0) runs READ(3, 1) and sleeps, clearing any stale slice.
+    all.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+    all.comes_to(WRITER_ARM);
+    // Wake the sleeping killer (pinned to CPU 0) at t0 + SLICE/2 so CPU 0 arms its slice later than CPU 1.
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    // Allow WRITER on both CPUs again so it can run on CPU 1 once GETS_THE_CPU finishes.
+    all.0.push(Step::Store(OWN + 8, 3));
+    all.asks(
+        [SET_AFFINITY, with_a_third(0, (OWN + 8) as u32), 8],
+        ().into(),
+    );
     all.comes_to(WRITER);
     all.0.push(Step::Store(early, 1));
     all.0.push(Step::Store(late, 1));
@@ -349,10 +370,24 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     all.lends(VFORK, writes, 4);
     all.ends();
     let killer = all.here();
+    // Pin killer to CPU 1 before FIRST so WRITER can take CPU 0 without blocking killer.
+    all.0.push(Step::Store(OWN + 16, 2));
+    all.asks(
+        [SET_AFFINITY, with_a_third(0, (OWN + 16) as u32), 8],
+        ().into(),
+    );
     all.comes_to(FIRST);
     all.does([KILL, 3, SIGKILL]);
+    // Move killer to CPU 0 before sleeping so waking it later arms CPU 0's slice.
+    all.0.push(Step::Store(OWN + 16, 1));
+    all.asks(
+        [SET_AFFINITY, with_a_third(0, (OWN + 16) as u32), 8],
+        ().into(),
+    );
+    all.moves(READ, [3, 1], OWN, bytes(1));
     all.ends();
     let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
     all.forks(killer, 2);
     all.maps([MANY, BLOCKS * BLOCK], WRITES, 0, true);
     (0..BLOCKS).for_each(|n| all.0.push(Step::Store(block(n), 1)));
@@ -378,8 +413,10 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
     all.ends();
     // Lets go of the first, and then both CPUs are held at these.
     let steps = [
-        (FIRST, vec![WRITER, FORKS]),
-        (FORKS, vec![WRITER, BEFORE_COPY]),
+        (FIRST, vec![FORKS, WRITER_READY]),
+        (WRITER_READY, vec![FORKS, WRITER_ARM]),
+        (FORKS, vec![BEFORE_COPY, WRITER_ARM]),
+        (WRITER_ARM, vec![WRITER, BEFORE_COPY]),
         // The fork isn't over, or it would be the forking one that is held.
         (BEFORE_COPY, vec![WRITER, GETS_THE_CPU]),
         // The writer waits, and that lets the fork go on.
@@ -394,6 +431,8 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
         let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
         let places = [
             FIRST,
+            WRITER_READY,
+            WRITER_ARM,
             WRITER,
             FORKS,
             BEFORE_COPY,
@@ -406,15 +445,22 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         for (at, then) in steps {
-            if at == BEFORE_COPY {
-                // Advance the stopped clock by one slice without ringing the alarm so the long fork gives way at its first breath.
+            if at == WRITER_READY {
+                // Queue is empty: advance one slice so WRITER's yield clears any stale slice on its CPU.
                 host.time_passes(SLICE);
+            } else if at == WRITER_ARM || at == BEFORE_COPY {
+                // Stagger the two CPUs' slices by half a slice: FORKS's slice expires at BEFORE_COPY
+                // while WRITER's CPU is already sliced with half a slice left, so WRITER is not preempted
+                // before touching `early` and `late`.
+                host.time_passes(Ticks(SLICE.0 / 2));
             }
             host.let_go(at);
             slow.serve(&mut host, |_, _| ());
             let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
             held.sort();
-            assert_eq!(held, then, "who has a CPU after {at:#x}")
+            let mut expected = then;
+            expected.sort();
+            assert_eq!(held, expected, "who has a CPU after {at:#x}")
         }
         assert_eq!(
             slow.news.last(),
@@ -871,17 +917,30 @@ fn an_execve_closes_its_descriptors_before_its_parent_goes_on() {
     let other = file(&[], &other.0, other_begins.0);
 
     let mut all = Family::new();
+    let dummy = all.here();
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.ends();
     let child = all.here();
+    // Wake the sleeping sibling so it enters the run queue and arms the slice before execve.
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(SECOND + 8);
     all.asks([EXECVE, FAR, 0], ().into());
     let begins = all.here();
+    all.pipes(OWN, CLOSES_ON_EXEC.into(), [3, 4]);
     all.0
-        .push(Step::Call([FCNTL, with_a_third(1, 3), DUP_AND_MARK]));
-    all.0.push(Step::Until { back: 1, n: 132 });
-    all.pipes(OWN, (CLOSES_ON_EXEC | NONBLOCK).into(), [133, 134]);
-    all.lends(VFORK, child, 2);
-    all.asks([CLOSE, 134, 0], ().into());
-    all.moves(READ, [133, 1], WORD, bytes(0));
+        .push(Step::Call([FCNTL, with_a_third(1, 5), DUP_AND_MARK]));
+    all.0.push(Step::Until { back: 1, n: 134 });
+    all.pipes(OWN, (CLOSES_ON_EXEC | NONBLOCK).into(), [135, 136]);
+    // Pre-fault the page containing SECOND before holding at SECOND + 8.
+    all.0.push(Step::Store(SECOND + 16, 0));
+    alone_with_its_cpu(&mut all);
+    all.forks(dummy, 2);
+    all.lends(VFORK, child, 3);
+    all.asks([CLOSE, 136, 0], ().into());
+    all.moves(READ, [135, 1], WORD, bytes(0));
     all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
     all.waits_for_nobody();
     all.ends();
 
@@ -894,8 +953,20 @@ fn an_execve_closes_its_descriptors_before_its_parent_goes_on() {
     alone(
         "vfork::an_execve_closes_its_descriptors_before_its_parent_goes_on",
         || {
+            const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
             let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            host.hold(FIRST);
+            host.hold(SECOND);
+            host.hold(SECOND + 8);
             launch_linux(&mut host, 1, [0; 3], &payload);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND + 8);
+            host.time_passes(SLICE);
+            host.let_go(SECOND + 8);
+            host.let_go(SECOND);
             slow.serve(&mut host, |_, _| ());
             assert_eq!(
                 slow.news.last(),

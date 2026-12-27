@@ -963,3 +963,112 @@ fn a_pipe_writes_no_extra_alarm() {
         stop(host)
     })
 }
+/// A second thread pins itself to CPU 0 while the first thread may use both CPUs.
+/// The first thread asks `sched_getaffinity` for the sibling's TID and gets CPU 0 only,
+/// while its own mask remains both CPUs.
+#[test]
+fn a_siblings_affinity_is_read_by_the_first_thread() {
+    const SET_AFFINITY: u64 = 203;
+    const GET_AFFINITY: u64 = 204;
+    let mut all = Family::new();
+    let sibling = all.here();
+    all.0.push(Step::Store(OWN, 1));
+    all.asks([SET_AFFINITY, with_a_third(0, OWN as u32), 8], ().into());
+    all.moves(WRITE, [4, 1], OWN + 16, bytes(1));
+    all.comes_to(FIRST);
+    all.leaves();
+    let begins = all.here();
+    all.pipes(OWN + 24, 0, [3, 4]);
+    all.adds(sibling, 2, NUMBER);
+    all.moves(READ, [3, 1], OWN + 16, bytes(1));
+    all.0.push(Step::Store(OWN + 8, 0));
+    all.0.push(Step::Call([
+        GET_AFFINITY,
+        with_a_third(2, (OWN + 8) as u32),
+        8,
+    ]));
+    all.finds_at(OWN + 8, 1);
+    all.0.push(Step::Store(OWN + 8, 0));
+    all.0.push(Step::Call([
+        GET_AFFINITY,
+        with_a_third(0, (OWN + 8) as u32),
+        8,
+    ]));
+    all.finds_at(OWN + 8, 3);
+    all.joins(2, NUMBER);
+    all.ends();
+    alone(
+        "threads::a_siblings_affinity_is_read_by_the_first_thread",
+        || {
+            let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "how the process ended"
+            );
+            stop(host)
+        },
+    )
+}
+/// One CPU, clock stopped: a child with 1,000 open descriptors to a pipe's write end exits after
+/// its slice is over while its parent waits for the CPU. The parent runs before the child finishes
+/// closing all its descriptors, so a non-blocking read sees `EAGAIN` rather than EOF.
+#[test]
+fn an_ending_process_gives_way_to_a_waiter() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks([CLOSE, 5, 0], ().into());
+    all.0.push(Step::Call([DUP, 4, 0]));
+    all.0.push(Step::Repeat {
+        back: 1,
+        times: 999,
+    });
+    // Pre-fault the page containing THIRD before holding at THIRD.
+    all.0.push(Step::Store(THIRD + 16, 0));
+    // Wake the parent so it enters the run queue and arms the slice.
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.comes_to(THIRD);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, 6, 0], ().into());
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.asks([READ, with_a_third(3, 1), OWN], Errno::EAGAIN.into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::an_ending_process_gives_way_to_a_waiter", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        host.hold(THIRD);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.time_passes(Ticks(SLICE));
+        host.let_go(THIRD);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "the waiter ran before the end was over"
+        );
+        stop(host)
+    })
+}

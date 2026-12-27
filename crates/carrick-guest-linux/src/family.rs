@@ -184,9 +184,12 @@ enum Person<S: Sys> {
         belongs: Belongs,
         about: Ref<About<S>>,
     },
-    /// A thread of this process that isn't its first. It has a number like anybody else, and nothing more here: whoever means it by that
-    /// number means its process, or a part of that.
-    Thread { of: Pid },
+    /// A thread of this process that isn't its first. It has a number like anybody else, and keeps its own kernel thread so calls
+    /// that ask about one thread (such as `sched_getaffinity`) see that thread rather than the process's first.
+    Thread {
+        of: Pid,
+        thread: Option<Ref<carrick_kernel::Thread<S>>>,
+    },
     /// Nobody is called so any more, but a group or a session still is. If it's a group, that is in this session: whoever has made
     /// it couldn't leave for another one while there was somebody in it.
     OnlyAName(Session),
@@ -353,9 +356,9 @@ impl<S: Sys> Known<S> {
     /// number of a process or of a thread asks here (credentials(7)), but for those that want a process and nothing else.
     fn find(&self, number: Tid) -> Option<Who> {
         let pid = Pid::new(number.get())?;
-        let process = match self.people.get(&pid)?.person {
+        let process = match &self.people.get(&pid)?.person {
             Person::Thread { .. } if wrong!(NobodyHasASecondThread) => return None,
-            Person::Thread { of } => of,
+            Person::Thread { of, .. } => *of,
             Person::Lives { .. } | Person::Left { .. } => pid,
             Person::Comes | Person::OnlyAName(_) => return None,
         };
@@ -1136,7 +1139,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
         (self.family.known).with(at, |known, _| known.find(who))
     }
-    /// The kernel thread for `who` if it is a living process (or a second thread of one), `Some(None)` if
+    /// The kernel thread for `who` if it is a living process or a sibling thread, `Some(None)` if
     /// it has ended without being waited for, or `None` if nobody has that number.
     pub(crate) fn thread(
         &self,
@@ -1144,8 +1147,11 @@ impl<S: Sys> Member<S> {
         who: Tid,
     ) -> Option<Option<Ref<carrick_kernel::Thread<S>>>> {
         (self.family.known).with(at, |known, _| {
-            let found = known.find(who)?;
-            match &known.people.get(&found.process)?.person {
+            let pid = Pid::new(who.get())?;
+            match &known.people.get(&pid)?.person {
+                Person::Thread { thread, .. } if !wrong!(NobodyHasASecondThread) => {
+                    Some(thread.clone())
+                }
                 Person::Lives { runs, .. } => Some(runs.as_ref().map(|f| f.thread.clone())),
                 Person::Left { .. } => Some(None),
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
@@ -1509,7 +1515,10 @@ impl<S: Sys> Member<S> {
                 known.people.get_mut(&number),
                 "a thread begins, and nobody has kept its number",
             );
-            its.person = Person::Thread { of: self.pid };
+            its.person = Person::Thread {
+                of: self.pid,
+                thread: Some(thread),
+            };
             Ok(())
         });
         if done.is_err() {

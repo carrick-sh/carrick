@@ -3217,7 +3217,7 @@ fn whoever_closes_many_gives_way() {
                 assert_eq!(
                     slow.closed,
                     [b"/o".to_vec(), b"/".to_vec()],
-                    "turns after a kill"
+                    "the order in which files close after a kill"
                 )
             }
         }
@@ -4017,10 +4017,14 @@ impl Much {
 /// the byte is there right after it.
 fn a_long_call(
     comes: impl FnOnce(&mut Family),
+    child_check: impl FnOnce(&mut Family),
     calls: impl FnOnce(&mut Family, Begin),
 ) -> (Family, Begin) {
     let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
     let child = all.here();
+    child_check(&mut all);
     all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.comes_to(SECOND);
     all.ends();
@@ -4031,15 +4035,21 @@ fn a_long_call(
     all.forks(child, 2);
     // Hold after the fork so the child is queued (arming the slice) and the test can advance the clock.
     all.comes_to(BEFORE_LONG_CALL);
-    calls(&mut all, child);
+    calls(&mut all, grandchild);
     all.moves(READ, [3, 1], OWN, bytes(1));
     all.ends();
     (all, begins)
 }
-/// It forks once more, with so much of each.
+/// It forks once more, with so much of each. Child 2 checks that child 3 does not exist yet
+/// (`getpgid(3) == ESRCH`), proving it got the CPU in the middle of the fork and not after `fork` returned.
 fn long_forks() -> [(String, (Family, Begin)); 3] {
+    const GETPGID: u64 = 121;
     EACH.map(|much| {
-        let forks = a_long_call(|all| much.comes(all), |all, child| all.forks(child, 3));
+        let forks = a_long_call(
+            |all| much.comes(all),
+            |all| all.asks([GETPGID, 3, 0], Errno::ESRCH.into()),
+            |all, grandchild| all.forks(grandchild, 3),
+        );
         (format!("a long fork gives way: {much:?}"), forks)
     })
 }
@@ -4110,7 +4120,7 @@ impl Changes {
 /// It changes its memory.
 fn long_changes(all: &[Changes]) -> Vec<(String, (Family, Begin))> {
     let each = all.iter().map(|how| {
-        let changes = a_long_call(|all| how.comes(all), |all, _| how.does(all));
+        let changes = a_long_call(|all| how.comes(all), |_| (), |all, _| how.does(all));
         (format!("a long change gives way: {how:?}"), changes)
     });
     each.collect()

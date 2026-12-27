@@ -1795,8 +1795,8 @@ fn a_yield_costs_exactly_this() {
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);
             // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
-            // Each slice end can let one thread finish a round early so the other's last yield runs alone,
-            // costing at most one GaveWay per SliceEnd: `2*N - SliceEnd <= GaveWay <= 2*N`.
+            // Each slice end or preemption can let one thread finish a round early so the other's last yield runs alone,
+            // costing at most one GaveWay each: `2*N - SliceEnd - Preempted <= GaveWay <= 2*N`.
             // The exact `2*N` with 0 slice ends (and `2*N - k` with `k` forced slice ends) is held by
             // `fake_linux::threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one`.
             if cpus == 1 {
@@ -1804,10 +1804,11 @@ fn a_yield_costs_exactly_this() {
                 let whole = rounds.whole.kernel;
                 let gave = whole[Count::GaveWay as usize];
                 let slices = whole[Count::SliceEnd as usize];
+                let preempted = whole[Count::Preempted as usize];
                 let target = 2 * 2 * ROUNDS;
                 assert!(
-                    gave <= target && gave + slices >= target,
-                    "{name}: GaveWay={gave}, SliceEnd={slices}, expected {target} - SliceEnd <= GaveWay <= {target}"
+                    gave <= target && gave + slices + preempted >= target,
+                    "{name}: GaveWay={gave}, SliceEnd={slices}, Preempted={preempted}, expected {target} - SliceEnd - Preempted <= GaveWay <= {target}"
                 );
                 let alarms = whole[Count::Alarm as usize];
                 let switches = whole[Count::Switch as usize];

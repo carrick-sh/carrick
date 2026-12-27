@@ -889,10 +889,9 @@ impl<S: Sys> LastOut<'_, S> {
     /// For long loops: a drain point, a look at the clock, and if this CPU's slice ended, a turn for whoever waits (N21).
     /// No kill ends the loop, because the process is over already, and what is left of it has to go.
     pub fn pauses(&mut self) {
-        let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-        cpu.catch_up(&mut at);
-        if cpu.came.take() {
-            S::pauses(&mut self.at.lend())
+        if wrong!(LastOutKeepsItsCpu) {
+            return;
         }
+        S::pauses(&mut self.at.lend())
     }
 }
