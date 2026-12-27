@@ -1,7 +1,7 @@
 {
   "program": "lent",
   "arch": "aarch64",
-  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
+  "program_sha256": "d35e12055c9f90c04d0139a8cde6e15ab7cb9c1afb4df759593edefcf59266f0",
   "args": [
     "stops-beside"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7cafc87968fb83e0f6b667d256c1764c1e789f708eb5fad673079a08e9e1c87a",
+    "by_sha256": "e9842b631a990a569dd91ec011d697dc4f1f8c3b313554ea8c7ef11ffeb2309e",
     "noticed": [
       56,
       57,

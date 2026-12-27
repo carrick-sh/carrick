@@ -1,7 +1,7 @@
 {
   "program": "ends",
   "arch": "aarch64",
-  "program_sha256": "18b94452af9d468b8f36f7703cf395305c2213488536b3a8bef371613818f244",
+  "program_sha256": "002dd91227d65bbae5b07e91c004a04eefb538b2c0f7bac17e34714f28af11a5",
   "args": [
     "orphan",
     "2000"
