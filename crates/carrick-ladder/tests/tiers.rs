@@ -25,7 +25,7 @@ fn root() -> PathBuf {
 /// A folder with our script, with this list, and with the files that `LIST` names. Each test needs a name of its own for it.
 fn folder(name: &str, list: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    for inside in ["scripts", "docs", "crates/a/src", "crates/a/tests"] {
+    for inside in ["scripts", "docs", "crates/a/src", "crates/a/tests/check"] {
         fs::create_dir_all(folder.join(inside)).expect("our own directory");
     }
     let script = "scripts/tier.sh";
@@ -138,6 +138,16 @@ fn what_nobody_understands_is_an_error() {
         // Without its `/` it would mean only the folder itself, and no file in it.
         ("tiers-a-folder-as-file", "docs\n"),
         ("tiers-not-gone", "docs/\nnot crates/a/tests/gone.rs\n"),
+        // The later line would win, whichever is meant.
+        (
+            "tiers-not-and-yes",
+            "docs/\nnot crates/a/src/quick.rs\ncrates/a/src/quick.rs\n",
+        ),
+        ("tiers-twice", "docs/\ndocs/\n"),
+        (
+            "tiers-a-file-and-its-folder",
+            "not crates/a/tests/check.rs\ncrates/a/tests/check/\n",
+        ),
         ("tiers-empty", "# nothing\n"),
         ("tiers-only-not", "not docs/\n"),
     ] {
@@ -271,8 +281,9 @@ fn is_sensitive(code: &str) -> Option<&str> {
         let code = code.join(" ");
         let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '!');
         // `Space::change`, and what the kernel lends of its lists.
-        code.contains(".change(")
-            || code.contains(".lend(")
+        [".change(", ".lend(", ".with(", ".wait("]
+            .iter()
+            .any(|it| code.contains(it))
             || words.any(|word| SENSITIVE.contains(&word) || word.starts_with("Atomic"))
     };
     let mut lines = code.lines().map(str::trim);
@@ -288,7 +299,8 @@ fn is_of_the_checks(code: &str) -> bool {
             "scripts\"",
             ".github",
             "carrick_ladder::plant",
-            "    plant::",
+            // In a list of what is used, or behind such a list.
+            "plant::",
         ]
         .iter()
         .any(|it| line.contains(it))
@@ -331,6 +343,8 @@ fn what_is_quick_has_nothing_sensitive() {
         "AtomicU32::new(0)",
         "cx.space.change(at, me)",
         "free(&mut cx.at.lend())",
+        "self.list.with(at, me)",
+        "self.news.wait(now)",
     ] {
         assert_eq!(is_sensitive(&format!("fn a() {{}}\n  {code}")), Some(code))
     }
@@ -362,6 +376,14 @@ fn a_wrong_line_is_noticed() {
             "carrick_sync",
         ),
         ("crates/carrick-kernel/src/sched.rs", "Space"),
+        (
+            "crates/carrick-ladder/tests/embedder.rs",
+            "a test of the checks",
+        ),
+        (
+            "crates/carrick-ladder/tests/fake_cpu.rs",
+            "a test of the checks",
+        ),
         (
             "crates/carrick-ladder/tests/limits.rs",
             "a test of the checks",

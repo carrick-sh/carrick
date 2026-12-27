@@ -48,7 +48,9 @@ carrick_wire::mistakes! {
     WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
         says "the host takes no more, and gets more"];
     /// Two writers copy into the same room.
-    NoTurnForWriters => ["carrick-ladder the_count_never_goes_back" says "the lines are wrong"];
+    NoTurnForWriters => [
+        "carrick-ladder the_count_never_goes_back" says "the lines are wrong",
+        "carrick-ladder only_one_copies_at_a_time" says "other bytes came out"];
     /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
     AByteIsRoomEnough => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
     /// It writes only up to the end of the ring, and gives its turn back there.
@@ -129,7 +131,7 @@ carrick_wire::mistakes! {
     /// It is killed while it copies, and nobody else ever reads.
     AKilledCopyKeepsTheTurn => ["carrick-ladder only_one_copies_at_a_time" says "the second one never got its turn"];
     /// Two readers copy the same bytes.
-    NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "more was read than there is"];
+    NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "both copy out of the ring at once"];
     /// A program's buffer is bad, and the bytes are gone.
     AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:",
         "carrick-ladder a_read_with_memory_for_one_page" says "how it ended",

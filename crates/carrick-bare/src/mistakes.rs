@@ -29,4 +29,9 @@ carrick_wire::mistakes! {
     /// The machine hangs while somebody asks it, and what it had said until then goes with it.
     WhatWasSaidIsLost => ["carrick-bare host::tests::whoever_is_asked_may_hang_too"
         says "what was said before is lost"];
+    /// A test takes nearly all of its time. Nobody hears of that before a slower machine needs more, and then it's red.
+    NobodyIsClose => ["carrick-bare host::tests::whoever_comes_close_to_its_limit_says_so" says "nobody hears who is close",
+        "carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
+        "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
+        "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
 }

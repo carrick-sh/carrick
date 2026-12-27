@@ -5,11 +5,11 @@
 #
 #   docs/                 the folder, with all that is in it
 #   crates/a/src/b.rs     the file, and the folder crates/a/src/b/ that belongs to it
-#   not PATH              the same, and it is sensitive although a line above has it
+#   not PATH              the same, and it is sensitive although a line for its folder has it
 #
 # Text never needs the full set, and so it has no line here: docs/NAME.md, and NAME.md in capitals at the top.
 #
-# A line that names nothing is an error, so whoever moves a file mends its line. And `tests/tiers.rs` in carrick-ladder refuses one whose
+# A line that names nothing is an error, and so is a path that stands here twice. So whoever moves a file mends its line. And `tests/tiers.rs` in carrick-ladder refuses one whose
 # code has a lock, an atomic or `unsafe`, waits for a signal, or gets at a space or a program's memory by itself. A test that reads our
 # scripts or workflows is refused too.
 
@@ -24,6 +24,8 @@ crates/carrick-ladder/tests/
 # But not the tests of the checks themselves: what they miss, no other line on GitHub shows.
 not crates/carrick-ladder/tests/ask_linux.rs
 not crates/carrick-ladder/tests/bare.rs
+not crates/carrick-ladder/tests/embedder.rs
+not crates/carrick-ladder/tests/fake_cpu.rs
 not crates/carrick-ladder/tests/frames.rs
 not crates/carrick-ladder/tests/habits.rs
 not crates/carrick-ladder/tests/layers.rs
