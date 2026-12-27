@@ -895,7 +895,7 @@ Nobody has chosen these for good. Don't rely on them.
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 
-- **Most of what threads need.** A program can start threads and wait for them, and little more. A wait at a futex has no time limit, a mutex
+- **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
   can't have an owner, and only a process's first thread can run another program.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.

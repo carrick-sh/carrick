@@ -73,3 +73,118 @@ fn what_nobody_has_written_is_counted() {
         stop(host)
     })
 }
+
+/// A key of the kernel's page also has its container.
+#[test]
+fn a_kernel_page_key_has_its_container() {
+    use carrick_arch::{Frame, PAGE, Rights};
+    use carrick_kernel::{
+        AllIdle, Ask, Finding, LastOut, Launch, Personality, ProcessRole, Real, Roles, StallReport,
+        ThreadRole, Trouble, run,
+    };
+    use carrick_ladder::{
+        fake_cpu::FakeCpu,
+        hosted::{Slow, boot_with, launch_as},
+    };
+    use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+    use carrick_sync::{Alerts, Drain};
+    use carrick_wire::{End, PersonalityName, StartError};
+    use std::sync::Mutex;
+
+    type S = Real<FakeCpu>;
+    static SEEN: Mutex<Vec<(ContainerNr, SpaceNr)>> = Mutex::new(Vec::new());
+
+    fn probe_name() -> PersonalityName {
+        PersonalityName::new("kkey").expect("short name")
+    }
+    struct Probe {
+        processes: Pool<Proc>,
+        threads: Pool<Thr>,
+    }
+    struct Proc;
+    struct Thr;
+    impl Pooled for Proc {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Pooled for Thr {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl ProcessRole<S> for Proc {
+        fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
+        fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+        fn oom_weight(&self) -> u8 {
+            0
+        }
+        fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+            Ok(())
+        }
+        fn describe(&self, _: &mut StallReport) {}
+    }
+    impl ThreadRole<S> for Thr {
+        fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+            SEEN.lock()
+                .expect("lock")
+                .push((cx.process().container().number(), cx.space.number()));
+            Err(StartError::BadProgram)
+        }
+        fn syscall(&self, _: &mut Cx<'_, S>, _: u16) {}
+        fn trouble(&self, _: &mut Cx<'_, S>, _: Trouble) {}
+        fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {}
+        fn ending(&self, _: &mut carrick_kernel::Exiting<'_, S>) {}
+    }
+    impl Personality<S> for Probe {
+        fn name(&self) -> PersonalityName {
+            probe_name()
+        }
+        fn admit(
+            &'static self,
+            at: &mut At<'_, Top>,
+            _: &Launch<S>,
+        ) -> Result<Roles<S>, StartError> {
+            let process = Ref::new(at, &self.processes, Proc)?;
+            let thread = Ref::new(at, &self.threads, Thr)?;
+            Ok(Roles {
+                process: as_dyn!(process, dyn ProcessRole<S>),
+                thread: as_dyn!(thread, dyn ThreadRole<S>),
+            })
+        }
+        fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+            Ok(())
+        }
+    }
+
+    alone("futex::tests::a_kernel_page_key_has_its_container", || {
+        let mut host = boot_with(1, 32 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(
+                    at,
+                    Probe {
+                        processes: Pool::new::<S>(),
+                        threads: Pool::new::<S>(),
+                    },
+                )
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        for job in [1, 2] {
+            launch_as(&mut host, probe_name(), job, [0; 3], &[]);
+            slow.serve(&mut host, |_, _| ());
+        }
+        let got = SEEN.lock().expect("lock");
+        assert_eq!(got.len(), 2, "both containers ran");
+        let (c1, s1) = got[0];
+        let (c2, _) = got[1];
+        assert_ne!(c1, c2, "two containers");
+        let va = UserVa::new(0x1000_0000).expect("user va");
+        let whose = Whose::Shared(ObjectPlace::kernel_page(Frame(1)));
+        let rights = Rights {
+            write: false,
+            execute: true,
+        };
+        let k1 = Key::from_whose(c1, s1, va, whose, rights).expect("key 1");
+        let k2 = Key::from_whose(c2, s1, va, whose, rights).expect("key 2");
+        assert_ne!(k1, k2, "a key of the kernel's page also has its container");
+        drop(got);
+        stop(host)
+    })
+}

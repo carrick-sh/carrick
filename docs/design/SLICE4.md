@@ -667,7 +667,7 @@ impl<S: Sys> Member<S> {
 | **musl 1.2.5** *(source)* | `WAIT`, `WAKE`, and `REQUEUE` with counts 0 and 1, private, and again without "private" if that says ENOSYS. Times are relative. Its thread's end wakes **not private** |
 | **Go 1.24** *(traced)* | `WAIT` and `WAKE`, private |
 
-**The table:** 256 gates that live as long as the machine, one for all containers. A word's key is spread over them with a number from the machine's own randomness, so a program can't aim at another's gate.
+**The table:** 64 gates that live as long as the machine, one for all containers. A word's key is spread over them with a number from the machine's own randomness, so a program can't aim at another's gate.
 
 ```rust
 /// Two waiters with the same key wait for the same word.
@@ -690,7 +690,7 @@ impl State for Bucket {
     // is_over: there is no wake, or its `left` is 0
 }
 /// It lives in `Linux`, which is there as long as the machine.
-pub(crate) struct Futexes<S: Sys> { all: &'static [Gate<Bucket, ObjectL, S>; 256], /* … */ }
+pub(crate) struct Futexes<S: Sys> { all: &'static [Gate<Bucket, ObjectL, S>; 64], /* … */ }
 impl<S: Sys> Futexes<S> {
     /// Good under the family's lock, and at a thread's end. Returns how many.
     pub(crate) fn wake<H: Level>(&self, at: &mut At<'_, H>, key: Key, bits: NonZeroU32, most: u32) -> u32;

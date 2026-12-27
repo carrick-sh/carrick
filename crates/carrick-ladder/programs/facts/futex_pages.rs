@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "futex_pages",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case::plain("futex_pages"))
         },
         Facts {
@@ -20,7 +20,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "futex_pages-shared",
                 args: &["shared"],

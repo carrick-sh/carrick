@@ -198,9 +198,17 @@ pub struct ObjectPlace {
     within: u16,
 }
 impl ObjectPlace {
-    /// Whether this byte is in a file of an image.
-    pub fn is_a_file(&self) -> bool {
-        matches!(self.object.0, Name::File { .. })
+    /// The start of a page of the kernel's own file.
+    pub const fn kernel_page(frame: Frame) -> ObjectPlace {
+        ObjectPlace {
+            object: ObjectName(Name::Kernels(frame)),
+            page: PageNr(0),
+            within: 0,
+        }
+    }
+    /// Whether this byte is in anonymous shared memory (not a file or a page of the kernel).
+    pub fn is_shared_memory(&self) -> bool {
+        matches!(self.object.0, Name::Zeros(_))
     }
 }
 /// Who can get to a byte in a program's memory: [`Space::whose`](crate::Space::whose).

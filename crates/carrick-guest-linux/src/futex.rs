@@ -21,11 +21,19 @@ use carrick_linux_abi::{
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
 use carrick_sync::{At, Current, Ended, Level, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallTime, must, wrong};
-use table::{Awake, Moves, Rack, Sleeps, Table};
+use table::{Awake, Moves, Rack, Table, WakeTwo, Want};
 
 mod table;
 #[cfg(test)]
 mod tests;
+
+/// In the model (`carrick-kernel/src/model/futexes.rs`) this becomes 1 so every multi-sleeper wake or move runs in portions.
+macro_rules! fewer_in_the_model {
+    ($n:expr) => {
+        $n
+    };
+}
+use fewer_in_the_model;
 
 /// Two who sleep with the same one sleep at the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,8 +48,8 @@ pub(crate) enum Key {
         space: SpaceNr,
         at: UserVa,
     },
-    /// A key of a file's page also has its container.
-    File {
+    /// A key of a file's page or the kernel's page also has its container.
+    InContainer {
         container: ContainerNr,
         place: ObjectPlace,
     },
@@ -77,8 +85,8 @@ impl Key {
     ) -> Option<Key> {
         let own = Key::Own { space, at };
         let shared = |place: ObjectPlace| {
-            if place.is_a_file() && !wrong!(AFileKeyHasNoContainer) {
-                Key::File { container, place }
+            if !place.is_shared_memory() && !wrong!(AFileKeyHasNoContainer) {
+                Key::InContainer { container, place }
             } else {
                 Key::Shared(place)
             }
@@ -107,8 +115,7 @@ impl<S: Sys> Futexes<S> {
         let table = Table::new([0; 2], || rack(at))?;
         Ok(Futexes(table.with_secret(kinds.random(at))))
     }
-    /// Wakes at most so many of those who sleep there and have one of these bits. Good under any lock above a gate's, and for a thread that
-    /// ends.
+    /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
     ///
     /// Bare: a count of sleepers.
     pub(crate) fn wake<H: Level>(
@@ -118,7 +125,10 @@ impl<S: Sys> Futexes<S> {
         bits: FutexBits,
         most: u32,
     ) -> FutexFound {
-        FutexFound(self.0.wake(at, Sleeps { key, bits }, most))
+        if most == 0 {
+            return FutexFound(0);
+        }
+        FutexFound(self.0.wake_one(at, Want { key, bits }))
     }
 }
 
@@ -170,7 +180,11 @@ pub(crate) fn futex<S: Sys>(
             let bits = bits(operation, args.last)?;
             let (_, key) = find(cx, args.number, operation.among)?;
             let most = args.value.any::<FutexCount>().at_least_one();
-            Ok(me.futexes().wake(&mut cx.at, key, bits, most))
+            let woken = me
+                .futexes()
+                .0
+                .wake(&mut cx.at, &cx.me, Want { key, bits }, most);
+            Ok(FutexFound(woken))
         }
         FutexCommand::Requeue | FutexCommand::CompareRequeue => moves(cx, me, args),
         FutexCommand::WakeOp => wakes_at_two(cx, me, args),
@@ -211,29 +225,46 @@ fn moves<S: Sys>(
     let compares = args.operation.what == FutexCommand::CompareRequeue;
     requeue(cx, me, &how, compares.then(|| (at, args.last.any())))
 }
-/// `FUTEX_WAKE_OP`: changes the second number, wakes at the first, and at the second too if its old value was right.
+/// Why `FUTEX_WAKE_OP` stopped before waking anybody.
+enum WakeOpStop {
+    /// Another CPU changed the number between the load and the compare-and-swap.
+    Changed,
+    /// The CPU refused the load or compare-and-swap; repair the page outside the gate locks and try again.
+    Refused,
+    /// The comparison part of the operation is unknown (ENOSYS), after the number was changed.
+    UnknownCompare,
+}
+/// `FUTEX_WAKE_OP`: changes the second number, wakes at the first, and at the second too if its old value was right, all in one hold of both
+/// gates.
 fn wakes_at_two<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: Asked,
 ) -> Result<FutexFound, Early> {
     let count = |arg: Arg| arg.any::<FutexCount>().at_least_one();
-    let (_, one) = find(cx, args.number, args.operation.among)?;
-    let (at, other) = find(cx, args.second, args.operation.among)?;
+    let (_, first) = find(cx, args.number, args.operation.among)?;
+    let (at, second) = find(cx, args.second, args.operation.among)?;
     let change: FutexChange = args.last.read(Errno::ENOSYS)?;
-    let old = changes(cx, at, change)?;
-    let wakes_too = change.wakes_too(old).ok_or(Errno::ENOSYS)?;
-    let mut wake = |key, most| {
-        let FutexFound(woken) = me.futexes().wake(&mut cx.at, key, FutexBits::ANY, most);
-        woken
+    let how = WakeTwo {
+        first,
+        second,
+        wakes_first: count(args.value),
+        wakes_second: count(args.time_or_count),
     };
-    let woken = wake(one, count(args.value));
-    let more = if wakes_too {
-        wake(other, count(args.time_or_count))
-    } else {
-        0
-    };
-    Ok(FutexFound(woken.saturating_add(more)))
+    loop {
+        let step = || {
+            let old = in_one_step(change, |op| S::A::user_u32(at, op))
+                .map_err(|_| WakeOpStop::Refused)?
+                .ok_or(WakeOpStop::Changed)?;
+            change.wakes_too(old).ok_or(WakeOpStop::UnknownCompare)
+        };
+        match me.futexes().0.wake_op(&mut cx.at, &cx.me, &how, step) {
+            Ok(woken) => return Ok(FutexFound(woken)),
+            Err(WakeOpStop::Changed) => cx.me.word().alive()?,
+            Err(WakeOpStop::Refused) => repair(cx, at, Access::Write)?,
+            Err(WakeOpStop::UnknownCompare) => return Err(Errno::ENOSYS.into()),
+        }
+    }
 }
 /// `None` if it may take for ever. `Some(None)` if a time was given that is further than the counter can count.
 fn deadline<S: Sys>(
@@ -305,7 +336,7 @@ fn wait<S: Sys>(
                     S::A::user_u32(at, UserOp::Load).map(FutexNumber)
                 }
             };
-            let whom = Sleeps { key, bits };
+            let whom = Want { key, bits };
             match me
                 .futexes()
                 .0
@@ -338,28 +369,13 @@ fn requeue<S: Sys>(
                 _ => Err(Awake::AnotherNumber),
             },
         };
-        match me.futexes().0.requeue(&mut cx.at, how, look) {
+        match me.futexes().0.requeue(&mut cx.at, &cx.me, how, look) {
             Ok(found) => return Ok(FutexFound(found)),
             Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
             Err(Awake::Refused) => {
                 let (at, _) = must(expected, "only whoever looks is refused");
                 repair(cx, at, Access::Read)?
             }
-        }
-    }
-}
-/// Changes a number in one step, and says what it was. No other change can come in between, whichever CPU makes it.
-fn changes<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    at: UserVa,
-    change: FutexChange,
-) -> Result<FutexNumber, Early> {
-    loop {
-        match in_one_step(change, |op| S::A::user_u32(at, op)) {
-            Ok(Some(old)) => return Ok(old),
-            // Somebody else has changed it just now.
-            Ok(None) => cx.me.word().alive()?,
-            Err(_) => repair(cx, at, Access::Write)?,
         }
     }
 }

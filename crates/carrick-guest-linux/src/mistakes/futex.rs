@@ -8,6 +8,14 @@ carrick_wire::mistakes! {
     AWakeGoesOneByOne => [
         "carrick-kernel model::futexes::many::a_wake_never_wakes_the_same_thread_twice" says "woken",
         "carrick-kernel model::futexes::one::a_wake_never_wakes_the_same_thread_twice" says "woken"];
+    /// `FUTEX_WAKE_OP` wakes at the two numbers in two separate holds, so a concurrent move between them can make both miss a sleeper.
+    AWakeOpUsesTwoHolds => [
+        "carrick-kernel model::futexes::many::a_wake_at_two_beside_a_move" says "it slept before both calls",
+        "carrick-kernel model::futexes::one::a_wake_at_two_beside_a_move" says "it slept before both calls"];
+    /// A move doesn't wait for a gate's turn, so it can steal sleepers between portions of a wake.
+    AMoveSkipsTheTurn => [
+        "carrick-kernel model::futexes::many::a_wake_all_beside_a_move" says "all or none",
+        "carrick-kernel model::futexes::one::a_wake_all_beside_a_move" says "all or none"];
     /// A wake finds fewer sleepers than it may wake. Those who come later don't sleep.
     AWakeLeavesItsMark => [
         "carrick-kernel model::futexes::many::a_wake_is_a_moment" says "were woken",
@@ -38,6 +46,8 @@ carrick_wire::mistakes! {
     ALostChangeCounts => ["carrick-guest-linux futex::tests::no_change_is_lost" says "somebody else was faster"];
     /// The number's page isn't in memory yet, and the program hears EFAULT.
     ARefusedLookIsAFault => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
-    /// A key of a file's page has no container.
-    AFileKeyHasNoContainer => ["carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1"];
+    /// A key of a file's page or the kernel's page has no container.
+    AFileKeyHasNoContainer => [
+        "carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1",
+        "carrick-guest-linux futex::tests::a_kernel_page_key_has_its_container" says "a key of the kernel's page also has its container"];
 }

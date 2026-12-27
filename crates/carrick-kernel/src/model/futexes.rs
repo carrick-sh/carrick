@@ -4,20 +4,23 @@
 //! only the gate's lock says what a sleeper sees. Which number a sleeper means is no matter here: it's `crates/carrick-guest-linux/src/futex.rs`
 //! that finds out, and programs in the ladder ask about that.
 use super::{
-    instead::wrong,
-    platform::{Loom, World, cpu, go, join, top, whole},
+    instead::{fewer_in_the_model, wrong},
+    platform::{Loom, Seat, World, cpu, go, join, top, whole},
 };
 use carrick_arch::Refused;
 use carrick_linux_abi::{FromArg, FutexBits, FutexNumber};
-use carrick_sync::{Alerts, Ended, Until};
+use carrick_sync::{Alerts, Current, Ended, Until, Word};
 use carrick_wire::Ticks;
 use core::convert::Infallible;
-use loom::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::{boxed::Box, sync::Arc};
-use table::{Awake, Moves, Sleeps, Table};
+use loom::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::{boxed::Box, sync::Arc, vec::Vec};
+use table::{Awake, Moves, Table, WakeTwo, Want};
 
 #[path = "../../../carrick-guest-linux/src/futex/table.rs"]
-#[expect(dead_code, reason = "`with_secret` is for the kernel's random secret")]
+#[expect(dead_code, reason = "`with_secret` and `wake_one` are for the kernel")]
 mod table;
 
 scenarios! {
@@ -27,11 +30,17 @@ scenarios! {
     a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<ONE>, None;
     a_move_beside_a_store = a_move_beside_a_store::<ONE>, None;
     a_moved_one_is_woken_there = a_moved_one_is_woken_there::<ONE>, Some(3);
+    a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<ONE>, Some(3);
+    a_wake_all_beside_a_move = a_wake_all_beside_a_move::<ONE>, Some(1);
+    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(1);
+    two_moves_in_opposite_directions = two_moves_in_opposite_directions::<ONE>, Some(1);
+    a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(1);
 }
 
-/// Two numbers, by the names that their sleepers have.
+/// Three numbers, by the names that their sleepers have.
 const HERE: u32 = 1;
 const THERE: u32 = 2;
+const OTHER: u32 = 3;
 const FOREVER: Until = Until {
     deadline: None,
     accept: Alerts::NONE,
@@ -45,8 +54,12 @@ const SOON: Until = Until {
 /// The shipping table of futexes, and a number in a program's memory.
 struct Memory<const ONE: bool> {
     table: Table<u32, Loom<ONE>>,
+    /// Backing storage for `table`'s racks; dropped after `table` once all threads in the run have joined.
+    _racks: Box<[table::Rack<u32, Loom<ONE>>]>,
     number: AtomicU32,
+    entered: AtomicU32,
     world: Arc<World<ONE>>,
+    more: [Word<Loom<ONE>>; 2],
 }
 fn bits(raw: u64) -> FutexBits {
     FutexBits::from_arg(raw).expect("some bits")
@@ -61,23 +74,66 @@ enum Slept {
 }
 impl<const ONE: bool> Memory<ONE> {
     fn new() -> Arc<Self> {
+        // One contiguous heap allocation so gate addresses have a deterministic order across loom runs,
+        // and owned by `Memory` so each loom iteration frees it instead of leaking.
+        let mut racks = Vec::with_capacity(table::RACKS);
+        for _ in 0..table::RACKS {
+            racks.push(table::empty_rack());
+        }
+        let racks = racks.into_boxed_slice();
+        let base = racks.as_ptr();
+        let mut idx = 0usize;
         let Ok(table) = Table::new([1, 2], || {
-            Ok::<_, Infallible>(&*Box::leak(Box::new(table::empty_rack())))
+            // SAFETY: `racks` is boxed at a fixed heap address and lives in `Memory` until every thread of this run has joined.
+            let rack: &'static table::Rack<u32, Loom<ONE>> = unsafe { &*base.add(idx) };
+            idx += 1;
+            Ok::<_, Infallible>(rack)
         });
         Arc::new(Memory {
             table,
+            _racks: racks,
             number: AtomicU32::new(0),
+            entered: AtomicU32::new(0),
             world: World::new(),
+            more: [(); 2].map(|_| Word::new(Seat::new())),
         })
+    }
+    fn me(&self, who: usize) -> Current<'_, Loom<ONE>> {
+        if who < self.world.word.len() {
+            self.world.me(who)
+        } else {
+            // SAFETY: each scenario gives each thread its own number.
+            unsafe { Current::new(&self.more[who - self.world.word.len()]) }
+        }
+    }
+    fn kill(&self, who: usize) {
+        if who < self.world.word.len() {
+            self.world.word[who].kill(&mut top());
+        } else {
+            self.more[who - self.world.word.len()].kill(&mut top());
+        }
     }
     fn stores(&self, number: u32) {
         self.number.store(number, Relaxed)
     }
-    /// FUTEX_WAIT_BITSET.
-    fn sleeps(&self, who: usize, expected: u32, bits: FutexBits, until: Until) -> Slept {
-        let me = self.world.me(who);
-        let look = || Ok::<_, Refused>(FutexNumber(self.number.load(Relaxed)));
-        let whom = Sleeps { key: HERE, bits };
+    /// FUTEX_WAIT_BITSET on `key`.
+    fn sleeps_at(
+        &self,
+        who: usize,
+        key: u32,
+        expected: u32,
+        bits: FutexBits,
+        until: Until,
+    ) -> Slept {
+        let me = self.me(who);
+        let look = || {
+            let n = self.number.load(Relaxed);
+            if n == expected {
+                self.entered.fetch_add(1, Release);
+            }
+            Ok::<_, Refused>(FutexNumber(n))
+        };
+        let whom = Want { key, bits };
         let expected = FutexNumber(expected);
         match self
             .table
@@ -90,15 +146,49 @@ impl<const ONE: bool> Memory<ONE> {
             other => panic!("{other:?}"),
         }
     }
+    /// FUTEX_WAIT_BITSET on `HERE`.
+    fn sleeps(&self, who: usize, expected: u32, bits: FutexBits, until: Until) -> Slept {
+        self.sleeps_at(who, HERE, expected, bits, until)
+    }
+    /// FUTEX_WAKE_BITSET as thread `who`.
+    fn wakes_as(&self, who: usize, key: u32, bits: FutexBits, most: u32) -> u32 {
+        let me = self.me(who);
+        self.table.wake(&mut top(), &me, Want { key, bits }, most)
+    }
     /// FUTEX_WAKE_BITSET.
     fn wakes(&self, key: u32, bits: FutexBits, most: u32) -> u32 {
-        self.table.wake(&mut top(), Sleeps { key, bits }, most)
+        self.wakes_as(2, key, bits, most)
     }
-    /// FUTEX_CMP_REQUEUE from here to there, of all who sleep. `None` if another number is there.
-    fn moves(&self, expected: u32) -> Option<u32> {
+    /// FUTEX_WAKE_OP across two numbers, with a condition that holds.
+    fn wakes_at_two_as(
+        &self,
+        who: usize,
+        first: u32,
+        second: u32,
+        wakes_first: u32,
+        wakes_second: u32,
+    ) -> u32 {
+        let me = self.me(who);
+        let how = WakeTwo {
+            first,
+            second,
+            wakes_first,
+            wakes_second,
+        };
+        let Ok(woken) = self
+            .table
+            .wake_op(&mut top(), &me, &how, || Ok::<_, Infallible>(true));
+        woken
+    }
+    fn wakes_at_two(&self, first: u32, second: u32, wakes_first: u32, wakes_second: u32) -> u32 {
+        self.wakes_at_two_as(2, first, second, wakes_first, wakes_second)
+    }
+    /// FUTEX_CMP_REQUEUE from `from` to `to`, of all who sleep. `None` if another number is there.
+    fn moves_between(&self, who: usize, from: u32, to: u32, expected: u32) -> Option<u32> {
+        let me = self.me(who);
         let how = Moves {
-            from: HERE,
-            to: THERE,
+            from,
+            to,
             wakes: 0,
             moves: u32::MAX,
         };
@@ -106,11 +196,15 @@ impl<const ONE: bool> Memory<ONE> {
             now if now == expected => Ok(()),
             _ => Err(Awake::AnotherNumber),
         };
-        match self.table.requeue(&mut top(), &how, look) {
+        match self.table.requeue(&mut top(), &me, &how, look) {
             Ok(moved) => Some(moved),
             Err(Awake::AnotherNumber) => None,
             Err(why) => panic!("{why:?}"),
         }
+    }
+    /// FUTEX_CMP_REQUEUE from here to there, of all who sleep. `None` if another number is there.
+    fn moves(&self, expected: u32) -> Option<u32> {
+        self.moves_between(3, HERE, THERE, expected)
     }
 }
 
@@ -200,4 +294,151 @@ fn a_moved_one_is_woken_there<const ONE: bool>() {
     }
     let slept = join(sleeper);
     assert!(moved == 0 || slept == Slept::Woken, "{slept:?}");
+}
+/// A wake-op is one step across both numbers. Beside it somebody moves the sleeper from its second number to its first.
+fn a_wake_at_two_beside_a_move<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
+    // Moving from here to here changes nothing, and says whether it sleeps already.
+    let how = Moves {
+        from: HERE,
+        to: HERE,
+        wakes: 0,
+        moves: u32::MAX,
+    };
+    let asleep = it
+        .table
+        .requeue(&mut top(), &it.me(2), &how, || Ok(()))
+        .expect("no look");
+    if asleep == 0 {
+        it.world.tick();
+        join(sleeper);
+        return;
+    }
+    let mover = go!([it] it.moves(0));
+    let woken = it.wakes_at_two(THERE, HERE, 1, 1);
+    let moved = join(mover);
+    assert_eq!(
+        woken, 1,
+        "it slept before both calls, moved {moved:?}, and the wake-op found {woken}"
+    );
+    it.world.tick();
+    assert_eq!(join(sleeper), Slept::Woken);
+}
+/// With `AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on three sleepers: either all three are woken or all three
+/// are moved. Never a split in the middle.
+fn a_wake_all_beside_a_move<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
+    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 3 {
+        it.stores(1);
+        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1, s2] {
+            join(s);
+        }
+        return;
+    }
+    let mover = go!([it] it.moves_between(4, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+    let moved = join(mover);
+    assert!(
+        woken == 3 || woken == 0,
+        "all or none: woken {woken}, moved {moved}"
+    );
+    assert_eq!(woken + moved, 3, "every sleeper accounted for");
+    it.wakes_as(3, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1, s2] {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// With `AT_ONCE = 1`, `WAKE_OP(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on three sleepers: all three are woken or
+/// all three are moved.
+fn a_wake_op_all_beside_a_move<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
+    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 3 {
+        it.stores(1);
+        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1, s2] {
+            join(s);
+        }
+        return;
+    }
+    let mover = go!([it] it.moves_between(4, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_at_two_as(3, THERE, HERE, u32::MAX, u32::MAX);
+    let moved = join(mover);
+    assert!(
+        woken == 3 || woken == 0,
+        "all or none: woken {woken}, moved {moved}"
+    );
+    assert_eq!(woken + moved, 3, "every sleeper accounted for");
+    it.wakes_as(3, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1, s2] {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// With `AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave all sleepers at one
+/// number.
+fn two_moves_in_opposite_directions<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps_at(0, HERE, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_at(1, HERE, 0, FutexBits::ANY, FOREVER));
+    let s2 = go!([it] it.sleeps_at(2, THERE, 0, FutexBits::ANY, FOREVER));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 3 {
+        it.stores(1);
+        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+        it.wakes_as(3, THERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1, s2] {
+            join(s);
+        }
+        return;
+    }
+    let rev = go!([it] it.moves_between(4, THERE, HERE, 0).expect("no store"));
+    let _fwd = it.moves_between(3, HERE, THERE, 0).expect("no store");
+    let _rev = join(rev);
+    let w_here = it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+    let w_there = it.wakes_as(3, THERE, FutexBits::ANY, u32::MAX);
+    assert!(
+        (w_here == 3 && w_there == 0) || (w_here == 0 && w_there == 3),
+        "all three end at one key: here {w_here}, there {w_there}"
+    );
+    for s in [s0, s1, s2] {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// A caller that is killed between two portions of `WAKE(HERE, all)` still finishes all portions and passes the turn on.
+fn a_killed_waker_finishes_and_passes_the_turn<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
+    let s2 = go!([it] it.sleeps(2, 0, FutexBits::ANY, FOREVER));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 3 {
+        it.stores(1);
+        it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1, s2] {
+            join(s);
+        }
+        return;
+    }
+    let waker = go!([it] it.wakes_as(3, HERE, FutexBits::ANY, u32::MAX));
+    it.kill(3);
+    let moved = it.moves_between(4, HERE, OTHER, 0).expect("no store");
+    let woken = join(waker);
+    assert!(
+        woken == 3 || woken == 0,
+        "killed waker still finishes all or none: woken {woken}, moved {moved}"
+    );
+    assert_eq!(woken + moved, 3);
+    it.wakes_as(4, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1, s2] {
+        assert_eq!(join(s), Slept::Woken);
+    }
 }

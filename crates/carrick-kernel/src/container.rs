@@ -4,15 +4,15 @@ use carrick_mem::{Map, NoMemory, Nr, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
+/// Tells a container from all others, as long as the machine lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContainerNr(Nr);
+
 /// Every process is in one, from before its first step until its very last act. A launch makes one, and a fork
 /// stays in its parent's. It ends with its first process, and then everybody else in it is killed.
 ///
 /// Nobody can take it away under its members, because each has a count on it. The two would keep each other for
 /// ever. So a process that leaves takes itself out of the census, and one that never got in isn't in there.
-/// Tells a container from all others, as long as the machine lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ContainerNr(Nr);
-
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
     nr: ContainerNr,
