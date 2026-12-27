@@ -97,7 +97,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
     /// Memory goes, and nobody has noted how much there was.
     ThePeakGoesWithItsPages => [
-        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap"];
+        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap",
+        "carrick-ladder the_most_pages_are_known" says "the most pages after an unmap"];
     /// On the shared-list touch path, the new page-table entry is written without publishing it.
     ASharedTouchForgetsPublish => [
         "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"

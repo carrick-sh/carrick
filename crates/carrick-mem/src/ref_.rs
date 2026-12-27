@@ -287,20 +287,21 @@ impl<T: Pooled> Pool<T> {
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
     pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
-        const {
-            check(
-                offset_of!(Listed<T>, inner) == size_of::<Links>(),
-                "an object lies right behind its links",
-            )
-        };
         let live = S::memory().keep(at, Live::<S>(Locked::new(Links::new())))?;
-        let size = const { Self::size::<Listed<T>>() };
+        let size = const { Self::size_with_links() };
         Ok(Self::of(Common::new::<S>(size, Lists::Kept(live))))
     }
     /// The same for a pool of [`Sys::memory`], whose list is there too.
     pub(crate) const fn of_memory<S: Sys>(list: fn() -> &'static dyn List) -> Pool<T> {
-        let size = const { Self::size::<Listed<T>>() };
+        let size = const { Self::size_with_links() };
         Self::of(Common::new::<S>(size, Lists::OfMemory(list)))
+    }
+    const fn size_with_links() -> Size {
+        check(
+            offset_of!(Listed<T>, inner) == size_of::<Links>(),
+            "an object lies right behind its links",
+        );
+        Self::size::<Listed<T>>()
     }
     const fn size<What>() -> Size {
         match Size::of(Layout::new::<What>()) {

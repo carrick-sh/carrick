@@ -53,15 +53,20 @@ pub(crate) struct Tables<S: Sys> {
 /// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all,
 /// `touches-4-apart` seemed to take longer: 1.19 times as long as without a count, and somewhere from 1.02 to 1.55 (#5146).
 struct Beside<S: Sys>([OfACpu<S>; 8]);
-/// A line of an x86-64's cache. An M4's is twice as wide, so two CPUs share one there. All of this goes over the stack once, as a new
-/// space, and there's no room for more.
+/// As far from the next one as a line of an x86-64's cache is long. An M4's is twice as long, so two CPUs share one there. All of
+/// this goes over the stack once, as a new space, and there's no room for more.
 ///
-/// Bare: a count of pages, which only grows.
-#[repr(align(64))]
-struct OfACpu<S: Sys>(S::U64);
+/// `had` is a count of pages, which only grows.
+struct OfACpu<S: Sys> {
+    had: S::U64,
+    _far: [u64; 7],
+}
 impl<S: Sys> Beside<S> {
     fn new() -> Self {
-        Beside(array::from_fn(|_| OfACpu(S::U64::new(0))))
+        Beside(array::from_fn(|_| OfACpu {
+            had: S::U64::new(0),
+            _far: [0; 7],
+        }))
     }
     /// Relaxed: whoever wants the sum has the list, and that brings with it what others did there.
     fn has_one_more(&self) {
@@ -69,13 +74,13 @@ impl<S: Sys> Beside<S> {
         let place = must(self.0.get(cpu % self.0.len()), "one of the places");
         #[cfg(carrick_planted)]
         if wrong!(TwoTouchesCountOnce) {
-            let all = &self.0[0].0;
+            let all = &self.0[0].had;
             return all.store(all.load(Relaxed) + 1, Relaxed);
         }
-        place.0.add(1, Relaxed);
+        place.had.add(1, Relaxed);
     }
     fn sum(&self) -> Pages {
-        Pages(self.0.iter().map(|OfACpu(n)| index(n.load(Relaxed))).sum())
+        Pages(self.0.iter().map(|cpu| index(cpu.had.load(Relaxed))).sum())
     }
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;

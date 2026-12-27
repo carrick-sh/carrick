@@ -1658,14 +1658,15 @@ impl<S: Sys> Space<S> {
         let root = unsafe { S::A::new_root(table.frame()) };
         // The kernel's half is new.
         S::A::publish_entries();
-        let space = Space {
+        // It's large, so it's made where it stays.
+        let space = move || Space {
             change: Mutex::new(notes),
             root,
             layout: LayoutLock::new(Tables::new(table)),
             last: Last::new(),
             nr: SpaceNr(Nr::new::<S>()),
         };
-        Ref::new(at, &memory.spaces, space)
+        Ref::made(at, &memory.spaces, space, |_| ())
     }
     pub fn number(&self) -> SpaceNr {
         if wrong!(ASpacesAddressIsItsNumber) {
