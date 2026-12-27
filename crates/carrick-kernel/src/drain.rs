@@ -33,8 +33,6 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>) {
 ///
 /// Nobody else may use this, unless as much is true of it.
 pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
-    let drains = &ThisCpu::<S>::mine().drains;
-    let before = drains.replace(true);
     loop {
         // SAFETY: an errand gets a token that can't sleep.
         let ran = unsafe { S::drain_list(|list| list.run(at)) };
@@ -48,7 +46,6 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
             break;
         }
     }
-    drains.set(before)
 }
 /// In the middle of something long: does what others want of this CPU, and looks at its clock.
 pub(crate) fn catch_up<S: Sys>(at: &mut At<'_, impl Level>) {

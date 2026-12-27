@@ -314,7 +314,9 @@ impl<const CPUS: usize> Machine<CPUS> {
                 self.memory_changed();
                 return false;
             }
-            _ => Before::default(),
+            Until::Moved | Until::HadATurn(_) | Until::NoSpuriousYield | Until::HasWoken { .. } => {
+                Before::default()
+            }
         };
         alarm |= set;
         let gives_way = loop {
