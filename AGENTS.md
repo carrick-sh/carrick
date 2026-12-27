@@ -71,8 +71,16 @@ commit messages and the dated documents in `docs/design` still say it that way.
   production-ready.
 - **Never force-push `main`.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
-- **A pull request never starts from another one.** Bring this branch in by
-  merging. Never use `git stash`, `git add -A` or `--no-verify`.
+- **A change that needs another open one goes on top of it, as a stack** (owner,
+  2026-12-27). `gh stack` makes and mends it, as its own skill says
+  (`gh skill install github/gh-stack`).
+  - At most three layers, and each is right by itself. Changes that don't need each
+    other never share a stack: one red layer holds up all above it.
+  - Inside a stack a branch is rebased, with `gh stack rebase` and `gh stack push`,
+    and never takes `main` in by merging. After a rebase its checks run again, and
+    the reviewer looks at what differs. Any other branch still takes `main` in by
+    merging.
+- Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
 - **Before each push,** run the steps of `.github/workflows/checks.yml` that
   apply. `scripts/lint.sh` always does.
 - **A problem in something we depend on** goes to the director, who keeps a
