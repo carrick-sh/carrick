@@ -5978,7 +5978,7 @@ fn a_shared_touch_never_skips_first_touch() {
 }
 
 /// Every used frame handed out through a CPU's [`carrick_mem::Pocket`] must still arrive zeroed,
-/// checking every single byte both from `Frames::take` and from a mapped user page.
+/// checking every single byte both from `Frames::take` and from 8 mapped program pages.
 #[test]
 fn pocket_used_pages_are_zeroed() {
     alone("pocket_used_pages_are_zeroed", || {
@@ -5997,8 +5997,15 @@ fn pocket_used_pages_are_zeroed() {
 
             OneEach::set_pocket_limit(Pages(8));
             let mut taken = Vec::new();
-            for _ in 0..8 {
+            for i in 0..8 {
                 let frame = frames.take(&mut cx.at).expect("frame from pocket");
+                if i == 0 {
+                    assert_eq!(
+                        frames.pocket_mask(&mut cx.at),
+                        PocketCpus::of(CpuId(0)),
+                        "pocket must hold frames after refill"
+                    );
+                }
                 let mut seen = [0x55u8; PAGE];
                 frame.bytes().copy_to(&mut seen);
                 assert!(
@@ -6007,29 +6014,43 @@ fn pocket_used_pages_are_zeroed() {
                 );
                 taken.push(frame);
             }
-            // Verify the pocket actually held frames after the refill and cleared cleanly.
             frames.empty_pocket(&mut cx.at);
             drop(taken);
             cx.drain();
 
-            // Also verify a single mapped user page fulfilled through a pocket refill.
+            // Map 8 separate single pages so each fault takes 1 frame through the pocket.
             let space = Active::own(cx);
-            let target = pages(0, 1);
-            map(cx, &space, Some(target.start), 1, WRITE).expect("mapped");
-            space
-                .resolve(&mut cx.at, &cx.me, target.start, Access::Read)
-                .expect("fault via pocket");
-            let mut user_bytes = [0x55u8; PAGE];
-            Transfer::new(
-                &space,
-                range_of(target.start.get(), PAGE).expect("user range"),
-            )
-            .get(&mut cx.at, &cx.me, &Racy::of(&mut user_bytes))
-            .expect("read mapped page");
-            assert!(
-                user_bytes.iter().all(|&byte| byte == 0),
-                "a mapped used page fulfilled through a pocket was not zeroed"
-            );
+            for i in 0..8u64 {
+                let target = pages(i * 2, 1);
+                map(cx, &space, Some(target.start), 1, WRITE).expect("mapped");
+            }
+            for i in 0..8u64 {
+                let target = pages(i * 2, 1);
+                space
+                    .resolve(&mut cx.at, &cx.me, target.start, Access::Read)
+                    .expect("fault via pocket");
+                if i == 0 {
+                    assert_eq!(
+                        frames.pocket_mask(&mut cx.at),
+                        PocketCpus::of(CpuId(0)),
+                        "pocket must hold frames after first mapped page fault"
+                    );
+                }
+            }
+            for i in 0..8u64 {
+                let target = pages(i * 2, 1);
+                let mut user_bytes = [0x55u8; PAGE];
+                Transfer::new(
+                    &space,
+                    range_of(target.start.get(), PAGE).expect("user range"),
+                )
+                .get(&mut cx.at, &cx.me, &Racy::of(&mut user_bytes))
+                .expect("read mapped page");
+                assert!(
+                    user_bytes.iter().all(|&byte| byte == 0),
+                    "a mapped used page fulfilled through a pocket was not zeroed"
+                );
+            }
 
             frames.empty_pocket(&mut cx.at);
             OneEach::set_pocket_limit(Pages(0));
@@ -6038,6 +6059,33 @@ fn pocket_used_pages_are_zeroed() {
             cx.round_done()
         })
     })
+}
+
+/// Control test: a pocket page called untouched that holds non-zero bytes must stop in test builds.
+#[test]
+fn control_untouched_pocket_page_is_checked_zero() {
+    stops(
+        "control_untouched_pocket_page_is_checked_zero",
+        "PAGE: a pocket page called untouched is not zero",
+        || {
+            once(2 << 20, |cx| {
+                let frames = &OneEach::memory().frames;
+                OneEach::set_pocket_limit(Pages(8));
+                let first = frames.take(&mut cx.at).expect("refills untouched pocket");
+                assert_eq!(
+                    frames.pocket_mask(&mut cx.at),
+                    PocketCpus::of(CpuId(0)),
+                    "pocket must hold untouched frames"
+                );
+                // The refill is one contiguous run, so the next frame in the pocket is `first + 1`.
+                let next = carrick_arch::Frame(first.frame().0 + 1);
+                // SAFETY: only this CPU owns the untouched frame resting in its pocket.
+                unsafe { FakeCpu::window(next).write(0xCC) };
+                let _bad = frames.take(&mut cx.at).expect("pops dirty untouched frame");
+                OneEach::set_pocket_limit(Pages(0));
+            })
+        },
+    )
 }
 
 /// With a pocket wired and both the pocket and `free.runs` empty, a refill finds nothing and must

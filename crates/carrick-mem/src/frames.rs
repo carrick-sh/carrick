@@ -1032,7 +1032,7 @@ impl<S: Sys> Frames<S> {
             from: PhantomData,
         };
         let run = self.begins((run, used));
-        if !used {
+        if !used && !wrong!(PocketSkipsZeroCheck) {
             // Test builds only (`cfg!(debug_assertions)` inside `check_zeroed`): checks an
             // untouched pocket frame is really all zeros. Runs after `begins` so a 2 MiB-aligned
             // untouched page is written before it is read.

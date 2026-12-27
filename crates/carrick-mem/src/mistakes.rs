@@ -1170,6 +1170,10 @@ carrick_wire::mistakes! {
     PocketForgetsUsed => [
         "carrick-ladder pocket_used_pages_are_zeroed"
             says "PAGE: a pocket page called untouched is not zero"];
+    /// `take_from_pocket` skips the test-build zero check on a pocket page called untouched.
+    PocketSkipsZeroCheck => [
+        "carrick-ladder control_untouched_pocket_page_is_checked_zero"
+            says "passes, and should stop"];
     /// `take_or` looks for unused pages before waiting for other CPUs' pockets to empty.
     LooksUnusedBeforePockets => [
         "carrick-kernel model::memory::many::unused_pages_stay_until_pockets_are_empty"
