@@ -189,10 +189,15 @@ carrick_wire::mistakes! {
         says "nobody has come to place 1"];
     /// Somebody ends a process while one thread waits to be the only one. That one was left out before, and nobody tells it now.
     TheLoneOneIsForgotten => [
+        "carrick-ladder execs::a_kill_at_each_step_of_an_exec"
+            says "a process ends, and its thread hasn't heard of it",
         "carrick-kernel model::threads::one::alone_and_a_kill"
             says "a thread sleeps for ever",
         "carrick-kernel model::threads::one::alone_beside_an_end"
             says "a thread sleeps for ever"];
+    /// Somebody tells all others at once that they have to go, however many they are, and every CPU waits for the lock meanwhile.
+    AllHearInOneHold => ["carrick-ladder execs::the_holds_of_an_exec_are_short"
+        says "LOCK: too many steps in one hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];

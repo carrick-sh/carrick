@@ -659,7 +659,12 @@ impl<S: Sys> Members<S> {
             Phase::Ending(_) => None,
             Phase::Open | Phase::Closed(_) => return 0,
         };
-        let (mut told, mut left) = (0, AT_ONCE);
+        let so_many = if wrong!(AllHearInOneHold) {
+            usize::MAX
+        } else {
+            AT_ONCE
+        };
+        let (mut told, mut left) = (0, so_many);
         while left > 0
             && let Some((&id, thread)) = self.all.starting_at(&self.told.next())
         {

@@ -1709,6 +1709,11 @@ impl<S: Sys> Member<S> {
             nth: self.signals.expects_a_thread(at),
         })
     }
+    /// The next one gets the number after this, if that is free.
+    #[cfg(test)]
+    pub(crate) fn gave_out_last(&self, at: &mut At<'_, Top>, number: Pid) {
+        (self.family.known).with(at, |known, _| known.last = number)
+    }
     /// The rest of what it needs has failed.
     pub(crate) fn never_comes_a_thread(&self, at: &mut At<'_, Top>, new: Newcomer<S>) {
         self.never_came(at, new.number)
@@ -1781,7 +1786,8 @@ impl<S: Sys> Member<S> {
         #[cfg(carrick_planted)]
         let place = wrong!(SignalsMoveWithAName).then(|| Vacant::new(at));
         let nth = its.nth;
-        if wrong!(TheNameComesInTwoHolds) {
+        let has_forgotten = wrong!(TheNameComesInTwoHolds);
+        if has_forgotten {
             let number = its.number();
             drop((self.family.known).with(at, |known, _| known.forgets(number)))
         }
@@ -1790,7 +1796,7 @@ impl<S: Sys> Member<S> {
             let person = known.people.get(&number).map(|number| &number.person);
             let is_another = matches!(person, Some(Person::Thread { of, nth: known })
                 if *of == self.pid && *known == nth);
-            let is_checked = !wrong!(AnybodyGetsTheName) && !wrong!(TheNameComesInTwoHolds);
+            let is_checked = !has_forgotten && !wrong!(AnybodyGetsTheName);
             if !is_another && is_checked {
                 return Err(NotAnother);
             }
@@ -1810,7 +1816,7 @@ impl<S: Sys> Member<S> {
             if !wrong!(AThreadKeepsItsOldNumber) {
                 its.has_the_name_of(self.pid)
             }
-            let forgets = !wrong!(TheOldNumberStays) && !wrong!(TheNameComesInTwoHolds);
+            let forgets = !has_forgotten && !wrong!(TheOldNumberStays);
             Ok(forgets.then(|| known.forgets(number)))
         });
         before.map(drop)

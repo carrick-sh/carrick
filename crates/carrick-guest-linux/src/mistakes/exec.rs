@@ -54,7 +54,8 @@ carrick_wire::mistakes! {
         says "and an execve is made by Another"];
     /// It has the process's number, and its old one still leads to it.
     TheOldNumberStays => ["carrick-ladder execs::an_exec_waits_for_a_sibling_in_each_wait"
-        says "a number is still taken, and the whole family has gone"];
+        says "a number is still taken, and the whole family has gone",
+        "carrick-ladder execs::execs_leave_nothing" says "what is out after 1,000 and after 2,000"];
     /// Its old number is nobody's before it has the process's. Whoever has found nobody there and then goes by the process's number
     /// means the first thread, which has gone.
     TheNameComesInTwoHolds => ["carrick-kernel model::names::one::a_name_beside_a_signal_for_it"

@@ -332,7 +332,7 @@ fn after_the_highest_number() {
     alone("family::tests::after_the_highest_number", || {
         first_process(|at, first| {
             let last_was = |at: &mut At<'_, Top>, n: u32| {
-                (first.family.known).with(at, |known, _| known.last = pid(n))
+                first.gave_out_last(at, pid(n))
             };
             let next = |at: &mut At<'_, Top>| {
                 first
@@ -381,7 +381,7 @@ fn many_numbers_hold_nobody_up() {
                 let first = ALL.first(at).expect("memory");
                 Member::begins(&first, at);
                 let last_was = |at: &mut At<'_, Top>, n: u32| {
-                    (first.family.known).with(at, |known, _| known.last = pid(n))
+                    first.gave_out_last(at, pid(n))
                 };
                 let next = |at: &mut At<'_, Top>| {
                 first

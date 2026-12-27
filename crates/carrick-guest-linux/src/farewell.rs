@@ -78,8 +78,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_,
     if wrong!(NobodyHearsOfAThreadsEnd) {
         return;
     }
-    if let Err(AccessError::NoMemory) = clears(leaves, place) {
-        if !wrong!(AFarewellMayGoMissing) {
+    if let Err(why) = clears(leaves, place) {
+        let has_no_memory = matches!(why, AccessError::NoMemory) || wrong!(ABadPlaceEndsTheProcess);
+        if has_no_memory && !wrong!(AFarewellMayGoMissing) {
             leaves.has_no_memory()
         }
         return;
