@@ -1428,6 +1428,21 @@ impl<S: Sys> OfProcess<S> {
         let all = Locked::new(copy);
         Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
     }
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Tid) -> bool {
+        self.all.with(at, |all, _| {
+            let for_process = all.for_process;
+            let one = all.one(caller);
+            one.taken.is_some() || one.has_any(for_process)
+        })
+    }
+    #[cfg(carrick_planted)]
+    pub(crate) fn copy_actions_to(&self, at: &mut At<'_, impl Level>, child: &Self) {
+        for signal in Signal::all() {
+            let act = self.all.with(at, |all, _| *all.actions.of(signal));
+            child.all.with(at, |all, _| *all.actions.of(signal) = act);
+        }
+    }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
     /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is
     /// `sent`. That is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the

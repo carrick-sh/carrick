@@ -348,10 +348,26 @@ where
     let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
-        Ok(match memory {
+        #[cfg(carrick_planted)]
+        let mut signal_came = false;
+        let ready = match memory {
             Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
-            Memory::Lent | Memory::Copied => cx.fork(roles, goes, change)?,
-        })
+            Memory::Lent | Memory::Copied => cx.fork_with(roles, goes, change, |at| {
+                if !wrong!(ForkCopiesAboutBeforeChange) {
+                    me.about().copy_memory_to(at, &child.member().about);
+                }
+                #[cfg(carrick_planted)]
+                {
+                    signal_came = after_memory_mistakes(at, me, &child);
+                }
+            })?,
+        };
+        #[cfg(carrick_planted)]
+        if signal_came {
+            drop(ready);
+            return Err(signal::comes_first(cx, me));
+        }
+        Ok(ready)
     });
     let ready = match ready {
         Ok(ready) => ready,
@@ -394,6 +410,23 @@ where
         cx.has_it_back()?
     }
     Ok(child)
+}
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn after_memory_mistakes<S: Sys>(
+    at: &mut carrick_sync::At<'_, carrick_sync::Drain>,
+    me: &LinuxThread<S>,
+    child: &Unborn<S>,
+) -> bool {
+    if wrong!(ForkCopiesActionsAfterMemory) {
+        me.process
+            .family
+            .member
+            .signals
+            .copy_actions_to(at, &child.member().signals);
+    }
+    wrong!(ForkChecksSignalsAfterMemory)
+        && me.process.family.member.signals.has_any(at, me.family.tid)
 }
 /// All that the child needs of its family, and what the two have to do before its program begins.
 fn expects<S: Sys>(

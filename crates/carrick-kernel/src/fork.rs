@@ -13,8 +13,8 @@ use crate::{
     process::ProcessId,
 };
 use carrick_arch::Arch;
-use carrick_mem::{Goes, NoFork, NoMemory, Part, Ref, Sys, Vacant};
-use carrick_sync::{At, Killed, Spin};
+use carrick_mem::{Goes, NoFork, NoMemory, Part, Ref, Space, Sys, Vacant};
+use carrick_sync::{At, Drain, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
 
@@ -65,7 +65,28 @@ impl<'a, S: Sys> Cx<'a, S> {
         goes: impl FnMut(&Part) -> Goes,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, goes, change, Gets::ACopy)
+        self.fork_with(child, goes, change, |_| ())
+    }
+    /// As [`fork`](Cx::fork), and also runs `beside` inside the same hold of
+    /// [`Space::change`](carrick_mem::Space::change) once the memory has been copied.
+    /// `beside` runs at [`Drain`], so it cannot sleep, allocate, or fail.
+    pub fn fork_with(
+        &mut self,
+        child: Roles<S>,
+        goes: impl FnMut(&Part) -> Goes,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+        beside: impl FnOnce(&mut At<'_, Drain>),
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        #[cfg(carrick_planted)]
+        if wrong!(AForkTakesFiveMore) {
+            self.turns_for_nothing(5)
+        }
+        let kernel = self.kernel();
+        let copied = Copied::new(&mut self.at, kernel)?;
+        let space = self
+            .space
+            .duplicate_with(&mut self.at, &self.me, goes, beside)?;
+        self.finish_child(copied, space, child, change, Gets::ACopy)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.
@@ -77,29 +98,32 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, |_| Goes::Too, change, Gets::ItsParents)
-    }
-    fn child_with(
-        &mut self,
-        child: Roles<S>,
-        goes: impl FnMut(&Part) -> Goes,
-        change: impl FnOnce(&mut <S::A as Arch>::Regs),
-        gets: Gets,
-    ) -> Result<ForkReady<'a, S>, NoFork> {
         #[cfg(carrick_planted)]
         if wrong!(AForkTakesFiveMore) {
             self.turns_for_nothing(5)
         }
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = if gets == Gets::ItsParents && !wrong!(ALentSpaceIsACopy) {
+        let space = if !wrong!(ALentSpaceIsACopy) {
             if wrong!(ABorrowerCountsTooEarly) {
                 self.space.is_for_one_more(&mut self.at)
             }
             self.space.share()
         } else {
-            self.space.duplicate(&mut self.at, &self.me, goes)?
+            self.space
+                .duplicate(&mut self.at, &self.me, |_| Goes::Too)?
         };
+        self.finish_child(copied, space, child, change, Gets::ItsParents)
+    }
+    fn finish_child(
+        &mut self,
+        copied: Ref<Copied<S>>,
+        space: Ref<Space<S>>,
+        child: Roles<S>,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+        gets: Gets,
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        let kernel = self.kernel();
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None
