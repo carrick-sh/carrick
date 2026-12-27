@@ -344,6 +344,8 @@ carrick_wire::mistakes! {
         says "one part is missing"];
     /// CI runs the tests in parts, and a file of them is in none.
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
+    /// A part leaves out some tests by their names, and nobody asks who has them.
+    AHalfIsAWhole => ["carrick-ladder two_halves_are_one_part" says "the tests with a word are lost"];
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
