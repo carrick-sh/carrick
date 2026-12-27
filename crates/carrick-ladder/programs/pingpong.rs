@@ -147,8 +147,27 @@ fn rounds(stack: *const u64) -> i64 {
     }
 }
 
+/// For a measurement that never lands: this process may only have the first of its CPUs from now on, and so has its child.
+fn stays_on_one_cpu() {
+    const SET_AFFINITY: u64 = number(203, 122);
+    const GET_AFFINITY: u64 = number(204, 123);
+    let mut may = [0u64; 128];
+    let len = must(call(GET_AFFINITY, [0, 1024, may.as_mut_ptr() as u64])) as usize;
+    let Some(word) = may.iter().take(len / 8).position(|word| *word != 0) else {
+        exit(1)
+    };
+    let first = 1 << may[word].trailing_zeros();
+    may = [0; 128];
+    may[word] = first;
+    must(call(SET_AFFINITY, [0, len as u64, may.as_ptr() as u64]));
+}
+
 extern "C" fn main(stack: *const u64) -> ! {
     let rounds = rounds(stack);
+    // An odd number of rounds says so.
+    if rounds % 2 == 1 {
+        stays_on_one_cpu()
+    }
     let (there, back) = (pipe(), pipe());
     let child = fork();
     if child == 0 {
