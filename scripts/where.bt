@@ -1,0 +1,6 @@
+// Where is the guest when an interrupt of the host stops it? The profile makes one 4,999 times a second on each CPU.
+profile:hz:4999 /pid == $1/ { @ticks = count(); }
+tracepoint:kvm:kvm_exit /pid == $1 && ((args->isa == 1 && args->exit_reason == 1) || (args->isa == 2 && args->exit_reason == 0x60))/ {
+  @at[args->guest_rip] = count();
+}
+interval:s:30 { exit(); }

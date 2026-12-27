@@ -26,8 +26,6 @@ for side in "$before" "$after"; do
     (cd "$side" && cargo build --locked --release -p carrick-ladder --bin against-docker --example alone)
 done
 cpus=$(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -u | head -2 | cut -d, -f1 | paste -sd,)
-# One turn of everything, and then again what may lose, as long as there is time. The job ends after 25 minutes.
-start=$(date +%s)
 both() {
     for side in before after; do
         eval "tree=\$$side"
@@ -36,7 +34,33 @@ both() {
         (cd "$tree" && target/release/against-docker "$1") || echo "it ended with $?"
     done
 }
-for what in calls forks pairs-4 pingpong pairs-1 debian-sort phases-20 phases-100 phases-500 phases-change calls forks pairs-4 calls forks pairs-4; do
-    [ $(($(date +%s) - start)) -lt 960 ] || { echo "no time left for $what"; continue; }
-    both "$what"
+# Where in the kernel the time of `forks` goes, by turns. The trace costs the same on both sides.
+for turn in 1 2 3 4 5 6; do
+    for side in before after; do
+        eval "tree=\$$side"
+        mkfifo "$folder/go"
+        sh -c "read -r _ <'$folder/go'; cd '$tree'; exec taskset -c '$cpus' target/release/examples/alone forks 10" >"$folder/run" &
+        runs=$!
+        sudo BPFTRACE_MAX_MAP_KEYS=100000 bpftrace scripts/where.bt "$runs" >"$folder/$side-$turn" 2>&1 &
+        trace=$!
+        until grep -q Attach "$folder/$side-$turn"; do sleep 0.2; kill -0 "$trace"; done
+        sleep 1
+        echo >"$folder/go"
+        wait "$runs"
+        runs=
+        echo "== $side"
+        grep took "$folder/run"
+        wait "$trace" || true
+        grep -m1 -i warn "$folder/$side-$turn" || true
+        rm "$folder/go"
+    done
+done
+for side in before after; do
+    eval "tree=\$$side"
+    kernel=$(ls -t "$tree"/target/release/build/carrick-linux-*/out/build/bin/carrick-kernel-linux | head -1)
+    echo "== $side, all turns"
+    python3 scripts/where.py "$kernel" "$folder/$side"-[0-9]
+done
+for turn in 1 2; do
+    both forks
 done
