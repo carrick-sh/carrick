@@ -622,6 +622,29 @@ impl<S: Sys> Signals<S> {
         check(prev.is_none(), "a new process has no threads yet");
         Ok(signals)
     }
+    /// See [`OfProcess::loses_its_handlers`].
+    fn loses_its_handlers(&mut self) {
+        let next = |now: SigAction| {
+            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
+            let handler = if stays || wrong!(HandlersSurviveAnExec) {
+                now.handler
+            } else {
+                SigAction::DEFAULT
+            };
+            SigAction {
+                handler,
+                ..if wrong!(FlagsSurviveAnExec) {
+                    now
+                } else {
+                    SigAction::NONE
+                }
+            }
+        };
+        for signal in Signal::all() {
+            let action = self.actions.of(signal);
+            *action = next(*action)
+        }
+    }
     /// This thread's own key in `each` (or the lowest entry when `OneMaskForAll` is planted).
     fn key_of(&self, nth: Nth) -> Nth {
         if wrong!(OneMaskForAll)
@@ -1332,31 +1355,16 @@ impl<S: Sys> OfProcess<S> {
         });
         self.walk(phase)
     }
-    /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
-    /// flags and its mask. No man page says that, but real Linux does it. What is held back stays so, and what waits goes on
+    /// Every signal that has a handler gets its default, at an `execve` and for a child by `CLONE_CLEAR_SIGHAND`. What is ignored stays so,
+    /// but without its flags and its mask. No man page says that, but real Linux does it, for both *(record: `clone3-signals`)*.
+    pub(crate) fn loses_its_handlers(&self, at: &mut At<'_, Top>) {
+        self.all.with(at, |all, _| all.loses_its_handlers())
+    }
+    /// For the next program, which hasn't got the old one's handlers: execve(2). What is held back stays so, and what waits goes on
     /// waiting. `nth` is the only thread that is left.
     pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, nth: Nth) {
-        let next = |now: SigAction| {
-            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
-            let handler = if stays || wrong!(HandlersSurviveAnExec) {
-                now.handler
-            } else {
-                SigAction::DEFAULT
-            };
-            SigAction {
-                handler,
-                ..if wrong!(FlagsSurviveAnExec) {
-                    now
-                } else {
-                    SigAction::NONE
-                }
-            }
-        };
         self.all.with(at, |all, _| {
-            for signal in Signal::all() {
-                let action = all.actions.of(signal);
-                *action = next(*action)
-            }
+            all.loses_its_handlers();
             let one = all.one_mut(nth);
             one.taken = None;
             if let Some(before) = one.before.take() {

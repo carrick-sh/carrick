@@ -87,7 +87,7 @@ mod libcs {
             SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
             SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
-            SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
+            SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_CLONE3 SYS_clone3, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
             SYS_WAIT4 SYS_wait4,
             SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask, SYS_PRCTL SYS_prctl,
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,

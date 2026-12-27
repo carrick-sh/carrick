@@ -49,6 +49,8 @@ pub(crate) struct Sleeps<K> {
     pub(crate) key: K,
     pub(crate) bits: FutexBits,
     born: Epoch,
+    #[cfg(carrick_planted)]
+    rearmable: bool,
 }
 /// Who waits in a gate's queue: a sleeping program thread, or a caller waiting for the gate's turn.
 #[derive(Clone, Copy, Debug)]
@@ -136,10 +138,16 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
                 self.turn_held = true;
                 self.turn_waiters = self.turn_waiters.saturating_sub(1);
             }
-            Waiter::Sleeps(_) => {
+            Waiter::Sleeps(sleeps) => {
                 if let Some(wake) = &mut self.wake {
                     wake.left = wake.left.saturating_sub(1);
-                    wake.woken = wake.woken.saturating_add(1)
+                    #[cfg(carrick_planted)]
+                    let skip_count = sleeps.rearmable && wrong!(WakeDoesntCountRearmable);
+                    #[cfg(not(carrick_planted))]
+                    let (skip_count, _) = (false, sleeps);
+                    if !skip_count {
+                        wake.woken = wake.woken.saturating_add(1)
+                    }
                 }
             }
         }
@@ -282,6 +290,8 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     key: whom.key,
                     bits: whom.bits,
                     born: bucket.epoch,
+                    #[cfg(carrick_planted)]
+                    rearmable: false,
                 }))
             });
         }
@@ -291,6 +301,8 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                 key: whom.key,
                 bits: whom.bits,
                 born: bucket.epoch,
+                #[cfg(carrick_planted)]
+                rearmable: false,
             }))
         })
     }
@@ -327,6 +339,8 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                         key: whom.key,
                         bits: whom.bits,
                         born: bucket.epoch,
+                        #[cfg(carrick_planted)]
+                        rearmable: true,
                     }))
                 },
                 rearm,
@@ -489,6 +503,8 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     key: how.to,
                     bits,
                     born: dest.epoch,
+                    #[cfg(carrick_planted)]
+                    rearmable: it.rearmable,
                 }))
             }
         };
@@ -780,6 +796,9 @@ pub(crate) enum WaitEnd {
     Ended { why: Ended, retry: RetryLook },
 }
 /// Converts a plain (non-rearmable) futex wait result into [`WaitEnd`].
+/// Every non-woken end is mapped to `AfterQueue`, including a pre-queue alert: that is safe for
+/// plain waits because a signal's alert remains set and is handled on the next try (unlike a
+/// wall-clock alert, which `rearm` consumes and clears).
 pub(crate) fn finish_plain(res: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
     finish_rearm(res.map_err(carrick_sync::RearmEnd::AfterQueue), prev_look)
 }

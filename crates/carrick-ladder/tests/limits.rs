@@ -378,6 +378,9 @@ fn two_halves_are_one_part() {
         &["-p a -- --skip ::one:: --skip ::two::", "-p a -- ::one::"],
         &["-p a -- --ignored"],
         &["-p a --all-targets sched"],
+        &["-p a --all-targets --no-run"],
+        &["-p a --features=x"],
+        &["-p"],
         &["-p a --test foo bar"],
         &["--workspace --exclude foo bar"],
         &["RUSTC_BOOTSTRAP= test -p a --all-targets test"],
@@ -501,19 +504,21 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
 /// No mistake: the check is in the script, and nothing can be planted there.
 #[test]
 fn a_split_word_that_no_test_has_is_red() {
-    for part in ["kernel", "models"] {
-        let mut sh = checks(&root(), part);
-        sh.env("NO_MODEL_TEST", "yes");
-        let out = sh.output().expect("sh");
-        let said = String::from_utf8(out.stderr).expect("text");
-        assert!(
-            !out.status.success(),
-            "{part} passed without any matching test"
-        );
-        assert!(
-            said.contains("no test has that word"),
-            "{part} did not explain why it failed: {said}"
-        );
+    for (env_var, want) in [
+        ("NO_MODEL_TEST", "no test has that word"),
+        ("NO_NON_MODEL_TEST", "every test has that word"),
+    ] {
+        for part in ["kernel", "models"] {
+            let mut sh = checks(&root(), part);
+            sh.env(env_var, "yes");
+            let out = sh.output().expect("sh");
+            let said = String::from_utf8(out.stderr).expect("text");
+            assert!(!out.status.success(), "{part} passed with {env_var}");
+            assert!(
+                said.contains(want),
+                "{part} ({env_var}) did not explain why it failed: {said}"
+            );
+        }
     }
 }
 /// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.

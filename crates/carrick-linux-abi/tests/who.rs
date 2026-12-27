@@ -168,6 +168,117 @@ fn flags_that_dont_go_together() {
         assert_eq!(makes(raw), Err(NotAsked::Refused), "{raw:#x}")
     }
 }
+/// What a [`CloneRecord`] of `len` bytes comes to: what it makes, whether its handlers go, and where its stack begins.
+fn by_record(words: [u64; 11], len: u64) -> Result<(Makes, bool, Option<u64>), Said> {
+    let record: CloneRecord = Cursor::new(bytes_of(&words)).take().expect("88 bytes");
+    let len = CloneRecordLen::new(len.into()).map_err(Said::Errno)?;
+    let chosen = record.chosen_tids(len).map_err(Said::Errno)?;
+    let (asked, stack) = record.asked(chosen).map_err(Said::NotAsked)?;
+    Ok((asked.makes, asked.loses_its_handlers, stack.top()))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    Errno(Errno),
+    NotAsked(NotAsked),
+}
+/// The records `clone3` and `clone3-order` have what is refused here, and the program makes what isn't.
+#[test]
+fn what_a_record_asks_for() {
+    const CLEAR_SIGHAND: u64 = 1 << 32;
+    const INTO_CGROUP: u64 = 1 << 33;
+    const EINVAL: Said = Said::Errno(Errno::EINVAL);
+    const REFUSED: Said = Said::NotAsked(NotAsked::Refused);
+    const UNWRITTEN: Said = Said::NotAsked(NotAsked::Unwritten);
+    const STACK: u64 = 0x7000_0000;
+    // The places of the fields.
+    const FLAGS: usize = 0;
+    const ENDS: usize = 4;
+    const AT: usize = 5;
+    const SIZE: usize = 6;
+    const LIST: usize = 8;
+    const COUNT: usize = 9;
+    const CGROUP: usize = 10;
+    let of = |sets: &[(usize, u64)]| {
+        let mut words = [0; 11];
+        words[ENDS] = SIGCHLD;
+        for &(field, to) in sets {
+            words[field] = to
+        }
+        words
+    };
+    let child = |shares_memory, waits, at_its_end| Makes::Process {
+        shares_memory,
+        waits,
+        at_its_end: Signal::new(at_its_end),
+    };
+    let copy = child(false, false, 17);
+    let thread = VM | FS | FILES | SIGHAND | THREAD;
+    let spawn = CLEAR_SIGHAND | VM | VFORK;
+    for (sets, want) in [
+        (&[][..], Ok((copy, false, None))),
+        (&[(ENDS, 0)], Ok((child(false, false, 0), false, None))),
+        (&[(ENDS, 64)], Ok((child(false, false, 64), false, None))),
+        (&[(ENDS, 65)], Err(EINVAL)),
+        (&[(ENDS, 1 << 32 | 17)], Err(EINVAL)),
+        (
+            &[(FLAGS, thread), (ENDS, 0)],
+            Ok((Makes::Thread, false, None)),
+        ),
+        (&[(FLAGS, thread)], Err(REFUSED)),
+        (&[(FLAGS, PARENT)], Err(REFUSED)),
+        (&[(FLAGS, PARENT), (ENDS, 0)], Err(UNWRITTEN)),
+        // What glibc's `posix_spawn` asks for.
+        (
+            &[(FLAGS, spawn), (AT, STACK), (SIZE, 0x9000)],
+            Ok((child(true, true, 17), true, Some(STACK + 0x9000))),
+        ),
+        (&[(FLAGS, CLEAR_SIGHAND | VM | SIGHAND)], Err(REFUSED)),
+        // Here the lowest byte is no signal, and its highest bit is a flag.
+        (&[(FLAGS, 1)], Err(REFUSED)),
+        (&[(FLAGS, 0x80)], Err(UNWRITTEN)),
+        (&[(FLAGS, 0x80 | SIGCHLD)], Err(REFUSED)),
+        (&[(FLAGS, DETACHED)], Err(REFUSED)),
+        (&[(FLAGS, 1 << 34)], Err(REFUSED)),
+        (&[(FLAGS, NEWNS)], Err(UNWRITTEN)),
+        (&[(FLAGS, NEWNS | FS)], Err(REFUSED)),
+        (&[(FLAGS, SIGHAND)], Err(REFUSED)),
+        // A stack has both, and all of it is where a program can have something.
+        (&[(AT, STACK)], Err(REFUSED)),
+        (&[(SIZE, 1)], Err(REFUSED)),
+        (&[(AT, STACK), (SIZE, u64::MAX)], Err(REFUSED)),
+        (&[(AT, LOWEST << 32), (SIZE, 1)], Err(REFUSED)),
+        // It's a mistake first, whatever else nobody has written.
+        (&[(FLAGS, NEWNS), (AT, STACK)], Err(REFUSED)),
+        (&[(LIST, 8), (COUNT, 1), (AT, STACK)], Err(REFUSED)),
+        (&[(LIST, 8), (COUNT, 32)], Err(UNWRITTEN)),
+        (&[(LIST, 8), (COUNT, 33)], Err(EINVAL)),
+        (&[(LIST, 8), (COUNT, 1 << 32 | 1)], Err(EINVAL)),
+        (&[(LIST, 8)], Err(EINVAL)),
+        (&[(COUNT, 1)], Err(EINVAL)),
+        (
+            &[(FLAGS, INTO_CGROUP), (CGROUP, 5)],
+            Err(Said::NotAsked(NotAsked::NoSuchCgroup)),
+        ),
+        (&[(FLAGS, INTO_CGROUP), (CGROUP, 1 << 31)], Err(EINVAL)),
+        (&[(FLAGS, INTO_CGROUP | SIGHAND)], Err(REFUSED)),
+        // Without the flag nobody looks.
+        (&[(CGROUP, 1 << 31)], Ok((copy, false, None))),
+    ] {
+        assert_eq!(by_record(of(sets), 88), want, "{sets:x?}")
+    }
+    let cgroup = of(&[(FLAGS, INTO_CGROUP)]);
+    assert_eq!(by_record(cgroup, 80), Err(EINVAL), "no room for a cgroup");
+    for (len, want) in [
+        (0, Err(EINVAL)),
+        (63, Err(EINVAL)),
+        (64, Ok((copy, false, None))),
+        (4096, Ok((copy, false, None))),
+        (4097, Err(Said::Errno(Errno::E2BIG))),
+        (u64::MAX, Err(Said::Errno(Errno::E2BIG))),
+    ] {
+        assert_eq!(by_record(of(&[]), len), want, "{len} bytes")
+    }
+}
 #[test]
 fn a_process_or_a_thread_has_a_positive_number() {
     for (number, there, or_me) in [

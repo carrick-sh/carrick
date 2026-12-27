@@ -1,13 +1,13 @@
 {
   "program": "ends",
   "arch": "aarch64",
-  "program_sha256": "b8f3d3f86a0881061ef2f5ac57b2020a6102cd26eb2b00f34846810b472949fb",
+  "program_sha256": "c1aa5d9df5eb97a4c2ee67e8b717b04d4d3f1a2b8e70b0db990b065029d2e2cc",
   "args": [
     "exec",
     "2000"
   ],
   "brings": {
-    "ends": "b8f3d3f86a0881061ef2f5ac57b2020a6102cd26eb2b00f34846810b472949fb"
+    "ends": "c1aa5d9df5eb97a4c2ee67e8b717b04d4d3f1a2b8e70b0db990b065029d2e2cc"
   },
   "kernel": "7.0.0-1020-azure",
   "status": {
@@ -20,7 +20,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "72ad8bc599c4f35cc02db72586c7e5e668ae18bc58abef49ca940bec230e7e90",
+    "by_sha256": "61460e6de9ecae3199656ddb7263fcfd3e258ab294b5fddf35452bc14eab4ce9",
     "noticed": [
       57,
       59,

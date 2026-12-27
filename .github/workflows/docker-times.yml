@@ -31,7 +31,8 @@ jobs:
           - starts=16000 debian-true=6000 debian-pipeline=4500 alpine-pipeline
           - debian-sort
           - contended contended-long trees
-          - forks-beside-maps forks-beside-writes vforks-beside-maps vforks-beside-writes
+          - forks-beside-maps forks-beside-writes writes-beside-forks
+          - vforks-beside-maps vforks-beside-writes
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |

@@ -379,6 +379,11 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
             WAKES.store(FakeCpu::now().0 + AN_HOUR, Relaxed)
         }
         both_here();
+        // A slice that is over may have left its alarm set here (#5236). It rings within a slice, and could wake this CPU while the
+        // other one looks and waits for it to sleep. That CPU would then wait for the check, and the check for that CPU.
+        while FakeCpu::has_an_alarm() {
+            thread::yield_now()
+        }
         GOING.fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
         sleep_until(at, me, WAKES.load(Relaxed));
         assert!(!LOOKING.load(Acquire), "{STAYS}")
