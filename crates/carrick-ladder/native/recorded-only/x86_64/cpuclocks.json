@@ -1,0 +1,37 @@
+{
+  "program": "cpuclocks",
+  "arch": "x86_64",
+  "program_sha256": "6a29de3cf335d5654bb3e5bcec22eb906dea01292d8ccd20abd98a7a1a87b404",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1184,
+  "stdout_sha256": "77e6899675d6711264e70ee8e830eadde49c5140a57e832d46b50f5cde184dcd",
+  "stdout": "each kind of clock, for this process, and then for this thread\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 0\n  -22\n    how fine it is -22\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 0\n  -22\n    how fine it is -22\n  the program's part isn't more than all 1\na thread that isn't its process's first asks for a clock by\n  its own number, as a process 0\n    how fine it is -22\n  its own number, as a thread 0\n    how fine it is 0\n  the first one's number, as a thread 0\n    how fine it is 0\nthe first thread asks for a clock by\n  the other one's number, as a process -22\n    how fine it is -22\n  the other one's number, as a thread 0\n    how fine it is 0\na child asks for a clock by\n  its parent's number 0\n    how fine it is 0\n  its parent's number, as a thread -22\n    how fine it is -22\n  its parent's other thread's -22\n    how fine it is -22\n  the same, as a thread -22\n    how fine it is -22\nthe other thread has gone\n  its clock -22\n    how fine it is -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "30099e52d17b82a190b518c228089caa8376d8f290eba08cd2537189bcd9a579",
+    "noticed": [
+      1,
+      9,
+      24,
+      39,
+      56,
+      61,
+      186,
+      202,
+      228,
+      229,
+      234
+    ],
+    "unnoticed": []
+  }
+}
