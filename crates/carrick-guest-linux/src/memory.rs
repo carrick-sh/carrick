@@ -23,7 +23,7 @@ use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
     Ref, Shows, Source, Space, Sys,
 };
-use carrick_sync::{Alerts, At, ChangeL, Current, Killed, Level, Top};
+use carrick_sync::{At, ChangeL, Current, Killed, Level, Top};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -907,7 +907,9 @@ where
             source,
         )
     });
-    if wrong!(AMappingHearsOfASignal) && cx.me.word().take_attention() != Alerts::NONE {
+    #[cfg(carrick_planted)]
+    if wrong!(AMappingHearsOfASignal) && cx.me.word().take_attention() != carrick_sync::Alerts::NONE
+    {
         // The signal isn't lost. Its handler still runs, right after the wrong answer.
         let thread = cx.thread();
         me.signals().repost_if_any(&mut cx.at, thread);
