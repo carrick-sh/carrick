@@ -3,12 +3,13 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Place, PlaceOrNull, arguments,
+    family::{Asks, Works},
     linux::{Early, LinuxThread},
 };
-use carrick_kernel::Cx;
-use carrick_linux_abi::{ClockId, Errno, Seconds, TimeSpec, TimeVal, TimeZone};
+use carrick_kernel::{Cx, Used};
+use carrick_linux_abi::{ClockId, CpuClock, CpuTime, Errno, Seconds, TimeSpec, TimeVal, TimeZone};
 use carrick_mem::Sys;
-use carrick_wire::wrong;
+use carrick_wire::{Ticks, wrong};
 use core::time::Duration;
 
 arguments! {
@@ -37,7 +38,7 @@ const COARSE: Duration = Duration::from_millis(4);
 /// `docs/linux.md`, "Different on purpose". Beside these, each thread and each process has one that goes on while it has a CPU.
 pub(crate) fn clock_gettime<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: ClockGettimeArgs,
 ) -> Result<(), Early> {
     let ClockGettimeArgs { clock, to } = args;
@@ -66,21 +67,40 @@ pub(crate) fn clock_gettime<S: Sys>(
             .kernel()
             .time_of(cx.used_by_the_thread().time.all())
             .into(),
-        // Those of others come with `getrusage` for children, later in slice 4.
-        ClockId::CpuTimeOfOne => {
-            if wrong!(AnyTimeIsCpuTime) {
-                now.since_zero.into()
-            } else {
-                return Err(Early::Unwritten);
-            }
-        }
+        ClockId::CpuTimeOfOne(clock) => has_worked(cx, me, clock, Asks::WhatItShows)?.into(),
     };
     Ok(to.put(cx, time)?)
+}
+/// What the clock of a process or a thread shows. EINVAL if nobody is called so, or if it's a thread of another process. That of a process
+/// that has ended comes with the times of children, in slice 5.
+fn has_worked<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    CpuClock { whose, counts }: CpuClock,
+    asks: Asks,
+) -> Result<Duration, Early> {
+    let member = &me.process.family.member;
+    let who = member.who_works(&mut cx.at, me.family.called.tid(), (whose, asks));
+    let time = match who.ok_or(Errno::EINVAL)? {
+        Works::Process(process) => cx.kernel().used(&process, &mut cx.at.lend()).time,
+        Works::Thread(thread) => thread.used(&mut cx.at).time,
+        Works::HasEnded => return Err(Early::Unwritten),
+    };
+    if wrong!(AnyTimeIsCpuTime) {
+        return Ok(cx.kernel().now().since_zero);
+    }
+    Ok(cx.kernel().time_of(counted(time, counts)))
+}
+fn counted(time: Used, counts: CpuTime) -> Ticks {
+    match counts {
+        CpuTime::CoarseOfTheProgram if !wrong!(EveryCpuClockHasItAll) => time.program,
+        CpuTime::Fine | CpuTime::Coarse | CpuTime::CoarseOfTheProgram => time.all(),
+    }
 }
 /// clock_getres(2), in the same order. Without a place it only says whether there is such a clock.
 pub(crate) fn clock_getres<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: ClockGetresArgs,
 ) -> Result<(), Early> {
     const FINE: Duration = Duration::from_nanos(1);
@@ -97,7 +117,13 @@ pub(crate) fn clock_getres<S: Sys>(
         | ClockId::Tai
         | ClockId::ProcessCpuTime
         | ClockId::ThreadCpuTime => FINE,
-        ClockId::CpuTimeOfOne => return Err(Early::Unwritten),
+        ClockId::CpuTimeOfOne(clock) => {
+            has_worked(cx, me, clock, Asks::HowFineItIs)?;
+            match clock.counts {
+                CpuTime::Fine => FINE,
+                CpuTime::Coarse | CpuTime::CoarseOfTheProgram => COARSE,
+            }
+        }
     };
     if let Some(to) = args.to.read() {
         to.put(cx, step.into())?
@@ -138,4 +164,24 @@ pub(crate) fn time<S: Sys>(
         to.put(cx, now)?
     }
     Ok(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_kind_of_clock_has_only_the_programs_part() {
+        let time = Used {
+            program: Ticks(3),
+            kernel: Ticks(4),
+        };
+        let all = [CpuTime::Fine, CpuTime::Coarse, CpuTime::CoarseOfTheProgram];
+        let shown = all.map(|counts| counted(time, counts));
+        assert_eq!(
+            shown,
+            [Ticks(7), Ticks(7), Ticks(3)],
+            "what each kind shows"
+        );
+    }
 }

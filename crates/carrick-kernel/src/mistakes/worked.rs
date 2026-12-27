@@ -33,4 +33,6 @@ carrick_wire::mistakes! {
     AFaultIsntCounted => ["carrick-ladder threads::a_touch_of_a_new_page_is_counted" says "how the parent ended"];
     /// Somebody hears of a sleep that a thread is about to begin. That one goes on instead, and the next answer has one sleep less.
     TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
+    /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
+    AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
 }

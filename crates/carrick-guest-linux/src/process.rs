@@ -620,7 +620,7 @@ arguments! {
 /// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
 /// that place is bad, the status is there.
 ///
-/// How much CPU time a child has used comes with `getrusage`, in slice 4. Until then it's an unwritten case to ask for that.
+/// How much CPU time a child has used comes in slice 5. Until then it's an unwritten case to ask for that.
 pub(crate) fn wait4<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

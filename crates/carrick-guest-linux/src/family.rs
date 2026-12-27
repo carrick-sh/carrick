@@ -10,10 +10,10 @@ use super::{
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{ForkReady, Forked, Process, SiblingReady, Sole};
+use carrick_kernel::{ForkReady, Forked, Process, SiblingReady, Sole, Thread};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Errno, Group, Itself, Orphans, Pid, Sees, Session, Signal, Status,
-    Tid, ToGroup, WaitOptions, Whom, Word,
+    Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
@@ -289,6 +289,19 @@ impl Who {
     fn is_first(self) -> bool {
         self.thread == Tid::first_of(self.process)
     }
+}
+/// What a program wants to know of a clock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Asks {
+    WhatItShows,
+    HowFineItIs,
+}
+/// Somebody who has a clock that goes on while it works.
+pub(crate) enum Works<S: Sys> {
+    Process(Ref<Process<S>>),
+    Thread(Ref<Thread<S>>),
+    /// That process has ended, and nobody has waited for it yet. It still has a clock, and nobody keeps here what that shows.
+    HasEnded,
 }
 /// What [`Member::finds`] brings back: the process's [`About`], and whether the number named this process or another one, decided in
 /// the same hold of the family's lock.
@@ -1327,11 +1340,7 @@ impl<S: Sys> Member<S> {
     }
     /// The kernel thread for `who` if it is a living process or a sibling thread, `Some(None)` if
     /// it has ended without being waited for, or `None` if nobody has that number.
-    pub(crate) fn thread(
-        &self,
-        at: &mut At<'_, Top>,
-        who: Tid,
-    ) -> Option<Option<Ref<carrick_kernel::Thread<S>>>> {
+    pub(crate) fn thread(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Option<Ref<Thread<S>>>> {
         (self.family.known).with(at, |known, at| {
             let found = known.find(who)?;
             match &known.people.get(&found.process)?.person {
@@ -1341,6 +1350,51 @@ impl<S: Sys> Member<S> {
                 }
                 Person::Left { .. } => Some(None),
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+    /// Whose clock a program may look at by its number: clock_getcpuclockid(3), pthread_getcpuclockid(3). That is any process in here, also
+    /// one that has ended until somebody has waited for it, and any thread of this process. `caller` is the thread that asks.
+    ///
+    /// A process has the number of its first thread, and those of the others don't stand for it. But a thread that wants to know what its own
+    /// process's clock shows may call that by its own number, and not if it only asks how fine that is (Linux 6.12, x86-64).
+    pub(crate) fn who_works(
+        &self,
+        at: &mut At<'_, Top>,
+        caller: Tid,
+        (whose, asks): (Worker, Asks),
+    ) -> Option<Works<S>> {
+        (self.family.known).with(at, |known, at| {
+            let (Worker::Process(who) | Worker::Thread(who)) = whose;
+            let who = who.unwrap_or(caller);
+            let found = known.find(who)?;
+            let is_mine = found.process == self.pid;
+            match (whose, &known.people.get(&found.process)?.person) {
+                (Worker::Thread(_), Person::Lives { member, .. }) => {
+                    let may = is_mine || wrong!(AnybodysThreadHasAClock);
+                    let nth = found.nth.filter(|_| may)?;
+                    member.signals.thread_of(at, nth).map(Works::Thread)
+                }
+                (Worker::Process(_), person) => {
+                    let shows = asks == Asks::WhatItShows || wrong!(ItsOwnNumberIsAlwaysItsProcess);
+                    let is_itself = who == caller && shows;
+                    let may = found.is_first() || is_itself || wrong!(AnyThreadIsItsProcess);
+                    match person {
+                        Person::Lives { process, .. } if may => process.clone().map(Works::Process),
+                        Person::Left { .. } => Some(Works::HasEnded),
+                        Person::Lives { .. }
+                        | Person::Comes
+                        | Person::Thread { .. }
+                        | Person::OnlyAName(_) => None,
+                    }
+                }
+                (
+                    Worker::Thread(_),
+                    Person::Comes
+                    | Person::Thread { .. }
+                    | Person::Left { .. }
+                    | Person::OnlyAName(_),
+                ) => None,
             }
         })
     }

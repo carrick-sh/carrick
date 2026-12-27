@@ -11,7 +11,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("clocks"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "clocks-cpu-time",
                 args: &["cpu-time"],

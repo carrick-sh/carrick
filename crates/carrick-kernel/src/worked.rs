@@ -312,6 +312,8 @@ pub(crate) struct Worked {
     switches: Cell<Switches>,
     /// When it last had no CPU any more.
     left: Cell<Ticks>,
+    /// What was last said of its time, as in [`Account`]: any thread of its process may ask.
+    shown: Cell<Used>,
 }
 impl Worked {
     pub(crate) const fn new() -> Worked {
@@ -323,6 +325,7 @@ impl Worked {
             faults: Cell::new(HowOften::NEVER),
             switches: Cell::new(Switches::NONE),
             left: Cell::new(Ticks(0)),
+            shown: Cell::new(Used::NOTHING),
         }
     }
     /// Before anybody may run the thread.
@@ -430,16 +433,19 @@ impl Worked {
             switches: Switches::NONE,
         }
     }
-    /// All that the thread has used, for itself.
+    /// All that the thread has used. It may be on another CPU, or on none.
     pub(crate) fn usage(&self, clock: impl Fn() -> Ticks) -> Usage {
-        let part = self.not_told(clock);
+        let runs = self.stay.get().is_some();
+        let part = runs.then(|| self.not_told(clock));
+        let part = part.unwrap_or(Usage::NOTHING);
         let program = more(self.program.get(), part.time.program);
         let all = more(self.all.get(), part.time.all());
+        let time = Used::no_less_than(self.shown.get(), all, program);
+        if !wrong!(AThreadsSumGoesBack) {
+            self.shown.set(time)
+        }
         Usage {
-            time: Used {
-                program,
-                kernel: between(program, all),
-            },
+            time,
             faults: self.faults.get().and(part.faults),
             switches: self.switches.get(),
         }
@@ -645,6 +651,19 @@ mod tests {
         world.has_worked(130, 50, "the one that is behind asks after it");
         world.leaves(0, 200);
         world.has_worked(140, 100, "in the end only its own CPU counts");
+    }
+    /// Another thread of its process asks from a CPU that is ahead, and then it asks itself.
+    #[test]
+    fn a_threads_sum_stays_too() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 100);
+        let its = |now: u64| world.threads[0].0.worked().usage(|| Ticks(now)).time.all();
+        assert_eq!(its(150), Ticks(50), "the CPU that is ahead");
+        assert_eq!(its(130), Ticks(50), "a thread's sum went back");
+        world.leaves(0, 200);
+        let its = world.threads[0].0.worked().usage(|| Ticks(300));
+        assert_eq!(its.time.all(), Ticks(100), "while it sleeps");
     }
     /// Its slice ends, it sleeps, and it ends. The last one is nothing that a process is told of.
     #[test]

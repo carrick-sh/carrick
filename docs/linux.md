@@ -246,7 +246,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children answer ENOSYS, and are counted. For what is always 0 see "Different for now".
 
-- **`clock_gettime`:** Every clock but those that say how long another process or thread has worked, by its number: ENOSYS. How long the own process and thread have worked is there. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
+- **`clock_gettime`:** Every clock but that of a process that has ended and that nobody has waited for: ENOSYS, and counted. Those that say how long somebody has worked go by its number: any other process of the container, and any thread of the own process. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
@@ -841,7 +841,7 @@ Nobody has chosen these for good. Don't rely on them.
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
 
 - **How much CPU time a process may use.**
-  A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up.
+  A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
 
 - **Every program is root, and stays root.**
   `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user.

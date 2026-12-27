@@ -628,7 +628,7 @@ fn a_child_that_doesnt_send_sigchld_is_as_on_linux() {
     })
 }
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
-/// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
+/// Two of them aren't as on Linux yet: slice 5 brings how much CPU time a child has used. Until then such a wait is refused, and
 /// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
 #[test]
 fn waits_say_what_linux_says() {

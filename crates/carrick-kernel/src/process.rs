@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    ThisCpu, Thread, ThreadId,
+    ThisCpu, Thread, ThreadId, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -515,6 +515,10 @@ fn never_ran(why: StartError) -> End {
 }
 
 impl<S: Sys> Kernel<S> {
+    /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
+    pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
+        (self.sched.usage)(&process.account, at)
+    }
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
     /// hear of that, a moment before it is ended itself.

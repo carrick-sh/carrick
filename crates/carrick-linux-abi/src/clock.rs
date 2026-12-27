@@ -1,5 +1,5 @@
 //! What a program calls a clock, and how the two older calls write what the wall clock shows: gettimeofday(2) and time(2).
-use crate::{FromAnyArg, FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
+use crate::{FromAnyArg, FromArg, Pid, Tid, TimeSpec, call::only_here::OnlyHere};
 use carrick_wire::{WallTime, low_half, record, wrong};
 use core::time::Duration;
 
@@ -18,7 +18,30 @@ pub enum ClockId {
     BoottimeAlarm,
     Tai,
     /// How long a process or a thread has worked, which is named by its number: clock_getcpuclockid(3).
-    CpuTimeOfOne,
+    CpuTimeOfOne(CpuClock),
+}
+/// How long one has worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuClock {
+    pub whose: Worker,
+    pub counts: CpuTime,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Worker {
+    /// All threads of one process. `None` is the caller's.
+    Process(Option<Tid>),
+    /// `None` is the caller.
+    Thread(Option<Tid>),
+}
+/// What counts as work, and how fine. No manual page has the numbers for these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuTime {
+    /// Everything, to the nanosecond.
+    Fine,
+    /// Everything, as getrusage(2) has it.
+    Coarse,
+    /// Only the program's own instructions, as getrusage(2) has them.
+    CoarseOfTheProgram,
 }
 impl OnlyHere for ClockId {}
 impl FromArg for ClockId {
@@ -35,8 +58,7 @@ impl FromArg for ClockId {
             8 => ClockId::RealtimeAlarm,
             9 => ClockId::BoottimeAlarm,
             11 => ClockId::Tai,
-            other if names_one(other) => ClockId::CpuTimeOfOne,
-            _ => return None,
+            other => ClockId::CpuTimeOfOne(names_one(other)?),
         })
     }
 }
@@ -47,11 +69,31 @@ impl FromArg for ClockId {
 /// two is for a device: clock_gettime(2), "Dynamic clocks". There is none here.
 ///
 /// Bare: the low half of a register.
-fn names_one(clock: u32) -> bool {
+fn names_one(clock: u32) -> Option<CpuClock> {
     let (number, kind) = (!(clock.cast_signed() >> 3), clock & 7);
-    let may_be = u32::try_from(number).is_ok_and(|number| number <= Pid::HIGHEST.get());
-    let is_one = may_be && !matches!(kind, 3 | 7);
-    is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
+    let number = if wrong!(AnyNegativeNumberIsAClock) {
+        number & 0xffff
+    } else {
+        number
+    };
+    let number = u32::try_from(number).ok()?;
+    if number > Pid::HIGHEST.get() {
+        return None;
+    }
+    let counts = match kind & 3 {
+        0 => CpuTime::Coarse,
+        1 => CpuTime::CoarseOfTheProgram,
+        2 => CpuTime::Fine,
+        _ => return None,
+    };
+    // 0 is nobody's number, and stands for the caller.
+    let who = Tid::new(number);
+    let whose = if kind & 4 == 0 {
+        Worker::Process(who)
+    } else {
+        Worker::Thread(who)
+    };
+    Some(CpuClock { whose, counts })
 }
 
 /// What the time that clock_nanosleep(2) gets means. `TIMER_ABSTIME` says so. Linux looks at no other flag for clocks 0, 1, 7 and 11

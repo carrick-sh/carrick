@@ -2087,11 +2087,9 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> CpuSet {
 pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
     (Desk::<A>::here().queue).with(at, |queue, _| queue.usage(account, A::now))
 }
-/// What the thread that runs here has used.
-pub(crate) fn usage_here<A: Arch>() -> Usage {
-    let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
-    // SAFETY: it's ours, and we run.
-    unsafe { seat.as_ref() }.worked.usage(A::now)
+/// See [`Thread::used`](crate::Thread::used).
+pub(crate) fn usage_of<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> Usage {
+    (Desk::<A>::here().queue).with(at, |_, _| seat.worked.usage(A::now))
 }
 /// See [`Thread::restrict`](crate::Thread::restrict).
 pub(crate) fn restrict<A: Arch>(seat: &Seat, set: CpuSet, at: &mut At<'_, Top>) -> bool {

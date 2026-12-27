@@ -219,6 +219,10 @@ impl<S: Sys> Thread<S> {
     pub fn allowed<H: Level>(&self, at: &mut At<'_, H>) -> CpuSet {
         (self.kernel.sched.allowed)(self.seat(), &mut at.lend())
     }
+    /// How long it has had a CPU, until now, and what else is counted of it.
+    pub fn used<H: Level>(&self, at: &mut At<'_, H>) -> Usage {
+        (self.kernel.sched.usage_of)(self.seat(), &mut at.lend())
+    }
     /// Limits which CPUs this thread may run on. Returns `false` if none of the machine's CPUs are in `set`.
     /// If this is the running thread and its current CPU is no longer allowed, it leaves it before returning.
     pub fn restrict(&self, at: &mut At<'_, Top>, set: CpuSet) -> bool {
@@ -412,13 +416,12 @@ impl<'a, S: Sys> Cx<'a, S> {
         ThisCpu::<S>::mine().id()
     }
     /// How long this thread has had a CPU, until now, and what else is counted of it.
-    pub fn used_by_the_thread(&self) -> Usage {
-        (self.kernel().sched.usage_here)()
+    pub fn used_by_the_thread(&mut self) -> Usage {
+        self.thread().used(&mut self.at)
     }
     /// The same for all threads of this process together, and those that have gone.
     pub fn used_by_the_process(&mut self) -> Usage {
-        let usage = self.kernel().sched.usage;
-        usage(&self.program.process.account, &mut self.at.lend())
+        self.kernel().used(self.process(), &mut self.at.lend())
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
