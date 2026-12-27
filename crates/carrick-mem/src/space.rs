@@ -66,24 +66,26 @@ impl<S: Sys> LayoutLock<S> {
             unheard: 0.into(),
         }
     }
-    fn read_or_write<H: MaySleep, R, E>(
+    fn read_or_write<H: MaySleep, C, R, E>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        read: impl FnOnce(&Layout<S>, &mut At<'_, LayoutL>) -> Result<R, E>,
-        write: impl FnOnce(&mut Layout<S>, &mut At<'_, LayoutL>, Upgrade<E>) -> R,
+        ctx: &mut C,
+        read: impl FnOnce(&Layout<S>, &mut At<'_, LayoutL>, &mut C) -> Result<R, E>,
+        write: impl FnOnce(&mut Layout<S>, &mut At<'_, LayoutL>, &mut C, Upgrade<E>) -> R,
     ) -> R {
-        self.layout.read_or_write(at, me, read, |layout, at, how| {
-            let done = write(layout, at, how);
-            if cfg!(debug_assertions) && !lets_go_too_early() {
-                check(
-                    self.unheard.load(atomic::Ordering::Relaxed) == 0 || layout.is_halfway(),
-                    "PAGE: the list is let go, and a CPU may still use an old entry",
-                )
-            }
-            layout.tables.are_published();
-            done
-        })
+        self.layout
+            .read_or_write(at, me, ctx, read, |layout, at, ctx, how| {
+                let done = write(layout, at, ctx, how);
+                if cfg!(debug_assertions) && !lets_go_too_early() {
+                    check(
+                        self.unheard.load(atomic::Ordering::Relaxed) == 0 || layout.is_halfway(),
+                        "PAGE: the list is let go, and a CPU may still use an old entry",
+                    )
+                }
+                layout.tables.are_published();
+                done
+            })
     }
     fn try_read<H: MaySleep, R>(
         &self,
@@ -2777,25 +2779,21 @@ impl<S: Sys> Space<S> {
                         Err(Shared::TakeExclusive) => break,
                     }
                 } else {
-                    let supplies = core::cell::RefCell::new(&mut *has);
                     let step = self.layout.read_or_write(
                         at,
                         me,
-                        |layout, _| {
-                            let mut has = supplies.borrow_mut();
-                            match self.repair_shared(layout, va, access, &mut has) {
-                                Ok(frame) => {
-                                    // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
-                                    // For a write, `repair_shared` only accepts an existing writable entry or a newly claimed private zero page.
-                                    Ok(Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) })))
-                                }
-                                Err(Shared::TakeExclusive) => Err(()),
-                                Err(other) => Ok(Err(other)),
+                        has,
+                        |layout, _, has| match self.repair_shared(layout, va, access, has) {
+                            Ok(frame) => {
+                                // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
+                                // For a write, `repair_shared` only accepts an existing writable entry or a newly claimed private zero page.
+                                Ok(Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) })))
                             }
+                            Err(Shared::TakeExclusive) => Err(()),
+                            Err(other) => Ok(Err(other)),
                         },
-                        |layout, at, _how| {
-                            let mut has = supplies.borrow_mut();
-                            let frame = self.repair(at, me, layout, va, access, &mut has);
+                        |layout, at, has, _how| {
+                            let frame = self.repair(at, me, layout, va, access, has);
                             match frame {
                                 Ok(frame) => {
                                     // SAFETY: as in the exclusive loop below.
@@ -3130,7 +3128,7 @@ impl<S: Sys> Space<S> {
                     their_block: false,
                     tables: missing_tables,
                     #[cfg(carrick_planted)]
-                    object_page: false,
+                    object_page: !wrong!(AnObjectPageNeverWaits),
                 })
             }
             Found::NoBlock | Found::Nothing => None,

@@ -262,12 +262,13 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     /// If `read` returns `Err(e)`, decides in one hold of the gate: if sole reader, upgrades in place
     /// (`Upgrade::Kept(e)`); otherwise releases the read turn, joins the line as a writer, and calls
     /// `write` with `Upgrade::Again`. Never waits while holding a read turn.
-    pub fn read_or_write<H: MaySleep, R, E>(
+    pub fn read_or_write<H: MaySleep, C, R, E>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, P>,
-        read: impl FnOnce(&T, &mut At<'_, LayoutL>) -> Result<R, E>,
-        write: impl FnOnce(&mut T, &mut At<'_, LayoutL>, Upgrade<E>) -> R,
+        ctx: &mut C,
+        read: impl FnOnce(&T, &mut At<'_, LayoutL>, &mut C) -> Result<R, E>,
+        write: impl FnOnce(&mut T, &mut At<'_, LayoutL>, &mut C, Upgrade<E>) -> R,
     ) -> R {
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &Share::Read).is_none() {
@@ -276,7 +277,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         // SAFETY: the read turn is ours, and whoever else has one only reads.
         let done = self
             .value
-            .read(|v| read(unsafe { &*v }, &mut at.take::<LayoutL>()));
+            .read(|v| read(unsafe { &*v }, &mut at.take::<LayoutL>(), ctx));
         let e = match done {
             Ok(r) => {
                 self.turn.with(at, |t, _| t.give_back(Share::Read));
@@ -307,7 +308,7 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         // SAFETY: the write turn is ours alone (except under planted `UpgradesWithTwoReaders`).
         let r = self
             .value
-            .with(|v| write(unsafe { &mut *v }, &mut at.take::<LayoutL>(), how));
+            .with(|v| write(unsafe { &mut *v }, &mut at.take::<LayoutL>(), ctx, how));
         if !(upgraded && wrong!(UpgradeForgetsToWake)) {
             self.turn.with(at, |t, _| t.give_back(Share::Write));
         }

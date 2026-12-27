@@ -1293,9 +1293,15 @@ fn an_images_page_takes_no_extra_holds() {
                     .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
                     .expect("copy write")
             });
+            // In a planted build, image reads also run the object-page wait hook.
+            let want = if cfg!(carrick_planted) {
+                (15, 6, 5)
+            } else {
+                (12, 3, 5)
+            };
             assert_eq!(
                 (cold_read, warm_read, copy_write),
-                (12, 3, 5),
+                want,
                 "image page holds (cold_read, warm_read, copy_write)"
             );
             drop((space, files));

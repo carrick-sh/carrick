@@ -236,8 +236,9 @@ fn rw_mutex_two_upgrades<const ONE: bool>() {
         m.read_or_write(
             &mut top(),
             &w.me(i),
-            |v, _| Err(*v),
-            |v, _, how| {
+            &mut (),
+            |v, _, _| Err(*v),
+            |v, _, _, how| {
                 if let Upgrade::Kept(seen) = how {
                     assert_eq!(*v, seen, "Kept saw a stale value");
                 }
@@ -259,11 +260,12 @@ fn rw_mutex_upgrade_beside_writer<const ONE: bool>() {
         m.read_or_write(
             &mut top(),
             &w.me(0),
-            |v, at| {
+            &mut (),
+            |v, at, _| {
                 inside.wait_prompt(at, &w.me(0), ());
                 Err(*v)
             },
-            |v, _, how| {
+            |v, _, _, how| {
                 assert!(matches!(how, Upgrade::Kept(0)), "sole reader must upgrade in place");
                 *v += 1;
             },
@@ -285,8 +287,9 @@ fn rw_mutex_upgrade_beside_reader<const ONE: bool>() {
     m.read_or_write(
         &mut top(),
         &w.me(1),
-        |v, _| Err(*v),
-        |v, _, how| {
+        &mut (),
+        |v, _, _| Err(*v),
+        |v, _, _, how| {
             if let Upgrade::Kept(seen) = how {
                 assert_eq!(*v, seen, "Kept saw a stale value");
             }
@@ -312,8 +315,9 @@ fn rw_mutex_upgrade_killed<const ONE: bool>() {
         m.read_or_write(
             &mut top(),
             &w.me(1),
-            |v, _| Err(*v),
-            |v, _, _| *v += 1,
+            &mut (),
+            |v, _, _| Err(*v),
+            |v, _, _, _| *v += 1,
         )
     });
     w.kill(1);
