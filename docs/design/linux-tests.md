@@ -10,7 +10,7 @@ The old carrick has 564 small programs in `conformance-probes/`. Each tries one 
 |---|---|---:|
 | **2** | Children: a program forks, and waits for its children. Memory, pipes | 40 |
 | **3** | Programs from an image: `execve`, and files that nobody can change | 25 |
-| **4** | Threads, futexes and clocks | 33 |
+| **4** | Threads, futexes and clocks | 32 |
 | **5** | Signals, job control, timers, `poll` and `epoll` | 122 |
 | **6** | Files that a program can change | 109 |
 | **7** | Terminals, Unix sockets, and installing packages | 63 |

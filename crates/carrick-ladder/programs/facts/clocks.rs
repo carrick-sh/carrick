@@ -12,6 +12,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, or what a call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clocks-cpu-time",
                 args: &["cpu-time"],

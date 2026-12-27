@@ -201,13 +201,21 @@ fn two_threads() {
         (all_now[MINFLT] - all[MINFLT] >= its).into(),
     );
 }
+/// The code that this child ended with. One that something has killed has said nothing, so then this program stops.
+fn code_of(child: u64) -> i64 {
+    let end = end_of(child);
+    if end & 0x7f != 0 {
+        stop(b"  a child was killed: ", end.into())
+    }
+    i64::from(end >> 8)
+}
 fn a_child_has_had_so_much_memory() {
     let child = fork();
     if child == 0 {
         exit(at_least_half(&usage(OF_THE_PROCESS)) as u64)
     }
-    let its = end_of(child) >> 8;
-    say(b"  a new child has had so much memory ", its.into());
+    let its = code_of(child);
+    say(b"  a new child has had so much memory ", its);
 }
 fn new_children() {
     title(b"a program has touched memory");

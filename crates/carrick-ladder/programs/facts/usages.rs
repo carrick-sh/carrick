@@ -5,6 +5,10 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "without the other process on its CPU a yield counts for nothing, and it says so",
+            ),
             ..Facts::of(Case::plain("usages"))
         },
         Facts {

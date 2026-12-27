@@ -20,6 +20,7 @@ const GETRUSAGE: u64 = number(98, 165);
 const WAITID: u64 = number(247, 95);
 const OF_ITS_CHILDREN: u64 = u64::MAX;
 const PID: u64 = 1;
+const ESRCH: i64 = -3;
 const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 1 << 24;
 
@@ -72,6 +73,14 @@ fn of_children() -> i64 {
     time_of(&usage)
 }
 
+/// Waits for this child. One that something has killed has said nothing, so then this program stops.
+fn has_ended(child: u64) {
+    let end = end_of(child);
+    if end & 0x7f != 0 {
+        stop(b"  a child was killed: ", end.into())
+    }
+}
+
 /// It works for 20 ms, and its own child for 200.
 fn a_child_that_has_ended() {
     title(b"a child has ended, and so has its own child, which worked for much longer");
@@ -82,7 +91,7 @@ fn a_child_that_has_ended() {
             works(200);
             exit(0)
         }
-        end_of(its);
+        has_ended(its);
         works(20);
         exit(0)
     }
@@ -186,11 +195,15 @@ fn threads() {
         say_both(b"  the same, as a thread ", clock(its, A_THREADS | ALL));
         exit(0)
     }
-    end_of(child);
+    has_ended(child);
     GOES_ON.store(1, SeqCst);
     other.join();
-    // Its number is free a moment later. Any error ends this, or it would go on for ever where there is no such call.
-    until(|| call(TGKILL, [me, its, 0]) < 0);
+    // Its number is free a moment later.
+    until(|| match call(TGKILL, [me, its, 0]) {
+        0 => false,
+        ESRCH => true,
+        answer => stop(b"  tgkill ", answer),
+    });
     title(b"the other thread has gone");
     say_both(b"  its clock ", clock(its, A_THREADS | ALL));
 }
