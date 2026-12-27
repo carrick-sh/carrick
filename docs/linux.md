@@ -910,8 +910,7 @@ Nobody has chosen these for good. Don't rely on them.
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 
 - **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
-  can't have an owner. If there is one CPU, a thread that computes keeps it, also from a sibling that wants to run
-  another program.
+  can't have an owner.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
