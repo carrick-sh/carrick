@@ -496,15 +496,9 @@ pub enum Finds {
 pub struct Beside {
     pub child: Child,
     pub busy: Busy,
-    pub until: Until,
-}
-/// What there is a fixed number of. That's what the row times, and there is as much of the other as fits in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Until {
-    /// So many children have come and gone, whatever the thread gets done meanwhile.
-    Children,
-    /// The thread has been through its work so often, however many children that takes.
-    Rounds,
+    /// If there is one, the row times the thread and not the children. So many rounds of its work come before each child, and then both sides do
+    /// the same work, however fast their forks are.
+    pub every: Option<Rounds>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Child {
@@ -530,21 +524,24 @@ impl Beside {
             Busy::Maps => "maps",
             Busy::Writes => "writes",
         };
-        match self.until {
-            Until::Rounds if !wrong!(OnlyTheChildrenAreTimed) => {
-                format!("{rounds} {child} {busy} 1 rounds")
+        match self.every {
+            Some(Rounds(every)) if !wrong!(OnlyTheChildrenAreTimed) => {
+                format!("{rounds} {child} {busy} 1 every {every}")
             }
-            Until::Children | Until::Rounds => format!("{rounds} {child} {busy} 1"),
+            Some(_) | None => format!("{rounds} {child} {busy} 1"),
         }
     }
     /// What it writes if all has gone well.
     pub fn says(self, Rounds(rounds): Rounds) -> String {
-        let what = match self.until {
-            Until::Children => "children that came and went",
-            Until::Rounds => "rounds that each thread did",
+        let (its_rounds, children) = match self.every {
+            None => (String::new(), rounds),
+            Some(Rounds(every)) => (
+                format!("rounds that each thread did: {rounds}\n"),
+                rounds / every,
+            ),
         };
         format!(
-            "{what}: {rounds}\nthreads that were busy meanwhile: 1\npages that had something else: 0\n"
+            "{its_rounds}children that came and went: {children}\nthreads that were busy meanwhile: 1\npages that had something else: 0\n"
         )
     }
 }
@@ -785,19 +782,19 @@ impl Timed {
             beside: Some(Beside {
                 child,
                 busy,
-                until: Until::Children,
+                every: None,
             }),
             ..Timed::plain("forks_busy", Some(rounds))
         }
     }
-    /// The same the other way round: what the thread gets done while children come.
-    const fn beside_forks(name: &'static str, busy: Busy, rounds: Rounds) -> Timed {
+    /// The same the other way round: what the thread gets done while a child comes each time that it has done so many rounds more.
+    const fn beside_forks(name: &'static str, busy: Busy, rounds: Rounds, every: Rounds) -> Timed {
         Timed {
             name,
             beside: Some(Beside {
                 child: Child::Fork,
                 busy,
-                until: Until::Rounds,
+                every: Some(every),
             }),
             ..Timed::plain("forks_busy", Some(rounds))
         }
@@ -984,7 +981,12 @@ pub const TIMED: &[Timed] = &[
         Rounds(60_000),
     ),
     // None of these four says what the thread gets done meanwhile. Beside forks, one that writes got far less done than on Linux (#5243).
-    Timed::beside_forks("writes-beside-forks", Busy::Writes, Rounds(300_000)),
+    Timed::beside_forks(
+        "writes-beside-forks",
+        Busy::Writes,
+        Rounds(2_000_000),
+        Rounds(300),
+    ),
     // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
     Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
     Timed::at_one_lock("contended-long", UnderTheLock::Long, Rounds(400_000)),
@@ -1551,7 +1553,7 @@ mod tests {
             "forks-beside-writes: 15000 fork writes 1",
             "vforks-beside-maps: 40000 vfork maps 1",
             "vforks-beside-writes: 60000 vfork writes 1",
-            "writes-beside-forks: 300000 fork writes 1 rounds",
+            "writes-beside-forks: 2000000 fork writes 1 every 300",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }

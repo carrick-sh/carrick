@@ -342,8 +342,12 @@ fn each_timed_program_runs() {
             if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
             }
+            // Where a child comes after so many rounds, there are 5 children too.
+            let every = timed.beside.and_then(|beside| beside.every);
+            let each = every.map_or(1, |rounds| rounds.0);
+            let rounds = programs::Rounds(5 * each);
             let few = programs::Timed {
-                rounds: Some(programs::Rounds(5)),
+                rounds: Some(rounds),
                 ..*timed
             };
             let machine = machine(2, MEMORY);
@@ -358,10 +362,10 @@ fn each_timed_program_runs() {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
                 }
                 (None, Some(beside), _) => {
-                    assert_eq!(says, beside.says(programs::Rounds(5)), "{}", few.name)
+                    assert_eq!(says, beside.says(rounds), "{}", few.name)
                 }
                 (None, None, Some(threads)) => {
-                    let want = threads.says(programs::Rounds(5));
+                    let want = threads.says(rounds);
                     assert_eq!(says, want, "{}", few.name);
                     with_threads.push(few.name)
                 }
