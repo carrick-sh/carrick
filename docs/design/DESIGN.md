@@ -746,7 +746,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **One kernel lock: yes, from slice 1, behind the same gates.** Programs still run on every CPU. While everything else is new, there are no two locks to take in the wrong order, and moves and waits across several gates have fewer interleavings to prove. Splitting is cheap only because the ranks are in the signatures from the first day. #4403 already checks the gates with separate locks.
 
-*Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. I expect that in slice 4 or 5. What goes first is measured: the free frames, and then what the counts by level say ([SLICE4.md](SLICE4.md), 3.5).
+*Split when,* on 8 CPUs, the stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. I expect that in slice 4 or 5. What goes first is measured: whatever the counts by level say. The free frames had a lock of their own for a trial, and nothing got faster ([SLICE4.md](SLICE4.md), 4.14).
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 

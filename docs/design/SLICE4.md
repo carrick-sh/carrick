@@ -324,15 +324,17 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 
 1. A new page takes fewer holds: 4.11's first two steps, without a new lock.
 2. The same rows are measured again with 4 and with 8 CPUs: `touches`, apart and together, with threads and with processes. One more row counts wakes between threads.
-3. If more than 10% of the time on 8 CPUs is still waiting, **the free frames get a lock of their own first** (`HeapL`). Then it's measured again. The run queue, the gates and an object's pages come after that, and the counts by level say which.
+3. If more than 10% of the time on 8 CPUs is still waiting, the free frames get a lock of their own first (`HeapL`). Then it's measured again. The run queue, the gates and an object's pages come after that, and the counts by level say which.
 
-*Why the free frames first:* they give the most for the least. Four processes touched new memory on 4 CPUs, before step 1. It took this long for a page *(KVM in a virtual machine, x86-64, the median of 6 runs, #5146)*:
+**Steps 2 and 3 were done on 2026-12-27, and step 3 brings nothing any more.** It's still far over 10%, but with a lock of their own the free frames are no faster. 4.14 has the numbers. So the one lock stays for this slice, each CPU keeps a few free pages instead (#5295), and slice 5 splits, `ObjectL` first (director, 2026-12-27).
+
+*Why the plan had the free frames first:* they gave the most for the least. Four processes touched new memory on 4 CPUs, before step 1. It took this long for a page *(KVM in a virtual machine, x86-64, the median of 6 runs, #5146)*:
 
 | All spinlocks are one | The free frames have their own | Every object has its own | The same machine's Linux |
 |---|---|---|---|
 | 2.87 µs | 1.54 µs | 1.23 µs | 0.66 µs |
 
-One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And none of the three places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this is measured.
+One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And none of the three places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this was measured. **After step 1 it no longer holds:** a new page takes fewer holds of other levels now, so for processes nearly all that is left are holds of `HeapL`, and they wait for each other.
 
 ---
 
@@ -1092,11 +1094,43 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 **What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
 
-**If a rule says "split",** it's one pull request for each level, the free frames first, and then whichever the counts name (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md:885`). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
 
 *Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
 
 *Done when* the table is filled in, and the decision stands in section 4.
+
+**What was measured** on 2026-12-27, on `main` at 8927b406e7: KVM on x86-64, in a virtual machine with 8 CPUs. How long CPUs waited for the one lock, in % of the machine's CPU time. The levels are what somebody wanted, and all of them wait for the same lock. Each range is over four to seven turns with 8 CPUs, with memory that is new to the host and memory that isn't. `contended` and `sort` had two turns, with new memory. With 4 CPUs there were one or two. Each turn is ten runs beside Docker. #5146 has each turn, the commands and the commits.
+
+| | 8 CPUs | who waits | 4 CPUs | times Docker's median, 8 CPUs |
+|---|---|---|---|---|
+| threads that touch new pages in order | 10 to 16 | `ObjectL` 2 to 11, `CpuL` 2 to 8, `HeapL` 1 to 5 | 11 to 13 | 2.2 to 4.1 |
+| the same, each page a fault of its own | 17 to 47 | `HeapL` 5 to 36, `CpuL` 1 to 18, `ObjectL` 1 to 6 | 24 to 25 | 1.7 to 3.6 |
+| processes, in order | 7 to 17 | `HeapL` 6 to 15 | 3 to 8 | 1.0 to 3.5 |
+| processes, each page a fault of its own | 17 to 62 | `HeapL` | 33 | 1.0 to 3.3 |
+| pairs of threads that wake each other: four, and one with 4 CPUs | 47 to 63 | `ObjectL` 19 to 34, `CpuL` 19 to 22, `TimerL` 6 to 9 | 16 to 21 | 0.2 to 0.4 |
+| `contended`, four threads | 18 to 30 | `ObjectL` 10 to 17, `CpuL` 8 to 12 | 25 | 1.0 |
+| `contended-long` | 8 to 9 | `CpuL` 5 to 6, `ObjectL` 2 | 6 | 1.2 |
+| `sort` with four threads | 1 | `HeapL` | 2 | 1.2 to 1.3 |
+
+**The second rule,** a byte through pipes, 8 CPUs. It can be read in two ways, so both were measured. In brackets it's the same without the counters:
+
+| | rate against one | times Docker's median | waits, in % |
+|---|---|---|---|
+| four pairs of processes that pass a byte to and fro | 2.1 to 2.2 (4.9) | 1.3 to 2.8 (0.2) | 69 to 74 |
+| **eight processes, each with a pipe of its own** | **0.3 (0.3)** | 23 to 37 (**9.6**) | 88 to 89, of that `ObjectL` 75 and `HeapL` 14 |
+
+So the second reading fails by far. Nobody sleeps there, and no two of its processes have anything in common but the lock. One byte takes 12 holds of `ObjectL` and 2 of `HeapL`.
+
+**`HeapL` with a lock of its own** was tried for real, by turns with the one lock, on 8 CPUs. No row got faster by more than the turns differ among themselves. Processes that touch pages apart got slower in three turns of three: 729 to 970 ms before, and 1,068 to 1,213 ms with it. Nearly every hold there is one of `HeapL`, so that lock competes with itself.
+
+**What is decided** (director, 2026-12-27):
+
+1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU keeps a few free pages (#5295). The rows of `touches` are measured again with it, and this slice doesn't wait for that.
+2. **The split comes with slice 5, and `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
+3. **This bends the design's rule,** which says to split above 10%, or when eight processes get under 3 times the rate of one. Nearly every row with 8 CPUs is above the first mark, and the second is missed. The alarm stays as it is: slice 5 can't close while the lock is over that mark.
+
+**What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed for a judgement of D7. Not measured: a Mac, bare KVM, and `storm`.
 
 ---
 
@@ -1173,7 +1207,7 @@ On KVM the largest part of the difference is no thread and no lock. It's the fir
 | | Question | How it's decided | Until then |
 |---|---|---|---|
 | **1** | **What does one touch of a new page cost, with 1, 2, 4 and 8 threads?** This decides the demonstration | `touches`, as soon as `first_thread` runs: on bare KVM and on a Mac, taking turns with Docker on the same host. Then `sort`. 4.11's first remedy is already on `main` (#4821); these numbers decide *whether* another remedy is built, and a trace of the same row decides *what* (see below) | none of the remaining remedies is built. For orientation, real Linux took 1.98 µs a page with one thread, and 1.0 to 1.1 µs of time for each page with two to eight *(asked, on a busy virtual machine)* |
-| **2** | Must a lock be split, and which? | 4.14 | one lock |
+| **2** | Must a lock be split, and which? | 4.14. **Answered on 2026-12-27:** not in this slice. By the design's rule it would have to be, and 4.14 says why it isn't | one lock |
 | **3** | Is 3 ms the right slice? | `spins` and `sort` with 4 threads on 2 CPUs, with 1, 3 and 10 ms | 3 ms |
 | **4** | Does a wake go to the CPU that is best for it? A CPU that sleeps takes 6 to 10 µs to come on a Mac, and one that runs 2 µs (`machine.md`) | the way from one thread to another and back, on one CPU and on two, beside Docker's. On real Linux both took 8 to 9 µs *(asked)* | as today: a sleeping one, the last one first |
 | **5** | How long is the hold that wakes 1,000 threads at one word? | `crowd` | one hold. *If it's too long,* portions need a mark for who had come before the wake. Otherwise a thread that is woken and comes back would be woken again, and the call might never end |
