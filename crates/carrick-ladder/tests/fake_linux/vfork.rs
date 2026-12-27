@@ -198,6 +198,44 @@ fn both_find_the_numbers_in_one_memory() {
         both_find_the_numbers(VM_ALONE, &[FIRST, SECOND])
     })
 }
+/// Two that run in one memory meet at a number there: one sleeps until the other wakes it, and then the other way round. It's the same with
+/// `FUTEX_PRIVATE_FLAG` (`lent wakes`).
+#[test]
+fn two_in_one_memory_wake_each_other() {
+    alone("vfork::two_in_one_memory_wake_each_other", || {
+        wake_each_other(FUTEX_PRIVATELY)
+    })
+}
+#[test]
+fn two_in_one_memory_wake_each_other_without_the_flag() {
+    alone(
+        "vfork::two_in_one_memory_wake_each_other_without_the_flag",
+        || wake_each_other(0),
+    )
+}
+const FUTEX_PRIVATELY: u32 = 128;
+fn wake_each_other(flag: u32) {
+    const FUTEX: u64 = 202;
+    const WAKE: u32 = 1;
+    let sleeps = [FUTEX, WORD, with_a_fourth(flag, 0)];
+    let wakes = [FUTEX, with_a_third(GIVES, 1), with_a_fourth(WAKE | flag, 0)];
+    let woken = |n| carrick_linux_abi::FutexFound(n).into();
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(sleeps, woken(0));
+    all.comes_to(FIRST);
+    all.asks(wakes, woken(1));
+    all.ends();
+    let begins = all.here();
+    all.lends(VM_ALONE, child, 2);
+    all.comes_to(SECOND);
+    all.asks(wakes, woken(1));
+    all.asks(sleeps, woken(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    // Whoever is at no place sleeps at the number.
+    both_are_at(all, begins, &[SECOND], &[(SECOND, &[FIRST]), (FIRST, &[])])
+}
 #[test]
 fn both_find_the_numbers_of_a_vfork() {
     alone("vfork::both_find_the_numbers_of_a_vfork", || {

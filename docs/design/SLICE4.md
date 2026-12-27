@@ -408,6 +408,7 @@ One lock more took away four fifths of what all of them together do. It is the l
 | SIGCONT comes after that, before the child lets go | the first thread runs on, and its parent hears at once that the process goes on *(the same)* |
 | The child of such a parent is stopped | the parent sleeps on. Its other threads hear of the stop *(the same)* |
 | `CLONE_VM`, and the parent ends first | the child goes on in the memory, and has another parent *(record `lent`)* |
+| `CLONE_VM` alone, and one wakes the other at a number | they meet, with `FUTEX_PRIVATE_FLAG` too, though futex(2) says that it's for threads of one process *(record `lent-wakes`)* |
 | Robust list of a child | none, whatever it shares *(record `lent`)* |
 | Its number, with `CLONE_VM` | whoever is asked finds it: also the child, at its first look *(record `lent-numbers`)* |
 | `CLONE_CHILD_CLEARTID` with `CLONE_VM` | 0 at an end, at a kill and at an `execve`, before a parent in `vfork` goes on. Whoever sleeps there is woken. An `execve` that fails writes nothing. In a copy nobody sees it *(record `lent-zero`)* |

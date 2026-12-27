@@ -35,6 +35,14 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            ..Facts::of(Case {
+                name: "lent-wakes",
+                args: &["wakes"],
+                ..Case::plain("lent")
+            })
+        },
+        Facts {
             due: Due::With(Slice(5)),
             after: After::ends(
                 &[exits(0), exits(1)],

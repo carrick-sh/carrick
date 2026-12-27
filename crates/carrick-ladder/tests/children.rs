@@ -1349,11 +1349,31 @@ impl Parent {
     }
 }
 /// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 4] = [
+const WAYS: [[[&str; 2]; 3]; 8] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
     [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+    [
+        ["beside-exit", "0"],
+        ["beside-exit", "1000"],
+        ["beside-exit", "2000"],
+    ],
+    [
+        ["beside-exec", "0"],
+        ["beside-exec", "1000"],
+        ["beside-exec", "2000"],
+    ],
+    [
+        ["waits-exit", "0"],
+        ["waits-exit", "1000"],
+        ["waits-exit", "2000"],
+    ],
+    [
+        ["waits-exec", "0"],
+        ["waits-exec", "1000"],
+        ["waits-exec", "2000"],
+    ],
 ];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
