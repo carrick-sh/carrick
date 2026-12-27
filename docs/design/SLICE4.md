@@ -1333,7 +1333,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **17** | A futex in shared memory, whose last mapping goes in one process while another waits there | The one who waits keeps the object, by its own mapping. A new object never has its number | Fake: `a_shared_futex_keeps_its_object` |
 | **18** | An owner dies beside a thread that is about to wait for its mutex | It sees the mark, or it sleeps and is woken | **Model:** `two_at_a_word_that_dies`. Real: `robust` |
 | **19** | A thread is queued beside a CPU that falls asleep and may not run it | Another CPU is woken, or the one that may. Nobody waits beside a sleeping CPU that could take him | **Model:** the run queue's own, new: `put`, `take` and `sleep` with two CPUs and one restricted thread |
-| **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look | **Slice 5** for another thread or process (owner, 2026-12-27). Fake: `moved_while_it_runs` |
+| **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look, and the call returns only after that | **Model:** `visits.rs`. Fake: `whoever_moves_another_one_waits_until_it_has_gone` |
 | **21** | A slice ends beside a wake of the thread that was waiting | Each thread is in the queue once | Fake. The queue checks it by itself (`sched.rs:433`) |
 | **22** | A time is set for a CPU that sleeps with a later alarm | The CPU whose list it is sets it itself, so there is no other | `carrick-sync`'s: `thread_timer_moves_cpu`, which is there |
 | **23** | Two threads touch one new page; a touch beside a fork, an `munmap`, an `mprotect` | As in slice 2, now from Linux programs | Fake, Real: 4.11 |
@@ -1394,7 +1394,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 It closes when
 
 - the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
-- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Three of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Three of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`. Those that choose the CPUs of another thread run already,
 - the exact counts of 4.16 hold,
 - the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
@@ -1405,7 +1405,7 @@ It closes when
 
 **Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.
 
-**What it leaves for the next ones.** Slice 5 gets `bytes-8-alone` as its first speed work (4.14), `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, `sched_setaffinity` for another thread or process and the processor time of ended children (both: owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
+**What it leaves for the next ones.** Slice 5 gets `bytes-8-alone` as its first speed work (4.14), `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, the processor time of ended children (owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
 
 ## Handed over from slice 3
 
