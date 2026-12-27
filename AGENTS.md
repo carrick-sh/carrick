@@ -80,6 +80,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
     and never takes `main` in by merging. After a rebase its checks run again, and
     the reviewer looks at what differs. Any other branch still takes `main` in by
     merging.
+  - A stack lands through a `batch/` branch like everything else, from the bottom
+    up, and never with `gh stack merge`: that would go past the batch's checks.
 - Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
 - **Before each push,** run the steps of `.github/workflows/checks.yml` that
   apply. `scripts/lint.sh` always does.
