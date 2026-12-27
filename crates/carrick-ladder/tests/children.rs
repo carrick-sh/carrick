@@ -1765,9 +1765,20 @@ fn a_yield_costs_exactly_this() {
             rounds.each_cost(&name, &cost);
             rounds.each_cost(&name, &NEVER[..4]);
             // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
-            // Count voluntary yields (`GaveWay`), not total `Switch`, because slice ends depend on wall time.
+            // Each slice end can let one thread finish a round early so the other's last yield runs alone,
+            // costing at most one GaveWay per SliceEnd: `2*N - SliceEnd <= GaveWay <= 2*N`.
+            // The exact `2*N` with 0 slice ends (and `2*N - k` with `k` forced slice ends) is held by
+            // `fake_linux::threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one`.
             if cpus == 1 {
-                rounds.each_cost(&name, &[(Count::GaveWay, 2), (Count::Wake, 0)])
+                rounds.each_cost(&name, &[(Count::Wake, 0)]);
+                let whole = rounds.whole.kernel;
+                let gave = whole[Count::GaveWay as usize];
+                let slices = whole[Count::SliceEnd as usize];
+                let target = 2 * 2 * ROUNDS;
+                assert!(
+                    gave <= target && gave + slices >= target,
+                    "{name}: GaveWay={gave}, SliceEnd={slices}, expected {target} - SliceEnd <= GaveWay <= {target}"
+                );
             }
         }
     })

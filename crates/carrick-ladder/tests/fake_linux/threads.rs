@@ -765,3 +765,75 @@ fn a_signal_to_a_second_thread_ends_its_process() {
         },
     )
 }
+/// One CPU, clock stopped: two threads doing `N` `sched_yield`s each produce exactly `2 * N`
+/// `Count::GaveWay` switches with 0 slice ends, and forcing `k` 3 ms slice ends during the loop
+/// costs at most `k` give-ways (`2 * N - k <= GaveWay <= 2 * N`, `SliceEnd == k`).
+///
+/// No mistake: holds the exact `2 * N` yield cost and the `2 * N - SliceEnd <= GaveWay <= 2 * N`
+/// bound used by `a_yield_costs_exactly_this` on real/soft CPUs.
+#[test]
+fn a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one() {
+    const N: u64 = 5;
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    alone(
+        "threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one",
+        || {
+            const HOLDS: [u64; 2] = [FIRST, FIRST + 16];
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            for (job, forced) in (1u32..).zip([0u64, 1, 2]) {
+                let mut all = Family::new();
+                let child = all.here();
+                // Fault in the page containing HOLDS before the loop so HOLDS never page-fault there.
+                all.0.push(Step::Load(SECOND));
+                for round in 0..N {
+                    if let Some(&at) = HOLDS.get(round as usize).filter(|_| round < forced) {
+                        all.comes_to(at);
+                    }
+                    all.does([SCHED_YIELD, 0, 0]);
+                }
+                all.ends();
+                let begins = all.here();
+                all.0.push(Step::Load(SECOND));
+                all.forks(child, 2);
+                for _ in 0..N {
+                    all.does([SCHED_YIELD, 0, 0]);
+                }
+                all.waits_for_a_good_one(2);
+                all.ends();
+
+                let before = host.counts();
+                for &at in &HOLDS[..forced as usize] {
+                    host.hold(at);
+                }
+                launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+                slow.serve(&mut host, |_, _| ());
+                for &at in &HOLDS[..forced as usize] {
+                    only_one_is_at(&host, at);
+                    assert_eq!(host.ring_due(), 0, "no alarm due before SLICE");
+                    host.time_passes(Ticks(SLICE.0 - 1));
+                    assert_eq!(host.ring_due(), 0, "no alarm due at SLICE-1");
+                    host.time_passes(Ticks(1));
+                    assert_eq!(host.ring_due(), 1, "forced slice alarm due");
+                    host.let_go(at);
+                    slow.serve(&mut host, |_, _| ());
+                }
+                assert_eq!(slow.news.last(), Some(&(job, EXITED)), "parent exited");
+                let after = host.counts();
+                let gave = after[Count::GaveWay as usize] - before[Count::GaveWay as usize];
+                let slices = after[Count::SliceEnd as usize] - before[Count::SliceEnd as usize];
+                assert_eq!(slices, forced, "forced={forced}: SliceEnd");
+                assert_eq!(
+                    gave,
+                    2 * N - forced,
+                    "forced={forced}: expected 2*N - forced = {} GaveWay, got {gave}",
+                    2 * N - forced
+                );
+                assert!(
+                    gave <= 2 * N && gave + slices >= 2 * N,
+                    "forced={forced}: bound violated (GaveWay={gave}, SliceEnd={slices})"
+                );
+            }
+            stop(host);
+        },
+    )
+}

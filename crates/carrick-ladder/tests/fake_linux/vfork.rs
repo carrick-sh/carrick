@@ -387,7 +387,7 @@ fn a_long_fork_in_a_lent_memory_gives_way() {
         (GOES_ON, vec![]),
     ];
     alone("vfork::a_long_fork_in_a_lent_memory_gives_way", || {
-        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
         let places = [
             FIRST,
             WRITER,

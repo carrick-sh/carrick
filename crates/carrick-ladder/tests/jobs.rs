@@ -218,6 +218,7 @@ fn apart_on(cpus: u32, program: &[u8]) -> (Host, Slow) {
 fn a_command_gets_a_cpu() {
     alone("a_command_gets_a_cpu", || {
         let mut busy = Busy::new();
+        busy.host.stop_the_clock();
         launch(&mut busy.host, 1, [0; 3], STUCK);
         busy.host.hold(busy.at);
         assert_eq!(busy.news(), None, "it loads for ever");
