@@ -620,6 +620,12 @@ carrick_wire::mistakes! {
     /// The 1-in-100 discarded-sequence limit is ignored.
     DiscardLimitIgnored => ["carrick-ladder discard_rate_limit_enforces_one_in_hundred"
         says "over 1 in 100 discarded must fail"];
+    /// The 1-in-100 stopped-early-sequence limit is ignored.
+    StoppedEarlyLimitIgnored => ["carrick-ladder stopped_early_rate_limit_enforces_one_in_hundred"
+        says "over 1 in 100 stopped early must fail"];
+    /// A mistake whose witnesses are all skipped on a machine counts as noticed instead of left out.
+    AllSkippedCountsAsNoticed => ["carrick-ladder a_mistake_whose_tests_are_all_skipped_is_left_out"
+        says "all-skipped mistake must not count as noticed"];
     /// Two players that both exit early with a non-zero error code count as agreement.
     InvalidOutcomeCountsAsEqual => ["carrick-ladder invalid_outcomes_never_count_as_agreement"
         says "both exited 12 must not count as agreement"];

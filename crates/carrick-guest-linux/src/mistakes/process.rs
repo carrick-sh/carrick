@@ -95,4 +95,18 @@ carrick_wire::mistakes! {
     /// `clone` for a thread always answers EAGAIN, so a program that can fall back to one thread still succeeds without making any.
     AThreadCloneSaysAgain => ["carrick-ladder threads::a_thread_has_what_its_maker_gives_it"
         says "a thread runs before its number is there"];
+    /// `fork` copies `OfTheMemory` (`way_back` and `PR_SET_MDWE`) before taking `Space::change`, so a child can get new memory with the old word about it.
+    ForkCopiesAboutBeforeChange => [
+        "carrick-guest-linux memory::tests::fork_copies_way_back_with_memory"
+            says "fork copied old way_back beside mremap",
+        "carrick-ladder shared::fork_copies_mdwe_with_memory"
+            says "fork copied mark without PR_SET_MDWE"];
+    /// `fork` checks for pending signals after copying the memory, so fast handled signals make it start over each time.
+    ForkChecksSignalsAfterMemory => [
+        "carrick-ladder shared::signals_beside_a_fork"
+            says "how often the memory was copied for one fork"];
+    /// `fork` copies signal actions after copying the memory, so a child can get a sibling's new handler without the word written before it.
+    ForkCopiesActionsAfterMemory => [
+        "carrick-ladder shared::action_beside_a_fork"
+            says "the child has the new action, and not the word before it"];
 }
