@@ -1,0 +1,40 @@
+{
+  "program": "execve_threads",
+  "arch": "aarch64",
+  "program_sha256": "60280c0ed586aedf7083a15ca2bf924f737d3c2202a2fa0d5fda8fbbb48498d9",
+  "args": [
+    "pair-processes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 107,
+  "stdout_sha256": "2eee43c7784e63a3d906706bf158f8bb5f47034509042c4c95f7d5760c7b304b",
+  "stdout": "one does, and another one makes processes\n  so often the new program had them, and each has ended with 0 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d62281dec75078297950685fa3ff0b316f8fa09641adddb6a1c1dd6708180708",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
