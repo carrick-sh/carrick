@@ -426,7 +426,12 @@ fn after_memory_mistakes<S: Sys>(
             .copy_actions_to(at, &child.member().signals);
     }
     wrong!(ForkChecksSignalsAfterMemory)
-        && me.process.family.member.signals.has_any(at, me.family.tid)
+        && me
+            .process
+            .family
+            .member
+            .signals
+            .has_any(at, me.family.called.nth())
 }
 /// All that the child needs of its family, and what the two have to do before its program begins.
 fn expects<S: Sys>(

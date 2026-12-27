@@ -1429,7 +1429,7 @@ impl<S: Sys> OfProcess<S> {
         Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Tid) -> bool {
+    pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Nth) -> bool {
         self.all.with(at, |all, _| {
             let for_process = all.for_process;
             let one = all.one(caller);

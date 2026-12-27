@@ -2,7 +2,7 @@
 //! frame-setup OOM, termination during frame write, arbitrary stack pointers, single-copy
 //! `rt_sigreturn` against concurrent shared-memory mutation, unmasked `SIGKILL` protection,
 //! restarted syscall register preservation, and long non-waiting calls keeping their work.
-use super::threads::{NUMBER, THIRD};
+use super::threads::{FOURTH, NUMBER, THIRD};
 use super::*;
 
 const SIGUSR1: u64 = 10;
@@ -857,36 +857,35 @@ const IN_BOTH_PAGES: u64 = PAGE as u64 + 1024;
 /// Here a test can hold whoever has written a frame's first part and not its second.
 const IN_THE_FRAME: u64 = ALT_AT as u64 + PAGE as u64;
 
-/// There is one CPU, and `mmap` over ten blocks takes so long that it gives way more than once. Another thread wants to change the memory too
+/// There is one CPU, and `mmap` over ten blocks takes so long that it gives way when its slice is over. Another thread wants to change the memory too
 /// then, and has to wait, and a child sends a signal. The answer is still the whole new mapping, and then the handler starts on a stack that nobody has
 /// touched. Go does all of this at once, and in the old carrick it died now and then (#5204, #3694).
 #[test]
 fn a_signal_in_the_middle_of_an_mmap() {
     const LEN: u32 = 10 * BLOCK;
     const LAST: u32 = MANY_PAGES + LEN - BLOCK;
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
     let mut all = Family::new();
     let handler = all.handler_marks(HANDLED, 1);
     let second = all.here();
     all.comes_to(SECOND);
-    all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.maps([NEW, 2 * PAGE as u32], READ_AND_WRITE, 0, true);
     all.0.push(Step::Store(NEW.into(), 1));
     all.allows([NEW, PAGE as u32], 0, true);
     all.leaves();
     let child = all.here();
-    all.moves(READ, [3, 1], OWN, bytes(1));
     all.comes_to(THIRD);
     all.asks([KILL, 1, SIGUSR1], ().into());
     all.ends();
     let begins = all.here();
     all.0.push(Step::Store(HANDLED, 0));
-    all.pipes(OWN, 0, [3, 4]);
     install_altstack(&mut all, PRIVATE, IN_BOTH_PAGES);
     all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
     Much::Pages.comes(&mut all);
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
     all.adds(second, 3, NUMBER);
+    all.comes_to(FOURTH);
     all.maps([MANY_PAGES, LEN], READ_AND_WRITE, 0, true);
     all.finds_at(HANDLED, 1);
     for at in [MANY_PAGES, LAST] {
@@ -895,9 +894,16 @@ fn a_signal_in_the_middle_of_an_mmap() {
     all.waits_for_a_good_one(2);
     all.ends();
     alone("handlers::a_signal_in_the_middle_of_an_mmap", || {
-        let mut one = OneByOne::on(linux_with(1));
-        let places = [FIRST, SECOND, THIRD, IN_THE_FRAME];
-        let (end, gaps) = one.goes_through(&all, begins, &places);
+        let mut one = OneByOne::on(linux_then(1));
+        // The slice is over just before the `mmap`, so that gives the CPU away where it first looks.
+        let places = [
+            (FIRST, Ticks(0)),
+            (FOURTH, SLICE),
+            (THIRD, Ticks(0)),
+            (SECOND, Ticks(0)),
+            (IN_THE_FRAME, Ticks(0)),
+        ];
+        let (end, gaps) = one.goes_through_in_time(&all, begins, &places);
         assert_eq!(end, EXITED, "a handler begins right after a long mmap");
         assert_eq!(gaps, Gaps::NONE);
         stop(one.host)
