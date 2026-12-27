@@ -1711,6 +1711,47 @@ fn a_fork_costs_exactly_this() {
         }
     })
 }
+/// What a child costs that its parent lends its memory to, with the child's whole life. As above, no number comes from a run.
+///
+/// Nothing here depends on how much memory the parent has: that is what `vfork` is for.
+#[test]
+fn a_vfork_costs_exactly_this() {
+    let cost = |records: i64| {
+        [
+            // `clone` and `wait4`, and the child's `exit_group`.
+            (Count::Call, 3),
+            // Both are in one memory, and all that they touch is there. So nobody takes a page, changes an entry or copies anything.
+            (Count::Fault, 0),
+            (Count::Flush, 0),
+            (Count::PageCopied, 0),
+            (Count::ListCopied, 0),
+            (Count::FrameOut, 0),
+            (Count::FrameBack, 0),
+            // The child is a thread of the kernel's like any other.
+            (Count::StackOut, 1),
+            (Count::StackBack, 1),
+            // How the child ended, and the record that says what it is to be.
+            (Count::Copy, 1 + records),
+        ]
+    };
+    // The parent sleeps until its child has given the memory back. On one CPU the child has ended by the time the parent goes on.
+    // On two, the parent may be there before the child has ended, and sleeps for that too.
+    const TURNS: Turns = Turns {
+        alone: 2,
+        most: 3,
+        once: 0,
+    };
+    alone(move || {
+        for cpus in [1, 2] {
+            for (what, records) in [("vfork", 0), ("clone3", 1)] {
+                let name = format!("{what} on {cpus} CPUs");
+                let rounds = Rounds::of(cpus, what, &[], |_| ([0, 0], 0));
+                rounds.each_cost(&name, &cost(records));
+                rounds.on(cpus, &name, TURNS)
+            }
+        }
+    })
+}
 /// What a shell pays for `$(program)`: a pipe, a fork, an `execve`, a byte through the pipe, and the end of both. As above, no number comes
 /// from a run. `tests/images/closing.rs` has the same for programs of Debian, and those need an image from a registry.
 ///
