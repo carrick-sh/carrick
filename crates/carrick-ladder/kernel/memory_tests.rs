@@ -155,14 +155,14 @@ fn control_written_after_it_was_freed(cx: &mut Cx) {
     let _again = memory().frames.take(&mut cx.at);
 }
 
-/// The same for the seal of its link, which nothing else would miss.
+/// The same for its link and the seal of that, which nothing else would miss.
 fn control_link_written_after_it_was_freed(cx: &mut Cx) {
     let frame = memory().frames.take(&mut cx.at).expect("a frame");
     let place = Cpu::window(frame.frame()).cast::<u64>();
     drop(frame);
     cx.drain();
     // SAFETY: none. That's the mistake.
-    unsafe { place.add(2).write(7) };
+    unsafe { place.add(cx.below(3)).write(7) };
     let _again = memory().frames.take(&mut cx.at);
 }
 /// The same for a piece of the heap, past its link.
