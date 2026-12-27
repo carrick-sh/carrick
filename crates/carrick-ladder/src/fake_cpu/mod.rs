@@ -781,6 +781,11 @@ impl FakeCpu {
         let image = unsafe { ImageBytes::new::<Fake>(there.start, len) };
         image.expect("it's in its area")
     }
+    /// Whether this CPU has an alarm that is yet to ring. Once this says no, the last one has rung, and the CPU finds that in
+    /// `pending`.
+    pub fn has_an_alarm() -> bool {
+        machine().cpu(here()).alarm().is_some()
+    }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
