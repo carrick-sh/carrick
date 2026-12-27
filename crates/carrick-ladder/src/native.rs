@@ -1086,7 +1086,7 @@ impl Linux {
         record: &NativeRecord,
     ) -> Result<Refused, RecordError> {
         let without = |call: u32| {
-            if !matches!(case.input, Input::Counted(_)) {
+            if !matches!(case.input, Input::Counted(_) | Input::Sequences { .. }) {
                 return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
             }
             // Only whoever listens can bring these bytes: without them the program would always say something else.
@@ -1182,7 +1182,7 @@ impl Linux {
         // program with counted bytes may ask for that. Letters come through number 3, which `keeps_input` has opened.
         let front: &[&str] = match case.input {
             Input::Nothing | Input::Letters => &[START.name],
-            Input::Counted(_) => &[],
+            Input::Counted(_) | Input::Sequences { .. } => &[],
         };
         self.run_by(front, case, most)
     }
@@ -1221,7 +1221,7 @@ impl Linux {
         let input = case.input.bytes().map(through_a_pipe).transpose()?;
         let through_docker = match case.input {
             Input::Letters => Input::Letters,
-            Input::Nothing | Input::Counted(_) => Input::Nothing,
+            Input::Nothing | Input::Counted(_) | Input::Sequences { .. } => Input::Nothing,
         };
         let (run, heard) = listen::while_it_runs(Ear::new()?, most, does, input, end, |socket| {
             let socket = format!(
@@ -1628,7 +1628,7 @@ fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDi
     let mut child = command
         .stdin(match input {
             Input::Nothing => Stdio::null(),
-            Input::Letters | Input::Counted(_) => Stdio::piped(),
+            Input::Letters | Input::Counted(_) | Input::Sequences { .. } => Stdio::piped(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

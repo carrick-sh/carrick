@@ -54,7 +54,7 @@ impl ForCarrick {
         crate::run::with_output(LaunchSpec {
             stdin: match case.input {
                 Input::Letters => Stdin::Piped,
-                input @ (Input::Nothing | Input::Counted(_)) => {
+                input @ (Input::Nothing | Input::Counted(_) | Input::Sequences { .. }) => {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },

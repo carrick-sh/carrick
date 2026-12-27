@@ -326,12 +326,18 @@ pub enum Input {
     Counted(u32),
     /// Whoever runs it answers each of its lines `more N` with so many letters, and closes it after the line `the end`.
     Letters,
+    /// A batch of generated call sequences for `play` (#5193): `count` seeds starting at `first`.
+    Sequences { first: u64, count: u16 },
 }
 impl Input {
     pub fn bytes(self) -> Option<Vec<u8>> {
         match self {
             Input::Nothing | Input::Letters => None,
             Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
+            Input::Sequences { first, count } => {
+                let arch = TargetArch::host().unwrap_or(TargetArch::X86_64);
+                Some(crate::random::encode_batch(first, count, arch))
+            }
         }
     }
     pub(crate) fn is_nothing(&self) -> bool {

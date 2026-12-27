@@ -59,6 +59,8 @@ pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
 #[cfg(not(target_os = "none"))]
+pub mod random;
+#[cfg(not(target_os = "none"))]
 pub mod reach;
 #[cfg(not(target_os = "none"))]
 pub mod ready;

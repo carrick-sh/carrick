@@ -1,0 +1,1518 @@
+//! Random sequences of Linux system calls compared between real Linux and carrick (#5193).
+//!
+//! # Trace descriptor (`TRACE_FD = 200`)
+//! `play.rs` writes one line per step to `TRACE_FD = 200`. Calls that could reach it
+//! (`close`, `dup2`, `dup3`, `close_range`, `fcntl`, `ioctl`, `read`, `write`, `readv`, `writev`,
+//! `poll`, `ppoll`, `fstat`, `fstatfs`, `lseek`, `getpeername`) are prevented from targeting it:
+//! `play.rs` remaps raw `TRACE_FD` to `TRACE_FD + 1`, and the generator never spans `TRACE_FD`
+//! in `close_range` or targets `TRACE_FD` in `dup2`/`dup3`.
+use crate::programs::TargetArch;
+#[cfg(target_os = "linux")]
+use crate::{
+    programs::{self, ProgramKind, Spec},
+    run::{image_of, runs, watched},
+};
+#[cfg(target_os = "linux")]
+use carrick::{End, How, Machine, Stdin, Stdio, System};
+#[cfg(target_os = "linux")]
+use carrick_bare::build_kernel;
+use carrick_wire::{Writer, record};
+use std::fmt;
+#[cfg(target_os = "linux")]
+use std::{
+    io::{Read, Write},
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
+    process::{Command, Stdio as OsStdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+pub const TRACE_FD: u64 = 200;
+pub const SLOTS: usize = 16;
+pub const RAW_SLOT: u8 = 255;
+
+/// Fixed seed budget for proving that `random-calls` catches the planted descriptor/pipe mistakes.
+pub const PLANTED_BUDGET: u64 = 250;
+
+/// Planted descriptor and pipe mistakes in `carrick-guest-linux` that `random-calls` must catch
+/// within [`PLANTED_BUDGET`] seeds, with their own tests switched off.
+pub const PLANTED_MISTAKES: &[&str] = &[
+    "carrick_guest_linux::NumberFromTheTop",
+    "carrick_guest_linux::PipeForgetsItsFlags",
+    "carrick_guest_linux::PipeMarksItsEnds",
+    "carrick_guest_linux::AWriterForgetsItsFlags",
+    "carrick_guest_linux::ASmallPipeLosesPages",
+    "carrick_guest_linux::RangeHasNoEnd",
+    "carrick_guest_linux::CloseRangeAlwaysCloses",
+    "carrick_guest_linux::DupKeepsCloseOnExec",
+    "carrick_guest_linux::OnlyTheFirstPageIsReady",
+    "carrick_guest_linux::EndBeforeTheBytes",
+];
+
+pub const OP_PIPE2: u8 = 1;
+pub const OP_PIPE: u8 = 2;
+pub const OP_DUP: u8 = 3;
+pub const OP_DUP2: u8 = 4;
+pub const OP_DUP3: u8 = 5;
+pub const OP_CLOSE: u8 = 6;
+pub const OP_CLOSE_RANGE: u8 = 7;
+pub const OP_FCNTL: u8 = 8;
+pub const OP_IOCTL: u8 = 9;
+pub const OP_READ: u8 = 10;
+pub const OP_WRITE: u8 = 11;
+pub const OP_READV: u8 = 12;
+pub const OP_WRITEV: u8 = 13;
+pub const OP_POLL: u8 = 14;
+pub const OP_PPOLL: u8 = 15;
+pub const OP_FSTAT: u8 = 16;
+pub const OP_FSTATFS: u8 = 17;
+pub const OP_LSEEK: u8 = 18;
+pub const OP_GETPEERNAME: u8 = 19;
+pub const OP_IGNORE_SIGPIPE: u8 = 20;
+
+pub const PTR_VALID: u8 = 0;
+pub const PTR_NOWHERE: u8 = 1;
+pub const PTR_KERNELS: u8 = 2;
+pub const PTR_READONLY: u8 = 3;
+pub const PTR_HALF: u8 = 4;
+
+const O_NONBLOCK: u64 = 0o4000;
+const O_CLOEXEC: u64 = 0o2000000;
+const O_APPEND: u64 = 0o2000;
+
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+const F_SETPIPE_SZ: u64 = 1031;
+const F_GETPIPE_SZ: u64 = 1032;
+
+const FIONREAD: u64 = 0x541B;
+const FIONBIO: u64 = 0x5421;
+const FIONCLEX: u64 = 0x5450;
+const FIOCLEX: u64 = 0x5451;
+const TIOCGWINSZ: u64 = 0x5413;
+
+const CLOSE_RANGE_CLOEXEC: u64 = 4;
+
+record! {
+    struct Header {
+        magic: [u8; 4],
+        version: u16,
+        count: u16,
+    }
+    struct BatchItem {
+        seed: u64,
+        byte_len: u32,
+        _pad: u32,
+    }
+    pub struct Step {
+        pub op: u8,
+        pub flags: u8,
+        pub slot_a: u8,
+        pub slot_b: u8,
+        pub slot_out: u8,
+        pub slot_out2: u8,
+        pub aux: u16,
+        pub arg0: u64,
+        pub arg1: u64,
+        pub arg2: u64,
+        pub arg3: u64,
+    }
+}
+
+/// Deterministic PRNG (SplitMix64) so a seed always produces the exact same sequence.
+#[derive(Clone, Debug)]
+pub struct Rng {
+    state: u64,
+}
+impl Rng {
+    pub const fn new(seed: u64) -> Rng {
+        Rng { state: seed }
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    pub fn range(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+    pub fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.range(items.len())]
+    }
+    pub fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.range(den) < num
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Empty,
+    PipeRead { file_id: u32, nonblock: bool },
+    PipeWrite { file_id: u32, nonblock: bool },
+}
+
+impl SlotKind {
+    fn file_id(self) -> Option<u32> {
+        match self {
+            SlotKind::Empty => None,
+            SlotKind::PipeRead { file_id, .. } | SlotKind::PipeWrite { file_id, .. } => {
+                Some(file_id)
+            }
+        }
+    }
+}
+
+/// A generated sequence of system call steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sequence {
+    pub steps: Vec<Step>,
+}
+
+impl Sequence {
+    pub fn encode(&self) -> Vec<u8> {
+        let len = size_of::<Header>() + self.steps.len() * size_of::<Step>();
+        let mut buf = vec![0u8; len];
+        let mut w = Writer::new(&mut buf);
+        let header = Header {
+            magic: *b"CSEQ",
+            version: 1,
+            count: self.steps.len() as u16,
+        };
+        w.put(&header).expect("header fits");
+        for step in &self.steps {
+            w.put(step).expect("step fits");
+        }
+        buf
+    }
+
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        for (i, s) in self.steps.iter().enumerate() {
+            out.push_str(&format!("{i:2}: {}\n", format_step(s)));
+        }
+        out
+    }
+}
+
+/// Encodes a batch of sequences (`CBAT`) for `play.rs` to execute in sequence (each in a forked child).
+pub fn encode_batch(first_seed: u64, count: u16, arch: TargetArch) -> Vec<u8> {
+    let encoded: Vec<(u64, Vec<u8>)> = (0..u64::from(count))
+        .map(|i| {
+            let seed = first_seed + i;
+            (seed, generate_pipes(seed, arch).encode())
+        })
+        .collect();
+    let total = size_of::<Header>()
+        + encoded
+            .iter()
+            .map(|(_, bytes)| 12 + bytes.len())
+            .sum::<usize>();
+    let mut buf = vec![0u8; total];
+    let mut w = Writer::new(&mut buf);
+    w.put(&Header {
+        magic: *b"CBAT",
+        version: 1,
+        count,
+    })
+    .expect("batch header fits");
+    for (seed, bytes) in &encoded {
+        // 12-byte item header: seed (u64) + byte_len (u32), matching `play.rs`.
+        let item = BatchItem {
+            seed: *seed,
+            byte_len: bytes.len() as u32,
+            _pad: 0,
+        };
+        w.bytes(&carrick_wire::bytes_of(&item)[..12])
+            .expect("item header fits");
+        w.bytes(bytes).expect("sequence bytes fit");
+    }
+    buf
+}
+
+fn fmt_fd(slot: u8, raw: u64) -> String {
+    if (slot as usize) < SLOTS {
+        format!("s{slot}")
+    } else {
+        format!("{}", raw as i64)
+    }
+}
+
+fn fmt_ptr(kind: u8) -> &'static str {
+    match kind {
+        PTR_VALID => "buf",
+        PTR_NOWHERE => "NOWHERE",
+        PTR_KERNELS => "KERNELS",
+        PTR_READONLY => "READONLY",
+        PTR_HALF => "HALF",
+        _ => "?",
+    }
+}
+
+pub fn format_step(s: &Step) -> String {
+    match s.op {
+        OP_PIPE2 => format!(
+            "pipe2({}, flags={:#x}) -> (s{}, s{})",
+            fmt_ptr(s.flags),
+            s.arg0,
+            s.slot_out,
+            s.slot_out2
+        ),
+        OP_PIPE => format!(
+            "pipe({}) -> (s{}, s{})",
+            fmt_ptr(s.flags),
+            s.slot_out,
+            s.slot_out2
+        ),
+        OP_DUP => format!("dup({}) -> s{}", fmt_fd(s.slot_a, s.arg0), s.slot_out),
+        OP_DUP2 => format!(
+            "dup2({}, {}) -> s{}",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_fd(s.slot_b, s.arg1),
+            s.slot_out
+        ),
+        OP_DUP3 => format!(
+            "dup3({}, {}, flags={:#x}) -> s{}",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_fd(s.slot_b, s.arg1),
+            s.arg2,
+            s.slot_out
+        ),
+        OP_CLOSE => format!("close({})", fmt_fd(s.slot_a, s.arg0)),
+        OP_CLOSE_RANGE => format!("close_range({}, {}, flags={:#x})", s.arg0, s.arg1, s.arg2),
+        OP_FCNTL => format!(
+            "fcntl({}, cmd={}, arg={:#x}) -> s{}",
+            fmt_fd(s.slot_a, s.arg0),
+            s.arg1,
+            s.arg2,
+            s.slot_out
+        ),
+        OP_IOCTL => format!(
+            "ioctl({}, req={:#x}, {}, arg={:#x})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.arg1,
+            fmt_ptr(s.flags),
+            s.arg2
+        ),
+        OP_READ => format!(
+            "read({}, {}, len={})",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_ptr(s.flags),
+            s.arg1
+        ),
+        OP_WRITE => format!(
+            "write({}, {}, len={}, pat={:#x})",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_ptr(s.flags),
+            s.arg1,
+            s.aux
+        ),
+        OP_READV => format!(
+            "readv({}, iovcnt={}, l0={}, l1={}, ptr={}, bad_iov={})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.aux,
+            s.arg1,
+            s.arg2,
+            fmt_ptr(s.flags),
+            s.arg3
+        ),
+        OP_WRITEV => format!(
+            "writev({}, iovcnt={}, l0={}, l1={}, ptr={}, bad_iov={})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.aux,
+            s.arg1,
+            s.arg2,
+            fmt_ptr(s.flags),
+            s.arg3 & 1
+        ),
+        OP_POLL => format!(
+            "poll([({}, ev={:#x}), ({}, ev={:#x})], nfds={}, {})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.arg2 & 0xffff,
+            fmt_fd(s.slot_b, s.arg1),
+            (s.arg2 >> 16) & 0xffff,
+            s.aux,
+            fmt_ptr(s.flags)
+        ),
+        OP_PPOLL => format!(
+            "ppoll([({}, ev={:#x}), ({}, ev={:#x})], nfds={}, {})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.arg2 & 0xffff,
+            fmt_fd(s.slot_b, s.arg1),
+            (s.arg2 >> 16) & 0xffff,
+            s.aux,
+            fmt_ptr(s.flags)
+        ),
+        OP_FSTAT => format!("fstat({}, {})", fmt_fd(s.slot_a, s.arg0), fmt_ptr(s.flags)),
+        OP_FSTATFS => format!(
+            "fstatfs({}, {})",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_ptr(s.flags)
+        ),
+        OP_LSEEK => format!(
+            "lseek({}, off={}, whence={})",
+            fmt_fd(s.slot_a, s.arg0),
+            s.arg1 as i64,
+            s.arg2
+        ),
+        OP_GETPEERNAME => format!(
+            "getpeername({}, {})",
+            fmt_fd(s.slot_a, s.arg0),
+            fmt_ptr(s.flags)
+        ),
+        OP_IGNORE_SIGPIPE => "ignore_sigpipe()".to_owned(),
+        other => format!("op({other})"),
+    }
+}
+
+fn empty_step(op: u8) -> Step {
+    Step {
+        op,
+        flags: PTR_VALID,
+        slot_a: RAW_SLOT,
+        slot_b: RAW_SLOT,
+        slot_out: RAW_SLOT,
+        slot_out2: RAW_SLOT,
+        aux: 0,
+        arg0: 0,
+        arg1: 0,
+        arg2: 0,
+        arg3: 0,
+    }
+}
+
+fn set_nonblock_all(slots: &mut [SlotKind; SLOTS], target_id: u32, nb: bool) {
+    for slot in slots.iter_mut() {
+        *slot = match *slot {
+            SlotKind::PipeRead { file_id, .. } if file_id == target_id => SlotKind::PipeRead {
+                file_id,
+                nonblock: nb,
+            },
+            SlotKind::PipeWrite { file_id, .. } if file_id == target_id => SlotKind::PipeWrite {
+                file_id,
+                nonblock: nb,
+            },
+            other @ (SlotKind::Empty | SlotKind::PipeRead { .. } | SlotKind::PipeWrite { .. }) => {
+                other
+            }
+        };
+    }
+}
+
+/// Generates a random sequence of descriptor & pipe calls for a single process.
+pub fn generate_pipes(seed: u64, arch: TargetArch) -> Sequence {
+    let mut rng = Rng::new(seed);
+    let len = 8 + rng.range(28);
+    let mut steps = Vec::with_capacity(len + 3);
+    let mut slots = [SlotKind::Empty; SLOTS];
+    let mut next_file_id = 1u32;
+
+    // Ignore SIGPIPE so PID 1 (carrick) and non-PID-1 (host Linux) both observe EPIPE.
+    steps.push(empty_step(OP_IGNORE_SIGPIPE));
+
+    // Start with 1 or 2 pipes so later steps immediately have live descriptors to reuse.
+    let initial_pipes = 1 + rng.range(2);
+    for p in 0..initial_pipes {
+        let mut s = empty_step(OP_PIPE2);
+        let nonblock = rng.chance(3, 4);
+        let cloexec = rng.chance(1, 2);
+        s.arg0 = (if nonblock { O_NONBLOCK } else { 0 }) | (if cloexec { O_CLOEXEC } else { 0 });
+        s.slot_out = (p * 2) as u8;
+        s.slot_out2 = (p * 2 + 1) as u8;
+        let id_r = next_file_id;
+        let id_w = next_file_id + 1;
+        next_file_id += 2;
+        slots[p * 2] = SlotKind::PipeRead {
+            file_id: id_r,
+            nonblock,
+        };
+        slots[p * 2 + 1] = SlotKind::PipeWrite {
+            file_id: id_w,
+            nonblock,
+        };
+        steps.push(s);
+    }
+
+    let raw_fds: &[u64] = &[
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        10,
+        50,
+        199,
+        201,
+        1023,
+        1024,
+        (-1i64) as u64,
+        (-9i64) as u64,
+        u32::MAX as u64,
+        u64::MAX,
+    ];
+
+    for _ in 0..len {
+        let live: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| (*k != SlotKind::Empty).then_some(i))
+            .collect();
+        let nonblock_reads: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                matches!(k, SlotKind::PipeRead { nonblock: true, .. }).then_some(i)
+            })
+            .collect();
+        let nonblock_writes: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                matches!(k, SlotKind::PipeWrite { nonblock: true, .. }).then_some(i)
+            })
+            .collect();
+
+        let pick_any_fd = |rng: &mut Rng| -> (u8, u64) {
+            if !live.is_empty() && rng.chance(3, 4) {
+                (rng.pick(&live) as u8, 0)
+            } else if rng.chance(1, 2) {
+                (rng.range(SLOTS) as u8, 0)
+            } else {
+                (RAW_SLOT, rng.pick(raw_fds))
+            }
+        };
+
+        let pick_ptr = |rng: &mut Rng| -> u8 {
+            if rng.chance(4, 5) {
+                PTR_VALID
+            } else {
+                rng.pick(&[PTR_NOWHERE, PTR_KERNELS, PTR_READONLY, PTR_HALF])
+            }
+        };
+
+        let choice = rng.range(19);
+        let step = match choice {
+            0 => {
+                // pipe2
+                let mut s = empty_step(OP_PIPE2);
+                s.flags = pick_ptr(&mut rng);
+                s.aux = rng.pick(&[0, 1]);
+                let flag_choices: &[u64] = &[
+                    0,
+                    O_NONBLOCK,
+                    O_CLOEXEC,
+                    O_NONBLOCK | O_CLOEXEC,
+                    1,
+                    0x100,
+                    u32::MAX as u64,
+                ];
+                s.arg0 = rng.pick(flag_choices);
+                let out_r = rng.range(SLOTS);
+                let out_w = rng.range(SLOTS);
+                s.slot_out = out_r as u8;
+                s.slot_out2 = out_w as u8;
+                if s.flags == PTR_VALID && (s.arg0 & !(O_NONBLOCK | O_CLOEXEC)) == 0 {
+                    let nb = (s.arg0 & O_NONBLOCK) != 0;
+                    let id_r = next_file_id;
+                    let id_w = next_file_id + 1;
+                    next_file_id += 2;
+                    slots[out_r] = SlotKind::PipeRead {
+                        file_id: id_r,
+                        nonblock: nb,
+                    };
+                    slots[out_w] = SlotKind::PipeWrite {
+                        file_id: id_w,
+                        nonblock: nb,
+                    };
+                }
+                s
+            }
+            1 if arch == TargetArch::X86_64 => {
+                // pipe (x86-64 only)
+                let mut s = empty_step(OP_PIPE);
+                s.flags = pick_ptr(&mut rng);
+                s.aux = rng.pick(&[0, 1]);
+                let out_r = rng.range(SLOTS);
+                let out_w = rng.range(SLOTS);
+                s.slot_out = out_r as u8;
+                s.slot_out2 = out_w as u8;
+                if s.flags == PTR_VALID {
+                    let id_r = next_file_id;
+                    let id_w = next_file_id + 1;
+                    next_file_id += 2;
+                    slots[out_r] = SlotKind::PipeRead {
+                        file_id: id_r,
+                        nonblock: false,
+                    };
+                    slots[out_w] = SlotKind::PipeWrite {
+                        file_id: id_w,
+                        nonblock: false,
+                    };
+                }
+                s
+            }
+            2 => {
+                // dup
+                let mut s = empty_step(OP_DUP);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                let dst = rng.range(SLOTS);
+                s.slot_out = dst as u8;
+                if (sa as usize) < SLOTS && slots[sa as usize] != SlotKind::Empty {
+                    slots[dst] = slots[sa as usize];
+                }
+                s
+            }
+            3 if arch == TargetArch::X86_64 => {
+                // dup2
+                let mut s = empty_step(OP_DUP2);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                if rng.chance(1, 3) {
+                    s.slot_b = sa;
+                    s.arg1 = a0;
+                } else {
+                    s.slot_b = RAW_SLOT;
+                    s.arg1 =
+                        rng.pick(&[0, 1, 2, 3, 4, 5, 8, 15, 40, 199, 1023, 1024, (-1i64) as u64]);
+                }
+                let dst = rng.range(SLOTS);
+                s.slot_out = dst as u8;
+                let src_nb = (sa as usize) < SLOTS
+                    && matches!(
+                        slots[sa as usize],
+                        SlotKind::PipeRead { nonblock: true, .. }
+                            | SlotKind::PipeWrite { nonblock: true, .. }
+                    );
+                if s.slot_b == RAW_SLOT && s.arg1 < 1024 && !src_nb {
+                    for slot in &mut slots {
+                        *slot = match *slot {
+                            SlotKind::PipeRead { file_id, .. } => SlotKind::PipeRead {
+                                file_id,
+                                nonblock: false,
+                            },
+                            SlotKind::PipeWrite { file_id, .. } => SlotKind::PipeWrite {
+                                file_id,
+                                nonblock: false,
+                            },
+                            SlotKind::Empty => SlotKind::Empty,
+                        };
+                    }
+                }
+                if (sa as usize) < SLOTS && slots[sa as usize] != SlotKind::Empty && s.arg1 < 1024 {
+                    slots[dst] = slots[sa as usize];
+                }
+                s
+            }
+            4 => {
+                // dup3
+                let mut s = empty_step(OP_DUP3);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                if rng.chance(1, 3) {
+                    s.slot_b = sa;
+                    s.arg1 = a0;
+                } else {
+                    s.slot_b = RAW_SLOT;
+                    s.arg1 = rng.pick(&[0, 1, 2, 3, 4, 5, 9, 20, 199, 1023, 1024, (-1i64) as u64]);
+                }
+                s.arg2 = rng.pick(&[0, O_CLOEXEC, O_NONBLOCK, 1, u32::MAX as u64]);
+                let dst = rng.range(SLOTS);
+                s.slot_out = dst as u8;
+                let src_nb = (sa as usize) < SLOTS
+                    && matches!(
+                        slots[sa as usize],
+                        SlotKind::PipeRead { nonblock: true, .. }
+                            | SlotKind::PipeWrite { nonblock: true, .. }
+                    );
+                if s.slot_b == RAW_SLOT
+                    && (s.arg2 == 0 || s.arg2 == O_CLOEXEC)
+                    && s.arg1 < 1024
+                    && !src_nb
+                {
+                    for slot in &mut slots {
+                        *slot = match *slot {
+                            SlotKind::PipeRead { file_id, .. } => SlotKind::PipeRead {
+                                file_id,
+                                nonblock: false,
+                            },
+                            SlotKind::PipeWrite { file_id, .. } => SlotKind::PipeWrite {
+                                file_id,
+                                nonblock: false,
+                            },
+                            SlotKind::Empty => SlotKind::Empty,
+                        };
+                    }
+                }
+                if (sa as usize) < SLOTS
+                    && slots[sa as usize] != SlotKind::Empty
+                    && (s.arg2 == 0 || s.arg2 == O_CLOEXEC)
+                    && s.arg1 < 1024
+                {
+                    slots[dst] = slots[sa as usize];
+                }
+                s
+            }
+            5 => {
+                // close
+                let mut s = empty_step(OP_CLOSE);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                if (sa as usize) < SLOTS {
+                    slots[sa as usize] = SlotKind::Empty;
+                }
+                s
+            }
+            6 => {
+                // close_range (never spans TRACE_FD = 200)
+                let mut s = empty_step(OP_CLOSE_RANGE);
+                let first = rng.pick(&[0u64, 3, 4, 5, 10, 50, 199, 201, 500, u32::MAX as u64]);
+                let last = if first >= 201 {
+                    rng.pick(&[201u64, 300, 1024, u32::MAX as u64])
+                } else {
+                    rng.pick(&[0u64, 2, 4, 8, 20, 199])
+                };
+                s.arg0 = first;
+                s.arg1 = last;
+                s.arg2 = rng.pick(&[0, CLOSE_RANGE_CLOEXEC, 1, 0x10]);
+                if s.arg2 == 0 && first <= last && first < 200 {
+                    slots.fill(SlotKind::Empty);
+                }
+                s
+            }
+            7 => {
+                // fcntl
+                let mut s = empty_step(OP_FCNTL);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                let cmd = rng.pick(&[
+                    F_DUPFD,
+                    F_DUPFD_CLOEXEC,
+                    F_GETFD,
+                    F_SETFD,
+                    F_GETFL,
+                    F_SETFL,
+                    F_GETPIPE_SZ,
+                    F_SETPIPE_SZ,
+                    F_SETPIPE_SZ,
+                ]);
+                s.arg1 = cmd;
+                s.arg2 = match cmd {
+                    F_DUPFD | F_DUPFD_CLOEXEC => {
+                        rng.pick(&[0, 3, 5, 10, 199, 201, 1024, (-1i64) as u64])
+                    }
+                    F_SETFD => rng.pick(&[0, 1, 0xff, u32::MAX as u64]),
+                    F_SETFL => rng.pick(&[0, O_NONBLOCK, O_APPEND, O_NONBLOCK | O_APPEND, 1, 2]),
+                    F_SETPIPE_SZ => rng.pick(&[
+                        0,
+                        1,
+                        4096,
+                        4096,
+                        4096,
+                        8192,
+                        16384,
+                        65536,
+                        1048576,
+                        2097152,
+                        (-1i64) as u64,
+                    ]),
+                    _ => 0,
+                };
+                let dst = rng.range(SLOTS);
+                s.slot_out = dst as u8;
+                if cmd == F_SETFL {
+                    let nb = (s.arg2 & O_NONBLOCK) != 0;
+                    if (sa as usize) < SLOTS {
+                        if let Some(fid) = slots[sa as usize].file_id() {
+                            set_nonblock_all(&mut slots, fid, nb);
+                        }
+                    } else if !nb {
+                        for slot in &mut slots {
+                            *slot = match *slot {
+                                SlotKind::PipeRead { file_id, .. } => SlotKind::PipeRead {
+                                    file_id,
+                                    nonblock: false,
+                                },
+                                SlotKind::PipeWrite { file_id, .. } => SlotKind::PipeWrite {
+                                    file_id,
+                                    nonblock: false,
+                                },
+                                SlotKind::Empty => SlotKind::Empty,
+                            };
+                        }
+                    }
+                } else if (sa as usize) < SLOTS
+                    && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+                    && slots[sa as usize] != SlotKind::Empty
+                    && s.arg2 < 1024
+                {
+                    slots[dst] = slots[sa as usize];
+                }
+                s
+            }
+            8 => {
+                // ioctl
+                let mut s = empty_step(OP_IOCTL);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                s.arg1 = rng.pick(&[FIONREAD, FIONBIO, FIOCLEX, FIONCLEX, TIOCGWINSZ]);
+                s.flags = pick_ptr(&mut rng);
+                s.aux = rng.pick(&[0, 1]);
+                s.arg2 = rng.pick(&[0, 1, 2, (-1i64) as u64]);
+                if s.arg1 == FIONBIO && s.flags == PTR_VALID {
+                    let nb = (s.arg2 as i32) != 0;
+                    if (sa as usize) < SLOTS {
+                        if let Some(fid) = slots[sa as usize].file_id() {
+                            set_nonblock_all(&mut slots, fid, nb);
+                        }
+                    } else if !nb {
+                        for slot in &mut slots {
+                            *slot = match *slot {
+                                SlotKind::PipeRead { file_id, .. } => SlotKind::PipeRead {
+                                    file_id,
+                                    nonblock: false,
+                                },
+                                SlotKind::PipeWrite { file_id, .. } => SlotKind::PipeWrite {
+                                    file_id,
+                                    nonblock: false,
+                                },
+                                SlotKind::Empty => SlotKind::Empty,
+                            };
+                        }
+                    }
+                }
+                s
+            }
+            9 | 10 => {
+                // write (only non-zero length on known non-blocking write ends)
+                let mut s = empty_step(OP_WRITE);
+                if !nonblock_writes.is_empty() && rng.chance(3, 4) {
+                    s.slot_a = rng.pick(&nonblock_writes) as u8;
+                    s.arg1 = rng.pick(&[0, 1, 5, 16, 64, 512, 4096, 4097, 8192]);
+                } else {
+                    let (sa, a0) = pick_any_fd(&mut rng);
+                    s.slot_a = sa;
+                    s.arg0 = a0;
+                    s.arg1 = 0;
+                }
+                s.flags = pick_ptr(&mut rng);
+                s.aux = (rng.next_u64() & 0xff) as u16;
+                s
+            }
+            11 | 12 => {
+                // read (only non-zero length on known non-blocking read ends)
+                let mut s = empty_step(OP_READ);
+                if !nonblock_reads.is_empty() && rng.chance(3, 4) {
+                    s.slot_a = rng.pick(&nonblock_reads) as u8;
+                    s.arg1 = rng.pick(&[0, 1, 4, 16, 64, 512, 4096, 8192]);
+                } else {
+                    let (sa, a0) = pick_any_fd(&mut rng);
+                    s.slot_a = sa;
+                    s.arg0 = a0;
+                    s.arg1 = 0;
+                }
+                s.flags = pick_ptr(&mut rng);
+                s
+            }
+            13 => {
+                // writev
+                let mut s = empty_step(OP_WRITEV);
+                if !nonblock_writes.is_empty() && rng.chance(3, 4) {
+                    s.slot_a = rng.pick(&nonblock_writes) as u8;
+                    s.arg1 = rng.pick(&[0, 1, 8, 64, 1024]);
+                    s.arg2 = rng.pick(&[0, 1, 8, 64, 1024]);
+                } else {
+                    let (sa, a0) = pick_any_fd(&mut rng);
+                    s.slot_a = sa;
+                    s.arg0 = a0;
+                    s.arg1 = 0;
+                    s.arg2 = 0;
+                }
+                s.aux = rng.pick(&[0, 1, 2]);
+                s.flags = pick_ptr(&mut rng);
+                s.arg3 = ((rng.next_u64() & 0xff) << 8) | if rng.chance(1, 8) { 1 } else { 0 };
+                s
+            }
+            14 => {
+                // readv
+                let mut s = empty_step(OP_READV);
+                if !nonblock_reads.is_empty() && rng.chance(3, 4) {
+                    s.slot_a = rng.pick(&nonblock_reads) as u8;
+                    s.arg1 = rng.pick(&[0, 1, 8, 64, 1024]);
+                    s.arg2 = rng.pick(&[0, 1, 8, 64, 1024]);
+                } else {
+                    let (sa, a0) = pick_any_fd(&mut rng);
+                    s.slot_a = sa;
+                    s.arg0 = a0;
+                    s.arg1 = 0;
+                    s.arg2 = 0;
+                }
+                s.aux = rng.pick(&[0, 1, 2]);
+                s.flags = pick_ptr(&mut rng);
+                s.arg3 = if rng.chance(1, 8) { 1 } else { 0 };
+                s
+            }
+            15 => {
+                // poll / ppoll (always timeout 0)
+                let op = if arch == TargetArch::X86_64 && rng.chance(1, 2) {
+                    OP_POLL
+                } else {
+                    OP_PPOLL
+                };
+                let mut s = empty_step(op);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                let (sb, a1) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                s.slot_b = sb;
+                s.arg1 = a1;
+                let evs: &[u64] = &[0, 1, 4, 5, 0x2001, 0xffff];
+                let e0 = rng.pick(evs);
+                let e1 = rng.pick(evs);
+                s.arg2 = e0 | (e1 << 16);
+                s.aux = rng.pick(&[0, 1, 2]);
+                s.flags = pick_ptr(&mut rng);
+                s
+            }
+            16 => {
+                // fstat
+                let mut s = empty_step(OP_FSTAT);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                s.flags = pick_ptr(&mut rng);
+                s
+            }
+            17 => {
+                // fstatfs
+                let mut s = empty_step(OP_FSTATFS);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                s.flags = pick_ptr(&mut rng);
+                s
+            }
+            _ => {
+                // lseek or getpeername
+                let op = if rng.chance(1, 2) {
+                    OP_LSEEK
+                } else {
+                    OP_GETPEERNAME
+                };
+                let mut s = empty_step(op);
+                let (sa, a0) = pick_any_fd(&mut rng);
+                s.slot_a = sa;
+                s.arg0 = a0;
+                s.arg1 = rng.pick(&[0, 1, (-1i64) as u64]);
+                s.arg2 = rng.pick(&[0, 1, 2, 3, 4, 99]);
+                s.flags = pick_ptr(&mut rng);
+                s
+            }
+        };
+        steps.push(step);
+    }
+
+    Sequence { steps }
+}
+
+/// Documented differences on purpose between Linux 6.12 and carrick (which follows Linux 7.0).
+/// Every rule names its entry in `docs/linux.md` and is counted in [`RuleCounts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KnownRule {
+    /// `docs/linux.md` ("`poll` after a `write` that failed"):
+    /// If a `write` into an empty pipe answered EFAULT, Linux 6.12 `poll`/`ppoll` reports
+    /// `POLLIN` (and `POLLRDNORM`), whereas Linux 7.0 and carrick report `0`.
+    PollAfterFailedPipeWrite,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleCounts {
+    pub poll_after_failed_pipe_write: u64,
+}
+
+impl fmt::Display for RuleCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PollAfterFailedPipeWrite={}",
+            self.poll_after_failed_pipe_write
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OutcomeStatus {
+    Exited(u8),
+    Signalled(i32),
+    DidNotEnd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub status: OutcomeStatus,
+    pub stdout: String,
+}
+
+impl fmt::Display for RunOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "status={:?}\n{}", self.status, self.stdout)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeResult {
+    /// Two consecutive Linux runs produced the exact same outcome (including `DidNotEnd` at the same step).
+    Ok(RunOutcome),
+    /// Two consecutive Linux runs disagreed.
+    NonDeterministic,
+}
+
+/// Classifies a mismatch so shrinking preserves the SAME kind of difference on the SAME call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MismatchKind {
+    ReturnVal,
+    OutputBytes,
+    Status,
+    Hang,
+    CarrickError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiffKind {
+    pub op: Option<u8>,
+    pub kind: MismatchKind,
+}
+
+fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let raw = s.as_bytes();
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
+    while i < raw.len() {
+        out.push((hex(raw[i])? << 4) | hex(raw[i + 1])?);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// Checks if a single differing `poll`/`ppoll` line is strictly explained by
+/// [`KnownRule::PollAfterFailedPipeWrite`] (`docs/linux.md`: "`poll` after a `write` that failed").
+fn matches_poll_after_failed_write(
+    seq: &Sequence,
+    step_idx: usize,
+    l_lines: &[&str],
+    c_lines: &[&str],
+) -> bool {
+    let Some(step) = seq.steps.get(step_idx) else {
+        return false;
+    };
+    if (step.op != OP_POLL && step.op != OP_PPOLL) || step.flags != PTR_VALID {
+        return false;
+    }
+    // Must have an earlier `write`/`writev` that returned `-14` (`-EFAULT`) on both sides.
+    let had_efault_write = (0..step_idx).any(|j| {
+        matches!(seq.steps.get(j).map(|s| s.op), Some(OP_WRITE | OP_WRITEV))
+            && l_lines.get(j).and_then(|l| l.split_whitespace().nth(1)) == Some("-14")
+            && c_lines.get(j).and_then(|l| l.split_whitespace().nth(1)) == Some("-14")
+    });
+    if !had_efault_write {
+        return false;
+    }
+    let (Some(l_line), Some(c_line)) = (l_lines.get(step_idx), c_lines.get(step_idx)) else {
+        return false;
+    };
+    let mut l_tok = l_line.split_whitespace();
+    let mut c_tok = c_line.split_whitespace();
+    if l_tok.next() != c_tok.next() {
+        return false;
+    }
+    let (Ok(l_ret), Ok(c_ret)) = (
+        l_tok.next().unwrap_or("").parse::<i64>(),
+        c_tok.next().unwrap_or("").parse::<i64>(),
+    ) else {
+        return false;
+    };
+    let Some(l_hex) = l_tok.next().and_then(|t| t.strip_prefix("buf=")) else {
+        return false;
+    };
+    let Some(c_hex) = c_tok.next().and_then(|t| t.strip_prefix("buf=")) else {
+        return false;
+    };
+    let (Some(lb), Some(cb)) = (parse_hex_bytes(l_hex), parse_hex_bytes(c_hex)) else {
+        return false;
+    };
+    if lb.len() != cb.len() || lb.len() != 16 {
+        return false;
+    }
+    // Each `PollFd` is 8 bytes: fd (4) + events (2) + revents (2).
+    const POLLIN_RDNORM: u16 = 0x0001 | 0x0040;
+    let mut dropped_ready = 0i64;
+    for entry in 0..2 {
+        let base = entry * 8;
+        if lb[base..base + 6] != cb[base..base + 6] {
+            return false;
+        }
+        let l_rev = u16::from(lb[base + 6]) | (u16::from(lb[base + 7]) << 8);
+        let c_rev = u16::from(cb[base + 6]) | (u16::from(cb[base + 7]) << 8);
+        if l_rev != c_rev {
+            // Only POLLIN / POLLRDNORM may be present on Linux 6.12 and absent on carrick.
+            if (l_rev & !POLLIN_RDNORM) != (c_rev & !POLLIN_RDNORM) {
+                return false;
+            }
+            if (c_rev & POLLIN_RDNORM) != 0 {
+                return false;
+            }
+            if l_rev != 0 && c_rev == 0 {
+                dropped_ready += 1;
+            }
+        }
+    }
+    l_ret == c_ret + dropped_ready
+}
+
+/// Compares Linux and carrick outcomes, applying typed [`KnownRule`]s and counting every hit.
+pub fn classify_diff(
+    seq: &Sequence,
+    linux: &RunOutcome,
+    carrick: &Result<RunOutcome, String>,
+    rules: &mut RuleCounts,
+) -> Option<DiffKind> {
+    let Ok(c) = carrick else {
+        return Some(DiffKind {
+            op: None,
+            kind: MismatchKind::CarrickError,
+        });
+    };
+    if *c == *linux {
+        return None;
+    }
+    if linux.status != c.status
+        && (linux.status == OutcomeStatus::DidNotEnd || c.status == OutcomeStatus::DidNotEnd)
+    {
+        return Some(DiffKind {
+            op: None,
+            kind: MismatchKind::Hang,
+        });
+    }
+    let l_lines: Vec<&str> = linux.stdout.lines().collect();
+    let c_lines: Vec<&str> = c.stdout.lines().collect();
+    let max = l_lines.len().max(c_lines.len());
+    let mut excused_poll = 0u64;
+    for i in 0..max {
+        let l = l_lines.get(i).copied().unwrap_or("");
+        let r = c_lines.get(i).copied().unwrap_or("");
+        if l != r {
+            if matches_poll_after_failed_write(seq, i, &l_lines, &c_lines) {
+                excused_poll += 1;
+                continue;
+            }
+            let op = seq.steps.get(i).map(|s| s.op);
+            let l_ret = l.split_whitespace().nth(1);
+            let r_ret = r.split_whitespace().nth(1);
+            let kind = if l_ret != r_ret {
+                MismatchKind::ReturnVal
+            } else {
+                MismatchKind::OutputBytes
+            };
+            return Some(DiffKind { op, kind });
+        }
+    }
+    if linux.status != c.status {
+        return Some(DiffKind {
+            op: None,
+            kind: MismatchKind::Status,
+        });
+    }
+    rules.poll_after_failed_pipe_write += excused_poll;
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub struct PlayRunner {
+    arch: TargetArch,
+    image: carrick_linux::Image,
+    native_path: PathBuf,
+    machine: Option<Machine>,
+    kernel: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl PlayRunner {
+    pub fn new() -> Result<PlayRunner, String> {
+        let arch = TargetArch::host().ok_or_else(|| "unsupported host arch".to_owned())?;
+        let spec = Spec {
+            name: "play",
+            kind: ProgramKind::Linux,
+        };
+        let native_path = programs::committed_path(&spec, arch);
+        let elf_bytes = programs::committed_bytes(&spec, arch)
+            .map_err(|e| format!("read committed play binary: {e}"))?;
+
+        let image = image_of(vec![runs("play", elf_bytes)]);
+        let kernel = build_kernel("carrick-ladder", "kernel-test");
+        let mut runner = PlayRunner {
+            arch,
+            image,
+            native_path,
+            machine: None,
+            kernel,
+        };
+        runner.ensure_machine()?;
+        Ok(runner)
+    }
+
+    pub fn arch(&self) -> TargetArch {
+        self.arch
+    }
+
+    fn ensure_machine(&mut self) -> Result<&Machine, String> {
+        if self.machine.is_none() {
+            let sys = System::from_kernel_file(self.kernel.clone());
+            let m = Machine::builder(sys)
+                .cpus(1)
+                .memory(64 << 20)
+                .start(Duration::from_secs(30))
+                .map_err(|e| format!("start carrick machine: {e:?}"))?;
+            self.machine = Some(watched(m));
+        }
+        Ok(self.machine.as_ref().expect("machine started"))
+    }
+
+    fn run_native_once(&self, input: &[u8], timeout: Duration) -> RunOutcome {
+        let Ok(mut child) = Command::new(&self.native_path)
+            .stdin(OsStdio::piped())
+            .stdout(OsStdio::piped())
+            .stderr(OsStdio::null())
+            .spawn()
+        else {
+            return RunOutcome {
+                status: OutcomeStatus::DidNotEnd,
+                stdout: String::new(),
+            };
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input);
+        }
+        let Some(mut stdout_pipe) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return RunOutcome {
+                status: OutcomeStatus::DidNotEnd,
+                stdout: String::new(),
+            };
+        };
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+
+        match rx.recv_timeout(timeout) {
+            Ok(stdout_bytes) => {
+                let exit = child.wait().ok();
+                let _ = reader.join();
+                let status = match exit {
+                    Some(st) => {
+                        if let Some(sig) = st.signal() {
+                            OutcomeStatus::Signalled(sig)
+                        } else {
+                            OutcomeStatus::Exited(st.code().unwrap_or(1) as u8)
+                        }
+                    }
+                    None => OutcomeStatus::DidNotEnd,
+                };
+                RunOutcome {
+                    status,
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout_bytes = rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default();
+                let _ = reader.join();
+                RunOutcome {
+                    status: OutcomeStatus::DidNotEnd,
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                }
+            }
+        }
+    }
+
+    /// Runs the sequence twice on native Linux. Even if both runs hang (`DidNotEnd`) at the same
+    /// step, that is a deterministic answer and is returned as `NativeResult::Ok` to compare with carrick.
+    pub fn run_native_checked(&self, seq: &Sequence) -> NativeResult {
+        let input = seq.encode();
+        let timeout = Duration::from_secs(1);
+        let first = self.run_native_once(&input, timeout);
+        let second = self.run_native_once(&input, timeout);
+        if first != second {
+            return NativeResult::NonDeterministic;
+        }
+        NativeResult::Ok(first)
+    }
+
+    /// Runs the sequence on carrick, capturing stdout live via a pipe so even a hanging run
+    /// reports the exact lines printed before it hung (`DidNotEnd`).
+    pub fn run_carrick(&mut self, seq: &Sequence) -> Result<RunOutcome, String> {
+        let input = seq.encode();
+        let mut spec = launch_play_image(self.image.clone());
+        spec.stdin = Stdin::Bytes(input);
+        spec.stdout = Stdio::Piped;
+        spec.stderr = Stdio::Null;
+
+        let machine = self.ensure_machine()?;
+        let mut running = match machine.run(spec) {
+            Ok(r) => r,
+            Err(e) => {
+                self.machine = None;
+                return Err(format!("carrick run failed: {e:?}"));
+            }
+        };
+        let mut stdout_pipe = running.take_stdout().expect("stdout piped");
+        let (out_tx, out_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+        let (end_tx, end_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = end_tx.send(running.wait());
+        });
+
+        match end_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(end)) => {
+                let _ = waiter.join();
+                let stdout_bytes = out_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default();
+                let _ = reader.join();
+                Ok(RunOutcome {
+                    status: end_to_outcome_status(end),
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                })
+            }
+            Ok(Err(e)) => {
+                let _ = waiter.join();
+                let _ = reader.join();
+                self.machine = None;
+                Err(format!("carrick wait failed: {e:?}"))
+            }
+            Err(_) => {
+                // Sequence hung in carrick: tear down the machine so the pipe closes and we get all output so far.
+                if let Some(m) = self.machine.take() {
+                    let _ = m.give_up();
+                }
+                let _ = waiter.join();
+                let stdout_bytes = out_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default();
+                let _ = reader.join();
+                Ok(RunOutcome {
+                    status: OutcomeStatus::DidNotEnd,
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PlayRunner {
+    fn drop(&mut self) {
+        if let Some(m) = self.machine.take() {
+            let _ = m.shutdown(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_play_image(image: carrick_linux::Image) -> carrick::LaunchSpec {
+    let args = [std::ffi::CString::new("/play").expect("cstr")];
+    crate::run::by_its_name(carrick_linux::Features::default(), image, &args, &[])
+}
+
+#[cfg(target_os = "linux")]
+fn end_to_outcome_status(end: End) -> OutcomeStatus {
+    match end.how {
+        How::Exited => OutcomeStatus::Exited(end.code as u8),
+        How::Killed => OutcomeStatus::Signalled(end.code as i32),
+        How::Faulted => OutcomeStatus::Signalled(11),
+        How::OutOfMemory => OutcomeStatus::Signalled(9),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Mismatch {
+    pub seed: u64,
+    pub original_len: usize,
+    pub diff_kind: DiffKind,
+    pub minimized: Sequence,
+    pub linux: RunOutcome,
+    pub carrick: Result<RunOutcome, String>,
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_sequence(
+    runner: &mut PlayRunner,
+    seq: &Sequence,
+) -> Option<(DiffKind, RunOutcome, Result<RunOutcome, String>)> {
+    let NativeResult::Ok(linux) = runner.run_native_checked(seq) else {
+        return None;
+    };
+    let carrick = runner.run_carrick(seq);
+    let mut ignored = RuleCounts::default();
+    let kind = classify_diff(seq, &linux, &carrick, &mut ignored)?;
+    Some((kind, linux, carrick))
+}
+
+#[cfg(target_os = "linux")]
+pub fn shrink(
+    runner: &mut PlayRunner,
+    seed: u64,
+    seq: &Sequence,
+    target_kind: DiffKind,
+    initial_linux: RunOutcome,
+    initial_carrick: Result<RunOutcome, String>,
+) -> Mismatch {
+    let original_len = seq.steps.len();
+    let mut best = seq.clone();
+    let mut best_linux = initial_linux;
+    let mut best_carrick = initial_carrick;
+
+    // 1. ddmin chunk deletion preserving `target_kind`
+    let mut n = 2usize;
+    while best.steps.len() >= 2 && n <= best.steps.len() {
+        let chunk = best.steps.len().div_ceil(n);
+        let mut removed = false;
+        let mut i = 0;
+        while i < best.steps.len() {
+            let end = (i + chunk).min(best.steps.len());
+            let mut cand = Vec::with_capacity(best.steps.len() - (end - i));
+            cand.extend_from_slice(&best.steps[..i]);
+            cand.extend_from_slice(&best.steps[end..]);
+            if !cand.is_empty() {
+                let cseq = Sequence { steps: cand };
+                if let Some((kind, l, c)) = check_sequence(runner, &cseq)
+                    && kind == target_kind
+                {
+                    best = cseq;
+                    best_linux = l;
+                    best_carrick = c;
+                    n = (n - 1).max(2);
+                    removed = true;
+                    break;
+                }
+            }
+            i = end;
+        }
+        if !removed {
+            if n >= best.steps.len() {
+                break;
+            }
+            n = (n * 2).min(best.steps.len());
+        }
+    }
+
+    // 2. Single-step removal to fixed point preserving `target_kind`
+    loop {
+        let mut changed = false;
+        let mut idx = 0;
+        while idx < best.steps.len() {
+            if best.steps.len() <= 1 {
+                break;
+            }
+            let mut cand = best.steps.clone();
+            cand.remove(idx);
+            let cseq = Sequence { steps: cand };
+            if let Some((kind, l, c)) = check_sequence(runner, &cseq)
+                && kind == target_kind
+            {
+                best = cseq;
+                best_linux = l;
+                best_carrick = c;
+                changed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Mismatch {
+        seed,
+        original_len,
+        diff_kind: target_kind,
+        minimized: best,
+        linux: best_linux,
+        carrick: best_carrick,
+    }
+}
+
+pub fn format_diff(m: &Mismatch) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== MISMATCH seed={} kind={:?} (shrunk {} -> {} steps) ===\n",
+        m.seed,
+        m.diff_kind,
+        m.original_len,
+        m.minimized.steps.len()
+    ));
+    out.push_str(&m.minimized.format_human());
+    out.push_str(&format!("Linux status:   {:?}\n", m.linux.status));
+    match &m.carrick {
+        Ok(c) => {
+            out.push_str(&format!("Carrick status: {:?}\n", c.status));
+            let l_lines: Vec<&str> = m.linux.stdout.lines().collect();
+            let c_lines: Vec<&str> = c.stdout.lines().collect();
+            let max = l_lines.len().max(c_lines.len());
+            for i in 0..max {
+                let l = l_lines.get(i).copied().unwrap_or("<eof>");
+                let r = c_lines.get(i).copied().unwrap_or("<eof>");
+                if l != r {
+                    out.push_str(&format!(
+                        "  diff line {i}:\n    linux:   {l}\n    carrick: {r}\n"
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            out.push_str(&format!("Carrick error:  {e}\n"));
+        }
+    }
+    out
+}
