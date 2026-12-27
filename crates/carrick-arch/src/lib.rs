@@ -156,6 +156,9 @@ pub unsafe trait Arch: Sized + 'static {
     fn wake(cpu: CpuId);
     fn doorbell();
     fn halt(code: HaltCode) -> !;
+    /// Called right after a space copy completes and before `duplicate_with`'s closure runs.
+    /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_COPY` is held.
+    fn after_copy() {}
 }
 
 /// Why user mode stopped.

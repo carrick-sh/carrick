@@ -734,14 +734,19 @@ fn an_old_space_goes_beside_a_busy_cpu() {
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
     const WANTS: u8 = 0;
-    const COMPUTES: u8 = 1;
+    const WAKER: u8 = 1;
+    const COMPUTES: u8 = 2;
     static RAN: AtomicBool = AtomicBool::new(false);
     let it = Test {
         first: |row| {
-            let both = [WANTS, COMPUTES].map(|who| row.launch(who));
-            both.iter().for_each(|one| _ = row.end_of(one))
+            let all = [WANTS, WAKER, COMPUTES].map(|who| row.launch(who));
+            all.iter().for_each(|one| _ = row.end_of(one))
         },
         program: |cx, who| {
+            if who == WAKER {
+                admit_go().with(&mut cx.at, |go, _| go.0 = true);
+                return Err(StartError::BadProgram);
+            }
             if who == COMPUTES {
                 RAN.store(true, Relaxed);
                 return Err(StartError::BadProgram);
@@ -755,7 +760,9 @@ fn whoever_waited_for_memory_goes_on_first() {
             let ran = RAN.load(Relaxed);
             assert!(!ran, "a program ran before whoever had its memory");
             drop((frame, all));
-            cx.give_way();
+            // Sleep until WAKER wakes us while COMPUTES is already queued: without `wants_memory`,
+            // we join behind COMPUTES and COMPUTES runs first.
+            let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
             let ran = RAN.load(Relaxed);
             assert!(ran, "it gives way, and no other program runs");
             Err(StartError::BadProgram)

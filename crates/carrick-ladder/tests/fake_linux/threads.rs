@@ -212,7 +212,7 @@ fn a_new_thread_has_no_other_stack() {
     alone("threads::a_new_thread_has_no_other_stack", || {
         assert_eq!(
             // The new one waits for the only CPU until its maker sleeps.
-            OneByOne::on(linux_with(1)).gaps_and_stops(&all, begins),
+            OneByOne::on(linux_then(1)).gaps_and_stops(&all, begins),
             Gaps::NONE,
             "nothing here is unwritten"
         )
@@ -280,7 +280,7 @@ fn nobody_comes_between_the_look_and_the_sleep() {
     all.ends();
     let name = "threads::nobody_comes_between_the_look_and_the_sleep";
     alone(name, || {
-        let mut one = OneByOne::on(linux_with(1));
+        let mut one = OneByOne::on(linux_then(1));
         let (end, _) = one.goes_through(&all, begins, &[]);
         assert_eq!(end, EXITED, "a wake has missed the sleeper");
         stop(one.host)
@@ -459,7 +459,7 @@ fn what_isnt_written_is_counted() {
     };
     let file = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone("threads::what_isnt_written_is_counted", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &file);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -586,7 +586,7 @@ fn an_exec_clears_a_siblings_temporary_mask() {
     };
     let image = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone("threads::an_exec_clears_a_siblings_temporary_mask", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &image);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -638,7 +638,7 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
     }
     all.ends();
     alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
@@ -1395,6 +1395,321 @@ fn a_signal_to_a_second_thread_ends_its_process() {
             stop(one.host);
         },
     )
+}
+/// One CPU, clock stopped: two threads doing `N` `sched_yield`s each produce exactly `2 * N`
+/// `Count::GaveWay` switches with 0 slice ends, and forcing `k` 3 ms slice ends during the loop
+/// costs at most `k` give-ways (`2 * N - k <= GaveWay <= 2 * N`, `SliceEnd == k`).
+///
+/// No mistake: holds the exact `2 * N` yield cost and the `2 * N - SliceEnd <= GaveWay <= 2 * N`
+/// bound used by `a_yield_costs_exactly_this` on real/soft CPUs.
+#[test]
+fn a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one() {
+    const N: u64 = 5;
+    const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
+    alone(
+        "threads::a_yield_costs_two_switches_and_each_slice_end_costs_at_most_one",
+        || {
+            const HOLDS: [u64; 2] = [FIRST, FIRST + 16];
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            for (job, forced) in (1u32..).zip([0u64, 1, 2]) {
+                let mut all = Family::new();
+                let child = all.here();
+                // Fault in the page containing HOLDS before the loop so HOLDS never page-fault there.
+                all.0.push(Step::Load(SECOND));
+                for round in 0..N {
+                    if let Some(&at) = HOLDS.get(round as usize).filter(|_| round < forced) {
+                        all.comes_to(at);
+                    }
+                    all.does([SCHED_YIELD, 0, 0]);
+                }
+                all.ends();
+                let begins = all.here();
+                all.0.push(Step::Load(SECOND));
+                all.forks(child, 2);
+                for _ in 0..N {
+                    all.does([SCHED_YIELD, 0, 0]);
+                }
+                all.waits_for_a_good_one(2);
+                all.ends();
+
+                let before = host.counts();
+                for &at in &HOLDS[..forced as usize] {
+                    host.hold(at);
+                }
+                launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+                slow.serve(&mut host, |_, _| ());
+                for &at in &HOLDS[..forced as usize] {
+                    only_one_is_at(&host, at);
+                    assert_eq!(host.ring_due(), 0, "no alarm due before SLICE");
+                    host.time_passes(Ticks(SLICE.0 - 1));
+                    assert_eq!(host.ring_due(), 0, "no alarm due at SLICE-1");
+                    host.time_passes(Ticks(1));
+                    assert_eq!(host.ring_due(), 1, "forced slice alarm due");
+                    host.let_go(at);
+                    slow.serve(&mut host, |_, _| ());
+                }
+                assert_eq!(slow.news.last(), Some(&(job, EXITED)), "parent exited");
+                let after = host.counts();
+                let gave = after[Count::GaveWay as usize] - before[Count::GaveWay as usize];
+                let slices = after[Count::SliceEnd as usize] - before[Count::SliceEnd as usize];
+                assert_eq!(slices, forced, "forced={forced}: SliceEnd");
+                assert_eq!(
+                    gave,
+                    2 * N - forced,
+                    "forced={forced}: expected 2*N - forced = {} GaveWay, got {gave}",
+                    2 * N - forced
+                );
+                assert!(
+                    gave <= 2 * N && gave + slices >= 2 * N,
+                    "forced={forced}: bound violated (GaveWay={gave}, SliceEnd={slices})"
+                );
+            }
+            stop(host);
+        },
+    )
+}
+/// A parent pins itself to CPU 0, forks a child, and reads the child's affinity with `sched_getaffinity`.
+/// The answer is the child's mask (`1`, CPU 0 only), not all CPUs (`3`).
+#[test]
+fn a_childs_affinity_is_read_by_its_parent() {
+    const SET_AFFINITY: u64 = 203;
+    const GET_AFFINITY: u64 = 204;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(OWN, 1));
+    all.asks([SET_AFFINITY, with_a_third(0, OWN as u32), 8], ().into());
+    all.forks(child, 2);
+    all.0.push(Step::Store(OWN, 0));
+    all.0
+        .push(Step::Call([GET_AFFINITY, with_a_third(0, OWN as u32), 8]));
+    all.finds_at(OWN, 1);
+    all.0.push(Step::Store(OWN, 0));
+    all.0
+        .push(Step::Call([GET_AFFINITY, with_a_third(2, OWN as u32), 8]));
+    all.finds_at(OWN, 1);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::a_childs_affinity_is_read_by_its_parent", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// One CPU, clock moved by hand: one thread yields just before its slice ends, beside one that computes.
+/// Each turn gets a whole slice, so both threads receive comparable CPU time.
+#[test]
+fn each_turn_is_a_whole_slice() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    const COMPUTES: u64 = SECOND;
+    const YIELDS: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(COMPUTES);
+    all.0.push(Step::Until { back: 1, n: 1 });
+    let begins = all.here();
+    // Fault the page before fork so neither thread faults inside the loop.
+    all.0.push(Step::Store(COMPUTES, 0));
+    all.0.push(Step::Store(YIELDS, 0));
+    all.forks(child, 2);
+    all.comes_to(YIELDS);
+    all.0.push(Step::Call([SCHED_YIELD, 0, 0]));
+    all.0.push(Step::Until { back: 2, n: 1 });
+    alone("threads::each_turn_is_a_whole_slice", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(COMPUTES);
+        host.hold(YIELDS);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let mut time = [0u64; 2];
+        let mut left = SLICE;
+        for _ in 0..100 {
+            let at = host.held()[0].1;
+            let runs = if at == YIELDS {
+                left.saturating_sub(SLICE / 100).max(1)
+            } else {
+                left.max(1)
+            };
+            host.time_passes(Ticks(runs));
+            time[usize::from(at == YIELDS)] += runs;
+            left = left.saturating_sub(runs);
+            let rang = host.ring_due();
+            let reset = rang != 0
+                || left == 0
+                || (at == COMPUTES && host.held().iter().any(|(_, p)| *p == COMPUTES));
+            if reset {
+                left = SLICE;
+            }
+            host.let_go(at);
+            host.hold(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        assert!(
+            time[0] * 2 >= time[1] && time[1] * 2 >= time[0],
+            "each turn gets a fair share: computes={} ticks, yields={} ticks (slice={SLICE})",
+            time[0],
+            time[1]
+        );
+        carrick_ladder::hosted::stop_beside(&mut host);
+        host.let_go(COMPUTES);
+        host.let_go(YIELDS);
+        slow.serve(&mut host, |_, _| ());
+        host.wait_for_the_end()
+    })
+}
+/// One CPU, clock stopped: two processes pass a byte to and fro through pipes 200 times.
+/// An alarm that rings earlier than needed stays, so the entire run writes at most one alarm.
+#[test]
+fn a_pipe_writes_no_extra_alarm() {
+    const TIMES: u64 = 200;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Call([READ, with_a_third(3, 1), OWN]));
+    all.0.push(Step::Call([WRITE, with_a_third(6, 1), OWN]));
+    all.0.push(Step::Repeat {
+        back: 2,
+        times: TIMES - 1,
+    });
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(child, 2);
+    all.0.push(Step::Call([WRITE, with_a_third(4, 1), OWN]));
+    all.0.push(Step::Call([READ, with_a_third(5, 1), OWN]));
+    all.0.push(Step::Repeat {
+        back: 2,
+        times: TIMES - 1,
+    });
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::a_pipe_writes_no_extra_alarm", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)));
+        let alarms = host.counts()[Count::Alarm as usize];
+        // One write to arm the slice alarm on fork, and one to clear it when the CPU goes idle;
+        // zero writes across the 200 pipe rounds.
+        assert!(
+            alarms <= 2,
+            "pipe rounds write at most two alarms (arm + idle disarm), got {alarms}"
+        );
+        stop(host)
+    })
+}
+/// A second thread pins itself to CPU 0 while the first thread may use both CPUs.
+/// The first thread asks `sched_getaffinity` for the sibling's TID and gets CPU 0 only,
+/// while its own mask remains both CPUs.
+#[test]
+fn a_siblings_affinity_is_read_by_the_first_thread() {
+    const SET_AFFINITY: u64 = 203;
+    const GET_AFFINITY: u64 = 204;
+    let mut all = Family::new();
+    let sibling = all.here();
+    all.0.push(Step::Store(OWN, 1));
+    all.asks([SET_AFFINITY, with_a_third(0, OWN as u32), 8], ().into());
+    all.moves(WRITE, [4, 1], OWN + 16, bytes(1));
+    all.comes_to(FIRST);
+    all.leaves();
+    let begins = all.here();
+    all.pipes(OWN + 24, 0, [3, 4]);
+    all.adds(sibling, 2, NUMBER);
+    all.moves(READ, [3, 1], OWN + 16, bytes(1));
+    all.0.push(Step::Store(OWN + 8, 0));
+    all.0.push(Step::Call([
+        GET_AFFINITY,
+        with_a_third(2, (OWN + 8) as u32),
+        8,
+    ]));
+    all.finds_at(OWN + 8, 1);
+    all.0.push(Step::Store(OWN + 8, 0));
+    all.0.push(Step::Call([
+        GET_AFFINITY,
+        with_a_third(0, (OWN + 8) as u32),
+        8,
+    ]));
+    all.finds_at(OWN + 8, 3);
+    all.joins(2, NUMBER);
+    all.ends();
+    alone(
+        "threads::a_siblings_affinity_is_read_by_the_first_thread",
+        || {
+            let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "how the process ended"
+            );
+            stop(host)
+        },
+    )
+}
+/// One CPU, clock stopped: a child with 1,000 open descriptors to a pipe's write end exits after
+/// its slice is over while its parent waits for the CPU. The parent runs before the child finishes
+/// closing all its descriptors, so a non-blocking read sees `EAGAIN` rather than EOF.
+#[test]
+fn an_ending_process_gives_way_to_a_waiter() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks([CLOSE, 5, 0], ().into());
+    all.0.push(Step::Call([DUP, 4, 0]));
+    all.0.push(Step::Repeat {
+        back: 1,
+        times: 999,
+    });
+    // Pre-fault the page containing THIRD before holding at THIRD.
+    all.0.push(Step::Store(THIRD + 16, 0));
+    // Wake the parent so it enters the run queue and arms the slice.
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.comes_to(THIRD);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, 6, 0], ().into());
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.asks([READ, with_a_third(3, 1), OWN], Errno::EAGAIN.into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("threads::an_ending_process_gives_way_to_a_waiter", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        host.hold(THIRD);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.time_passes(Ticks(SLICE));
+        host.let_go(THIRD);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "the waiter ran before the end was over"
+        );
+        stop(host)
+    })
 }
 
 /// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when

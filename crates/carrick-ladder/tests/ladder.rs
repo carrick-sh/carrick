@@ -645,6 +645,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,
         // Without a signal frame on the stack, `rt_sigreturn` ends the program with SIGSEGV.
         Call::RtSigreturn => true,
+        Call::SchedSetaffinity => false,
+        Call::Getcpu => {
+            IMAGE.contains(&args[0])
+                || STACK.contains(&args[0])
+                || IMAGE.contains(&args[1])
+                || STACK.contains(&args[1])
+        }
         // Nobody has written these.
         Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }

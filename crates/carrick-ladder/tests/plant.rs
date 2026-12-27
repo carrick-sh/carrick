@@ -391,6 +391,27 @@ fn a_mistake_for_another_cpu_is_left_out() {
 }
 
 #[test]
+fn a_mistake_whose_tests_are_all_skipped_is_left_out() {
+    let report = check(
+        &[planted(
+            "a::B",
+            &[Witness {
+                test: "carrick-ladder stand_in::fails_if_planted",
+                says: SAYS,
+                only_on: Some("aarch64"),
+            }],
+        )],
+        "x86_64",
+        &|test, _| panic!("ran {test}"),
+    );
+    assert_eq!(
+        report.noticed, [""; 0],
+        "all-skipped mistake must not count as noticed"
+    );
+    assert_eq!(report.left_out, [("a::B", "aarch64")]);
+}
+
+#[test]
 fn a_list_that_nobody_reads_is_reported() {
     let crates = ["carrick-one", "carrick-one-more"].map(str::to_owned);
     let all = [planted("carrick_one::B", &[])];
@@ -639,6 +660,17 @@ fn a_test_that_a_mac_lacks_is_named() {
         let text = format!("#[test]\n{its_own}\nfn asks_linux() {{}}\n");
         assert_eq!(errors(&text, None).len(), missing, "{its_own}");
     }
+    // A mistake whose witnesses are all restricted to Linux has no test left on macOS.
+    const LINUX_WITNESS: &[Witness] = &[Witness {
+        test: "p asks_linux",
+        says: SAYS,
+        only_on: Some("linux"),
+    }];
+    let tests = tests_in(&with_tests(of_linux)).expect("one file");
+    assert_eq!(
+        missing_somewhere(&tests, &[planted("a::B", LINUX_WITNESS)]),
+        ["a::B has no test that runs on macos with aarch64"]
+    );
 }
 
 /// A test of a reader has sources in its strings. Those aren't ours, and none of their braces ends a module of ours.
@@ -823,6 +855,20 @@ fn a_list_says_all_about_each_mistake() {
             ],
         ),
         ("it waits", vec![first, waiting(0, second)]),
+        (
+            "a single test is for another OS",
+            vec![
+                first,
+                planted(
+                    "a::A",
+                    &[Witness {
+                        test: "p b::one",
+                        says: "a \"word\"",
+                        only_on: Some("linux"),
+                    }],
+                ),
+            ],
+        ),
     ];
     for (what, after) in changes {
         assert_ne!(
@@ -832,6 +878,17 @@ fn a_list_says_all_about_each_mistake() {
         )
     }
     assert!(listed(&[planted("a::A", &[])]).contains("no test"));
+    assert!(
+        listed(&[planted(
+            "a::A",
+            &[Witness {
+                test: "p b::one",
+                says: "a \"word\"",
+                only_on: Some("linux"),
+            }],
+        )])
+        .contains("(only on linux)")
+    );
 }
 
 #[test]

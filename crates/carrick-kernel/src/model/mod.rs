@@ -88,6 +88,7 @@ mod lends;
 mod linux_family;
 mod machine;
 mod memory;
+mod names;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 mod platform;
@@ -96,6 +97,7 @@ mod platform;
 mod signal;
 mod sleeps;
 mod threads;
+mod turns;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

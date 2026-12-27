@@ -1,0 +1,37 @@
+{
+  "program": "fork_action",
+  "arch": "x86_64",
+  "program_sha256": "a5476f1f4235dad7f10455968b18650f3231c26d9e84ad550c9d191d7631c31c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "bd8ac169d6002412d79e4dd1adaba3c13b9e7ba37a09f49c0e3c2ef9199a8731",
+  "stdout": "a sibling sets a signal action and a limit behind a word, and the first thread forks again and again\n  so many children had a newer action than memory 0\n  so many children had a newer limit than memory 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f5396d726e89802ee018e21087d753832396c519df96a5fcb95942baad1f34f3",
+    "noticed": [
+      1,
+      9,
+      13,
+      56,
+      61,
+      202,
+      203,
+      204,
+      228,
+      302,
+      309
+    ],
+    "unnoticed": []
+  }
+}

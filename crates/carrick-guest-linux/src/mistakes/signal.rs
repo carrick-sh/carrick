@@ -102,8 +102,31 @@ carrick_wire::mistakes! {
         "carrick-ladder a_thread_that_masks_all_and_exits_leaves_siblings_open" says "carrick's answers to"];
     /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
     NobodyPassesItOn => [
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "somebody could take a signal, and never hears of it",
+        "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on",
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "exiting thread passed the signal to its sibling"];
+    /// Another thread has its process's name from now on, and its signals have moved along with that. A walk on its way through the process has
+    /// just passed the place where they are now.
+    SignalsMoveWithAName => [
+        "carrick-guest-linux family::tests::a_walk_finds_a_thread_with_a_new_name" says "what waits behind SIGCONT and a new name",
+        "carrick-kernel model::names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-kernel model::names::one::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-kernel model::names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
+        "carrick-kernel model::names::one::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
+    /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
+    ANameStaysWithTheFirst => [
+        "carrick-kernel model::names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
+        "carrick-kernel model::names::one::a_name_beside_a_signal_for_it" says "the process's own number, and what waits"];
+    /// Whoever asks for its process's name gets it. The first thread would take its own process out of the family.
+    AnybodyGetsTheName => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the first thread has the name"];
+    /// A thread has its process's name, and itself still knows the old number, which is nobody's.
+    AThreadKeepsItsOldNumber => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows"];
+    /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
+    AWalkFollowsNewThreads => [
+        "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];
     /// A thread-directed signal goes to the process queue instead of its target thread, so a sibling can steal it.
     ASignalGoesWithTheWrongThread => [
         "carrick-ladder threads::a_signal_goes_to_its_thread" says "each thread took its own signal",
