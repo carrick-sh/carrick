@@ -1,9 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
-    WallWaiters,
-    drain::catch_up,
-    drain_here,
+    WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
 };
@@ -769,9 +767,10 @@ impl<S: Sys> Exiting<'_, S> {
     pub fn whose(&mut self, at: UserVa) -> Option<(Whose, Rights)> {
         self.space.whose(&mut self.at, &self.me, at)
     }
-    /// For long loops (such as walking a robust list): a drain point and a look at the clock.
+    /// For long loops (such as walking a robust list): a drain point, a look at the clock, and if this CPU's slice ended, a turn for
+    /// whoever waits. No kill ends the loop, because the thread is on its way out already.
     pub fn pauses(&mut self) {
-        catch_up::<S>(&mut self.at)
+        S::pauses(&mut self.at.lend())
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {
