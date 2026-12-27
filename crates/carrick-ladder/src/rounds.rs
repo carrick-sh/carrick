@@ -31,18 +31,21 @@ impl Cut {
     /// another one so many more. What both do once isn't asked for. If not, this is how often one round did it.
     pub fn each_did(self, rounds: i64, [some, more]: [Did; 2], want: i64) -> Result<(), f64> {
         let did = more.times - some.times;
-        // A cut in the shorter run changes the difference the other way round.
-        let least = want * rounds - self.less * more.cuts - self.more * some.cuts;
-        let most = want * rounds + self.more * more.cuts + self.less * some.cuts;
-        let is_right = if wrong!(ACountIsRounded) {
-            did / rounds == want
-        } else if wrong!(ACutExcusesEverything) && some.cuts + more.cuts > 0 {
-            true
-        } else if wrong!(ACutIsNoExcuse) {
-            did == want * rounds
+        let cuts = if wrong!(ACutIsNoExcuse) {
+            [0; 2]
         } else {
-            (least..=most).contains(&did)
+            [some.cuts, more.cuts]
         };
+        // A cut in the shorter run changes the difference the other way round.
+        let least = want * rounds - self.less * cuts[1] - self.more * cuts[0];
+        let most = want * rounds + self.more * cuts[1] + self.less * cuts[0];
+        let mut is_right = (least..=most).contains(&did);
+        if wrong!(ACountIsRounded) {
+            is_right = did / rounds == want
+        }
+        if wrong!(ACutExcusesEverything) {
+            is_right |= cuts != [0; 2]
+        }
         if is_right {
             return Ok(());
         }
