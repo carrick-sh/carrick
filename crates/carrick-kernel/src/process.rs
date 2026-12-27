@@ -711,6 +711,9 @@ impl<S: Sys> Members<S> {
             }
             self.told = id
         }
+        if told > 0 {
+            S::told_in_one_hold(told);
+        }
         told
     }
     /// For a thread that wants to make another one, or a child. If anybody has to go, it's this one too, though perhaps nobody has come

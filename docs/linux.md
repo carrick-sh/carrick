@@ -618,6 +618,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Each takes the other kind back, 64 threads at a time. If the second one comes before the first is done, the second one wins, as on Linux, and the first is gone. But an older signal that the first one hadn't reached yet can go on waiting for a thread that holds it back, although on Linux it would be gone too. One after the other they do what Linux does *(record: `stops_and_conts`)*.
   *Why:* As above. The first can't tell an older signal from one that has come since.
 
+- **A child that has ended comes into a group, and a thread sleeps in a wait for that group.**
+  That takes a program with two threads, one of which calls `setpgid`. Here the sleeper wakes and has that child. On Linux it sleeps on until another child of the group ends, although a second call made at that moment would find the child at once, because a wait looks at all children first *(record: `moved_late`, Linux 7.0)*.
+  *Why:* No wait here sleeps beside what it waits for. wait(2) says who is waited for, and doesn't promise the longer sleep.
+
 - **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
