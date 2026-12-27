@@ -1,31 +1,53 @@
 //! What can go wrong in `futex.rs`, and who notices.
 carrick_wire::mistakes! {
-    /// Somebody wakes a number that all may have, and nobody looks whether it's there.
-    NobodyLooksForTheNumber => ["carrick-ladder programs_from_the_manuals" says "futex_wake: not as on Linux"];
-    /// Somebody wakes a number that only this process has, and it has to be there. The C library then ends a program for nothing.
-    ItsOwnNumberIsRead => ["carrick-ladder programs_from_the_manuals" says "futex_wake: not as on Linux"];
-    /// Somebody wakes one number, and whoever sleeps at any other hears it too.
-    AWakeFindsAnybody => ["carrick-ladder threads::a_wake_finds_whom_it_means"
-        says "whom a wake finds"];
-    /// Somebody wants to wake one, and two go on.
-    WakesOneTooMany => ["carrick-ladder threads::a_wake_finds_whom_it_means"
-        says "whom a wake finds"];
-    /// One side says that the number is this process's own, and the other doesn't. They find each other all the same.
-    PrivateFindsAll => ["carrick-ladder threads::a_wake_finds_whom_it_means"
-        says "whom a wake finds"];
-    /// A signal has woken a sleeper, and it looks at the number once more. If that has changed, it hears EAGAIN, and not EINTR.
-    ASignalReadsTheNumberAgain => ["carrick-ladder threads::a_signal_ends_a_sleep"
-        says "what a sleeper hears of a signal"];
-    /// The number isn't the one that the caller expects, and it hears that somebody has woken it.
-    AnotherNumberIsAWake => ["carrick-ladder threads::a_sleeper_looks_at_the_number"
-        says "how the parent ended"];
-    /// Nobody has touched the page of a number yet, and whoever wants to sleep there hears that there is none.
-    AnUnreadNumberIsNowhere => ["carrick-ladder threads::a_sleeper_looks_at_the_number"
-        says "how the parent ended"];
-    /// Whoever falls asleep looks at the number before it has the lock. Somebody changes it and wakes in between, and finds nobody.
-    LooksBeforeTheLock => ["carrick-ladder threads::nobody_comes_between_the_look_and_the_sleep"
-        says "a wake has missed the sleeper"];
-    /// `FUTEX_WAIT_BITSET` without a time and with all bits set still answers ENOSYS, so glibc's join and condition variables abort.
-    WaitBitsetIsUnwritten => ["carrick-ladder threads::a_wait_with_all_bits_sleeps_and_wakes"
-        says "how the first thread ended"];
+    /// Whoever wakes some wakes one more.
+    WakesOneTooMany => [
+        "carrick-kernel model::futexes::many::a_wake_a_time_and_a_kill" says "one was to be woken",
+        "carrick-kernel model::futexes::one::a_wake_a_time_and_a_kill" says "one was to be woken"];
+    /// A wake lets go of the lock after each sleeper, so a thread that sleeps again right away can be woken twice by one call.
+    AWakeGoesOneByOne => [
+        "carrick-kernel model::futexes::many::a_wake_never_wakes_the_same_thread_twice" says "woken",
+        "carrick-kernel model::futexes::one::a_wake_never_wakes_the_same_thread_twice" says "woken"];
+    /// `FUTEX_WAKE_OP` wakes at the two numbers in two separate holds, so a concurrent move between them can make both miss a sleeper.
+    AWakeOpUsesTwoHolds => [
+        "carrick-kernel model::futexes::many::a_wake_at_two_beside_a_move" says "it slept before both calls",
+        "carrick-kernel model::futexes::one::a_wake_at_two_beside_a_move" says "it slept before both calls"];
+    /// A move doesn't wait for a gate's turn, so it can steal sleepers between portions of a wake.
+    AMoveSkipsTheTurn => [
+        "carrick-kernel model::futexes::many::a_wake_all_beside_a_move" says "all or none",
+        "carrick-kernel model::futexes::one::a_wake_all_beside_a_move" says "all or none"];
+    /// A wake finds fewer sleepers than it may wake. Those who come later don't sleep.
+    AWakeLeavesItsMark => [
+        "carrick-kernel model::futexes::many::a_wake_is_a_moment" says "were woken",
+        "carrick-kernel model::futexes::one::a_wake_is_a_moment" says "were woken"];
+    /// A sleeper looks at the number before it takes the lock. In between somebody changes it and wakes nobody, and then it sleeps for ever.
+    LooksBeforeTheLock => [
+        "carrick-kernel model::futexes::many::a_store_then_a_wake" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever"];
+    /// Whoever moves sleepers compares the number before it takes the lock. So it also moves those who came after somebody had changed it.
+    ComparesOutsideTheLock => [
+        "carrick-kernel model::futexes::many::a_move_beside_a_store" says "it has moved one who came later",
+        "carrick-kernel model::futexes::one::a_move_beside_a_store" says "it has moved one who came later"];
+    /// Somebody has slept with some bits, and is moved. From then on any bit wakes it.
+    AMovedOneLosesItsBits => [
+        "carrick-kernel model::futexes::many::a_moved_one_is_woken_there" says "it has other bits",
+        "carrick-kernel model::futexes::one::a_moved_one_is_woken_there" says "it has other bits"];
+    /// A wait at a place where nobody can have a number sleeps for ever, and a wake there says that nobody sleeps. Linux says EFAULT.
+    NobodyLooksForTheNumber => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// Memory that two processes share is taken for each one's own. So one never wakes the other.
+    SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already" says "sharedanonfutexfork: not as on Linux"];
+    /// Somebody sleeps at zeros of its own that it can't write to. Linux says EFAULT.
+    WhoCantWriteCanSleep => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// A signal's handler has run, and a sleep with a time begins again. Linux says EINTR.
+    ATimeBeginsAnew => ["carrick-ladder futexes::a_sleep_with_a_time_doesnt_begin_again" says "nobody has come to place 1"];
+    /// A signal wakes a sleeper, and before answering EINTR the kernel reads the number again and says EAGAIN.
+    ASignalReadsTheNumberAgain => ["carrick-ladder threads::a_signal_ends_a_sleep" says "what a sleeper hears of a signal"];
+    /// `FUTEX_WAKE_OP` changes a number just as somebody else does, and one of the two changes is lost.
+    ALostChangeCounts => ["carrick-guest-linux futex::tests::no_change_is_lost" says "somebody else was faster"];
+    /// The number's page isn't in memory yet, and the program hears EFAULT.
+    ARefusedLookIsAFault => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// A key of a file's page or the kernel's page has no container.
+    AFileKeyHasNoContainer => [
+        "carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1",
+        "carrick-guest-linux futex::tests::a_kernel_page_key_has_its_container" says "a key of the kernel's page also has its container"];
 }
