@@ -286,16 +286,12 @@ fn hear(
         {
             of_others += 1;
             if of_others == time && !wrong!(NobodyIsKilled) {
-                // If another signal already ended this child before we came, `kill(zombie, SIGKILL)`
-                // would still answer 0 (#5205). Check that the call is still waiting first.
-                if still_waits(filter, &heard)? {
-                    match kill(other) {
-                        // It hears no answer any more.
-                        Ok(()) => hit = Some(call),
-                        Err(why) if still_waits(filter, &heard)? => return Err(why),
-                        // Somebody else had ended it before we came.
-                        Err(_) => {}
-                    }
+                match kill(other) {
+                    // It hears no answer any more.
+                    Ok(()) => hit = Some(call),
+                    Err(why) if still_waits(filter, &heard)? => return Err(why),
+                    // Somebody else had ended it before we came.
+                    Err(_) => {}
                 }
                 continue;
             }
