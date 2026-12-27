@@ -635,7 +635,7 @@ pub fn entry_becomes(at: UserVa, change: impl FnOnce(Entry) -> Entry) -> Entry {
 }
 /// Whether this CPU runs what the program that runs here has at `at`, with no kernel that helps if it refuses.
 pub fn may_run(at: UserVa) -> bool {
-    reach(at.get(), 1, Access::Execute, |_| ()).is_ok()
+    reach(at.get(), 1, Access::Execute, ReachFrom::User, |_| ()).is_ok()
 }
 /// The program that runs here has a last page table for `at`. Once this is called, a page is where the name of that table was, and
 /// no kernel should ever write one there. For a test that wants to see the kernel stop, also when that program runs no more.
