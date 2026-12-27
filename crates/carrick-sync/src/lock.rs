@@ -179,18 +179,18 @@ fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// A lock whose holder may sleep for ever. First come, first served.
-pub struct Mutex<T, L: MayWaitForever, P: Platform> {
+/// A lock whose holder may sleep. First come, first served.
+pub struct Mutex<T, L: crate::level::MayAllocate, P: Platform> {
     turn: Gate<Turn, ObjectL, P>,
     value: P::Cell<T>,
     level: PhantomData<fn() -> L>,
 }
 // SAFETY: `value` is reached only by whoever has the turn.
-unsafe impl<T: Send, L: MayWaitForever, P: Platform> Send for Mutex<T, L, P> {}
+unsafe impl<T: Send, L: crate::level::MayAllocate, P: Platform> Send for Mutex<T, L, P> {}
 // SAFETY: as above.
-unsafe impl<T: Send, L: MayWaitForever, P: Platform> Sync for Mutex<T, L, P> {}
+unsafe impl<T: Send, L: crate::level::MayAllocate, P: Platform> Sync for Mutex<T, L, P> {}
 
-impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
+impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
     pub fn new(value: T) -> Self {
         Mutex {
             turn: Gate::new(Turn::default()),
@@ -228,6 +228,28 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
         let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
         self.turn.with(at, |t, _| t.give_back());
         Ok(r)
+    }
+}
+
+/// Only at `ChangeL`, whose holder may allocate and flush but never waits for the host or a program.
+impl<T, P: Platform> Mutex<T, crate::ChangeL, P> {
+    /// Takes the turn without ending on a kill. Used only by a leaving thread (or `execve` with a
+    /// `Sole`) waiting for an in-progress memory change to finish.
+    pub fn with_prompt<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        f: impl FnOnce(&mut T, &mut At<'_, crate::ChangeL>) -> R,
+    ) -> R {
+        let goes = Goes::here::<P>();
+        if goes == Goes::Late || self.turn.try_briefly(at, &()).is_none() {
+            self.turn.wait_promptly(at, me, (), goes, |_| ());
+        }
+        let mut inner = at.take::<crate::ChangeL>();
+        // SAFETY: the turn is ours alone.
+        let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
+        self.turn.with(at, |t, _| t.give_back());
+        r
     }
 }
 
