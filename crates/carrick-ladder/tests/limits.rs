@@ -61,13 +61,13 @@ fn says_of(name: &str, workflow: &str, times: &str) -> (String, bool) {
 #[test]
 fn a_job_close_to_its_limit_is_named() {
     let to = |times: &str| says_of("limits-close.yml", WORKFLOW, times);
-    // 70% of 30 minutes are 1260 seconds. The step's own limit doesn't count.
-    let below = "21.0 of 30 minutes, 70%: miri\n";
-    assert_eq!(to("1260 miri\n"), (below.to_owned(), true));
-    let above = "21.0 of 30 minutes, 70%";
+    // 60% of 30 minutes are 1080 seconds. The step's own limit doesn't count.
+    let below = "18.0 of 30 minutes, 60%: miri\n";
+    assert_eq!(to("1080 miri\n"), (below.to_owned(), true));
+    let above = "18.0 of 30 minutes, 60%";
     let warning = "::warning title=Split this job::";
     assert_eq!(
-        to("1261 miri\n"),
+        to("1081 miri\n"),
         (
             format!("{above}: miri\n{warning}miri has used {above}\n"),
             true

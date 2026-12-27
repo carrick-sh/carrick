@@ -21,7 +21,8 @@
 //! has 68,071 orders and takes about two minutes, and `a_borrowers_second_one_becomes_another_beside_a_kill` with one lock has 110,682
 //! and takes more than three. Both held when that was tried by hand. The latter with many locks wasn't through after ten minutes.
 //!
-//! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
+//! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these. `ALoanGoesBeforeTheMemory` needs only one
+//! switch, so the scenario beside a kill finds it in seconds. With three switches that came close to the runner's limit (#5323).
 //!
 //! **The two flags one at a time.** A parent waits in the same way for a child that has a copy (`CLONE_VFORK` alone), so the endings
 //! are here once more with that. And with `CLONE_VM` alone nobody waits: the two are in one space and leave at the same time, and one
