@@ -1,0 +1,33 @@
+{
+  "program": "lent",
+  "arch": "aarch64",
+  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
+  "args": [
+    "register"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 838,
+  "stdout_sha256": "3446d035701d02b959a321f728b29ee2717f79d764828f4f52526c69635376c4",
+  "stdout": "CLONE_VM and CLONE_VFORK\n  with CLONE_SETTLS, the child's is what one asks for 1\n    without, it's its parent's 1\n    its parent's is still the old one 1\n  an address that no program can have 1\n    a wait for any child 1\nCLONE_VM\n  with CLONE_SETTLS, the child's is what one asks for 1\n    without, it's its parent's 1\n    its parent's is still the old one 1\n  an address that no program can have 1\n    a wait for any child 1\nCLONE_VFORK\n  with CLONE_SETTLS, the child's is what one asks for 1\n    without, it's its parent's 1\n    its parent's is still the old one 1\n  an address that no program can have 1\n    a wait for any child 1\nneither\n  with CLONE_SETTLS, the child's is what one asks for 1\n    without, it's its parent's 1\n    its parent's is still the old one 1\n  an address that no program can have 1\n    a wait for any child 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b5b54b16080df6dc2c75d3be2e89031c08056cad1a8cfb5b4d8dd36fdac66626",
+    "noticed": [
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
