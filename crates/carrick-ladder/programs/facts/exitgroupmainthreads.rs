@@ -5,6 +5,10 @@ pub const PROGRAM: Program = Program::old(
     "exitgroupmainthreads",
     &[Facts {
         due: Due::AlreadyIn(Slice(4)),
+        after: After::ends(
+            &[exits(37), exits(101), ABORTS],
+            "it ends with 37 anyway, and without its thread it panics",
+        ),
         may_miss: &[FUTEX, GETTID, CLOCK_NANOSLEEP],
         ..Facts::of(Case::plain("exitgroupmainthreads"))
     }],
