@@ -4,11 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "sched_setaffinity",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            cpus: Cpus::Two("needs two CPUs to test restricting to one"),
             ..Facts::of(Case::plain("sched_setaffinity"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            cpus: Cpus::Two("needs two CPUs to test restricting to one"),
             ..Facts::of(Case {
                 name: "sched_setaffinity-exec",
                 args: &["exec"],

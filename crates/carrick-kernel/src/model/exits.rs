@@ -14,6 +14,7 @@ use super::{
         run_the_last, start, wait_for,
     },
     platform::{Loom, top, whole},
+    signal::Nth,
 };
 use crate::Cx;
 use carrick_linux_abi::{
@@ -70,12 +71,7 @@ fn only_looks() -> WaitOptions {
 /// So this signal waits from now on, and its children's do too.
 pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
     let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
-    (its.member().signals).changes_mask(
-        &mut cx.at,
-        carrick_linux_abi::Tid::first_of(its.member().pid()),
-        Some(change),
-        &thread,
-    );
+    (its.member().signals).changes_mask(&mut cx.at, Nth::FIRST, Some(change), &thread);
 }
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
@@ -212,10 +208,7 @@ fn a_fork_beside_orphans<const ONE: bool>() {
         let still_there = !its
             .member()
             .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(its.member().pid()),
-            )
+            .waiting(&mut cx.at, Nth::FIRST)
             .has(Signal::SIGCHLD);
         join_all::<ONE>();
         drop(rest);
@@ -412,24 +405,12 @@ fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
     runs::<ONE>(|cx, its| {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
-        let has_it = child_3(its)
-            .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
-            )
-            .has(IT);
+        let has_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         if has_it {
             K::asks(cx, its)
         }
         join_all::<ONE>();
-        let has_it_then = child_3(its)
-            .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
-            )
-            .has(IT);
+        let has_it_then = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(has_it_then, "its parent has ended, and it has no signal");
         drop(rest);
         both_go(cx, its, child, if has_it { K::THEN } else { &[2, 3] })
@@ -459,11 +440,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
         two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
         three.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
-        if !three
-            .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(three.pid()))
-            .has(IT)
-        {
+        if !three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT) {
             join_all::<ONE>()
         }
         drop((two, three));
@@ -492,13 +469,7 @@ fn a_child_that_asks<const ONE: bool>() {
         child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         join_all::<ONE>();
-        let has_it = child_3(its)
-            .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
-            )
-            .has(IT);
+        let has_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(
             has_it || !is_there,
             "its parent was there, it wants a signal, and it never comes"
@@ -513,26 +484,14 @@ fn a_child_that_wants_none<const ONE: bool>() {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
         child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(None));
-        let had_it = child_3(its)
-            .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
-            )
-            .has(IT);
+        let had_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         assert!(
             !(had_it && is_there),
             "it has its signal, and its parent is there"
         );
         join_all::<ONE>();
-        let has_it = child_3(its)
-            .signals
-            .waiting(
-                &mut cx.at,
-                carrick_linux_abi::Tid::first_of(child_3(its).pid()),
-            )
-            .has(IT);
+        let has_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert_eq!(has_it, had_it, "a signal comes that nobody wants");
         drop(rest);
         both_go(cx, its, child, &[2, 3])
@@ -612,7 +571,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
                     let (hold_back, thread) = ((MaskChange::Block, IT.into()), cx.thread().clone());
                     (its.member().signals).changes_mask(
                         &mut cx.at,
-                        carrick_linux_abi::Tid::first_of(its.member().pid()),
+                        Nth::FIRST,
                         Some(hold_back),
                         &thread,
                     );
@@ -628,10 +587,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
         let [two, four] = [2, 4].map(|number| who_is(its.member(), pid(number)));
         four.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(third);
-        let has_it = four
-            .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(four.pid()))
-            .has(IT);
+        let has_it = four.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         if has_it && THE_PARENT_WAITS {
             let got = waits_as(&two, cx, Whom::One(pid(3)), at_once());
             assert_eq!(
@@ -648,10 +604,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
             )
         }
         join_all::<ONE>();
-        let has_it_then = four
-            .signals
-            .waiting(&mut cx.at, carrick_linux_abi::Tid::first_of(four.pid()))
-            .has(IT);
+        let has_it_then = four.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(has_it_then, "its parent has ended, and it has no signal");
         drop((rest, two, four));
         drop([second, fourth, fifth].map(leaves));
@@ -679,8 +632,7 @@ fn a_group_signal_beside_an_end<const ONE: bool>() {
         }
         let mut children = all_but_leave::<ONE>();
         let [two, three] = [2, 3].map(|number| who_is(its.member(), pid(number)));
-        two.signals
-            .adds_an_entry(&mut cx.at, Tid::new(100).expect("a number"), IT.into());
+        two.signals.adds_an_entry(&mut cx.at, IT.into());
         let ignores = SigAction {
             handler: SigAction::IGNORE,
             ..SigAction::NONE
@@ -697,10 +649,7 @@ fn a_group_signal_beside_an_end<const ONE: bool>() {
             super::signal::To::Many,
         );
         assert!(matches!(sent, Ok(true)), "somebody is there");
-        let has_it = three
-            .signals
-            .waiting(&mut cx.at, Tid::first_of(three.pid()))
-            .has(IT);
+        let has_it = three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(
             has_it,
             "3 was in the group all the time, and the signal passed it by"

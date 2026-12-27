@@ -206,7 +206,7 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> Result<R, Ended> {
         let goes = Goes::here::<P>();
-        if goes == Goes::Late || self.turn.try_briefly(at, &Share::Write).is_none() {
+        if goes == Goes::Late || self.turn.try_briefly(at, &()).is_none() {
             let until = Until {
                 deadline: if wrong!(MutexForgetsTheDeadline) {
                     None
@@ -220,13 +220,13 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
                 },
             };
             let veto = |_: &mut Turn, _: &mut At<'_, ObjectL>| Ok::<_, Infallible>(());
-            let Ok(turn) = (self.turn).wait_until(at, me, Share::Write, until, goes, veto);
+            let Ok(turn) = (self.turn).wait_until(at, me, (), until, goes, veto);
             turn?;
         }
         let mut inner = at.take::<L>();
         // SAFETY: the turn is ours alone.
         let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
-        self.turn.with(at, |t, _| t.give_back(Share::Write));
+        self.turn.with(at, |t, _| t.give_back());
         Ok(r)
     }
 }
@@ -252,8 +252,8 @@ impl<P: Platform> Default for RwWord<P> {
 }
 
 /// Marker for [`RwMutex`]'s gate: all lock state lives in [`RwWord`].
-/// `last_seen` is a debug-only snapshot of what this gate last observed under its lock, so `audit`
-/// can still check `I2` without racing against a fast-path reader release in flight.
+/// `last_seen` records what this gate last observed under its lock, so debug `audit` can still
+/// check `I2` without racing against a fast-path reader release in flight.
 struct RwTurn<P: Platform> {
     last_seen: Cell<u64>,
     platform: PhantomData<fn() -> P>,
@@ -620,11 +620,10 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
     }
 }
 
-/// Who holds a sleeping lock.
+/// Who holds a [`Mutex`].
 #[derive(Default)]
 struct Turn {
-    readers: u32,
-    writer: bool,
+    held: bool,
 }
 #[derive(Clone, Copy, Debug)]
 enum Share {
@@ -633,29 +632,20 @@ enum Share {
 }
 impl State for Turn {
     type Shared = ();
-    type Want = Share;
+    type Want = ();
     type Got = ();
     const NAME: &'static str = "a sleeping lock";
     const FIFO: bool = true;
-    fn ready(&self, _: &(), want: &Share) -> bool {
-        match want {
-            Share::Read => !self.writer,
-            Share::Write => !self.writer && self.readers == 0,
-        }
+    fn ready(&self, _: &(), _: &()) -> bool {
+        !self.held
     }
-    fn take(&mut self, _: &(), want: &Share) {
-        match want {
-            Share::Read => self.readers += 1,
-            Share::Write => self.writer = true,
-        }
+    fn take(&mut self, _: &(), _: &()) {
+        self.held = true;
     }
 }
 impl Turn {
-    fn give_back(&mut self, share: Share) {
-        match share {
-            Share::Read => self.readers -= 1,
-            Share::Write => self.writer = false,
-        }
+    fn give_back(&mut self) {
+        self.held = false;
     }
 }
 impl Prompt for Turn {}

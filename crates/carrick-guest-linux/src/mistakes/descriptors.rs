@@ -100,7 +100,7 @@ carrick_wire::mistakes! {
     /// Whoever closes half a million descriptors keeps the CPU until all are closed, and doesn't hear a kill.
     ClosingIsOneStretch => ["carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
     /// It gives way after each stretch, but goes on when it has been killed.
-    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "turns after a kill"];
+    ClosingIsDeaf => ["carrick-ladder whoever_closes_many_gives_way" says "the order in which files close after a kill"];
     /// After its first stretch it has given way, and forgets the rest.
     ClosingStopsAtABreath => ["carrick-ladder whoever_closes_many_gives_way" says "how the parent ended"];
     /// Each stretch but the first begins one number too late, and that one stays open.
