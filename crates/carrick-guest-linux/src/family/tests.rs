@@ -2254,7 +2254,8 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
 /// As that thread's end. A test doesn't keep which one it is, so its number says that.
 fn a_thread_goes(at: &mut At<'_, Top>, of: &Member<Fake>, tid: Tid) {
     let nth = of.find(at, tid).expect("it's there").nth;
-    of.thread_goes(&mut at.lend(), tid, nth.expect("its process lives"))
+    let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
+    of.thread_goes(&mut at.lend(), &its)
 }
 
 fn come(meeting: &Barrier) {
@@ -2673,6 +2674,42 @@ fn tkill_finds_a_thread_in_one_hold() {
         })
     })
 }
+/// The first thread already has its process's name, and a thread of another process can't have it. Both are refused, and nothing has changed.
+/// Another thread of the process gets it, and knows its new number from then on. When that one ends, the process keeps the number.
+#[test]
+fn only_another_thread_gets_the_name() {
+    alone("family::tests::only_another_thread_gets_the_name", || {
+        first_process(|at, first| {
+            let child = has_a_child(at, first);
+            let as_the_first = Called::as_the_first(child.pid);
+            let named = child.gives_its_name_to(at, &as_the_first);
+            assert_eq!(named, Err(NotAnother), "the first thread has the name");
+            let calls = |at: &mut At<'_, Top>, tid: Tid| {
+                let who = first.find(at, tid).expect("it's there");
+                Called::<Fake>::new(pid(tid.get()), who.nth.expect("its process lives"))
+            };
+            let strange = has_a_thread(at, first);
+            let theirs = calls(at, strange);
+            let named = child.gives_its_name_to(at, &theirs);
+            assert_eq!(named, Err(NotAnother), "a thread of another process");
+            assert_eq!(theirs.tid(), strange);
+            a_thread_goes(at, first, strange);
+
+            let old = has_a_thread(at, &child);
+            let its = calls(at, old);
+            assert_eq!(child.gives_its_name_to(at, &its), Ok(()));
+            let name = Tid::first_of(child.pid);
+            assert_eq!(its.tid(), name, "the number that the thread itself knows");
+            assert_eq!(first.find(at, old), None, "its old number is nobody's");
+            let found = first.find(at, name).expect("the process goes on");
+            assert_eq!(found.nth, Some(its.nth()), "whoever has the name");
+            child.thread_goes(&mut at.lend(), &its);
+            assert!(first.find(at, name).is_some(), "the number stays with the process");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid]);
+        })
+    })
+}
 /// SIGCONT is on its way through 100 threads, and a stop signal waits for the last one alone. Between two holds all others go, and that one
 /// gets the process's name. SIGCONT still finds it, because its signals have stayed where they were.
 #[test]
@@ -2703,7 +2740,8 @@ fn a_walk_finds_a_thread_with_a_new_name() {
                 child.signals.thread_goes(&mut at.lend(), one);
                 leaves = one.after()
             }
-            child.gives_its_name_to(at, tid, nth);
+            let its = Called::new(pid(tid.get()), nth);
+            assert_eq!(child.gives_its_name_to(at, &its), Ok(()));
             assert!(rest.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
             assert_eq!(first.find(at, tid), None, "its old number is nobody's");
             let waits = child.signals.first_waits_for(at);

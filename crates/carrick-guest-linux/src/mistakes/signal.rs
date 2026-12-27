@@ -117,6 +117,12 @@ carrick_wire::mistakes! {
     ANameStaysWithTheFirst => [
         "carrick-kernel model::names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
         "carrick-kernel model::names::one::a_name_beside_a_signal_for_it" says "the process's own number, and what waits"];
+    /// Whoever asks for its process's name gets it. The first thread would take its own process out of the family.
+    AnybodyGetsTheName => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the first thread has the name"];
+    /// A thread has its process's name, and itself still knows the old number, which is nobody's.
+    AThreadKeepsItsOldNumber => [
+        "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];

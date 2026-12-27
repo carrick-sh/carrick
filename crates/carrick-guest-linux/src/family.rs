@@ -17,11 +17,11 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
-    Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
-    Top, Until,
+    Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
+    State, Top, Until,
 };
-use carrick_wire::{Count, InARow, check, must, stop};
-use core::{iter, mem, ptr};
+use carrick_wire::{Count, InARow, check, low_half, must, stop};
+use core::{iter, mem, ptr, sync::atomic::Ordering::Relaxed};
 
 /// Where a kernel keeps its families.
 pub(crate) struct Families<S: Sys> {
@@ -1051,6 +1051,40 @@ pub(crate) struct Newcomer<S: Sys> {
     signal_place: signal::ThreadPlace<S>,
     nth: Nth,
 }
+/// Who a thread is: its place among its process's threads, which never changes, and the number that its program knows. That one changes
+/// if the thread gets its process's name, in the same hold in which the family hears of it. Nobody else keeps it.
+pub(crate) struct Called<S: Sys> {
+    nth: Nth,
+    /// Only the thread itself reads it, and only [`Member::gives_its_name_to`] writes it, for the thread that calls.
+    number: S::U64,
+}
+impl<S: Sys> Called<S> {
+    fn new(number: Pid, nth: Nth) -> Self {
+        let number = S::U64::new(number.get().into());
+        Called { nth, number }
+    }
+    /// The first thread of a process has its number.
+    pub(crate) fn as_the_first(of: Pid) -> Self {
+        Called::new(of, Nth::FIRST)
+    }
+    pub(crate) fn nth(&self) -> Nth {
+        self.nth
+    }
+    pub(crate) fn tid(&self) -> Tid {
+        Tid::first_of(self.number())
+    }
+    fn number(&self) -> Pid {
+        must(Pid::new(low_half(self.number.load(Relaxed))), IS_A_NUMBER)
+    }
+    #[cfg(test)]
+    fn has_the_name_of(&self, process: Pid) {
+        self.number.store(process.get().into(), Relaxed)
+    }
+}
+/// Its process's name is for another thread of that process than the first, and this isn't one.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotAnother;
 /// How a new thread comes to its program's first instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Begins {
@@ -1062,8 +1096,8 @@ impl<S: Sys> Newcomer<S> {
     pub(crate) fn tid(&self) -> Tid {
         Tid::first_of(self.number)
     }
-    pub(crate) fn nth(&self) -> Nth {
-        self.nth
+    pub(crate) fn called(&self) -> Called<S> {
+        Called::new(self.number, self.nth)
     }
 }
 /// Why a fork comes to nothing in its last step.
@@ -1724,12 +1758,25 @@ impl<S: Sys> Member<S> {
     /// nobody else had it. That is what an execve(2) by another thread than the first has to do, all in one hold of the family's lock. The
     /// signals of the thread stay where they are.
     ///
+    /// Only another thread of this process can get the name. If `its` is any other, nothing changes.
+    ///
     /// No call does this yet (slice 4, 4.9). The models already show that a signal may come beside it.
     #[cfg(test)]
-    pub(crate) fn gives_its_name_to(&self, at: &mut At<'_, Top>, tid: Tid, nth: Nth) {
+    pub(crate) fn gives_its_name_to(
+        &self,
+        at: &mut At<'_, Top>,
+        its: &Called<S>,
+    ) -> Result<(), NotAnother> {
         let place = Vacant::new(at).expect("memory");
+        let nth = its.nth;
         let before = self.family.known.with(at, |known, at| {
-            let number = must(Pid::new(tid.get()), IS_A_NUMBER);
+            let number = its.number();
+            let person = known.people.get(&number).map(|number| &number.person);
+            let is_another = matches!(person, Some(Person::Thread { of, nth: known })
+                if *of == self.pid && *known == nth);
+            if !is_another && !wrong!(AnybodyGetsTheName) {
+                return Err(NotAnother);
+            }
             let own = known.people.get_mut(&self.pid);
             let own = own.map(|number| &mut number.person);
             let Some(Person::Lives { main, .. }) = own else {
@@ -1742,18 +1789,21 @@ impl<S: Sys> Member<S> {
                 *main = Nth::FIRST;
                 self.signals.move_to_the_first(at, nth, place)
             }
-            known.forgets(number)
+            if !wrong!(AThreadKeepsItsOldNumber) {
+                its.has_the_name_of(self.pid)
+            }
+            Ok(known.forgets(number))
         });
-        drop(before)
+        before.map(drop)
     }
     /// It's on its way out, and nobody finds it any more. Its signal state goes (passing on any process signals), and its
     /// number is free again. The first thread's number stays with the process.
-    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid, nth: Nth) {
-        self.signals.thread_goes(at, nth);
-        if tid == Tid::first_of(self.pid) || wrong!(AThreadsNumberStaysTaken) {
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
+        self.signals.thread_goes(at, its.nth);
+        let number = its.number();
+        if number == self.pid || wrong!(AThreadsNumberStaysTaken) {
             return;
         }
-        let number = must(Pid::new(tid.get()), IS_A_NUMBER);
         drop((self.family.known).with(at, |known, _| known.forgets(number)))
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.

@@ -310,7 +310,7 @@ impl<'a, S: Sys> Writer<'a, S> {
         Writer {
             signals: &me.process.family.member.signals,
             process: cx.process(),
-            nth: me.family.nth,
+            nth: me.family.called.nth(),
         }
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how

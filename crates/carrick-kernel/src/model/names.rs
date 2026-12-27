@@ -6,7 +6,7 @@
 use super::{
     exits::{holds_back, runs},
     family::{Its, leaves},
-    linux_family::{Begins, Found, Member},
+    linux_family::{Begins, Called, Found, Member},
     machine::{beside, join_all, run_the_last},
     platform::{Loom, top, whole},
     signal::{Budget, Nth, To},
@@ -33,17 +33,17 @@ const OLD: Signal = Signal::SIGUSR1;
 const NEW: Signal = Signal::SIGUSR2;
 
 /// The first thread makes another one, which holds back the same. It runs last of all, and ends at once.
-fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> (Tid, Nth) {
+fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> Called<Loom<ONE>> {
     let member = its.member();
     let new = member.expects_a_thread(&mut cx.at, Begins::AtOnce);
     let new = new.ok().expect("there is memory");
-    let its_own = (new.tid(), new.nth());
+    let its_own = new.called();
     let ready = its.sibling(cx, |cx, _| {
         let code = ExitCode::new(0).expect("a small one");
         cx.end_thread(Status::Exited(code).into())
     });
     let came = member.has_a_thread(&mut cx.at, Nth::FIRST, ready, new);
-    assert_eq!(came.ok(), Some(its_own.0), "nobody ends it");
+    assert_eq!(came.ok(), Some(its_own.tid()), "nobody ends it");
     its_own
 }
 /// `sends` does it on another CPU, with the process and the other thread's number. Meanwhile the first thread goes, and the other one has
@@ -51,14 +51,16 @@ fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> (
 fn has_the_name_beside<const ONE: bool>(
     cx: Cpu<'_, '_, ONE>,
     its: &Its<Loom<ONE>>,
-    (tid, nth): (Tid, Nth),
+    other: Called<Loom<ONE>>,
     sends: fn(&Member<Loom<ONE>>, Tid),
 ) -> (SignalSet, bool) {
     let member = its.member();
+    let tid = other.tid();
     let its_process = member.clone();
     beside::<ONE>(move || sends(&its_process, tid));
     (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
-    member.gives_its_name_to(&mut cx.at, tid, nth);
+    let named = member.gives_its_name_to(&mut cx.at, &other);
+    assert_eq!(named, Ok(()), "it's another thread of this process");
     join_all::<ONE>();
     let waits = member.signals.first_waits_for(&mut cx.at);
     let thread = member.signals.first_thread(&mut cx.at);
@@ -78,7 +80,7 @@ fn a_name_beside_sigcont<const ONE: bool>() {
         let other = has_another(cx, its);
         let process = cx.process().clone();
         let signals = &its.member().signals;
-        let sent = signals.gets(&mut cx.at, &process, STOP, To::Thread(other.1));
+        let sent = signals.gets(&mut cx.at, &process, STOP, To::Thread(other.nth()));
         assert!(sent.is_ok(), "it's held back");
         drop(process);
         let (waits, _) = has_the_name_beside(cx, its, other, |member, _| {

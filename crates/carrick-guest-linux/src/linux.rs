@@ -79,7 +79,10 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(&self.process.family.member.signals, self.family.nth)
+        signal::ForThread::new(
+            &self.process.family.member.signals,
+            self.family.called.nth(),
+        )
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -201,7 +204,7 @@ impl<S: Sys> LinuxThread<S> {
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
-        member.signals.begin_again(at, family.nth);
+        member.signals.begin_again(at, family.called.nth());
         its_signals.begin_again(at);
         member.about.begin_again(at, memory, before, name)
     }
@@ -331,11 +334,11 @@ where
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         if wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), self.family.tid, self.family.nth)
+            member.thread_goes(&mut exiting.at(), &self.family.called)
         }
         farewell::says_farewell(self, exiting);
         if !wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), self.family.tid, self.family.nth)
+            member.thread_goes(&mut exiting.at(), &self.family.called)
         }
     }
     #[cfg(carrick_planted)]
