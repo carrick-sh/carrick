@@ -6,7 +6,7 @@ use crate::{
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Ended, MayWaitForever, Until};
+use carrick_sync::{At, Current, Ended, MayWaitForever, Top, Until};
 use carrick_wire::{
     image::{Folder, NodeNr, What},
     wrong,
@@ -200,6 +200,16 @@ impl<S: Sys> Node<S> {
         }
     }
 
+    /// Before somebody reads so many of its bytes.
+    ///
+    /// Bare: a place in the file, and a count of bytes.
+    fn wanted_soon(&self, at: &mut At<'_, Top>, from: u64, len: usize) -> Result<(), FileEnd> {
+        if let What::File(all) = self.reader()?.node(self.nr)?.1 {
+            self.image.wanted_soon::<S>(at, all, from, len)
+        }
+        Ok(())
+    }
+
     pub fn attr<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -368,9 +378,9 @@ impl<S: Sys> Node<S> {
     /// much it is, this doesn't breathe, so a caller cuts a long read into stretches.
     ///
     /// Bare: a place in the file, and a count of bytes.
-    pub fn read<H: MayWaitForever, L: Iterator<Item = UserRange>>(
+    pub fn read<L: Iterator<Item = UserRange>>(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         from: u64,
         to: &mut Transfer<'_, S, L>,
@@ -383,6 +393,7 @@ impl<S: Sys> Node<S> {
         let rest = behind(self.content()?, from);
         let wanted = to.left();
         let some = rest.get(..wanted).unwrap_or(rest);
+        self.wanted_soon(at, from, some.len())?;
         to.put_bytes(at, me, some).map_err(ReadEnd::Memory)?;
         if wrong!(ReadGoesPastTheEnd) {
             return Ok(wanted);
@@ -392,9 +403,9 @@ impl<S: Sys> Node<S> {
     /// The same for the kernel's own eyes: the head of a program, and the first line of a script.
     ///
     /// Bare: a place in the file, and bytes that mean something only to the caller.
-    pub fn look_at<H: MayWaitForever>(
+    pub fn look_at(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         from: u64,
         to: &mut [u8],
@@ -403,9 +414,10 @@ impl<S: Sys> Node<S> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
         #[cfg(not(carrick_planted))]
-        let _ = (at, me, until);
+        let _ = (me, until);
         let rest = behind(self.content()?, from);
         let some = rest.get(..to.len()).unwrap_or(rest);
+        self.wanted_soon(at, from, some.len())?;
         if let Some(to) = to.get_mut(..some.len()) {
             to.copy_from_slice(some)
         }

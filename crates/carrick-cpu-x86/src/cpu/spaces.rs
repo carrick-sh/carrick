@@ -10,7 +10,7 @@ use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
 use carrick_wire::{
     BootRecord, wrong,
-    x86::{FLUSHES_PARKED, StealTime},
+    x86::{BRINGS_IMAGES, FLUSHES_PARKED, StealTime},
 };
 use core::{
     arch::asm,
@@ -39,8 +39,14 @@ impl Active {
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Whether the hypervisor says which CPUs it has parked, and drops their translations when asked.
 static HOST_HELPS: AtomicBool = AtomicBool::new(false);
+/// Whether the hypervisor can bring many pages of an image at once.
+static HOST_BRINGS: AtomicBool = AtomicBool::new(false);
+pub(super) fn host_brings_images() -> bool {
+    HOST_BRINGS.load(Relaxed)
+}
 pub(super) fn init(record: &BootRecord) {
     CPU_COUNT.store(record.cpus as usize, Relaxed);
+    HOST_BRINGS.store(record.platform[0] & BRINGS_IMAGES != 0, Relaxed);
     if record.platform[0] & FLUSHES_PARKED != 0 {
         let steal = &raw const here().steal as u64 - DIRECT;
         super::write_msr(StealTime::REGISTER, steal | 1);

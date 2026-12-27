@@ -6,12 +6,15 @@
 //! - `SET_DEVICE_ATTR` (`0x4018_aee1`): `kvm-ioctls` 0.25.1 `src/kvm_ioctls.rs:277`
 //!   (`ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr)`).
 //! - `GET_DEVICE_ATTR` (`0x4018_aee2`), for a test: `kvm-ioctls` 0.25.1 `src/kvm_ioctls.rs:279`.
+//! - `PRE_FAULT_MEMORY` (`0xc040_aed5`): `kvm-bindings` on rust-vmm's main branch (Apache-2.0), `KVM_PRE_FAULT_MEMORY = 3225464533`.
+//!   Version 0.14.2 has its argument, and the capability's number.
 use std::{io, os::fd::AsRawFd};
 
 pub mod request {
     pub const GET_TSC_KHZ: u32 = 0xaea3;
     pub const SET_SIGNAL_MASK: u32 = 0x4004_ae8b;
     pub const SET_DEVICE_ATTR: u32 = 0x4018_aee1;
+    pub const PRE_FAULT_MEMORY: u32 = 0xc040_aed5;
     #[cfg(test)]
     pub const GET_DEVICE_ATTR: u32 = 0x4018_aee2;
 }

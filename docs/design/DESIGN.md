@@ -183,8 +183,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 20], _room: [AtomicU64; 11], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 21], _room: [AtomicU64; 10], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -293,6 +293,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST | EARLIER), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
     fn wake(cpu: CpuId);  fn doorbell();  fn halt(code: HaltCode) -> !;
+    fn wanted_soon(_: Soon) -> Hears;  // slice 4: some pages of these 256 KiB of an image will be used soon
 }
 pub enum Trap { Syscall { imm: u16 }, PageFault { va: UserVa, access: Access }, Fault(UserFault), Pending }
 ```
@@ -749,6 +750,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machines that use it, and `docs/linux.md` says how. Nobody inside a machine can.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. On an M4 HVF runs Debian's and Alpine's programs from a mapped file.
+- *The kernel says what it will use* (slice 4, #5146). KVM brings each 4 KiB of an image by itself, and each costs a trip out of the machine. In a virtual machine on x86-64 that is about 40 µs, and a sort that reads 98 MB spent a third of its time there. So the first use of each 256 KiB of an image is a request, `Arch::wanted_soon`, and KVM brings all of it at once with `KVM_PRE_FAULT_MEMORY`. The bits that say what has been asked belong to the machine: a fork, another container and the next exec find them. It is asked at the top level, with no lock held. A host that can't do it says so once, or its boot record says so at once, as on a Mac and on a soft CPU. Then nobody asks. Bringing the whole image at once was tried, and it made `/bin/true` five times as slow.
 
 **Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).
 
@@ -870,7 +872,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
 | **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait, also with 1, 64 and 512 MiB in use, and with a child that reads 64 MiB. A byte to and fro between two processes. #4394's 64 MiB program |
-| **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
+| **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read. On KVM, one trip to the host for each 256 KiB of an image that the machine uses for the first time, and none after that | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
 | **6** | `stat`, `open`, create and rename on scratch: no request | `find`, `tar`, a build tree |
