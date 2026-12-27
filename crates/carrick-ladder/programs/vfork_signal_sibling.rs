@@ -66,7 +66,7 @@ fn join(word: &AtomicU32) {
 }
 
 extern "C" fn on_usr1(_: i32) {
-    let tid = call(GETTID, []) as u32;
+    let tid = must(call(GETTID, [])) as u32;
     RAN_BY.store(tid, Ordering::Release);
     let b = 1u8;
     let _ = call(
@@ -80,7 +80,7 @@ extern "C" fn on_usr1(_: i32) {
 }
 
 extern "C" fn sibling(_: u64) {
-    let tid = call(GETTID, []) as u32;
+    let tid = must(call(GETTID, [])) as u32;
     SIBLING_TID.store(tid, Ordering::Release);
     READY.store(1, Ordering::Release);
     let _ = call(FUTEX, [&raw const READY as u64, WAKE | PRIVATE, 1]);
@@ -104,7 +104,10 @@ extern "C" fn vfork_child(_: u64) {
         sec: 0,
         nsec: 200_000_000,
     };
-    let r = call(PPOLL, [&raw mut pfd as u64, 1, &raw const ts as u64, 0, 0]);
+    let r = must(call(
+        PPOLL,
+        [&raw mut pfd as u64, 1, &raw const ts as u64, 0, 0],
+    ));
     DURING_VFORK.store(u32::from(r == 1), Ordering::Release);
     leave(0)
 }
@@ -139,10 +142,11 @@ fn main(_: Start) {
     )) as u64;
     let mut status = 0i32;
     must(call(WAIT4, [child, &raw mut status as u64, 0, 0]));
+
     let ran = RAN_BY.load(Ordering::Acquire);
     let sib = SIBLING_TID.load(Ordering::Acquire);
     if ran != sib {
-        let _ = call(TGKILL, [u64::from(pid), u64::from(sib), SIGUSR1]);
+        must(call(TGKILL, [u64::from(pid), u64::from(sib), SIGUSR1]));
     }
     join(&SECOND);
 
