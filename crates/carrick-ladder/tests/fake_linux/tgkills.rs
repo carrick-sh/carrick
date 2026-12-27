@@ -69,8 +69,8 @@ fn computes(all: &mut Family) {
         times: 1_000,
     })
 }
-/// Its handler runs, though the thread makes no call after the signal has been sent. Signal 0 finds it too: kill(2). In which thread the handler runs isn't
-/// asked here: a process still has one queue for all its signals, so the sender may take it itself on its way out of the call (#5190).
+/// Its handler runs, though the thread makes no call after the signal has been sent. Signal 0 finds it too: kill(2). This doesn't ask in
+/// which thread the handler runs.
 fn takes_it(at: At) -> (Family, Begin) {
     let mut all = Family::new();
     let handler = all.here();
