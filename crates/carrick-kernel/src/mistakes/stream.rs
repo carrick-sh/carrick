@@ -153,6 +153,9 @@ carrick_wire::mistakes! {
         says "dead reader's page came twice"];
     /// A read has copied three good bytes and then none, and says three. On Linux it has read nothing.
     AFaultCountsEachByte => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
+    /// A read counts as many bytes as it asked for, and fewer were there.
+    AReaderTakesWhatItAskedFor => ["carrick-ladder nobody_asks_before_somebody_reads"
+        says "more was read than there is"];
     /// A read that mustn't wait stands behind one that waits for the host.
     WaitsForAnotherReader => ["carrick-ladder a_read_that_mustnt_wait_beside_one_that_waits"
         says "one CPU should be at"];
