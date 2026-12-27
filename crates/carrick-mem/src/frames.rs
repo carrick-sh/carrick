@@ -567,28 +567,36 @@ struct FreeFrames<S: Sys> {
 }
 /// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964):
 ///
-/// 1. **What is on its way.** A frame has an owner, is free, or is on its way on a CPU whose bit in `gives` is set. The bit is there
-///    before the frame leaves its owner ([`on_its_way`], [`gives_soon`]), and goes once that CPU's list is empty. A CPU neither
-///    sleeps, nor changes to another thread, nor goes back to a program before that.
+/// 1. **What is on its way.** A frame has an owner, is free, rests in a CPU's [`Pocket`], or is on its way on a CPU whose bit in
+///    `gives` is set. For a drain list, the bit is there before the frame leaves its owner ([`on_its_way`], [`gives_soon`]), and goes
+///    once that CPU's list is empty. A CPU neither sleeps, nor changes to another thread, nor goes back to a program before that. For
+///    a pocket, the CPU's bit in `FreeFrames::pockets` is set under `free`'s lock during the refill and cleared when the CPU empties
+///    its pocket ([`empty_pocket`](Frames::empty_pocket)); a CPU never sleeps with pages in its pocket
+///    ([`empty_pocket_before_sleep`](Frames::empty_pocket_before_sleep)).
 /// 2. **Who gets what comes back.** Whoever finds no frame gets in line in the same hold of the lock. What comes back goes to the
 ///    line in the hold that brings it, in order. So a giver that wants a frame again finds none, and gets in line at the back.
 /// 3. **What decides.** Only the first in line can hear that there is no memory. As it becomes the first, it notes whose bits are
-///    set, and it is refused once each of those CPUs has emptied its list. If one of them had had a frame that fits, the first in
-///    line would have it. So when it became the first, each such frame had an owner.
+///    set in `gives` (`waits_for`) and in `FreeFrames::pockets` (`waits_pockets`), and it is refused once each of those CPUs has
+///    emptied its list and its pocket. No new pocket refill starts while anybody stands in line or looks for unused pages
+///    (`looking`). When a waiter asks pockets to empty, it sets each marked CPU's bit in `asks_pocket` and wakes it once; each CPU
+///    checks `asks_pocket` in `catch_up` after clearing its pending wake word. If one of those CPUs had had a frame that fits, the
+///    first in line would have it. So when it became the first, each such frame had an owner.
 ///
-///    Some of those may be pages that only came along with another one. Whoever finds no frame has them given back first, if nobody has
-///    used them, and then gets in line ([`gives_back_unused`](Memory::gives_back_unused)). If more have come along since it looked, it
-///    isn't refused and looks again. Only a thread that is killed is refused without that. Whoever has a space's list can't look. So
-///    nobody asks here with one ([`MayAllocate`]): it hears whether there is a frame at once ([`NotAtOnce`]).
+///    Some of those may be pages that only came along with another one. Whoever finds no frame asks other CPUs' pockets to empty
+///    first, then has unused pages given back if nobody has used them ([`gives_back_unused`](Memory::gives_back_unused)), and then
+///    gets in line. If more have come along since it looked, it isn't refused and looks again. Only a thread that is killed is refused
+///    without that. Whoever has a space's list can't look. So nobody asks here with one ([`MayAllocate`]): it hears whether there is
+///    a frame at once ([`NotAtOnce`]).
 ///
 ///    Nobody is refused while somebody else looks (`looking`). A look has a count on the space that it is in. If that program ends
 ///    meanwhile, all that it had goes with the look, on the CPU that lets go of the space. So as a look is over, the first in line waits
 ///    for that CPU too.
-/// 4. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU, times its place in line, and for the ends of
-///    those that are refused before it (5). That goes for the taker's own CPU too: it empties its list as the taker goes to sleep. An
-///    emptying needs nothing that a sleeper can hold, so this is a [`Prompt`] wait. Nor does a look, which waits only for the lists of
-///    spaces. Whoever is through with one stands in line itself. So each thread looks at most once while the others wait for it, unless
-///    it has found something for them.
+/// 4. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU's drain list and pocket, times its place in line,
+///    and for the ends of those that are refused before it (5). That goes for the taker's own CPU too: it empties its drain list as
+///    the taker goes to sleep, and empties its own pocket after its first try fails before joining the line or waiting. An emptying
+///    needs nothing that a sleeper can hold, so this is a [`Prompt`] wait. Nor does a look, which waits only for the lists of spaces.
+///    Whoever is through with one stands in line itself. So each thread looks at most once while the others wait for it, unless it has
+///    found something for them.
 /// 5. **Who is refused, and ends of it.** A page fault without memory always ends its program. So the hold that refuses it notes that
 ///    (`ends`), and nobody else is refused until all has gone that goes with that program: [`Note`]. What comes back goes to the line
 ///    meanwhile. Only a piece of the heap can take a frame's place. If one has come back by now, the program goes on, and the note is
