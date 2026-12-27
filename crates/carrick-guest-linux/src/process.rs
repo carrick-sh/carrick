@@ -13,7 +13,7 @@ use crate::{
     signal::{self, Cut, waits},
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, Maker};
+use carrick_kernel::{Cx, ForkReady, Maker};
 use carrick_linux_abi::{
     Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
     ParentTid, Pid, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus,
@@ -404,6 +404,60 @@ impl AsAChild {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }
 }
+/// The child's thread and its memory, which nobody can find yet.
+fn gets_ready<'a, S: Sys>(
+    cx: &mut Cx<'a, S>,
+    me: &LinuxThread<S>,
+    child: &Unborn<S>,
+    its: OfThread<S>,
+    regs: <S::A as Arch>::Regs,
+    pointer: Option<Arg>,
+    as_a: AsAChild,
+) -> Result<ForkReady<'a, S>, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let roles = me.copy(cx, child.member(), its, &as_a);
+    let goes = memory::goes_to_a_child::<S>;
+    let mut has_a_pointer = Ok(());
+    let change = |copy: &mut _, extra: &mut _| {
+        *copy = regs;
+        if let Some(to) = pointer
+            && !wrong!(AChildHasItsParentsThreadPointer)
+        {
+            has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
+        }
+    };
+    let ready = roles.and_then(|roles| {
+        #[cfg(carrick_planted)]
+        let mut signal_came = false;
+        let maker = as_a.maker;
+        let ready = match as_a.memory {
+            Memory::Shared if !wrong!(AVforkPromisesTwice) => cx.lend(roles, maker, change)?,
+            Memory::Shared | Memory::Copied => cx.fork_with(roles, goes, maker, change, |at| {
+                if !wrong!(ForkCopiesAboutBeforeChange) {
+                    me.about().copy_memory_to(at, &child.member().about);
+                }
+                #[cfg(carrick_planted)]
+                {
+                    signal_came = after_memory_mistakes(at, me, child);
+                }
+            })?,
+        };
+        #[cfg(carrick_planted)]
+        if signal_came {
+            drop(ready);
+            return Err(signal::comes_first(cx, me));
+        }
+        Ok(ready)
+    });
+    if wrong!(ARefusedPointerIsForgotten) {
+        has_a_pointer = Ok(())
+    }
+    let ready = ready?;
+    has_a_pointer?;
+    Ok(ready)
+}
 /// Another process, `as_a` says what kind of child. It goes on with `regs`, and the call answers 0 to it. Its thread pointer is
 /// `pointer`, or its parent's.
 fn new_process<S: Sys>(
@@ -430,44 +484,7 @@ where
         to_itself,
         as_it_ends,
     );
-    let roles = me.copy(cx, child.member(), its, &as_a);
-    let goes = memory::goes_to_a_child::<S>;
-    let mut has_a_pointer = Ok(());
-    let change = |copy: &mut _, extra: &mut _| {
-        *copy = regs;
-        if let Some(to) = pointer
-            && !wrong!(AChildHasItsParentsThreadPointer)
-        {
-            has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
-        }
-    };
-    let ready = roles.and_then(|roles| {
-        #[cfg(carrick_planted)]
-        let mut signal_came = false;
-        let maker = as_a.maker;
-        let ready = match as_a.memory {
-            Memory::Shared if !wrong!(AVforkPromisesTwice) => cx.lend(roles, maker, change)?,
-            Memory::Shared | Memory::Copied => cx.fork_with(roles, goes, maker, change, |at| {
-                if !wrong!(ForkCopiesAboutBeforeChange) {
-                    me.about().copy_memory_to(at, &child.member().about);
-                }
-                #[cfg(carrick_planted)]
-                {
-                    signal_came = after_memory_mistakes(at, me, &child);
-                }
-            })?,
-        };
-        #[cfg(carrick_planted)]
-        if signal_came {
-            drop(ready);
-            return Err(signal::comes_first(cx, me));
-        }
-        Ok(ready)
-    });
-    if wrong!(ARefusedPointerIsForgotten) {
-        has_a_pointer = Ok(())
-    }
-    let ready = ready.and_then(|ready| has_a_pointer.map(|()| ready).map_err(Early::from));
+    let ready = gets_ready(cx, me, &child, its, regs, pointer, as_a);
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
@@ -552,7 +569,8 @@ fn expects<S: Sys>(
         if wrong!(TheParentsHandlersGo) {
             member.signals.loses_its_handlers(&mut cx.at)
         }
-        if !wrong!(HandlersComeAlong) && !wrong!(TheHandlersGoAfterwards) {
+        let too_late = wrong!(HandlersComeAlong) || wrong!(TheHandlersGoAfterwards);
+        if !too_late {
             child.member().signals.loses_its_handlers(&mut cx.at)
         }
     }
