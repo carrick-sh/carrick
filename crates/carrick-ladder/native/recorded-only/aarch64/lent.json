@@ -1,7 +1,7 @@
 {
   "program": "lent",
   "arch": "aarch64",
-  "program_sha256": "1b17fb344eaeb88c2eb05922f1065723a712dcd6ce8eccb1f49fca9b86911805",
+  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e59238cf4f1f9f53c003dd033dee2f6207e593847398032fc3fcf37bc69ea424",
+    "by_sha256": "77be8cf4d9d80b657f2223b9c64976c95fa3c11719c1af8e0ddf4e104e03431d",
     "noticed": [
       57,
       59,

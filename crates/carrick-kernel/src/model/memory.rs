@@ -4,20 +4,21 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, faults, have_pages, join_all, nothing_is_left, on_before_claim, on_claim, on_count,
-        on_pause, reach, runs, start_with, wait_for,
+        beside, enable_pockets, faults, have_pages, idle_until_wake, join_all, nothing_is_left,
+        on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause, reach, register_wake,
+        runs, start_with, take_wake, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
-use carrick_arch::{Access, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note, Ref, Space,
-    Sys, Transfer, UserRange,
+    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note,
+    PocketCpus, Ref, Space, Sys, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
-use loom::sync::atomic::{AtomicU32, Ordering::AcqRel};
-use std::iter;
+use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
+use std::{iter, sync::Arc};
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
@@ -51,6 +52,18 @@ scenarios! {
     a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<ONE>, Some(2), Some(2);
     a_shared_touch_beside_munmap = shared_touch_beside_munmap::<ONE>, Some(2), Some(2);
     a_shared_touch_beside_fork = shared_touch_beside_fork::<ONE>, Some(2), Some(2);
+    a_pocket_holder_that_is_idle = pocket_holder_idle::<ONE>, Some(2), Some(2);
+    a_pocket_holder_empties_before_sleep = pocket_holder_before_sleep::<ONE>, Some(2), Some(2);
+    a_pocket_holder_that_computes = pocket_holder_computes::<ONE>, Some(2), Some(2);
+    a_refill_in_the_middle = pocket_refill_in_middle::<ONE>, Some(2), Some(2);
+    a_pocket_holder_taking_its_last_page = pocket_holder_last_page::<ONE>, Some(2), Some(2);
+    two_in_line_for_a_pocket = pocket_two_in_line::<ONE>, Some(1), Some(1);
+    two_in_line_for_one_page = pocket_two_in_line_one_page::<ONE>, Some(1), Some(1);
+    two_rounds_ask_the_same_pocket = pocket_two_rounds::<ONE>, Some(1), Some(1);
+    unused_pages_stay_until_pockets_are_empty = pocket_before_unused::<ONE>, Some(2), Some(2);
+    a_refill_beside_a_line = pocket_refill_beside_line::<ONE>, Some(2), Some(2);
+    a_long_run_asks_pockets = pocket_long_run::<ONE>, Some(2), Some(2);
+    a_program_ends_with_pockets = pocket_program_ends::<ONE>, Some(2), Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -766,4 +779,679 @@ fn shared_touch_beside_fork<const ONE: bool>() {
     assert_eq!(reads(&child, 0), 1, "child lost page 0");
     drop((space, child));
     nothing_is_left::<ONE>()
+}
+
+// ---- Per-CPU take-only Pocket scenarios on the real Frames allocator (A4, #5146) ----
+
+const POCKET_TOTAL: usize = 128;
+
+/// Starts a 128-frame machine (`all / 16 = 8`) with `free.runs` holding exactly one aligned 8-frame
+/// run and one aligned 4-frame run (12 free total, so `for_a_wish(128) = 4`), then enables pockets
+/// with `limit`.
+fn with_pocket_12<const ONE: bool>(limit: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>) {
+    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let all = iter::from_fn(take::<ONE>).collect();
+    drop((buf8, buf4));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    enable_pockets::<ONE>(Pages(limit));
+    (world, all)
+}
+
+fn pocket_over<const ONE: bool>(all: Vec<Frame<ONE>>) {
+    Loom::<ONE>::memory().frames.empty_pocket(&mut top());
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    join_all::<ONE>();
+    drop(all);
+    nothing_is_left::<ONE>()
+}
+
+/// CPU 1 refills its pocket from the 4-frame aligned run (while `free == 12`, so `for_a_wish(128)`
+/// is `4`), keeping 3 frames in its pocket. CPU 0 then takes the remaining 8 frames in one shot
+/// (`filler`), leaving `free.runs` empty and CPU 1 holding the last 3 free frames.
+fn take_filler_after_refill<const ONE: bool>() -> Buffer<Loom<ONE>> {
+    assert_eq!(
+        Loom::<ONE>::memory().frames.pocket_mask(&mut top()),
+        PocketCpus::of(CpuId(1)),
+        "CPU 1 must hold a non-empty pocket"
+    );
+    Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames")
+}
+
+/// CPU 1 holds the last 3 frames in its pocket and heads to `idle`. CPU 0 asks for a frame, wakes
+/// CPU 1 via `Arch::wake`, and receives a frame (never refused).
+fn pocket_holder_idle<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got = take::<ONE>();
+    assert!(
+        got.is_some(),
+        "no memory, and an idle CPU had pages in its pocket"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// Recommended `Desk::next` rule: CPU 1 empties its pocket before going to sleep and verifies it
+/// with `check_pocket_is_empty`. CPU 0 gets a frame without waking an idle CPU.
+fn pocket_holder_before_sleep<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        let frames = &Loom::<ONE>::memory().frames;
+        frames.empty_pocket_before_sleep(&mut top());
+        frames.check_pocket_is_empty();
+        reach::<ONE>(3);
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    wait_for::<ONE>(3);
+    let got = take::<ONE>();
+    assert!(
+        got.is_some(),
+        "no memory, and a sleeping CPU left pages in its pocket"
+    );
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// CPU 1 holds the last 3 frames in its pocket while computing (`catch_up` checks `asks_pocket`
+/// between steps). CPU 0 asks for a frame and receives one.
+fn pocket_holder_computes<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        let frames = &Loom::<ONE>::memory().frames;
+        // One computing check before entering the idle-safe wake loop.
+        frames.empty_pocket_if_asked(&mut top());
+        loop {
+            let _ = take_wake();
+            frames.empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got = take::<ONE>();
+    assert!(
+        got.is_some(),
+        "no memory, and a computing CPU had pages in its pocket"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// CPU 1 is paused between releasing `HeapL` (with `free.pockets |= bit(1)` already set) and
+/// storing the 3 remaining frames in its pocket. CPU 0 asks for a frame during that window and
+/// still receives one once CPU 1 finishes filling and reaches `catch_up`.
+fn pocket_refill_in_middle<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        fn pause_mid_refill() {
+            reach::<true>(1);
+            loom::thread::yield_now();
+        }
+        fn pause_mid_refill_many() {
+            reach::<false>(1);
+            loom::thread::yield_now();
+        }
+        on_before_pocket_fill(Some(if ONE {
+            pause_mid_refill
+        } else {
+            pause_mid_refill_many
+        }));
+        let first = take::<ONE>().expect("refills pocket of 4");
+        on_before_pocket_fill(None);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    let got = take::<ONE>();
+    assert!(
+        got.is_some(),
+        "no memory, and a CPU was in the middle of a refill"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// CPU 1 spends the last frame from its pocket (leaving `free.pockets` set with 0 frames inside)
+/// right as CPU 0 asks for a frame. CPU 0 must wake up cleanly refused instead of waiting forever.
+fn pocket_holder_last_page<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let f1 = take::<ONE>().expect("refills pocket of 4");
+        let f2 = take::<ONE>().expect("from pocket");
+        let f3 = take::<ONE>().expect("from pocket");
+        // Take the last frame from the pocket before signalling CPU 0 so `free.pockets` is set
+        // with zero frames left inside.
+        let f4 = take::<ONE>().expect("last from pocket");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop((f1, f2, f3, f4));
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got = take::<ONE>();
+    assert!(got.is_none(), "no free frame remained anywhere");
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop(filler);
+    pocket_over(all);
+}
+
+/// CPU 1 holds 2 frames in its pocket while CPU 0 and CPU 2 both ask for a frame concurrently.
+/// Both must receive a frame (neither refused, neither sleeping forever).
+fn pocket_two_in_line<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let f1 = take::<ONE>().expect("refills pocket of 4");
+        let f2 = take::<ONE>().expect("from pocket, 2 left");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop((f1, f2));
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        let got2 = take::<ONE>();
+        assert!(got2.is_some(), "CPU 2 refused while a pocket had 2 frames");
+        drop(got2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    let got0 = take::<ONE>();
+    assert!(got0.is_some(), "CPU 0 refused while a pocket had 2 frames");
+    drop(got0);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    super::machine::join_the_last::<ONE>();
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop(filler);
+    pocket_over(all);
+}
+
+/// CPU 0 waits in `free.line` for a 4-frame aligned run while 2 of the 4 frames (`buf2a`) are
+/// already on `free.runs` and the other 2 (`buf2b`) sit on CPU 2's drain list. CPU 1 calls `take()`
+/// while `free.line.long == 1` and `free.runs` holds `buf2a`. Without the `line.long == 0` guard in
+/// `pocket_there_now`, CPU 1 steals from `buf2a` and CPU 0 is refused (`RefillWhileLineWaits`).
+fn pocket_refill_beside_line<const ONE: bool>() {
+    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    drop(buf4);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let buf2a = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(2)).expect("first 2 frames");
+    let buf2b = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(2)).expect("second 2 frames");
+    enable_pockets::<ONE>(Pages(4));
+
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained2 = Arc::clone(&drained);
+
+    // CPU 1 registers its wake handle first, then calls `take()` if CPU 0 is standing in `free.line`.
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        reach::<ONE>(1);
+        while !drained.load(loom::sync::atomic::Ordering::SeqCst) {
+            idle_until_wake();
+        }
+        if !Loom::<ONE>::memory().frames.has_waiters(&mut top()) {
+            return;
+        }
+        let got1 = take::<ONE>();
+        drop(got1);
+        Loom::<ONE>::memory().frames.empty_pocket(&mut top());
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    wait_for::<ONE>(1);
+
+    // CPU 2 puts `buf2a` on `free.runs`, queues `buf2b` on its drain list (`gives |= bit(2)`),
+    // lets CPU 0 join `free.line` and CPU 1 race in, then drains `buf2b`.
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        drop(buf2a);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        drop(buf2b);
+        reach::<ONE>(2);
+        drained2.store(true, loom::sync::atomic::Ordering::SeqCst);
+        wake_cpu(1);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    wait_for::<ONE>(2);
+    let buf0 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    assert!(buf0.is_ok(), "no memory, and a refill passed the line");
+    drop(buf0);
+    pocket_over(all);
+}
+
+/// CPU 1 fills its pocket with a 4-frame aligned run `a..a+4`, returns `a` to `free.runs`, and
+/// keeps `a+1..a+4` in its pocket. CPU 0 asks for `Buffer::new_exact(Pages(4))` (4 aligned frames):
+/// it empties its own pocket, asks CPU 1's pocket back, coalesces `a..a+4`, and succeeds.
+fn pocket_long_run<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    assert!(
+        got.is_ok(),
+        "long run failed while a pocket held its neighbours"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// A faulting program with a `Note` is NOT ended while free frames sit in CPU 1's pocket. Once
+/// those frames are also taken, a faulting program IS refused and sets its `Note`, and dropping
+/// the frames unblocks the next waiter cleanly.
+fn pocket_program_ends<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+
+    let note_saved: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    faults(note_saved);
+    let first_saved = take::<ONE>();
+    assert!(
+        first_saved.is_some(),
+        "program missed frames in CPU 1's pocket"
+    );
+    assert!(
+        !note_saved.is_here(),
+        "program ended while free frames were in a pocket"
+    );
+    // Drain the remaining 2 frames from CPU 1's emptied pocket onto `saved`.
+    let second_saved = take::<ONE>().expect("second frame from pocket");
+    let third_saved = take::<ONE>().expect("third frame from pocket");
+    assert!(!note_saved.is_here(), "program ended with frames left");
+
+    // Now no free frames remain anywhere: a fault must set `note_end` cleanly.
+    let note_end: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    faults(note_end);
+    assert!(take::<ONE>().is_none(), "no frame remained");
+    assert!(note_end.is_here(), "refused program did not set its note");
+
+    // End the refused program cleanly and verify the next waiter succeeds.
+    note_end.goes();
+    drop((first_saved, second_saved, third_saved));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let next_note: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    faults(next_note);
+    let after = take::<ONE>();
+    assert!(after.is_some(), "next waiter stuck after program ended");
+    drop((after, filler));
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    pocket_over(all);
+}
+
+/// CPU 1 holds exactly 1 frame in its pocket while CPU 0 and CPU 2 both ask for a frame.
+/// Exactly one gets the frame and the other is refused; neither sleeps forever. If `empty_pocket`
+/// leaves `free.pockets` set (`PocketsBitStaysSet`), the second waiter inherits the stale bit and
+/// waits forever.
+fn pocket_two_in_line_one_page<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let f1 = take::<ONE>().expect("refills pocket of 4");
+        let f2 = take::<ONE>().expect("from pocket, 2 left");
+        let f3 = take::<ONE>().expect("from pocket, 1 left");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop((f1, f2, f3));
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got2_had = Arc::new(AtomicBool::new(false));
+    let got2_flag = Arc::clone(&got2_had);
+    beside::<ONE>(move || {
+        runs(world.me(2));
+        let got2 = take::<ONE>();
+        got2_flag.store(got2.is_some(), loom::sync::atomic::Ordering::SeqCst);
+        wait_for::<ONE>(3);
+        drop(got2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    let got0 = take::<ONE>();
+    reach::<ONE>(3);
+    super::machine::join_the_last::<ONE>();
+    assert_eq!(
+        u8::from(got0.is_some()) + u8::from(got2_had.load(loom::sync::atomic::Ordering::SeqCst)),
+        1,
+        "exactly one of two waiters gets the last pocket frame"
+    );
+    drop((got0, filler));
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    pocket_over(all);
+}
+
+/// CPU 1 refills and is asked to empty its pocket across two consecutive rounds. If `empty_pocket`
+/// forgets to clear `asks_pocket` (`AsksPocketStaysSet`), round 2 never wakes CPU 1 and CPU 0
+/// sleeps forever.
+fn pocket_two_rounds<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let round1_done = Arc::new(AtomicBool::new(false));
+    let round1_done1 = Arc::clone(&round1_done);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        // Round 1.
+        let f1 = take::<ONE>().expect("round 1 refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if round1_done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(f1);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        // Wait until CPU 0's round-1 wake has been sent, then consume it so round 2 starts idle.
+        wait_for::<ONE>(3);
+        let _ = take_wake();
+        // Round 2.
+        let f2 = take::<ONE>().expect("round 2 refills pocket of 4");
+        reach::<ONE>(4);
+        wait_for::<ONE>(5);
+        loop {
+            idle_until_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+        }
+        drop(f2);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    // Round 1.
+    wait_for::<ONE>(1);
+    let filler1 = take_filler_after_refill::<ONE>();
+    reach::<ONE>(2);
+    let got1 = take::<ONE>();
+    assert!(got1.is_some(), "round 1 refused while a pocket had frames");
+    drop((got1, filler1));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    round1_done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    reach::<ONE>(3);
+    // Round 2.
+    wait_for::<ONE>(4);
+    let filler2 = take_filler_after_refill::<ONE>();
+    reach::<ONE>(5);
+    let got2 = take::<ONE>();
+    assert!(got2.is_some(), "round 2 refused while a pocket had frames");
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got2, filler2));
+    pocket_over(all);
+}
+
+/// CPU 0 has unused program pages and CPU 1 holds the last free frames in its pocket. CPU 0 must
+/// reclaim CPU 1's pocket before touching unused program pages (`LooksUnusedBeforePockets`).
+fn pocket_before_unused<const ONE: bool>() {
+    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let space = Space::<Loom<ONE>>::new(&mut top()).expect("space");
+    let me0 = world.me(0);
+    space
+        .change(&mut top(), &me0, |all, at| {
+            all.map(
+                at,
+                &me0,
+                VaRange {
+                    start: page(0),
+                    pages: Pages(16),
+                },
+                NewMapping {
+                    rights: Some(WRITE),
+                    mark: Mark::default(),
+                    what: Mapped::Private(None),
+                },
+            )?;
+            Ok::<_, MapError>(())
+        })
+        .expect("mapped");
+    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    // Drain every other frame BEFORE touching pages 0..3 so this drain cannot reclaim page 3.
+    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let spare: Vec<_> = all.drain(..16).collect();
+    drop(spare);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    // Touch pages 0, 1, 2 so page 2 brings unused page 3 along without writing to it.
+    (0..3).for_each(|n| writes(&space, n, 1));
+    // Reclaim the exact remaining count so `take()` never hits empty and never runs `gives_back_unused`.
+    let left = Loom::<ONE>::memory().frames.free(&mut top().lend()).0;
+    for _ in 0..left {
+        all.push(take::<ONE>().expect("exact remaining frame"));
+    }
+    drop((buf8, buf4));
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    enable_pockets::<ONE>(Pages(4));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        loop {
+            let _ = take_wake();
+            Loom::<ONE>::memory()
+                .frames
+                .empty_pocket_if_asked(&mut top());
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    std::thread_local! {
+        static UNUSED_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    UNUSED_TAKEN.set(0);
+    on_count(Some(|what| {
+        if what == Count::FrameBack {
+            UNUSED_TAKEN.set(UNUSED_TAKEN.get() + 1);
+        }
+    }));
+    reach::<ONE>(2);
+    let got = take::<ONE>();
+    on_count(None);
+    assert!(
+        got.is_some(),
+        "CPU 0 refused while CPU 1 had frames in its pocket"
+    );
+    assert_eq!(
+        UNUSED_TAKEN.get(),
+        0,
+        "unused pages were taken back while pockets held free frames"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler, space));
+    pocket_over(all);
 }

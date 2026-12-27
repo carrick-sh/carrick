@@ -12,6 +12,21 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("clone3"))
         },
         Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            otherwise_on_arm64: Some(
+                "a stack may end anywhere, and there a child can't use one whose end isn't a multiple of 16",
+            ),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
+            ..Facts::of(Case {
+                name: "clone3-by-clone",
+                args: &["by-clone"],
+                ..Case::plain("clone3")
+            })
+        },
+        Facts {
             due: Due::With(Slice(4)),
             otherwise_on_arm64: Some(
                 "a stack may end anywhere, and there a child can't use one whose end isn't a multiple of 16",

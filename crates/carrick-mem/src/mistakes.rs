@@ -852,6 +852,8 @@ carrick_wire::mistakes! {
             says "a frame stayed behind",
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children",
+        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit)",
     ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
@@ -1124,4 +1126,45 @@ carrick_wire::mistakes! {
     ACopiedFilePageIsStillTheFiles => [
         "carrick-ladder futexes::a_copied_file_page_answers_efault_when_read_only"
             says "written private file page made read-only answers EFAULT"];
+    /// Asking another CPU to empty its pocket forgets to send `Arch::wake`, so an idle holder sleeps on.
+    NobodyWakesPocketHolder => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever"];
+    /// A CPU goes to sleep without emptying its pocket first.
+    NobodyEmptiesPocketBeforeSleep => [
+        "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
+            says "PAGE: a CPU sleeps with pages in its pocket",
+        "carrick-kernel model::memory::one::a_pocket_holder_empties_before_sleep"
+            says "PAGE: a CPU sleeps with pages in its pocket"];
+    /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
+    RefillWhileLineWaits => [
+        "carrick-kernel model::memory::many::a_refill_beside_a_line"
+            says "no memory, and a refill passed the line",
+        "carrick-kernel model::memory::one::a_refill_beside_a_line"
+            says "no memory, and a refill passed the line"];
+    /// `empty_pocket` leaves this CPU's bit set in `asks_pocket`, so a second round never wakes it.
+    AsksPocketStaysSet => [
+        "carrick-kernel model::memory::many::two_rounds_ask_the_same_pocket"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::two_rounds_ask_the_same_pocket"
+            says "a thread sleeps for ever"];
+    /// `empty_pocket` leaves this CPU's bit set in `FreeFrames::pockets`, so the post-`CheckUnused`
+    /// invariant check fires immediately (and without that check a second waiter would wait forever).
+    PocketsBitStaysSet => [
+        "carrick-kernel model::memory::many::two_in_line_for_one_page"
+            says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::memory::one::two_in_line_for_one_page"
+            says "PAGE: a pocket appeared while looking for unused pages"];
+    /// `Pocket::fill` marks reused frames as untouched, skipping the poison check and zeroing.
+    PocketForgetsUsed => [
+        "carrick-ladder pocket_used_pages_are_zeroed"
+            says "PAGE: a pocket page called untouched is not zero"];
+    /// `take_or` looks for unused pages before waiting for other CPUs' pockets to empty.
+    LooksUnusedBeforePockets => [
+        "carrick-kernel model::memory::many::unused_pages_stay_until_pockets_are_empty"
+            says "unused pages were taken back while pockets held free frames",
+        "carrick-kernel model::memory::one::unused_pages_stay_until_pockets_are_empty"
+            says "unused pages were taken back while pockets held free frames"];
 }

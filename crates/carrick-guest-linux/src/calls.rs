@@ -95,11 +95,10 @@ impl LinuxRegs for FakeRegs {
     fn again(&mut self) {
         self.pc = self.pc.wrapping_sub(Step::LEN)
     }
-    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+    fn moves_to(&mut self, stack: ChildStack) {
         if let Some(top) = stack.top() {
             self.sp = top
         }
-        Ok(())
     }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
