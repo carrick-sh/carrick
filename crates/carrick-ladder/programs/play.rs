@@ -87,13 +87,21 @@ static mut WRITE_BUF: [u8; BUF_LEN] = [0; BUF_LEN];
 struct Out {
     buf: [u8; 512],
     len: usize,
+    saw_enosys: bool,
 }
 impl Out {
     const fn new() -> Out {
         Out {
             buf: [0; 512],
             len: 0,
+            saw_enosys: false,
         }
+    }
+    fn ret(&mut self, v: i64) {
+        if v == -38 {
+            self.saw_enosys = true;
+        }
+        self.i64(v);
     }
     fn bytes(&mut self, b: &[u8]) {
         let room = self.buf.len().saturating_sub(self.len);
@@ -407,7 +415,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                         0
                     }
                 };
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     out.bytes(b" buf=");
                     out.whole_buf(as_bytes(&ends));
@@ -423,7 +431,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
             OP_DUP => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
                 let ret = call(DUP, [fd]);
-                out.i64(ret);
+                out.ret(ret);
                 if ret >= 0 {
                     store_fd(step.slot_out, ret as i32, &mut fds);
                 }
@@ -434,7 +442,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     let old = resolve_fd(step.slot_a, step.arg0, &fds);
                     let new = resolve_fd(step.slot_b, step.arg1, &fds);
                     let ret = call(DUP2, [old, new]);
-                    out.i64(ret);
+                    out.ret(ret);
                     if ret >= 0 {
                         store_fd(step.slot_out, ret as i32, &mut fds);
                     }
@@ -448,7 +456,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 let old = resolve_fd(step.slot_a, step.arg0, &fds);
                 let new = resolve_fd(step.slot_b, step.arg1, &fds);
                 let ret = call(DUP3, [old, new, step.arg2]);
-                out.i64(ret);
+                out.ret(ret);
                 if ret >= 0 {
                     store_fd(step.slot_out, ret as i32, &mut fds);
                 }
@@ -456,17 +464,17 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
             OP_CLOSE => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
                 let ret = call(CLOSE, [fd]);
-                out.i64(ret);
+                out.ret(ret);
             }
             OP_CLOSE_RANGE => {
                 let ret = call(CLOSE_RANGE, [step.arg0, step.arg1, step.arg2]);
-                out.i64(ret);
+                out.ret(ret);
             }
             OP_FCNTL => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
                 let cmd = step.arg1;
                 let ret = call(FCNTL, [fd, cmd, step.arg2]);
-                out.i64(ret);
+                out.ret(ret);
                 if ret >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
                     store_fd(step.slot_out, ret as i32, &mut fds);
                 }
@@ -490,7 +498,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     step.arg2
                 };
                 let ret = call(IOCTL, [fd, req, arg_ptr]);
-                out.i64(ret);
+                out.ret(ret);
                 if req == FIONREAD {
                     if step.flags == PTR_VALID {
                         out.bytes(b" buf=");
@@ -511,7 +519,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 }
                 let ptr = ptr_for(step.flags, io_buf.as_mut_ptr() as u64, half_end, half_len);
                 let ret = call(READ, [fd, ptr, step.arg1]);
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     let check_len = (len + 16).min(BUF_LEN);
                     out.bytes(b" buf=");
@@ -531,7 +539,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 }
                 let ptr = ptr_for(step.flags, write_buf.as_ptr() as u64, half_end, half_len);
                 let ret = call(WRITE, [fd, ptr, step.arg1]);
-                out.i64(ret);
+                out.ret(ret);
             }
             OP_READV => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
@@ -564,7 +572,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     iovs.as_mut_ptr() as u64
                 };
                 let ret = call(READV, [fd, iov_ptr, iovcnt]);
-                out.i64(ret);
+                out.ret(ret);
                 if step.arg3 == 0 {
                     let check_len = (l0 + l1 + 16).min(BUF_LEN);
                     out.bytes(b" buf=");
@@ -606,7 +614,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     iovs.as_ptr() as u64
                 };
                 let ret = call(WRITEV, [fd, iov_ptr, iovcnt]);
-                out.i64(ret);
+                out.ret(ret);
             }
             OP_POLL | OP_PPOLL => {
                 #[cfg(target_arch = "aarch64")]
@@ -651,7 +659,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     let ts = Timespec { sec: 0, nsec: 0 };
                     call(PPOLL, [p_ptr, nfds, (&raw const ts) as u64, 0, 8])
                 };
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     out.bytes(b" buf=");
                     out.whole_buf(as_bytes(&pfds));
@@ -672,7 +680,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 }
                 let st_ptr = ptr_for(step.flags, (&raw mut st) as u64, half_end, half_len);
                 let ret = call(FSTAT, [fd, st_ptr]);
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     if ret == 0 {
                         st.st_dev = 0;
@@ -735,7 +743,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 }
                 let ptr = ptr_for(step.flags, (&raw mut sfs) as u64, half_end, half_len);
                 let ret = call(FSTATFS, [fd, ptr]);
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     if ret == 0 {
                         sfs.f_fsid = [0, 0];
@@ -773,7 +781,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
             OP_LSEEK => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
                 let ret = call(LSEEK, [fd, step.arg1, step.arg2]);
-                out.i64(ret);
+                out.ret(ret);
             }
             OP_GETPEERNAME => {
                 let fd = resolve_fd(step.slot_a, step.arg0, &fds);
@@ -785,7 +793,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                 }
                 let a_ptr = ptr_for(step.flags, addr.as_mut_ptr() as u64, half_end, half_len);
                 let ret = call(GETPEERNAME, [fd, a_ptr, (&raw mut len) as u64]);
-                out.i64(ret);
+                out.ret(ret);
                 if step.flags == PTR_VALID {
                     out.bytes(b" buf=");
                     out.whole_buf(&addr);
@@ -799,13 +807,16 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     mask: 0,
                 };
                 let ret = call(RT_SIGACTION, [SIGPIPE, (&raw const act) as u64, 0, 8]);
-                out.i64(ret);
+                out.ret(ret);
             }
             _ => {
                 out.bytes(b"unknown");
             }
         }
         out.flush();
+        if out.saw_enosys {
+            shared::exit(38);
+        }
     }
 }
 
@@ -877,6 +888,9 @@ fn main(_start: Start) {
             out.bytes(b"end=");
             out.u64(st as u64);
             out.flush();
+            if st == (38 << 8) {
+                shared::exit(38);
+            }
             pos += byte_len;
         }
     } else {
