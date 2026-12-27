@@ -114,6 +114,9 @@ pub const fn of_a_shells_fork(copied: i64) -> Cut {
 }
 /// If the child is cut after its byte, the parent takes that and sleeps once more, for the end of the pipe. All calls are made here too.
 pub const OF_A_START: Cuts = &[switches(2)];
+/// The parent sleeps for as long as its child has the memory, and once it goes on the child has ended. So nobody ever waits for the CPU of
+/// the other one, and nothing cuts either.
+pub const OF_A_VFORK: Cuts = &[];
 /// If the parent is cut before its first byte, its child has to sleep for that, as after any fork. Later each of the two sleeps once at most
 /// in a round, with a cut or without. All calls are made here too.
 pub const OF_A_PIPE: Cuts = &[switches(2)];

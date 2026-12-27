@@ -332,6 +332,37 @@ fn a_cut_in_a_fork() {
         rounds::OF_A_FORK,
     )
 }
+#[test]
+fn a_cut_in_a_vfork() {
+    fn lends(rounds: u32) -> (Moments, Begin) {
+        let mut all = Moments::new();
+        let ids = 2..2 + rounds;
+        let children: Vec<_> = ids
+            .clone()
+            .map(|_| {
+                let here = all.all.here();
+                all.moment();
+                all.all.ends();
+                here
+            })
+            .collect();
+        let begins = all.begins();
+        for (id, child) in ids.zip(children) {
+            all.moment();
+            all.all.lends(VFORK, child, id);
+            all.collects(id)
+        }
+        all.moment();
+        all.all.ends();
+        (all, begins)
+    }
+    the_clock_changes(
+        "clocks::a_cut_in_a_vfork",
+        lends,
+        &[(Count::Call, 3), (Count::Switch, 2)],
+        rounds::OF_A_VFORK,
+    )
+}
 /// The calls of `costs exec`, but for the `execve` itself: nobody waits for that one.
 #[test]
 fn a_cut_in_a_start() {

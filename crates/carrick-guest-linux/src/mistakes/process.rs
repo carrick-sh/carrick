@@ -63,8 +63,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
         "carrick-ladder a_parent_without_memory_for_the_number_is_killed" says "a child waits for ever"];
     /// A parent goes on beside its child in one memory, and on one stack.
-    TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
-        says "a wait takes them in the order in which they came"];
+    TheLenderGoesOn => [
+        "carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
+            says "a wait takes them in the order in which they came",
+        "carrick-ladder clocks::a_cut_in_a_vfork" says "Switch: +"];
     /// `CLONE_VFORK` alone makes a child in its parent's memory.
     AVforkAloneShares => [
         "carrick-ladder vfork::a_parent_waits_for_a_copy" says "how the first one ended",
