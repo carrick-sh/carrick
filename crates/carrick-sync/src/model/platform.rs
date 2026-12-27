@@ -171,6 +171,12 @@ impl AtomU64 for Atom {
     fn clear_bits(&self, bits: u64, o: Ordering) {
         self.0.fetch_and(!bits, o);
     }
+    fn add(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_add(v, o)
+    }
+    fn sub(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_sub(v, o)
+    }
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
