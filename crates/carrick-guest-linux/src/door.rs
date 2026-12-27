@@ -76,6 +76,7 @@ where
     }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
+        Call::Clone3 => passed.to(|args| process::clone3(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
         Call::Vfork => answer(process::vfork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),

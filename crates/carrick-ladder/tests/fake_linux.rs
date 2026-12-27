@@ -28,6 +28,8 @@ use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
     bytes_of,
 };
+#[path = "fake_linux/clone3.rs"]
+mod clone3;
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
 #[path = "fake_linux/futexes.rs"]

@@ -72,6 +72,15 @@ carrick_wire::mistakes! {
     /// No program can have that thread pointer, and there is a child all the same. On arm64 any number will do.
     ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"] only_on "x86_64";
+    /// A child is to have no handlers, and has its parent's.
+    HandlersComeAlong => [
+        "carrick-ladder cases_that_run_already" says "clone3-signals: not as on Linux",
+        "carrick-ladder clone3::a_child_never_has_its_parents_handlers" says "the signal has ended the child"];
+    /// A child's handlers go only once somebody can find it. A signal that comes before that is one for its parent's handler.
+    TheHandlersGoAfterwards => ["carrick-ladder clone3::a_child_never_has_its_parents_handlers"
+        says "the signal has ended the child"];
+    /// A child is to have no handlers, and its parent loses its own.
+    TheParentsHandlersGo => ["carrick-ladder cases_that_run_already" says "clone3-signals: not as on Linux"];
     /// A program with much memory can't make a child even in its own.
     AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];
