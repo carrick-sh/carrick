@@ -214,7 +214,28 @@ carrick_wire::mistakes! {
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];
+    /// A process is killed, and the last but one of its threads is never freed. A thread that leaves by itself is, and so is one whose
+    /// process calls `exit_group`. So only the way with a kill shows this.
+    AKilledThreadStays => [
+        "carrick-ladder threads_leave_nothing::two_thousand_are_killed"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (kill)",
+        "carrick-ladder another_container_ends_and_leaves_nothing"
+            says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: true)"];
     /// A thread leaves a process that others still have, and the process keeps it as a piece of the heap for ever.
-    ALeavingThreadStays => ["carrick-ladder nothing_is_left_after_two_thousand_threads"
-        says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)"];
+    ALeavingThreadStays => [
+        "carrick-ladder threads_leave_nothing::two_thousand_return"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)",
+        "carrick-ladder threads_leave_nothing::two_thousand_exit_group"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit_group)",
+        "carrick-ladder threads_leave_nothing::two_thousand_execve"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve)",
+        "carrick-ladder threads_leave_nothing::two_thousand_execve_other"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (execve_other)",
+        "carrick-ladder threads_leave_nothing::two_thousand_clone3"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (clone3)",
+        "carrick-ladder threads_leave_nothing::two_thousand_robust"
+            says "what a process has after 1000 threads, and after 2000, on 1 CPUs (robust)",
+        "carrick-ladder another_container_ends_and_leaves_nothing"
+            says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
+        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
 }

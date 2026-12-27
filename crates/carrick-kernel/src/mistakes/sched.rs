@@ -29,7 +29,7 @@ carrick_wire::mistakes! {
             says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
             says "STACK: the threads don't have the stacks that are out",
-        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+        "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "STACK: the threads don't have the stacks that are out"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"

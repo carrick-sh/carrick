@@ -23,7 +23,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Case::plain("touches_beside")
         }),
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "touches_beside-threads",
                 args: &["2 16 4 threads in-order"],
@@ -31,7 +31,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "touches_beside-threads-apart",
                 args: &["2 16 4 threads apart"],
@@ -39,7 +39,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "touches_beside-threads-between",
                 args: &["2 16 4 threads between"],

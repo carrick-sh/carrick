@@ -115,15 +115,43 @@ pub const RUN: [Part; 8] = [
         )],
         libraries: &[],
     },
-    // With the rest of `children` these two took it to its limit.
+    // With the rest of `children`, its long ones took it to its limit.
     Part {
-        files: &[],
+        files: &[ladder("beside")],
         long: &[
+            (ladder("children"), "thousand"),
             (
                 ladder("children"),
-                "nothing_is_left_after_two_thousand_threads",
+                "threads_leave_nothing::two_thousand_return",
             ),
-            (ladder("children"), "thousand"),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_clone3",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit_group",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_are_killed",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve_other",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_robust",
+            ),
         ],
         libraries: &[],
     },
