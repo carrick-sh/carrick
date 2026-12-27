@@ -66,13 +66,14 @@ pub struct Kin<S: Sys> {
 }
 struct Nothing;
 impl State for Nothing {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "what never comes";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         false
     }
-    fn take(&mut self, (): &()) {}
+    fn take(&mut self, _: &(), (): &()) {}
 }
 impl Law for Nothing {
     /// Nobody waits for it.
