@@ -234,7 +234,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setgid`:** The same for the group.
 
-- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. Setting another thread's affinity waits for 4.8.
+- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. The CPUs of another thread or process can't be chosen yet: ENOSYS, or ESRCH if nobody has that number.
 
 - **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
 
@@ -784,8 +784,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **How much all pipes hold together.**
   Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others.
 
-- **No time slices.**
-  A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4.
+- **A long call that changes memory makes others wait for that memory.**
+  A program gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits until that call is done, and is the next one after it. Linux gives each of them a turn.
 
 - **Code from a pipe.**
   An `mmap` that wants to run what a pipe has says ENODEV, because a pipe has no pages. So does Linux 6.12. Linux 7.0 says EPERM. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
@@ -938,6 +938,14 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
   can't have an owner.
+
+- **Go programs.** They don't run yet. Go's runtime ends itself if it can't have `epoll`, and there is none.
+
+- **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
+  sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a
+  handler, and ends the waits in the table under "What a handler does to a call that waits", and a sleep at a futex.
+  But the handler doesn't hear who has sent it: `siginfo_t` says `SI_USER` and process 1, and on Linux it says
+  `SI_TKILL` and the program's own number. A library that checks this may take the signal for a stranger's.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
