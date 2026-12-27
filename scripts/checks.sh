@@ -7,7 +7,8 @@
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
 # So a new crate and a new file of tests are always in one of them, and a new part needs no change of the workflow. The job `sync` has
 # the crate that is left out here. If `limits` says that a part comes close to its limit, move something from it, or add one.
-# It goes on after a failure: a test may be red only because a record is missing, and a later one prints that record.
+# It goes on after a failure, and is red at its end: a test may be red only because a record is missing, and a later one prints that
+# record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
 parts="memory native programs ladder kernel guests others"
@@ -18,8 +19,17 @@ kernel="carrick-kernel"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}
 
+red=0
 tests() {
-    cargo test --locked --no-fail-fast "$@"
+    cargo test --locked --no-fail-fast "$@" || red=1
+}
+# The ladder's files of tests, as cargo finds them: `NAME.rs` and `NAME/main.rs`.
+files() {
+    for file in crates/carrick-ladder/tests/*.rs crates/carrick-ladder/tests/*/main.rs; do
+        [ -e "$file" ] || continue
+        file=${file%/main.rs}
+        basename "$file" .rs
+    done
 }
 # In which part a file of the ladder's tests is.
 part_of() {
@@ -34,10 +44,13 @@ parts)
     printf '"%s"\n' $parts | paste -sd, - | sed 's/.*/[&]/'
     ;;
 memory | native | programs | ladder)
+    all=$(files)
+    for name in $memory $native $programs; do
+        echo "$all" | grep -qx "$name" || { echo "checks.sh has \"$name\", and the ladder has no such file of tests" >&2; exit 1; }
+    done
     set -- -p carrick-ladder
     if [ "$part" = ladder ]; then set -- "$@" --lib --bins --examples --benches; fi
-    for file in crates/carrick-ladder/tests/*.rs; do
-        name=$(basename "$file" .rs)
+    for name in $all; do
         if [ "$(part_of "$name")" = "$part" ]; then set -- "$@" --test "$name"; fi
     done
     tests "$@"
@@ -53,10 +66,12 @@ others)
     for crate in carrick-sync carrick-ladder $kernel $guests; do set -- "$@" --exclude "$crate"; done
     tests --workspace "$@" --all-targets
     # Only with this variable does a stable compiler check that a `compile_fail` test fails with the error it names.
-    RUSTC_BOOTSTRAP=1 cargo test --locked --workspace --exclude carrick-sync --doc
+    export RUSTC_BOOTSTRAP=1
+    tests --workspace --exclude carrick-sync --doc
     ;;
 *)
     echo "checks.sh knows parts, $(echo "$parts" | sed 's/ /, /g'), and not \"$part\"" >&2
     exit 1
     ;;
 esac
+exit $red
