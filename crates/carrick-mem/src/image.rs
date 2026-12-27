@@ -9,7 +9,7 @@ use carrick_wire::{
 use core::{ops::Range, slice};
 
 /// A page of a file or of an object, counted from 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageNr(pub u64);
 impl PageNr {
     /// So many pages further on. No object is as long as the highest number, so that's behind the end of each.

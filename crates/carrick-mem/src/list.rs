@@ -1,4 +1,8 @@
 //! The pages of 2 MiB, which a parent and its children may have together.
+#![expect(
+    clippy::disallowed_types,
+    reason = "a slot's partner is another thread touching the same space under LayoutLock::read"
+)]
 use crate::{
     Counted, PageRef, Sys,
     frames::{ListCount, Marked, bury_list},
@@ -6,7 +10,16 @@ use crate::{
 };
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{check, laid_out, must, wrong};
-use core::{hint, marker::PhantomData, mem::ManuallyDrop, ops::Range};
+use core::{
+    hint,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    ops::Range,
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire},
+    },
+};
 
 /// How many places a list has.
 pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
@@ -42,7 +55,8 @@ impl<S: Sys> List<S> {
         }
     }
     pub(crate) fn slots(&self) -> &[PageSlot<S>; SLOTS] {
-        // SAFETY: the frame has been a list since `new`. Whoever writes there has it alone, and holds it by `&mut`.
+        // SAFETY: the frame has been a list since `new`. Each slot is an `AtomicU64`; under `LayoutLock::read`
+        // an empty slot in an unshared list may be claimed via `PageSlot::claim`, and all other writes hold `LayoutLock::write`.
         unsafe { S::A::window(self.count.frame()).cast().as_ref() }
     }
     /// Is no page in it?
@@ -185,17 +199,44 @@ const IMAGE: u64 = 1;
 const EVERYBODYS: u64 = 2;
 /// RAM too. It came with another page, and maybe nobody has used it. If there is no memory, somebody looks: [`unused`](crate::unused).
 const UNUSED: u64 = 3;
+/// Which kind of page a [`SlotWord`] names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    Ram,
+    Image,
+    Everybodys,
+    Unused,
+}
+/// A packed [`PageSlot`] word: 0 when empty, or `frame << 2 | kind`.
+#[derive(Clone, Copy)]
+struct SlotWord(u64);
+impl SlotWord {
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    fn kind(self) -> SlotKind {
+        match self.0 & 3 {
+            IMAGE => SlotKind::Image,
+            EVERYBODYS => SlotKind::Everybodys,
+            UNUSED => SlotKind::Unused,
+            _ => SlotKind::Ram,
+        }
+    }
+    fn frame(self) -> Option<Frame> {
+        (!self.is_empty()).then_some(Frame(self.0 >> 2))
+    }
+}
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
     /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
-    word: u64,
+    word: AtomicU64,
     from: PhantomData<fn() -> S>,
 }
 impl<S: Sys> PageSlot<S> {
     pub(crate) const fn empty() -> PageSlot<S> {
         PageSlot {
-            word: 0,
+            word: AtomicU64::new(0),
             from: PhantomData,
         }
     }
@@ -210,46 +251,66 @@ impl<S: Sys> PageSlot<S> {
         let word = frame.0 << 2 | kind;
         check(word != 0, "frame 0 isn't free memory");
         PageSlot {
-            word,
+            word: AtomicU64::new(word),
             from: PhantomData,
         }
+    }
+    /// Claims an empty slot for `page` under `LayoutLock::read`, in one atomic step.
+    /// Returns `Ok(frame)` if this thread won, or `Err(page)` if another thread claimed it first.
+    pub(crate) fn claim(&self, page: Counted<S>) -> Result<Frame, Counted<S>> {
+        let frame = page.frame();
+        let word = frame.0 << 2 | RAM;
+        check(word != 0, "frame 0 isn't free memory");
+        match self.word.compare_exchange(0, word, AcqRel, Acquire) {
+            Ok(_) => {
+                let _ = page.into_frame();
+                Ok(frame)
+            }
+            Err(_) => Err(page),
+        }
+    }
+    fn word(&self) -> SlotWord {
+        SlotWord(self.word.load(Acquire))
     }
     /// It's zeros, and it came with another page that somebody needed.
     pub(crate) fn unused(page: Counted<S>) -> PageSlot<S> {
         let mut slot = PageSlot::new(PageRef::Ram(page));
         if !wrong!(NobodyMarksWhatCameAlong) {
-            slot.word |= UNUSED
+            *slot.word.get_mut() |= UNUSED
         }
         slot
     }
     /// Has nobody looked yet whether it's used?
     pub(crate) fn may_be_unused(&self) -> bool {
-        self.word & 3 == UNUSED
+        self.word().kind() == SlotKind::Unused
     }
     /// It is used, and nobody has to look again.
     pub(crate) fn is_used(&mut self) {
         check(self.may_be_unused(), "nobody knows it yet");
-        self.word &= !UNUSED
+        *self.word.get_mut() &= !UNUSED
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
-        (self.word != 0).then_some(Frame(self.word >> 2))
+        self.word().frame()
     }
     /// Its frame of RAM, which is counted.
     pub(crate) fn counted(&self) -> Option<Frame> {
-        self.frame()
-            .filter(|_| self.word & 3 != IMAGE || wrong!(AnImagePageIsCounted))
+        let word = self.word();
+        word.frame()
+            .filter(|_| word.kind() != SlotKind::Image || wrong!(AnImagePageIsCounted))
     }
     /// It's shared memory: whoever has it may write there, and nobody ever copies it. So it doesn't matter who else has it, and
     /// a fork takes no right to it away.
     pub(crate) fn is_everybodys(&self) -> bool {
-        self.word & 3 == EVERYBODYS
+        self.word().kind() == SlotKind::Everybodys
     }
     /// Does more than one list name it? An image's page counts as such, because nobody may ever write to it. Only
     /// [`Others`] asks, after the list, and not for a page that is everybody's.
     fn is_shared(&self) -> bool {
         let shared = |frame| S::memory().frames.is_shared(frame);
         let is_images = self.counted().is_none() && !wrong!(AnImagePageIsWritable);
-        self.word != 0 && (is_images || self.counted().is_some_and(shared)) && !wrong!(NobodyCounts)
+        !self.word().is_empty()
+            && (is_images || self.counted().is_some_and(shared))
+            && !wrong!(NobodyCounts)
     }
     /// A page that is everybody's, for one more. `None` if there is none yet.
     pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
@@ -262,7 +323,7 @@ impl<S: Sys> PageSlot<S> {
     }
     /// This place of an object has the page from now on, and so has whoever gets the answer.
     pub(crate) fn begins_with(&mut self, page: Counted<S>) -> PageRef<S> {
-        let is_new = self.word == 0 || wrong!(TheSecondBringsItsOwn);
+        let is_new = self.word().is_empty() || wrong!(TheSecondBringsItsOwn);
         check(is_new, "PAGE: an object has two pages for one place");
         if wrong!(AnObjectKeepsItsPages) {
             S::memory().frames.share(page.frame())
@@ -273,13 +334,14 @@ impl<S: Sys> PageSlot<S> {
     /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
     /// forgotten that it could (PAGE): it did when this list was shared.
     fn share(&self) -> PageSlot<S> {
+        let word = self.word();
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
         {
             S::memory().frames.share(frame)
         }
         PageSlot {
-            word: self.word,
+            word: AtomicU64::new(word.0),
             from: PhantomData,
         }
     }

@@ -111,6 +111,19 @@ mod stand_in {
             std::process::abort();
         }
     }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn panics_and_exits_if_planted() {
+        if env::var_os("CARRICK_PLANTED").is_some() {
+            // As a fake CPU under Miri does: panics with the law and exits before libtest prints a verdict.
+            writeln!(
+                io::stderr(),
+                "thread 'cpu 1' panicked at fake.rs:1:1:\n{SAYS}"
+            )
+            .expect("our own stderr");
+            std::process::exit(101);
+        }
+    }
 }
 
 const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
@@ -273,6 +286,20 @@ fn what_miri_stops_has_been_noticed() {
         says: SAYS,
     }]);
     assert_eq!((report.noticed, report.errors), (vec!["a::B"], vec![]));
+    // A fake CPU under Miri panics and calls `process::exit(101)`; noticed only if it says the right words.
+    let report = tries(&[Witness {
+        test: "carrick-ladder stand_in::panics_and_exits_if_planted",
+        says: SAYS,
+    }]);
+    assert_eq!((report.noticed, report.errors), (vec!["a::B"], vec![]));
+    let report = tries(&[Witness {
+        test: "carrick-ladder stand_in::panics_and_exits_if_planted",
+        says: "something else",
+    }]);
+    assert_eq!(
+        only_error(&report),
+        "a::B: with it planted, `carrick-ladder stand_in::panics_and_exits_if_planted` fails, but doesn't say \"something else\""
+    );
     // Whatever else ends it is no verdict there either.
     let report = tries(&[Witness {
         test: "carrick-ladder stand_in::dies_if_planted",
