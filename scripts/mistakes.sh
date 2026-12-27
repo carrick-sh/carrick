@@ -13,10 +13,10 @@
 # `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
 # `--since COMMIT` behind any of these but `miri` leaves out what your change can't reach, committed or not: `src/reach.rs` in
 # carrick-ladder has the rule. So `mistakes.sh --since origin/main` is for you, and `mistakes.sh list --since origin/main` says
-# what that would try, and why. A pull request does the same. A batch and the night try them all.
+# what that would try, and why. A full run of a pull request does the same. A batch and the night try them all.
 # A program that is new then, or whose facts have changed, also stumbles at all of its places: `src/named.rs` in carrick-ladder.
-# `--near` behind that leaves out the mistakes that the change can reach but isn't about. GitHub tries those.
-# `--all` behind that tries them all, and says of each one that nobody notices whether a pull request would have left it out.
+# `--near` behind that leaves out the mistakes that the change can reach but isn't about. A quick run on GitHub does that too.
+# `--all` behind that tries them all, and says of each one that nobody notices whether a pull request may have left it out.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"

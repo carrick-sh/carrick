@@ -401,6 +401,8 @@ pub struct Stumbling {
     there: AtomicU64,
     /// How deep any thread has ever gone on its stack, as it was when `quiet` was written.
     deepest: AtomicU64,
+    /// 1 if no time slice ends: [`Stumbling::no_slice_ends`].
+    endless: AtomicU64,
     noted: [AtomicU64; Noted::ALL],
     /// The first of these.
     log: [AtomicU64; LOG],
@@ -437,7 +439,7 @@ struct Row {
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 12);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 128 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 12,
+    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 12,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -466,6 +468,11 @@ impl Stumbling {
             row.kind.store(0, Relaxed);
             row.all.store(0, Relaxed)
         }
+    }
+    /// From now on a thread keeps its CPU until it waits, ends or gives up its turn. So with one CPU a program always runs the same way,
+    /// however long it takes. Whoever waits for another in its own code, without a call, waits for ever then.
+    pub fn no_slice_ends(&self) {
+        self.endless.store(1, Relaxed)
     }
     /// Bare: how many places a program had.
     pub fn places(&self) -> u64 {
@@ -518,6 +525,10 @@ impl Stumbling {
 }
 /// For the kernel.
 impl Stumbling {
+    /// Whether a thread that others wait for gives way to them at some time: [`Stumbling::no_slice_ends`].
+    pub fn slices_end(&self) -> bool {
+        self.endless.load(Relaxed) == 0 || crate::wrong!(ATestCantStopSlices)
+    }
     /// Somebody has come to a place. Notes that, and says whether it happens here.
     #[cfg(carrick_planted)]
     fn stumbles(&self, place: Place, kind: Kind) -> bool {
