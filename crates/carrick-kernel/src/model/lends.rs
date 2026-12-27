@@ -20,6 +20,8 @@
 //! waits for a lock or is through, and so it's over in seconds. With 1, `a_borrowers_first_thread_leaves_beside_a_kill` with many locks
 //! has 68,071 orders and takes about two minutes, and `a_borrowers_second_one_becomes_another_beside_a_kill` with one lock has 110,682
 //! and takes more than three. Both held when that was tried by hand. The latter with many locks wasn't through after ten minutes.
+//! `a_borrowers_second_one_becomes_another_beside_a_loan` has no kill, but one process more. With 1 it wasn't through after ten minutes
+//! either, with one lock or with many, and nothing had gone wrong by then.
 //!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
 //!

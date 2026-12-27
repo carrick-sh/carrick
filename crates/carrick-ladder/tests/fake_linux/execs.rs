@@ -13,7 +13,7 @@ const PROCESS: u32 = 2;
 const ANOTHER: u32 = 3;
 /// Who makes the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum By {
+pub(super) enum By {
     TheFirst,
     Another,
 }
