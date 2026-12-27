@@ -29,6 +29,28 @@ const ENOUGH: u64 = 1_000_000;
 /// If it's further away than this, somebody has set it, or the host has slept.
 const FAR: u64 = 100_000_000;
 
+/// The monotonic number of a [`Setting`] written by the host into [`WallClock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WallVersion(pub u32);
+impl WallVersion {
+    /// True if `self` is strictly older than `other`.
+    pub const fn is_older_than(self, other: WallVersion) -> bool {
+        let diff = other.0.wrapping_sub(self.0);
+        diff != 0 && diff < (u32::MAX / 2)
+    }
+}
+
+/// When a [`Setting`] reaches a wall-clock target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallDeadline {
+    /// The wall clock is already at or past the target.
+    Reached,
+    /// The earliest counter tick at which the wall clock reaches the target.
+    At(Ticks),
+    /// The counter cannot reach the target before `u64::MAX`.
+    Never,
+}
+
 impl Setting {
     /// The clock said this when the counter was 0, and has gone with it ever since.
     pub const fn always(zero: WallTime) -> Setting {
@@ -37,6 +59,54 @@ impl Setting {
             before: zero,
             after: zero,
         }
+    }
+    /// True if this setting moves the wall clock ahead relative to `previous` (either a jump ahead
+    /// or a faster-running correction), so wall-clock sleepers may now need to wake earlier.
+    pub const fn advances_over(self, previous: Setting) -> bool {
+        self.after.0 > previous.after.0
+    }
+    /// When the wall clock reaches `target` under this setting, given a single counter reading `now`.
+    pub fn when(&self, target: WallTime, now: Ticks, hz: NonZeroU64) -> WallDeadline {
+        if self.shows(now, hz) >= target {
+            return WallDeadline::Reached;
+        }
+        let at_base = |base: WallTime| -> WallDeadline {
+            let Some(mut tick) = Ticks::after(target.since(base), hz) else {
+                return WallDeadline::Never;
+            };
+            if tick <= now {
+                tick = Ticks(now.0.saturating_add(1));
+            }
+            if self.shows(tick, hz) < target {
+                match tick.0.checked_add(1) {
+                    Some(next) => tick = Ticks(next),
+                    None => return WallDeadline::Never,
+                }
+            }
+            WallDeadline::At(tick)
+        };
+        if self.before == self.after || wrong!(ACorrectedClockJumps) {
+            return at_base(self.after);
+        }
+        let ramp_end = Ticks(self.from.0.saturating_add(hz.get()));
+        if target <= self.shows(self.from, hz) {
+            return at_base(self.before);
+        }
+        if target >= self.shows(ramp_end, hz) {
+            return at_base(self.after);
+        }
+        // Strictly inside `[self.from, ramp_end]`, where `shows` is monotonically non-decreasing.
+        let mut lo = self.from.0.max(now.0);
+        let mut hi = ramp_end.0;
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if self.shows(Ticks(mid), hz) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        WallDeadline::At(Ticks(lo))
     }
     /// What the clock says at that tick, if the counter makes `hz` of them in a second.
     pub fn shows(&self, now: Ticks, hz: NonZeroU64) -> WallTime {
@@ -149,8 +219,12 @@ impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
         self.times
             .store(times, order!(Release, ASettingIsSaidRelaxed));
     }
-    /// How it's set now.
-    pub fn get(&self) -> Setting {
+    /// The number of the latest [`Setting`] written by the host.
+    pub fn version(&self) -> WallVersion {
+        WallVersion(self.times.load(order!(Acquire, ASettingIsHeardRelaxed)))
+    }
+    /// How it's set now, together with its setting number.
+    pub fn get_versioned(&self) -> (Setting, WallVersion) {
         let mut times = self.times.load(order!(Acquire, ASettingIsHeardRelaxed));
         loop {
             let place = self.place(times);
@@ -163,10 +237,14 @@ impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
             // If the host has begun to write here again, it had said so for the other place before.
             let again = self.times.load(Acquire);
             if again == times || wrong!(TheWallIsReadInHalves) {
-                return setting;
+                return (setting, WallVersion(times));
             }
             times = again
         }
+    }
+    /// How it's set now.
+    pub fn get(&self) -> Setting {
+        self.get_versioned().0
     }
     fn place(&self, times: u32) -> &Words<W> {
         let [even, odd] = &self.settings;

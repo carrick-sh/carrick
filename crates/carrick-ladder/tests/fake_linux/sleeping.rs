@@ -418,3 +418,135 @@ fn a_wall_sleep_looks_at_the_clock_again() {
         stop(machine.one.host)
     })
 }
+fn notify_wall_clock(host: &mut Host) {
+    let command = carrick_wire::Command {
+        verb: carrick_wire::Verb::WallClock as u32,
+        job: carrick_wire::JobId(0),
+        personality: carrick_wire::PersonalityName::of(b""),
+        stdio: [carrick_wire::Offer::NONE; 3],
+        payload: 0,
+        image: 0,
+        image_len: 0,
+    };
+    assert!(host.command(&command, &[]), "kernel took WallClock command");
+}
+/// If the wall clock jumps ahead while a program sleeps on `CLOCK_REALTIME`, `Verb::WallClock`
+/// wakes it at once (0 more ticks), while a monotonic sleeper beside it stays asleep.
+#[test]
+fn a_wall_sleep_wakes_at_once_on_a_jump_ahead() {
+    alone(
+        "sleeping::a_wall_sleep_wakes_at_once_on_a_jump_ahead",
+        || {
+            let mut machine = InTime::new(1);
+            let second = machine.next_second();
+            // Job 1: sleeps 3s on CLOCK_REALTIME.
+            let mut wall_prog = Family::new();
+            let wall_begins = wall_prog.here();
+            wall_prog.puts(&[SECONDS_AT_ZERO + second + 3, NANOS_AT_ZERO]);
+            wall_prog.does(clock_nanosleep(REAL, UNTIL, TAKES, NOBODY_ASKS));
+            wall_prog.ends();
+            // Job 2: sleeps 3s on CLOCK_MONOTONIC.
+            let mut mono_prog = Family::new();
+            let mono_begins = mono_prog.here();
+            mono_prog.puts(&[second + 3, 0]);
+            mono_prog.does(clock_nanosleep(MONO, UNTIL, TAKES, NOBODY_ASKS));
+            mono_prog.ends();
+
+            machine.one.ran += 1;
+            let wall_job = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                wall_job,
+                [0; 3],
+                &program(&wall_prog.0, wall_begins.0),
+            );
+            machine.one.ran += 1;
+            let mono_job = machine.one.ran;
+            launch_linux(
+                &mut machine.one.host,
+                mono_job,
+                [0; 3],
+                &program(&mono_prog.0, mono_begins.0),
+            );
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(!machine.has_ended_well(wall_job));
+            assert!(!machine.has_ended_well(mono_job));
+
+            // Jump the wall clock 1 hour ahead and notify the kernel.
+            let ahead =
+                carrick_wire::Setting::always(WallTime(FakeCpu::WALL.0 + 3_600_000_000_000));
+            machine.one.host.set_wall(ahead);
+            notify_wall_clock(&mut machine.one.host);
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+            assert!(
+                machine.has_ended_well(wall_job),
+                "wall sleeper did not wake at once on a jump ahead"
+            );
+            assert!(
+                !machine.has_ended_well(mono_job),
+                "monotonic sleeper was woken by a wall-clock jump"
+            );
+
+            // Advance 3s so the monotonic sleeper finishes cleanly.
+            machine.passes(3 * HZ);
+            somebody_comes(&mut machine.one);
+            assert!(machine.has_ended_well(mono_job));
+            stop(machine.one.host)
+        },
+    )
+}
+fn wall_sleep_gradual(name: &str, off_ms: i64) {
+    alone(name, || {
+        let mut machine = InTime::new(1);
+        let second = machine.next_second();
+        let mut all = Family::new();
+        let begins = all.here();
+        all.puts(&[SECONDS_AT_ZERO + second + 3, NANOS_AT_ZERO]);
+        all.does(clock_nanosleep(REAL, UNTIL, TAKES, NOBODY_ASKS));
+        all.ends();
+        machine.one.ran += 1;
+        let job = machine.one.ran;
+        launch_linux(
+            &mut machine.one.host,
+            job,
+            [0; 3],
+            &program(&all.0, begins.0),
+        );
+        machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+        assert!(!machine.has_ended_well(job));
+
+        let hz = core::num::NonZeroU64::new(HZ).unwrap();
+        let now = Ticks(second * HZ + 1);
+        let right = WallTime(FakeCpu::WALL.0 + off_ms * 1_000_000);
+        let setting = carrick_wire::Setting::always(FakeCpu::WALL)
+            .corrected(now, hz, right)
+            .expect("100 ms correction");
+        machine.one.host.set_wall(setting);
+        if off_ms > 0 {
+            notify_wall_clock(&mut machine.one.host);
+            machine.one.slow.serve(&mut machine.one.host, |_, _| ());
+        }
+        // Expected ticks from `now` (second * HZ + 1): (3000 - off_ms) ms, minus the 1 tick already past `second * HZ`.
+        let expected = ((3_000 - off_ms) as u64) * (HZ / 1_000) - 1;
+        machine.passes(expected - 1);
+        somebody_comes(&mut machine.one);
+        assert!(!machine.has_ended_well(job), "woke a tick early");
+        machine.passes(1);
+        somebody_comes(&mut machine.one);
+        assert!(
+            machine.has_ended_well(job),
+            "did not wake on the exact adjusted tick"
+        );
+        stop(machine.one.host)
+    })
+}
+/// A wall-clock sleeper follows a gradual faster (+100 ms) correction and wakes 100 ms earlier.
+#[test]
+fn a_wall_sleep_follows_a_faster_clock() {
+    wall_sleep_gradual("sleeping::a_wall_sleep_follows_a_faster_clock", 100)
+}
+/// A wall-clock sleeper follows a gradual slower (-100 ms) correction and wakes 100 ms later.
+#[test]
+fn a_wall_sleep_follows_a_slower_clock() {
+    wall_sleep_gradual("sleeping::a_wall_sleep_follows_a_slower_clock", -100)
+}

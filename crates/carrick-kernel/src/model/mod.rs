@@ -97,6 +97,7 @@ mod platform;
 mod signal;
 mod sleeps;
 mod threads;
+mod wall;
 use linux_family::Remains;
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

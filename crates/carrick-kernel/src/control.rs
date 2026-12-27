@@ -58,6 +58,9 @@ pub(crate) fn control<S: Sys>(
                 Job::kill(at, kernel, command.job)
             }
         }
+        if verb == Verb::WallClock {
+            kernel.wall_changed(at)
+        }
         // We have a copy of all that this one says, so the next one may come.
         let late = verb == Verb::Launch && wrong!(AsksOnlyAfter);
         if !late {
@@ -122,7 +125,7 @@ fn read<S: Sys>(
     let job = match verb {
         Verb::Launch => return (verb, command, Bytes::copy(at, &payload)),
         Verb::Kill => command.job.0,
-        Verb::Stop => 0,
+        Verb::Stop | Verb::WallClock => 0,
     };
     let needed = Command {
         verb: command.verb,

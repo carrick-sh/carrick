@@ -101,3 +101,37 @@ fn one_correction_ends_before_the_next() {
         }
     }
 }
+/// `Setting::when` finds the exact first tick at or past a target across constant settings,
+/// faster ramps, and slower ramps, and reports `Reached` when already at or past the target.
+#[test]
+fn when_finds_the_exact_tick_across_a_ramp() {
+    use carrick_wire::WallDeadline;
+    for hz in each_speed() {
+        for off in [0, 80 * MS, -80 * MS] {
+            let setting = if off == 0 {
+                Setting::always(ZERO)
+            } else {
+                corrected(hz, off).expect("it's off")[1]
+            };
+            let now = Ticks(RUNS * hz.get());
+            let shown_now = setting.shows(now, hz);
+            assert_eq!(setting.when(shown_now, now, hz), WallDeadline::Reached);
+            // Check before ramp, mid-ramp, and after ramp.
+            for delta_ms in [100u64, 900, 2_500] {
+                let target = WallTime(shown_now.0 + (delta_ms as i64) * MS);
+                let WallDeadline::At(tick) = setting.when(target, now, hz) else {
+                    panic!("expected At for off={off} delta={delta_ms}ms hz={hz}");
+                };
+                assert!(tick > now);
+                assert!(
+                    setting.shows(tick, hz) >= target,
+                    "tick {tick:?} is before target"
+                );
+                assert!(
+                    setting.shows(Ticks(tick.0 - 1), hz) < target,
+                    "tick {tick:?} is not the earliest"
+                );
+            }
+        }
+    }
+}

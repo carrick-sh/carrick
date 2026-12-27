@@ -11,7 +11,7 @@ use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{ClockId, Errno, SleepTime, TimeSpec};
 use carrick_mem::Sys;
 use carrick_sync::{Ended, Until, wait_any};
-use carrick_wire::{WallTime, stop, wrong};
+use carrick_wire::{WallDeadline, WallTime, stop, wrong};
 use core::time::Duration;
 
 arguments! {
@@ -123,27 +123,44 @@ fn sleeps<S: Sys>(
 ) -> Result<(), Early> {
     let slept = waits(cx, me, Cut::Interrupted, |cx| {
         loop {
-            let until = match target {
-                Target::Moment(until) => until,
-                Target::Wall(wall) => cx.kernel().moment_on_the_wall(wall),
-            };
-            // A look at the clock comes first, so a time that has come wins over a signal that came with it.
-            if cx.kernel().left_until(until).is_none() {
-                return Ok(());
-            }
-            let deadline = cx.kernel().deadline(until);
-            let limit = Until {
-                deadline,
-                ..until_a_signal()
-            };
-            match wait_any(&mut cx.at, &cx.me, &[], limit) {
-                Ok(_) => stop("it waits for nothing, and that has come"),
-                Err(Ended::TimedOut) => match target {
-                    Target::Moment(_) => return Ok(()),
-                    Target::Wall(_) if wrong!(AWallSleepNeverLooksAgain) => return Ok(()),
-                    Target::Wall(_) => continue,
-                },
-                Err(why) => return Err(why.into()),
+            match target {
+                Target::Moment(until) => {
+                    // A look at the clock comes first, so a time that has come wins over a signal that came with it.
+                    if cx.kernel().left_until(until).is_none() {
+                        return Ok(());
+                    }
+                    let limit = Until {
+                        deadline: cx.kernel().deadline(until),
+                        ..until_a_signal()
+                    };
+                    match wait_any(&mut cx.at, &cx.me, &[], limit) {
+                        Ok(_) => stop("it waits for nothing, and that has come"),
+                        Err(Ended::TimedOut) => return Ok(()),
+                        Err(why) => return Err(why.into()),
+                    }
+                }
+                Target::Wall(wall) => {
+                    let (deadline, version) = cx.kernel().wall_deadline(wall);
+                    let deadline = match deadline {
+                        WallDeadline::Reached => return Ok(()),
+                        WallDeadline::At(tick) => Some(tick),
+                        WallDeadline::Never => None,
+                    };
+                    let limit = Until {
+                        deadline,
+                        ..until_a_signal()
+                    };
+                    let woke = cx
+                        .kernel()
+                        .wall_waiters()
+                        .wait(&mut cx.at, &cx.me, version, limit);
+                    match woke {
+                        Ok(()) => continue,
+                        Err(Ended::TimedOut) if wrong!(AWallSleepNeverLooksAgain) => return Ok(()),
+                        Err(Ended::TimedOut) => continue,
+                        Err(why) => return Err(why.into()),
+                    }
+                }
             }
         }
     });

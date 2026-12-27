@@ -3,8 +3,80 @@
 use crate::Kernel;
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
-use carrick_wire::{BootRecord, Setting, WallClock, WallTime, must, wrong};
+use carrick_sync::{At, Gate, ObjectL, State, Top};
+use carrick_wire::{
+    BootRecord, Setting, WallClock, WallDeadline, WallTime, WallVersion, must, wrong,
+};
 use core::{num::NonZeroU64, time::Duration};
+
+/// Waiters sleeping until a wall-clock time. Each waiter notes under [`ObjectL`] which
+/// [`WallVersion`] its deadline was computed with; the single waker (`control`) advances `latest`
+/// and wakes older waiters in chunks of [`Self::CHUNK`] per lock hold so many sleepers never cause
+/// one long hold of [`ObjectL`].
+pub struct WallWaiters {
+    latest: WallVersion,
+    /// Remaining wakes allowed in this chunk, or `u32::MAX` once draining is done.
+    ///
+    /// Bare: a count of waiters to wake in one hold.
+    budget: u32,
+}
+impl WallWaiters {
+    pub(crate) const CHUNK: u32 = 32;
+    pub(crate) fn new() -> Self {
+        WallWaiters {
+            latest: WallVersion(0),
+            budget: u32::MAX,
+        }
+    }
+    /// Wakes all waiters whose [`WallVersion`] is older than `read_latest()` in chunks of
+    /// [`Self::CHUNK`] per lock hold, calling `pause` between holds.
+    pub(crate) fn wake_older<S: Sys>(
+        gate: &Gate<WallWaiters, ObjectL, S>,
+        at: &mut At<'_, Top>,
+        mut read_latest: impl FnMut() -> WallVersion,
+        mut pause: impl FnMut(&mut At<'_, Top>),
+    ) {
+        loop {
+            let latest = read_latest();
+            gate.with(at, |w, _| {
+                if w.latest.is_older_than(latest) {
+                    w.latest = latest;
+                }
+                w.budget = WallWaiters::CHUNK;
+            });
+            let done = gate.with(at, |w, _| {
+                let done = w.budget > 0 || wrong!(WallWalkStopsAtOneChunk);
+                if done {
+                    w.budget = u32::MAX;
+                }
+                done
+            });
+            if done {
+                return;
+            }
+            pause(at);
+        }
+    }
+}
+impl State for WallWaiters {
+    type Want = WallVersion;
+    type Got = ();
+    const NAME: &'static str = "wall clock";
+    fn ready(&self, want: &WallVersion) -> bool {
+        if wrong!(WallNumberIgnored) {
+            return false;
+        }
+        want.is_older_than(self.latest) && self.budget > 0
+    }
+    fn take(&mut self, _: &WallVersion) {
+        if self.budget != u32::MAX {
+            self.budget = self.budget.saturating_sub(1);
+        }
+    }
+    fn is_over(&self) -> bool {
+        self.budget == 0
+    }
+}
 
 /// One moment, on both clocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +176,35 @@ impl<S: Sys> Kernel<S> {
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
         let left = then.0.checked_sub(self.now().since_zero)?;
         (!left.is_zero()).then_some(left)
+    }
+    /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
+    /// worked out with, using a single reading of the counter so a slowing or stepping clock
+    /// cannot make a sleep end early.
+    pub fn wall_deadline(&self, wall: WallTime) -> (WallDeadline, WallVersion) {
+        let mut now = S::A::now();
+        if wrong!(EachCpuHasItsOwnTime) {
+            now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
+        }
+        let (setting, version) = if wrong!(WallIsForgotten) {
+            (Setting::always(WallTime(0)), WallVersion(0))
+        } else {
+            self.times.wall.get_versioned()
+        };
+        (setting.when(wall, now, self.times.hz), version)
+    }
+    /// The gate that wakes wall-clock sleepers when the host moves the wall clock ahead.
+    pub fn wall_waiters(&self) -> &Gate<WallWaiters, ObjectL, S> {
+        &self.wall_waiters
+    }
+    /// Wakes all wall-clock sleepers in chunks of [`WallWaiters::CHUNK`] per lock hold, breathing
+    /// between chunks so many sleepers never hold [`ObjectL`] for too long.
+    pub(crate) fn wall_changed(&self, at: &mut At<'_, Top>) {
+        WallWaiters::wake_older(
+            &self.wall_waiters,
+            at,
+            || self.times.wall.version(),
+            |at| S::pauses(&mut at.lend()),
+        );
     }
     /// The tick at which it comes, for [`Until`](carrick_sync::Until). `None` if the counter never gets there.
     pub fn deadline(&self, then: Moment) -> Option<Ticks> {
