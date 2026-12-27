@@ -1,0 +1,38 @@
+{
+  "program": "rseq",
+  "arch": "x86_64",
+  "program_sha256": "ba89623b3ad0c9a7ce0085c8cc55ce3d71f5f58220a78666d15538b06f21c848",
+  "args": [
+    "sequence"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 881,
+  "stdout_sha256": "2a5dbf2243b223e8d1429fddfd65a44cfdf92663eee0fa5b3bc5fcd70ed610e0",
+  "stdout": "a call in the middle of a sequence moves this thread to another CPU\n  1 if the sequence goes on all the same, as in 7.0 1\n  1 if rseq_cs still names it behind the call, as in 7.0 1\n  it runs on the second one now\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\nanother thread wants the same CPU\n  it was ended 1\n    rseq_cs is 0 then 1\n  it says that it's in a sequence, and isn't. Then rseq_cs is 0 later 1\na sequence that is none. The end of a child that\n  has a right one 0\n  goes on where no signature is 11\n  goes on nowhere 11\n  has it nowhere 11\nan odd one. The end is 0 if the kernel takes it like any other, as 7.0 does\n  of version 1 0\n  with the lowest flag 0\n  with the second 0\n  with the third 0\n  with the highest 0\n  that goes over the end 0\n  that is longer than a program can be 0\n  that begins at the kernel and goes over the end 0\n  that goes on in itself 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "abfbfbe540b051a6a7b60e8e760557fa2e214fbfd3724713f9a0e8006942b32a",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      157,
+      202,
+      203,
+      204,
+      334
+    ],
+    "unnoticed": []
+  }
+}
