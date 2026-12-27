@@ -2066,7 +2066,10 @@ fn thread_own_settings_are_per_thread() {
     all.ends();
 
     alone("threads::thread_own_settings_are_per_thread", || {
+        // One CPU: each new thread waits for the CPU until its maker sleeps in `joins`.
         let mut one = OneByOne::on(linux_with(1));
+        // Nor does its slice end before that.
+        one.host.stop_the_clock();
         let (end, gaps) = one.goes_through(&all, begins, &[]);
         assert_eq!(
             end, EXITED,
