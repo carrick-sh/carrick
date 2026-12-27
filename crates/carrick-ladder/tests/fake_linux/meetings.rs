@@ -1,6 +1,6 @@
 //! Two threads of one process that meet at the worst moment. Each of these situations went wrong in the old carrick (#5204). Here a test
 //! holds a thread at that moment, so it happens each time.
-use super::threads::{FIFTH, FOURTH, NUMBER, THIRD};
+use super::threads::{FIFTH, FOURTH, GETTID, NUMBER, TGKILL, THIRD};
 use super::*;
 
 impl OneByOne {
@@ -167,4 +167,122 @@ fn a_call_gives_its_answer_beside_forks() {
         }
         stop(one.host)
     })
+}
+/// What a signal does to a thread that sleeps in a `read`, and the read goes on in each case.
+#[derive(Clone, Copy, Debug)]
+enum GoesOn {
+    /// A handler runs in that thread, and it has `SA_RESTART`. The signal is for the whole process, and its sender holds it back.
+    BehindAHandler,
+    /// The process ignores it.
+    Ignored,
+    /// The thread holds it back, and there is a handler.
+    HeldBack,
+}
+/// A thread sleeps in a `read` of the host's input, and another one of its process sends a signal that doesn't end the read. Whatever comes
+/// later is for this read. The old carrick never told a thread that slept there (#4350, #4359). `signals_beside_input` has real Linux's
+/// answers. [`a_sibling_cuts_a_read_of_the_input_short`](threads) has the signal that ends the read.
+#[test]
+fn a_read_of_the_input_goes_on_beside_a_signal() {
+    let usr1 = Signal::SIGUSR1;
+    let number = u64::from(usr1.get());
+    let family = |why: GoesOn| {
+        let runs = u64::from(matches!(why, GoesOn::BehindAHandler));
+        let mut all = Family::new();
+        let handler = all.here();
+        all.is_told(GETTID, 2);
+        all.0.push(Step::Store(HANDLED, 1));
+        all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+        let second = all.here();
+        if let GoesOn::HeldBack = why {
+            all.puts(&[1 << (number - 1)]);
+            all.does(hold_back(TAKES, 0))
+        }
+        all.moves(READ, [0, 100], OWN, bytes(4));
+        all.finds_at(HANDLED, runs);
+        // It stays until the first thread sleeps, or that would find nobody to wait for.
+        all.comes_to(THIRD);
+        all.leaves();
+        let begins = all.here();
+        for word in [FAR, HANDLED] {
+            all.0.push(Step::Store(word, 0))
+        }
+        match why {
+            GoesOn::BehindAHandler => all.catches(usr1, handler, SA_RESTART, 0),
+            GoesOn::HeldBack => all.catches(usr1, handler, 0, 0),
+            GoesOn::Ignored => {
+                all.puts(&[1, 0, 0, 0]);
+                all.does(action(usr1, TAKES, 0))
+            }
+        }
+        // A CPU that is held hears no answer, so the host's to the `Open` has to come before that.
+        all.moves(READ, [0, 1], OWN, bytes(1));
+        all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+        all.comes_to(FIRST);
+        if let GoesOn::BehindAHandler = why {
+            all.puts(&[1 << (number - 1)]);
+            all.does(hold_back(TAKES, 0));
+            all.does([KILL, 1, number])
+        } else {
+            all.does([TGKILL, with_a_third(1, usr1.get().into()), 2])
+        }
+        all.comes_to(SECOND);
+        // Nothing has come for the read yet, and the handler has run.
+        all.finds_at(HANDLED, runs);
+        all.comes_to(FOURTH);
+        all.joins(2, NUMBER);
+        all.ends();
+        (all, begins)
+    };
+    alone(
+        "meetings::a_read_of_the_input_goes_on_beside_a_signal",
+        || {
+            let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+            let each = [GoesOn::BehindAHandler, GoesOn::Ignored, GoesOn::HeldBack];
+            for (job, why) in (1..).zip(each) {
+                for at in [FIRST, SECOND, THIRD, FOURTH] {
+                    host.hold(at)
+                }
+                let (all, begins) = family(why);
+                launch_linux(&mut host, job, [1, 0, 0], &program(&all.0, begins.0));
+                let first = slow.keep_the_recv(&mut host);
+                host.brings(first, b"1");
+                let recv = slow.keep_the_recv(&mut host);
+                only_one_is_at(&host, FIRST);
+                let are_at = |host: &Host| {
+                    let mut at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                    at.sort();
+                    at
+                };
+                // Whoever finds something wrong ends, and nobody may answer that `Close` before the read has its bytes.
+                let is_close =
+                    |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
+                host.let_go(FIRST);
+                let mut closes = slow.keep(&mut host, is_close);
+                // All is quiet, so the handler has run if it ever does. Now the first thread looks.
+                host.let_go(SECOND);
+                closes.extend(slow.keep(&mut host, is_close));
+                // Either thread may have ended their process, and it's luck which of them comes first. So there is one sentence for both.
+                assert!(
+                    closes.is_empty(),
+                    "the thread hears of it, and its read goes on ({why:?})"
+                );
+                // Nobody is at the third place, so the read hasn't answered.
+                assert_eq!(are_at(&host), [FOURTH], "the read sleeps ({why:?})");
+                host.brings(recv, b"late");
+                slow.serve(&mut host, |_, _| ());
+                let (at, all) = (are_at(&host), [THIRD, FOURTH]);
+                assert_eq!(at, all, "the read has what came late ({why:?})");
+                host.let_go(FOURTH);
+                slow.serve(&mut host, |_, _| ());
+                host.let_go(THIRD);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(
+                    slow.news.last(),
+                    Some(&(job, EXITED)),
+                    "how it ends ({why:?})"
+                )
+            }
+            stop(host)
+        },
+    )
 }

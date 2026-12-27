@@ -361,6 +361,10 @@ fn two_halves_are_one_part() {
     assert_eq!(whole, Ok(vec![part("-p b"), part("-p a")]));
     let lost = join(&["-p a -- --skip ::one::"]);
     assert!(lost.is_err(), "the tests with a word are lost");
+    assert!(
+        join(&["-p a ::one::"]).is_err(),
+        "a bare word before -- must be refused"
+    );
     for lost in [
         &["-p a -- ::one::"][..],
         &["-p a -- --skip ::one::", "-p a -- ::two::"],
@@ -373,9 +377,26 @@ fn two_halves_are_one_part() {
         ],
         &["-p a -- --skip ::one:: --skip ::two::", "-p a -- ::one::"],
         &["-p a -- --ignored"],
+        &["-p a --all-targets sched"],
+        &["-p a --test foo bar"],
+        &["--workspace --exclude foo bar"],
+        &["RUSTC_BOOTSTRAP= test -p a --all-targets test"],
+        &[
+            "-p a --all-targets sched -- --skip ::one::",
+            "-p a -- ::one::",
+        ],
     ] {
         assert!(join(lost).is_err(), "{lost:?}")
     }
+    assert_eq!(
+        join(&[
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets -- --skip ::one::",
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets -- ::one::"
+        ]),
+        Ok(vec![part(
+            "RUSTC_BOOTSTRAP= test --locked --no-fail-fast -p a --all-targets"
+        )]),
+    );
 }
 /// CI runs the job `checks` on several machines. Each file of the ladder's tests has to be in exactly one of its parts, and so has each
 /// crate, and each kind of test that isn't in a file of its own.
@@ -474,6 +495,26 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
     let said = String::from_utf8(out.stderr).expect("text");
     assert!(!out.status.success() && out.stdout.is_empty(), "{said}");
     assert!(said.contains("\"native\""), "{said}")
+}
+/// If no test has the word that splits the kernel's tests, `scripts/checks.sh` says so and exits non-zero.
+///
+/// No mistake: the check is in the script, and nothing can be planted there.
+#[test]
+fn a_split_word_that_no_test_has_is_red() {
+    for part in ["kernel", "models"] {
+        let mut sh = checks(&root(), part);
+        sh.env("NO_MODEL_TEST", "yes");
+        let out = sh.output().expect("sh");
+        let said = String::from_utf8(out.stderr).expect("text");
+        assert!(
+            !out.status.success(),
+            "{part} passed without any matching test"
+        );
+        assert!(
+            said.contains("no test has that word"),
+            "{part} did not explain why it failed: {said}"
+        );
+    }
 }
 /// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.
 ///
