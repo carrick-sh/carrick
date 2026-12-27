@@ -1156,8 +1156,13 @@ fn a_child_of(flags: u64, cpus: [u32; 2]) {
     let sleeps_by_itself = flags & CLONE_VFORK == 0;
     IS_THERE.store(sleeps_by_itself.into(), Ordering::SeqCst);
     let place = &raw const IS_THERE as u64;
+    let says_so = if sleeps_by_itself {
+        CLONE_CHILD_CLEARTID
+    } else {
+        0
+    };
     let child = must(clone_does(
-        flags | SIGCHLD | CLONE_CHILD_CLEARTID,
+        flags | SIGCHLD | says_so,
         [0, place, 0],
         has_what,
         cpus[1].into(),
