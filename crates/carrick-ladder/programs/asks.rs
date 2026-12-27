@@ -29,7 +29,13 @@
 //!
 //! `BUFFER` is the end of the program: right behind it there is a hole.
 
-use core::{arch::asm, ffi::CStr, panic::PanicInfo, slice};
+use core::{
+    arch::asm,
+    ffi::CStr,
+    panic::PanicInfo,
+    slice,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -242,15 +248,27 @@ const WRITE: u64 = 1;
 #[cfg(target_arch = "x86_64")]
 const EXIT_GROUP: u64 = 231;
 #[cfg(target_arch = "x86_64")]
+const RT_SIGPROCMASK: u64 = 14;
+#[cfg(target_arch = "x86_64")]
 const CLONE: u64 = 56;
 #[cfg(target_arch = "x86_64")]
 const EXECVE: u64 = 59;
 #[cfg(target_arch = "x86_64")]
+const EXIT: u64 = 60;
+#[cfg(target_arch = "x86_64")]
 const WAIT4: u64 = 61;
+#[cfg(target_arch = "x86_64")]
+const FUTEX: u64 = 202;
 #[cfg(target_arch = "aarch64")]
 const WRITE: u64 = 64;
 #[cfg(target_arch = "aarch64")]
+const EXIT: u64 = 93;
+#[cfg(target_arch = "aarch64")]
 const EXIT_GROUP: u64 = 94;
+#[cfg(target_arch = "aarch64")]
+const FUTEX: u64 = 98;
+#[cfg(target_arch = "aarch64")]
+const RT_SIGPROCMASK: u64 = 135;
 #[cfg(target_arch = "aarch64")]
 const CLONE: u64 = 220;
 #[cfg(target_arch = "aarch64")]
@@ -268,6 +286,95 @@ const LEN: usize = 20 * PAGE;
 #[repr(C, align(4096))]
 struct Buffer([u8; LEN]);
 static mut BUFFER: Buffer = Buffer([0; LEN]);
+#[repr(C, align(16))]
+struct ThreadStack([u8; 2 * PAGE]);
+static mut THREAD_STACK: ThreadStack = ThreadStack([0; 2 * PAGE]);
+static THREAD_TID: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn thread_mask_entry(mask: u64) -> ! {
+    let mut old = 0u64;
+    if call([RT_SIGPROCMASK, 0, 0, &raw mut old as u64, 8, 0, 0]) != 0 {
+        exit(3)
+    }
+    say(old);
+    if call([RT_SIGPROCMASK, 0, &raw const mask as u64, 0, 8, 0, 0]) != 0 {
+        exit(4)
+    }
+    let mut now = 0u64;
+    if call([RT_SIGPROCMASK, 0, 0, &raw mut now as u64, 8, 0, 0]) != 0 {
+        exit(5)
+    }
+    say(now);
+    call([EXIT, 0, 0, 0, 0, 0, 0]);
+    loop {}
+}
+/// Spawns one thread that reports its inherited mask, blocks `mask`, reports its new mask, and leaves with raw `exit(0)`.
+/// Waits until `CLONE_CHILD_CLEARTID` clears `THREAD_TID`.
+fn thread_mask(mask: u64) {
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
+    const FLAGS: u64 = 0x0031_0f00;
+    const FUTEX_WAIT: u64 = 0;
+    const EAGAIN: i64 = -11;
+    let stack = (&raw mut THREAD_STACK as u64) + (2 * PAGE) as u64;
+    let tid_ptr = &raw const THREAD_TID as u64;
+    let entry = thread_mask_entry as *const () as u64;
+    let answer: i64;
+    // SAFETY: `stack` is 16-byte aligned and unused by any other thread; child jumps straight into `thread_mask_entry`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "mov rdi, {arg}",
+            "and rsp, -16",
+            "call {entry}",
+            "2:",
+            inlateout("rax") CLONE => answer,
+            in("rdi") FLAGS,
+            in("rsi") stack,
+            in("rdx") tid_ptr,
+            in("r10") tid_ptr,
+            in("r8") 0u64,
+            arg = in(reg) mask,
+            entry = in(reg) entry,
+            out("rcx") _,
+            out("r11") _,
+        )
+    }
+    // SAFETY: as above; aarch64 takes `tls` in x3 and `child_tid` in x4.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!(
+            "svc #0",
+            "cbnz x0, 2f",
+            "mov x0, {arg}",
+            "blr {entry}",
+            "2:",
+            in("x8") CLONE,
+            inlateout("x0") FLAGS => answer,
+            in("x1") stack,
+            in("x2") tid_ptr,
+            in("x3") 0u64,
+            in("x4") tid_ptr,
+            arg = in(reg) mask,
+            entry = in(reg) entry,
+        )
+    }
+    if answer <= 0 {
+        exit(6)
+    }
+    loop {
+        let now = THREAD_TID.load(Ordering::Acquire);
+        if now == 0 {
+            return;
+        }
+        let waited = call([FUTEX, tid_ptr, FUTEX_WAIT, u64::from(now), 0, 0, 0]) as i64;
+        if waited != 0 && waited != EAGAIN {
+            exit(7)
+        }
+    }
+}
 
 /// A call's number, and what it's passed.
 type Numbers = [u64; 7];
@@ -480,6 +587,7 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64, row: &mut Row) {
             b"svc1" => say(svc1(numbers)),
             b"children" => children(numbers),
             b"child" => row.child(x),
+            b"thread-mask" => thread_mask(x),
             b"again" => {
                 // This word is the new program's name.
                 let (path, args) = (entry(env, AT_EXECFN), row.next.sub(1) as u64);
