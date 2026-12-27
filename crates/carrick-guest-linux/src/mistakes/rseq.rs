@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AStaleCpu => ["carrick-ladder cases_that_run_already" says "rseq: not as on Linux"];
     /// A thread loses its CPU in the middle of a sequence, and goes on there as if nothing had happened.
     NobodyIsSentBack => ["carrick-ladder cases_that_run_already" says "rseq-signal: not as on Linux"];
+    /// A thread loses its CPU in a call, and is sent back from there.
+    ACallEndsItToo => ["carrick-ladder cases_that_run_already" says "rseq-sequence: not as on Linux"];
     /// Whoever can write to a sequence sends its thread to any place that he likes.
     AnySignatureWillDo => ["carrick-ladder cases_that_run_already" says "rseq-wrong: not as on Linux"];
     /// A sequence goes on in the kernel, or behind the last page, and the thread stays where it is.

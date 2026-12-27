@@ -1,8 +1,8 @@
 //! rseq(2): on which CPU a thread runs, in its program's own memory, and what becomes of a few instructions that it wanted to do in one
 //! go. There is no man page for it. `rseq` in `carrick-ladder` has asked Linux 7.0.
 //!
-//! The record is looked at when the thread goes back to its program behind another turn of its CPU, and before a handler begins. A call
-//! that keeps its CPU costs nothing, whether the thread has a record or not.
+//! The record is looked at when the thread goes back to its own code behind another turn of its CPU, and before a handler begins. Behind a
+//! call it's only written to, and only on another CPU.
 use crate::{
     LinuxRegs, NotCopied, Place,
     args::named_there,
@@ -162,7 +162,8 @@ fn says<S: Sys>(cx: &mut Cx<'_, S>, its: &Registered, cpu: CpuNumber) -> Result<
 /// The thread has got a CPU since its program last ran. This may sleep for a page, and the thread may be on yet another CPU then. The
 /// kernel calls this again in that case. The answer is whether there was anything to do.
 ///
-/// A program that has made a call isn't in the middle of a sequence, so nobody reads its record then.
+/// Only a thread that was in its own code can be in the middle of a sequence. So nobody reads the record of one that made a call, and
+/// it goes on behind that, as on Linux 7.0.
 #[inline]
 pub(crate) fn comes_back<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, left_at: LeftAt) -> bool
 where
@@ -200,7 +201,7 @@ fn looks<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    if left_at == LeftAt::AnyPlace {
+    if left_at == LeftAt::AnyPlace || wrong!(ACallEndsItToo) {
         leaves_its_sequence(cx, its)?
     }
     let cpu = CpuNumber(cx.cpu().0);
