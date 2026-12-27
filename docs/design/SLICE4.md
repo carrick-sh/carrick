@@ -1115,14 +1115,14 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
 
-**How it was built (2026-12-27).** `replaced` is called `execve_threads`. Two tests in `stumble.rs` do nothing else: on one CPU they go to each place that these programs come to, once without memory and once with a wait that takes a while. The facts of a program say that it is one of them (`Stumbles::EachPlaceToo`). Two of its cases are too long for that, and shorter ones stand in for them:
+**How it was built (2026-12-27).** `replaced` is called `execve_threads`. Two tests in `stumble.rs` do nothing else: on one CPU they go to each place that these programs come to, once without memory and once with a wait that takes a while. No time slice ends there, so a program runs the same way each time, and a run that misses its place is an error. The facts of a program say that it is one of them (`Stumbles::EachPlaceToo`). Two of its cases are too long for that, and shorter ones stand in for them:
 
 - `execve_threads together` has about 60,000 places. Each of its six pairs is also a case of its own with one round.
 - `first_mutex` waits at the same few places hundreds of times. `first_mutex briefly` has the same threads and the same lock, and adds 4,004 times.
 
 **What isn't tried for certain:**
 
-- *A place that a run doesn't get to,* because a time slice ended somewhere else. Two more runs go there. If they miss it too, the test names it, and is green.
+- *A place of `execve_threads` or `execve_threads fails` that a run doesn't get to.* They have a thread that computes, so slices have to end, and one may end somewhere else. Two more runs go there. If they miss it too, the test names it, and is green.
 - *A place that comes up only with two CPUs, or only if the threads come in a rare order.* The list is made by one run on one CPU, so nobody names these. With two CPUs, chance picks a few places among them: `memory_may_run_out_anywhere` and `every_wait_may_take_a_while`. The models and `tests/fake_linux` make some of these meetings happen.
 - *Memory that is missing for good from one place on.* The same two tests try that as time allows.
 

@@ -368,7 +368,10 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
-            stumbles: facts::Stumbles::EachPlaceToo(""),
+            stumbles: facts::Stumbles::EachPlaceToo {
+                why: "",
+                on_one_cpu: facts::Alone::TakesTurns,
+            },
             ..PLAIN
         },
         Facts {

@@ -236,13 +236,32 @@ pub enum Stumbles {
     Everywhere(&'static str),
     /// As time allows, beside the others. And on one CPU at each of its places, in a test that has time for nothing else:
     /// `each_place_of_threads_may_lack_memory` and `each_wait_of_threads_may_take_a_while`.
-    EachPlaceToo(&'static str),
+    EachPlaceToo {
+        why: &'static str,
+        on_one_cpu: Alone,
+    },
     /// Only if there is more time than in a pull request, because one run of it takes seconds.
     AtNight(&'static str),
     Nowhere(&'static str),
 }
+/// How a program gets on with one CPU if no time slice ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alone {
+    /// Whoever waits for another makes a call now and then. So the program runs the same way each time.
+    TakesTurns,
+    /// One of its threads computes for as long as the others want something. So slices have to end, and where they do is luck.
+    NeedsSlices,
+}
 /// Threads have brought new places where memory may run out or a wait take a while, and these programs come to them.
-pub const OF_THREADS: Stumbles = Stumbles::EachPlaceToo("it came with the places of threads");
+pub const OF_THREADS: Stumbles = Stumbles::EachPlaceToo {
+    why: "it came with the places of threads",
+    on_one_cpu: Alone::TakesTurns,
+};
+/// The same, and one of the threads computes.
+pub const OF_THREADS_THAT_COMPUTE: Stumbles = Stumbles::EachPlaceToo {
+    why: "it came with the places of threads",
+    on_one_cpu: Alone::NeedsSlices,
+};
 #[derive(Clone, Copy, Debug)]
 pub struct After {
     pub ends: &'static [End],
@@ -521,7 +540,7 @@ pub mod check {
         let stumbles = match facts.stumbles {
             Stumbles::AsTimeAllows => None,
             Stumbles::Everywhere(why)
-            | Stumbles::EachPlaceToo(why)
+            | Stumbles::EachPlaceToo { why, .. }
             | Stumbles::AtNight(why)
             | Stumbles::Nowhere(why) => Some(why),
         };

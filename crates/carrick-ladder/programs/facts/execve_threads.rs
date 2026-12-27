@@ -23,13 +23,13 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
-            stumbles: OF_THREADS,
+            stumbles: OF_THREADS_THAT_COMPUTE,
             after: AFTER,
             ..Facts::of(Case::plain("execve_threads"))
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
-            stumbles: OF_THREADS,
+            stumbles: OF_THREADS_THAT_COMPUTE,
             after: AFTER,
             ..Facts::of(Case {
                 name: "execve_threads-fails",

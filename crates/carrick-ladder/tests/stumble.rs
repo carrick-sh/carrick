@@ -11,9 +11,10 @@
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
 //! **Threads have brought new places.** The facts of the programs for them say [`EachPlaceToo`](facts::Stumbles::EachPlaceToo). On one
-//! CPU these stumble at every place, in two tests that do nothing else. If the threads came in another order, a run misses its place,
-//! and another one goes there. A place that is missed again and again was not tried, and the test names it. What this can't see is a place
-//! that comes up only with two CPUs, or only in some orders: it's on no list. There the tests with two CPUs find what chance finds.
+//! CPU these stumble at every place, in two tests that do nothing else. No time slice ends there, so a program runs the same way each time,
+//! and a run that misses its place is a mistake. Two programs have a thread that computes and need slices. If a run of these misses its
+//! place, another one goes there. A place that is missed again and again was not tried, and the test names it. What this can't see is a
+//! place that comes up only with two CPUs, or only in some orders: it's on no list. There the tests with two CPUs find what chance finds.
 //!
 //! **A program that runs alone stumbles at every place too.** So does each case of a new one in the pull request that brings it, or that
 //! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
@@ -124,7 +125,7 @@ static NOT_HERE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
         facts::Stumbles::Nowhere(why) => Some(why),
         facts::Stumbles::AsTimeAllows
         | facts::Stumbles::Everywhere(_)
-        | facts::Stumbles::EachPlaceToo(_)
+        | facts::Stumbles::EachPlaceToo { .. }
         | facts::Stumbles::AtNight(_) => None,
     })
 });
@@ -135,8 +136,16 @@ const AGAIN: &str = "again";
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
 /// The programs that came with the places of threads.
-static OF_THREADS: LazyLock<Vec<&str>> =
-    LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::EachPlaceToo(_))));
+static OF_THREADS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    facts::names(|its| matches!(its.stumbles, facts::Stumbles::EachPlaceToo { .. }))
+});
+/// Those of them that have to stop somebody now and then who computes.
+static NEEDS_SLICES: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    facts::names(|its| match its.stumbles {
+        facts::Stumbles::EachPlaceToo { on_one_cpu, .. } => on_one_cpu == facts::Alone::NeedsSlices,
+        _ => false,
+    })
+});
 /// Two of slice 3's programs. `paths` makes every mistake that a path can have.
 const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
 /// Programs of Debian and Alpine. The last four are shells. Two start one program after another, with `vfork`, and two start three that write
@@ -911,8 +920,8 @@ enum Goes {
     /// At a few places, and at as many more as there is time for.
     #[default]
     AsTimeAllows,
-    /// At each place once, and on one CPU. There a run gets to its place, unless a time slice ends somewhere else than when the places were
-    /// listed. With two CPUs, half of the runs of `execve_threads` missed theirs.
+    /// At each place once, on one CPU, and no time slice ends. So the program runs the same way each time, and a run gets to its place. With
+    /// two CPUs, half of the runs of `execve_threads` missed theirs.
     ToEachPlace,
 }
 /// What all programs of a test have in common.
@@ -1001,6 +1010,8 @@ struct Trial<'a> {
     program: &'a Program,
     what: Stumble,
     cpus: u32,
+    /// Whether a thread that computes gives way to the others at some time. If not, no run may miss its place.
+    slices_end: bool,
     /// Its machine is made when it's needed. After an error the old one goes first, because a Mac's process has one at a time.
     test: Option<Stumbles>,
     budget: Budget,
@@ -1025,6 +1036,7 @@ impl<'a> Trial<'a> {
             program,
             what,
             cpus,
+            slices_end: together.goes == Goes::AsTimeAllows || NEEDS_SLICES.contains(&program.name),
             test: None,
             budget,
             chance,
@@ -1101,10 +1113,10 @@ impl<'a> Trial<'a> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
-    /// To each of its places, whatever the budget says. A run that never got there says nothing about its place, so others go there after
-    /// it. Each of those has to do what it does on Linux too.
+    /// To each of its places, whatever the budget says. If no slice ends, each run has to get there. Otherwise a run that never got there says
+    /// nothing about its place, so others go there after it. Each of those has to do what it does on Linux too.
     fn goes_to_each(&mut self, its: &Places) -> ControlFlow<()> {
-        /// So many runs for one place. Of 100 on one CPU, about one misses its place.
+        /// So many runs for one place. With slices, about one of 100 misses its place.
         const TURNS: u32 = 3;
         let Some(list) = &its.list else {
             let why = format!("its {} places are too many for a list", its.all);
@@ -1119,7 +1131,13 @@ impl<'a> Trial<'a> {
                 if wrong!(APlaceIsLeftToChance) && !self.budget.has_room() {
                     break;
                 }
-                self.stumbles(its, Spots::At(place))?
+                self.stumbles(its, Spots::At(place))?;
+                let is_missed = self.wrong.is_empty() && self.missed.contains(&place);
+                if is_missed && !self.slices_end && !wrong!(AnyRunMayMiss) {
+                    let there = format!("{} at {}", self.program.name, its.name(Spots::At(place)));
+                    self.goes_wrong(&there, "the run never got there, and no slice has ended");
+                    return ControlFlow::Break(());
+                }
             }
         }
         ControlFlow::Continue(())
@@ -1150,6 +1168,9 @@ impl<'a> Trial<'a> {
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
+        if !self.slices_end {
+            test.test().no_slice_ends()
+        }
         match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
@@ -1165,6 +1186,9 @@ impl<'a> Trial<'a> {
             return ControlFlow::Break(());
         }
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
+        if !self.slices_end {
+            test.test().no_slice_ends()
+        }
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
         let (deepest, about) = (test.test().deepest(), test.about);
         self.together.went(deepest, || self.who());
@@ -1475,6 +1499,7 @@ fn a_named_place_is_the_only_one() {
                 program: &program,
                 what: Stumble::NoMemory,
                 cpus: 1,
+                slices_end: true,
                 test: None,
                 budget: Budget::of_one_in(1),
                 chance: Chance(seed),
@@ -1524,8 +1549,8 @@ fn a_place_that_nobody_got_to_is_named() {
         let program = Program::new(one.first().expect("there is one"));
         for what in [Stumble::NoMemory, Stumble::WaitOnce] {
             let together = Together::default();
-            let nothing = Budget(0);
-            let mut trial = Trial::new(&program, what, 1, nothing, Chance(0), &together);
+            let nothing = || Budget(0);
+            let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
             let ControlFlow::Continue(mut its) = trial.looks() else {
                 panic!("nothing happens to it: {:?}", trial.wrong)
             };
@@ -1543,7 +1568,15 @@ fn a_place_that_nobody_got_to_is_named() {
             assert!(left.contains(&nobodys), "it says that it was at {nobodys}");
             // Another one may be left if its thread was slower, but only after some runs that wanted to go there.
             let is_missed = |place| trial.missed.contains(place);
-            assert!(left.iter().all(is_missed), "chance decides about {left:?}")
+            assert!(left.iter().all(is_missed), "chance decides about {left:?}");
+            // If no slice ends, that is no luck, and something is wrong.
+            let together = Together::default();
+            let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
+            trial.slices_end = false;
+            its.list = Some(vec![nobodys]);
+            let is_over = trial.goes_to_each(&its).is_break();
+            assert!(is_over, "nobody minds that no run got there");
+            assert_eq!(trial.wrong.len(), 1, "{:?}", trial.wrong)
         }
     })
 }
