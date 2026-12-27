@@ -382,6 +382,19 @@ pub fn record_of_on_linux(
     }
     Ok(record)
 }
+/// The record lookup used by `tests/native.rs::agrees`, with a planted mistake so tests verify
+/// `agrees` itself routes older Linux releases through [`record_of_on_linux`] rather than [`record_of`].
+pub fn record_for_agrees(
+    case: &Case,
+    arch: TargetArch,
+    kernel: &str,
+) -> Result<NativeRecord, RecordError> {
+    if wrong!(AgreesIgnoresOlderLinux) {
+        record_of(case, arch)
+    } else {
+        record_of_on_linux(case, arch, kernel)
+    }
+}
 fn kept(case: &Case, path: &Path) -> Result<String, RecordError> {
     fs::read_to_string(path).map_err(|why| {
         if why.kind() != io::ErrorKind::NotFound {

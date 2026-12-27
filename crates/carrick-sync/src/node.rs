@@ -133,16 +133,32 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         gate: &Gate<T, L, P>,
         want: T::Want,
     ) {
+        let _ = self.enrol_if::<O, H>(at, owner, gate, want, |_, _| true);
+    }
+    /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
+    /// inserting. If `keep` returns `false`, returns `false` without touching the node or queue.
+    pub(crate) fn enrol_if<O: Observer<T>, H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        owner: O::Ref,
+        gate: &Gate<T, L, P>,
+        want: T::Want,
+        keep: impl FnOnce(&T, &T::Want) -> bool,
+    ) -> bool {
         #[cfg(carrick_planted)]
         let looked =
             wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(gate.shared(), &want));
-        let count = Count::of::<O>(owner);
-        #[cfg(carrick_planted)]
-        if wrong!(NodeTakesNoCount) {
-            // SAFETY: none. That's the mistake.
-            drop(unsafe { O::Ref::from_raw(count.owner.cast()) });
-        }
-        let old = gate.hold_raw(at, |w, at| {
+        let mut owner = Some(owner);
+        let (enrolled_ok, old) = gate.hold_raw(at, |w, at| {
+            if !keep(&w.state, &want) {
+                return (false, None);
+            }
+            let count = Count::of::<O>(crate::must(owner.take(), "keep runs at most once"));
+            #[cfg(carrick_planted)]
+            if wrong!(NodeTakesNoCount) {
+                // SAFETY: none. That's the mistake.
+                drop(unsafe { O::Ref::from_raw(count.owner.cast()) });
+            }
             #[cfg(carrick_planted)]
             let lawless = looked || wrong!(ObjectNobodyChecks);
             #[cfg(not(carrick_planted))]
@@ -167,12 +183,13 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             if !lawless && goes {
                 w.settle(gate.shared(), at);
             }
-            old
+            (true, old)
         });
         // One count is enough, and it is the new owner's.
         if let Some(old) = old {
             old.spend(None)
         }
+        enrolled_ok
     }
 
     /// Takes it out of the queue of `gate`, or takes back a result that isn't handed over yet.

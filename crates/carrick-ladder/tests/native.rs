@@ -265,7 +265,7 @@ fn older_record_problems(
 fn older_linux_records_are_used_only_where_named() {
     use carrick_ladder::{
         facts::OlderLinuxVersion,
-        native::{older_record_path, record_path, record_path_for_linux},
+        native::{older_record_path, record_for_agrees, record_path, record_path_for_linux},
         programs::{Case, TargetArch},
     };
     use std::{collections::BTreeSet, fs};
@@ -301,6 +301,17 @@ fn older_linux_records_are_used_only_where_named() {
             record_path_for_linux(&case, arch, "6.12.115+deb13.1-cloud-amd64"),
             older_record_path(name, v612, arch),
             "6.12 must use its own record for {name}"
+        );
+        let real_case = carrick_ladder::facts::cases()
+            .find(|f| f.case.name == name)
+            .expect("case in facts")
+            .case;
+        let rec612 = record_for_agrees(&real_case, arch, "6.12.115+deb13.1-cloud-amd64")
+            .expect("6.12 record");
+        assert!(
+            v612.matches(&rec612.kernel),
+            "agrees must use the 6.12 record for {name}, got {:?}",
+            rec612.kernel
         );
         assert_eq!(
             record_path_for_linux(&case, TargetArch::Aarch64, "6.12.115"),
@@ -557,7 +568,7 @@ fn agrees(
     use carrick_ladder::{
         ask::{Answer, Answers},
         native::{
-            self, NewRecords, RecordError, is_asked, record_from_run, record_of_on_linux,
+            self, NewRecords, RecordError, is_asked, record_for_agrees, record_from_run,
             record_path_for_linux,
         },
         programs::{Case, Form, TargetArch},
@@ -606,7 +617,7 @@ fn agrees(
             return Ok(Answer::Same);
         }
         let (form, case) = (case.form, &case.recorded_as());
-        let record = match record_of_on_linux(case, arch, &kernel) {
+        let record = match record_for_agrees(case, arch, &kernel) {
             // It may say something else than its case does as process 1. So this is no record of that.
             Err(why) if why.is_a_gap() && form != case.form => return Ok(Answer::Waits),
             Err(why) if why.is_a_gap() => {

@@ -658,4 +658,7 @@ carrick_wire::mistakes! {
     /// `OlderLinuxVersion::try_new` accepts Linux 7.0 and later, allowing the main record to be shadowed.
     OlderLinuxAllowsSeven => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must be refused"];
+    /// `agrees` calls `record_of` directly instead of `record_of_on_linux`, ignoring older-Linux records.
+    AgreesIgnoresOlderLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
+        says "agrees must use the 6.12 record"];
 }

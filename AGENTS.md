@@ -51,6 +51,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
   release: delete the stale older record, run
   `scripts/ask-linux.sh --here NAME > log 2>&1`, and then
   `cargo run --locked -p carrick-ladder --bin take_records < log`.
+  To add the first older-Linux record for a CPU, add the version and CPU to
+  `otherwise_on_linux` first.
 - **No speed-up without a measurement that asks for it.**
 - **Trace the running program to find where time goes** (owner, 2026-12-26), and
   put the script and its output into the issue or pull request. A total time says

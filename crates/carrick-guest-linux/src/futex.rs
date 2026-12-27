@@ -331,6 +331,24 @@ fn find<S: Sys>(
     let key = key_of(cx, me, at, among);
     Ok((at, key.ok_or(Errno::EFAULT)?))
 }
+/// Computes the wall-clock deadline and enrols `thread` in `wall_waiters` with the matching
+/// version. If the host advanced the wall clock between reading the setting and acquiring the
+/// gate lock, `enrol_wall_wait` returns `false` and this loops to re-read the setting instead
+/// of inserting an old version into the sorted queue.
+fn arm_wall_wait<S: Sys, H: carrick_sync::Level>(
+    kernel: &carrick_kernel::Kernel<S>,
+    at: &mut carrick_sync::At<'_, H>,
+    thread: &carrick_mem::Ref<carrick_kernel::Thread<S>>,
+    wall: WallTime,
+) -> WallDeadline {
+    loop {
+        let (deadline, version) = kernel.wall_deadline(wall);
+        if matches!(deadline, WallDeadline::Reached) || kernel.enrol_wall_wait(at, thread, version)
+        {
+            return deadline;
+        }
+    }
+}
 /// Sleeps until somebody wakes it (0), another number is there (EAGAIN), the time is over (ETIMEDOUT), or a handler has run (EINTR).
 ///
 /// With `SA_RESTART` it sleeps on behind the handler, but only if it has no time: signal(7).
@@ -396,7 +414,7 @@ fn wait<S: Sys>(
                     let kernel = cx.kernel();
                     let thread = cx.thread();
                     let _guard = kernel.enter_wall_wait();
-                    let (wall_deadline, version) = kernel.wall_deadline(wall);
+                    let wall_deadline = arm_wall_wait(kernel, &mut cx.at, thread, wall);
                     // Preserve EAGAIN-before-ETIMEDOUT: if already reached, still check `look()`
                     // under the bucket lock with an immediate deadline (Ticks(0)).
                     let deadline = match wall_deadline {
@@ -404,7 +422,6 @@ fn wait<S: Sys>(
                         WallDeadline::At(tick) => Some(tick),
                         WallDeadline::Never => None,
                     };
-                    kernel.enrol_wall_wait(&mut cx.at, thread, version);
                     let until = Until {
                         deadline,
                         accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
@@ -434,17 +451,10 @@ fn wait<S: Sys>(
                             }
                             let _ = word.take_alert(WALL_CLOCK_ALERT);
                             kernel.withdraw_wall_wait(at, thread);
-                            let (next_deadline, next_version) = kernel.wall_deadline(wall);
-                            match next_deadline {
+                            match arm_wall_wait(kernel, at, thread, wall) {
                                 WallDeadline::Reached => Break(Ended::TimedOut),
-                                WallDeadline::At(tick) => {
-                                    kernel.enrol_wall_wait(at, thread, next_version);
-                                    Continue(Some(tick))
-                                }
-                                WallDeadline::Never => {
-                                    kernel.enrol_wall_wait(at, thread, next_version);
-                                    Continue(None)
-                                }
+                                WallDeadline::At(tick) => Continue(Some(tick)),
+                                WallDeadline::Never => Continue(None),
                             }
                         },
                     );

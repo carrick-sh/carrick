@@ -23,6 +23,10 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 
+#[cfg(test)]
+pub(crate) static SORTED_INSERT_STEPS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
@@ -192,8 +196,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
                 P::time_was_set(clock, alarm)
             }
-        } else if T::SORTED {
+        } else if T::SORTED && !wrong!(SortedInsertAtBack) {
             let before_first = self.queue.first().is_some_and(|f| {
+                #[cfg(test)]
+                SORTED_INSERT_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // SAFETY: we hold the lock, and `f` is in our queue.
                 let (_, its) = unsafe { f.waiter() };
                 T::cmp_want(&want, &its) == Ordering::Less
@@ -203,6 +209,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             } else {
                 let mut prev = self.queue.tail();
                 while let Some(p) = prev {
+                    #[cfg(test)]
+                    SORTED_INSERT_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     // SAFETY: we hold the lock, and `p` is in our queue.
                     let (_, its) = unsafe { p.waiter() };
                     if T::cmp_want(&want, &its) != Ordering::Less {
@@ -1083,6 +1091,18 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
     ) {
         node(owner).enrol::<O, H>(at, owner.clone(), self, want)
+    }
+    /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
+    /// inserting. If `keep` returns `false`, the node is not inserted and `false` is returned.
+    pub fn enrol_if<O: Observer<T>, H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        owner: &O::Ref,
+        node: fn(&O) -> &Node<T, L, P>,
+        want: T::Want,
+        keep: impl FnOnce(&T, &T::Want) -> bool,
+    ) -> bool {
+        node(owner).enrol_if::<O, H>(at, owner.clone(), self, want, keep)
     }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
     /// been called yet, the result comes back here instead. One step decides which of the two gets

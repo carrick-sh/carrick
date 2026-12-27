@@ -436,15 +436,19 @@ impl<'a, S: Sys> Cx<'a, S> {
         self.me.word().alive()
     }
     /// Enrols this thread to receive [`WALL_CLOCK_ALERT`] if the host advances the wall clock
-    /// beyond `version`. Caller must call [`withdraw_wall_wait`](Self::withdraw_wall_wait) before
-    /// returning from the wait.
-    pub fn enrol_wall_wait(&mut self, version: WallVersion) {
-        self.kernel().wall_waiters().enrol(
+    /// beyond `version`. Returns `false` if the setting has already advanced past `version` so
+    /// the caller re-reads it instead of queueing with an old version. Caller must call
+    /// [`withdraw_wall_wait`](Self::withdraw_wall_wait) before returning from the wait when this
+    /// returns `true`.
+    pub fn enrol_wall_wait(&mut self, version: WallVersion) -> bool {
+        let kernel = self.kernel();
+        crate::time::WallWaiters::enrol_if_current(
+            kernel.wall_waiters(),
             &mut self.at,
             self.thread,
             |t: &Thread<S>| &t.wall_node,
             version,
-        );
+        )
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).
