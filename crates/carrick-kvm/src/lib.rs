@@ -23,5 +23,5 @@ mod vm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use {
     cpu::KvmCpu,
-    vm::{Kvm, KvmOptions},
+    vm::{Kvm, KvmOptions, brings_images},
 };
