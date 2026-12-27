@@ -52,13 +52,14 @@ impl Open {
     }
 }
 impl State for Open {
+    type Shared = ();
     type Want = WaitKind;
     type Got = ();
     const NAME: &'static str = "a host wait";
-    fn ready(&self, want: &WaitKind) -> bool {
+    fn ready(&self, _: &(), want: &WaitKind) -> bool {
         self.held & Open::bit(*want) == 0
     }
-    fn take(&mut self, _: &WaitKind) {}
+    fn take(&mut self, _: &(), _: &WaitKind) {}
 }
 impl Prompt for Open {}
 

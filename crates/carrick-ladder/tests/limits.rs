@@ -1,8 +1,9 @@
 //! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that. And
 //! `scripts/checks.sh` keeps one of them short, in parts.
 #![cfg(unix)]
-use carrick_ladder::part::{checks_not_started, not_in_one};
+use carrick_ladder::part::{checks_not_started, nobody_compiles, not_in_one};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -258,22 +259,98 @@ fn behind(asked: &[String], flag: &str) -> Vec<String> {
     let pairs = asked.windows(2).filter(|pair| pair[0] == flag);
     pairs.map(|pair| pair[1].clone()).collect()
 }
-/// The ladder's test programs. Only cargo knows them all: they are in `NAME.rs`, in `NAME/main.rs`, or wherever the manifest says.
-fn programs_of_tests() -> Vec<String> {
+/// What cargo knows of our packages.
+fn packages() -> Vec<serde_json::Value> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cargo = Command::new(cargo);
     cargo.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
     let out = cargo.current_dir(root()).output().expect("cargo");
-    let all: serde_json::Value = serde_json::from_slice(&out.stdout).expect("what cargo knows");
-    let packages = all["packages"].as_array().expect("packages");
-    let ladder = packages.iter().find(|it| it["name"] == "carrick-ladder");
-    let targets = ladder.expect("the ladder")["targets"].as_array();
-    let tests = targets.expect("its programs").iter().filter(|it| {
-        let kinds = it["kind"].as_array().expect("its kinds");
-        kinds.iter().any(|kind| kind == "test")
-    });
-    let names = tests.map(|it| it["name"].as_str().expect("a name").to_owned());
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "cargo metadata fails: {why}");
+    let mut all: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    serde_json::from_value(all["packages"].take()).expect("packages")
+}
+/// A package's programs. Each is a library, a build script, or a file of tests.
+fn programs_of(package: &serde_json::Value) -> &Vec<serde_json::Value> {
+    package["targets"].as_array().expect("its programs")
+}
+fn is_of_tests(program: &serde_json::Value) -> bool {
+    let kinds = program["kind"].as_array().expect("its kinds");
+    kinds.iter().any(|kind| kind == "test")
+}
+/// The ladder's test programs. Only cargo knows them all: they are in `NAME.rs`, in `NAME/main.rs`, or wherever the manifest says.
+fn programs_of_tests() -> Vec<String> {
+    let all = packages();
+    let ladder = all.iter().find(|it| it["name"] == "carrick-ladder");
+    let tests = programs_of(ladder.expect("the ladder")).iter();
+    let names = tests.filter(|it| is_of_tests(it));
+    let names = names.map(|it| it["name"].as_str().expect("a name").to_owned());
     names.collect()
+}
+/// All files below here with such a name, and what is in them. Their names begin at the root, with `/` between two folders.
+fn files_that_end(with: &str) -> BTreeMap<String, String> {
+    let mut all = BTreeMap::new();
+    let mut folders = vec![root()];
+    while let Some(folder) = folders.pop() {
+        for it in fs::read_dir(&folder).expect("our folder") {
+            let path = it.expect("a file").path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            // Git's own, and what cargo builds: that is no source.
+            let is_ours = name.is_some_and(|name| !name.starts_with('.') && name != "target");
+            if path.is_dir() && !path.is_symlink() {
+                if is_ours {
+                    folders.push(path)
+                }
+            } else if name.is_some_and(|name| name.ends_with(with)) {
+                let text = fs::read_to_string(&path).expect("text");
+                all.insert(from_the_root(&path), text);
+            }
+        }
+    }
+    all
+}
+fn from_the_root(path: &Path) -> String {
+    let root = root().canonicalize().expect("our root");
+    let path = path.canonicalize().expect("a file of ours");
+    let path = path.strip_prefix(root).expect("a file of ours");
+    path.to_str().expect("UTF-8").to_owned()
+}
+/// `cargo test` runs what cargo knows, and says nothing about the rest. So a file can look like tests, and nobody ever runs them.
+///
+/// No mistake: `a_file_of_tests_that_nobody_compiles_is_noticed` has it, with files of its own.
+#[test]
+fn no_file_of_tests_is_lost() {
+    let all = packages();
+    let place = |it: &serde_json::Value, key: &str| {
+        from_the_root(Path::new(it[key].as_str().expect("a path")))
+    };
+    let programs = all.iter().flat_map(programs_of);
+    let programs: Vec<_> = programs.map(|it| place(it, "src_path")).collect();
+    let lost = nobody_compiles(&files_that_end(".rs"), &programs);
+    // `bare.rs` and `habits.rs` read these two themselves, because they are full of what our own files mustn't have.
+    let read = ["bare", "habits"].map(|by| format!("crates/carrick-ladder/tests/{by}/examples.rs"));
+    assert_eq!(
+        lost, read,
+        "nobody compiles these, and that's right only for two"
+    );
+
+    // Cargo leaves these out, and only somebody who reads the manifest knows it.
+    let tests = all.iter().flat_map(programs_of);
+    let tests = tests.filter(|it| is_of_tests(it));
+    let left_out = tests.filter(|it| it["test"] == false || !it["required-features"].is_null());
+    let left_out: Vec<_> = left_out.map(|it| place(it, "src_path")).collect();
+    assert_eq!(left_out, [""; 0], "cargo runs these only if asked");
+
+    // The programs that a guest runs are built by themselves, and the ladder runs them.
+    let guests = "crates/carrick-ladder/programs/std/Cargo.toml";
+    let known: Vec<_> = all.iter().map(|it| place(it, "manifest_path")).collect();
+    let manifests = files_that_end("Cargo.toml").into_keys();
+    let nobodys = manifests.filter(|it| !known.contains(it) && it != "Cargo.toml" && it != guests);
+    assert_eq!(
+        Vec::from_iter(nobodys),
+        [""; 0],
+        "crates outside of the workspace"
+    );
 }
 /// CI runs the job `checks` on several machines. Each file of the ladder's tests has to be in exactly one of its parts, and so has each
 /// crate, and each kind of test that isn't in a file of its own.

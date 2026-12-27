@@ -55,6 +55,12 @@ impl AtomU64 for Slow {
     fn clear_bits(&self, bits: u64, o: Ordering) {
         self.0.fetch_and(!bits, o);
     }
+    fn add(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_add(v, o)
+    }
+    fn sub(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_sub(v, o)
+    }
 }
 struct Lock;
 impl RawLock for Lock {
@@ -146,13 +152,14 @@ unsafe impl Platform for Os {
 
 struct Event(bool);
 impl State for Event {
+    type Shared = ();
     type Want = ();
     type Got = ();
     const NAME: &'static str = "an event";
-    fn ready(&self, _: &()) -> bool {
+    fn ready(&self, _: &(), _: &()) -> bool {
         self.0
     }
-    fn take(&mut self, _: &()) {}
+    fn take(&mut self, _: &(), _: &()) {}
 }
 
 #[test]

@@ -478,7 +478,7 @@ where
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
-        (now.append, OpenFlag::APPEND),
+        (now.append && !wrong!(GetFlForgetsAppend), OpenFlag::APPEND),
         (now.nonblocking, OpenFlag::NONBLOCK),
         (now.direct, OpenFlag::DIRECT),
         (now.no_atime, OpenFlag::NOATIME),
