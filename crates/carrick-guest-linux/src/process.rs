@@ -569,7 +569,8 @@ fn expects<S: Sys>(
         if wrong!(TheParentsHandlersGo) {
             member.signals.loses_its_handlers(&mut cx.at)
         }
-        if !wrong!(HandlersComeAlong) && !wrong!(TheHandlersGoAfterwards) {
+        let too_late = wrong!(HandlersComeAlong) || wrong!(TheHandlersGoAfterwards);
+        if !too_late {
             child.member().signals.loses_its_handlers(&mut cx.at)
         }
     }
