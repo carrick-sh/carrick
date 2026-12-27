@@ -9,7 +9,8 @@
 //! `the end`. If a file is open as number 3, that is its input.
 //!
 //! Nobody here can ask whether the thread sleeps already. So the signal comes many times, each one after the handler has run for the last.
-//! The first may be too early, and the answers are the same then.
+//! The first may be too early, and the answers are the same then. If the read has to end, the next one leaves the thread twice as much
+//! time as the last. Otherwise a slow CPU would have the next signal before the thread is back in its program, and only run handlers.
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
 
@@ -22,6 +23,7 @@ const DUP3: u64 = number(292, 24);
 const SA_RESTART: u64 = 0x1000_0000;
 /// So often the signal comes if the read goes on.
 const OFTEN: u64 = 100;
+const TURNS: u64 = 10;
 
 /// Whom the signal is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -112,7 +114,8 @@ fn asks(words: &[u8], whom: For, does: Does) {
     until(|| READER.load(SeqCst) != 0);
     let process = must(call(GETPID, []));
     let has_answered = || ANSWER.load(SeqCst) != NOT_YET;
-    let sends = || {
+    // So often everybody else has a turn before the next one.
+    let sends = |turns: u64| {
         let before = THERE.load(SeqCst);
         must(match whom {
             For::TheThread => call(TGKILL, [process, READER.load(SeqCst), SIGUSR1]),
@@ -124,17 +127,19 @@ fn asks(words: &[u8], whom: For, does: Does) {
             until(|| true)
         }
         // The thread comes back to its read, or goes on.
-        for _ in 0..10 {
+        for _ in 0..turns {
             until(|| true)
         }
     };
     if does == Does::Ends {
+        let mut turns = TURNS;
         while !has_answered() {
-            sends()
+            sends(turns);
+            turns *= 2
         }
     } else {
         for _ in 0..OFTEN {
-            sends()
+            sends(TURNS)
         }
         say(b"  the read has ended ", has_answered().into());
         title(b"more 1");
