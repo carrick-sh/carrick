@@ -1,8 +1,8 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
-    RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
-    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG,
+    RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
+    rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -96,7 +96,6 @@ impl Row<'_, '_, '_> {
             loop {
                 shared().out[1].fetch_add(1, Relaxed);
                 let keeper = self.keep_a_cpu();
-                spin_until(|| IS_KEPT.load(Acquire));
                 // Or it would end at its first call, and nothing would run while we sleep.
                 self.give_turn_to(NOBODYS);
                 let process = self.launch(Does::Calls);
@@ -195,6 +194,9 @@ impl Row<'_, '_, '_> {
     /// it enters user mode.
     ///
     /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
+    ///
+    /// An alarm of the other CPU may bring the program back too, whether the kill finds it or not: a CPU that goes to sleep keeps its
+    /// alarm (#5275). So its end proves nothing, and only the look at the kill does.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
         for n in 0..rounds() {
             let keeper = self.keep_a_cpu();
