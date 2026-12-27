@@ -783,8 +783,9 @@ impl<S: Sys> FreeFrames<S> {
     /// Refused while anybody stands in line or looks for unused pages so no pocket can appear under
     /// a waiter.
     fn pocket_there_now(&mut self, most: Pages) -> Option<Found<S>> {
-        let allowed = (self.line.long == 0 && self.looking == 0) || wrong!(RefillWhileLineWaits);
-        if !allowed {
+        let line_ok = self.line.long == 0 || wrong!(RefillWhileLineWaits);
+        let look_ok = self.looking == 0 || wrong!(RefillWhileLooking);
+        if !(line_ok && look_ok) {
             return None;
         }
         let n = low_byte(u64::from(most.0.max(1).ilog2())).min(LARGEST);
@@ -1002,7 +1003,11 @@ impl<S: Sys> Frames<S> {
                 }
                 Some((run.into_first(), total, used))
             }) else {
-                return PocketTry::Fallback(may);
+                return if wrong!(PocketRefillAsksMayAllocateTwice) {
+                    PocketTry::NoPocket
+                } else {
+                    PocketTry::Fallback(may)
+                };
             };
             let (first, total, used) = refilled;
             if total > 1 {
@@ -1021,16 +1026,19 @@ impl<S: Sys> Frames<S> {
             }
             (first, used)
         };
-        if !used {
-            // SAFETY: this CPU owns the frame exclusively and it has not been handed out yet.
-            unsafe { check_zeroed(S::A::window(frame), PAGE) };
-        }
         let run = Run {
             first: frame,
             n: 0,
             from: PhantomData,
         };
         let run = self.begins((run, used));
+        if !used {
+            // Test builds only (`cfg!(debug_assertions)` inside `check_zeroed`): checks an
+            // untouched pocket frame is really all zeros. Runs after `begins` so a 2 MiB-aligned
+            // untouched page is written before it is read.
+            // SAFETY: this CPU owns the frame exclusively and it has not been handed out yet.
+            unsafe { check_zeroed(S::A::window(run.first), PAGE) };
+        }
         PocketTry::Got(self.counts(run))
     }
     /// Returns every unused frame in this CPU's [`Pocket`] to `FreeFrames` and clears its bits in
@@ -1313,10 +1321,17 @@ impl<S: Sys> Frames<S> {
                 answer
             })
         };
+        if wrong!(OwnPocketEmptiedBeforeFirstTry) {
+            self.empty_pocket(at);
+        }
         let mut found = tries(at);
         // Empty this CPU's own pocket only after the first try fails, so untouched pocket pages
         // aren't thrown back on every multi-page request when the free list already has room.
-        if found.is_none() && may_wait && self.empty_pocket(at) {
+        if found.is_none()
+            && may_wait
+            && !wrong!(OwnPocketNotEmptiedBeforeWait)
+            && self.empty_pocket(at)
+        {
             found = tries(at);
         }
         let mut pockets_checked = false;

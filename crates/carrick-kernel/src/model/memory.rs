@@ -62,6 +62,8 @@ scenarios! {
     two_rounds_ask_the_same_pocket = pocket_two_rounds::<ONE>, Some(1), Some(1);
     unused_pages_stay_until_pockets_are_empty = pocket_before_unused::<ONE>, Some(2), Some(2);
     a_refill_beside_a_line = pocket_refill_beside_line::<ONE>, Some(2), Some(2);
+    a_refill_beside_a_look = pocket_refill_beside_look::<ONE>, Some(2), Some(2);
+    own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<ONE>, None, None;
     a_long_run_asks_pockets = pocket_long_run::<ONE>, Some(2), Some(2);
     a_program_ends_with_pockets = pocket_program_ends::<ONE>, Some(2), Some(2);
 }
@@ -1448,5 +1450,102 @@ fn pocket_before_unused<const ONE: bool>() {
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
     drop((got, filler, space));
+    pocket_over(all);
+}
+
+/// CPU 0 holds the last 3 free frames in its own pocket (alongside a 1-frame free piece `f1`),
+/// and asks for a 4-frame aligned run. Its first try fails, so it must empty its own pocket before
+/// waiting; otherwise it asks itself and sleeps forever (`OwnPocketNotEmptiedBeforeWait`).
+fn own_pocket_emptied_before_wait<const ONE: bool>() {
+    let (_world, all) = with_pocket_12::<ONE>(4);
+    let f1 = take::<ONE>().expect("refills pocket of 4");
+    assert_eq!(
+        Loom::<ONE>::memory().frames.pocket_mask(&mut top()),
+        PocketCpus::of(CpuId(0)),
+        "CPU 0 must hold a non-empty pocket"
+    );
+    let filler = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
+    drop(f1);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+
+    let got = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    assert!(
+        got.is_ok(),
+        "CPU 0 was refused while its own pocket held the missing neighbours"
+    );
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// CPU 0 finds `free.runs` empty, raises `free.looking = 1` (with `free.line.long == 0`), and
+/// pauses inside `gives_back_unused`. CPU 1 then drops 8+4 aligned frames and calls `take()`.
+/// With `looking == 1`, CPU 1 must NOT refill a pocket; if `RefillWhileLooking` lets it refill,
+/// CPU 0's `wait_for` fires `PAGE: a pocket appeared while looking for unused pages`.
+fn pocket_refill_beside_look<const ONE: bool>() {
+    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+    have_pages();
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    runs(world.me(0));
+    let space = Space::<Loom<ONE>>::new(&mut top()).expect("space");
+    let me0 = world.me(0);
+    space
+        .change(&mut top(), &me0, |all, at| {
+            all.map(
+                at,
+                &me0,
+                VaRange {
+                    start: page(0),
+                    pages: Pages(16),
+                },
+                NewMapping {
+                    rights: Some(WRITE),
+                    mark: Mark::default(),
+                    what: Mapped::Private(None),
+                },
+            )?;
+            Ok::<_, MapError>(())
+        })
+        .expect("mapped");
+    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    // Drain every other frame before touching pages 0..3 so this drain cannot reclaim page 3.
+    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let spare: Vec<_> = all.drain(..16).collect();
+    drop(spare);
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    // Touch pages 0, 1, 2 so page 2 brings unused page 3 along without writing to it.
+    (0..3).for_each(|n| writes(&space, n, 1));
+    let left = Loom::<ONE>::memory().frames.free(&mut top().lend()).0;
+    for _ in 0..left {
+        all.push(take::<ONE>().expect("exact remaining frame"));
+    }
+    enable_pockets::<ONE>(Pages(4));
+
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        wait_for::<ONE>(1);
+        // Take the single page CPU 0 just returned so `buf8` + `buf4` are the only free frames.
+        let p3 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(1)).expect("returned page 3");
+        drop((buf8, buf4));
+        drain_here::<Loom<ONE>>(&mut top().lend());
+        let f1 = take::<ONE>().expect("frame while CPU 0 looks");
+        let filler =
+            Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
+        reach::<ONE>(2);
+        drop((f1, filler, p3));
+        Loom::<ONE>::memory().frames.empty_pocket(&mut top());
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+
+    on_pause(Some(|| {
+        on_pause(None);
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+    }));
+    let got0 = take::<ONE>();
+    on_pause(None);
+    assert!(got0.is_some(), "CPU 0 refused after CPU 1 took 1 of 4");
+    drop((got0, space));
     pocket_over(all);
 }
