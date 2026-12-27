@@ -58,7 +58,7 @@ use carrick_ladder::{
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
     packed::ForCarrick,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
-    run::{last_words, launch, launch_case, status, until, watched, within},
+    run::{last_words, launch, launch_case_once, status, until, watched, within},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -165,7 +165,8 @@ impl Program {
         Program {
             name: case.name,
             has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
-            launch: launch_case(case),
+            // Its image is an open file, and there are more programs than a Mac lets a process have files.
+            launch: launch_case_once(case),
             linux: record(case),
         }
     }
