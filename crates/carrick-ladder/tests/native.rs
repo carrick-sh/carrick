@@ -265,7 +265,9 @@ fn older_record_problems(
 fn older_linux_records_are_used_only_where_named() {
     use carrick_ladder::{
         facts::OlderLinuxVersion,
-        native::{older_record_path, record_path, record_path_for_linux},
+        native::{
+            RunDigest, ask_case, older_record_path, record_of, record_path, record_path_for_linux,
+        },
         programs::{Case, TargetArch},
     };
     use std::{collections::BTreeSet, fs};
@@ -301,6 +303,34 @@ fn older_linux_records_are_used_only_where_named() {
             record_path_for_linux(&case, arch, "6.12.115+deb13.1-cloud-amd64"),
             older_record_path(name, v612, arch),
             "6.12 must use its own record for {name}"
+        );
+        let real_case = carrick_ladder::facts::cases()
+            .find(|f| f.case.name == name)
+            .expect("case in facts")
+            .case;
+        let main_rec = record_of(&real_case, arch).expect("main record");
+        let main_run = RunDigest {
+            status: main_rec.status,
+            stdout_bytes: main_rec.stdout_bytes,
+            stdout_sha256: main_rec.stdout_sha256,
+            stdout: main_rec.stdout,
+            stderr_bytes: main_rec.stderr_bytes,
+            stderr_sha256: main_rec.stderr_sha256,
+            stderr: main_rec.stderr,
+        };
+        let got = ask_case(
+            &real_case,
+            arch,
+            "6.12.115+deb13.1-cloud-amd64",
+            &main_run,
+            |_, _, why| Err(why),
+        );
+        assert!(
+            matches!(
+                got,
+                Err(carrick_ladder::native::RecordError::OutputMismatch { .. })
+            ),
+            "agrees must use the 6.12 record for {name} (7.0 run must mismatch), got {got:?}"
         );
         assert_eq!(
             record_path_for_linux(&case, TargetArch::Aarch64, "6.12.115"),
@@ -556,10 +586,7 @@ fn agrees(
 ) {
     use carrick_ladder::{
         ask::{Answer, Answers},
-        native::{
-            self, NewRecords, RecordError, is_asked, record_from_run, record_of_on_linux,
-            record_path_for_linux,
-        },
+        native::{self, NewRecords, RecordError, ask_case, record_path_for_linux},
         programs::{Case, Form, TargetArch},
         take,
     };
@@ -605,21 +632,7 @@ fn agrees(
             as_its_cpu_says(&run, &kernel);
             return Ok(Answer::Same);
         }
-        let (form, case) = (case.form, &case.recorded_as());
-        let record = match record_of_on_linux(case, arch, &kernel) {
-            // It may say something else than its case does as process 1. So this is no record of that.
-            Err(why) if why.is_a_gap() && form != case.form => return Ok(Answer::Waits),
-            Err(why) if why.is_a_gap() => {
-                let observed = record_from_run(case, arch, kernel.clone(), &run)?;
-                return new_record(case, observed, why);
-            }
-            record => record?,
-        };
-        compare_run(&record, &kernel, &run)?;
-        if form == Form::First && !is_asked(&record, arch)? {
-            return new_record(case, record, RecordError::NothingRefused);
-        }
-        Ok(Answer::Same)
+        ask_case(case, arch, &kernel, &run, new_record)
     };
     let answers = Answers::default();
     // Each has a container of its own.

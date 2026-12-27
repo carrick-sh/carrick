@@ -155,6 +155,10 @@ carrick_wire::mistakes! {
     /// A CPU that has found nothing sees at once what another one has published.
     NobodyNeedsABarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published"
         says "CPU 1 has had no barrier"];
+    /// A CPU that is refused looks at the page table no more, though the refusal was an exception. So a kernel that has seen that the page
+    /// is there, and only asks again, does so for ever.
+    ARefusalIsNoBarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published" says "CPU 1 finds nothing",
+        "carrick-ladder threads::a_word_that_comes_after_the_cpu_has_refused_it" says "the word was there"];
     /// A CPU never sees a new page before somebody has published it.
     NothingIsThereTooEarly => ["carrick-ladder a_new_page_may_be_there_too_early"
         says "never saw a page too early"];
@@ -280,6 +284,8 @@ carrick_wire::mistakes! {
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.
     AllCpusAreOneCount => ["carrick-ladder a_program_alone_may_miss_many_places" says "one CPU hides it"];
+    /// The first program has names from a rare run, and all others don't get to say how they went (#5284).
+    TheFirstSpeaksForAll => ["carrick-ladder the_first_program_does_not_speak_for_all" says "only the first one missed any"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
@@ -544,6 +550,9 @@ carrick_wire::mistakes! {
     /// A `vfork` beside a busy thread is what the old carrick was so slow at, and a `fork` is timed in its place.
     AVforkIsTimedAsAFork => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
         says "what they are told"];
+    /// The children are timed in place of the thread's rounds. So a thread that hardly comes to its work beside forks seems fast.
+    OnlyTheChildrenAreTimed => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
+        says "what they are told"];
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
@@ -683,4 +692,7 @@ carrick_wire::mistakes! {
     /// `OlderLinuxVersion::try_new` accepts Linux 7.0 and later, allowing the main record to be shadowed.
     OlderLinuxAllowsSeven => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must be refused"];
+    /// `agrees` (`native::ask_case`) calls `record_of` directly instead of `record_of_on_linux`, ignoring older-Linux records.
+    AgreesIgnoresOlderLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
+        says "agrees must use the 6.12 record"];
 }

@@ -15,5 +15,13 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("set_tid_address")
             })
         },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            ..Facts::of(Case {
+                name: "set_tid_address-unwritable",
+                args: &["unwritable"],
+                ..Case::plain("set_tid_address")
+            })
+        },
     ],
 );

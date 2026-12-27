@@ -1,7 +1,9 @@
 //! What can go wrong in `fork.rs`, and who notices.
 carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
-    ALentSpaceIsACopy => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    ALentSpaceIsACopy => [
+        "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended",
+        "carrick-ladder a_vfork_costs_exactly_this" says "rights came back beside 0, where a child can be first at 0 pages"];
     /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
     ACopysMakerGoesOn => [
         "carrick-kernel model::lends::one::a_copy_leaves" says "a parent goes on, and its child has its space",
@@ -19,8 +21,9 @@ carrick_wire::mistakes! {
             says "LEAVE: a space goes, and a program still has it"];
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
-    AForkTakesFiveMore => ["carrick-ladder a_fork_costs_exactly_this"
-        says "in the machine's whole life, and 1004 are the most"];
+    AForkTakesFiveMore => [
+        "carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1004 are the most",
+        "carrick-ladder a_vfork_costs_exactly_this" says "in the machine's whole life, and 604 are the most"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
