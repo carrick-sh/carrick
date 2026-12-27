@@ -1,9 +1,9 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
     AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, HAS_ASKED, HOLDS, IS_HELD, LEFT_BELL,
-    MOST_TURNS, Machine, NOBODY, NOBODYS_TIME, OURS, ROW, Row, TAKEN_BACK, last_event, late, left,
-    record, ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total, trace_of,
-    turn,
+    MOST_TURNS, Machine, NOBODY, NOBODYS_TIME, OURS, RINGS_AFTER, ROW, Row, TAKEN_BACK, last_event,
+    late, left, record, ring_at, round_done, rounds, shared, spin_until, takes_a_busy_lock, total,
+    trace_of, turn,
 };
 use carrick_arch::{Arch, CpuId, KernelStack};
 use carrick_kernel::Launch;
@@ -109,15 +109,29 @@ impl Row<'_, '_, '_> {
     fn its_alarm_was_first(&mut self, is_asleep: &impl Fn() -> bool) {
         self.give_turn_to(1);
         HOLDS.store(true, Relaxed);
+        RINGS_AFTER.store(record().counter_hz / 20_000, Relaxed);
         let other = self.launch(Does::PassBesideAnAlarm);
-        // If the host is slow, the alarm may ring before that CPU sleeps. Then it's awake too, but this isn't what we want to see.
         let mut meetings = 0;
         while meetings < 100 {
             spin_until(|| IS_HELD.load(Acquire));
-            meetings += u32::from(is_asleep());
+            if is_asleep() {
+                meetings += 1
+            } else {
+                // The alarm rang before that CPU slept. It's awake too, but this isn't what we want to see. So the next one gives it twice as
+                // long.
+                let after = 2 * RINGS_AFTER.load(Relaxed);
+                assert!(
+                    after < record().counter_hz,
+                    "a CPU takes longer than 0.5 s to go to sleep, so this shows nothing"
+                );
+                RINGS_AFTER.store(after, Relaxed)
+            }
             HOLDS.store(meetings < 100, Relaxed);
             let wakes = self.wakes_for_a_turn(|_| IS_HELD.store(false, Release));
-            assert!(wakes == 0, "{wakes} wakes for one thread, and no CPU slept")
+            assert!(
+                wakes == 0,
+                "{wakes} wakes for one thread, and its CPU's alarm had woken that"
+            )
         }
         HAS_ASKED.store(false, Relaxed);
         self.wait_for_stacks(OURS);

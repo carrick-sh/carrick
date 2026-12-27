@@ -919,6 +919,9 @@ impl RunQueue {
         if (coming | (self.sliced.0 & eligible)) != 0 {
             return PutAction::Nothing;
         }
+        if wrong!(WakesACpuThatRuns) {
+            return PutAction::Wake(best);
+        }
         if wrong!(ASliceNeverEnds) {
             return PutAction::Nothing;
         }

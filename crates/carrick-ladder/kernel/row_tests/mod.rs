@@ -386,6 +386,8 @@ static LEFT_BELL: AtomicPtr<Bell> = AtomicPtr::new(null_mut());
 /// Each bell that rings keeps its CPU until the first thread says that it isn't held any more.
 static HOLDS: AtomicBool = AtomicBool::new(false);
 static IS_HELD: AtomicBool = AtomicBool::new(false);
+/// For [`Does::PassBesideAnAlarm`]: how long after it is set each alarm rings, on the CPUs' clock.
+static RINGS_AFTER: AtomicU64 = AtomicU64::new(0);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -1040,7 +1042,7 @@ impl ThreadRole<Machine> for Role {
             Does::PassBesideAnAlarm => {
                 let bell = Ref::new(&mut cx.at, bells(), Bell::new(false))?;
                 while HOLDS.load(Relaxed) {
-                    let soon = Ticks(Cpu::now().0 + record().counter_hz / 20_000);
+                    let soon = Ticks(Cpu::now().0 + RINGS_AFTER.load(Relaxed));
                     ring_at(&mut cx.at, &bell, Machine::clock(), soon);
                     self.pass(cx, 0)?
                 }
