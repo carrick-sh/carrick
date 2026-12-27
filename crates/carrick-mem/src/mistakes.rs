@@ -780,7 +780,9 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
         "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after",
         "carrick-ladder unused::a_touch_waits_for_a_fork_that_settles"
-            says "a child has a page that came in the middle of its fork"];
+            says "a child has a page that came in the middle of its fork",
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "a writer or reader went past a fork in progress"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
