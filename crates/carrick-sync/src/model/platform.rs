@@ -156,6 +156,12 @@ impl carrick_wire::Shared for Number {
     fn store(&self, v: u32, o: Ordering) {
         self.0.store(v, o)
     }
+    fn fetch_add(&self, v: u32, o: Ordering) -> u32 {
+        self.0.fetch_add(v, o)
+    }
+    fn fetch_sub(&self, v: u32, o: Ordering) -> u32 {
+        self.0.fetch_sub(v, o)
+    }
     fn fence() {
         fence(SeqCst)
     }

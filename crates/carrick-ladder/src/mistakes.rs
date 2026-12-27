@@ -344,6 +344,8 @@ carrick_wire::mistakes! {
         says "one part is missing"];
     /// CI runs the tests in parts, and a file of them is in none.
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
+    /// A part leaves out some tests by their names, and nobody asks who has them.
+    AHalfIsAWhole => ["carrick-ladder two_halves_are_one_part" says "the tests with a word are lost"];
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
@@ -475,8 +477,9 @@ carrick_wire::mistakes! {
     OneRoundOfHugePagesIsEnough => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
         says "127 for 300 rounds"];
     /// One turn of `touches` had huge pages and the other 9 didn't, and nobody warns.
-    OneGoodTurnHidesTheRest => ["carrick-ladder times::tests::every_round_needs_its_huge_pages"
-        says "one good turn"];
+    OneGoodTurnHidesTheRest => [
+        "carrick-ladder times::tests::every_round_needs_its_huge_pages" says "one good turn",
+        "carrick-ladder times::tests::half_of_the_turns_need_their_huge_pages" says "good turns"];
     /// A `touches` row took less than a second in Docker or others had the CPUs, and nobody says so.
     AShortMeasureSaysNothing => ["carrick-ladder times::tests::a_short_or_disturbed_measure_says_so"
         says "short run"];
@@ -496,6 +499,9 @@ carrick_wire::mistakes! {
     /// Processes have no list of mappings in common. So four threads seem to be as fast as four processes, and nobody hears that they
     /// stand in line.
     ThreadsAreTimedAsProcesses => ["carrick-ladder programs::tests::whoever_touches_is_told_all"
+        says "what they are told"];
+    /// A `vfork` beside a busy thread is what the old carrick was so slow at, and a `fork` is timed in its place.
+    AVforkIsTimedAsAFork => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
         says "what they are told"];
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"

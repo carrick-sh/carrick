@@ -13,8 +13,8 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_at_zero,
-    wall_clock,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -158,21 +158,42 @@ impl Link {
     }
     /// Sets the machine's wall clock right, if it isn't. False once every CPU has left. Only one thread calls it. Nobody runs code from
     /// there, so [`GuestRam::wrote`] needn't hear of it.
-    pub fn sets_the_clock(&self, wall: &dyn Fn() -> SystemTime) -> bool {
+    ///
+    /// Asks `wall` outside `Wire::vm`'s read lock so a slow or blocking embedder clock never blocks
+    /// `shutdown`, skips looks whose round-trip span exceeds 200 ms, and tracks the last written
+    /// [`carrick_wire::Setting`] on the host side.
+    pub fn sets_the_clock(
+        &self,
+        wall: &dyn Fn() -> SystemTime,
+        last: &mut carrick_wire::Setting,
+        board: &Board,
+    ) -> bool {
+        /// A look whose round-trip span exceeds this could be over 100 ms off and trigger a bogus jump.
+        const MAX_LOOK_SPAN: Duration = Duration::from_millis(200);
         let Some(wire) = self.wire.get() else {
             return true;
         };
-        let looks = |vm: &Vm| {
-            let hz = wire.hz();
-            let right = wall_at_zero(hz, || vm.now(), wall);
-            let clock = wall_clock(&wire.ram, &wire.record);
-            if let Some(setting) = clock.get().corrected(vm.now(), hz, right)
-                && !wrong!(NobodySetsTheClock)
-            {
-                clock.set(setting)
-            }
+        let hz = wire.hz();
+        let Some(right) =
+            wall_at_zero_if_prompt(hz, MAX_LOOK_SPAN, || wire.with_vm(|vm| vm.now()), wall)
+        else {
+            return wire.with_vm(|_| ()).is_some();
         };
-        wire.with_vm(looks).is_some()
+        let Some(now) = wire.with_vm(|vm| vm.now()) else {
+            return false;
+        };
+        if let Some(setting) = last.corrected(now, hz, right)
+            && !wrong!(NobodySetsTheClock)
+        {
+            let wall = wall_clock(&wire.ram, &wire.record);
+            wall.set(setting);
+            let advances = setting.advances_over(*last);
+            *last = setting;
+            if advances && wall.has_waiters() && !wrong!(HostTellsNobodyOfWallJump) {
+                board.wall_clock_changed();
+            }
+        }
+        true
     }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {

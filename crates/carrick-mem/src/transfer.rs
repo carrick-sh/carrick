@@ -191,7 +191,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                 [first, last]
             };
             for page in order {
-                let ready = self.space.resolve(at, me, page, Access::Write);
+                let ready = self.space.with_page(at, me, page, Access::Write, |_| {});
                 ready.map_err(|why| not_copied(why, self.done))?;
             }
         }
@@ -286,7 +286,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                     break Err(TouchError::Fault);
                 }
                 was_repaired = true;
-                match self.space.resolve(at, me, place(copied), access) {
+                match self.space.with_page(at, me, place(copied), access, |_| {}) {
                     Ok(()) => continue,
                     Err(why) => break Err(why),
                 }

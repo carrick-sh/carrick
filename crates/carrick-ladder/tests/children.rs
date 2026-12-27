@@ -343,16 +343,19 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
-            match (timed.memory, timed.threads) {
-                (Some(memory), _) => {
+            match (timed.memory, timed.beside, timed.threads) {
+                (Some(memory), _, _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
                 }
-                (None, Some(threads)) => {
+                (None, Some(beside), _) => {
+                    assert_eq!(says, beside.says(programs::Rounds(5)), "{}", few.name)
+                }
+                (None, None, Some(threads)) => {
                     let want = threads.says(programs::Rounds(5));
                     assert_eq!(says, want, "{}", few.name);
                     with_threads.push(few.name)
                 }
-                (None, None) => others.push(few.name),
+                (None, None, None) => others.push(few.name),
             }
             stop(machine);
         }
@@ -379,8 +382,8 @@ fn trees_writes_what_its_record_says() {
     let want = few.says(programs::Rounds(20));
     assert_eq!(want, says, "not what trees asks for");
 }
-/// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
-/// slice 4, and real Linux runs them in `tests/native.rs`.
+/// The same for what it only measures, once. `pairs-1` and `pairs-4` already run; `touches` rows with several threads wait until
+/// `touches_beside-threads` is no longer waiting for slice 4, and real Linux runs them in `tests/native.rs`.
 #[test]
 fn each_measured_program_runs() {
     let threads_wait = carrick_ladder::facts::programs()

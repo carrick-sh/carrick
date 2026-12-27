@@ -2,6 +2,9 @@
 crate::mistakes! {
     /// The host reads a request and doesn't care what else is in its slot.
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
+    /// The kernel names the stretch behind the one that it means. That one comes, and the program's own pages one after the other.
+    TheNextStretchIsMeant => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once"
+        says "the head of a file"];
     /// A request may name more than the host does in one go.
     AnyLengthPasses => ["carrick-wire every_malformed_slot_is_refused" says "in piece 12 passes"];
     /// The kernel asks for more than its ring holds. The host would write past the ring.
@@ -120,6 +123,10 @@ crate::mistakes! {
     ASettingIsReadRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
     ASettingIsSaidRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
     ASettingIsHeardRelaxed => ["carrick-wire model::holds::a_setting_is_whole" says "a setting in pieces"];
+    /// Host omits the full fence between setting the wall clock and checking `waiters`.
+    HostWallWaiterFenceMissing => ["carrick-wire model::holds::a_sleeper_never_misses_a_wall_setting" says "sleeper missed setting"];
+    /// Guest omits the full fence between registering in `waiters` and reading the wall clock.
+    GuestWallWaiterFenceMissing => ["carrick-wire model::holds::a_sleeper_never_misses_a_wall_setting" says "sleeper missed setting"];
 
     // What an arm64 CPU says of itself.
     /// A CPU without floating point says so with all ones, and that is more than enough.
