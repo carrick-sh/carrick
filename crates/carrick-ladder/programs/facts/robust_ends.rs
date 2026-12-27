@@ -9,6 +9,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints the status of a child whose list isn't there and goes on, and stops with 1 if another child ends otherwise",
+            ),
             ..Facts::of(Case {
                 name: "robust_ends-lists",
                 args: &["lists"],
