@@ -1533,6 +1533,37 @@ impl Rounds {
             &format!("{} rounds of {name}", self.rounds),
         )
     }
+    /// In each round, all of the parent's entries change at once as it forks, and then `parents` of them one after the other: each
+    /// that lets it write to a page again. The child has none that anybody would have to forget.
+    ///
+    /// For a page of its own the parent has to forget the old one, on every CPU. If the child has let go of the page, or has copied
+    /// it first, the parent's page stays and only the right to write comes back. `rights` says how often. arm64 tells every CPU of that
+    /// too, and x86-64 nobody (DESIGN.md 4.5). So what goes from every CPU and what comes back are exact together.
+    ///
+    /// On one CPU `rights` is exact by itself. There the parent goes on before its child begins, and copies its stack. On two, the child
+    /// may copy that first, in any round. What this compares is two machines, one with twice the rounds of the other. So the one may
+    /// have had it in none, and the other in all.
+    #[track_caller]
+    fn each_entry(&self, cpus: u32, name: &str, parents: i64, rights: i64) {
+        let did = |what: Count| self.more[what as usize];
+        let came_back = did(Count::RightBack);
+        let [least, most] = if cpus == 1 { [0, 0] } else { [-1, 2] };
+        let [least, most] = [least, most].map(|faster| (rights + faster) * self.rounds);
+        let untold = if cfg!(target_arch = "x86_64") {
+            came_back
+        } else {
+            0
+        };
+        let flushes = (1 + parents) * self.rounds - untold;
+        let mut wrong = String::new();
+        if !(least..=most).contains(&came_back) {
+            wrong += &format!("\nRightBack: {came_back}, and not {least} to {most}")
+        }
+        if did(Count::Flush) != flushes {
+            wrong += &format!("\nFlush: {}, and not {flushes}", did(Count::Flush))
+        }
+        Self::nothing_is(wrong, &format!("{} rounds of {name}", self.rounds))
+    }
     /// So many turns are enough for each round, and so many more for all that `costs` does only once. It's for more than one CPU,
     /// where the number depends on who is faster.
     ///
@@ -1644,9 +1675,6 @@ fn a_fork_costs_exactly_this() {
             // `clone`, the parent's `write` and `wait4`, the child's `read` and `exit_group`.
             (Count::Call, 5),
             (Count::Fault, parents + childs),
-            // All the parent's entries at once, as it forks. And then each that lets it write again: an entry that was there has
-            // to go from every CPU before another one comes. The child has none that could go.
-            (Count::Flush, 1 + parents),
             // A page that the parent writes to after the child has gone is its alone, so nobody copies it.
             (Count::PageCopied, copies),
             (Count::ListCopied, lists),
@@ -1685,7 +1713,10 @@ fn a_fork_costs_exactly_this() {
                     };
                     ([rounds * (1 + parent + child), lists], rounds)
                 });
-                rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
+                let pages = pages.map(|n| n as i64);
+                rounds.each_cost(&name, &cost(pages));
+                let [parent, .., after] = pages;
+                rounds.each_entry(cpus, &name, 1 + parent + after, after);
                 rounds.on(cpus, &name, TURNS)
             }
         }
@@ -1714,9 +1745,6 @@ fn a_start_costs_exactly_this() {
         // The parent's stack. The child's code and its stack, and then the new program's code. Its stack is there: the kernel has written
         // the strings to it. And whatever only the kernel reads for a program is no fault of the CPU's.
         (Count::Fault, 1 + 2 + 1),
-        // As after any fork: all the parent's entries at once, and then the one for its stack. The new program is in a space that no CPU
-        // has ever run in. So an `execve` has nothing to flush, however large the program is.
-        (Count::Flush, 1 + 1),
         (Count::PageCopied, copies),
         (Count::ListCopied, lists),
         (Count::FrameOut, frames),
@@ -1742,6 +1770,9 @@ fn a_start_costs_exactly_this() {
             });
             let name = format!("exec on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
+            // As after any fork, and the one page is the parent's stack. The new program is in a space that no CPU has ever run in. So an
+            // `execve` has nothing to flush, however large the program is.
+            rounds.each_entry(cpus, &name, 1, 0);
             rounds.on(cpus, &name, TURNS);
             if cpus == 1 {
                 let whole = rounds.whole.kernel;

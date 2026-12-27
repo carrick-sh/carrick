@@ -290,6 +290,42 @@ fn a_cpu_may_look_before_a_page_is_used() {
     })
 }
 
+/// A page may be written now, and nobody has flushed. Each CPU still has the old entry, until that refuses something there. Then only that
+/// one CPU looks again.
+#[test]
+fn a_refusal_makes_one_cpu_look_again() {
+    alone("a_refusal_makes_one_cpu_look_again", || {
+        static SPACE: OnceLock<Space> = OnceLock::new();
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            let here = va(0x1000);
+            let writes = || {
+                // SAFETY: nobody else is in that page, and it's there for ever.
+                let done = unsafe { FakeCpu::write_user_bytes(here, &[7]) };
+                done == 0
+            };
+            if cpu == CpuId(0) {
+                let [one, ..] = numbered(at);
+                let space = SPACE.get_or_init(|| Space::new(at));
+                space.show(at, here, Entry::Page(one, READ));
+                space.activate();
+                assert_eq!(load(here), Ok(ONE));
+                space.map(at, here, Entry::Page(one, WRITE))
+            }
+            both.wait();
+            let space = SPACE.get().expect("CPU 0 made it");
+            space.activate();
+            for turn in [CpuId(0), CpuId(1)] {
+                if cpu == turn {
+                    assert!(!writes(), "CPU {} looks again for another CPU", cpu.0);
+                    assert!(writes(), "CPU {} goes on refusing", cpu.0)
+                }
+                both.wait();
+            }
+        });
+    })
+}
+
 /// A copy that began before the flush is over when `wait` returns. So the old page may be used again. Each copy
 /// stops for a moment when it has found the page, so a flush that doesn't wait is over by then. It is of one word,
 /// because a CPU finds the page anew for every word, and a page has 512 of them.
@@ -471,16 +507,15 @@ fn a_write_needs_the_right_to_write() {
                 va: here,
                 access: Access::Write,
             };
-            for _ in 0..2 {
-                assert_eq!(load(here), Ok(0));
-                assert_eq!(write(), 4, "{WHY}");
-                assert_eq!(swap(0, 1), Err(Refused), "{WHY}");
-                assert_eq!(swap(5, 1), Err(Refused), "{WHY}");
-                assert_eq!(enter(&mut regs), fault, "{WHY}");
-                assert_eq!(regs.pc, code.get());
-                // The second time, the CPU doesn't know about this yet.
-                space.map(at, here, Entry::Page(data, WRITE));
-            }
+            assert_eq!(load(here), Ok(0));
+            assert_eq!(write(), 4, "{WHY}");
+            assert_eq!(swap(0, 1), Err(Refused), "{WHY}");
+            assert_eq!(swap(5, 1), Err(Refused), "{WHY}");
+            assert_eq!(enter(&mut regs), fault, "{WHY}");
+            assert_eq!(regs.pc, code.get());
+            assert_eq!(load(here), Ok(0));
+            // The CPU doesn't know about this before the flush.
+            space.map(at, here, Entry::Page(data, WRITE));
             space.flush(here);
             assert_eq!(enter(&mut regs), Trap::Syscall { imm: 0 });
             assert_eq!(swap(5, 1), Ok(3), "it wasn't there, so nothing changes");

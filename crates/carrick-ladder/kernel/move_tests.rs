@@ -343,7 +343,7 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
                 first.come()
             };
             let mut steps = None;
-            let mut has_it = || steps = Some(flushes() - before - 1);
+            let mut has_it = || steps = Some(flushes() - before);
             // The last page that moves, so all of the move is still to come.
             let (at, access) = match touches {
                 Touches::Beside => (place(BESIDE), Access::Write),
@@ -352,7 +352,7 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
             };
             // Not before it is in the line.
             let done = OneEach::during(Place::FallsAsleep, come, || {
-                OneEach::during(Place::Counts(Count::Flush), &mut has_it, || {
+                OneEach::during(Place::Counts(Count::RightBack), &mut has_it, || {
                     space.resolve(&mut cx.at, &cx.me, at, access)
                 })
             });

@@ -34,6 +34,18 @@ fn the_last_one_keeps_the_page() {
     passes("the_last_one_keeps_the_page", 5_000);
 }
 #[test]
+fn a_writer_beside_forks_flushes_for_copies_only() {
+    passes("a_writer_beside_forks_flushes_for_copies_only", 500);
+}
+#[test]
+fn a_fault_ends_on_another_cpu() {
+    passes("a_fault_ends_on_another_cpu", 2_000);
+}
+#[test]
+fn an_old_entry_does_no_harm() {
+    passes("an_old_entry_does_no_harm", 2_000);
+}
+#[test]
 fn a_right_never_opens_a_shared_page() {
     passes("a_right_never_opens_a_shared_page", 5_000);
 }

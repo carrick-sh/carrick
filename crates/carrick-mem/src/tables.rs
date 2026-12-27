@@ -10,7 +10,9 @@ use crate::{
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
 };
-use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
+use carrick_arch::{
+    Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Told, UserVa, VaRange,
+};
 use carrick_sync::{At, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
@@ -287,9 +289,45 @@ impl<S: Sys> Tables<S> {
         S::A::publish_entries();
         self.unpublished = false;
     }
+    /// If the program only gets the right to write to this one page, its entry says so after this. Then nobody else needs to hear of
+    /// it: a CPU that still has the old entry finds the same page there and may do less, and it looks again once it has refused
+    /// something. Where that isn't enough, [`Arch::may_write_now`] tells every CPU.
+    ///
+    /// Anything else changes nothing here, and goes the long way: the entry out, a flush, and the new one.
+    pub(crate) fn adds_write(
+        &mut self,
+        root: &<S::A as Arch>::Root,
+        mut turn: Turn<'_, S>,
+        to: Rights,
+    ) -> Result<(), NotOnlyARight> {
+        let entries = self.entries_of(turn.range).ok_or(NotOnlyARight)?;
+        let ([page], [entry]) = (turn.slots, entries) else {
+            return Err(NotOnlyARight);
+        };
+        S::step();
+        let Entry::Page(frame, had) = Pte::<S>::decode(entry.load(Relaxed)) else {
+            return Err(NotOnlyARight);
+        };
+        let to = turn.rights_now(to, page);
+        let is_the_pages = page.frame() == Some(frame) || wrong!(ARaiseTrustsTheEntry);
+        let runs_as_before = had.execute == to.execute || wrong!(ARaiseTakesAwayRunning);
+        if !is_the_pages || !runs_as_before || had.write || !to.write {
+            return Err(NotOnlyARight);
+        }
+        if !wrong!(ARaiseLeavesTheBlockClosed) {
+            turn.notes(page, to)
+        }
+        entry.store(Pte::<S>::encode(Entry::Page(frame, to)), Release);
+        S::count(Count::RightBack);
+        if S::A::may_write_now(root, turn.range.start) == Told::Everybody {
+            S::count(Count::Flush)
+        }
+        Ok(())
+    }
     /// Each page of the turn that is present gets other rights, or it goes out. `out` flushes if that changes an entry. That goes
     /// for a right that is only added, too: a CPU may still have the old entry, and refuse what is allowed now (Intel SDM Vol. 3,
-    /// 5.10.4.3; Arm 101811, section 8).
+    /// 5.10.4.3; Arm 101811, section 8). One call flushes once for all of its pages, so nobody has to find out by a fault, as with
+    /// [`adds_write`](Tables::adds_write).
     pub(crate) fn change(&mut self, mut turn: Turn<'_, S>, to: To, out: &mut Shootdown<'_, S>) {
         let Some(entries) = self.entries_of(turn.range) else {
             return;
@@ -334,6 +372,9 @@ impl<S: Sys> Tables<S> {
         }
     }
 }
+/// The page isn't there, or it's another one, or more than the right to write would change: [`adds_write`](Tables::adds_write).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NotOnlyARight;
 /// What [`fill`](Tables::fill) may find where it wants to write an entry.
 #[derive(Clone, Copy)]
 pub(crate) enum Old {

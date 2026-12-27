@@ -117,6 +117,13 @@ carrick_wire::mistakes! {
     /// A copy lets go of the page before it has moved the bytes. Then a flush doesn't wait for it.
     ThePageIsLetGoTooEarly => ["carrick-ladder nobody_is_left_in_an_old_page"
         says "a copy went on in a page that was gone"];
+    /// A CPU that has refused something finds the same old entry the next time.
+    ARefusedEntryStays => [
+        "carrick-ladder a_refusal_makes_one_cpu_look_again" says "goes on refusing",
+        "carrick-ladder rows::the_last_one_keeps_the_page" says "a fault that never ends"];
+    /// One CPU has refused something, and all of them find the new entry after that. Then no test would see that a CPU still has the
+    /// old one.
+    ARefusalIsForAll => ["carrick-ladder a_refusal_makes_one_cpu_look_again" says "looks again for another CPU"];
     /// A CPU that looks into the tables each time. A flush that is missing never shows.
     NothingIsRemembered => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
         says "forgot the old page by itself"];

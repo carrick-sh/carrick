@@ -604,9 +604,17 @@ carrick_wire::mistakes! {
         says "ParentBetween: frames, unused ones, copies"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
-    /// Whoever keeps its page may write to it again, and the CPUs aren't told.
-    RaisedRightDoesntFlush => ["carrick-ladder rows::the_last_one_keeps_the_page"
-        says "a fault that never ends"];
+    /// Whoever keeps its page may write to it again, and every CPU is interrupted for that (#5214).
+    ANewRightFlushes => [
+        "carrick-ladder rows::the_last_one_keeps_the_page" says "flushes for a right that comes back",
+        "carrick-ladder rows::a_writer_beside_forks_flushes_for_copies_only" says "its child has gone"];
+    /// A page may be written from now on and not run any more, and only the first of it counts. Other CPUs may still run it.
+    ARaiseTakesAwayRunning => ["carrick-ladder rights::a_right_that_goes_flushes" says "a CPU may still run the page"];
+    /// The entry names another page than the place does, and now one may even write there.
+    ARaiseTrustsTheEntry => ["carrick-ladder rights::a_right_is_for_the_page_in_its_place"
+        says "went past an entry for another page"];
+    /// The next fork doesn't look at that block. So the child has a page that its parent still writes to.
+    ARaiseLeavesTheBlockClosed => ["carrick-ladder rows::an_old_entry_does_no_harm" says "AFork"];
     /// A mapping gets the right to write, and so does the entry of a page that others have too.
     ProtectOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
@@ -863,7 +871,8 @@ carrick_wire::mistakes! {
     PagesGoBeforeTheFlush => [
         "carrick-ladder unmap_beside_a_copy" says "a copy writes to a page that goes back",
         "carrick-ladder rows::unmap_beside_a_copy" says "a copy writes to a page that goes back"];
-    /// A CPU that remembers the page without the new right goes on refusing.
+    /// A CPU that remembers the page without the new right refuses once more. That is right for one page that somebody writes to:
+    /// `Tables::adds_write`. But here it may be a whole mapping, and one flush does for all of it.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there
     /// `a_right_goes_everywhere` fails too.

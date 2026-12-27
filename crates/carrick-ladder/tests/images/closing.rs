@@ -673,6 +673,9 @@ struct Cost {
     calls: u64,
     faults: u64,
     flushes: u64,
+    /// Pages that one may write to again, and nobody is told. On arm64 everybody is, and `flushes` has them too. `None` if nobody has
+    /// asked that CPU yet.
+    rights: Option<u64>,
     copied: u64,
     frames: u64,
 }
@@ -714,6 +717,7 @@ const COSTS: [Line; 8] = [
             calls: 40,
             faults: 0,
             flushes: 0,
+            rights: Some(0),
             copied: 0,
             frames: 0,
         }),
@@ -721,6 +725,7 @@ const COSTS: [Line; 8] = [
             calls: 40,
             faults: 0,
             flushes: 0,
+            rights: None,
             copied: 0,
             frames: 0,
         }),
@@ -730,7 +735,8 @@ const COSTS: [Line; 8] = [
         x86_64: Some(Cost {
             calls: 9,
             faults: 27,
-            flushes: 11,
+            flushes: 8,
+            rights: Some(3),
             copied: 10,
             frames: 23,
         }),
@@ -738,6 +744,7 @@ const COSTS: [Line; 8] = [
             calls: 9,
             faults: 29,
             flushes: 14,
+            rights: None,
             copied: 11,
             frames: 24,
         }),
@@ -748,6 +755,7 @@ const COSTS: [Line; 8] = [
             calls: 37,
             faults: 135,
             flushes: 6,
+            rights: Some(0),
             copied: 11,
             frames: 35,
         }),
@@ -755,6 +763,7 @@ const COSTS: [Line; 8] = [
             calls: 35,
             faults: 117,
             flushes: 11,
+            rights: None,
             copied: 10,
             frames: 32,
         }),
@@ -765,6 +774,7 @@ const COSTS: [Line; 8] = [
             calls: 37,
             faults: 135,
             flushes: 6,
+            rights: Some(0),
             copied: 11,
             frames: 35,
         }),
@@ -772,6 +782,7 @@ const COSTS: [Line; 8] = [
             calls: 35,
             faults: 117,
             flushes: 11,
+            rights: None,
             copied: 10,
             frames: 32,
         }),
@@ -782,6 +793,7 @@ const COSTS: [Line; 8] = [
             calls: 51,
             faults: 168,
             flushes: 6,
+            rights: Some(0),
             copied: 11,
             frames: 37,
         }),
@@ -789,6 +801,7 @@ const COSTS: [Line; 8] = [
             calls: 49,
             faults: 155,
             flushes: 11,
+            rights: None,
             copied: 10,
             frames: 34,
         }),
@@ -799,6 +812,7 @@ const COSTS: [Line; 8] = [
             calls: 56,
             faults: 181,
             flushes: 6,
+            rights: Some(0),
             copied: 11,
             frames: 38,
         }),
@@ -806,6 +820,7 @@ const COSTS: [Line; 8] = [
             calls: 54,
             faults: 165,
             flushes: 11,
+            rights: None,
             copied: 10,
             frames: 35,
         }),
@@ -816,6 +831,7 @@ const COSTS: [Line; 8] = [
             calls: 421,
             faults: 181,
             flushes: 6,
+            rights: Some(0),
             copied: 11,
             frames: 38,
         }),
@@ -823,6 +839,7 @@ const COSTS: [Line; 8] = [
             calls: 419,
             faults: 165,
             flushes: 11,
+            rights: None,
             copied: 10,
             frames: 35,
         }),
@@ -833,6 +850,7 @@ const COSTS: [Line; 8] = [
             calls: 173,
             faults: 513,
             flushes: 10,
+            rights: Some(0),
             copied: 32,
             frames: 124,
         }),
@@ -840,6 +858,7 @@ const COSTS: [Line; 8] = [
             calls: 176,
             faults: 463,
             flushes: 15,
+            rights: None,
             copied: 31,
             frames: 130,
         }),
@@ -895,16 +914,18 @@ fn what_a_start_costs() {
                 "{}",
                 line.does
             );
+            let listed = match host() {
+                TargetArch::X86_64 => line.x86_64,
+                TargetArch::Aarch64 => line.aarch64,
+            };
+            let asked = listed.is_none_or(|listed| listed.rights.is_some());
             let costs = Cost {
                 calls: each(Count::Call),
                 faults: each(Count::Fault),
                 flushes: each(Count::Flush),
+                rights: asked.then(|| each(Count::RightBack)),
                 copied: each(Count::PageCopied),
                 frames: each(Count::FrameOut),
-            };
-            let listed = match host() {
-                TargetArch::X86_64 => line.x86_64,
-                TargetArch::Aarch64 => line.aarch64,
             };
             if listed != Some(costs) {
                 wrong.push(format!(
