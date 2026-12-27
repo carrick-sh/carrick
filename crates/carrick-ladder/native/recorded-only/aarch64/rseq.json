@@ -1,7 +1,7 @@
 {
   "program": "rseq",
   "arch": "aarch64",
-  "program_sha256": "ebc56a79408ab088cbf45b24d28875504af74eba47fbe43ed5f50d4b602fbdaa",
+  "program_sha256": "50b630fccaf3491efced3df1a1cd0b103105f7f226340e21504c0a216ad9fcb4",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0bd3b20283178d687aca8176d33bdeba315fc2560b62a81aec041641ed258e88",
+    "by_sha256": "a95ae7a8639abf543a8482c87421f5a05136d5be7593f92120fc09201920e078",
     "noticed": [
       64,
       98,

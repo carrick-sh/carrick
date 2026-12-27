@@ -296,7 +296,17 @@ impl<S: Sys> Pipe<S> {
         turn: impl FnOnce(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, PipeEnd>,
     ) -> Result<Turn, PipeEnd> {
         self.turn.with(at, me, Until::default(), |ring, at| {
+            #[cfg(carrick_planted)]
+            let tracks_turn = carrick_mem::later::Later::<S>::pipe_turn_mistake();
+            #[cfg(carrick_planted)]
+            if tracks_turn {
+                S::memory().later.enter_pipe_turn(at);
+            }
             let end = turn(ring, at);
+            #[cfg(carrick_planted)]
+            if tracks_turn {
+                S::memory().later.leave_pipe_turn(at);
+            }
             if wrong!(AFaultTellsNobody) && end.is_err() {
                 return end;
             }

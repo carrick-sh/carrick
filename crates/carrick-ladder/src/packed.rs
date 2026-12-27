@@ -59,7 +59,12 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
-            ..crate::run::by_its_name(case.features(), self.image.clone(), &args, &env)
+            ..crate::run::by_its_name(
+                carrick_linux::Features::default(),
+                self.image.clone(),
+                &args,
+                &env,
+            )
         })
     }
 }
