@@ -26,11 +26,7 @@ arguments! {
     }
 }
 
-fn exists<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    who: Option<Tid>,
-) -> Result<(), Errno> {
+fn exists<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Errno> {
     match who {
         None => Ok(()),
         Some(who) => me
