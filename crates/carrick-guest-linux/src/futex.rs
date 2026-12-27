@@ -19,9 +19,9 @@ use carrick_linux_abi::{
     FutexOperation, TimeSpec,
 };
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
-use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, RearmEnd, Top, Until};
+use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
-use table::{Awake, Moves, Rack, Table, WakeTwo, Want};
+use table::{Awake, Moves, Rack, RetryLook, Table, WaitEnd, WakeTwo, Want};
 
 mod table;
 #[cfg(test)]
@@ -323,9 +323,10 @@ fn wait<S: Sys>(
     } else {
         Cut::Restarts
     };
-    let mut was_woken = false;
+    let mut retry = RetryLook::Read;
     waits(cx, me, cut, |cx| {
-        let is_again = core::mem::take(&mut was_woken) && !wrong!(ASignalReadsTheNumberAgain);
+        let prev_look = core::mem::replace(&mut retry, RetryLook::Read);
+        let is_again = prev_look == RetryLook::Skip && !wrong!(ASignalReadsTheNumberAgain);
         loop {
             let container = cx.process().container().number();
             let key = Key::new(container, &cx.space, &mut cx.at, &cx.me, at, among);
@@ -353,7 +354,7 @@ fn wait<S: Sys>(
                         expected,
                         look,
                     )
-                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
+                    .map(|r| table::finish_plain(r, prev_look)),
                 FutexTime::Moment(deadline) => me
                     .futexes()
                     .0
@@ -368,7 +369,7 @@ fn wait<S: Sys>(
                         expected,
                         look,
                     )
-                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
+                    .map(|r| table::finish_plain(r, prev_look)),
                 FutexTime::Wall(wall) => {
                     let kernel = cx.kernel();
                     let thread = cx.thread();
@@ -393,6 +394,7 @@ fn wait<S: Sys>(
                         whom,
                         until,
                         expected,
+                        prev_look,
                         look,
                         |at, ended| {
                             use core::ops::ControlFlow::{Break, Continue};
@@ -429,20 +431,12 @@ fn wait<S: Sys>(
                 }
             };
             match result {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(
-                    RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
-                )) => {
+                Ok(WaitEnd::Woken) => return Ok(()),
+                Ok(WaitEnd::TimedOut) => {
                     return Err(Errno::ETIMEDOUT.into());
                 }
-                Ok(Err(RearmEnd::BeforeQueue(why))) => {
-                    was_woken = wrong!(WallAlertBeforeQueueSkipsLook)
-                        && !is_again
-                        && matches!(why, Ended::Attention(_));
-                    return Err(NotYet::Ended(why));
-                }
-                Ok(Err(RearmEnd::AfterQueue(why))) => {
-                    was_woken = !is_again && matches!(why, Ended::Attention(_));
+                Ok(WaitEnd::Ended { why, retry: next }) => {
+                    retry = next;
                     return Err(NotYet::Ended(why));
                 }
                 Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),

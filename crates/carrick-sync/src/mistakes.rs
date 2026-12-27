@@ -190,6 +190,10 @@ carrick_wire::mistakes! {
     OverIsNeverAsked => [
         "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
         "carrick-sync gate::looks::a_new_sleeper_walks_past_nobody" says "idle hold walks past nobody"];
+    /// A sorted queue keeps scanning past the first non-ready waiter instead of stopping.
+    SortedScansAll => [
+        "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"
+            says "sorted settle scanned past the first non-ready waiter"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
