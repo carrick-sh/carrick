@@ -44,7 +44,9 @@ carrick_wire::mistakes! {
     /// A sleeper looks at the number before it takes the lock. In between somebody changes it and wakes nobody, and then it sleeps for ever.
     LooksBeforeTheLock => [
         "carrick-kernel model::futexes::many::a_store_then_a_wake" says "a thread sleeps for ever",
-        "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever"];
+        "carrick-kernel model::futexes::one::a_store_then_a_wake" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::many::one_held_up_sees_the_change" says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::one_held_up_sees_the_change" says "a thread sleeps for ever"];
     /// A store to a copied page skips flushing the sleeper's CPU translation before waking.
     AStoreToANewPageSkipsFlush => [
         "carrick-kernel model::futexes::many::a_store_to_a_new_page" says "a thread sleeps for ever",
