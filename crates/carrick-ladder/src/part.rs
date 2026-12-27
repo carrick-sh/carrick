@@ -78,18 +78,34 @@ pub fn parts_of(job: &[&str]) -> Option<usize> {
     (has.eq(whole) || wrong!(APartNeedntStart)).then_some(of)
 }
 
-/// Which of these test files aren't in exactly one of the parts, by what `scripts/checks.sh` asks cargo for in each. Crates
-/// too.
-pub fn not_in_one(files: &[String], parts: &[Vec<String>]) -> Vec<String> {
+/// Which of these aren't in exactly one of the parts, by what `scripts/checks.sh` asks cargo for in each: files of tests, crates, or
+/// kinds of tests such as `--lib`.
+pub fn not_in_one(all: &[String], parts: &[Vec<String>]) -> Vec<String> {
     let mut asked: Vec<_> = parts.iter().flatten().collect();
     if wrong!(AFileIsInNoPart) {
         asked.retain(|name| *name != "stumble");
     }
-    let times = |file: &String| asked.iter().filter(|name| **name == file).count();
-    files
-        .iter()
-        .filter(|file| times(file) != 1)
-        .map(|file| format!("{file}: in {} parts", times(file)))
+    let times = |one: &String| asked.iter().filter(|name| **name == one).count();
+    all.iter()
+        .filter(|one| times(one) != 1)
+        .map(|one| format!("{one}: in {} parts", times(one)))
+        .collect()
+}
+
+/// The lines that a workflow needs to start each part of `checks`, however many there are. The script says which.
+pub const STARTS_CHECKS: [&str; 5] = [
+    "parts=$(scripts/checks.sh parts)",
+    "echo \"checks=$parts\" | tee -a \"$GITHUB_OUTPUT\"",
+    "checks: ${{ steps.checks.outputs.checks }}",
+    "part: ${{ fromJSON(needs.what.outputs.checks) }}",
+    "- run: scripts/checks.sh ${{ matrix.part }}",
+];
+/// Which of these a workflow lacks.
+pub fn checks_not_started(workflow: &str) -> Vec<&'static str> {
+    let lacks = |line: &&str| !workflow.lines().any(|its| its.trim() == *line);
+    let lines = STARTS_CHECKS.into_iter().filter(lacks);
+    lines
+        .filter(|_| !wrong!(APartOfTheChecksIsForgotten))
         .collect()
 }
 
@@ -157,6 +173,17 @@ mod tests {
             assert_eq!(parts(wrong), None, "{wrong}");
         }
         assert_eq!(parts_of(&[]), None);
+    }
+
+    #[test]
+    fn a_workflow_that_forgets_the_checks_is_noticed() {
+        let whole = STARTS_CHECKS.map(|line| format!("    {line}\n"));
+        assert_eq!(checks_not_started(&whole.concat()), [""; 0]);
+        for (at, line) in STARTS_CHECKS.iter().enumerate() {
+            let mut lacks = whole.clone();
+            lacks[at] = format!("    # {line}\n");
+            assert_eq!(checks_not_started(&lacks.concat()), [*line], "forgotten");
+        }
     }
 
     /// The jobs of a workflow, each with its lines.

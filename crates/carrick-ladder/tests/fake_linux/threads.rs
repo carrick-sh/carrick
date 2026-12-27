@@ -424,33 +424,28 @@ fn a_clone_without_memory_is_refused() {
         stop(host)
     })
 }
-/// Each is counted, and nobody dies of it: a sleep with a time, the other operations of futex(2), its two newer calls, a thread with folders
-/// of its own, and a program that wants to be another one, from a thread that isn't its first.
+/// Each is counted, and nobody dies of it: the operations of futex(2) for locks that know their owner, its two newer calls, a thread with
+/// folders of its own, and a program that wants to be another one, from a thread that isn't its first.
 /// No mistake: checks that each unwritten thread call and flag answers ENOSYS and is counted.
 #[test]
 fn what_isnt_written_is_counted() {
     const FOLDERS: u32 = 0x200;
-    const FD: u32 = 2;
-    /// FUTEX_LOCK_PI2.
-    const LAST: u32 = 13;
-    /// How long a sleep may last goes by the clock on the wall.
-    const REALTIME: u32 = 256;
+    /// Operations for locks that know their owner: LOCK_PI..=TRYLOCK_PI, WAIT_REQUEUE_PI..=LOCK_PI2.
+    const OF_AN_OWNER: [u32; 6] = [6, 7, 8, 11, 12, 13];
     const FUTEX_WAITV: u64 = 449;
     const FUTEX_WAIT: u64 = 455;
     let own_folders = [CLONE, u64::from(A_THREAD & !FOLDERS), with_a_fourth(0, 0)];
-    let time = [FUTEX, with_a_third(WORD, 0), with_a_fourth(WAIT, TAKES)];
     let mut all = Family::new();
     let second = all.here();
     all.asks([EXECVE, FAR, 0], Errno::ENOSYS.into());
     all.leaves();
     let begins = all.here();
     let mut unwritten = 1;
-    let others = (FD..=LAST + 1).chain([WAIT | REALTIME, WAKE | REALTIME, u32::MAX]);
     let newer = [FUTEX_WAITV, FUTEX_WAIT].map(|call| [call, WORD.into(), 1]);
-    for call in [time, own_folders]
+    for call in [own_folders]
         .into_iter()
         .chain(newer)
-        .chain(others.map(|other| futex(WORD, other, 0)))
+        .chain(OF_AN_OWNER.into_iter().map(|other| futex(WORD, other, 0)))
     {
         all.asks(call, Errno::ENOSYS.into());
         unwritten += 1
@@ -602,8 +597,9 @@ fn an_exec_clears_a_siblings_temporary_mask() {
         stop(host)
     })
 }
-/// `FUTEX_WAIT_BITSET` without a time and with all bits set sleeps like `FUTEX_WAIT`, with `FUTEX_CLOCK_REALTIME` or without, and
-/// private or not. With a time, or without all bits set, it stays unwritten.
+/// `FUTEX_WAIT_BITSET` sleeps like `FUTEX_WAIT` when all bits are set, with `FUTEX_CLOCK_REALTIME` or without, and private or not.
+/// A zero mask is EINVAL, and an expired time is ETIMEDOUT.
+/// No mistake: exercises `FUTEX_WAIT_BITSET` with and without `FUTEX_CLOCK_REALTIME` and `FUTEX_PRIVATE_FLAG`.
 #[test]
 fn a_wait_with_all_bits_sleeps_and_wakes() {
     const WAIT_BITSET: u32 = 9;
@@ -637,9 +633,9 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
         all.asks(futex(WORD, wake_op, 1), so_many(1));
         all.does(wait_all(NUMBER, WAIT_BITSET | CLOCK_REALTIME, id, 0));
         all.finds_at(NUMBER.into(), 0);
-        // With a time or without all bits set, it stays unwritten.
-        all.asks(wait_all(WORD, wait_op, 0, TAKES), Errno::ENOSYS.into());
-        all.asks(futex(WORD, wait_op, 0), Errno::ENOSYS.into());
+        // Zero bits is EINVAL, and a time of 0 is already over.
+        all.asks(wait_all(WORD, wait_op, 0, TAKES), Errno::ETIMEDOUT.into());
+        all.asks(futex(WORD, wait_op, 0), Errno::EINVAL.into());
     }
     all.ends();
     alone("threads::a_wait_with_all_bits_sleeps_and_wakes", || {
@@ -649,10 +645,7 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
         let last = slow.news.last();
         assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
         let counted = host.counts()[Count::UnknownCall as usize];
-        assert_eq!(
-            counted, 8,
-            "only the timed and partial-bit waits are unwritten"
-        );
+        assert_eq!(counted, 0, "nothing here is unwritten");
         stop(host)
     })
 }
