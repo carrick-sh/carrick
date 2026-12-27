@@ -382,8 +382,8 @@ fn trees_writes_what_its_record_says() {
     let want = few.says(programs::Rounds(20));
     assert_eq!(want, says, "not what trees asks for");
 }
-/// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
-/// slice 4, and real Linux runs them in `tests/native.rs`.
+/// The same for what it only measures, once. `pairs-1` and `pairs-4` already run; `touches` rows with several threads wait until
+/// `touches_beside-threads` is no longer waiting for slice 4, and real Linux runs them in `tests/native.rs`.
 #[test]
 fn each_measured_program_runs() {
     let threads_wait = carrick_ladder::facts::programs()
