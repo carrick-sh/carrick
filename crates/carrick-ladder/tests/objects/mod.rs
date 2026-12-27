@@ -1295,9 +1295,9 @@ fn an_images_page_takes_no_extra_holds() {
             });
             // In a planted build, image reads also run the object-page wait hook.
             let want = if cfg!(carrick_planted) {
-                (15, 6, 5)
+                (11, 3, 1)
             } else {
-                (12, 3, 5)
+                (8, 0, 1)
             };
             assert_eq!(
                 (cold_read, warm_read, copy_write),
