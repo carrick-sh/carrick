@@ -587,4 +587,7 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
+    /// The known Linux 6.12 poll-after-failed-write rule excuses any poll revents mismatch.
+    KnownRuleExcusesAnyPollDiff => ["carrick-ladder known_rule_poll_after_failed_write_counts_and_is_strict"
+        says "known rule must not excuse other poll bits"];
 }

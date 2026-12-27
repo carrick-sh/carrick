@@ -1,4 +1,4 @@
-//! Tests for random syscall sequences, typed rules, and planted-mistake detection (#5193).
+//! Tests for random syscall sequences and typed known-difference rules (#5193).
 use carrick_ladder::{
     programs::TargetArch,
     random::{
@@ -24,6 +24,7 @@ fn step(op: u8, flags: u8) -> Step {
     }
 }
 
+/// No mistake: verifies determinism of the SplitMix64 generator and CBAT encoder in random.rs.
 #[test]
 fn same_seed_gives_same_sequence_and_batch() {
     for arch in TargetArch::ALL {
@@ -75,43 +76,8 @@ fn known_rule_poll_after_failed_write_counts_and_is_strict() {
         Some(DiffKind {
             op: Some(OP_POLL),
             kind: MismatchKind::ReturnVal,
-        })
+        }),
+        "known rule must not excuse other poll bits"
     );
     assert_eq!(rules2.poll_after_failed_pipe_write, 0);
-}
-
-/// Proves that `random-calls` catches all 10 planted descriptor and pipe mistakes within
-/// `PLANTED_BUDGET` (250) seeds, without running any of their own unit tests.
-#[cfg(all(carrick_planted, target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn planted_descriptor_and_pipe_mistakes_are_caught() {
-    use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
-    use std::process::Command;
-
-    // Skip if this test itself was invoked by `scripts/mistakes.sh` with a single mistake planted.
-    if std::env::var_os("CARRICK_PLANTED").is_some() {
-        return;
-    }
-
-    let bin = env!("CARGO_BIN_EXE_random-calls");
-    for &mistake in PLANTED_MISTAKES {
-        let out = Command::new(bin)
-            .env("CARRICK_PLANTED", mistake)
-            .args([
-                "--seed",
-                "1",
-                "--count",
-                &PLANTED_BUDGET.to_string(),
-                "--max-diffs",
-                "1",
-            ])
-            .output()
-            .expect("run random-calls");
-        assert!(
-            !out.status.success(),
-            "random-calls failed to catch {mistake} within {PLANTED_BUDGET} seeds!\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-    }
 }

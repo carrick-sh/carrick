@@ -20,6 +20,37 @@ fn main() -> std::process::ExitCode {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--prove-planted" => {
+                use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
+                let exe = env::current_exe().expect("current exe");
+                for &mistake in PLANTED_MISTAKES {
+                    let out = std::process::Command::new(&exe)
+                        .env("CARRICK_PLANTED", mistake)
+                        .args([
+                            "--seed",
+                            "1",
+                            "--count",
+                            &PLANTED_BUDGET.to_string(),
+                            "--max-diffs",
+                            "1",
+                        ])
+                        .output()
+                        .expect("spawn random-calls");
+                    if out.status.success() {
+                        eprintln!(
+                            "FAIL: {mistake} was NOT caught within {PLANTED_BUDGET} seeds!\n{}",
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    eprintln!("OK: caught {mistake}");
+                }
+                eprintln!(
+                    "all {} planted mistakes caught within {PLANTED_BUDGET} seeds",
+                    PLANTED_MISTAKES.len()
+                );
+                return ExitCode::SUCCESS;
+            }
             "--build-play" => {
                 use carrick_ladder::programs::{self, ProgramKind, Spec, TargetArch};
                 let spec = Spec {

@@ -16,7 +16,7 @@ use crate::{
 use carrick::{End, How, Machine, Stdin, Stdio, System};
 #[cfg(target_os = "linux")]
 use carrick_bare::build_kernel;
-use carrick_wire::{Writer, record};
+use carrick_wire::{Writer, record, wrong};
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::{
@@ -1082,6 +1082,12 @@ fn matches_poll_after_failed_write(
         let l_rev = u16::from(lb[base + 6]) | (u16::from(lb[base + 7]) << 8);
         let c_rev = u16::from(cb[base + 6]) | (u16::from(cb[base + 7]) << 8);
         if l_rev != c_rev {
+            if wrong!(KnownRuleExcusesAnyPollDiff) {
+                if l_rev != 0 && c_rev == 0 {
+                    dropped_ready += 1;
+                }
+                continue;
+            }
             // Only POLLIN / POLLRDNORM may be present on Linux 6.12 and absent on carrick.
             if (l_rev & !POLLIN_RDNORM) != (c_rev & !POLLIN_RDNORM) {
                 return false;
