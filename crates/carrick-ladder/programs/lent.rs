@@ -68,7 +68,8 @@ fn ends() {
     let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], answers, 0));
     set(&WORD, 5);
     // If somebody kills it, nobody answers.
-    until(|| get(&ANSWER) != 0 || has_gone(child));
+    // It looks for that each time, so that the calls that it makes aren't a matter of luck.
+    until(|| has_gone(child) || get(&ANSWER) != 0);
     say(b"  the child has seen a 5, and says ", get(&ANSWER) as i64);
     ended(child, 0);
 
@@ -102,7 +103,7 @@ fn ends() {
         let with = &raw const ends as u64;
         let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], outlives, with));
         // Its child has to know who its parent was.
-        until(|| get(&ANSWER) == 1 || has_gone(child));
+        until(|| has_gone(child) || get(&ANSWER) == 1);
         set(&WORD, 8);
         exit(9)
     }
