@@ -19,26 +19,49 @@ old=85e541fd9d6af5e03995daae40753e564a85d334
 git cat-file -e "$old" 2>/dev/null || git fetch -q --depth 1 origin "$old"
 git worktree add --detach "$folder/before" HEAD
 git -C "$folder/before" checkout "$old" -- crates/carrick-kernel/src crates/carrick-guest-linux/src
-# The way into the kernel at the start of a cache line, and nothing else than in `after`.
-git worktree add --detach "$folder/aligned" HEAD
-sed -i 's/^syscall_entry:/.balign 64\n&/' "$folder/aligned/crates/carrick-cpu-x86/src/cpu/entry.s"
-git -C "$folder/aligned" diff | cat
-aligned=$folder/aligned
 after=$(pwd)
 before=$folder/before
 git -C "$before" diff --cached --stat
-for side in "$before" "$after" "$aligned"; do
+for side in "$before" "$after"; do
     (cd "$side" && cargo build --locked --release -p carrick-ladder --bin against-docker --example alone)
 done
-# What may lose comes first, in case the job's time runs out.
-for one in "calls before" "calls after" "calls aligned" "pairs-4 before" "pairs-4 after" "forks before" "forks after" \
-    "lines before" "lines after" "calls before" "calls after" "calls aligned" "pairs-4 before" "pairs-4 after" \
-    "pingpong=$rounds after" "phases-change after" "phases-20 after" "phases-100 after" "pairs-1 after" "forks before" "forks after" \
-    "debian-sort before" "debian-sort after"; do
-    side=${one#* }
-    what=${one% *}
+cpus=$(lscpu -p=CPU,CORE | grep -v '^#' | sort -t, -k2,2n -u | head -2 | cut -d, -f1 | paste -sd,)
+# When a CPU of the guest halts: how long until it goes on, and did KVM poll all that time, or did the thread sleep? In microseconds.
+cat >"$folder/poll.bt" <<'BT'
+tracepoint:kvm:kvm_vcpu_wakeup /pid == $1/ {
+  @halts[args->waited ? "slept" : "only polled"] = count();
+  @us[args->waited ? "slept" : "only polled"] = sum(args->ns / 1000);
+}
+interval:s:15 { exit(); }
+BT
+cat /sys/module/kvm/parameters/halt_poll_ns
+for side in before after; do
     eval "tree=\$$side"
     echo "
+== $side, pingpong once, traced"
+    mkfifo "$folder/go"
+    sh -c "read -r _ <'$folder/go'; cd '$tree'; exec taskset -c '$cpus' target/release/examples/alone pingpong=$rounds 1" >"$folder/run" &
+    runs=$!
+    sudo bpftrace "$folder/poll.bt" "$runs" >"$folder/polls" 2>&1 &
+    trace=$!
+    until grep -q Attach "$folder/polls"; do sleep 0.2; kill -0 "$trace"; done
+    sleep 1
+    echo >"$folder/go"
+    wait "$runs"
+    runs=
+    grep took "$folder/run"
+    wait "$trace" || true
+    grep '^@' "$folder/polls"
+    rm "$folder/go"
+done
+# What may lose, by turns.
+for turn in 1 2 3; do
+    for what in calls pairs-4 forks; do
+        for side in before after; do
+            eval "tree=\$$side"
+            echo "
 == $side, beside Docker, ten turns: $what"
-    (cd "$tree" && target/release/against-docker "$what") || echo "it ended with $?"
+            (cd "$tree" && target/release/against-docker "$what") || echo "it ended with $?"
+        done
+    done
 done
