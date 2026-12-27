@@ -1,0 +1,43 @@
+{
+  "program": "lent",
+  "arch": "aarch64",
+  "program_sha256": "6327768e4d92d99ad5f715bdbc87c334a4f24cdc83dc631361e27315b3fae9d5",
+  "args": [
+    "stops"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1075,
+  "stdout_sha256": "ac9b1a0a015e386224b145d4e3c87f5dfa8cddf3733208abf5d9eb127d65f9ca",
+  "stdout": "a process waits for its child, and gets SIGSTOP\n  its other thread runs on 1\n  its first one is still in its call 1\n  its parent hears of a stop 0\n the child lets go\n  its parent hears of a stop 1\n  the first thread has gone on 0\n  the other one runs on 0\n  after SIGCONT, its end 1792\nits other thread alone gets it, with `tgkill`\n  its other thread runs on 0\n  its first one is still in its call 1\n  its parent hears of a stop 0\n the child lets go\n  its parent hears of a stop 1\n  the first thread has gone on 0\n  the other one runs on 0\n  after SIGCONT, its end 1792\nit gets SIGSTOP, and then SIGCONT, before the child lets go\n  its other thread runs on 1\n  its first one is still in its call 1\n  its parent hears of a stop 0\n  its parent hears that it goes on 0\n  its end 1792\nits child gets SIGSTOP\n  its parent's other thread hears of the stop 1\n  its other thread runs on 1\n  its first one is still in its call 1\n  its parent hears of a stop 0\n  after SIGCONT for the child, the end 1792\na process that has got SIGSTOP and waits for its child gets SIGKILL\n  its end 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3d6220c8a4476abdcec7926ec951149dfa31e652d3d6b2de3162fefea0ded0da",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      129,
+      131,
+      172,
+      173,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

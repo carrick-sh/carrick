@@ -138,9 +138,9 @@ pub trait LinuxRegs: UserRegs + Clone {
     fn answer(&mut self, a: Answer);
     /// The program makes its call once more. Not after an [`answer`](LinuxRegs::answer), which writes over what the call needs.
     fn again(&mut self);
-    /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
-    /// clone(2).
-    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
+    /// The program goes on with its stack there. Linux takes any place. One that this CPU can't have a stack at is SIGBUS at the program's
+    /// first use of it, and never EINVAL, as clone(2) says of arm64 *(record: `clone3-by-clone`)*.
+    fn moves_to(&mut self, stack: ChildStack);
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
     /// The thread finds its own data by this: `CLONE_SETTLS`. On x86-64 it's where FS begins, and EPERM for an address that no program can
@@ -325,11 +325,10 @@ mod x86_impl {
             const ITS_LENGTH: u64 = 2;
             self.rip = self.rip.wrapping_sub(ITS_LENGTH)
         }
-        fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        fn moves_to(&mut self, stack: ChildStack) {
             if let Some(top) = stack.top() {
                 self.rsp = top
             }
-            Ok(())
         }
         fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
             let swapped = wrong!(FsAndGsAreSwapped);
@@ -497,14 +496,10 @@ mod arm64_impl {
             const ITS_LENGTH: u64 = 4;
             self.pc = self.pc.wrapping_sub(ITS_LENGTH)
         }
-        fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        fn moves_to(&mut self, stack: ChildStack) {
             if let Some(top) = stack.top() {
-                if !top.is_multiple_of(16) {
-                    return Err(Errno::EINVAL);
-                }
                 self.sp = top
             }
-            Ok(())
         }
         fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
             None

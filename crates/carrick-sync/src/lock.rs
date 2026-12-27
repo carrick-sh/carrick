@@ -162,7 +162,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         self.value.read(|v| f(unsafe { &*v }))
     }
     /// For a destructor, which has the value to itself.
-    pub(crate) fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: we have the only reference.
         self.value.with(|v| f(unsafe { &mut *v }))
     }

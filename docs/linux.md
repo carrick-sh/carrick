@@ -256,9 +256,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
-- **`execve`:** It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
+- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
-- **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK`, and none of those three, is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
+- **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK` is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. With `CLONE_VM` alone both run in one memory, and the child has no other stack for its handlers *(records: `clone-lends`, `clone-stack`, `lent`)*. With `CLONE_VFORK` alone the child has a copy, and its parent waits all the same *(record: `clone-vfork`)*. ENOSYS for `CLONE_VM` with one of the three flags for its number, unless it's a thread, and for a process with `CLONE_SETTLS`. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
 
 - **`fork`, only on x86-64:** All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals.
 
@@ -286,7 +286,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sched_yield`:** All of it: the thread goes behind everybody who is ready.
 
-- **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory.
+- **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory. The same happens if a thread becomes another program and another process still has the old memory.
 
 - **`exit`:** All of it. Only the caller ends, and the process with its last thread.
 
@@ -635,7 +635,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
 
 - **The wall clock follows the host's, once a second.**
-  If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second. So it doesn't go back, and no program sees an earlier time than before. If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. If it jumps back while a program sleeps until a wall-clock time, the sleeper looks at the clock again when its timer ends and sleeps on until the new time. If it jumps ahead, a sleeper is not woken early: it still waits for its original tick. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.
+  If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second, so it doesn't go back unless the host pauses the clock thread for more than half a second between reading the counter and writing the new setting (in which case it can go back once by at most a tenth of what is over, at most 100 ms). If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. When the wall clock moves ahead (by a jump or a faster correction), the host tells the kernel and sleepers waiting on a wall-clock time wake and re-check against the new setting; when it moves back, they re-check when their timer expires and sleep on until the new time. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.
   *Why:* On Linux a program such as `ntpd` corrects the clock, and says how: adjtimex(2). Here nobody in the machine can do that. How often it's looked at, the tenth, the 1 ms and the 100 ms are our own choice.
 
 - **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's.**
@@ -778,7 +778,7 @@ Nobody has chosen these for good. Don't rely on them.
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **No memory left.**
-  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it.
+  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. Nobody has asked Linux what comes there. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone.
 
 - **A signal with a handler.**
   Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
@@ -901,6 +901,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **One file for output and errors, opened twice.**
   With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other.
 
+- **Sleeps by the wall clock (`CLOCK_REALTIME` with `TIMER_ABSTIME` or `FUTEX_CLOCK_REALTIME`).**
+  The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it normally wakes within 1 second (until the next host check), plus another 1 second for each check whose round-trip span exceeds 200 ms and is skipped, plus whatever time a slow `Builder::wall_clock` callback itself takes.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
@@ -910,7 +913,7 @@ Nobody has chosen these for good. Don't rely on them.
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 
 - **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
-  can't have an owner, and only a process's first thread can run another program.
+  can't have an owner.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.

@@ -94,6 +94,7 @@ mod guest {
                         return None;
                     }
                     Some(Verb::Kill) => assert_ne!(command.job.0, 0, "kill has a job"),
+                    Some(Verb::WallClock) => assert_eq!(command.job.0, 0, "wall clock has no job"),
                     None => panic!("nobody knows verb {}", command.verb),
                 }
             }
