@@ -183,7 +183,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::a_wake_that_is_over"
             says "I2: somebody waits for what is there"];
     /// A wake has found all that it wanted, and still looks at everybody else.
-    OverIsNeverAsked => ["carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1"];
+    OverIsNeverAsked => [
+        "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
+        "carrick-sync gate::looks::a_new_sleeper_walks_past_nobody" says "idle hold walks past nobody"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"

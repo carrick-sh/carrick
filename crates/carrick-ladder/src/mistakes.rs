@@ -347,6 +347,9 @@ carrick_wire::mistakes! {
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
+    /// The workflow starts the parts of the tests, but for one that another line takes away.
+    APartOfTheChecksIsLeftOut => ["carrick-ladder part::tests::a_workflow_that_leaves_a_part_out_is_noticed"
+        says "left out"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.
@@ -584,6 +587,8 @@ carrick_wire::mistakes! {
     /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
     ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
         says "nobody saw the new call"];
+    /// The file that slice 4 sorts has a line fewer than it says, and nobody compares it with anything.
+    ALineIsForgotten => ["carrick-ladder lines::tests::they_are_always_the_same" says "how many lines there are"];
     /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
     AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it went on"] only_on "x86_64";

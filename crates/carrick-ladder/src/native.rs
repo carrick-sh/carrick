@@ -7,8 +7,8 @@ use crate::{
     images::{self, Official},
     layers::Unpacks,
     programs::{
-        self, Case, Files, Form, Input, KEEPS_INPUT, KILLS_ONE, ProgramKind, REFUSES, START, Spec,
-        TargetArch,
+        self, Case, Files, Finds, Form, Input, KEEPS_INPUT, KILLS_ONE, ProgramKind, REFUSES, START,
+        Spec, TargetArch,
     },
     yardstick,
 };
@@ -858,14 +858,20 @@ impl Linux {
             more(root)
         })
     }
-    /// For `against-docker`: these programs at the root of an official image, or alone.
+    /// For `against-docker`: these programs at the root of an official image, or alone, and what else the timed one finds there.
     pub fn to_time(
         arch: TargetArch,
         which: Option<Official>,
+        finds: Finds,
         ours: &[&'static Spec],
     ) -> io::Result<Linux> {
         let ours = ours.iter().map(|spec| yardstick::program(spec, arch));
-        let ours = Layer::of(&ours.collect::<io::Result<Vec<_>>>()?)?;
+        let mut ours = ours.collect::<io::Result<Vec<_>>>()?;
+        match finds {
+            Finds::OnlyItsOwn => {}
+            Finds::TheLines => ours.push(yardstick::four_million_lines()),
+        }
+        let ours = Layer::of(&ours)?;
         let mut layers = which.map_or(Ok(Vec::new()), |which| Layer::official(arch, which))?;
         layers.push(ours);
         Linux::load(arch, layers, &[])

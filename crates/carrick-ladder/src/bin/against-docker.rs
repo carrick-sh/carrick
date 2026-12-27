@@ -41,7 +41,9 @@ use carrick_ladder::{
     cpus::{self, Counted, Known, SideCpus},
     images::Official,
     native::{Linux, RecordStatus},
-    programs::{self, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed},
+    programs::{
+        self, Finds, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed,
+    },
     run::{launch, launch_timed, status},
     times::{
         Alone, Answer, Asked, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting, TURNS,
@@ -405,7 +407,7 @@ fn cpu_time() -> Duration {
 /// What Docker runs: our timed programs and `times`, and those of others with `times` beside them. All of it goes when this does.
 struct Images {
     ours: Linux,
-    others: Vec<(Official, Linux)>,
+    others: Vec<((Official, Finds), Linux)>,
     /// All that a container of them may use.
     cpus: SideCpus,
 }
@@ -413,8 +415,8 @@ impl Images {
     /// `asked` needs no more than these. So whoever asks for one of our own programs needs nothing from the internet.
     fn new(cpus: SideCpus, asked: &[Timed]) -> Images {
         let arch = TargetArch::host().expect("one of our two CPUs");
-        let image = |which, files: &[&'static Spec]| {
-            let image = Linux::to_time(arch, which, files);
+        let image = |which, finds, files: &[&'static Spec]| {
+            let image = Linux::to_time(arch, which, finds, files);
             image.unwrap_or_else(|why| panic!("an image for Docker: {why}"))
         };
         // `setting` runs it.
@@ -425,23 +427,24 @@ impl Images {
         let mut others = Vec::new();
         for timed in asked {
             if let Runs::Line(which, _) = timed.runs
-                && others.iter().all(|&(have, _)| have != which)
+                && others.iter().all(|&(have, _)| have != (which, timed.finds))
             {
-                others.push((which, image(Some(which), &[&TIMES])))
+                let its = image(Some(which), timed.finds, &[&TIMES]);
+                others.push(((which, timed.finds), its))
             }
         }
         Images {
-            ours: image(None, &ours),
+            ours: image(None, Finds::OnlyItsOwn, &ours),
             others,
             cpus,
         }
     }
-    fn of(&self, runs: Runs) -> &Linux {
-        let Runs::Line(which, _) = runs else {
+    fn of(&self, timed: &Timed) -> &Linux {
+        let Runs::Line(which, _) = timed.runs else {
             return &self.ours;
         };
         let mut others = self.others.iter();
-        let its = others.find(|&&(other, _)| other == which);
+        let its = others.find(|&&(other, _)| other == (which, timed.finds));
         &its.expect("all that are asked for are here").1
     }
     /// A container that runs this, and what it writes.
@@ -460,7 +463,7 @@ impl Images {
     }
     /// The program alone, without `times`. Nobody times it, so all that it writes can come out here.
     fn right(&self, timed: &Timed) -> Right {
-        let said = self.says(self.of(timed.runs), &timed.words());
+        let said = self.says(self.of(timed), &timed.words());
         Right::new(said.into_bytes())
     }
     /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
@@ -476,7 +479,7 @@ impl Images {
         InDocker::read(&said, &self.cpus).unwrap_or_else(|| panic!("`times` said {said:?}"))
     }
     fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let run = self.time(self.of(timed.runs), timed.starts, &timed.words());
+        let run = self.time(self.of(timed), timed.starts, &timed.words());
         if let Err(why) = right.is_as_long(&run.run, timed.starts) {
             panic!("{} in Docker: {why}", said_as(timed))
         }
