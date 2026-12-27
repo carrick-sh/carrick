@@ -53,10 +53,11 @@ pub(crate) struct Tables<S: Sys> {
 /// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all, four
 /// threads that touched new pages took a fifth longer (#5146).
 struct Beside<S: Sys>([OfACpu<S>; 8]);
-/// As wide as the widest line of a cache that we know, an M4's.
+/// A line of an x86-64's cache. An M4's is twice as wide, so two CPUs share one there. All of this goes over the stack once, as a new
+/// space, and there's no room for more.
 ///
 /// Bare: a count of pages, which only grows.
-#[repr(align(128))]
+#[repr(align(64))]
 struct OfACpu<S: Sys>(S::U64);
 impl<S: Sys> Beside<S> {
     fn new() -> Self {
