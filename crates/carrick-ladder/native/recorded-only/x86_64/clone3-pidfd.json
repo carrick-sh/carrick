@@ -1,0 +1,35 @@
+{
+  "program": "clone3",
+  "arch": "x86_64",
+  "program_sha256": "b44e73a29d6c1eab3e4c03099fa14550ad695dc74970336ee7537f5eb221a8ee",
+  "args": [
+    "pidfd"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 313,
+  "stdout_sha256": "1dd79f904a47aae580637494732c0824db7effda0aaf6f4e91f7d317e21c7484",
+  "stdout": "the descriptor and the child's number for its parent\n  the child sees its number 0\n    the descriptor 0\n  its parent sees its number 1\n    the descriptor 1\n  one place for both -22\n    and none is asked for its number -22\nthere is no place for it\n  nowhere\n    CLONE_PIDFD -14\n  in the kernel\n    CLONE_PIDFD -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "765c27e3f1ceae5a13d2c3d166da077be4bd319bff92ac6c264b846b1c994d42",
+    "noticed": [
+      1,
+      3,
+      32,
+      39,
+      61,
+      435
+    ],
+    "unnoticed": []
+  }
+}
