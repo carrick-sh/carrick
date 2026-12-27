@@ -872,25 +872,35 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 *Files:* `carrick-kernel/src/{process,fork}.rs`, `carrick-guest-linux/src/exec.rs`.
 
-**`execve`.** F5's order stays, and three steps grow:
+**The plan** and its review, with ten conditions, are on #5146 (27 December). This is what they say in short.
 
-1. All that can fail. The others still run, and notice nothing. **If it fails, nobody has been hurt** *(asked)*.
-2. **`narrow`:** no thread can join any more, and everybody but this one is told to go, 16 in one hold (4.3). It waits until it is the only one. If the process ends meanwhile, or if another thread was first, this one goes like the rest: its `execve` never returns.
-3. **The farewell** (4.6), in the old memory, with proof that it's alone. The word is cleared only if somebody else still has this memory, so a `vfork` child clears it.
-4. `commit_space`. **The process's number:** if the caller isn't the first thread, it takes that one's number, and its own is free (execve(2)). That is one hold of the family's lock, and its place among the signals gets the new number in the same hold.
-5. Handlers, the other stack, the registers, and then what closes at an `execve`. This is the first moment at which no sibling could open anything in between.
+**`execve`.** `T` is the thread that calls it, and `F` the process's first one. They may be the same.
+
+1. **All that can fail.** The others still run, and notice nothing. If it fails, nobody has been hurt *(record `execve_threads fails`)*.
+2. **`narrow`:** no thread can join any more, and everybody but T is told to go, 16 in one hold (4.3). T waits until it is the only one, and holds nothing meanwhile. If the process ends, or if another thread was first, T goes like the rest: its `execve` never returns.
+3. **The names.** If T isn't F, it takes F's number, and its own is free. That is one hold of the family's lock, and T's robust list moves with it. T's signals don't move: they are kept by a number that each process gives its own threads, and no two of them ever get the same one.
+4. **The farewell** (4.6), in the old memory, with proof that T is alone. **It comes after the names:** Linux marks a lock in T's list that has the *process's* number, and leaves one with T's old number as it is *(record `execve_shared`)*. T's word for `CLONE_CHILD_CLEARTID` is cleared only if another process still has this memory *(the same record)*.
+5. `commit_space`. Then handlers, the other stack, and the registers.
 6. `reopen`. **From here on the process may have threads again.**
-7. The old memory goes, and a loan goes back.
+7. What closes at an `execve`, in stretches. Then the old memory has gone, and a loan goes back.
 
-*What a thread's going costs `execve`:* it waits for all of them. A sibling that is in the middle of a long call goes as soon as that call looks for a kill, as at any end.
+*What a thread's going costs `execve`:* it waits for all of them. A sibling that is in the middle of a long call goes as soon as that call looks for a kill, as at any end. If the host is making a change for a sibling, T waits for the host. A sibling that has lent its memory goes at once, and T never waits for that one's child.
 
-**`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's process has the other side. It goes back when that process has let go of the memory: with its new program, or with its last thread, after the CPU has left the space. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(asked)*.
+**`Loan`.** Each `vfork` has a small gate of its own, because two threads of one process may wait at the same time (K15). The child's *first thread* has the other side, and nobody else takes it from there. It goes back when that thread leaves, or with the new program if that thread is the one that calls `execve`. The child's other threads may still be in the memory then *(record `clone-vfork`)*. If the first thread is also the last, the process lets go of the memory before that. If the parent is killed while it waits, it goes at once, and the child has the memory to itself *(record `vforks`)*.
 
-*Tests:* `replaced`, `forkexecpthread`, and `exec_witness`'s rows with threads. **S2 of `core.md` 8, in every order,** in the kernel's model: the sibling is on its way out, has just gone, calls `exit_group(7)`, calls `execve` too, or somebody kills the process, before and after the caller is alone. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `two_lend_at_once`, `a_lender_is_killed`. *Planted:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `AKillWhileNarrowing`, `ClosesBesideASibling`, `TheOldNumberStays`, `ALoanWakesTheProcess`, `ALoanComesBackTooSoon`, `ADeadLenderKeepsTheChild`.
+**What is there:** `narrow`, `commit_space` and `reopen`, and the models below. **What is missing:** steps 3 and 4, and the loan of the first thread (#5230). So `execve` from any thread but the first is still an unwritten case.
+
+*Tests on `main`,* in the kernel's model: `threads.rs` has one sibling that leaves by itself, ends the process, makes a thread, or wants to be alone too, and a kill. `forks.rs` has one that forks. `alone.rs` has two that want to be alone beside a kill, a sibling that has lent its memory, and two that lend it at once. On real CPUs: `a_thread_is_alone_and_makes_others_again` and `sleepers_hear_that_one_wants_to_be_alone`.
+
+*Tests to come,* with steps 3 and 4: `execve_threads`, `execve_shared`, `forkexecpthread`. On the fake CPU: `an_exec_waits_for_a_sibling_in_each_wait`, `an_exec_from_each_thread`, `a_kill_at_each_step_of_an_exec`, `a_siblings_open_pipe_is_closed`, `the_holds_of_an_exec_are_short`, `execs_leave_nothing`. In the model: `a_name_beside_a_signal`, `a_name_beside_a_fork_elsewhere`.
+
+*Planted, on `main`:* `NarrowTellsNobody`, `AloneTooSoon`, `BothBecomeAlone`, `ALoanWakesTheProcess`, `ADeadLenderKeepsTheChild`. A kill beside somebody who waits to be alone has two: `TheLoneOneIsForgotten`, where nobody tells that one, and `AnExecCantBeKilled`, where nobody writes it down. *To come:* `TheOldNumberStays`, `TheNewProgramHasItsThreadsNumber`, `TheNameComesInTwoHolds`, `TheFirstOnesSignalsStay`, `AFarewellUnderTheOldNumber`. That nothing closes beside a sibling needs none: the type `Sole` holds it.
+
+**The idle check** looks for a thread that has to go because another one wants to be alone, and hasn't heard of it. `NarrowTellsNobody` has to be found with its words, so nobody can take that look away unnoticed.
 
 *Leaves out:* the Linux calls that lend memory (4.10).
 
-*Done when* `replaced` agrees with its record, and `execve` beside 100 threads that begin, end and compute has run 100,000 times on both hosts.
+*Done when* `execve_threads` and `execve_shared` agree with their records, and `execve` beside 100 threads that begin, end and compute has run 100,000 times on both hosts.
 
 ---
 

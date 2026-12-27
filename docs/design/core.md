@@ -370,7 +370,7 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 1. a thread sleeps, and what it waits for is there, or it has an alert that it accepts;
 2. a thread could run, and it's in no queue;
-3. a process ends, and its thread hasn't heard of it;
+3. a process ends, or one of its threads wants to be alone, and another thread hasn't heard of it;
 4. an object waits, and what it waits for is there;
 5. an object waits, and nobody shows it, or one is shown twice;
 6. a stream still has something to send or may get it, and doesn't wait for that;
