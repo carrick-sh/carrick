@@ -227,7 +227,9 @@ carrick_wire::mistakes! {
     /// A process is in a group of its own, and waits for its group, or kills it. It gets the first process's group.
     EverybodyIsInTheFirstGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "who is in group"];
     /// A child moves to another group, and its parent waits for that one and hears that nobody is in it.
-    AParentKnowsTheOldGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "has a child in group"];
+    AParentKnowsTheOldGroup => [
+        "carrick-guest-linux family::tests::groups_and_sessions" says "has a child in group",
+        "carrick-ladder threads::a_child_that_has_ended_comes_into_a_group" says "whom the sleeper hears of"];
     /// A child moves to another group and stands at the end there, although it came to this parent before the others.
     WhoeverMovesComesLast => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// Whoever made a group has ended, and a new process gets its number while others are still in that group.

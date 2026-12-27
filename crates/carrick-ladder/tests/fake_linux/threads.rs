@@ -1936,3 +1936,54 @@ fn sigcont_comes_back_with_64_threads() {
 fn sigcont_comes_back_with_65_threads() {
     cont_comes_back_with("threads::sigcont_comes_back_with_65_threads", 65)
 }
+
+/// A thread sleeps in a wait for a group, where one child is that lives. Another child has ended, and is moved there. There is one CPU, so
+/// the thread does sleep by then: it has told the first one just before that, which goes on once nobody else runs.
+///
+/// Here it wakes and hears of the one that has come. On Linux it sleeps on, and hears of the other one: `moved_late`. docs/linux.md has the
+/// reason, under "Different on purpose".
+#[test]
+fn a_child_that_has_ended_comes_into_a_group() {
+    const STAYS: u32 = 2;
+    const MOVED: u32 = 3;
+    let mut all = Family::new();
+    let stays = all.here();
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.ends();
+    let moved = all.here();
+    all.ends();
+    let second = all.here();
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.asks(
+        [WAIT4, STAYS.wrapping_neg().into(), 0],
+        Pid::new(MOVED).into(),
+    );
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(stays, STAYS);
+    all.forks(moved, MOVED);
+    all.asks([SETPGID, STAYS.into(), STAYS.into()], ().into());
+    all.asks(looks_at(MOVED), ().into());
+    all.adds_on_stack(second, 4, NUMBER, (FAR as u32) + 0x800);
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.asks([SETPGID, MOVED.into(), STAYS.into()], ().into());
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.waits_for_a_good_one(STAYS);
+    all.ends();
+    alone("threads::a_child_that_has_ended_comes_into_a_group", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "whom the sleeper hears of"
+        );
+        stop(host)
+    })
+}
