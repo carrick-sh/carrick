@@ -203,7 +203,7 @@ impl Work {
         let counts = &without_who_was_first(counts, cpus, copied, want.both_write);
         let count = |what: Count| counts.kernel[what as usize];
         let but_for_cuts = |what: Count, want: u64| {
-            let whole = [Did::default(), did(counts, what)];
+            let whole = [Did::default(), Did::of(&counts.kernel, what)];
             match cut_of(cuts, what).each_did(1, whole, want as i64) {
                 Ok(()) => want,
                 Err(_) => count(what),
@@ -222,15 +222,6 @@ impl Work {
                 doorbells: counts.doorbells,
             }),
         }
-    }
-}
-/// How often this machine has done that, and how often it has cut a thread meanwhile.
-fn did(counts: &Counts, what: Count) -> Did {
-    let [times, slices, others] =
-        [what, Count::SliceEnd, Count::Preempted].map(|what| counts.kernel[what as usize]);
-    Did {
-        times: times as i64,
-        cuts: (slices + others) as i64,
     }
 }
 /// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages and so many lists have
@@ -1565,7 +1556,7 @@ impl Rounds {
     #[track_caller]
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
         let wrong = want.iter().filter_map(|&(what, want)| {
-            let did = [&self.some, &self.whole].map(|counts| did(counts, what));
+            let did = [&self.some, &self.whole].map(|counts| Did::of(&counts.kernel, what));
             let each = cut_of(self.cuts, what).each_did(self.rounds, did, want);
             let (each, cuts) = (each.err()?, did.map(|did| did.cuts));
             Some(format!(
@@ -1617,7 +1608,7 @@ impl Rounds {
         let rounds = 2 * self.rounds;
         let most_of_all = rounds * most + once;
         let wrong = each.iter().filter_map(|&what| {
-            let Did { times: did, cuts } = did(&self.whole, what);
+            let Did { times: did, cuts } = Did::of(&self.whole.kernel, what);
             let changes = if matches!(what, Count::Wake) { Count::Switch } else { what };
             let for_cuts = cut_of(self.cuts, changes).allows(cuts);
             eprintln!("{rounds} rounds of {name}: {did} times {what:?}, and at most {most_of_all}, and {for_cuts} for {cuts} cuts");

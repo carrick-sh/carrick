@@ -109,18 +109,13 @@ fn runs(host: &mut Host, job: u32, (all, begins): &(Moments, Begin), cuts: &[u64
     cuts.iter().for_each(|&at| host.let_go(at));
     assert_eq!(slow.news.last(), Some(&(job, EXITED)), "cuts at {cuts:x?}");
     let after = host.counts();
-    Counted(array::from_fn(|n| (after[n] - before[n]) as i64))
+    Counted(array::from_fn(|n| after[n] - before[n]))
 }
 #[derive(Clone, Copy, Debug)]
-struct Counted([i64; Count::ALL]);
+struct Counted([u64; Count::ALL]);
 impl Counted {
     fn did(&self, what: Count) -> Did {
-        let [times, slices, others] =
-            [what, Count::SliceEnd, Count::Preempted].map(|what| self.0[what as usize]);
-        Did {
-            times,
-            cuts: slices + others,
-        }
+        Did::of(&self.0, what)
     }
 }
 /// Each set of one, two or three of these.

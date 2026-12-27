@@ -15,6 +15,17 @@ pub struct Did {
     /// So often has a thread lost its CPU without wanting to.
     pub cuts: i64,
 }
+impl Did {
+    /// From all that it has counted.
+    pub fn of(counts: &[u64; Count::ALL], what: Count) -> Did {
+        let [times, slices, others] =
+            [what, Count::SliceEnd, Count::Preempted].map(|what| counts[what as usize] as i64);
+        Did {
+            times,
+            cuts: slices + others,
+        }
+    }
+}
 /// So much at most does a single cut change a number.
 ///
 /// Bare: both are counts.
@@ -91,6 +102,16 @@ const READS_FIRST: [(Count, Cut); 2] = [
     (Count::Fault, Cut { less: 0, more: 1 }),
     (Count::Flush, Cut { less: 0, more: 1 }),
 ];
+/// The same for each page that a shell has written to, as its child reads some of those before it writes there. Each of them is one that is
+/// copied without a cut too, so there are no more than those. One cut has cost up to 4 of the 10 on x86-64.
+///
+/// Bare: a count of pages.
+pub const fn of_a_shells_fork(copied: i64) -> Cut {
+    Cut {
+        less: 0,
+        more: copied,
+    }
+}
 /// If the child is cut after its byte, the parent takes that and sleeps once more, for the end of the pipe. All calls are made here too.
 pub const OF_A_START: Cuts = &[switches(2)];
 /// If the parent is cut before its first byte, its child has to sleep for that, as after any fork. Later each of the two sleeps once at most
