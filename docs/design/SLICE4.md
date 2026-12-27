@@ -1055,7 +1055,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Tests:* our own `restarts`: each thread adds to its CPU's number with such a piece of code, no atomic operation and no lock, with more threads than CPUs. The sum is right. *Planted:* `AStaleCpu`, `NobodyIsSentBack`, `AnySignatureWillDo`, `TheNameStays`, `SentBackOutsideIt`.
 
-*Done when* `restarts` is right a thousand times on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU, and the feature is on for everybody. x86-64's soft CPU doesn't run carrick yet, so nothing waits for it.
+*Done when* `restarts` is right a thousand times on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU, and the feature is on for everybody. x86-64's soft CPU doesn't run carrick yet, so nothing waits for it. Once it does, `restarts` has to pass there too.
 
 ---
 
