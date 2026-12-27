@@ -7,7 +7,11 @@
 //!
 //! The kernel counts such a refusal by its own name, [`Count::StaleRefusal`]: the entry was right already. **A second fault with which
 //! the kernel still had something to do isn't one of these,** and nothing excuses it.
+#[cfg(not(target_os = "none"))]
+use crate::cpus;
 use carrick_wire::{Count, wrong};
+#[cfg(not(target_os = "none"))]
+use std::io::{self, Write};
 
 /// So many of the faults were refusals by an old entry that had come back. `count` says how often the kernel has counted something. If the
 /// CPU doesn't refuse twice, or if there are more of them than rights that came back, a CPU has kept an entry that it should have
@@ -23,6 +27,20 @@ pub fn so_many(count: impl Fn(Count) -> u64, refuses_twice: bool) -> u64 {
         "{old} refusals by an old entry, and only {most} can be"
     );
     old
+}
+
+/// Writes how many there were, and on which CPU. The log has it also if all is well, because a test's harness doesn't keep this back.
+/// Or nobody would hear which CPUs do this.
+///
+/// Bare: both are counts.
+#[cfg(not(target_os = "none"))]
+pub fn tells(whose: &str, old: u64, rights: u64) {
+    let cpu = cpus::name().unwrap_or_else(|why| format!("a CPU without a name ({why})"));
+    let line = format!(
+        "{whose}: {old} refusals by an old entry, and {rights} rights that came back, on {cpu}\n"
+    );
+    let told = io::stderr().write_all(line.as_bytes());
+    told.expect("our own stderr")
 }
 
 #[cfg(test)]

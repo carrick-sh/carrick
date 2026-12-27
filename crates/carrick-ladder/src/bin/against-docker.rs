@@ -116,7 +116,7 @@ fn times_them() -> Result<Answer, String> {
     println!("{}", said(Command::new("date").arg("-u")).trim());
     println!("carrick {}", commit_of(&root).expect("git"));
     println!("{}", said(Command::new("uname").arg("-srm")).trim());
-    println!("{}", cpu().trim());
+    println!("{}", cpus::name().expect("the host says what its CPU is"));
     println!("{}", said(&mut Command::new("uptime")).trim());
     let about = "Docker {{.ServerVersion}} on Linux {{.KernelVersion}} with {{.NCPU}} CPUs";
     println!("{}", docker(&["info", "--format", about]).trim());
@@ -525,16 +525,4 @@ fn said(command: &mut Command) -> String {
     let ran = ran.unwrap_or_else(|why| panic!("{command:?}: {why}"));
     assert!(ran.status.success(), "{command:?}: {}", ran.status);
     String::from_utf8(ran.stdout).expect("text")
-}
-/// Its name, as its maker gave it.
-fn cpu() -> String {
-    if cfg!(target_os = "macos") {
-        return said(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]));
-    }
-    let about = std::fs::read_to_string("/proc/cpuinfo").expect("Linux says what its CPUs are");
-    let name = about
-        .lines()
-        .find_map(|line| line.strip_prefix("model name"));
-    let name = name.map(|name| name.trim_start_matches([' ', '\t', ':']));
-    name.unwrap_or("a CPU without a name").to_owned()
 }

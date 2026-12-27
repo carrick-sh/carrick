@@ -9,12 +9,17 @@
 mod machine;
 
 use carrick_bare::{End, TestKernel};
-use carrick_ladder::kernels::MEMORY;
+use carrick_ladder::{kernels::MEMORY, old_entries};
 use std::sync::LazyLock;
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
 fn passes(test: &str, rounds: u32) -> End {
-    machine::passes(&KERNEL, test, rounds)
+    let end = machine::passes(&KERNEL, test, rounds);
+    let [.., old, rights] = end.out;
+    if old > 0 {
+        old_entries::tells(test, old, rights)
+    }
+    end
 }
 
 #[test]
@@ -37,9 +42,16 @@ fn the_last_one_keeps_the_page() {
 fn a_writer_beside_forks_flushes_for_copies_only() {
     passes("a_writer_beside_forks_flushes_for_copies_only", 500);
 }
+/// Whether this CPU refuses the same write twice is up to it. So the log says how often it did, also if that is never (#5362).
 #[test]
 fn an_old_entry_comes_back() {
-    passes("an_old_entry_comes_back", 1_000);
+    const ROUNDS: u32 = 1_000;
+    let end = passes("an_old_entry_comes_back", ROUNDS);
+    let [.., old, rights] = end.out;
+    assert_eq!(rights, u64::from(ROUNDS), "each round has one right back");
+    if old == 0 {
+        old_entries::tells("an_old_entry_comes_back", old, rights)
+    }
 }
 #[test]
 fn a_fault_ends_on_another_cpu() {

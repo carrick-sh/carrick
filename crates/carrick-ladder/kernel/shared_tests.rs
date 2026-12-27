@@ -14,7 +14,7 @@ use carrick_ladder::{
     old_entries,
     one_each::{Cpu, OneEach, Place},
 };
-use carrick_mem::{Allowed, Goes, Leaves, MapError, NoFork, Ref, TouchError};
+use carrick_mem::{Allowed, Goes, Leaves, MapError, NoFork, Ref, Refusal, Sys, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -22,7 +22,7 @@ use core::{
     iter,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, SeqCst},
+        Ordering::{Acquire, Relaxed, SeqCst},
         fence,
     },
 };
@@ -127,7 +127,10 @@ fn as_program(
         if cpu() == 0 {
             return Ok(faults);
         }
-        space.resolve(&mut cx.at, &cx.me, at, access)?;
+        match space.resolve(&mut cx.at, &cx.me, at, access)? {
+            Refusal::Repaired => {}
+            Refusal::OldEntry => <OneEach as Sys>::count(Count::StaleRefusal),
+        }
         // A program comes back through the end of a trap, and then its CPU looks at the page tables again.
         Cpu::publish_entries()
     }
@@ -172,7 +175,12 @@ fn cost_if(cx: &mut Cx, refuses_twice: bool, step: impl FnOnce(&mut Cx) -> u64) 
     let after = OneEach::counts();
     let more = |what: Count| after[what as usize] - before[what as usize];
     let copies = [Count::PageCopied, Count::ListCopied].map(more);
-    let faults = faults - old_entries::so_many(more, refuses_twice);
+    let old = old_entries::so_many(more, refuses_twice);
+    // The host says them, also if all is well: `tests/shared.rs`.
+    let [.., by_old_entries, rights] = &cx.shared.out;
+    by_old_entries.fetch_add(old, Relaxed);
+    rights.fetch_add(more(Count::RightBack), Relaxed);
+    let faults = faults - old;
     [faults, more(Count::Flush), copies[0], copies[1]]
 }
 

@@ -2773,13 +2773,15 @@ impl<S: Sys> Space<S> {
     ///
     /// If it brought a page of an image, the host hears that more of them will be wanted soon. By then this has let go of
     /// everything.
+    ///
+    /// Whoever counts the refusal as a fault counts a [`Refusal::OldEntry`] too, and nobody else does.
     pub fn resolve(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
-    ) -> Result<(), TouchError> {
+    ) -> Result<Refusal, TouchError> {
         let mut has = Supplies::none();
         let want = PageWant {
             va,
@@ -2788,15 +2790,17 @@ impl<S: Sys> Space<S> {
         };
         let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
-        let was_right = has.was_right && done.is_ok() && !wrong!(AStaleRefusalIsNew);
-        if was_right || wrong!(EachRefusalIsStale) {
-            S::count(Count::StaleRefusal)
-        }
+        let was_right = has.was_right && !wrong!(AStaleRefusalIsNew);
+        let refusal = if was_right || wrong!(EachRefusalIsStale) {
+            Refusal::OldEntry
+        } else {
+            Refusal::Repaired
+        };
         has.give_back(at);
         if let Some(from) = from {
             S::memory().wanted_soon(at, from.start())
         }
-        done
+        done.map(|()| refusal)
     }
     /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
     /// thread is killed. Requires a [`Staying`] proof from the kernel's leaving/`Sole` helpers.
@@ -3909,6 +3913,15 @@ enum NotYet {
     Never(TouchError),
 }
 
+/// Why a CPU has refused an access that is possible now: [`Space::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The page's entry didn't allow it, and now it does.
+    Repaired,
+    /// The entry allowed it already. The CPU went by an old one, or another CPU has repaired the page meanwhile:
+    /// [`Count::StaleRefusal`].
+    OldEntry,
+}
 /// Why a page can't be used at all.
 #[derive(Debug)]
 pub enum TouchError {

@@ -6,6 +6,7 @@
 //! nothing else may.
 use crate::old_entries;
 use carrick_wire::{Count, wrong};
+use std::panic::Location;
 
 /// What one machine has done, over its whole life.
 ///
@@ -63,6 +64,10 @@ pub const REFUSES_TWICE: bool = cfg!(target_arch = "x86_64");
 pub fn without_old_entries(counts: &[u64; Count::ALL]) -> [u64; Count::ALL] {
     let count = |what: Count| counts[what as usize];
     let old = old_entries::so_many(count, REFUSES_TWICE);
+    if old > 0 {
+        let whose = Location::caller().to_string();
+        old_entries::tells(&whose, old, count(Count::RightBack))
+    }
     let mut without = *counts;
     without[Count::Fault as usize] -= old;
     without[Count::StaleRefusal as usize] = 0;
