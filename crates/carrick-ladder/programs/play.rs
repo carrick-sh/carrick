@@ -424,8 +424,14 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                         store_fd(step.slot_out2, ends[1] as i32, &mut fds);
                     }
                 } else if step.flags == PTR_HALF {
-                    out.bytes(b" half=");
-                    out.whole_buf(read_half(half_end, half_len));
+                    // `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
+                    // byte-by-byte partial writes before a hole match Linux on x86-64, while
+                    // arm64 Linux leaves some prefix bytes unwritten on EFAULT.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        out.bytes(b" half=");
+                        out.whole_buf(read_half(half_end, half_len));
+                    }
                 }
             }
             OP_DUP => {
@@ -525,8 +531,14 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     out.bytes(b" buf=");
                     out.whole_buf(&io_buf[..check_len]);
                 } else if step.flags == PTR_HALF {
-                    out.bytes(b" half=");
-                    out.whole_buf(read_half(half_end, half_len));
+                    // `docs/linux.md` ("An answer whose end is in a bad address, on arm64"):
+                    // byte-by-byte partial writes before a hole match Linux on x86-64, while
+                    // arm64 Linux leaves some prefix bytes unwritten on EFAULT.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        out.bytes(b" half=");
+                        out.whole_buf(read_half(half_end, half_len));
+                    }
                 }
             }
             OP_WRITE => {
@@ -578,8 +590,11 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     out.bytes(b" buf=");
                     out.whole_buf(&io_buf[..check_len]);
                     if step.flags == PTR_HALF {
-                        out.bytes(b" half=");
-                        out.whole_buf(read_half(half_end, half_len));
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            out.bytes(b" half=");
+                            out.whole_buf(read_half(half_end, half_len));
+                        }
                     }
                 }
             }
@@ -664,6 +679,7 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                     out.bytes(b" buf=");
                     out.whole_buf(as_bytes(&pfds));
                 } else if step.flags == PTR_HALF {
+                    // `PollEvents` is written whole or not at all on both x86-64 and arm64.
                     out.bytes(b" half=");
                     out.whole_buf(read_half(half_end, half_len));
                 }
@@ -727,8 +743,15 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                             st_half.st_gid = 0;
                         }
                     }
-                    out.bytes(b" half=");
-                    out.whole_buf(&as_bytes(&st_half)[..slice.len()]);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        out.bytes(b" half=");
+                        out.whole_buf(&as_bytes(&st_half)[..slice.len()]);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let _ = st_half;
+                    }
                 }
             }
             OP_FSTATFS => {
@@ -774,8 +797,15 @@ fn play_one(data: &[u8], half_end: u64, my_uid: u32, my_gid: u32) {
                         sfs_half.f_ffree = 0;
                         sfs_half.f_flags = 0;
                     }
-                    out.bytes(b" half=");
-                    out.whole_buf(&as_bytes(&sfs_half)[..slice.len()]);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        out.bytes(b" half=");
+                        out.whole_buf(&as_bytes(&sfs_half)[..slice.len()]);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let _ = sfs_half;
+                    }
                 }
             }
             OP_LSEEK => {

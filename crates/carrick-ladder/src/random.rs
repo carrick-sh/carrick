@@ -14,8 +14,6 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use carrick::{End, How, Machine, Stdin, Stdio, System};
-#[cfg(target_os = "linux")]
-use carrick_bare::build_kernel;
 use carrick_wire::{Writer, record, wrong};
 use std::fmt;
 #[cfg(target_os = "linux")]
@@ -1171,7 +1169,7 @@ pub struct PlayRunner {
 
 #[cfg(target_os = "linux")]
 impl PlayRunner {
-    pub fn new() -> Result<PlayRunner, String> {
+    pub fn new(kernel: Vec<u8>) -> Result<PlayRunner, String> {
         let arch = TargetArch::host().ok_or_else(|| "unsupported host arch".to_owned())?;
         let spec = Spec {
             name: "play",
@@ -1182,7 +1180,6 @@ impl PlayRunner {
             .map_err(|e| format!("read committed play binary: {e}"))?;
 
         let image = image_of(vec![runs("play", elf_bytes)]);
-        let kernel = build_kernel("carrick-ladder", "kernel-test");
         let mut runner = PlayRunner {
             arch,
             image,

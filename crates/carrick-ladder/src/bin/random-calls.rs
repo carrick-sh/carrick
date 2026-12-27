@@ -98,7 +98,9 @@ fn main() -> std::process::ExitCode {
         }
     }
 
-    let mut runner = match PlayRunner::new() {
+    let kernel =
+        carrick_bare::build_kernel_as(carrick_bare::GUEST_PROFILE, "carrick-ladder", "kernel-test");
+    let mut runner = match PlayRunner::new(kernel) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("init error: {e}");

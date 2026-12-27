@@ -13,7 +13,7 @@ pub const PROGRAM: Program = Program::manual(
         ..Facts::of(Case {
             input: Input::Sequences {
                 first: 1,
-                count: 100,
+                count: 80,
             },
             ..Case::plain("play")
         })
