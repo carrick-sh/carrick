@@ -583,7 +583,6 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
 
     /// `goes` is about a thread that could go on.
-    #[expect(clippy::too_many_arguments, reason = "every way to wait ends here")]
     fn wait_for<H: MaySleep, E>(
         &self,
         at: &mut At<'_, H>,
@@ -807,12 +806,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             } else {
                 None
             };
-            finish(
-                &mut a.state,
-                b.as_deref_mut().map(|b| &mut b.state),
-                &first,
-                &second,
-            );
+            finish(&mut a.state, b.map(|b| &mut b.state), &first, &second);
             Ok((first, second))
         })
     }
