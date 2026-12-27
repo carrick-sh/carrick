@@ -8,6 +8,10 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each of its children has ended, also one that gave up. Without one it gives up itself",
+            ),
             ..Facts::of(Case::plain("exit_group"))
         },
         Facts {
