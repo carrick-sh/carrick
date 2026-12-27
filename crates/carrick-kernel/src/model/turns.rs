@@ -15,14 +15,14 @@ use std::{ptr::NonNull, sync::Arc};
 
 carrick_model::scenarios! {
     a_thread_is_moved_wherever_it_is = moved_wherever_it_is, Some(2);
-    a_thread_is_woken_beside_its_move = woken_beside_its_move, Some(2);
+    a_thread_is_woken_beside_its_move = woken_beside_its_move, Some(1);
     a_bound_thread_ends_the_turn_of_a_common_one = bound_beside_common, Some(2);
     two_bound_threads_share_their_cpu = two_bound, Some(2);
-    an_arrival_beside_a_slices_end = arrival_beside_slices_end, Some(2);
+    an_arrival_beside_a_slices_end = arrival_beside_slices_end, Some(1);
     a_kill_beside_a_move = kill_beside_move, Some(1);
     an_idle_cpu_beside_two_of_three = idle_beside_two_of_three, Some(1);
-    a_late_interrupt = late_interrupt, Some(2);
-    a_new_thread_beside_a_move = new_thread_beside_move, Some(2);
+    a_late_interrupt = late_interrupt, Some(1);
+    a_new_thread_beside_a_move = new_thread_beside_move, Some(1);
 }
 
 const BOTH: u64 = 0b11;

@@ -1808,13 +1808,13 @@ fn a_yield_costs_exactly_this() {
                 let target = 2 * 2 * ROUNDS;
                 assert!(
                     gave <= target && gave + slices + preempted >= target,
-                    "{name}: GaveWay={gave}, SliceEnd={slices}, Preempted={preempted}, expected {target} - SliceEnd - Preempted <= GaveWay <= {target}"
+                    "{ROUNDS} rounds of {name}: GaveWay={gave}, SliceEnd={slices}, Preempted={preempted}, expected {target} - SliceEnd - Preempted <= GaveWay <= {target}"
                 );
                 let alarms = whole[Count::Alarm as usize];
                 let switches = whole[Count::Switch as usize];
                 assert!(
                     alarms < switches,
-                    "{name}: Alarm={alarms} should stay well below Switch={switches}"
+                    "{ROUNDS} rounds of {name}: Alarm={alarms} should stay well below Switch={switches}"
                 );
             }
         }

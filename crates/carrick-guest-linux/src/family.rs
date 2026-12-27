@@ -1528,10 +1528,20 @@ impl<S: Sys> Member<S> {
     }
     /// It's on its way out, and nobody finds it any more. Its number is free again. The first thread's stays with the process.
     pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, tid: Tid) {
-        if tid == Tid::first_of(self.pid) || wrong!(AThreadsNumberStaysTaken) {
+        if tid == Tid::first_of(self.pid) {
             return;
         }
         let number = must(Pid::new(tid.get()), IS_A_NUMBER);
+        if wrong!(AThreadsNumberStaysTaken) {
+            let released = (self.family.known).with(at, |known, _| {
+                match known.people.get_mut(&number).map(|n| &mut n.person) {
+                    Some(Person::Thread { thread, .. }) => thread.take(),
+                    _ => None,
+                }
+            });
+            drop(released);
+            return;
+        }
         drop((self.family.known).with(at, |known, _| known.forgets(number)))
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
