@@ -5,13 +5,16 @@
 //!
 //! - `clone` asks for processes with a memory of their own.
 //! - `clone pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
-//! - `clone shares` asks what two processes have together, and what they don't.
+//! - `clone lends` asks what two processes in one memory have together, and what each has of its own: CLONE_VM.
+//! - `clone clears` asks who writes a 0 where the child wants it: CLONE_CHILD_CLEARTID.
+//! - `clone shares` asks for more that two processes have together: CLONE_FILES, CLONE_FS and CLONE_SIGHAND.
 //! - `clone parent` asks for a sibling: CLONE_PARENT.
 //! - `clone vfork` asks who has to wait: CLONE_VFORK.
 //! - `clone old` asks the same of a call that only x86-64 has: vfork(2).
 //! - `clone old-signals` asks what a signal does meanwhile to whoever waits there.
 //! - `clone threads` asks for threads, and how they end.
-//! - `clone signals` asks who hears of the end, and what a child has of a stack for handlers.
+//! - `clone signals` asks who hears of the end.
+//! - `clone stack` asks what a child has of a stack for handlers.
 //!
 //! Flags for a new namespace aren't asked. A user who has no rights gets EPERM for them, and in a container of Docker everybody does.
 
@@ -385,15 +388,18 @@ fn closes() {
     );
     must(call(CLOSE, [FOR_LATER]));
 }
-fn shares() {
-    let mut old = Action::UNKNOWN;
-    for (words, flags) in [
-        (&b"CLONE_VM"[..], CLONE_VM),
-        (b"CLONE_VM and CLONE_FILES", CLONE_VM | CLONE_FILES),
-        (b"CLONE_VM and CLONE_FS", CLONE_VM | CLONE_FS),
-        (b"CLONE_VM and CLONE_SIGHAND", CLONE_VM | CLONE_SIGHAND),
+/// Without CLONE_FILES, CLONE_FS and CLONE_SIGHAND.
+fn lends() {
+    shares(&[
+        (b"CLONE_VM", CLONE_VM),
+        (b"CLONE_VM and CLONE_VFORK", CLONE_VM | CLONE_VFORK),
+        (b"CLONE_VFORK", CLONE_VFORK),
         (b"nothing", 0),
-    ] {
+    ])
+}
+fn shares(kinds: &[(&[u8], u64)]) {
+    let mut old = Action::UNKNOWN;
+    for &(words, flags) in kinds {
         title(words);
         CHANGED.store(0, Ordering::SeqCst);
         let args = [0, PAGE as u64, 3, 0x22, u64::MAX, 0];
@@ -1192,7 +1198,8 @@ fn signals() {
     });
     ended(must(child), 4);
     hears(child);
-
+}
+fn stack() {
     title(b"a stack for handlers. Whether the child has one");
     static ROOM: Memory<{ 16 * PAGE }> = Memory([0; 16 * PAGE]);
     const SS_DISABLE: u64 = 2;
@@ -1228,9 +1235,14 @@ fn main(start: Start) {
             without_effect();
         }
         b"pidfd" => without_children(pidfd),
+        b"lends" => lends(),
+        b"clears" => clears(),
         b"shares" => {
-            shares();
-            clears();
+            shares(&[
+                (b"CLONE_VM and CLONE_FILES", CLONE_VM | CLONE_FILES),
+                (b"CLONE_VM and CLONE_FS", CLONE_VM | CLONE_FS),
+                (b"CLONE_VM and CLONE_SIGHAND", CLONE_VM | CLONE_SIGHAND),
+            ]);
             until_a_new_program(start.path);
         }
         b"closes" => closes(),
@@ -1242,6 +1254,7 @@ fn main(start: Start) {
         b"threads" => threads(start.path),
         b"after" => after(),
         b"signals" => signals(),
+        b"stack" => stack(),
         _ => no_such_part(),
     }
 }

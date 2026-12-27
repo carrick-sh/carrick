@@ -1,0 +1,35 @@
+{
+  "program": "clone3",
+  "arch": "aarch64",
+  "program_sha256": "1501f6e5f5c88cd9b9639d47a96e65509aedaff065ba98a41040967f5090b263",
+  "args": [
+    "pidfd"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 313,
+  "stdout_sha256": "1dd79f904a47aae580637494732c0824db7effda0aaf6f4e91f7d317e21c7484",
+  "stdout": "the descriptor and the child's number for its parent\n  the child sees its number 0\n    the descriptor 0\n  its parent sees its number 1\n    the descriptor 1\n  one place for both -22\n    and none is asked for its number -22\nthere is no place for it\n  nowhere\n    CLONE_PIDFD -14\n  in the kernel\n    CLONE_PIDFD -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "87fd2f10d47d64a4e6f81652ca3761628f2e0ac4015f79701ad0cc8b590d6e5a",
+    "noticed": [
+      23,
+      57,
+      64,
+      172,
+      260,
+      435
+    ],
+    "unnoticed": []
+  }
+}
