@@ -49,6 +49,9 @@ pub struct SpaceNr(Nr);
 /// Whoever has the list goes by the page tables, and not by what a CPU remembers of them. So nobody lets go of it before every CPU has
 /// heard of the entries that changed, and may find those that are new. Only a longer change may leave the first for later, and then the
 /// list [says so](Layout::is_halfway). A test build looks each time.
+///
+/// One new entry isn't such a change: a page that only gets back its right to write ([`Tables::adds_write`]). Another CPU may still
+/// refuse to write there when the list is free again. It has the same page, and its next look finds the right.
 #[expect(
     clippy::disallowed_types,
     reason = "a count for a check. Whoever changes it has the list, and a shootdown can't show that"
@@ -3305,8 +3308,8 @@ impl<S: Sys> Space<S> {
         let there = layout.tables.look(page);
         let trusts = wrong!(ATouchLooksOnce) && has.pages.left().0 > 0;
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
-            // Somebody else has repaired it, or this CPU refused by what it still knew. If every CPU has flushed since, a program
-            // that comes back to it looks again (DESIGN.md D7).
+            // Somebody else has repaired it, or this CPU refused by what it still knew. It looks again if the program comes back
+            // to it: every CPU has flushed since, or the refusal alone does it (`Arch::may_write_now`, DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
                 return Err(NO);
             }
@@ -3544,7 +3547,8 @@ impl<S: Sys> Space<S> {
     /// Gives the page a new entry with these rights. If there is a `new` one, that takes its place.
     ///
     /// The old entry out, a flush, and only then the new one: no two CPUs may have different pages here (Arm DDI
-    /// 0487N.a, D8.17.2, R_WHZWS). A page that nobody has touched has no old entry, and then nobody flushes.
+    /// 0487N.a, D8.17.2, R_WHZWS). A page that nobody has touched has no old entry, and then nobody flushes. If it's the same page
+    /// and one may only write there now, that is no other page to anybody, and [`Tables::adds_write`] does it.
     fn replace(
         &self,
         at: &mut At<'_, LayoutL>,
@@ -3554,13 +3558,22 @@ impl<S: Sys> Space<S> {
         to: Option<Rights>,
         has: &mut Supplies<S>,
     ) {
+        if new.is_none()
+            && let Some(rights) = to
+            && !wrong!(ANewRightFlushes)
+        {
+            let turn = layout.front.turn(one_page(va));
+            if layout.tables.adds_write(self.root(), turn, rights).is_ok() {
+                return;
+            }
+        }
         let mut old = Shootdown::new(self);
         let forgets = match new {
             Some(_) if wrong!(AnImagesPageIsRemembered) => {
                 layout.front.slot(va).counted().is_none()
             }
             Some(_) => wrong!(BreakDoesntFlush),
-            None => wrong!(RaisedRightDoesntFlush),
+            None => false,
         };
         let page = one_page(va);
         layout

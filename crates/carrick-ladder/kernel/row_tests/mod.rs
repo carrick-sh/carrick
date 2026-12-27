@@ -994,6 +994,10 @@ impl ThreadRole<Machine> for Role {
                 let bell = NonNull::new(LEFT_BELL.load(Acquire)).expect("a bell");
                 // SAFETY: the first thread has left it there for us, with a count.
                 let bell = unsafe { Ref::from_raw(bell) };
+                // An idle CPU leaves an alarm that nobody waits for. If one from an old slice were still set, it would ring early,
+                // and that would end the wait that `quiet` looks for. It has rung once this has slept for longer than a slice.
+                let rung = Ticks(Cpu::now().0 + record().counter_hz / 100);
+                sleep_until(&mut cx.at, &cx.me, rung);
                 let far = Ticks(Cpu::now().0 + 30 * record().counter_hz);
                 ring_at(&mut cx.at, &bell, Machine::clock(), far);
                 NOBODYS_TIME.store(far.0, Release)

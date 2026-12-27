@@ -4,13 +4,14 @@ use crate::{
     memory_tests::out,
     object_tests::share,
     space_tests::{
-        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, touch, unmap, va,
+        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, relocate, touch,
+        unmap, va,
     },
 };
-use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
+use carrick_arch::{Access, Arch, PAGE, Rights, UserOp, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{Allowed, Goes, MapError, NoFork, Ref, TouchError};
+use carrick_mem::{Allowed, Goes, Leaves, MapError, NoFork, Ref, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -30,6 +31,11 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "both_write_and_neither_sees_it" => both_write_and_neither_sees_it(cx),
         "each_step_costs_what_it_must" => alone(cx, each_step_costs_what_it_must),
         "the_last_one_keeps_the_page" => the_last_one_keeps_the_page(cx),
+        "a_writer_beside_forks_flushes_for_copies_only" => {
+            alone(cx, a_writer_beside_forks_flushes_for_copies_only)
+        }
+        "a_fault_ends_on_another_cpu" => a_fault_ends_on_another_cpu(cx),
+        "an_old_entry_does_no_harm" => an_old_entry_does_no_harm(cx),
         "a_right_never_opens_a_shared_page" => a_right_never_opens_a_shared_page(cx),
         "a_child_opens_what_it_never_touched" => a_child_opens_what_it_never_touched(cx),
         "a_child_has_the_highest_pages" => a_child_has_the_highest_pages(cx),
@@ -306,7 +312,8 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
     let first = "the child's first touch";
     assert_eq!(on(cx, &child, Write, 1), [1, 0, 1, 0], "{first} is a write");
     let last = "the last one writes, and has an entry only to read";
-    assert_eq!(on(cx, &parent, Write, 1), [1, 1, 0, 0], "{last}");
+    let wants = [1, FOR_A_RIGHT, 0, 0];
+    assert_eq!(on(cx, &parent, Write, 1), wants, "{last}");
     assert_eq!(on(cx, &child, Read, 2), [1, 0, 0, 0], "{first} is a read");
     assert_eq!(on(cx, &child, Write, 2), [1, 1, 1, 0], "then it writes");
 
@@ -314,7 +321,7 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
     drop(child);
     cx.drain();
     for page in 3..MANY {
-        assert_eq!(on(cx, &parent, Write, page), [1, 1, 0, 0], "{last}");
+        assert_eq!(on(cx, &parent, Write, page), wants, "{last}");
     }
     let (_child, again) = fork(cx);
     assert_eq!(
@@ -343,8 +350,16 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         assert_eq!(gone, [0, 2, 0, 0], "a small mapping goes")
     });
 }
+/// So many flushes there are if a program gets its right to write to one page back. An x86-64 CPU finds that out by itself, and so does a
+/// fake one. An arm64 CPU has to be told.
+pub const FOR_A_RIGHT: u64 = if cfg!(all(target_os = "none", target_arch = "aarch64")) {
+    1
+} else {
+    0
+};
 /// All CPUs run threads of the same program, and remember that they may only read. Its child has gone. Then all write
-/// at once. Each gets there, nobody copies, and it's flushed once.
+/// at once. Each gets there, and nobody copies. No CPU hears of it from another one ([`FOR_A_RIGHT`]), so each of the fake ones faults
+/// exactly once. A real one may look at the tables again by itself.
 pub fn the_last_one_keeps_the_page(cx: &mut Cx) {
     let space = Active::shared(cx);
     let own = u64::from(cx.cpu.0);
@@ -362,18 +377,225 @@ pub fn the_last_one_keeps_the_page(cx: &mut Cx) {
         cx.meet();
         let before = OneEach::counts();
         cx.meet();
-        write(cx, &space, mine, new).expect("it may be written");
+        let faults = write(cx, &space, mine, new).expect("it may be written");
         cx.meet();
         let after = OneEach::counts();
         let more = |what: Count| after[what as usize] - before[what as usize];
         assert_eq!(more(Count::PageCopied), 0, "it was the last one's");
-        assert_eq!(more(Count::Flush), 1, "flushes for a right that comes back");
+        assert_eq!(
+            more(Count::Flush),
+            FOR_A_RIGHT,
+            "flushes for a right that comes back"
+        );
+        if cfg!(not(target_os = "none")) {
+            assert_eq!(faults, 1, "a CPU with the old entry faults once")
+        }
         cx.meet();
         let mut all = [0; 8];
         get(cx, &space, place(0).get(), &mut all).expect("it may be read");
         for (cpu, byte) in (0..cx.cpus).zip(all) {
             assert_eq!(byte, new, "what CPU {cpu} wrote is lost")
         }
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// A program has 64 pages and forks. Then it writes to each of them. That's a flush for each page that has to be copied, because its
+/// child still has it. If the child has gone, there is none, but where a CPU has to be told of a right.
+fn a_writer_beside_forks_flushes_for_copies_only(cx: &mut Cx) {
+    const PAGES: usize = 64;
+    let space = Active::own(cx);
+    map(cx, &space, Some(place(0)), PAGES, WRITE).expect("room");
+    let writes = |cx: &mut Cx, byte: u8| {
+        let one = |page| write(cx, &space, place(page), byte).expect("it may be written");
+        (0..PAGES).map(one).sum()
+    };
+    writes(cx, 1);
+    let mut child = None;
+    let forks = |cx: &mut Cx| {
+        child = Some(fork(cx, &space));
+        0
+    };
+    assert_eq!(cost(cx, forks), [0, 1, 0, 0], "a fork flushes once");
+    let all = PAGES as u64;
+    // A list of its own comes with the first page.
+    let wants = [all, all, all, 1];
+    assert_eq!(cost(cx, |cx| writes(cx, 2)), wants, "its child is there");
+    drop(child);
+    cx.drain();
+    drop(fork(cx, &space));
+    cx.drain();
+    let wants = [all, all * FOR_A_RIGHT, 0, 0];
+    assert_eq!(cost(cx, |cx| writes(cx, 3)), wants, "its child has gone")
+}
+/// All CPUs know that they may only read. A thread faults on the first one, and goes on elsewhere before the kernel has seen to that. So
+/// one CPU after the other gives the program its right, or finds that it has it. Each of them has its own old entry still, and gets past
+/// that by itself.
+fn a_fault_ends_on_another_cpu(cx: &mut Cx) {
+    let space = Active::shared(cx);
+    let at = place(0);
+    for round in 0..cx.rounds() {
+        if cx.cpu.0 == 0 {
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            write(cx, &space, at, 1).expect("it may be written");
+            drop(fork(cx, &space));
+            cx.drain()
+        }
+        cx.meet();
+        assert_eq!(see(cx, &space, [0]), [1]);
+        cx.meet();
+        if cx.cpu.0 == 0 {
+            assert!(!dares(at, 9), "nobody may write there yet")
+        }
+        cx.meet();
+        for cpu in (0..cx.cpus).rev() {
+            if cx.cpu.0 == cpu {
+                space
+                    .resolve(&mut cx.at, &cx.me, at, Access::Write)
+                    .expect("it may be written");
+                Cpu::publish_entries();
+                let new = (round + cpu) as u8 | 1;
+                let faults = write(cx, &space, at, new).expect("it may be written");
+                // The first one has refused already, and so it has forgotten its entry.
+                let wants = u64::from(cpu != 0);
+                if cfg!(not(target_os = "none")) {
+                    assert_eq!(faults, wants, "faults of CPU {cpu}")
+                }
+                assert_eq!(see(cx, &space, [0]), [new], "a write got lost")
+            }
+            cx.meet()
+        }
+        if cx.cpu.0 == 0 {
+            unmap(cx, &space, range(at, 1)).expect("it's mapped")
+        }
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// What happens to a page while a CPU still has its old entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    /// The right to write goes away again, and the child keeps the page.
+    AFork,
+    /// The same, and then it's copied for whoever writes.
+    ACopy,
+    /// Another page comes to the same place.
+    ANewMapping,
+    /// It's elsewhere from now on, and nothing is here.
+    AMove,
+    /// Nobody may write to it any more.
+    ReadOnly,
+    /// A word that several threads change in one step.
+    AWord,
+}
+/// Every CPU has read a page, and knows that nobody may write there. The last one says nothing more. The first one gets its right to write
+/// back, and so does the one in between, if there is one. Then something happens to the page. Only now the last one goes on, with an
+/// entry that is two changes old, and finds what is right.
+fn an_old_entry_does_no_harm(cx: &mut Cx) {
+    use Beside::*;
+    const ALL: [Beside; 6] = [AFork, ACopy, ANewMapping, AMove, ReadOnly, AWord];
+    /// In the same block, where nothing is.
+    const ELSEWHERE: usize = 9;
+    let space = Active::shared(cx);
+    let (at, to) = (place(0), place(ELSEWHERE));
+    let last = cx.cpus - 1;
+    for round in 0..cx.rounds() as usize {
+        let what = ALL[round % ALL.len()];
+        let is = |cx: &Cx, cpu: u32| cx.cpu.0 == cpu;
+        if is(cx, 0) {
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            put(cx, &space, at.get(), &mut [1; 8]).expect("it may be written");
+            drop(fork(cx, &space));
+            cx.drain()
+        }
+        cx.meet();
+        assert_eq!(see(cx, &space, [0]), [1]);
+        cx.meet();
+        let mut value = 1;
+        for cpu in 0..last.max(1) {
+            value += 1;
+            if is(cx, cpu) {
+                write(cx, &space, at, value).expect("it may be written");
+            }
+            cx.meet()
+        }
+        // The first one does it, and says what the page has now.
+        let mut child = None;
+        if is(cx, 0) {
+            match what {
+                AFork | ACopy => child = Some(fork(cx, &space)),
+                ANewMapping => map(cx, &space, Some(at), 1, WRITE)
+                    .map(|_| ())
+                    .expect("room"),
+                AMove => {
+                    relocate(cx, &space, range(at, 1), range(to, 1), Leaves::Nothing).expect("room")
+                }
+                ReadOnly => protect(cx, &space, range(at, 1), Some(READ)).expect("it's mapped"),
+                AWord => {}
+            }
+            if what == ACopy {
+                write(cx, &space, at, 7).expect("it may be written");
+            }
+        }
+        cx.meet();
+        let before = value;
+        match what {
+            ACopy => value = 7,
+            ANewMapping => value = 0,
+            AFork | AMove | ReadOnly | AWord => {}
+        }
+        if is(cx, last) {
+            match what {
+                AMove => {
+                    assert_eq!(glances(at), None, "{what:?}: a page that has gone");
+                    assert!(!dares(at, 9), "{what:?}: a page that has gone");
+                    let moved = read(cx, &space, to).expect("it may be read").0;
+                    assert_eq!(moved, value, "{what:?}")
+                }
+                ReadOnly => {
+                    assert_eq!(see(cx, &space, [0]), [value], "{what:?}");
+                    let no = write(cx, &space, at, 9);
+                    assert!(matches!(no, Err(TouchError::Fault)), "{what:?}: {no:?}")
+                }
+                AWord => {
+                    // The byte that everybody writes, and three from the start.
+                    let old = 0x0101_0100 + u32::from(value);
+                    let (new, mut was) = (old + 256, None);
+                    as_program(cx, &space, at, Access::Write, || {
+                        was = Cpu::user_u32(at, UserOp::CompareAndSwap { old, new }).ok();
+                        was.is_none().into()
+                    })
+                    .expect("it may be written");
+                    assert_eq!(was, Some(old), "{what:?}")
+                }
+                AFork | ACopy | ANewMapping => {
+                    assert_eq!(see(cx, &space, [0]), [value], "{what:?}: it reads");
+                    write(cx, &space, at, 8).expect("it may be written");
+                }
+            }
+        }
+        cx.meet();
+        // Everybody who had the new entry has forgotten it, if that is over.
+        if what == ReadOnly {
+            assert!(!dares(at, 9), "{what:?}: CPU {} still writes", cx.cpu.0)
+        }
+        cx.meet();
+        if let Some(child) = child {
+            assert_eq!(
+                eight(cx, &child)[0],
+                before,
+                "{what:?}: the child sees what came after the fork"
+            );
+            // That made another space active here.
+            // SAFETY: `space` drops before its last count goes.
+            unsafe { space.activate() }
+        }
+        if is(cx, 0) {
+            for gone in [at, to] {
+                unmap(cx, &space, range(gone, 1)).expect("nothing may be there")
+            }
+        }
+        cx.drain();
         cx.meet();
         cx.round_done()
     }
@@ -1507,8 +1729,8 @@ enum Long {
 /// thread touches a page. It has to wait for that piece, and then it's next. Where one mapping takes the place of
 /// another it never finds a hole.
 ///
-/// It touches a page that only needs its right back, because the child it was shared with is gone. That takes a flush of its own
-/// while it has the list. So nobody else goes on meanwhile, and the flushes until then say how many pieces it has waited for.
+/// It touches a page that only needs its right back, because the child it was shared with is gone. It gets that while it has the
+/// list. So nobody else goes on meanwhile, and the flushes until then say how many pieces it has waited for.
 fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
     static FIRST: Meeting = Meeting::new("a touch comes in the first piece of a long change");
     const PIECES: usize = 10;
@@ -1557,14 +1779,14 @@ fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
                 first.come()
             };
             let mut pieces = None;
-            let mut has_it = || pieces = Some(flushes() - before - 1);
+            let mut has_it = || pieces = Some(flushes() - before);
             let (at, access) = match how {
                 Long::Unmapped | Long::Replaced => (place(BESIDE), Access::Write),
                 Long::ReplacedHere => (all.start, Access::Read),
             };
             // Not before it is in the line. Otherwise the second piece might come first.
             let done = OneEach::during(Place::FallsAsleep, come, || {
-                OneEach::during(Place::Counts(Count::Flush), &mut has_it, || {
+                OneEach::during(Place::Counts(Count::RightBack), &mut has_it, || {
                     space.resolve(&mut cx.at, &cx.me, at, access)
                 })
             });
@@ -2389,8 +2611,8 @@ fn a_read_stays_in_its_mapping(cx: &mut Cx) {
     }
 }
 /// A child has written to a page, and forked. Its own child has ended, so it has that page alone again, and an entry only to read, which
-/// its CPU remembers. Then it reads another page. That brings what has no entry, and leaves this one as it is: nobody flushes for a
-/// read, and an Arm CPU could go on refusing the write by what it remembers.
+/// its CPU remembers. Then it reads another page. That brings what has no entry, and leaves this one as it is: nobody tells any CPU
+/// for a read, and an Arm CPU could go on refusing the write by what it remembers.
 fn a_read_leaves_what_has_an_entry(cx: &mut Cx) {
     let [parent, child] = a_family(cx, 3);
     Active::with(cx, &child, |cx, space| {
@@ -2406,7 +2628,7 @@ fn a_read_leaves_what_has_an_entry(cx: &mut Cx) {
         });
         assert_eq!(
             wrote,
-            [1, 1, 0, 0],
+            [1, FOR_A_RIGHT, 0, 0],
             "a read has changed an entry that was there"
         );
     });

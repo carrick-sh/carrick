@@ -194,6 +194,12 @@ carrick_wire::mistakes! {
     SortedScansAll => [
         "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"
             says "sorted settle scanned past the first non-ready waiter"];
+    /// A sorted queue pushes waiters at the back instead of keeping them ordered by `cmp_want`.
+    SortedInsertAtBack => [
+        "carrick-kernel model::wall::many::out_of_order_versions_wake_in_order"
+            says "I2: a sorted queue is out of order",
+        "carrick-kernel model::wall::one::out_of_order_versions_wake_in_order"
+            says "I2: a sorted queue is out of order"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
