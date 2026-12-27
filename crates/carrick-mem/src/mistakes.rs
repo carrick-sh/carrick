@@ -74,6 +74,16 @@ carrick_wire::mistakes! {
     ALostClaimKeepsItsPage => [
         "carrick-kernel model::memory::many::two_shared_touches_same_page"
             says "what is out"];
+    /// A page that a thread touches beside others isn't counted, so a program with threads seems to have less memory than it has.
+    ASharedTouchIsntCounted => [
+        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after a page that came alone",
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    /// Two threads touch a page each at the same time, and both write down the same new count.
+    TwoTouchesCountOnce => [
+        "carrick-kernel model::memory::many::two_shared_touches_different_pages" says "each thread's page counts"];
+    /// Memory goes, and nobody has noted how much there was.
+    ThePeakGoesWithItsPages => [
+        "carrick-ladder rows::the_most_pages_are_known" says "the most pages after an unmap"];
     /// On the shared-list touch path, the new page-table entry is written without publishing it.
     ASharedTouchForgetsPublish => [
         "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"

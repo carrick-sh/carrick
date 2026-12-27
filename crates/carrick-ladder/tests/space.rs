@@ -158,6 +158,10 @@ fn a_block_goes_in_one() {
     passes("a_block_goes_in_one", 20);
 }
 #[test]
+fn the_most_pages_are_known() {
+    passes("the_most_pages_are_known", 200);
+}
+#[test]
 fn new_pages_go_back_one_by_one() {
     passes("new_pages_go_back_one_by_one", 200);
 }

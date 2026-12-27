@@ -11,9 +11,10 @@ use crate::{
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
-use carrick_sync::{At, MayAllocate, MaySleep};
+use carrick_sync::{At, AtomU64, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
+    array,
     mem::{self, ManuallyDrop},
     sync::atomic::{
         AtomicU64,
@@ -40,6 +41,41 @@ pub(crate) struct Tables<S: Sys> {
     first: Counted<S>,
     /// There are new entries, and a CPU may not see them yet.
     unpublished: bool,
+    /// So many entries have come from threads that touched a page beside others.
+    beside: Beside<S>,
+    /// So many have come while somebody had the list alone, and so many have gone. Both only grow.
+    alone: Pages,
+    gone: Pages,
+    /// The most that there were before some of them went. It's only brought up to date then: at no other moment, but for now, can
+    /// there be more than ever.
+    most: Pages,
+}
+/// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all, four
+/// threads that touched new pages took a fifth longer (#5146).
+struct Beside<S: Sys>([OfACpu<S>; 8]);
+/// As wide as the widest line of a cache that we know, an M4's.
+///
+/// Bare: a count of pages, which only grows.
+#[repr(align(128))]
+struct OfACpu<S: Sys>(S::U64);
+impl<S: Sys> Beside<S> {
+    fn new() -> Self {
+        Beside(array::from_fn(|_| OfACpu(S::U64::new(0))))
+    }
+    /// Relaxed: whoever wants the sum has the list, and that brings with it what others did there.
+    fn has_one_more(&self) {
+        let cpu = S::A::cpu().id.0 as usize;
+        let place = must(self.0.get(cpu % self.0.len()), "one of the places");
+        #[cfg(carrick_planted)]
+        if wrong!(TwoTouchesCountOnce) {
+            let all = &self.0[0].0;
+            return all.store(all.load(Relaxed) + 1, Relaxed);
+        }
+        place.0.add(1, Relaxed);
+    }
+    fn sum(&self) -> Pages {
+        Pages(self.0.iter().map(|OfACpu(n)| index(n.load(Relaxed))).sum())
+    }
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;
 fn entries<'t, S: Sys>(table: Frame) -> &'t [AtomicU64; ENTRIES] {
@@ -93,7 +129,29 @@ impl<S: Sys> Tables<S> {
         Tables {
             first,
             unpublished: false,
+            beside: Beside::new(),
+            alone: Pages(0),
+            gone: Pages(0),
+            most: Pages(0),
         }
+    }
+    fn present(&self) -> Pages {
+        let come = self.alone.0 + self.beside.sum().0;
+        let left = come.checked_sub(self.gone.0);
+        Pages(must(left, "PAGE: more entries went than came"))
+    }
+    /// The most pages that had an entry at one time. Whoever asks has the list, so nothing goes meanwhile.
+    pub(crate) fn most(&self) -> Pages {
+        self.present().max(self.most)
+    }
+    fn has_fewer(&mut self, Pages(n): Pages) {
+        if n == 0 {
+            return;
+        }
+        if !wrong!(ThePeakGoesWithItsPages) {
+            self.most = self.most()
+        }
+        self.gone.0 += n
     }
     /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
     fn last_table(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<Frame, Missing> {
@@ -228,11 +286,12 @@ impl<S: Sys> Tables<S> {
             ],
             Old::Gone => [wrong!(ShowOpensSharedPages), false],
         };
+        let mut new = Pages(0);
         for (page, entry) in slots.iter().zip(entries_in::<S>(table, turn.range)) {
             S::step();
             let Some(frame) = page.frame() else { continue };
             match (Pte::<S>::decode(entry.load(Relaxed)), old) {
-                (Entry::Absent, _) => {}
+                (Entry::Absent, _) => new.0 += 1,
                 (Entry::Page(its, _), Old::Stays) if its == frame => {
                     if !wrong!(AReadWritesEachEntry) {
                         continue;
@@ -248,6 +307,7 @@ impl<S: Sys> Tables<S> {
             }
             entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release)
         }
+        self.alone.0 += new.0;
         self.unpublished = true
     }
     /// Absent to present for one newly-claimed page under `LayoutLock::read`, into a leaf table that is already present.
@@ -264,6 +324,9 @@ impl<S: Sys> Tables<S> {
             "PAGE: an entry goes from one page to another",
         );
         entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
+        if !wrong!(ASharedTouchIsntCounted) {
+            self.beside.has_one_more()
+        }
         if ![
             wrong!(ASharedTouchForgetsPublish),
             wrong!(EntriesNotPublished),
@@ -295,6 +358,7 @@ impl<S: Sys> Tables<S> {
             return;
         };
         let slots = turn.slots;
+        let mut gone = Pages(0);
         check(
             slots.len() == entries.len(),
             "PAGE: a turn has as many pages",
@@ -325,6 +389,7 @@ impl<S: Sys> Tables<S> {
                     turn.notes(page, to)
                 }
                 entry.store(Pte::<S>::encode(new), Release);
+                gone.0 += usize::from(new == Entry::Absent);
                 if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
                     continue;
                 }
@@ -332,6 +397,7 @@ impl<S: Sys> Tables<S> {
                 out.note(page_of(turn.range, n))
             }
         }
+        self.has_fewer(gone)
     }
 }
 /// What [`fill`](Tables::fill) may find where it wants to write an entry.

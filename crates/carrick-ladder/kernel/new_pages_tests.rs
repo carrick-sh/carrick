@@ -8,7 +8,7 @@ use crate::{
         relocate, unmap, va,
     },
 };
-use carrick_arch::{PAGE, UserVa};
+use carrick_arch::{PAGE, Pages, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{Array, Counted, Leaves, MapError, Ref, Sys, TouchError};
@@ -23,6 +23,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_new_page_takes_few_holds" => alone(cx, a_new_page_takes_few_holds),
         "new_pages_stay_in_their_place" => alone(cx, new_pages_stay_in_their_place),
         "new_code_comes_page_by_page" => alone(cx, new_code_comes_page_by_page),
+        "the_most_pages_are_known" => alone(cx, the_most_pages_are_known),
         "new_pages_go_back_one_by_one" => alone(cx, new_pages_go_back_one_by_one),
         "a_block_goes_in_one" => alone(cx, a_block_goes_in_one),
         "a_child_has_new_pages_of_its_own" => alone(cx, a_child_has_new_pages_of_its_own),
@@ -245,6 +246,57 @@ fn new_code_comes_page_by_page(cx: &mut Cx) {
     for page in 1..40 {
         assert_eq!(touch(cx, &space, page), [1, 1, 0, 0], "page {page} of code")
     }
+}
+/// A space knows how many pages it had at most. That goes up with each page that a program finds without the kernel's help, however it
+/// came, and stays when some go. A page that changes its frame or its rights is the same page.
+fn the_most_pages_are_known(cx: &mut Cx) {
+    const PAGES: usize = 200;
+    let mut most = 0;
+    let mut knows = |cx: &mut Cx, space: &Space, after: &str| {
+        let now = there(0..PAGES).count();
+        most = now.max(most);
+        let Pages(says) = space.most_pages(&mut cx.at, &cx.me);
+        assert_eq!(says, most, "the most pages after {after}");
+        now
+    };
+    let space = Active::own(cx);
+    map(cx, &space, Some(place(0)), PAGES, WRITE).expect("room");
+    assert_eq!(knows(cx, &space, "nothing"), 0);
+    // From the last one down, so each comes alone.
+    for page in (100..110).rev() {
+        touch(cx, &space, page);
+        knows(cx, &space, "a page that came alone");
+    }
+    for page in 0..64 {
+        touch(cx, &space, page);
+        knows(cx, &space, "pages that came together");
+    }
+    unmap(cx, &space, range(place(0), 40)).expect("it's mapped");
+    let left = knows(cx, &space, "an unmap");
+    assert_eq!(left, 74 - 40, "what is left");
+    touch_all(cx, &space, 120..130);
+    knows(cx, &space, "fewer pages than have gone");
+    protect(cx, &space, range(place(100), 10), Some(READ)).expect("it's mapped");
+    protect(cx, &space, range(place(100), 10), Some(WRITE)).expect("it's mapped");
+    knows(cx, &space, "other rights");
+    let child = fork(cx, &space);
+    let space = space.leave();
+    Active::with(cx, &child, |cx, child| {
+        let none = child.most_pages(&mut cx.at, &cx.me);
+        assert_eq!(none, Pages(0), "a new child has touched nothing");
+    });
+    Active::with(cx, &space, |cx, space| {
+        // Each is copied, because the child has it too.
+        for page in 100..110 {
+            write(cx, space, place(page), 1).expect("it may be written");
+        }
+        knows(cx, space, "a copy of each page");
+        touch_all(cx, space, 130..PAGES);
+        let now = knows(cx, space, "more pages than ever");
+        assert!(now > 74, "it's a new peak");
+        unmap(cx, space, range(place(0), PAGES)).expect("it's mapped");
+        assert_eq!(knows(cx, space, "the end of all"), 0);
+    })
 }
 /// Pages that came together are pages like all others: each goes back by itself, in any order, and its frame is free after that.
 fn new_pages_go_back_one_by_one(cx: &mut Cx) {

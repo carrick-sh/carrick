@@ -5,6 +5,11 @@ carrick_wire::mistakes! {
     /// A process is over, and its space isn't.
     ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order"
         says "LEAVE: a space goes, and a program still has it"];
+    /// A process becomes another program, and how much memory it had before is forgotten.
+    AnExecForgetsThePeak => ["carrick-ladder a_process_keeps_its_peak" says "the most pages after an exec"];
+    /// A process ends, and nobody knows any more how much memory it had.
+    AnEndForgetsThePeak => ["carrick-ladder a_process_keeps_its_peak"
+        says "the most pages of a process that has ended"];
     /// Somebody sees that a process is closed, and its role hasn't ended.
     ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// Somebody sees that a process is closed, and what its role has dropped is still there.

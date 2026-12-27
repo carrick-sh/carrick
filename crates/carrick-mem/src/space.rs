@@ -1680,6 +1680,11 @@ impl<S: Sys> Space<S> {
     ) -> Option<(Whose, Rights)> {
         self.layout.read(at, me, |layout, _| layout.whose(va))
     }
+    /// The most pages that were here at one time, also if they have gone since. A page counts if a program could reach it without a
+    /// fault, whoever else has it too.
+    pub fn most_pages<H: MaySleep>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) -> Pages {
+        self.layout.read(at, me, |layout, _| layout.tables.most())
+    }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {

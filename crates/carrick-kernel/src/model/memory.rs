@@ -609,6 +609,8 @@ fn shared_touches_different_pages<const ONE: bool>() {
     join_all::<ONE>();
     assert_eq!(reads(&space, 2), 22);
     assert_eq!(reads(&space, 4), 44);
+    let most = space.most_pages(&mut top(), &world.me(0));
+    assert_eq!(most, Pages(3), "each thread's page counts");
     drop(space);
     nothing_is_left::<ONE>()
 }
