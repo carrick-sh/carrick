@@ -2250,6 +2250,12 @@ struct Turn {
     /// Bare: a place in a row.
     place: i64,
 }
+/// Where a child comes to its parent's row.
+#[derive(Clone, Copy)]
+enum End {
+    Front,
+    Back,
+}
 /// Whoever wants orphans gets all of one parent's at once, and so does the first process. So its children stand in batches: its own, then
 /// the orphans of one parent, then its own again, and so on. Those of a parent that had several batches itself keep them: they come
 /// behind each other, in the same order. Nobody else has more than the first batch.
@@ -2641,9 +2647,13 @@ impl<S: Sys> Children<S> {
         } else {
             AT_ONCE
         };
-        let to_the_front = self.oldest == nth && !wrong!(TheOldestOnesOwnComeLast);
+        let to = if self.oldest == nth && !wrong!(TheOldestOnesOwnComeLast) {
+            End::Front
+        } else {
+            End::Back
+        };
         for _ in 0..at_once {
-            let Some(pid) = self.one_that_goes(nth, to_the_front) else {
+            let Some(pid) = self.one_that_goes(nth, to) else {
                 if self.oldest == nth && !wrong!(NobodyIsTheOldestAfterwards) {
                     self.oldest = oldest
                 }
@@ -2651,10 +2661,9 @@ impl<S: Sys> Children<S> {
             };
             let (place, mut child) = must(self.loses(pid), NOT_IN_THE_ROW);
             child.of = Of::Oldest;
-            child.turn = if to_the_front {
-                self.front_turn()
-            } else {
-                self.next_turn()
+            child.turn = match to {
+                End::Front => self.front_turn(),
+                End::Back => self.next_turn(),
             };
             if wrong!(WhoeverGetsAnotherThreadIsNew) {
                 child.under = self.program
@@ -2663,28 +2672,30 @@ impl<S: Sys> Children<S> {
         }
         false
     }
-    /// The first child that this thread has made, or the last one. None of these is still coming.
-    fn one_that_goes(&self, nth: Nth, last: bool) -> Option<Pid> {
+    /// The child of this thread that goes first to this end of the row: the first one goes to the back, and the last one to the front. None of
+    /// these is still coming.
+    fn one_that_goes(&self, nth: Nth, to: End) -> Option<Pid> {
         let of = Of::Thread(nth);
         let halves = [Half::Over, Half::Living].into_iter();
         let each = halves.flat_map(|half| [Sort::Ordinary, Sort::Clone].map(|sort| (half, sort)));
-        let one = if last {
-            each.filter_map(|(half, sort)| {
-                let end = Stand {
-                    group: None,
-                    half,
-                    sort,
-                    of,
-                    turn: Turn::LAST,
-                };
-                let (&stand, &pid) = self.row.up_to(&end)?;
-                let turn = stand.turn;
-                (stand == Stand { turn, ..end }).then_some((turn, pid))
-            })
-            .max()
-        } else {
-            each.filter_map(|(half, sort)| self.first_of(None, half, sort, of))
-                .min()
+        let one = match to {
+            End::Back => each
+                .filter_map(|(half, sort)| self.first_of(None, half, sort, of))
+                .min(),
+            End::Front => each
+                .filter_map(|(half, sort)| {
+                    let end = Stand {
+                        group: None,
+                        half,
+                        sort,
+                        of,
+                        turn: Turn::LAST,
+                    };
+                    let (&stand, &pid) = self.row.up_to(&end)?;
+                    let turn = stand.turn;
+                    (stand == Stand { turn, ..end }).then_some((turn, pid))
+                })
+                .max(),
         };
         one.map(|(_, pid)| pid)
     }
