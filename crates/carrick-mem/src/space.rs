@@ -10,7 +10,7 @@ use crate::{
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, MayAllocate, MaySleep,
-    MayWaitForever, Mutex, RwMutex, Top, Until,
+    MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{
@@ -66,6 +66,34 @@ impl<S: Sys> LayoutLock<S> {
             unheard: 0.into(),
         }
     }
+    fn read_or_write<H: MaySleep, C, R, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        ctx: &mut C,
+        read: impl FnOnce(&Layout<S>, &mut At<'_, LayoutL>, &mut C) -> Result<R, E>,
+        write: impl FnOnce(&mut Layout<S>, &mut At<'_, LayoutL>, &mut C, Upgrade<E>) -> R,
+    ) -> R {
+        self.layout
+            .read_or_write(at, me, ctx, read, |layout, at, ctx, how| {
+                let done = write(layout, at, ctx, how);
+                if cfg!(debug_assertions) && !lets_go_too_early() {
+                    check(
+                        self.unheard.load(atomic::Ordering::Relaxed) == 0 || layout.is_halfway(),
+                        "PAGE: the list is let go, and a CPU may still use an old entry",
+                    )
+                }
+                layout.tables.are_published();
+                done
+            })
+    }
+    fn try_read<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&Layout<S>, &mut At<'_, LayoutL>) -> R,
+    ) -> Option<R> {
+        self.layout.try_read(at, f)
+    }
     fn read<H: MaySleep, R>(
         &self,
         at: &mut At<'_, H>,
@@ -118,8 +146,10 @@ fn lets_go_too_early() -> bool {
 }
 /// What is mapped where, the pages there, and their entries in the page tables. No two mappings overlap.
 ///
-/// **Whoever changes an entry has all of this alone.** The tables are in here for that, and have no lock of their own: only a `&mut
-/// Layout` leads to `&mut Tables`, and only [`LayoutLock::write`] gives one. The CPUs read them at any time, and need no lock.
+/// **Every change that removes, narrows, or replaces an entry holds this alone** (`LayoutLock::write`).
+/// Only a first touch of an empty slot in an already-private, already-open block with its leaf table present
+/// may claim the slot atomically and write `Absent -> Page` under `LayoutLock::read` (`Tables::fill_one_shared`).
+/// The CPUs read the tables at any time, and need no lock.
 struct Layout<S: Sys> {
     mappings: AllMapped<S>,
     front: Front<S>,
@@ -2653,9 +2683,10 @@ impl<S: Sys> Space<S> {
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
     /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
     ///
-    /// The list is held alone, from the last look at the page until its new entry is there. In between every CPU
-    /// has to flush, and nobody waits for that under a spinlock. So the list is all that keeps a second thread
-    /// from repairing the same page.
+    /// Stale-TLB hits and first touches of an empty slot in an already-private, already-open block with its leaf
+    /// table present complete under the shared read turn of `LayoutLock::read_or_write` (no flush is needed).
+    /// Every other repair holds the list alone, from the last look at the page until its new entry is there,
+    /// because a flush may come in between.
     ///
     /// No memory is taken meanwhile. If any is missing, the list is let go, and once the memory is there, it all begins
     /// again with a new look. So each round but the first comes after memory that was there.
@@ -2744,6 +2775,84 @@ impl<S: Sys> Space<S> {
         has: &mut Supplies<S>,
         f: &impl Fn(&Racy<'_>) -> R,
     ) -> Result<Option<R>, TouchError> {
+        if ![wrong!(ATouchNeverUsesShared), wrong!(BreaksBesideAnother)].contains(&true) {
+            loop {
+                if wrong!(ABusyListMakesAWriter) {
+                    let Some(shared) = self.layout.try_read(at, |layout, _| {
+                        let frame = self.repair_shared(layout, va, access, has)?;
+                        // SAFETY: as below.
+                        Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
+                    }) else {
+                        break;
+                    };
+                    match shared {
+                        Ok(done) => return Ok(Some(done)),
+                        Err(Shared::AChangeIsOver) => return Ok(None),
+                        Err(Shared::Never(why)) => return Err(why),
+                        Err(Shared::Lacks { needs, exclusive }) => {
+                            let took = has.take(at, needs);
+                            took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
+                            if exclusive {
+                                break;
+                            }
+                        }
+                        Err(Shared::TakeExclusive) => break,
+                    }
+                } else {
+                    let step = self.layout.read_or_write(
+                        at,
+                        me,
+                        has,
+                        |layout, _, has| match self.repair_shared(layout, va, access, has) {
+                            Ok(frame) => {
+                                // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
+                                // For a write, `repair_shared` only accepts an existing writable entry or a newly claimed private zero page.
+                                Ok(Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) })))
+                            }
+                            Err(Shared::TakeExclusive) => Err(()),
+                            Err(other) => Ok(Err(other)),
+                        },
+                        |layout, at, has, _how| {
+                            let frame = self.repair(at, me, layout, va, access, has);
+                            match frame {
+                                Ok(frame) => {
+                                    // SAFETY: as in the exclusive loop below.
+                                    Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
+                                }
+                                Err(NotYet::AChangeIsOver) => Err(Shared::AChangeIsOver),
+                                Err(NotYet::Never(why)) => Err(Shared::Never(why)),
+                                Err(NotYet::Lacks(needs)) => Err(Shared::Lacks {
+                                    needs,
+                                    exclusive: true,
+                                }),
+                            }
+                        },
+                    );
+                    match step {
+                        Ok(done) => return Ok(Some(done)),
+                        Err(Shared::AChangeIsOver) => return Ok(None),
+                        Err(Shared::Never(why)) => return Err(why),
+                        Err(Shared::Lacks { needs, exclusive }) => {
+                            #[cfg(carrick_planted)]
+                            if needs.object_page && !has.object_page {
+                                if wrong!(APageWaitHoldsChange) {
+                                    has.wait_for_page(at, me, needs)?;
+                                } else {
+                                    has.lacks_page = true;
+                                    return Ok(None);
+                                }
+                            }
+                            let took = has.take(at, needs);
+                            took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
+                            if exclusive {
+                                break;
+                            }
+                        }
+                        Err(Shared::TakeExclusive) => break,
+                    }
+                }
+            }
+        }
         loop {
             if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
                 // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
@@ -2815,6 +2924,236 @@ impl<S: Sys> Space<S> {
         // SAFETY: none. That's the mistake.
         Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
     }
+    /// Fast path under `LayoutLock::read`: handles a stale-TLB hit or a first touch of an empty slot in an already-private,
+    /// already-open block with its leaf table present and no prefetched neighbours (`new_pages == 1`).
+    /// Counters and notes (`mapping.is_touched`, `block.is_open`, `block.unused`, `Tables::unpublished`) stay untouched.
+    /// Everything else, including a lost CAS on the slot, falls back to `LayoutLock::write`.
+    fn repair_shared(
+        &self,
+        layout: &Layout<S>,
+        va: UserVa,
+        access: Access,
+        has: &mut Supplies<S>,
+    ) -> Result<Frame, Shared> {
+        if [
+            wrong!(AnEmptyPlaceIsOnItsWay),
+            wrong!(ATouchLooksOnce),
+            wrong!(StaleRefusalIsAFault),
+            wrong!(NobodyLooksAgain),
+        ]
+        .contains(&true)
+        {
+            return Err(Shared::TakeExclusive);
+        }
+        if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) {
+            if wrong!(ATouchMeetsAMove) {
+                return Err(Shared::TakeExclusive);
+            }
+            return Err(Shared::AChangeIsOver);
+        }
+        let Some((start, mapping, rights)) = layout.allows(va, access) else {
+            return Err(Shared::TakeExclusive);
+        };
+        let n = index((va.get() - start.get()) / PAGE as u64);
+        let page = page_of(
+            VaRange {
+                start,
+                pages: mapping.pages,
+            },
+            n,
+        );
+        let there = layout.tables.look(page);
+        if let Ok(Some(now)) = there
+            && may(now, access)
+        {
+            let waits =
+                matches!(mapping.what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
+            if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
+                return Err(Shared::AChangeIsOver);
+            }
+            return Ok(layout.front.frame(page));
+        }
+        if layout.is_forking {
+            if wrong!(ATouchGoesOnBesideAFork) {
+                return Err(Shared::TakeExclusive);
+            }
+            return Err(Shared::AChangeIsOver);
+        }
+        let nr = BlockNr::of(page);
+        let missing_tables = there.err().unwrap_or(Missing(0));
+        let found = layout.front.find(page);
+        let can_shared = there.is_ok_and(|now| now.is_none())
+            && mapping.is_touched
+            && matches!(mapping.what, Mapped::Private(None))
+            && matches!(found, Found::Nothing)
+            && layout
+                .front
+                .blocks
+                .get(&nr)
+                .is_some_and(|b| !b.list.is_shared() && (!rights.write || b.is_open));
+        if !can_shared {
+            if let Some(needs) = Self::shared_needs_exclusive(
+                layout,
+                start,
+                mapping,
+                page,
+                access,
+                found,
+                missing_tables,
+            ) && !has.enough(&needs)
+            {
+                return Err(Shared::Lacks {
+                    needs,
+                    exclusive: true,
+                });
+            }
+            return Err(Shared::TakeExclusive);
+        }
+        let block = must(layout.front.blocks.get(&nr), NO_SLOT);
+        let slot = must(block.list.slots().get(place(page)), NO_SLOT);
+        let nearby = layout.nearby(start, mapping, page);
+        let new_pages = layout.new_pages(mapping, nearby, page);
+        if new_pages != Pages(1) {
+            let needs = Needs {
+                pages: new_pages,
+                room: false,
+                list: false,
+                their_block: false,
+                tables: Missing(0),
+                #[cfg(carrick_planted)]
+                object_page: false,
+            };
+            if !has.enough(&needs) {
+                return Err(Shared::Lacks {
+                    needs,
+                    exclusive: true,
+                });
+            }
+            return Err(Shared::TakeExclusive);
+        }
+        Self::claim_shared(layout, page, rights, slot, has)
+    }
+    /// Claims an empty slot under `LayoutLock::read` and writes + publishes its page-table entry.
+    fn claim_shared(
+        layout: &Layout<S>,
+        page: UserVa,
+        rights: Rights,
+        slot: &PageSlot<S>,
+        has: &mut Supplies<S>,
+    ) -> Result<Frame, Shared> {
+        let Some(new) = has.pages.next() else {
+            return Err(Shared::Lacks {
+                needs: Needs::one_page(),
+                exclusive: false,
+            });
+        };
+        if rights.execute
+            && ![wrong!(ANewPageRunsOldCode), wrong!(ZerosNotPublished)].contains(&true)
+        {
+            S::A::publish_code(new.frame());
+        }
+        if wrong!(ASharedTouchClaimsAfterEntry) {
+            let frame = new.frame();
+            layout.tables.fill_one_shared(page, frame, rights);
+            S::between_claim_and_entry();
+            return match slot.claim(new) {
+                Ok(frame) => Ok(frame),
+                Err(unused) => {
+                    has.pages = Singles::of(unused);
+                    Err(Shared::TakeExclusive)
+                }
+            };
+        }
+        S::before_claim();
+        match slot.claim(new) {
+            Ok(frame) => {
+                S::between_claim_and_entry();
+                layout.tables.fill_one_shared(page, frame, rights);
+                Ok(frame)
+            }
+            Err(unused) => {
+                if wrong!(ALostClaimKeepsItsPage) {
+                    let _ = unused.into_frame();
+                } else {
+                    has.pages = Singles::of(unused);
+                }
+                Err(Shared::TakeExclusive)
+            }
+        }
+    }
+    /// Computes what an exclusive repair will need while still holding `LayoutLock::read`, so we don't
+    /// take an extra `LayoutLock::write` hold just to discover what to allocate.
+    fn shared_needs_exclusive(
+        layout: &Layout<S>,
+        start: UserVa,
+        mapping: &Mapping<S>,
+        page: UserVa,
+        access: Access,
+        found: Found,
+        missing_tables: Missing,
+    ) -> Option<Needs> {
+        if [
+            wrong!(BreakTakesOutFirst),
+            wrong!(OnlyAPageOfItsOwnChangesTheList),
+        ]
+        .contains(&true)
+        {
+            return None;
+        }
+        let nr = BlockNr::of(page);
+        let is_new = matches!(found, Found::NoBlock);
+        let writes = matches!(access, Access::Write);
+        match found {
+            Found::Shared(_) if writes => Some(Needs {
+                pages: Pages(1),
+                room: false,
+                list: layout.front.is_shared(nr),
+                their_block: false,
+                tables: missing_tables,
+                #[cfg(carrick_planted)]
+                object_page: false,
+            }),
+            Found::Own | Found::Shared(_) => (missing_tables.0 > 0).then_some(Needs {
+                pages: Pages(0),
+                room: false,
+                list: false,
+                their_block: false,
+                tables: missing_tables,
+                #[cfg(carrick_planted)]
+                object_page: false,
+            }),
+            Found::NoBlock | Found::Nothing if matches!(mapping.what, Mapped::Private(None)) => {
+                let nearby = layout.nearby(start, mapping, page);
+                Some(Needs {
+                    pages: layout.new_pages(mapping, nearby, page),
+                    room: is_new,
+                    list: is_new || layout.front.is_shared(nr),
+                    their_block: false,
+                    tables: missing_tables,
+                    #[cfg(carrick_planted)]
+                    object_page: false,
+                })
+            }
+            Found::NoBlock | Found::Nothing if matches!(mapping.what, Mapped::Private(Some(_))) => {
+                let before = Pages(index((page.get() - start.get()) / PAGE as u64));
+                let pages = match mapping.what.below(before) {
+                    Below::Image(_) if !writes => Pages(0),
+                    Below::Image(_) | Below::Damaged(_) | Below::Zeros => Pages(1),
+                    Below::Nothing | Below::Everybodys(_) => return None,
+                };
+                Some(Needs {
+                    pages,
+                    room: is_new,
+                    list: is_new || layout.front.is_shared(nr),
+                    their_block: false,
+                    tables: missing_tables,
+                    #[cfg(carrick_planted)]
+                    object_page: !wrong!(AnObjectPageNeverWaits),
+                })
+            }
+            Found::NoBlock | Found::Nothing => None,
+        }
+    }
     /// Which frame it is. If it fails, nothing has changed.
     fn repair(
         &self,
@@ -2825,6 +3164,7 @@ impl<S: Sys> Space<S> {
         access: Access,
         has: &mut Supplies<S>,
     ) -> Result<Frame, NotYet> {
+        S::exclusive_touch();
         const NO: NotYet = NotYet::Never(TouchError::Fault);
         if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
             return Err(NotYet::AChangeIsOver);
@@ -3174,6 +3514,30 @@ struct Needs {
     /// Slice 9's wait for a page of an object (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
+}
+/// Why [`Space::repair_shared`] couldn't finish under `LayoutLock::read`.
+enum Shared {
+    /// Needs memory before trying again; if `exclusive` is true, retry under `LayoutLock::write`.
+    Lacks { needs: Needs, exclusive: bool },
+    /// A change, move, or fork is in flight; caller must wait on `Space::change`.
+    AChangeIsOver,
+    /// Fault or unrecoverable error from an upgraded exclusive repair.
+    Never(TouchError),
+    /// Needs `LayoutLock::write` (missing block/table, shared list, COW, not open, or lost CAS).
+    TakeExclusive,
+}
+impl Needs {
+    const fn one_page() -> Needs {
+        Needs {
+            pages: Pages(1),
+            room: false,
+            list: false,
+            their_block: false,
+            tables: Missing(0),
+            #[cfg(carrick_planted)]
+            object_page: false,
+        }
+    }
 }
 #[cfg(carrick_planted)]
 impl Needs {
