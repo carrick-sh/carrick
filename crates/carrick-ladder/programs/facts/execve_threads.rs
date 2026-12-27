@@ -18,6 +18,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it counts how its children have ended, and goes on. Without a pipe or a child it gives up",
+            ),
             ..Facts::of(Case {
                 name: "execve_threads-together",
                 args: &["together"],
