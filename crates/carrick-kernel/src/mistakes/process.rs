@@ -96,7 +96,7 @@ carrick_wire::mistakes! {
         "carrick-ladder vfork::a_borrowers_second_one_leaves" says "who is where once one of them has left"];
     /// A parent goes on, and its child, which ends, still counts as one more program in its space. If the parent ends just then, the
     /// space isn't its own to take apart.
-    ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::one::a_child_leaves"
+    ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::one::a_child_leaves_beside_a_kill"
         says "a parent goes on, and its child still counts as one that has its space"];
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.

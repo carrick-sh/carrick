@@ -1,5 +1,5 @@
 #!/bin/sh
-# Warns of each job that has used more than 70% of its `timeout-minutes`. GitHub stops a job at its limit, and then
+# Warns of each job that has used more than 60% of its `timeout-minutes`. GitHub stops a job at its limit, and then
 # nobody hears what it would have said. So a job that comes close has to be split before that.
 #
 # And it fails if another job has failed, was cancelled or never began. So whoever lands something has one job to look at.
@@ -46,7 +46,7 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
         if (!limit[job]) next
         used = sprintf("%.1f of %d minutes, %d%%", seconds / 60, limit[job], seconds / limit[job] / 0.6)
         print used ": " $0
-        if (seconds * 10 > limit[job] * 60 * 7) print "::warning title=Split this job::" $0 " has used " used
+        if (seconds * 10 > limit[job] * 60 * 6) print "::warning title=Split this job::" $0 " has used " used
     }
     END {
         for (job in limit) {
