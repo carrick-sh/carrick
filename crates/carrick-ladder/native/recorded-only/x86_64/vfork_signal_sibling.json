@@ -1,0 +1,39 @@
+{
+  "program": "vfork_signal_sibling",
+  "arch": "x86_64",
+  "program_sha256": "98da97d83bd2f6f1943160fbfe5b4e4e4cc063c87c6d5d5647871da32c270321",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 46,
+  "stdout_sha256": "e0532ddfcf65563416563f4439593e90f390fe74cee5b0f54f850553678294af",
+  "stdout": "during_vfork 0\nran_in_sibling 0\nran_in_main 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1006e1ca62b8ed9cadfb9f2ce9473e64484886ebd8a06f2e7161d966ba512147",
+    "noticed": [
+      1,
+      9,
+      13,
+      39,
+      56,
+      61,
+      62,
+      130,
+      186,
+      202,
+      234,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "program": "default_ignore_sibling",
+  "arch": "x86_64",
+  "program_sha256": "4fac1ee18bc0c4cee7bdf82b68ca083cec073bba4bc3ca5504d7aea3a17d5fdb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 127,
+  "stdout_sha256": "4c289cfab599bf3f904cc241bd84aa6a4ca91e12da50ad6a8c2eae04766dfd80",
+  "stdout": "with sibling letting SIGCHLD and SIGWINCH through\n  winch pending 0\n  chld pending 0\nalone blocking SIGWINCH\n  winch pending 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "31b00e6ae5d08e69434cb6a74355421c6104da5301459e60ba7c21ae3cd2994c",
+    "noticed": [
+      1,
+      9,
+      14,
+      39,
+      56,
+      62,
+      127,
+      202
+    ],
+    "unnoticed": []
+  }
+}
