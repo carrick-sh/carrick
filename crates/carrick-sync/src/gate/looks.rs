@@ -273,6 +273,50 @@ fn a_new_sleeper_walks_past_nobody() {
     assert_eq!(all.iter().filter(|one| one.as_ref().goes()).count(), 0);
 }
 
+/// A sorted queue stops at the first non-ready waiter even when 1,000 non-ready waiters sit behind it.
+#[test]
+fn a_sorted_queue_stops_at_the_first_not_ready() {
+    #[derive(Default)]
+    struct Versioned {
+        latest: u32,
+        walking: bool,
+    }
+    impl State for Versioned {
+        type Shared = ();
+        type Want = u32;
+        type Got = ();
+        const NAME: &'static str = "a sorted queue";
+        const SORTED: bool = true;
+        fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
+            a.cmp(b)
+        }
+        fn ready(&self, _: &(), want: &u32) -> bool {
+            *want < self.latest
+        }
+        fn take(&mut self, _: &(), _: &u32) {}
+        fn is_over(&self) -> bool {
+            !self.walking
+        }
+    }
+    let gate: Kept<Gate<Versioned, ObjectL, Alone>> = Kept::new(Gate::new(Versioned::default()));
+    let all: Kept<Vec<_>> = Kept::new((0..MANY).map(|_| Sleeper::new()).collect());
+    for one in all.iter() {
+        assert!(one.as_ref().waits(&gate, 1), "not ready yet");
+    }
+    let n = looks(|| {
+        gate.with(&mut top(), |v, _| {
+            v.latest = 1;
+            v.walking = true;
+        });
+    });
+    assert_eq!(
+        n, 1,
+        "sorted settle scanned past the first non-ready waiter"
+    );
+    all.iter().for_each(|one| one.is_told());
+    assert_eq!(all.iter().filter(|one| one.as_ref().goes()).count(), 0);
+}
+
 // ---- against a list -----------------------------------------------------------------------------
 
 struct Random(u64);

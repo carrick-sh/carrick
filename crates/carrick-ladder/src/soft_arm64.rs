@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 7] = [
+pub const RUN: [Part; 8] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -113,6 +113,18 @@ pub const RUN: [Part; 7] = [
             ladder("forms"),
             "every_form_of_every_program::after_an_exec",
         )],
+        libraries: &[],
+    },
+    // With the rest of `children` these two took it to its limit.
+    Part {
+        files: &[],
+        long: &[
+            (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_threads",
+            ),
+            (ladder("children"), "thousand"),
+        ],
         libraries: &[],
     },
 ];

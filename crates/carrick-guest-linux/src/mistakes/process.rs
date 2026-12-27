@@ -42,13 +42,20 @@ carrick_wire::mistakes! {
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
         "carrick-ladder vfork::a_waiting_parent_has_the_number_of_a_copy" says "how the first one ended",
+        "carrick-ladder vfork::both_find_the_numbers_in_one_memory" says "who runs beside whom",
+        "carrick-ladder vfork::both_find_the_numbers_of_a_vfork" says "who runs beside whom",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
     /// The child doesn't wait until its parent has the number. Whoever shares the parent's memory then finds none there.
     TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_its_child_runs"
         says "the child runs before its number is there"];
     /// The parent has the number before there is a child for sure, and is killed between the two.
-    ANumberOfNobody => ["carrick-ladder vfork::a_number_is_of_somebody_who_is_there"
-        says "its parent finds a number, and nobody has it"];
+    ANumberOfNobody => [
+        "carrick-ladder vfork::a_number_is_of_somebody_who_is_there"
+            says "its parent finds a number, and nobody has it",
+        "carrick-ladder vfork::a_number_is_of_somebody_in_this_memory"
+            says "its parent finds a number, and nobody has it",
+        "carrick-ladder vfork::a_child_begins_though_its_lender_is_killed"
+            says "its parent finds a number, and nobody has it"];
     /// The number can't be written, and then the parent never says that its child may begin.
     ABadPlaceKeepsTheChild => [
         "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
@@ -62,6 +69,12 @@ carrick_wire::mistakes! {
         "carrick-ladder cases_that_run_already" says "clone-lends: not as on Linux"];
     /// `CLONE_VM` alone makes a child that its parent waits for. No program that only waits for the child's end notices.
     VmAloneWaits => ["carrick-ladder vfork::two_run_in_one_memory" says "who runs beside whom"];
+    /// A child is to have a thread pointer of its own, and has its parent's.
+    AChildHasItsParentsThreadPointer => ["carrick-ladder cases_that_run_already"
+        says "lent-register: not as on Linux"];
+    /// No program can have that thread pointer, and there is a child all the same. On arm64 any number will do.
+    ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
+        says "lent-register: not as on Linux"] only_on "x86_64";
     /// A program with much memory can't make a child even in its own.
     AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];

@@ -26,11 +26,8 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::AProgramNeedsIt,
-                why: "nobody has written `sched_setaffinity` for another thread yet",
-            },
+            // `sched_setaffinity` for another thread, which 4.8 brings.
+            due: Due::With(Slice(4)),
             cpus: Cpus::Two("somebody moves it from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-moved",

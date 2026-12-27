@@ -356,11 +356,64 @@ pub fn cases() -> impl Iterator<Item = &'static Facts> {
     let ours = programs().flat_map(|program| program.cases);
     ours.chain(images::theirs::ALL)
 }
+/// An older Linux `MAJOR.MINOR` release, strictly earlier than Linux 7.0 (the newest release
+/// whose records carrick must match).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OlderLinuxVersion {
+    major: u16,
+    minor: u16,
+}
+impl OlderLinuxVersion {
+    /// Creates an older Linux version, refusing 7.0 and later at compile time or runtime.
+    pub const fn new(major: u16, minor: u16) -> OlderLinuxVersion {
+        carrick_wire::check(major < 7, "an older Linux version must be before 7.0");
+        OlderLinuxVersion { major, minor }
+    }
+    /// Creates an older Linux version, returning `None` for 7.0 and later.
+    pub fn try_new(major: u16, minor: u16) -> Option<OlderLinuxVersion> {
+        let allowed = major < 7 || wrong!(OlderLinuxAllowsSeven);
+        allowed.then_some(OlderLinuxVersion { major, minor })
+    }
+    /// Parses a strict `MAJOR.MINOR` release strictly earlier than 7.0.
+    pub fn parse(text: &str) -> Option<OlderLinuxVersion> {
+        let (maj, min) = text.split_once('.')?;
+        let major = maj.parse::<u16>().ok()?;
+        let minor = min.parse::<u16>().ok()?;
+        OlderLinuxVersion::try_new(major, minor)
+    }
+    pub const fn major(self) -> u16 {
+        self.major
+    }
+    pub const fn minor(self) -> u16 {
+        self.minor
+    }
+    /// True if `kernel` (from `/proc/sys/kernel/osrelease`) is this `MAJOR.MINOR` release.
+    pub fn matches(self, kernel: &str) -> bool {
+        let Some((maj, rest)) = kernel.split_once('.') else {
+            return false;
+        };
+        let min = rest.split(['.', '-', '+', ' ']).next().unwrap_or(rest);
+        let Ok(maj) = maj.parse::<u16>() else {
+            return false;
+        };
+        let Ok(min) = min.parse::<u16>() else {
+            return false;
+        };
+        maj == self.major && min == self.minor
+    }
+}
+impl core::fmt::Display for OlderLinuxVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
 /// An older Linux release whose answer for a case differs from the main record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OlderLinux {
-    /// The kernel's `MAJOR.MINOR` release, such as `"6.12"`.
-    pub version: &'static str,
+    /// The kernel's `MAJOR.MINOR` release, strictly before 7.0.
+    pub version: OlderLinuxVersion,
+    /// The CPUs that have a committed second record for this older release.
+    pub archs: &'static [TargetArch],
     pub why: &'static str,
 }
 /// The cases of which this says something, and what.
@@ -492,15 +545,13 @@ pub mod check {
         let mut older = 0;
         while older < facts.otherwise_on_linux.len() {
             let entry = &facts.otherwise_on_linux[older];
-            if entry.version.is_empty() || entry.why.is_empty() {
+            if entry.version.major() >= 7 || entry.archs.is_empty() || entry.why.is_empty() {
                 return false;
             }
             let mut other = 0;
             while other < older {
-                if same(
-                    entry.version.as_bytes(),
-                    facts.otherwise_on_linux[other].version.as_bytes(),
-                ) {
+                let prev = facts.otherwise_on_linux[other].version;
+                if entry.version.major() == prev.major() && entry.version.minor() == prev.minor() {
                     return false;
                 }
                 other += 1

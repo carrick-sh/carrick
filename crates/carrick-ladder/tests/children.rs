@@ -1375,11 +1375,31 @@ impl Parent {
     }
 }
 /// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 4] = [
+const WAYS: [[[&str; 2]; 3]; 8] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
     [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+    [
+        ["beside-exit", "0"],
+        ["beside-exit", "1000"],
+        ["beside-exit", "2000"],
+    ],
+    [
+        ["beside-exec", "0"],
+        ["beside-exec", "1000"],
+        ["beside-exec", "2000"],
+    ],
+    [
+        ["waits-exit", "0"],
+        ["waits-exit", "1000"],
+        ["waits-exit", "2000"],
+    ],
+    [
+        ["waits-exec", "0"],
+        ["waits-exec", "1000"],
+        ["waits-exec", "2000"],
+    ],
 ];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
@@ -1430,24 +1450,18 @@ fn nothing_is_left_after_two_thousand_children() {
 }
 /// How threads end in `programs/thread_ends.rs`. The first is one process that makes threads and ends them again and again, and the
 /// others are many processes with five threads each, which are in all kinds of places when the end comes.
-const THREADS_END: [&str; 6] = [
+const THREADS_END: [&str; 7] = [
     "return",
     "exit",
     "exit_group",
     "kill",
     "execve",
     "execve_other",
+    "robust",
 ];
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
 /// `threads_that_wait_for_a_piece` says that it belongs to [`THREADS_END`] now.
-const THREADS_WAIT: [(&str, &str); 3] = [
-    ("clone3", "clone3: 4.10"),
-    ("rseq", "rseq: #5238"),
-    (
-        "robust",
-        "robust lists that are walked when a thread ends: #5197",
-    ),
-];
+const THREADS_WAIT: [(&str, &str); 2] = [("clone3", "clone3: 4.10"), ("rseq", "rseq: #5238")];
 /// What a process of `thread_ends` has in the kernel after so many threads have ended in each way, while it still lives. After
 /// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
 /// nor a place in a row, nor an open file.
