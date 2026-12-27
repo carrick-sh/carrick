@@ -762,7 +762,6 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
 /// alarms rang, how many slices ended, and how often the CPU went to another thread.
 ///
 /// Bare: three counts.
-#[cfg(carrick_planted)]
 fn one_waits_for_a_whole_slice(name: &str, then: fn(), want: [u64; 3], why: &str) {
     const SLICE: Ticks = Ticks(3 * FakeCpu::HZ / 1000);
     let spin = [
@@ -825,7 +824,6 @@ fn no_slice_ends_if_a_test_says_so() {
 }
 /// The same, and no test has said anything.
 #[test]
-#[cfg(carrick_planted)]
 fn a_slice_ends_if_no_test_says_otherwise() {
     one_waits_for_a_whole_slice(
         "a_slice_ends_if_no_test_says_otherwise",
