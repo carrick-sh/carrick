@@ -651,6 +651,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
             },
             Err(_) => false,
         },
+        // Whatever is there might be a record that asks for one of those.
+        Call::Clone3 => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,

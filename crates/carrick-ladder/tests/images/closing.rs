@@ -56,16 +56,12 @@ fn machine_with(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, and none of them has asked for anything that nobody has written.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    stop_with(machine, Unwritten::NONE)
-}
-#[track_caller]
-fn stop_with(machine: Machine, fine: Unwritten) -> Counts {
     let stopped = machine.shutdown_counted(Duration::ZERO);
     let counts = stopped.expect("every CPU halts");
     let count = |what: Count| counts.kernel[what as usize];
     assert_eq!(
-        Unwritten(count(Count::UnknownCall)),
-        fine,
+        count(Count::UnknownCall),
+        0,
         "calls that nobody has written"
     );
     assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
@@ -150,21 +146,7 @@ fn says(output: &Output, want: &Said, what: &str) {
 /// Waits until it is `over`, for as long as the machine gets on. A slow machine is no mistake, however busy its host is. But a program
 /// that asks for something that nobody has written may ask for it again and again, so that one is over at once.
 #[track_caller]
-fn waits(machine: &Machine, over: impl FnMut() -> bool) {
-    waits_with(machine, Unwritten::NONE, over)
-}
-/// How many calls of a machine nobody has written, and its programs go on without them. Each of those has to say why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Unwritten(u64);
-impl Unwritten {
-    const NONE: Unwritten = Unwritten(0);
-    /// glibc 2.41 asks for `clone3` once in a program that makes threads, and takes `clone` then. It's written in 4.10.
-    const fn clone3_of(sorts: u64) -> Unwritten {
-        Unwritten(sorts)
-    }
-}
-#[track_caller]
-fn waits_with(machine: &Machine, fine: Unwritten, mut over: impl FnMut() -> bool) {
+fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
     let work = || {
         let all = [Count::Call, Count::Fault].map(|what| machine.count_so_far(what));
         Work(all.iter().sum())
@@ -179,7 +161,7 @@ fn waits_with(machine: &Machine, fine: Unwritten, mut over: impl FnMut() -> bool
             let why = last_words(machine.give_up());
             panic!("the machine still ran {stuck}. {why}")
         }
-        if machine.count_so_far(Count::UnknownCall) > fine.0 {
+        if machine.count_so_far(Count::UnknownCall) > 0 {
             let why = last_words(machine.give_up());
             panic!("a program makes a call that nobody has written. {why}")
         }
@@ -188,16 +170,12 @@ fn waits_with(machine: &Machine, fine: Unwritten, mut over: impl FnMut() -> bool
 /// Waits for its end.
 #[track_caller]
 fn ends(machine: &Machine, running: Running) -> Output {
-    ends_with(machine, Unwritten::NONE, running)
-}
-#[track_caller]
-fn ends_with(machine: &Machine, fine: Unwritten, running: Running) -> Output {
     let (tell, over) = channel::<()>();
     let its = thread::spawn(move || {
         let _tell = tell;
         running.wait_with_output()
     });
-    waits_with(machine, fine, || {
+    waits(machine, || {
         over.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout)
     });
     let output = its.join().unwrap_or_else(|panic| resume_unwind(panic));
@@ -416,17 +394,16 @@ fn each_timed_line_runs() {
             };
             if timed.finds == Finds::TheLines {
                 // It says nothing but how often. `four_million_lines_are_sorted` looks at what it writes.
-                let each = Unwritten::clone3_of(3);
                 let machine = machine_with(2, SORTS_IN);
                 let running = machine.run(launch_timed(&few).expect("its image"));
-                let output = ends_with(&machine, each, running.expect("a launch"));
+                let output = ends(&machine, running.expect("a launch"));
                 let right = Said {
                     end: RecordStatus::Exited(0),
                     out: "3 rounds\n".into(),
                     err: String::new(),
                 };
                 says(&output, &right, few.name);
-                stop_with(machine, each);
+                stop(machine);
                 all.push(few.name);
                 continue;
             }
@@ -993,9 +970,8 @@ fn debians_sort_with_threads() {
             let counts1 = stop(m1);
 
             let m2 = machine(cpus);
-            let one_ask = Unwritten::clone3_of(1);
             let running = m2.run(sh(&debian, parallel)).expect("a launch");
-            let two = ends_with(&m2, one_ask, running);
+            let two = ends(&m2, running);
             assert_eq!(
                 status(two.end),
                 RecordStatus::Exited(0),
@@ -1010,7 +986,7 @@ fn debians_sort_with_threads() {
                 "{cpus} CPUs parallel stderr: {:?}",
                 two.stderr.bytes
             );
-            let counts2 = stop_with(m2, one_ask);
+            let counts2 = stop(m2);
             let count = |counts: &Counts, what: Count| counts.kernel[what as usize];
             let single_stacks = count(&counts1, Count::StackOut);
             let parallel_stacks = count(&counts2, Count::StackOut);
@@ -1057,12 +1033,11 @@ fn four_million_lines(times: u64, beside: fn() -> Option<Busy>) {
                     &machine,
                     &image,
                     from,
-                    n,
                     &format!("number {n} on {cpus} CPUs"),
                 )
             }
             drop(busy);
-            let counts = stop_with(machine, Unwritten::clone3_of(times));
+            let counts = stop(machine);
             let threads = counts.kernel[Count::StackOut as usize];
             // The kernel's own ones, for the whole machine, and then a stack for each thread of a program.
             assert_eq!(
@@ -1075,9 +1050,8 @@ fn four_million_lines(times: u64, beside: fn() -> Option<Busy>) {
         })
     }
 }
-/// It's the `n`th time in this machine.
 #[track_caller]
-fn sorts_them(machine: &Machine, image: &Image, from: From, n: u64, what: &str) {
+fn sorts_them(machine: &Machine, image: &Image, from: From, what: &str) {
     let (line, stdin) = match from {
         From::TheImage => {
             let line = format!("{SORTS} /{} | sha256sum", lines::PATH);
@@ -1093,7 +1067,7 @@ fn sorts_them(machine: &Machine, image: &Image, from: From, n: u64, what: &str) 
         ..sh(image, &line)
     };
     let running = machine.run(launch).expect("a launch");
-    let output = ends_with(machine, Unwritten::clone3_of(n), running);
+    let output = ends(machine, running);
     let right = Said {
         end: RecordStatus::Exited(0),
         out: lines::said_in_order(),

@@ -1375,7 +1375,7 @@ impl Parent {
     }
 }
 /// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 8] = [
+const WAYS: [[[&str; 2]; 3]; 9] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
@@ -1389,6 +1389,11 @@ const WAYS: [[[&str; 2]; 3]; 8] = [
         ["beside-exec", "0"],
         ["beside-exec", "1000"],
         ["beside-exec", "2000"],
+    ],
+    [
+        ["refused-exit", "0"],
+        ["refused-exit", "1000"],
+        ["refused-exit", "2000"],
     ],
     [
         ["waits-exit", "0"],
@@ -1450,8 +1455,9 @@ fn nothing_is_left_after_two_thousand_children() {
 }
 /// How threads end in `programs/thread_ends.rs`. The first is one process that makes threads and ends them again and again, and the
 /// others are many processes with five threads each, which are in all kinds of places when the end comes.
-const THREADS_END: [&str; 7] = [
+const THREADS_END: [&str; 8] = [
     "return",
+    "clone3",
     "exit",
     "exit_group",
     "kill",
@@ -1461,7 +1467,7 @@ const THREADS_END: [&str; 7] = [
 ];
 /// The ways that carrick can't do yet, and the piece that each waits for. Once that piece is there, the way runs, and
 /// `threads_that_wait_for_a_piece` says that it belongs to [`THREADS_END`] now.
-const THREADS_WAIT: [(&str, &str); 2] = [("clone3", "clone3: 4.10"), ("rseq", "rseq: #5238")];
+const THREADS_WAIT: [(&str, &str); 1] = [("rseq", "rseq: #5238")];
 /// What a process of `thread_ends` has in the kernel after so many threads have ended in each way, while it still lives. After
 /// half of them it has as much as after all. Not a frame, not a stack, and no piece of the heap: neither a number that is taken,
 /// nor a place in a row, nor an open file.
