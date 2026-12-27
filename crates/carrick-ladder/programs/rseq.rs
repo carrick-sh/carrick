@@ -34,6 +34,8 @@ const GETCPU: u64 = number(309, 168);
 const SETAFFINITY: u64 = number(203, 122);
 const GETAFFINITY: u64 = number(204, 123);
 const EINVAL: i64 = -22;
+const EFAULT: i64 = -14;
+const SA_RESTART: u64 = 0x1000_0000;
 /// The only flag that the call has.
 const UNREGISTER: u64 = 1;
 /// "This structure size needs to be at least 32 bytes."
@@ -771,8 +773,10 @@ enum Segv {
 enum By {
     /// Another thread computes on the same CPU.
     ALostCpu,
-    /// It sends itself a signal that has a handler.
+    /// It sends itself a signal that has a handler, and keeps its CPU.
     ASignal,
+    /// The same, but whoever listens to its calls may take its CPU meanwhile.
+    ASignalOrThat,
 }
 static LEFT: AtomicU64 = AtomicU64::new(0);
 /// The place of `rseq_cs` that can always be read.
@@ -852,7 +856,7 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
 
     let mut sequence = match by {
         By::ALostCpu => Sequence::new(),
-        By::ASignal => Sequence::of(sends_itself_from, sends_itself_to),
+        By::ASignal | By::ASignalOrThat => Sequence::of(sends_itself_from, sends_itself_to),
     };
     let mut which = at(&sequence);
     match wrong {
@@ -884,7 +888,7 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
     let how = unsafe {
         match by {
             By::ALostCpu => goes_round(&raw const left.rounds, place, which, &raw const LIMIT),
-            By::ASignal => {
+            By::ASignal | By::ASignalOrThat => {
                 let who = must(call(GETPID, []));
                 // From here on it mustn't lose its CPU. Its parent looks whether it has.
                 let mut usage = [0u64; 18];
@@ -915,7 +919,7 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
         let places = [&raw mut status as u64, usage.as_mut_ptr() as u64];
         must(call(WAIT4, [child, places[0], 0, places[1]]));
         // Somebody else on this machine may have wanted its CPU. Then nobody knows whether that or the signal has ended it.
-        if by == By::ALostCpu || switches(&usage) == left.switches.load(Ordering::SeqCst) {
+        if by != By::ASignal || switches(&usage) == left.switches.load(Ordering::SeqCst) {
             break status;
         }
         if time_by(MONOTONIC) > end {
@@ -1008,18 +1012,25 @@ fn last_words(cpus: [u32; 2], by: By) {
         }
     }
 }
-/// It can't give up a record that it can't write to any more. Does it still have it then?
+/// It can't give up a record that it can't write to any more. 6.12 says EFAULT, and it still has it. In 7.0 that ends the program.
 fn gives_up_what_it_cant_write_to() {
-    let page = shared(PAGE);
-    let ours = |rights| must(call(MPROTECT, [page, PAGE as u64, rights]));
-    must(rseq(page, LEN, 0, SIGNATURE));
-    ours(1);
-    let answer = rseq(page, LEN, UNREGISTER, SIGNATURE);
-    ours(READ_WRITE);
-    say(b"a record goes that one may only read ", answer);
-    say(
-        b"  and it goes once more ",
-        rseq(page, LEN, UNREGISTER, SIGNATURE),
+    let child = fork();
+    if child == 0 {
+        let page = shared(PAGE);
+        let ours = |rights| must(call(MPROTECT, [page, PAGE as u64, rights]));
+        must(rseq(page, LEN, 0, SIGNATURE));
+        ours(1);
+        let answer = rseq(page, LEN, UNREGISTER, SIGNATURE);
+        ours(READ_WRITE);
+        let still_has_it = rseq(page, LEN, UNREGISTER, SIGNATURE) == 0;
+        exit((answer != EFAULT || !still_has_it).into())
+    }
+    let end = end_of(child);
+    as_seven(
+        b"1 if a program ends that gives up a record and may only read it, as in 7.0 ",
+        end,
+        SIGSEGV as u32,
+        0,
     );
 }
 const WRONG_ONES: &[(&[u8], Wrong)] = &[
@@ -1115,7 +1126,8 @@ fn signals() {
     }
     let action = Action {
         handler: handles as *const () as u64,
-        ..Action::heard(0)
+        // Whoever listens to the calls makes each of them one that a signal cuts short.
+        ..Action::heard(SA_RESTART)
     };
     action.set(SIGUSR1);
     WHO.store(must(call(GETTID, [])), Ordering::SeqCst);
@@ -1160,7 +1172,13 @@ fn main(start: Start) {
             wrong_ones(cpus);
             title(b"a signal with a handler comes, and SIGSEGV has none");
             let left = left_there();
-            let end = a_victim(cpus, Wrong::NoSignature, Segv::Default, By::ASignal, left);
+            let end = a_victim(
+                cpus,
+                Wrong::NoSignature,
+                Segv::Default,
+                By::ASignalOrThat,
+                left,
+            );
             say(b"  the end ", end.into());
             say(
                 b"  the handler has run so often ",
