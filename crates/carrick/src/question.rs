@@ -50,6 +50,10 @@ impl Question {
         self.about(Verb::Stop, JobId(0));
         Ended(None)
     }
+    /// Tells the kernel that the host has moved the wall clock ahead.
+    pub fn wall_clock(self) {
+        self.about(Verb::WallClock, JobId(0))
+    }
     fn about(self, verb: Verb, job: JobId) {
         let command = Command {
             verb: verb as u32,

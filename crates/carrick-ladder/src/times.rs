@@ -131,8 +131,9 @@ pub fn has_small_pages(timed: &Timed, setting: Setting) -> Option<String> {
          may look good beside it. That Linux has to say [always] in /sys/kernel/mm/transparent_hugepage/enabled"
     ))
 }
-/// The same for all of its runs. With the right setting there may still be no huge page left. If its Linux gave it enough of them
-/// in one run at least, all is well: good has to hold against the fastest.
+/// The same for all of its runs. With the right setting there may still be no huge page left. For a judged program, if its Linux
+/// gave it enough of them in one run at least, all is well: good has to hold against the fastest. For a `touches` row, `Measured`
+/// compares medians, so more than half of the turns have to get enough huge pages.
 fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     if let Some(why) = runs
         .iter()
@@ -144,7 +145,7 @@ fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     // More may not be missing: with half of them, a fork with 64 MiB took ten times as long as with all. A program that takes new
     // memory in each round needs them in every round, and each side's mapping may miss at most one per round.
     let all = u64::from(Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2);
-    let (all, allowed, given) = match (timed.touches, timed.rounds) {
+    let (all, allowed, given, scope) = match (timed.touches, timed.rounds) {
         (Some(touches), Some(Rounds(rounds))) if !wrong!(OneRoundOfHugePagesIsEnough) => {
             // `Measured` compares medians, so one good turn must not hide bad ones (#5185 review).
             let mut sorted = runs.map(|run| run.given);
@@ -158,14 +159,15 @@ fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
                 all * u64::from(rounds),
                 u64::from(touches.count) * u64::from(rounds),
                 chosen,
+                "in half of the turns ",
             )
         }
-        _ => (all, 1, runs.iter().map(|run| run.given).max()?),
+        _ => (all, 1, runs.iter().map(|run| run.given).max()?, ""),
     };
     let most = given / u64::from(timed.starts.0);
     (most + allowed < all && !wrong!(NobodyCountsTheHugePages)).then(|| {
         format!(
-            "Docker's Linux handed out {most} huge pages at most for a start, and this memory fills {all}. No more than {allowed} may be missing"
+            "Docker's Linux handed out {most} huge pages at most {scope}for a start, and this memory fills {all}. No more than {allowed} may be missing"
         )
     })
 }
@@ -1332,6 +1334,25 @@ mod tests {
             said.contains("Docker could be faster"),
             "one good turn hid 9 bad ones: {said}"
         );
+    }
+    /// More than half of the turns must have enough huge pages, or `Measured` warns.
+    #[test]
+    fn half_of_the_turns_need_their_huge_pages() {
+        let timed = MEASURED.iter().find(|timed| timed.name == "touches-1");
+        let timed = timed.expect("touches-1");
+        for good in 0..=TURNS {
+            let turns = std::array::from_fn(|which| {
+                let mut docker = in_docker(run(2_000));
+                docker.huge.given = if which < good { 38_400 } else { 0 };
+                Turn {
+                    docker,
+                    carrick: on_carrick(run(2_000)),
+                }
+            });
+            let said = Measured::new(timed, &turns).expect("touches-1").to_string();
+            let warns = said.contains("Docker could be faster");
+            assert_eq!(warns, good <= TURNS / 2, "{good} good turns: {said}");
+        }
     }
     /// A `touches` row isn't judged GOOD or TOO SLOW, but still says when Docker took less than 1s or others had the CPUs.
     #[test]

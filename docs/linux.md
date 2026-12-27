@@ -637,7 +637,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
 
 - **The wall clock follows the host's, once a second.**
-  If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second. So it doesn't go back, and no program sees an earlier time than before. If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. If it jumps back while a program sleeps until a wall-clock time, the sleeper looks at the clock again when its timer ends and sleeps on until the new time. If it jumps ahead, a sleeper is not woken early: it still waits for its original tick. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.
+  If it's 1 to 100 ms off, it goes up to a tenth faster or slower for one second, so it doesn't go back unless the host pauses the clock thread for more than half a second between reading the counter and writing the new setting (in which case it can go back once by at most a tenth of what is over, at most 100 ms). If it's further off, somebody has set the host's clock or the host has slept, and it jumps, back too. When the wall clock moves ahead (by a jump or a faster correction), the host tells the kernel and sleepers waiting on a wall-clock time wake and re-check against the new setting; when it moves back, they re-check when their timer expires and sleep on until the new time. An embedder can give the machine another clock to follow, with `Builder::wall_clock`. The monotonic clock never goes by any of this. Nobody has tried yet what happens when a laptop sleeps.
   *Why:* On Linux a program such as `ntpd` corrects the clock, and says how: adjtimex(2). Here nobody in the machine can do that. How often it's looked at, the tenth, the 1 ms and the 100 ms are our own choice.
 
 - **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's.**
@@ -910,6 +910,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **One file for output and errors, opened twice.**
   With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other.
+
+- **Sleeps by the wall clock (`CLOCK_REALTIME` with `TIMER_ABSTIME` or `FUTEX_CLOCK_REALTIME`).**
+  The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it normally wakes within 1 second (until the next host check), plus another 1 second for each check whose round-trip span exceeds 200 ms and is skipped, plus whatever time a slow `Builder::wall_clock` callback itself takes.
 
 ## Missing, and often wanted
 
