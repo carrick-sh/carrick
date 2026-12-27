@@ -29,8 +29,11 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The thread has got a CPU since its program last ran, maybe another one, and is about to go back. Whatever this does may sleep: if
     /// the thread gets a CPU again meanwhile, this is called once more.
     ///
-    /// Never for a page fault or a call that has kept its CPU.
-    fn comes_back(&self, _: &mut Cx<'_, S>) {}
+    /// Never for a page fault or a call that has kept its CPU. The answer is whether it has done anything at all: only then may it have
+    /// slept, and the kernel looks at everything again.
+    fn comes_back(&self, _: &mut Cx<'_, S>) -> bool {
+        false
+    }
     fn ending(&self, cx: &mut Exiting<'_, S>);
     /// Alerts that may mean a fatal signal arrived while waiting for a page of an object (3.12 / slice 9).
     #[cfg(carrick_planted)]

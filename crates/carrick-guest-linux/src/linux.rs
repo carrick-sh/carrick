@@ -340,7 +340,7 @@ where
         }
         signal::on_the_way_out(cx, self)
     }
-    fn comes_back(&self, cx: &mut Cx<'_, S>) {
+    fn comes_back(&self, cx: &mut Cx<'_, S>) -> bool {
         rseq::comes_back(cx, self)
     }
     /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.

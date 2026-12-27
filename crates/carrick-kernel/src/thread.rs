@@ -517,8 +517,8 @@ impl<'a, S: Sys> Cx<'a, S> {
                 return true;
             }
             got_a_cpu.store(0, Relaxed);
-            self.program.role.comes_back(self);
-            if wrong!(ComesBackOnlyOnce) {
+            let may_have_slept = self.program.role.comes_back(self);
+            if !may_have_slept || wrong!(ComesBackOnlyOnce) {
                 return true;
             }
         }

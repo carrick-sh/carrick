@@ -155,16 +155,18 @@ fn says<S: Sys>(cx: &mut Cx<'_, S>, its: &Registered, cpu: CpuNumber) -> Result<
 }
 
 /// The thread has got a CPU since its program last ran. This may sleep for a page, and the thread may be on yet another CPU then. The
-/// kernel calls this again in that case.
+/// kernel calls this again in that case. The answer is whether there was anything to do.
 #[inline]
-pub(crate) fn comes_back<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
+pub(crate) fn comes_back<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    if let Some(its) = me.rseq.registered() {
-        let done = looks(cx, me, &its);
-        goes_on(cx, me, done);
-    }
+    let Some(its) = me.rseq.registered() else {
+        return false;
+    };
+    let done = looks(cx, me, &its);
+    goes_on(cx, me, done);
+    true
 }
 /// A handler begins next, and its frame keeps where the program goes on then. So a sequence ends before that. The answer is whether the
 /// program goes on at all.

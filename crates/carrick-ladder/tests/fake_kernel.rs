@@ -49,7 +49,7 @@ struct Test {
     /// What a program's calls do.
     call: fn(&mut Cx<'_, Machine>),
     /// Before a program goes on behind another turn of its CPU.
-    comes_back: fn(&mut Cx<'_, Machine>),
+    comes_back: fn(&mut Cx<'_, Machine>) -> bool,
     audit: fn(),
     cpus: u32,
 }
@@ -59,7 +59,7 @@ const PLAIN: Test = Test {
     begins: |_| {},
     program: |_, _| Err(StartError::BadProgram),
     call: |_| unreachable!("no program ever loads"),
-    comes_back: |_| {},
+    comes_back: |_| false,
     audit: || {},
     cpus: 2,
 };
@@ -208,7 +208,7 @@ impl ThreadRole<Machine> for Role {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts one")
     }
-    fn comes_back(&self, cx: &mut Cx<'_, Machine>) {
+    fn comes_back(&self, cx: &mut Cx<'_, Machine>) -> bool {
         (test().comes_back)(cx)
     }
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}
@@ -325,6 +325,7 @@ fn a_look_on_another_cpu_doesnt_count() {
                 );
                 assert_eq!(cx.cpu(), other, "it has gone to the other one")
             }
+            true
         },
         call: |cx| {
             let on = LOOKED_ON.load(Relaxed);
