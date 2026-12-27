@@ -372,6 +372,8 @@ fn a_child_without_memory(call: [u64; 3]) {
 /// only then does it go on. The first process has to end well.
 fn without_memory_from(last: u64, program: &LinuxLaunch) {
     let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+    // No slice ends either, or the first process may be the one that finds no memory.
+    host.stop_the_clock();
     [FIRST, last, HERE, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
@@ -5759,6 +5761,8 @@ fn a_fork_without_memory_is_refused() {
     all.ends();
     alone("a_fork_without_memory_is_refused", || {
         let mut host = short::<false>();
+        // There is one CPU, and nobody takes it from the parent in the middle of its fork.
+        host.stop_the_clock();
         let mut slow = Slow::new(PAGE);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
