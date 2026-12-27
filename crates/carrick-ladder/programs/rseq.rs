@@ -1130,7 +1130,7 @@ const WRONG_ONES: &[(&[u8], Wrong)] = &[
 extern "C" fn has_what(other_cpu: u64) {
     // Only a parent that sleeps leaves the record alone.
     if IS_THERE.load(Ordering::SeqCst) == 1 {
-        until(|| sleep_at(&raw const IS_THERE as u64, 0) == 1)
+        until(|| must(sleep_at(&raw const IS_THERE as u64, 0)) == 1)
     }
     say(b"  it goes from the child ", AREA.unregisters());
     goes_to(0, other_cpu as u32);
@@ -1150,6 +1150,7 @@ extern "C" fn has_what(other_cpu: u64) {
 static IS_THERE: AtomicU32 = AtomicU32::new(0);
 fn a_child_of(flags: u64, cpus: [u32; 2]) {
     const WAIT: u64 = 0;
+    const EAGAIN: i64 = -11;
     goes_to(0, cpus[0]);
     must(AREA.registers());
     let sleeps_by_itself = flags & CLONE_VFORK == 0;
@@ -1162,7 +1163,10 @@ fn a_child_of(flags: u64, cpus: [u32; 2]) {
         cpus[1].into(),
     ));
     while IS_THERE.load(Ordering::SeqCst) == 1 {
-        call(FUTEX, [place, WAIT, 1]);
+        let answer = call(FUTEX, [place, WAIT, 1]);
+        if answer != 0 && answer != EAGAIN {
+            stop(b"  the parent can't wait for its child: ", answer)
+        }
     }
     ended(child, 0);
     title(b"  the child has ended");
