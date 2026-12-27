@@ -1,0 +1,33 @@
+{
+  "program": "phases",
+  "arch": "aarch64",
+  "program_sha256": "7d13f83030d3015828be0560db97577f21e40509fefb17c66ed4d644306fda6d",
+  "args": [
+    "100 20"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 80,
+  "stdout_sha256": "baeb7bae51e06799717d7fea4875e31661cecb77919960c72c8d5c41e3485cba",
+  "stdout": "rounds with work: 100\npieces of work by the first: 2000\nand by the second: 2000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "39e701ec838c68cb2597e66ac4bd0c7012f8f9668a06102d7cbe8afeb0788117",
+    "noticed": [
+      64,
+      98,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

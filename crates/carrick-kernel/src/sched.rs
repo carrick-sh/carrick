@@ -8,6 +8,7 @@ use crate::{
     drain::catch_up,
     drain_here, last_words,
     trace::{count, noted, out, trace},
+    worked::{Account, Used, Worked},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
@@ -21,9 +22,10 @@ use carrick_wire::{
 };
 use core::{
     cell::{Cell, UnsafeCell},
+    cmp::Ordering,
     hint::{black_box, spin_loop},
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     ptr::{self, NonNull},
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
@@ -34,6 +36,17 @@ use core::{
 
 /// How long a thread keeps a CPU before giving way to another that waits (`SLICE4.md` 4.7).
 pub(crate) const SLICE: Duration = Duration::from_millis(3);
+/// How long a CPU may put off a wake at most, while a program computes: a tenth of a slice. So a wrong guess costs no more than that, and
+/// a program whose guesses are right pays for one alarm in this time.
+const BRAKES_IN_A_SLICE: u64 = 10;
+/// A thread may lose a twentieth of its time by waiting for a CPU that owes its wake. So 20 times what it has lost has to go by.
+const WHAT_IS_LOST_COUNTS: u64 = 20;
+/// It saves up so many whole brakes at most, and is kept only while it has one. The second is there so that nothing changes if the host
+/// holds a CPU up for a moment.
+const SAVED_AT_MOST: u64 = 2;
+/// How many brakes long the queue goes by what a [crossing](RunQueue::crossing) took, about 100 ms. Then one wake crosses to see. While all
+/// guesses are right nobody else would, and a time that was measured on a busy machine would stay for good.
+const A_CROSSING_IS_FRESH_FOR: u64 = 320;
 /// Maximum number of CPUs a `u64` mask can represent.
 const MAX_CPUS: usize = u64::BITS as usize;
 
@@ -48,6 +61,30 @@ fn earlier_alarm(timer: Option<Ticks>, slice: Option<Ticks>) -> Option<Ticks> {
     }
 }
 
+/// One brake on the fake CPU, whose clock has 24 ticks for each microsecond.
+#[cfg(carrick_planted)]
+const BRAKE_OF_A_MISTAKE: u64 = 7_200;
+
+/// What a thread has done since it last had to wait for a CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woke {
+    Nobody,
+    /// It has woken somebody then, and hasn't left the kernel since.
+    InThisCall(Ticks),
+    /// The same, and it has gone back to its program once. If it's about to sleep, it does so in its next call.
+    BeforeThisCall(Ticks),
+    /// It didn't sleep there, or computes for too long.
+    AndGoesOn,
+}
+/// Has a thread slept right after the last wakes that it made?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Nothing,
+    Once,
+    /// Its CPU keeps the next one that it wakes, if that one has shown it too. Otherwise that one would work here, and the CPU that it left
+    /// would sleep for longer: the next crossing takes longer then.
+    Twice,
+}
 /// What this CPU keeps, and no other CPU touches.
 pub struct ThisCpu<S: Sys> {
     pub host: HostPort<S>,
@@ -77,6 +114,25 @@ pub struct ThisCpu<S: Sys> {
     /// other CPU was about to take it. This CPU looks before it goes on with a program, however long the thread that
     /// it has now stays in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
+    /// The program that runs here is in a call, and hasn't slept there. It's over at the last look before the program.
+    pub(crate) calls: Cell<bool>,
+    /// When the thread that runs here has woken another one in a call.
+    woke: Cell<Woke>,
+    /// It has, or this CPU still owes a wake. Most calls end with a look at this and nothing else.
+    has_woken: Cell<bool>,
+    /// This CPU owes a wake, or did: the queue knows ([`RunQueue::owes`]).
+    owes: Cell<bool>,
+    /// Then it pays at the latest, whatever its program does.
+    brake: Cell<Option<Ticks>>,
+    /// How long after the wake that is.
+    brakes_after: Ticks,
+}
+/// What a CPU has seen at its last look at the clock. It may have waited for a lock since then. So the note of a switch, which has this time,
+/// can say a little less than the note before it, and the numbers of the notes give the order.
+pub(crate) struct Looked {
+    pub(crate) now: Ticks,
+    /// The next time that somebody here waits for.
+    first: Option<Ticks>,
 }
 impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
@@ -90,11 +146,11 @@ impl<S: Sys> ThisCpu<S> {
     pub unsafe fn install(place: NonNull<ThisCpu<S>>, now: Ticks, ground: Ground<S>) {
         // SAFETY: the caller's.
         unsafe {
-            place.write(ThisCpu::new(now, ground));
+            place.write(ThisCpu::new(now, ground, Ticks(0)));
             S::A::cpu().set_kernel(place.as_ptr().cast())
         }
     }
-    fn new(now: Ticks, ground: Ground<S>) -> ThisCpu<S> {
+    fn new(now: Ticks, ground: Ground<S>, brakes_after: Ticks) -> ThisCpu<S> {
         ThisCpu {
             host: HostPort::new(ground.requests, S::A::cpu().id),
             timers: Timers::new(Clock::new(now)),
@@ -108,6 +164,12 @@ impl<S: Sys> ThisCpu<S> {
             ground,
             thread: Cell::new(0),
             came: Cell::new(false),
+            calls: Cell::new(false),
+            woke: Cell::new(Woke::Nobody),
+            has_woken: Cell::new(false),
+            owes: Cell::new(false),
+            brake: Cell::new(None),
+            brakes_after,
         }
     }
     /// The thread can't move to another CPU while it has this, because the token that comes with
@@ -121,16 +183,20 @@ impl<S: Sys> ThisCpu<S> {
         Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
+    ///
+    /// Each call of a program comes past it several times. Left to itself, the compiler makes a function of it once there are enough places, and
+    /// `calls` takes 3% longer (#5286).
+    #[inline(always)]
     pub(crate) fn mine() -> &'static ThisCpu<S> {
         let this = NonNull::new(S::A::cpu().kernel().cast::<ThisCpu<S>>());
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
     }
-    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody here waits
+    /// Does all that others want of this CPU, and looks at its clock. Returns that, and the next time that somebody here waits
     /// for. It has set the alarm to that. So whatever comes from now on is in [`CpuHead::pending`], which ends a
     /// program's turn, and an idle CPU's sleep. That goes for an earlier time too, which a call may set, or an
     /// errand. That something has come is in [`came`](ThisCpu::came).
-    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Looked {
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -141,7 +207,8 @@ impl<S: Sys> ThisCpu<S> {
             if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
-            if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
+            let stays_set = wrong!(AnOldAlarmStaysSet);
+            if came & CpuHead::ALARM != 0 && !stays_set && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
             if !wrong!(LooksThenClears) {
@@ -167,7 +234,15 @@ impl<S: Sys> ThisCpu<S> {
                     Some(end)
                 }
             });
-            let first = earlier_alarm(timer_first, slice);
+            let brake = self.brake.get().filter(|end| {
+                let is_over = *end <= now;
+                if is_over {
+                    self.brake.set(None);
+                    self.goes_on()
+                }
+                !is_over
+            });
+            let first = earlier_alarm(earlier_alarm(timer_first, slice), brake);
             let set = self.alarm.get();
             // One that rings too early costs one look. Taking it back or moving it costs a trip out of the guest each time.
             let early = !wrong!(EarlyAlarmIsReplaced)
@@ -179,16 +254,74 @@ impl<S: Sys> ThisCpu<S> {
                     S::A::alarm(first);
                 }
             }
-            return first;
+            return Looked { now, first };
         }
     }
+    /// Whether this CPU looks at the queue before it goes on with a program: something [came](ThisCpu::came). If this is the end of a call
+    /// that has woken somebody, or of the next one, it sees to that first.
+    pub(crate) fn has_to_look(&self) -> bool {
+        let was_a_call = self.calls.replace(false);
+        if self.has_woken.get() && was_a_call {
+            self.call_is_over()
+        }
+        self.came.take()
+    }
+    /// The same in the middle of a long call, where the CPU never keeps a debt.
+    fn has_to_look_now(&self) -> bool {
+        self.came.take() || self.owes.get() && !wrong!(ALongCallKeepsItsDebt)
+    }
+    /// The program goes on now. The first time after a wake its CPU takes the debt along. The next call must sleep.
+    #[cold]
+    #[inline(never)]
+    fn call_is_over(&self) {
+        match self.woke.get() {
+            Woke::InThisCall(then) => self.woke.set(Woke::BeforeThisCall(then)),
+            Woke::BeforeThisCall(_) if !wrong!(ADebtIsForgotten) => self.goes_on(),
+            // Its sleep came to nothing, because what it waited for was there by then.
+            Woke::Nobody if self.owes.get() => self.goes_on(),
+            Woke::Nobody => self.has_woken.set(false),
+            Woke::BeforeThisCall(_) | Woke::AndGoesOn => {}
+        }
+    }
+    /// It hasn't slept after its wake. If its CPU still owes that one, it pays now.
+    fn goes_on(&self) {
+        self.woke.set(Woke::AndGoesOn);
+        self.has_woken.set(false); // its later calls have nothing to see to
+        if self.owes.get() {
+            self.came.set(true)
+        }
+    }
+    /// This CPU owes a wake from now on. The limit begins here and not at the end of the call, which may still take its time.
+    fn has_a_debt(&self, until: Ticks) {
+        self.owes.set(true);
+        if !wrong!(ADebtHasNoLimit) {
+            self.brake.set(Some(until));
+            self.alarm_by(until)
+        }
+    }
+    /// The queue has seen to it: this CPU owes nothing any more.
+    fn has_paid(&self) {
+        self.owes.set(false);
+        self.brake.set(None)
+    }
+    /// The thread that ran here has gone, and with it what it did.
+    fn has_nobody(&self) {
+        self.calls.set(false);
+        self.woke.set(Woke::Nobody);
+        self.has_woken.set(false);
+        self.has_paid()
+    }
     /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
-    pub(crate) fn arm_slice_if_unset(&self, slice_ticks: Ticks) {
+    pub(crate) fn arm_slice_if_unset(&self, now: Ticks, slice_ticks: Ticks) {
         if self.slice_end.get().is_some() || stumbling().is_some_and(|test| !test.slices_end()) {
             return;
         }
-        let end = Ticks(S::A::now().0.saturating_add(slice_ticks.0));
+        let end = Ticks(now.0.saturating_add(slice_ticks.0));
         self.slice_end.set(Some(end));
+        self.alarm_by(end)
+    }
+    /// The alarm rings then or earlier.
+    fn alarm_by(&self, end: Ticks) {
         let set = self.alarm.get();
         let earlier = set.is_none_or(|set| end < set);
         if earlier && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
@@ -245,7 +378,7 @@ impl<A: Arch> Sys for Real<A> {
     fn pauses(at: &mut At<'_, ChangeL>) {
         catch_up::<Self>(at);
         // A long call gives way when its slice is over (or an interrupt arrived), still dropping locks at each breath.
-        if ThisCpu::<Self>::mine().came.take() && !wrong!(LongLoopKeepsItsCpu) {
+        if ThisCpu::<Self>::mine().has_to_look_now() && !wrong!(LongLoopKeepsItsCpu) {
             give_way::<A>(at)
         }
     }
@@ -409,7 +542,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
-            trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Nudge as u64);
+            trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), WakeKind::Nudge as u64);
             A::wake(cpu)
         }
     }
@@ -524,19 +657,43 @@ pub struct Seat {
     order: Cell<Order>,
     /// Which line this seat waits in, if any. Only `CpuL` changes this (point 2).
     in_queue: Cell<Option<QueueOf>>,
-    /// Which CPU took this seat out of the run queue, written in `take` under `CpuL` (point 1).
-    taken_by: Cell<Option<CpuId>>,
+    /// Which CPU took this seat out of the run queue and since when, written in `take` under `CpuL` (point 1). And how long the thread
+    /// has had one before.
+    worked: Worked,
     /// True while this seat is hurried into the common line (killed or kernel thread, point 7).
     hurried: Cell<bool>,
+    /// How a program's call has woken it, until a CPU takes it. Owned by `CpuL` while it's queued.
+    arrives: Cell<Option<Arrives>>,
+    /// Only the thread's own CPU writes it, and another one reads it only while the thread is on no CPU.
+    shown: Cell<Shown>,
+    /// It has [lost](Seat::has_lost) nothing since then, or it would be earlier. `None` until a CPU would first have kept it. Owned by
+    /// `CpuL`.
+    saves_since: Cell<Option<Ticks>>,
     cpu: OnCpu<AtomicU32>,
     /// Where it may run. It only changes under the run queue's lock (`CpuL`).
     allowed: Cell<CpuSet>,
+}
+/// How a call has woken a thread, and when.
+#[derive(Clone, Copy, Debug)]
+enum Arrives {
+    /// A CPU that slept comes for it.
+    ByCrossing(Ticks),
+    /// The waker's CPU has kept it, whatever became of that later.
+    ByWaiting(Ticks),
 }
 /// Arrival order in the run queue. Prompt threads get non-positive orders (`0, -1, -2, ...`); normal threads
 /// get positive orders (`1, 2, 3, ...`). At one billion enqueues per second each side lasts ~292 years (matching
 /// `Moment::LAST`). Operations saturate rather than wrap so a normal thread can never wrap into prompt space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Order(i64);
+/// A model makes a queue for each of its orders, and that can be millions.
+#[cfg(test)]
+impl Drop for RunQueue {
+    fn drop(&mut self) {
+        // SAFETY: in a test all queues come from `new`, which made this box, and nobody else has it.
+        drop(unsafe { std::boxed::Box::from_raw(self.each) })
+    }
+}
 /// Which line holds a queued [`Seat`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueOf {
@@ -569,8 +726,11 @@ impl Seat {
             next: Cell::new(None),
             order: Cell::new(Order(0)),
             in_queue: Cell::new(None),
-            taken_by: Cell::new(None),
+            worked: Worked::new(),
             hurried: Cell::new(false),
+            arrives: Cell::new(None),
+            shown: Cell::new(Shown::Nothing),
+            saves_since: Cell::new(None),
             cpu: OnCpu::new(AtomicU32::new(0)),
             allowed: Cell::new(CpuSet(u64::MAX)),
         }
@@ -580,8 +740,39 @@ impl Seat {
     pub(crate) fn saved(allowed: u64) -> Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
+        seat.shows_all();
         seat.allowed.set(CpuSet(allowed));
         seat
+    }
+    /// For the models and the queue's own tests: its CPU may keep it, and it may be kept.
+    #[cfg(test)]
+    fn shows_all(&self) {
+        self.shown.set(Shown::Twice);
+        self.saves_since.set(Some(Ticks(0)))
+    }
+    /// Has it saved up enough to wait for a whole brake, if the guess is wrong? A new one hasn't: its time begins now.
+    fn can_lose(&self, now: Ticks, brake: Ticks) -> bool {
+        let one = brake.0.saturating_mul(WHAT_IS_LOST_COUNTS);
+        let most = now.0.saturating_sub(one.saturating_mul(SAVED_AT_MOST));
+        let since = match self.saves_since.get() {
+            None if wrong!(ANewThreadHasSavedUp) => most,
+            None => now.0,
+            Some(since) => since.0.max(most),
+        };
+        self.saves_since.set(Some(Ticks(since)));
+        now.0.saturating_sub(since) >= one || wrong!(WhatIsLostCostsNothing)
+    }
+    fn has_lost(&self, lost: Ticks) {
+        let long = lost.0.saturating_mul(WHAT_IS_LOST_COUNTS);
+        let since = self
+            .saves_since
+            .get()
+            .map(|since| Ticks(since.0.saturating_add(long)));
+        self.saves_since.set(since)
+    }
+    #[cfg(test)]
+    pub(crate) fn worked(&self) -> &Worked {
+        &self.worked
     }
     /// For the model: what `Desk::run` does.
     #[cfg(test)]
@@ -661,15 +852,6 @@ impl Queue {
         self.join(self.last, seat, None);
         self.len += 1;
     }
-    fn pop_front(&mut self) -> Option<NonNull<Seat>> {
-        let seat = self.first?;
-        // SAFETY: it is in the queue.
-        let this = unsafe { seat.as_ref() };
-        self.link(None, this.next.take());
-        this.before.set(None);
-        self.len -= 1;
-        Some(seat)
-    }
     fn remove(&mut self, seat: NonNull<Seat>) {
         // SAFETY: it is in this queue.
         let this = unsafe { seat.as_ref() };
@@ -680,13 +862,24 @@ impl Queue {
     }
 }
 
-/// Per-CPU lines for threads restricted to a proper subset of CPUs. Lives in `Home` (zeroed RAM) so
-/// `RunQueue` stays small on the boot stack.
-pub(crate) struct PinnedQueues([Queue; MAX_CPUS]);
-impl PinnedQueues {
+/// What the run queue keeps for each CPU. Lives in `Home` (zeroed RAM) so `RunQueue` stays small on the boot stack.
+pub(crate) struct OfEachCpu {
+    /// Lines for threads restricted to a proper subset of CPUs.
+    pinned: [Queue; MAX_CPUS],
+    /// In each line at most one thread that came there although it may run elsewhere too: whoever woke it runs on that CPU, or did.
+    /// By its name an idle CPU finds it wherever it stands. [`RunQueue::owes`] says whether its CPU owes it a wake.
+    kept: [Option<NonNull<Seat>>; MAX_CPUS],
+    /// Whom the CPU has taken and not let go. The seat says the same: [`Worked::on`].
+    runs: [Option<NonNull<Seat>>; MAX_CPUS],
+}
+impl OfEachCpu {
     #[cfg(test)]
-    const fn new() -> PinnedQueues {
-        PinnedQueues([const { Queue::new() }; MAX_CPUS])
+    const fn new() -> OfEachCpu {
+        OfEachCpu {
+            pinned: [const { Queue::new() }; MAX_CPUS],
+            kept: [None; MAX_CPUS],
+            runs: [None; MAX_CPUS],
+        }
     }
 }
 
@@ -696,7 +889,7 @@ pub(crate) struct RunQueue {
     /// Threads allowed on all CPUs (and killed/kernel prompt threads: point 7).
     common: Queue,
     /// Threads restricted to a proper subset of CPUs wait in one of these (stored in `Home`).
-    pinned: &'static mut PinnedQueues,
+    each: &'static mut OfEachCpu,
     /// Arrival order for the next normal thread.
     next_order: Order,
     /// Arrival order for the next prompt/hurried thread (decreases below 0).
@@ -721,6 +914,16 @@ pub(crate) struct RunQueue {
     expecting: u64,
     /// Busy CPUs that currently have a time slice armed or have been told work waits (sole truth under `CpuL`, point 4).
     sliced: CpuSet,
+    /// These have put off a wake. The thread is in the CPU's own line, where [`OfEachCpu::kept`] names it, and another CPU sleeps
+    /// that may run it. Whoever moves that thread ends the debt in the same hold, and nobody else needs to know of it.
+    ///
+    /// So this holds after each hold: if a CPU sleeps and a thread waits that may run anywhere, another CPU comes for that thread, or owes it.
+    owes: CpuSet,
+    /// How long it takes until a CPU that sleeps has the thread that it was woken for, and when one last did.
+    crossing: Option<Ticks>,
+    crossed_at: Ticks,
+    /// The last wake crossed only because the thread [can't lose](Seat::can_lose) any more. Whoever has put it there counts that.
+    has_lost_too_much: bool,
     life: Life,
     /// How many objects wait. A CPU adds what is new on its side only as it goes to sleep, so this is right when
     /// all of them do.
@@ -764,12 +967,26 @@ impl CpuSet {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
+    pub(crate) fn with(self, cpu: CpuId) -> CpuSet {
+        CpuSet(self.0 | bit(cpu))
+    }
+    pub(crate) fn without(self, cpu: CpuId) -> CpuSet {
+        CpuSet(self.0 & !bit(cpu))
+    }
     pub fn has(self, cpu: CpuId) -> bool {
         self.0 & bit(cpu) != 0
     }
     /// The lowest number comes first.
     pub fn each(self) -> impl Iterator<Item = CpuId> + Clone {
         each(self.0)
+    }
+    /// This one, if it's in the set, and otherwise the lowest number there.
+    fn one_like(self, first: CpuId) -> CpuId {
+        if self.has(first) {
+            first
+        } else {
+            CpuId(self.0.trailing_zeros())
+        }
     }
 }
 impl FromIterator<CpuId> for CpuSet {
@@ -783,15 +1000,44 @@ impl FromIterator<CpuId> for CpuSet {
         CpuSet(bits)
     }
 }
-/// What the caller of [`RunQueue::put_from`] or [`RunQueue::restrict_from`] must do after releasing `CpuL`.
+/// What the caller of `RunQueue::put_from` or [`RunQueue::restrict_from`] must do after releasing `CpuL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PutAction {
+pub(crate) enum PutAction {
     /// Wake this sleeping CPU or interrupt this busy CPU.
     Wake(CpuId),
     /// Arm a 3 ms slice on the calling CPU if unset (no IPI, point 5 & 6).
     ArmOwnSlice,
+    /// The calling CPU owes a wake, and pays then at the latest.
+    Owes { until: Ticks },
     /// Nothing to wake or arm.
     Nothing,
+}
+/// A program's call makes this wake. Only [`Desk::own_wake`] makes one, and it says which wakes these are.
+#[derive(Clone, Copy, Debug)]
+struct OwnWake {
+    on: CpuId,
+    at: Ticks,
+    /// The thread that makes it has slept right after its last two. So it will probably sleep again soon, and until then its CPU may put
+    /// the wake off.
+    may_be_owed: bool,
+    /// How long that may take at most.
+    brake: Ticks,
+}
+/// What [`RunQueue::goes`] says of the thread that a CPU has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Goes {
+    /// Others wait for this CPU, or the thread may no longer be here.
+    Leaves,
+    /// Nobody does. If the CPU owed a wake, this is how it pays.
+    Stays(PutAction),
+}
+/// What a CPU has found in the queue.
+struct Taken {
+    seat: Option<NonNull<Seat>>,
+    /// It owed another thread a wake and has taken this one instead. So it pays now.
+    pays: PutAction,
+    /// The thread was woken by a program's call, and has waited until now: for this CPU, which slept, or because its waker's CPU has kept it.
+    arrives: Option<Arrives>,
 }
 /// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> + Clone {
@@ -827,10 +1073,10 @@ pub(crate) enum Rest {
 }
 impl RunQueue {
     /// Bare: a count of CPUs.
-    pub(crate) fn new_in(cpus: u32, pinned: &'static mut PinnedQueues) -> RunQueue {
+    pub(crate) fn new_in(cpus: u32, each: &'static mut OfEachCpu) -> RunQueue {
         RunQueue {
             common: Queue::new(),
-            pinned,
+            each,
             next_order: Order(1),
             front_order: Order(0),
             all: u64::MAX >> (u64::BITS - cpus),
@@ -838,6 +1084,10 @@ impl RunQueue {
             coming: 0,
             expecting: 0,
             sliced: CpuSet::EMPTY,
+            owes: CpuSet::EMPTY,
+            crossing: None,
+            crossed_at: Ticks(0),
+            has_lost_too_much: false,
             life: Life::Goes,
             waiting: 0,
         }
@@ -845,18 +1095,18 @@ impl RunQueue {
     /// Bare: a count of CPUs.
     #[cfg(test)]
     pub(crate) fn new(cpus: u32) -> RunQueue {
-        let pinned = std::boxed::Box::leak(std::boxed::Box::new(PinnedQueues::new()));
-        RunQueue::new_in(cpus, pinned)
+        let each = std::boxed::Box::leak(std::boxed::Box::new(OfEachCpu::new()));
+        RunQueue::new_in(cpus, each)
     }
     fn pinned(&self, cpu: CpuId) -> &Queue {
         must(
-            self.pinned.0.get(cpu.0 as usize),
+            self.each.pinned.get(cpu.0 as usize),
             "a CPU that the machine doesn't have",
         )
     }
     fn pinned_mut(&mut self, cpu: CpuId) -> &mut Queue {
         must(
-            self.pinned.0.get_mut(cpu.0 as usize),
+            self.each.pinned.get_mut(cpu.0 as usize),
             "a CPU that the machine doesn't have",
         )
     }
@@ -865,6 +1115,98 @@ impl RunQueue {
     }
     fn has_any_work(&self) -> bool {
         !self.common.is_empty() || each(self.all).any(|c| !self.pinned(c).is_empty())
+    }
+    /// The thread in this CPU's line that came with a wake from here.
+    fn kept(&self, cpu: CpuId) -> Option<NonNull<Seat>> {
+        *must(
+            self.each.kept.get(cpu.0 as usize),
+            "a CPU that the machine doesn't have",
+        )
+    }
+    fn keep(&mut self, cpu: CpuId, seat: Option<NonNull<Seat>>) {
+        *must(
+            self.each.kept.get_mut(cpu.0 as usize),
+            "a CPU that the machine doesn't have",
+        ) = seat
+    }
+    /// It leaves its line. If its CPU owed it a wake, that is over.
+    fn lift(&mut self, which: QueueOf, seat: NonNull<Seat>) {
+        self.queue_mut(which).remove(seat);
+        if let QueueOf::Cpu(cpu) = which
+            && self.kept(cpu) == Some(seat)
+        {
+            self.keep(cpu, None);
+            self.owes.0 &= !bit(cpu)
+        }
+    }
+    /// Does somebody wait for this CPU, other than the thread that it owes a wake?
+    pub(crate) fn others_wait_for(&self, cpu: CpuId) -> bool {
+        let owed = usize::from(self.owes.has(cpu));
+        !self.common.is_empty() || self.pinned(cpu).len > owed
+    }
+    /// The wake that this CPU has put off, if there is one. A CPU that sleeps gets the thread into its own line, where it finds it
+    /// whoever else has come. If none sleeps any more, the thread stays where it is, as if it had come just now.
+    fn pay(&mut self, cpu: CpuId) -> PutAction {
+        if !self.owes.has(cpu) {
+            return PutAction::Nothing;
+        }
+        let seat = must(self.kept(cpu), "a CPU owes a wake to nobody");
+        self.owes.0 &= !bit(cpu);
+        // SAFETY: it is in the queue.
+        let this = unsafe { seat.as_ref() };
+        let sleeping = self.asleep & self.allowed(this).0;
+        if sleeping != 0 {
+            let target = CpuSet(sleeping).one_like(this.cpu.last());
+            self.lift(QueueOf::Cpu(cpu), seat);
+            this.in_queue.set(Some(QueueOf::Cpu(target)));
+            // A CPU sleeps only beside an empty line.
+            self.pinned_mut(target).push_front(seat);
+            self.keep(target, Some(seat));
+            self.awake(target);
+            return PutAction::Wake(target);
+        }
+        if self.sliced.has(cpu) {
+            return PutAction::Nothing;
+        }
+        self.sliced.0 |= bit(cpu);
+        PutAction::ArmOwnSlice
+    }
+    /// For the models, after each hold: the rule at [`owes`](RunQueue::owes).
+    #[cfg(test)]
+    pub(crate) fn check_nobody_is_left(&self) {
+        let common = std::iter::successors(self.common.first, |seat| {
+            // SAFETY: it is in the queue.
+            unsafe { seat.as_ref() }.next.get()
+        });
+        // Whoever kills one sees to it that its own CPU looks for that one.
+        // SAFETY: it is in the queue.
+        let common = common.filter(|seat| !unsafe { seat.as_ref() }.hurried.get());
+        let kept = each(self.all & !self.owes.0).filter(|cpu| self.kept(*cpu).is_some());
+        let wait = common.count() + kept.count();
+        let come = each(self.coming).count();
+        assert!(
+            self.asleep == 0 || wait <= come,
+            "a CPU sleeps, and a thread waits that nobody comes for or owes"
+        );
+        for cpu in each(self.owes.0) {
+            assert!(self.kept(cpu).is_some(), "a CPU owes a wake to nobody");
+            assert!(self.asleep & bit(cpu) == 0, "a CPU sleeps and owes a wake");
+        }
+    }
+    /// For the models too: whom a CPU owes, its wait has begun, and it is over for everybody who isn't in the queue. So nobody waits
+    /// without paying for it, and nobody pays for a wait that another CPU has ended.
+    #[cfg(test)]
+    pub(crate) fn check_its_wait(&self, seat: &Seat) {
+        let is_owed = each(self.owes.0).any(|cpu| self.kept(cpu) == Some(NonNull::from(seat)));
+        let arrives = seat.arrives.get();
+        assert!(
+            !is_owed || matches!(arrives, Some(Arrives::ByWaiting(_))),
+            "a CPU keeps a thread, and nobody knows since when"
+        );
+        assert!(
+            seat.in_queue.get().is_some() || arrives.is_none(),
+            "a thread has its CPU, and its wait goes on"
+        );
     }
     fn queue_mut(&mut self, which: QueueOf) -> &mut Queue {
         match which {
@@ -960,12 +1302,30 @@ impl RunQueue {
     #[cfg(test)]
     pub(crate) unsafe fn put(&mut self, seat: NonNull<Seat>, joins: Joins) -> Option<CpuId> {
         // SAFETY: the caller's.
-        match unsafe { self.put_from(seat, joins, None) } {
+        unsafe { self.put_at(seat, joins, || Ticks(0)) }
+    }
+    /// The same with a clock.
+    ///
+    /// # Safety
+    /// As for [`put_from`](Self::put_from).
+    #[cfg(test)]
+    pub(crate) unsafe fn put_at(
+        &mut self,
+        seat: NonNull<Seat>,
+        joins: Joins,
+        clock: impl Fn() -> Ticks,
+    ) -> Option<CpuId> {
+        // SAFETY: the caller's.
+        match unsafe { self.put_from(seat, joins, None, None, clock) } {
             PutAction::Wake(cpu) => Some(cpu),
-            PutAction::ArmOwnSlice | PutAction::Nothing => None,
+            PutAction::ArmOwnSlice | PutAction::Owes { .. } | PutAction::Nothing => None,
         }
     }
     /// Queues `seat` and says which CPU to wake (or whether the calling CPU should arm its own slice).
+    ///
+    /// If the wake [may be owed](OwnWake::may_be_owed), the calling CPU may keep the thread, and its wake is put off. That's only for a thread that some sleeping CPU
+    /// could run, or there is no wake to put off, and only if nobody waits here already. So it's the next to run here, and each CPU owes
+    /// one wake at most.
     ///
     /// # Safety
     /// `seat` is that of a thread that no CPU is on, and nobody else is about to run it.
@@ -974,10 +1334,12 @@ impl RunQueue {
         seat: NonNull<Seat>,
         joins: Joins,
         me: Option<CpuId>,
+        own: Option<OwnWake>,
+        clock: impl Fn() -> Ticks,
     ) -> PutAction {
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
-        this.taken_by.set(None);
+        self.lets_go(this, clock);
         let was = this.state.replace(SeatState::Queued);
         check(
             was != SeatState::Queued,
@@ -1003,6 +1365,38 @@ impl RunQueue {
         this.hurried.set(joins == Joins::CommonFront);
         let allowed = this.allowed.get().0 & self.all;
         let best = this.cpu.last();
+        let is_new = wrong!(AFirstRunIsPutOff)
+            && this.shown.get() == Shown::Nothing
+            && this.saves_since.get().is_none();
+        if let Some(OwnWake {
+            on: cpu,
+            at,
+            may_be_owed: true,
+            brake,
+        }) = own
+            && joins == Joins::AtTheEnd
+            && (this.shown.get() == Shown::Twice || wrong!(OneIsEnough) || is_new)
+            && (allowed & bit(cpu) != 0 || wrong!(ADebtForWhomItMayNotRun))
+            && (!self.has_work_for(cpu) || wrong!(ACpuOwesTwice))
+            && self.asleep & allowed != 0
+            && self.knows_a_crossing(at, brake)
+            && (is_new || self.may_lose(this, at, brake))
+        {
+            let owes = PutAction::Owes {
+                until: Ticks(at.0.saturating_add(brake.0)),
+            };
+            this.arrives.set(Some(Arrives::ByWaiting(at)));
+            if wrong!(TheOwedOneWaitsWithAllOthers) {
+                this.in_queue.set(Some(QueueOf::Common));
+                self.common.push_back(seat);
+                return owes;
+            }
+            this.in_queue.set(Some(QueueOf::Cpu(cpu)));
+            self.pinned_mut(cpu).push_back(seat);
+            self.keep(cpu, Some(seat));
+            self.owes.0 |= bit(cpu);
+            return owes;
+        }
         // Point 7: killed and kernel threads go to the common line regardless of mask.
         let force_common = joins == Joins::CommonFront;
         let queue_of = if force_common || allowed == self.all || wrong!(TakesWhomItMayNot) {
@@ -1016,7 +1410,13 @@ impl RunQueue {
             Joins::AtTheFront | Joins::CommonFront => q.push_front(seat),
             Joins::AtTheEnd => q.push_back(seat),
         }
-        self.notify_for(queue_of, best, me)
+        let action = self.notify_for(queue_of, best, me);
+        if let PutAction::Wake(to) = action
+            && self.coming & bit(to) != 0
+        {
+            this.arrives.set(own.map(|own| Arrives::ByCrossing(own.at)))
+        }
+        action
     }
     /// Model entry point for [`restrict_from`](Self::restrict_from) without a calling CPU.
     ///
@@ -1027,7 +1427,7 @@ impl RunQueue {
         // SAFETY: the caller's.
         match unsafe { self.restrict_from(seat, CpuSet(to), None) }? {
             PutAction::Wake(cpu) => Some(cpu),
-            PutAction::ArmOwnSlice | PutAction::Nothing => None,
+            PutAction::ArmOwnSlice | PutAction::Owes { .. } | PutAction::Nothing => None,
         }
     }
     /// Restricts which CPUs `seat` may run on. Returns `None` if `set` has no CPU of this machine.
@@ -1061,7 +1461,10 @@ impl RunQueue {
             if wrong!(RestrictStaysInOldLine) {
                 return Some(PutAction::Nothing);
             }
-            self.queue_mut(old).remove(seat);
+            self.lift(old, seat);
+            if wrong!(AMoveForgetsTheWait) {
+                this.arrives.set(None)
+            }
             let best = this.cpu.last();
             let new_q = if allowed == self.all || wrong!(TakesWhomItMayNot) {
                 QueueOf::Common
@@ -1092,7 +1495,7 @@ impl RunQueue {
         let on = if wrong!(RestrictAsksSeatCpu) {
             Some(this.cpu.last())
         } else {
-            this.taken_by.get()
+            this.worked.on()
         };
         if let Some(on) = on
             && allowed & bit(on) == 0
@@ -1112,29 +1515,146 @@ impl RunQueue {
     }
     /// The thread of this CPU has been interrupted or its slice ended. Does it leave, because another one waits
     /// for this CPU or because it may no longer be here? Clears `sliced` in this same hold if it stays (point 4).
-    pub(crate) fn goes(&mut self, cpu: CpuId, seat: &Seat) -> bool {
+    ///
+    /// The one that the CPU owes a wake doesn't wait for this CPU. So the thread stays, and the CPU pays.
+    fn goes(&mut self, cpu: CpuId, seat: &Seat) -> Goes {
         let must_leave = !self.may_run_on(seat, cpu) && !wrong!(TakesWhomItMayNot);
-        let waits = self.has_work_for(cpu);
-        if must_leave || waits {
-            true
+        let waits = if wrong!(APaidDebtTakesTheCpu) {
+            self.has_work_for(cpu)
         } else {
-            if !wrong!(SlicedClearedOutsideLock) {
-                self.sliced.0 &= !bit(cpu);
-            }
-            false
+            self.others_wait_for(cpu)
+        };
+        if must_leave || waits {
+            return Goes::Leaves;
+        }
+        if !wrong!(SlicedClearedOutsideLock) {
+            self.sliced.0 &= !bit(cpu);
+        }
+        Goes::Stays(self.pay(cpu))
+    }
+    /// Model entry point for [`goes`](Self::goes): how it pays, or `None` if it leaves.
+    #[cfg(test)]
+    pub(crate) fn leaves(&mut self, cpu: CpuId, seat: &Seat) -> Option<PutAction> {
+        match self.goes(cpu, seat) {
+            Goes::Leaves => None,
+            Goes::Stays(pays) => Some(pays),
         }
     }
-    /// Called when a thread leaves a CPU to sleep or end (not via `put`), so `restrict` knows no CPU runs it.
-    fn clear_taken(&mut self, seat: &Seat) {
-        seat.taken_by.set(None);
+    /// Model entry point for [`put_from`](Self::put_from), for a wake by a program's call on this CPU.
+    ///
+    /// # Safety
+    /// As for [`put_from`](Self::put_from).
+    #[cfg(test)]
+    pub(crate) unsafe fn put_by_call(&mut self, seat: NonNull<Seat>, cpu: CpuId) -> PutAction {
+        let own = OwnWake {
+            on: cpu,
+            at: Ticks(0),
+            may_be_owed: true,
+            brake: Ticks(0),
+        };
+        // SAFETY: the caller's.
+        unsafe { self.put_from(seat, Joins::AtTheEnd, Some(cpu), Some(own), || Ticks(0)) }
+    }
+    /// A CPU has slept, and has the thread that it was woken for. It took so long.
+    ///
+    /// What is kept is the middle one of the last ones, more or less: it goes up or down by an eighth, and how far away this one is doesn't
+    /// count. So one that the host held up says no more than any other.
+    fn has_crossed(&mut self, took: Ticks, now: Ticks) {
+        self.crossed_at = now;
+        self.crossing = Some(match self.crossing {
+            None => took,
+            Some(old) => {
+                let step = old.0 / 8 + 1;
+                match took.cmp(&old) {
+                    Ordering::Less => Ticks(old.0.saturating_sub(step).max(took.0)),
+                    Ordering::Equal => old,
+                    Ordering::Greater => Ticks(old.0.saturating_add(step).min(took.0)),
+                }
+            }
+        })
+    }
+    /// Has a CPU crossed lately? If not, this wake does, and says how long that takes.
+    fn knows_a_crossing(&self, now: Ticks, brake: Ticks) -> bool {
+        let fresh = brake.0.saturating_mul(A_CROSSING_IS_FRESH_FOR);
+        now.0.saturating_sub(self.crossed_at.0) <= fresh || wrong!(ACrossingIsNeverMeasuredAgain)
+    }
+    fn may_lose(&mut self, seat: &Seat, now: Ticks, brake: Ticks) -> bool {
+        let may = seat.can_lose(now, brake);
+        self.has_lost_too_much = !may;
+        may
+    }
+    /// A CPU has this thread now, which a call had woken. So this is where its wait ends, whether its wake was paid or not, and by whom.
+    ///
+    /// What it has lost is all that it has waited longer than another CPU would have needed. That can be more than a brake: the CPU that
+    /// slept may be taken by the time the brake rings, or the host holds up the one that owes.
+    fn has_come(&mut self, seat: &Seat, how: Arrives, now: Ticks) {
+        let since = |then: Ticks| now.0.saturating_sub(then.0);
+        match how {
+            Arrives::ByCrossing(then) => self.has_crossed(Ticks(since(then)), now),
+            Arrives::ByWaiting(then) => {
+                let usual = self.crossing.unwrap_or(Ticks(0));
+                let lost = Ticks(since(then).saturating_sub(usual.0));
+                #[cfg(carrick_planted)]
+                let lost = if wrong!(ALossHasALimit) {
+                    lost.min(Ticks(BRAKE_OF_A_MISTAKE))
+                } else {
+                    lost
+                };
+                seat.has_lost(lost);
+                if wrong!(AWaitIsACrossing) {
+                    self.has_crossed(Ticks(since(then)), now)
+                }
+            }
+        }
+    }
+    /// A thread sleeps so long after it has woken another one. Is that sooner than another CPU would have had that one?
+    fn is_soon(&self, took: Ticks) -> bool {
+        self.crossing.is_some_and(|crossing| took <= crossing) || wrong!(EachSleepIsSoon)
+    }
+    /// The thread leaves its CPU: to sleep, to end, or for another one. So [`restrict_from`](Self::restrict_from) knows that no CPU runs
+    /// it, and its process hears how long it had one. Whoever is woken had none, and that is fine too.
+    ///
+    /// The clock is read in here: `worked.rs`.
+    pub(crate) fn lets_go(&mut self, seat: &Seat, clock: impl Fn() -> Ticks) {
+        if let Some(on) = seat.worked.on() {
+            *self.runs(on) = None
+        }
+        seat.worked.ends(clock)
+    }
+    /// `cpu` has the thread from now on. It may have looked at the clock before it had this lock.
+    pub(crate) fn has_a_cpu(&mut self, seat: &Seat, cpu: CpuId, now: Ticks) {
+        *self.runs(cpu) = Some(seat.into());
+        seat.worked.begins(cpu, now)
+    }
+    fn runs(&mut self, cpu: CpuId) -> &mut Option<NonNull<Seat>> {
+        must(
+            self.each.runs.get_mut(cpu.0 as usize),
+            "there is no such CPU",
+        )
+    }
+    /// What a process has used until now. It looks only at the CPUs that run a thread of it, so at one for most.
+    pub(crate) fn used(&self, account: &Account, clock: impl Fn() -> Ticks) -> Used {
+        if wrong!(EachCpuIsAsked) {
+            for _ in self.each.runs.iter() {
+                let _: Ticks = clock();
+            }
+        }
+        let runs = account.on().each().map(|cpu| {
+            let seat = self.each.runs.get(cpu.0 as usize).copied().flatten();
+            let seat = must(seat, "a CPU runs a thread and doesn't know it");
+            // SAFETY: a thread keeps its seat until it has left its last CPU, and that takes this lock.
+            unsafe { &seat.as_ref().worked }
+        });
+        account.used(runs, clock)
     }
     pub(crate) fn may_run_on(&self, seat: &Seat, cpu: CpuId) -> bool {
         (seat.allowed.get().0 & self.all) & bit(cpu) != 0
     }
-    /// Pops the earliest thread that `cpu` may run (comparing `common.first` and `pinned(cpu).first` in O(1)).
-    /// If both are empty, peeks once at the front of each other CPU's pinned line (bounded by `MAX_CPUS`).
-    /// Updates `taken_by` and `sliced` in this same hold (points 1 & 4).
-    pub(crate) fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
+    /// Takes the earliest thread that `cpu` may run (comparing `common.first` and `pinned(cpu).first` in O(1)).
+    /// If both are empty, looks once at each other CPU's line (bounded by `MAX_CPUS`): at its front, and at the one that is
+    /// [`kept`](OfEachCpu::kept) there.
+    /// Says who took it and updates `sliced` in this same hold (points 1 & 4), and pays what this CPU still owes somebody else.
+    fn take_and_pay(&mut self, cpu: CpuId, now: Ticks) -> Taken {
         let common_first = self.common.first;
         let pinned_first = self.pinned(cpu).first;
         let from = match (common_first, pinned_first) {
@@ -1142,35 +1662,27 @@ impl RunQueue {
                 // SAFETY: both `c` and `p` are in our queues.
                 let (co, po) = unsafe { (c.as_ref().order.get(), p.as_ref().order.get()) };
                 if co <= po {
-                    Some(QueueOf::Common)
+                    Some((QueueOf::Common, c))
                 } else {
-                    Some(QueueOf::Cpu(cpu))
+                    Some((QueueOf::Cpu(cpu), p))
                 }
             }
-            (Some(_), None) => Some(QueueOf::Common),
-            (None, Some(_)) => Some(QueueOf::Cpu(cpu)),
-            (None, None) => {
-                // Subset rule 2: look once at the front of each other CPU's pinned line.
-                if wrong!(SleepsWithoutLookingAtOthers) {
-                    None
-                } else {
-                    each(self.all)
-                        .filter(|&other| other != cpu)
-                        .find(|&other| {
-                            self.pinned(other).first.is_some_and(|seat| {
-                                // SAFETY: `seat` is in `pinned(other)`.
-                                self.may_run_on(unsafe { seat.as_ref() }, cpu)
-                            })
-                        })
-                        .map(QueueOf::Cpu)
-                }
-            }
+            (Some(c), None) => Some((QueueOf::Common, c)),
+            (None, Some(p)) => Some((QueueOf::Cpu(cpu), p)),
+            // Subset rule 2.
+            (None, None) if wrong!(SleepsWithoutLookingAtOthers) => None,
+            (None, None) => self.anothers_for(cpu),
         };
-        let Some(from) = from else {
+        let Some((from, seat)) = from else {
             self.sliced.0 &= !bit(cpu);
-            return None;
+            return Taken {
+                seat: None,
+                pays: PutAction::Nothing,
+                arrives: None,
+            };
         };
-        let seat = must(self.queue_mut(from).pop_front(), "front just existed");
+        self.lift(from, seat);
+        let comes = self.coming & bit(cpu) != 0;
         if wrong!(OneArrivalIsAll) {
             self.coming = 0
         }
@@ -1182,7 +1694,12 @@ impl RunQueue {
         this.in_queue.set(None);
         this.hurried.set(false);
         this.state.set(SeatState::Saved);
-        this.taken_by.set(Some(cpu));
+        self.has_a_cpu(this, cpu, now);
+        let pays = if wrong!(ADebtStaysBehindAnother) {
+            PutAction::Nothing
+        } else {
+            self.pay(cpu)
+        };
         // Point 4: decide `sliced` where the thread is taken, in this same hold.
         let more_wait = self.has_work_for(cpu);
         let never_ends = wrong!(ASliceNeverEnds);
@@ -1192,7 +1709,55 @@ impl RunQueue {
         } else {
             self.sliced.0 &= !bit(cpu);
         }
-        Some(seat)
+        let arrives = this.arrives.take();
+        if wrong!(AWaitIsNeverOver) {
+            this.arrives.set(arrives)
+        }
+        Taken {
+            seat: Some(seat),
+            pays,
+            arrives: arrives.filter(|how| comes || matches!(how, Arrives::ByWaiting(_))),
+        }
+    }
+    /// One that waits in another CPU's line, and may run here.
+    fn anothers_for(&self, cpu: CpuId) -> Option<(QueueOf, NonNull<Seat>)> {
+        // SAFETY: it is in the queue.
+        let may = |seat: &NonNull<Seat>| self.may_run_on(unsafe { seat.as_ref() }, cpu);
+        let others = each(self.all).filter(|other| *other != cpu);
+        others
+            .map(|other| (other, self.pinned(other).first.filter(may)))
+            .find_map(|(other, front)| {
+                let seat = front.or_else(|| self.kept(other).filter(may))?;
+                Some((QueueOf::Cpu(other), seat))
+            })
+    }
+    /// Another CPU has a thread in its line that may run here, and doesn't owe it a wake. That one was woken just as this CPU ran out of work.
+    fn one_was_kept_for(&self, cpu: CpuId) -> bool {
+        let others = each(self.all & !self.owes.0).filter(|other| *other != cpu);
+        // SAFETY: it is in the queue.
+        others
+            .filter_map(|other| self.kept(other))
+            .any(|seat| self.may_run_on(unsafe { seat.as_ref() }, cpu))
+    }
+    /// Model entry point for [`take_and_pay`](Self::take_and_pay): the thread, and whom to wake.
+    #[cfg(test)]
+    pub(crate) fn takes(&mut self, cpu: CpuId) -> (Option<NonNull<Seat>>, Option<CpuId>) {
+        let Taken { seat, pays, .. } = self.take_and_pay(cpu, Ticks(0));
+        match pays {
+            PutAction::Wake(other) => (seat, Some(other)),
+            PutAction::ArmOwnSlice | PutAction::Owes { .. } | PutAction::Nothing => (seat, None),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn owes_a_wake(&self, cpu: CpuId) -> bool {
+        self.owes.has(cpu)
+    }
+    /// The same, where nobody owes anything.
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, cpu: CpuId, now: Ticks) -> Option<NonNull<Seat>> {
+        let Taken { seat, pays, .. } = self.take_and_pay(cpu, now);
+        assert_eq!(pays, PutAction::Nothing, "nobody owes anything here");
+        seat
     }
     /// At the end of a slice, if work still waits, interrupts one other busy CPU without a slice,
     /// or wakes a sleeping CPU that may run the front of `pinned(cpu)` (subset rule 3).
@@ -1204,12 +1769,12 @@ impl RunQueue {
             let sleeping = self.asleep & allowed;
             if sleeping != 0 {
                 let target = CpuId(sleeping.trailing_zeros());
-                let seat = must(self.pinned_mut(cpu).pop_front(), "front just existed");
-                // SAFETY: `seat` was just popped from `pinned(cpu)`.
-                unsafe { seat.as_ref() }
+                self.lift(QueueOf::Cpu(cpu), front);
+                // SAFETY: `front` was just there.
+                unsafe { front.as_ref() }
                     .in_queue
                     .set(Some(QueueOf::Cpu(target)));
-                self.pinned_mut(target).push_front(seat);
+                self.pinned_mut(target).push_front(front);
                 self.awake(target);
                 return Some(target);
             }
@@ -1223,24 +1788,29 @@ impl RunQueue {
         Some(other)
     }
     /// It is the next to run, if it's here at all. Moves it to the front of the common line (point 7).
-    /// Says whether a CPU has to look here for it that has a thread.
+    /// Says whether a CPU has to look here for it that has a thread, and which sleeping one to wake. A CPU that owed it a wake pays that
+    /// now, even if another one comes: that one comes for somebody else.
     ///
     /// # Safety
     /// `seat` is that of a thread, which stays until this returns.
-    pub(crate) unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
+    pub(crate) unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> (bool, Option<CpuId>) {
         // SAFETY: the caller's. Its CPU may change the rest of it just now, and these are the queue's.
         let this = unsafe { seat.as_ref() };
         let Some(which) = this.in_queue.get() else {
-            return false;
+            return (false, None);
         };
+        if wrong!(AKillForgetsTheWait) {
+            this.arrives.set(None)
+        }
+        let owed = matches!(which, QueueOf::Cpu(cpu) if self.owes.has(cpu) && self.kept(cpu) == Some(seat));
         if wrong!(HurryTakesFirstForNotQueued)
             && self.common.first != Some(seat)
             && this.before.get().is_none()
         {
-            return false;
+            return (false, None);
         }
         if !(which == QueueOf::Common && self.common.first == Some(seat)) {
-            self.queue_mut(which).remove(seat);
+            self.lift(which, seat);
             let order = self.front_order;
             self.front_order.0 = self.front_order.0.saturating_sub(1);
             this.order.set(order);
@@ -1248,7 +1818,12 @@ impl RunQueue {
             self.common.push_front(seat);
         }
         this.hurried.set(true);
-        self.nobody_comes()
+        let wakes = (owed && self.asleep != 0 && !wrong!(AKillLeavesTheDebt))
+            .then(|| CpuSet(self.asleep).one_like(this.cpu.last()));
+        if let Some(cpu) = wakes {
+            self.awake(cpu)
+        }
+        (self.nobody_comes(), wakes)
     }
     /// Then each CPU may have a program that never calls, and the first thread here would wait for that.
     fn nobody_comes(&self) -> bool {
@@ -1268,7 +1843,9 @@ impl RunQueue {
         more: isize,
         has_a_waiter: impl Fn(CpuId) -> bool,
     ) -> Rest {
-        if self.has_work_for(cpu) && !wrong!(SleepsBesideAThread) {
+        let was_kept = self.one_was_kept_for(cpu) && !wrong!(AKeptOneIsOverlooked);
+        let one_waits = self.has_work_for(cpu) || was_kept;
+        if one_waits && !wrong!(SleepsBesideAThread) {
             return Rest::No;
         }
         self.asleep |= bit(cpu);
@@ -1348,7 +1925,7 @@ impl Checker {
         if cpu == 0 || desk.cpu.thread.get() == 0 {
             return false;
         }
-        trace::<Real<A>>(Event::WaitsForLock, cpu - 1, who >> CPU_BITS);
+        trace::<Real<A>>(A::now(), Event::WaitsForLock, cpu - 1, who >> CPU_BITS);
         true
     }
     fn begin(&self, cpu: CpuId) {
@@ -1446,11 +2023,14 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
     let desk = Desk::<A>::here();
     let seat = must(desk.seat.get(), "nobody runs here");
     let me = desk.cpu.id();
-    let (reason, wake) = desk.queue.with(at, |queue, _| {
+    let (reason, wake, pays) = desk.queue.with(at, |queue, _| {
         // SAFETY: `seat` is the running thread's seat.
         let this = unsafe { seat.as_ref() };
         let disallowed = queue.allowed(this).0 & bit(me) == 0;
-        let goes = queue.goes(me, this);
+        let (goes, pays) = match queue.goes(me, this) {
+            Goes::Leaves => (true, PutAction::Nothing),
+            Goes::Stays(pays) => (false, pays),
+        };
         let voluntary = desk.cpu.voluntary_yield.take();
         let from_slice = desk.cpu.slice_ended.take();
         let wake = if goes && from_slice {
@@ -1469,11 +2049,15 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
         } else {
             Some(SwitchReason::Preempted)
         };
-        (reason, wake)
+        (reason, wake, pays)
     });
     if let Some(other) = wake {
         A::wake(other);
     }
+    if reason.is_none() {
+        desk.cpu.has_paid()
+    }
+    desk.do_put_action(pays);
     let reason = reason.or_else(|| wrong!(GivesWayToNobody).then_some(SwitchReason::GaveWay));
     let Some(reason) = reason else {
         return;
@@ -1497,6 +2081,16 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> CpuSet {
     Desk::<A>::here()
         .queue
         .with(at, |queue, _| queue.allowed(seat))
+}
+/// What a process has used.
+pub(crate) fn used<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Used {
+    (Desk::<A>::here().queue).with(at, |queue, _| queue.used(account, A::now))
+}
+/// What the thread that runs here has used.
+pub(crate) fn used_here<A: Arch>() -> Used {
+    let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+    // SAFETY: it's ours, and we run.
+    unsafe { seat.as_ref() }.worked.used(A::now)
 }
 /// See [`Thread::restrict`](crate::Thread::restrict).
 pub(crate) fn restrict<A: Arch>(seat: &Seat, set: CpuSet, at: &mut At<'_, Top>) -> bool {
@@ -1632,6 +2226,8 @@ unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, place: P
     let me = desk.cpu.id();
     // SAFETY: the caller's.
     let (action, looks) = desk.queue.with(at, |queue, _| unsafe {
+        // While no CPU sleeps, nobody can be kept from one, and nothing is to be learned. So it doesn't even ask what time it is.
+        let own = (queue.asleep != 0).then(|| desk.own_wake()).flatten();
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
         let thread = seat.as_ref().thread::<A>().as_ref();
         let joins = if place == PlaceIn::AtEnd {
@@ -1643,7 +2239,10 @@ unsafe fn enqueue<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>, place: P
         } else {
             Joins::AtTheEnd
         };
-        let action = queue.put_from(seat, joins, Some(me));
+        let action = queue.put_from(seat, joins, Some(me), own, A::now);
+        if mem::take(&mut queue.has_lost_too_much) {
+            count::<Real<A>>(Count::LostTooMuch)
+        }
         let forgotten = thread.program.is_none() && wrong!(CallerForgetsTheKernel);
         let looks = matches!(joins, Joins::AtTheFront | Joins::CommonFront)
             && !forgotten
@@ -1662,7 +2261,10 @@ pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
         let desk = Desk::<A>::here();
         let seat = NonNull::from(seat);
         // SAFETY: we have it from the caller.
-        let looks = desk.queue.with(at, |queue, _| unsafe { queue.hurry(seat) });
+        let (looks, wakes) = desk.queue.with(at, |queue, _| unsafe { queue.hurry(seat) });
+        if let Some(cpu) = wakes {
+            desk.do_put_action(PutAction::Wake(cpu))
+        }
         if looks && !wrong!(KillerForgetsWhoWaits) {
             desk.cpu.came.set(true)
         }
@@ -1679,11 +2281,16 @@ pub(crate) fn prepare<A: Arch>(seat: &Seat, mut stack: KernelStack) {
 pub(crate) fn may_run<A: Arch>(thread: Ref<Thread<Real<A>>>) {
     let thread = thread.into_raw();
     // SAFETY: the count that we have just taken over.
-    let seat = unsafe { thread.as_ref() }.seat();
+    let this = unsafe { thread.as_ref() };
+    let seat = this.seat();
     check(
         seat.state.replace(SeatState::Saved) == SeatState::Away && seat.thread.get().is_null(),
         "a thread was started twice",
     );
+    if let Some(program) = &this.program {
+        // SAFETY: the thread keeps both, and its seat has a count on it until it has left its last CPU.
+        unsafe { seat.worked.is_for(&program.process.account, &this.share) }
+    }
     seat.thread.set(thread.as_ptr().cast())
 }
 
@@ -1703,6 +2310,19 @@ extern "C" fn begin<A: Arch>(_: usize) -> ! {
     stop("a thread came back that had left for good")
 }
 
+/// How long a turn is, and how long a CPU may owe a wake, on this machine's clock. Two fields, because `ASliceIsNothing` only takes the
+/// slices away: a debt that is over as it begins says nothing about a slice.
+#[derive(Clone, Copy)]
+pub(crate) struct Lengths {
+    pub(crate) slice: Ticks,
+    brake: Ticks,
+}
+impl Lengths {
+    pub(crate) fn of(slice: Ticks) -> Lengths {
+        let brake = Ticks(slice.0 / BRAKES_IN_A_SLICE);
+        Lengths { slice, brake }
+    }
+}
 /// What the scheduler keeps for one CPU.
 #[repr(C)]
 pub(crate) struct Desk<A: Arch> {
@@ -1739,10 +2359,10 @@ impl<A: Arch> Desk<A> {
         queue: &'static Locked<RunQueue, CpuL, Real<A>>,
         checker: &'static Checker,
         crash: &'static CrashRecord,
-        slice_ticks: Ticks,
+        lengths: Lengths,
     ) -> &'static Desk<A> {
         let desk = Desk {
-            cpu: ThisCpu::new(A::now(), ground),
+            cpu: ThisCpu::new(A::now(), ground, lengths.brake),
             queue,
             checker,
             asks: Cell::new(false),
@@ -1752,7 +2372,7 @@ impl<A: Arch> Desk<A> {
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
             steps: Cell::new(0),
-            slice_ticks,
+            slice_ticks: lengths.slice,
         };
         // SAFETY: the caller's.
         unsafe {
@@ -1766,11 +2386,64 @@ impl<A: Arch> Desk<A> {
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(desk, "this CPU has no record yet").as_ref() }
     }
+    /// Is the wake that this CPU is about to make one of its program's own? These aren't:
+    ///
+    /// - a wake by a thread on its way out, which may still have much to do (it's in no call any more),
+    /// - a wake by a call that has slept,
+    /// - what the host, the clock or another CPU wants of this one, though a program's call may be in the middle of something here. Then
+    ///   something has [come](ThisCpu::came), and the CPU looks for another thread anyway.
+    ///
+    /// Its CPU may put it off only if the thread has [shown](Shown) that it sleeps then.
+    fn own_wake(&self) -> Option<OwnWake> {
+        let leaves = !self.cpu.calls.get();
+        let owes_all_the_same = leaves && wrong!(TheEndOfALoanIsPutOff);
+        if leaves && !owes_all_the_same || self.cpu.came.get() {
+            return None;
+        }
+        // SAFETY: the thread runs here, so it is there.
+        let this = unsafe { self.seat.get()?.as_ref() };
+        let at = A::now();
+        self.cpu.has_woken.set(true);
+        match self.cpu.woke.get() {
+            // It counts from the first one.
+            Woke::InThisCall(_) | Woke::BeforeThisCall(_) => {}
+            Woke::Nobody => self.cpu.woke.set(Woke::InThisCall(at)),
+            Woke::AndGoesOn => {
+                this.shown.set(Shown::Nothing);
+                self.cpu.woke.set(Woke::InThisCall(at))
+            }
+        }
+        let has_shown =
+            this.shown.get() == Shown::Twice || wrong!(EverybodyMayOwe) || owes_all_the_same;
+        Some(OwnWake {
+            on: self.cpu.id(),
+            at,
+            may_be_owed: has_shown && !wrong!(EachWakeCrosses),
+            brake: self.cpu.brakes_after,
+        })
+    }
+    /// The thread sleeps now, or has tried to. What does that say of the last one that it has woken?
+    fn sleeps(&self, this: &Seat, queue: &RunQueue) {
+        let shown = match self.cpu.woke.replace(Woke::Nobody) {
+            Woke::Nobody => return,
+            Woke::InThisCall(then) | Woke::BeforeThisCall(then) => {
+                let took = Ticks(A::now().0.saturating_sub(then.0));
+                match this.shown.get() {
+                    _ if !queue.is_soon(took) => Shown::Nothing,
+                    Shown::Nothing if !wrong!(OnceIsEnough) => Shown::Once,
+                    Shown::Nothing | Shown::Once | Shown::Twice => Shown::Twice,
+                }
+            }
+            Woke::AndGoesOn if wrong!(AWrongGuessIsForgiven) => return,
+            Woke::AndGoesOn => Shown::Nothing,
+        };
+        this.shown.set(shown)
+    }
     fn do_put_action(&self, action: PutAction) {
         match action {
             PutAction::Wake(cpu) if !wrong!(QueueDoesntWake) => {
                 count::<Real<A>>(Count::Wake);
-                trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Queued as u64);
+                trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), WakeKind::Queued as u64);
                 A::wake(cpu);
                 if wrong!(EachWakeTwice) {
                     count::<Real<A>>(Count::Wake);
@@ -1785,9 +2458,10 @@ impl<A: Arch> Desk<A> {
                     unsafe { seat.as_ref().thread::<A>().as_ref().program.is_some() }
                 });
                 if on_program && !self.cpu.came.get() {
-                    self.cpu.arm_slice_if_unset(self.slice_ticks);
+                    self.cpu.arm_slice_if_unset(A::now(), self.slice_ticks);
                 }
             }
+            PutAction::Owes { until } => self.cpu.has_a_debt(until),
             PutAction::Wake(_) | PutAction::Nothing => {}
         }
     }
@@ -1826,10 +2500,12 @@ impl<A: Arch> Desk<A> {
                 Left::Sleeps { park, what } => {
                     // SAFETY: we're off its stack now, so whoever claims it may run it.
                     unsafe { seat.as_ref() }.state.set(SeatState::Saved);
-                    // Clear `taken_by` before parking so `restrict` treats a sleeping thread as off-CPU.
+                    // It has no CPU any more before it parks, so `restrict` treats a sleeping thread as off-CPU.
                     self.queue.with(&mut at, |queue, _| {
                         // SAFETY: `seat` is still ours until `park` returns true.
-                        queue.clear_taken(unsafe { seat.as_ref() })
+                        let this = unsafe { seat.as_ref() };
+                        self.sleeps(this, queue);
+                        queue.lets_go(this, A::now)
                     });
                     // If that says yes, the thread may be gone.
                     // SAFETY: `switch_away` left it there, and nobody has called it.
@@ -1843,7 +2519,7 @@ impl<A: Arch> Desk<A> {
                         let allowed = self.queue.with(&mut at, |queue, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
                             let this = unsafe { seat.as_ref() };
-                            this.taken_by.set(Some(me));
+                            queue.has_a_cpu(this, me, A::now());
                             queue.may_run_on(this, me)
                         });
                         if !allowed {
@@ -1858,6 +2534,10 @@ impl<A: Arch> Desk<A> {
                     }
                     // SAFETY: we're off its stack now, and nobody else runs it: it isn't in the queue.
                     unsafe {
+                        // That it lost its CPU says nothing about it.
+                        if self.cpu.woke.replace(Woke::Nobody) == Woke::AndGoesOn {
+                            seat.as_ref().shown.set(Shown::Nothing)
+                        }
                         seat.as_ref().state.set(SeatState::Saved);
                         ready_at_end::<A>(seat, &mut at.lend())
                     }
@@ -1870,7 +2550,7 @@ impl<A: Arch> Desk<A> {
                         seat.as_ref().state.set(SeatState::Saved);
                         let me = self.cpu.id();
                         self.queue.with(&mut at, |queue, _| {
-                            queue.put_from(seat, Joins::AtTheEnd, Some(me))
+                            queue.put_from(seat, Joins::AtTheEnd, Some(me), None, A::now)
                         })
                     };
                     self.do_put_action(action);
@@ -1882,7 +2562,7 @@ impl<A: Arch> Desk<A> {
                     }
                     self.queue.with(&mut at, |queue, _| {
                         // SAFETY: `seat` is still ours until `bury`.
-                        queue.clear_taken(unsafe { seat.as_ref() })
+                        queue.lets_go(unsafe { seat.as_ref() }, A::now)
                     });
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
@@ -1914,9 +2594,12 @@ impl<A: Arch> Desk<A> {
         kernel: &'static Kernel<Real<A>>,
     ) -> Result<NonNull<Seat>, isize> {
         let id = self.cpu.id();
+        if again.is_none() {
+            self.cpu.has_nobody()
+        }
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
-            let first = self.cpu.catch_up(at);
+            let Looked { now, first } = self.cpu.catch_up(at);
             self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
@@ -1927,18 +2610,26 @@ impl<A: Arch> Desk<A> {
             }
             self.cpu.came.set(false);
             self.cpu.slice_ended.set(false);
-            let (taken, needs_alarm) = self.queue.with(at, |queue, _| {
-                let seat = queue.take(id);
-                (seat, queue.needs_alarm(id))
+            let (Taken { seat, pays, .. }, needs_alarm) = self.queue.with(at, |queue, _| {
+                let taken = queue.take_and_pay(id, now);
+                if let (Some(seat), Some(how)) = (taken.seat, taken.arrives) {
+                    // SAFETY: this CPU has just taken it.
+                    let seat = unsafe { seat.as_ref() };
+                    queue.has_come(seat, how, A::now())
+                }
+                (taken, queue.needs_alarm(id))
             });
-            if let Some(seat) = taken {
+            if let PutAction::Wake(_) = pays {
+                self.do_put_action(pays) // whatever else it may say is in `needs_alarm`
+            }
+            if let Some(seat) = seat {
                 count::<Real<A>>(Count::Switch);
                 if needs_alarm {
                     // A whole slice for each turn. The alarm stays if it rings before that.
                     if !wrong!(TurnKeepsOldSlice) {
                         self.cpu.slice_end.set(None);
                     }
-                    self.cpu.arm_slice_if_unset(self.slice_ticks);
+                    self.cpu.arm_slice_if_unset(now, self.slice_ticks);
                 } else {
                     // Nobody else waits for this CPU; drop the slice deadline without a hardware alarm exit.
                     self.cpu.slice_end.set(None);
@@ -2001,7 +2692,7 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
-            trace::<Real<A>>(Event::Idle, 0, 0);
+            trace::<Real<A>>(A::now(), Event::Idle, 0, 0);
             A::idle();
             self.wake_up(at);
         }
@@ -2094,7 +2785,7 @@ impl<A: Arch> Desk<A> {
             // wait for it.
             self.cpu.leave_space();
         }
-        trace::<Real<A>>(Event::Switch, thread.id().0, 0);
+        trace::<Real<A>>(this.worked.since(), Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
         unsafe { A::switch(self.own.as_ptr(), this.saved.get()) }
         self.seat.set(None);
@@ -2137,6 +2828,7 @@ mod tests {
     fn seat(cpu: CpuId) -> Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
+        seat.shows_all();
         seat.cpu.moved_to(cpu);
         seat
     }
@@ -2146,7 +2838,11 @@ mod tests {
     }
     fn put_from(queue: &mut RunQueue, seat: &Seat, me: CpuId) -> PutAction {
         // SAFETY: there are no threads and no CPUs here, and the test keeps the seat.
-        unsafe { queue.put_from(NonNull::from(seat), Joins::AtTheEnd, Some(me)) }
+        unsafe {
+            queue.put_from(NonNull::from(seat), Joins::AtTheEnd, Some(me), None, || {
+                Ticks(0)
+            })
+        }
     }
 
     #[test]
@@ -2158,7 +2854,7 @@ mod tests {
             PutAction::ArmOwnSlice,
             "nobody sleeps, so calling CPU arms its own slice"
         );
-        assert_eq!(queue.take(CpuId(0)), Some(NonNull::from(&all[0])));
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&all[0])));
         for cpu in [2, 0, 1] {
             // The third sleeps too, and isn't the last word: it wakes by itself.
             let (wakes, rest) = if cpu == 1 {
@@ -2171,15 +2867,16 @@ mod tests {
         // Each is woken once, and the first to come is the first to run.
         let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
         assert_eq!(woken, [Some(1), Some(0), Some(2), None]);
-        let order = [0, 1, 2, 3].map(|n| queue.take(CpuId(0)) == Some(NonNull::from(&all[n])));
+        let order =
+            [0, 1, 2, 3].map(|n| queue.take(CpuId(0), Ticks(0)) == Some(NonNull::from(&all[n])));
         assert_eq!(order, [true; 4]);
-        assert_eq!(queue.take(CpuId(0)), None);
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), None);
     }
     #[test]
     fn no_cpu_sleeps_beside_a_thread() {
         let mut queue = RunQueue::new(2);
         let thread = seat(LAST_ON_1);
-        assert_eq!(queue.take(CpuId(0)), None);
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), None);
         // It comes just before the CPU goes to sleep, and there's nobody to wake.
         assert_eq!(
             put_from(&mut queue, &thread, CpuId(0)),
@@ -2202,7 +2899,7 @@ mod tests {
         assert!(queue.has_only(ME));
         assert_eq!(put(&mut queue, &thread), Some(LAST_ON_1));
         assert!(!queue.has_only(ME), "a CPU comes for a thread");
-        assert!(queue.take(ME).is_some());
+        assert!(queue.take(ME, Ticks(0)).is_some());
         assert!(!queue.has_only(ME), "it comes, and there's nothing for it");
         queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
         assert!(queue.has_only(ME));
@@ -2251,7 +2948,7 @@ mod tests {
     /// Takes all that are there.
     fn order(queue: &mut RunQueue, all: &[Seat]) -> [Option<usize>; 4] {
         [(); 4].map(|()| {
-            let next = queue.take(CpuId(0))?;
+            let next = queue.take(CpuId(0), Ticks(0))?;
             all.iter().position(|one| next == NonNull::from(one))
         })
     }
@@ -2268,7 +2965,7 @@ mod tests {
             let mut wanted = [0, 1, 2, 3];
             for killed in [one, other] {
                 // SAFETY: as in `put`.
-                let looks = unsafe { queue.hurry(NonNull::from(&all[killed])) };
+                let (looks, _) = unsafe { queue.hurry(NonNull::from(&all[killed])) };
                 assert_eq!(looks, killed < 3, "{killed} is in the queue");
                 if killed < 3 {
                     let place = wanted.iter().position(|n| *n == killed).unwrap();
@@ -2296,12 +2993,115 @@ mod tests {
             put(&mut queue, one);
         }
         // SAFETY: as in `put`.
-        let looks = |queue: &mut RunQueue, n: usize| unsafe { queue.hurry(NonNull::from(&all[n])) };
+        let looks =
+            |queue: &mut RunQueue, n: usize| unsafe { queue.hurry(NonNull::from(&all[n])).0 };
         assert!(!looks(&mut queue, 2), "two CPUs come");
-        queue.take(CpuId(0));
+        queue.take(CpuId(0), Ticks(0));
         assert!(!looks(&mut queue, 1), "one CPU still comes");
-        queue.take(CpuId(1));
+        queue.take(CpuId(1), Ticks(0));
         assert!(looks(&mut queue, 0), "no CPU comes any more");
+    }
+    /// One of two that a call has woken is owed, and a CPU comes for the other one. The owed one is killed and goes before that one. So the
+    /// third CPU has to come too.
+    #[test]
+    fn a_kill_pays_for_the_owed_one() {
+        const ME: CpuId = CpuId(0);
+        let mut queue = RunQueue::new(3);
+        for cpu in [1, 2] {
+            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+            assert_eq!(rest, Rest::Sleep);
+        }
+        let [owed, other] = [LAST_ON_1; 2].map(seat);
+        // SAFETY: as in `put`.
+        let mut wakes = |one: &Seat| unsafe { queue.put_by_call(NonNull::from(one), ME) };
+        assert_eq!(wakes(&owed), PutAction::Owes { until: Ticks(0) });
+        assert_eq!(wakes(&other), PutAction::Wake(LAST_ON_1));
+        // SAFETY: as in `put`.
+        let (_, wakes) = unsafe { queue.hurry(NonNull::from(&owed)) };
+        assert_eq!(
+            wakes,
+            Some(CpuId(2)),
+            "a CPU comes for the other one, and this one needs its own"
+        );
+        assert_eq!(queue.take(LAST_ON_1, Ticks(0)), Some(NonNull::from(&owed)));
+        assert_eq!(queue.take(CpuId(2), Ticks(0)), Some(NonNull::from(&other)));
+    }
+    /// CPU 1 has looked and found nobody. Before it sleeps, CPU 0 keeps a thread, because CPU 2 sleeps. That one wakes for something else,
+    /// so CPU 0 has nobody left to wake: it owes nothing any more, and the thread waits in its line.
+    #[test]
+    fn a_cpu_stays_awake_for_one_that_another_has_kept() {
+        const ME: CpuId = CpuId(0);
+        const LOOKS: CpuId = CpuId(1);
+        const ASLEEP: CpuId = CpuId(2);
+        let mut queue = RunQueue::new(3);
+        let [mine, kept] = [LOOKS; 2].map(seat);
+        put(&mut queue, &mine);
+        assert_eq!(queue.takes(ME).0, Some(NonNull::from(&mine)));
+        let rest = queue.sleep(ASLEEP, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+        assert_eq!(rest, Rest::Sleep);
+        assert_eq!(queue.takes(LOOKS), (None, None), "nobody waits yet");
+        // SAFETY: as in `put`.
+        let wakes = unsafe { queue.put_by_call(NonNull::from(&kept), ME) };
+        assert_eq!(wakes, PutAction::Owes { until: Ticks(0) });
+        queue.awake(ASLEEP);
+        assert_eq!(queue.leaves(ME, &mine), Some(PutAction::ArmOwnSlice));
+        let rest = queue.sleep(LOOKS, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+        assert_eq!(
+            rest,
+            Rest::No,
+            "a CPU sleeps, and another one has kept a thread for which it has no time"
+        );
+        assert_eq!(queue.takes(LOOKS).0, Some(NonNull::from(&kept)));
+    }
+    /// A CPU keeps a thread. Whatever happens to it then, the CPU that takes it hears once that it was kept.
+    #[test]
+    fn a_wait_is_known_until_a_cpu_takes_the_thread() {
+        const ME: CpuId = CpuId(0);
+        const THIRD: CpuId = CpuId(2);
+        type Then = fn(&mut RunQueue, NonNull<Seat>);
+        let cases: [(&str, Then); 4] = [
+            ("taken by its waker's CPU", |_, _| ()),
+            // Another one runs out of work.
+            ("taken by a third one", |_, _| ()),
+            ("killed", |queue, seat| {
+                // SAFETY: as in `put`.
+                let _wakes = unsafe { queue.hurry(seat) };
+            }),
+            ("moved", |queue, seat| {
+                // SAFETY: as in `put`.
+                let _wakes = unsafe { queue.restrict(seat, bit(THIRD)) };
+            }),
+        ];
+        for (n, (what, then)) in cases.into_iter().enumerate() {
+            let mut queue = RunQueue::new(3);
+            let rest = queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+            assert_eq!(rest, Rest::Sleep);
+            let one = seat(LAST_ON_1);
+            let there = NonNull::from(&one);
+            // SAFETY: as in `put`.
+            let wake = unsafe { queue.put_by_call(there, ME) };
+            assert_eq!(wake, PutAction::Owes { until: Ticks(0) });
+            then(&mut queue, there);
+            let taken = queue.take_and_pay(if n == 0 { ME } else { THIRD }, Ticks(0));
+            assert_eq!(taken.seat, Some(there), "{what}");
+            let was_kept = matches!(taken.arrives, Some(Arrives::ByWaiting(_)));
+            assert!(was_kept, "it was kept, and then {what}");
+            assert!(one.arrives.get().is_none(), "and nobody hears it twice");
+        }
+    }
+    /// How long a CPU has kept a thread says nothing about how long another one needs to come.
+    #[test]
+    fn a_wait_is_no_crossing() {
+        let mut queue = RunQueue::new(2);
+        let one = seat(LAST_ON_1);
+        queue.has_come(&one, Arrives::ByCrossing(Ticks(0)), Ticks(100));
+        assert_eq!(queue.crossing, Some(Ticks(100)));
+        queue.has_come(&one, Arrives::ByWaiting(Ticks(100)), Ticks(9_000));
+        assert_eq!(
+            queue.crossing,
+            Some(Ticks(100)),
+            "a crossing after a long wait"
+        )
     }
     #[test]
     fn a_prompt_thread_goes_first() {
@@ -2333,7 +3133,7 @@ mod tests {
         let mut queue = RunQueue::new(2);
         let thread = seat(CpuId(0));
         put_from(&mut queue, &thread, CpuId(0));
-        assert_eq!(queue.take(CpuId(0)), Some(NonNull::from(&thread)));
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&thread)));
         assert!(
             !queue.needs_alarm(CpuId(0)),
             "alone on CPU must set no alarm"
@@ -2420,8 +3220,8 @@ mod tests {
         });
         put_from(&mut queue, &thread, CpuId(0));
         // SAFETY: `thread` lives for the test.
-        let wakes = unsafe { queue.hurry(NonNull::from(&thread)) };
-        assert!(wakes, "hurry must move first of pinned line");
+        let (looks, _) = unsafe { queue.hurry(NonNull::from(&thread)) };
+        assert!(looks, "hurry must move first of pinned line");
         assert_eq!(
             queue.common.first,
             Some(NonNull::from(&thread)),
@@ -2448,7 +3248,7 @@ mod tests {
             );
         }
         put_from(&mut queue, &a, CpuId(0));
-        assert_eq!(queue.take(CpuId(0)), Some(NonNull::from(&a)));
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&a)));
         put_from(&mut queue, &b, CpuId(0));
         assert!(queue.needs_alarm(CpuId(0)));
         // Move `b` to CPU 1 so CPU 0 is now alone while `sliced(0)` is still set.
@@ -2460,7 +3260,7 @@ mod tests {
                     .is_some()
             );
         }
-        assert!(!queue.goes(CpuId(0), &a));
+        assert_eq!(queue.goes(CpuId(0), &a), Goes::Stays(PutAction::Nothing));
         assert!(
             !queue.needs_alarm(CpuId(0)),
             "goes must clear sliced when alone"
@@ -2480,7 +3280,7 @@ mod tests {
         });
         put_from(&mut queue, &thread, CpuId(0));
         assert_eq!(
-            queue.take(CpuId(1)),
+            queue.take(CpuId(1), Ticks(0)),
             Some(NonNull::from(&thread)),
             "idle cpu must steal front of other pinned line"
         );

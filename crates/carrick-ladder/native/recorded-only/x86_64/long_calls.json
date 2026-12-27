@@ -1,8 +1,8 @@
 {
   "program": "long_calls",
   "arch": "x86_64",
-  "program_sha256": "7ae8c5e9b3abe1394d7ca21f3e4a2f752a7b712969aca17c6fe064ca8cacdd71",
-  "kernel": "7.0.0-1018-aws",
+  "program_sha256": "1e83823656416e52acc6de9f9b2c2ea11a049e48880e592fd665869218dc0b71",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c4ec381675a913d2216609adf0ebd6cb4d31e6dea461f5eadbe78b41bd51ad5a",
+    "by_sha256": "fe934e21b2080c8be25b385ef7dacd61c622f31cee9227fbd12867f74af5c0c2",
     "noticed": [
       0,
       1,

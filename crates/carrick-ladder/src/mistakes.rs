@@ -5,6 +5,10 @@ carrick_wire::mistakes! {
     /// A time slice has ended in the middle of a run, and then any number is right.
     ACutExcusesEverything => ["carrick-ladder rounds::tests::a_cut_explains_so_much_and_no_more" says "cuts can't do",
         "carrick-ladder rounds::tests::a_cut_that_changes_nothing_explains_nothing" says "14 cuts can't do"];
+    /// In a shell's fork each round has one fault too many. Ten cuts allow as many, and nobody asks where the entries are that go with them.
+    AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
+    /// A program was cut, and one fault more is counted than there was. The bounds allow it, and only the entries tell.
+    ACutCostsAFaultAlone => ["carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "faults and entries, more by this"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
     ACutIsARight => ["carrick-ladder rounds::tests::only_a_right_stands_for_a_flush" says "a flush is lost"];
     /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.
@@ -14,6 +18,7 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_beside_sleepers" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_after_a_first_child" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_fork" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
     /// A layer that takes a name away has none of the marks for it.
@@ -202,6 +207,9 @@ carrick_wire::mistakes! {
     /// That is a few nanoseconds, so the mistake waits there until one has come.
     AWakeFallsInTheGap => ["carrick-ladder no_wake_falls_between_the_last_look_and_the_sleep"
         says "a wake got lost"];
+    /// The test stops the clock in two steps: it looks at the time, and then it says that the clock stands there. A CPU looks in between,
+    /// and hears of an earlier time after that. It waits there until one has.
+    TheClockGoesBack => ["carrick-ladder a_clock_that_stops_never_goes_back" says "time went back"];
     /// Every CPU sets CPU 0's alarm.
     OneAlarmForAll => ["carrick-ladder each_cpu_has_an_alarm_of_its_own"
         says "it has another's alarm"];

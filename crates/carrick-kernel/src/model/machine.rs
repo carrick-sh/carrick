@@ -216,6 +216,8 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             cpus: |_| CpuSet::only(CpuId(0)),
             allowed: |_, _| CpuSet::only(CpuId(0)),
             restrict: |_, set, _| !set.is_empty(),
+            used: |_, _| unreachable!("nobody here asks for the time"),
+            used_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
