@@ -663,6 +663,14 @@ enum Arrives {
 /// `Moment::LAST`). Operations saturate rather than wrap so a normal thread can never wrap into prompt space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Order(i64);
+/// A model makes a queue for each of its orders, and that can be millions.
+#[cfg(test)]
+impl Drop for RunQueue {
+    fn drop(&mut self) {
+        // SAFETY: in a test all queues come from `new`, which made this box, and nobody else has it.
+        drop(unsafe { std::boxed::Box::from_raw(self.pinned) })
+    }
+}
 /// Which line holds a queued [`Seat`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueOf {

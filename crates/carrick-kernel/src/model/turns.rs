@@ -12,9 +12,13 @@ use loom::{
         Mutex,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    thread::{Thread, park, spawn, yield_now},
+    thread::{Thread, current, park, spawn, yield_now},
 };
-use std::{mem, ptr::NonNull, sync::Arc};
+use std::{
+    mem,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 
 carrick_model::scenarios! {
     a_thread_is_moved_wherever_it_is = moved_wherever_it_is, Some(2);
@@ -26,13 +30,13 @@ carrick_model::scenarios! {
     an_idle_cpu_beside_two_of_three = idle_beside_two_of_three, Some(1);
     a_late_interrupt = late_interrupt, Some(1);
     a_new_thread_beside_a_move = new_thread_beside_move, Some(1);
-    the_waker_sleeps = waker_sleeps, Some(2);
-    the_waker_goes_on = waker_goes_on, Some(2);
+    the_waker_sleeps = waker_sleeps, Some(3);
+    the_waker_goes_on = waker_goes_on, Some(3);
     one_wakes_two_beside_two_sleepers = one_wakes_two, Some(1);
     two_wakers_owe = two_owe, Some(1);
     the_owed_one_is_killed_as_a_cpu_comes = owed_is_killed, Some(1);
     a_bound_one_goes_before_the_owed_one = bound_before_owed, Some(1);
-    a_waker_sleeps_and_the_other_may_not_run_there = woken_is_bound, Some(2);
+    a_waker_sleeps_and_the_other_may_not_run_there = woken_is_bound, Some(3);
     an_interrupt_beside_a_debt = interrupt_beside_debt, Some(1);
     the_waker_is_moved_off_its_cpu = waker_is_moved, Some(1);
     a_cpu_runs_out_of_work_beside_a_debt = idle_beside_debt, Some(1);
@@ -73,11 +77,14 @@ struct Program {
 struct Machine<const CPUS: usize> {
     queue: Mutex<RunQueue>,
     /// [`CpuHead::pending`](carrick_arch::CpuHead::pending).
-    pending: [Mutex<bool>; CPUS],
-    cpus: Mutex<Vec<Thread>>,
+    pending: [AtomicBool; CPUS],
+    /// Written before any CPU begins, so no order depends on it.
+    names: OnceLock<Vec<Thread>>,
+    /// Whoever holds it keeps the CPUs from their first step.
+    gate: Mutex<()>,
     programs: Vec<Program>,
     /// What the programs see in their memory. Behind a lock, because loom lets a load find an old value for ever.
-    memory: Mutex<Seen>,
+    memory: Mutex<Seen<CPUS>>,
 }
 /// What a CPU has to do before its program goes on, after a call.
 #[derive(Default)]
@@ -90,11 +97,20 @@ enum Look {
     Leaves,
     Stays { alarm: bool },
 }
-struct Seen {
+struct Seen<const CPUS: usize> {
     moved: bool,
     had_a_turn: usize,
     left: usize,
+    /// If this is there, the machine is over once so many programs have had a turn: no debt is left then.
+    enough: Option<usize>,
     spurious_yields: usize,
+    /// These CPUs sleep, and only an interrupt or the end concerns them.
+    asleep: [bool; CPUS],
+}
+impl<const CPUS: usize> Seen<CPUS> {
+    fn is_over(&self) -> bool {
+        self.left == 0 || self.enough.is_some_and(|enough| self.had_a_turn >= enough)
+    }
 }
 impl<const CPUS: usize> Machine<CPUS> {
     fn new(programs: &[(u64, Until)]) -> Arc<Machine<CPUS>> {
@@ -110,46 +126,125 @@ impl<const CPUS: usize> Machine<CPUS> {
             .collect();
         Arc::new(Machine {
             queue: Mutex::new(RunQueue::new(CPUS as u32)),
-            pending: [(); CPUS].map(|()| Mutex::new(false)),
-            cpus: Mutex::new(Vec::new()),
+            pending: [(); CPUS].map(|()| AtomicBool::new(false)),
+            names: OnceLock::new(),
+            gate: Mutex::new(()),
             memory: Mutex::new(Seen {
                 moved: false,
                 had_a_turn: 0,
                 left: programs.len(),
+                enough: None,
                 spurious_yields: 0,
+                asleep: [false; CPUS],
             }),
             programs,
         })
     }
     /// All CPUs do their work, and this one makes the calls.
     fn whole(self: &Arc<Self>, calls: impl FnOnce()) {
+        let gate = self.gate.lock().unwrap();
         let cpus: Vec<_> = (0..CPUS)
             .map(|id| {
                 let machine = self.clone();
-                spawn(move || machine.cpu(id))
+                spawn(move || {
+                    drop(machine.gate.lock().unwrap());
+                    machine.cpu(id)
+                })
             })
             .collect();
-        *self.cpus.lock().unwrap() = cpus.iter().map(|cpu| cpu.thread().clone()).collect();
+        self.are(cpus.iter().map(|cpu| cpu.thread().clone()).collect());
+        drop(gate);
         calls();
-        // A CPU that began to wait before we knew its name looks once more.
-        self.memory_changed();
         cpus.into_iter().for_each(|cpu| cpu.join().unwrap());
         assert_eq!(self.memory.lock().unwrap().left, 0, "a program never ended");
     }
+    fn are(&self, names: Vec<Thread>) {
+        assert!(self.names.set(names).is_ok(), "they have names already")
+    }
+    /// As [`whole`](Self::whole), but it begins in the middle: these programs have a CPU each, from the first CPU on, and the others
+    /// sleep. So nearly all orders are about what comes after that. If there are calls, the next CPU makes them, and then looks for work
+    /// like the others. This thread is CPU 0. It's over once each program has had a turn and the calls are done: no debt is left then.
+    fn from_the_middle(self: &Arc<Self>, running: &[usize], calls: Option<fn(&Self)>) {
+        for (id, n) in running.iter().enumerate() {
+            let cpu = CpuId(id as u32);
+            let seat = NonNull::from(&self.programs[*n].seat);
+            // SAFETY: it is saved, and only this puts it there. No CPU sleeps yet, and this one takes it now.
+            let _nobody = self.hold(|queue| unsafe { queue.put(seat, Joins::AtTheEnd) });
+            let taken = self.hold(|queue| queue.takes(cpu).0);
+            assert_eq!(taken, Some(seat), "each CPU has its program");
+        }
+        let first_asleep = running.len() + usize::from(calls.is_some());
+        for id in first_asleep..CPUS {
+            let rest = self
+                .hold(|queue| queue.sleep(CpuId(id as u32), Wakes::IfAnotherWants, 0, |_| false));
+            assert!(rest != Rest::No, "nobody waits yet")
+        }
+        // The arrivals above have interrupted a CPU, and it has looked since.
+        for (id, n) in running.iter().enumerate() {
+            assert!(self.looks(*n, id) == Look::Stays { alarm: false })
+        }
+        let enough = Some(self.programs.len());
+        self.memory.lock().unwrap().enough = enough.filter(|_| calls.is_none());
+        let goes_on = move |machine: &Self, id: usize, first: Option<usize>| {
+            match (first, calls) {
+                (Some(n), _) => machine.has(n, id, false),
+                (None, Some(calls)) if id + 1 == first_asleep => {
+                    calls(machine);
+                    machine.memory.lock().unwrap().enough = enough;
+                    machine.memory_changed()
+                }
+                (None, _) => machine.sleeps(id),
+            }
+            machine.cpu(id)
+        };
+        let first = |id: usize| running.get(id).copied();
+        let gate = self.gate.lock().unwrap();
+        let (mut others, mut names) = (Vec::new(), vec![current()]);
+        for id in 1..CPUS {
+            let (machine, first) = (self.clone(), first(id));
+            let cpu = spawn(move || {
+                drop(machine.gate.lock().unwrap());
+                goes_on(&machine, id, first)
+            });
+            names.push(cpu.thread().clone());
+            others.push(cpu)
+        }
+        self.are(names);
+        drop(gate);
+        goes_on(self, 0, first(0));
+        others.into_iter().for_each(|other| other.join().unwrap());
+        assert!(
+            self.memory.lock().unwrap().is_over(),
+            "a program never ended"
+        );
+    }
     /// As `Arch::wake`.
     fn wake(&self, cpu: CpuId) {
-        *self.pending[cpu.0 as usize].lock().unwrap() = true;
-        if let Some(cpu) = self.cpus.lock().unwrap().get(cpu.0 as usize) {
-            cpu.unpark()
-        }
+        self.pending[cpu.0 as usize].store(true, SeqCst);
+        self.names()[cpu.0 as usize].unpark()
+    }
+    fn names(&self) -> &[Thread] {
+        self.names.get().expect("no CPU runs before that")
+    }
+    /// The same as `hears`, and it stays so. Loom lets a mere load find an old value for ever.
+    fn is_interrupted(&self, id: usize) -> bool {
+        self.pending[id].fetch_or(false, SeqCst)
     }
     /// Has anybody interrupted this CPU since it last asked?
     fn hears(&self, id: usize) -> bool {
-        mem::take(&mut *self.pending[id].lock().unwrap())
+        self.pending[id].swap(false, SeqCst)
     }
     /// A program that computes sees what others write, and needs no interrupt for that.
     fn memory_changed(&self) {
-        self.cpus.lock().unwrap().iter().for_each(Thread::unpark)
+        let (is_over, asleep) = {
+            let seen = self.memory.lock().unwrap();
+            (seen.is_over(), seen.asleep)
+        };
+        for (cpu, sleeps) in self.names().iter().zip(asleep) {
+            if is_over || !sleeps {
+                cpu.unpark()
+            }
+        }
     }
     fn queue(&self, n: usize) {
         let joins = if self.programs[n].killed.load(SeqCst) {
@@ -184,14 +279,20 @@ impl<const CPUS: usize> Machine<CPUS> {
                 continue;
             }
             let seat = NonNull::from(&self.programs[other].seat);
-            // SAFETY: it sleeps, and only this wakes it.
-            match self.hold(|queue| unsafe { queue.put_by_call(seat, CpuId(id as u32)) }) {
+            let cpu = CpuId(id as u32);
+            let action = self.hold(|queue| {
+                let owes = queue.owes_a_wake(cpu);
+                // SAFETY: it sleeps, and only this wakes it.
+                let action = unsafe { queue.put_by_call(seat, cpu) };
+                // One that was killed since is owed no more.
+                let owes_too = matches!(action, PutAction::Owes { .. });
+                assert!(!(owes && owes_too), "a CPU owes two wakes");
+                action
+            });
+            match action {
                 PutAction::Wake(cpu) => self.wake(cpu),
                 PutAction::ArmOwnSlice => before.alarm = true,
-                PutAction::Owes { .. } => {
-                    assert!(!before.owes, "a CPU owes two wakes");
-                    before.owes = true
-                }
+                PutAction::Owes { .. } => before.owes = true,
                 PutAction::Nothing => {}
             }
         }
@@ -249,7 +350,7 @@ impl<const CPUS: usize> Machine<CPUS> {
     /// `Desk::turn` and `Desk::next`.
     fn cpu(&self, id: usize) {
         let cpu = CpuId(id as u32);
-        while self.memory.lock().unwrap().left != 0 {
+        while !self.memory.lock().unwrap().is_over() {
             self.hears(id);
             let (seat, alarm, wakes) = self.hold(|queue| {
                 let (seat, wakes) = queue.takes(cpu);
@@ -275,9 +376,7 @@ impl<const CPUS: usize> Machine<CPUS> {
                 let n = (self.programs.iter())
                     .position(|program| seat == NonNull::from(&program.seat))
                     .expect("one of ours");
-                if self.run(n, id, alarm) {
-                    self.queue(n)
-                }
+                self.has(n, id, alarm);
                 continue;
             }
             let nobody_waits = |_| false;
@@ -285,10 +384,25 @@ impl<const CPUS: usize> Machine<CPUS> {
             if rest == Rest::No {
                 continue;
             }
-            while !*self.pending[id].lock().unwrap() && self.memory.lock().unwrap().left != 0 {
-                park()
-            }
-            self.hold(|queue| queue.awake(cpu))
+            self.sleeps(id)
+        }
+    }
+    fn sleeps(&self, id: usize) {
+        let is_over = || {
+            let mut seen = self.memory.lock().unwrap();
+            seen.asleep[id] = true;
+            seen.is_over()
+        };
+        while !self.is_interrupted(id) && !is_over() {
+            park()
+        }
+        self.memory.lock().unwrap().asleep[id] = false;
+        self.hold(|queue| queue.awake(CpuId(id as u32)))
+    }
+    /// It has this CPU now, and then goes behind the others, or has ended.
+    fn has(&self, n: usize, id: usize, alarm: bool) {
+        if self.run(n, id, alarm) {
+            self.queue(n)
         }
     }
     /// Says whether it goes behind the others. If not, it has ended.
@@ -325,7 +439,7 @@ impl<const CPUS: usize> Machine<CPUS> {
         alarm |= set;
         let gives_way = loop {
             // Each turn has at least one step, however short a slice is.
-            let ends = if program.killed.load(SeqCst) {
+            let ends = if program.killed.load(SeqCst) || self.memory.lock().unwrap().is_over() {
                 true
             } else {
                 match program.until {
@@ -378,7 +492,7 @@ impl<const CPUS: usize> Machine<CPUS> {
                     continue;
                 }
             }
-            if !*self.pending[id].lock().unwrap() {
+            if !self.is_interrupted(id) {
                 park()
             }
         };
@@ -505,23 +619,101 @@ fn waker_goes_on() {
     machine.whole(|| machine.queue(0))
 }
 const ALL_THREE: u64 = 0b111;
-/// The first one is owed, and the second crosses. The CPU that comes for the second must not take the first and leave the second to nobody.
-fn one_wakes_two() {
+/// The debts beside three CPUs once more, cut to what happens around them, so that two forced switches are in reach. Each further one
+/// takes 30 to 85 times as long.
+///
+/// **What none of them shows** with two: two wakers that both owe and both go on. Here the second one sleeps.
+mod middle {
+    use super::*;
+    carrick_model::scenarios! {
+        one_wakes_two_beside_two_sleepers = one_wakes_two, Some(2);
+        two_wakers_owe = two_owe, Some(2);
+        the_owed_one_is_killed = owed_is_killed, Some(2);
+        a_bound_one_goes_before_the_owed_one = bound_before_owed, Some(2);
+        an_interrupt_beside_a_debt = interrupt_beside_debt, Some(2);
+        the_waker_is_moved_off_its_cpu = waker_is_moved, Some(2);
+        a_cpu_runs_out_of_work_beside_a_debt = idle_beside_debt, Some(2);
+        the_owed_one_is_moved = owed_is_moved, Some(2);
+        the_owed_one_may_run_on_two_of_three = owed_for_two_of_three, Some(2);
+    }
+    fn one_wakes_two() {
+        two_are_woken().from_the_middle(&[0], None)
+    }
+    fn two_owe() {
+        two_wake(Until::WakesAndSleeps).from_the_middle(&[0, 2], None)
+    }
+    fn owed_is_killed() {
+        two_are_woken().from_the_middle(&[0], Some(|machine| machine.kill(1)))
+    }
+    fn bound_before_owed() {
+        one_is_bound().from_the_middle(&[0], None)
+    }
+    fn interrupt_beside_debt() {
+        one_is_woken(Until::HadATurn(1))
+            .from_the_middle(&[0], Some(|machine| machine.wake(CpuId(0))))
+    }
+    fn waker_is_moved() {
+        one_is_woken(Until::HadATurn(2))
+            .from_the_middle(&[0], Some(|machine| machine.restrict(0, 0b100)))
+    }
+    fn idle_beside_debt() {
+        one_ends(ALL_THREE).from_the_middle(&[0, 2], None)
+    }
+    fn owed_is_moved() {
+        one_is_woken(Until::Moved)
+            .from_the_middle(&[0], Some(|machine| machine.restrict(1, ONLY_1)))
+    }
+    fn owed_for_two_of_three() {
+        one_ends(ZERO_AND_ONE).from_the_middle(&[0, 2], None)
+    }
+}
+/// The first one wakes both others in one call.
+fn two_are_woken() -> Arc<Machine<3>> {
     let woken = Until::HasWoken { who: 2, all: 3 };
     let ends = Until::HadATurn(3);
-    let machine = Machine::<3>::new(&[(ALL_THREE, woken), (ALL_THREE, ends), (ALL_THREE, ends)]);
+    Machine::new(&[(ALL_THREE, woken), (ALL_THREE, ends), (ALL_THREE, ends)])
+}
+/// The first one wakes the other, which ends like this.
+fn one_is_woken(ends: Until) -> Arc<Machine<3>> {
+    let woken = Until::HasWoken { who: 1, all: 2 };
+    Machine::new(&[(ALL_THREE, woken), (ALL_THREE, ends)])
+}
+/// The first and the third wake one each. The first computes until all have had a turn, and the third does this.
+fn two_wake(then: Until) -> Arc<Machine<3>> {
+    let woken = Until::HasWoken { who: 1, all: 4 };
+    let ends = Until::HadATurn(1);
+    Machine::new(&[
+        (ALL_THREE, woken),
+        (ALL_THREE, ends),
+        (ALL_THREE, then),
+        (ALL_THREE, ends),
+    ])
+}
+/// The first one sleeps in the call in which it wakes the second and the third, which may run only here.
+fn one_is_bound() -> Arc<Machine<3>> {
+    Machine::new(&[
+        (ONLY_0, Until::WakesTwoAndSleeps),
+        (ALL_THREE, Until::HadATurn(3)),
+        (ONLY_0, Until::HadATurn(3)),
+    ])
+}
+/// The first one wakes the second, and both may run there. The third one just ends.
+fn one_ends(there: u64) -> Arc<Machine<3>> {
+    let woken = Until::HasWoken { who: 1, all: 3 };
+    Machine::new(&[
+        (there, woken),
+        (there, Until::HadATurn(3)),
+        (ALL_THREE, Until::HadATurn(1)),
+    ])
+}
+/// The first one is owed, and the second crosses. The CPU that comes for the second must not take the first and leave the second to nobody.
+fn one_wakes_two() {
+    let machine = two_are_woken();
     machine.whole(|| machine.queue(0))
 }
 /// Two programs on two CPUs each wake one, beside a third CPU.
 fn two_owe() {
-    let woken = Until::HasWoken { who: 1, all: 4 };
-    let ends = Until::HadATurn(1);
-    let machine = Machine::<3>::new(&[
-        (ALL_THREE, woken),
-        (ALL_THREE, ends),
-        (ALL_THREE, woken),
-        (ALL_THREE, ends),
-    ]);
+    let machine = two_wake(Until::HasWoken { who: 1, all: 4 });
     machine.whole(|| {
         machine.queue(0);
         machine.queue(2)
@@ -529,9 +721,7 @@ fn two_owe() {
 }
 /// One is owed, and a CPU comes for the other one. Just then the owed one is killed, and goes before that one.
 fn owed_is_killed() {
-    let woken = Until::HasWoken { who: 2, all: 3 };
-    let ends = Until::HadATurn(3);
-    let machine = Machine::<3>::new(&[(ALL_THREE, woken), (ALL_THREE, ends), (ALL_THREE, ends)]);
+    let machine = two_are_woken();
     machine.whole(|| {
         machine.queue(0);
         machine.kill(1)
@@ -539,11 +729,7 @@ fn owed_is_killed() {
 }
 /// The waker's call also wakes one that may run only here and goes first. Then the waker sleeps, and its CPU takes that one.
 fn bound_before_owed() {
-    let machine = Machine::<3>::new(&[
-        (ONLY_0, Until::WakesTwoAndSleeps),
-        (ALL_THREE, Until::HadATurn(3)),
-        (ONLY_0, Until::HadATurn(3)),
-    ]);
+    let machine = one_is_bound();
     machine.whole(|| machine.queue(0))
 }
 /// The waker sleeps, and the one that it has woken may run only on the other CPU.
@@ -556,8 +742,7 @@ fn woken_is_bound() {
 }
 /// An interrupt that is no alarm comes for the waker's CPU. It stays there: only the owed one waits, and that one gets another CPU.
 fn interrupt_beside_debt() {
-    let woken = Until::HasWoken { who: 1, all: 2 };
-    let machine = Machine::<3>::new(&[(ALL_THREE, woken), (ALL_THREE, Until::HadATurn(1))]);
+    let machine = one_is_woken(Until::HadATurn(1));
     machine.whole(|| {
         machine.queue(0);
         machine.wake(CpuId(0))
@@ -565,8 +750,7 @@ fn interrupt_beside_debt() {
 }
 /// The waker may no longer be on its CPU. It leaves its debt there.
 fn waker_is_moved() {
-    let woken = Until::HasWoken { who: 1, all: 2 };
-    let machine = Machine::<3>::new(&[(ALL_THREE, woken), (ALL_THREE, Until::HadATurn(2))]);
+    let machine = one_is_woken(Until::HadATurn(2));
     machine.whole(|| {
         machine.queue(0);
         machine.restrict(0, 0b100)
@@ -574,12 +758,7 @@ fn waker_is_moved() {
 }
 /// Another CPU has a program that ends. It looks for the next one at any moment of the debt.
 fn idle_beside_debt() {
-    let woken = Until::HasWoken { who: 1, all: 3 };
-    let machine = Machine::<3>::new(&[
-        (ALL_THREE, woken),
-        (ALL_THREE, Until::HadATurn(3)),
-        (ALL_THREE, Until::HadATurn(1)),
-    ]);
+    let machine = one_ends(ALL_THREE);
     machine.whole(|| {
         machine.queue(2);
         machine.queue(0)
@@ -587,12 +766,7 @@ fn idle_beside_debt() {
 }
 /// The owed one may run on the waker's CPU and on one other, and the third CPU runs out of work meanwhile. It can't help.
 fn owed_for_two_of_three() {
-    let woken = Until::HasWoken { who: 1, all: 3 };
-    let machine = Machine::<3>::new(&[
-        (ZERO_AND_ONE, woken),
-        (ZERO_AND_ONE, Until::HadATurn(3)),
-        (ALL_THREE, Until::HadATurn(1)),
-    ]);
+    let machine = one_ends(ZERO_AND_ONE);
     machine.whole(|| {
         machine.queue(2);
         machine.queue(0)
@@ -600,8 +774,7 @@ fn owed_for_two_of_three() {
 }
 /// The owed one is moved, to a CPU that isn't the waker's or to that one alone.
 fn owed_is_moved() {
-    let woken = Until::HasWoken { who: 1, all: 2 };
-    let machine = Machine::<3>::new(&[(ALL_THREE, woken), (ALL_THREE, Until::Moved)]);
+    let machine = one_is_woken(Until::Moved);
     machine.whole(|| {
         machine.queue(0);
         machine.restrict(1, ONLY_1)
