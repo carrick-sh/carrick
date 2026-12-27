@@ -5,7 +5,8 @@ pub const PROGRAM: Program = Program::manual(
     "taken_away",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            stumbles: Stumbles::AtNight("one run takes up to 3 seconds, on Linux too"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "a writer that is lost hasn't ended by SIGSEGV, and it counts these",
@@ -14,7 +15,8 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("taken_away"))
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
+            stumbles: Stumbles::AtNight("one run takes up to 3 seconds, on Linux too"),
             may_never_end: Some("it waits until the reader has begun"),
             ..Facts::of(Case {
                 name: "taken_away-reads",
