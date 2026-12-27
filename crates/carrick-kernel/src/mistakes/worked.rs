@@ -4,6 +4,9 @@ carrick_wire::mistakes! {
     TimeInTheQueueCounts => [
         "carrick-kernel worked::tests::whoever_waits_for_a_cpu_doesnt_work" says "after two turns, and a while in the queue",
         "carrick-ladder only_a_cpu_makes_time" says "how the parent ended"];
+    /// A CPU looks at the clock, and waits for the lock while another one still runs the thread. Then it takes that one, and the time between
+    /// counts for both turns.
+    TwoCpusCountOneMoment => ["carrick-kernel worked::tests::a_turn_begins_after_the_one_before" says "from its first turn to its last one"];
     /// A thread is woken, and its process hears that it has worked while it slept.
     SleepCounts => [
         "carrick-kernel worked::tests::whoever_sleeps_doesnt_work" says "a thread that has slept once",

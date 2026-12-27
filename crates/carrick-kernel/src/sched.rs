@@ -79,6 +79,12 @@ pub struct ThisCpu<S: Sys> {
     /// it has now stays in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
 }
+/// What a CPU has seen at its last look at the clock.
+pub(crate) struct Looked {
+    pub(crate) now: Ticks,
+    /// The next time that somebody here waits for.
+    first: Option<Ticks>,
+}
 impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
         S::A::cpu().id
@@ -127,11 +133,11 @@ impl<S: Sys> ThisCpu<S> {
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
     }
-    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody here waits
+    /// Does all that others want of this CPU, and looks at its clock. Returns that, and the next time that somebody here waits
     /// for. It has set the alarm to that. So whatever comes from now on is in [`CpuHead::pending`], which ends a
     /// program's turn, and an idle CPU's sleep. That goes for an earlier time too, which a call may set, or an
     /// errand. That something has come is in [`came`](ThisCpu::came).
-    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Looked {
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -180,15 +186,15 @@ impl<S: Sys> ThisCpu<S> {
                     S::A::alarm(first);
                 }
             }
-            return first;
+            return Looked { now, first };
         }
     }
     /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
-    pub(crate) fn arm_slice_if_unset(&self, slice_ticks: Ticks) {
+    pub(crate) fn arm_slice_if_unset(&self, now: Ticks, slice_ticks: Ticks) {
         if self.slice_end.get().is_some() {
             return;
         }
-        let end = Ticks(S::A::now().0.saturating_add(slice_ticks.0));
+        let end = Ticks(now.0.saturating_add(slice_ticks.0));
         self.slice_end.set(Some(end));
         let set = self.alarm.get();
         let earlier = set.is_none_or(|set| end < set);
@@ -1141,17 +1147,17 @@ impl RunQueue {
     /// The thread leaves its CPU: to sleep, to end, or for another one. So [`restrict_from`](Self::restrict_from) knows that no CPU runs
     /// it, and its process hears how long it had one. Whoever is woken had none, and that is fine too.
     ///
-    /// The clock is read in here, and the same goes for whoever begins: `worked.rs`.
+    /// The clock is read in here: `worked.rs`.
     pub(crate) fn lets_go(&mut self, seat: &Seat, clock: impl Fn() -> Ticks) {
         if let Some(on) = seat.worked.on() {
             *self.runs(on) = None
         }
         seat.worked.ends(clock)
     }
-    /// `cpu` has the thread from now on.
-    pub(crate) fn has_a_cpu(&mut self, seat: &Seat, cpu: CpuId, clock: impl Fn() -> Ticks) {
+    /// `cpu` has the thread from now on. It may have looked at the clock before it had this lock.
+    pub(crate) fn has_a_cpu(&mut self, seat: &Seat, cpu: CpuId, now: Ticks) {
         *self.runs(cpu) = Some(seat.into());
-        seat.worked.begins(cpu, clock())
+        seat.worked.begins(cpu, now)
     }
     fn runs(&mut self, cpu: CpuId) -> &mut Option<NonNull<Seat>> {
         must(
@@ -1180,7 +1186,7 @@ impl RunQueue {
     /// Pops the earliest thread that `cpu` may run (comparing `common.first` and `pinned(cpu).first` in O(1)).
     /// If both are empty, peeks once at the front of each other CPU's pinned line (bounded by `MAX_CPUS`).
     /// Says who took it, and updates `sliced`, in this same hold (points 1 & 4).
-    pub(crate) fn take(&mut self, cpu: CpuId, clock: impl Fn() -> Ticks) -> Option<NonNull<Seat>> {
+    pub(crate) fn take(&mut self, cpu: CpuId, now: Ticks) -> Option<NonNull<Seat>> {
         let common_first = self.common.first;
         let pinned_first = self.pinned(cpu).first;
         let from = match (common_first, pinned_first) {
@@ -1228,7 +1234,7 @@ impl RunQueue {
         this.in_queue.set(None);
         this.hurried.set(false);
         this.state.set(SeatState::Saved);
-        self.has_a_cpu(this, cpu, clock);
+        self.has_a_cpu(this, cpu, now);
         // Point 4: decide `sliced` where the thread is taken, in this same hold.
         let more_wait = self.has_work_for(cpu);
         let never_ends = wrong!(ASliceNeverEnds);
@@ -1843,7 +1849,7 @@ impl<A: Arch> Desk<A> {
                     unsafe { seat.as_ref().thread::<A>().as_ref().program.is_some() }
                 });
                 if on_program && !self.cpu.came.get() {
-                    self.cpu.arm_slice_if_unset(self.slice_ticks);
+                    self.cpu.arm_slice_if_unset(A::now(), self.slice_ticks);
                 }
             }
             PutAction::Wake(_) | PutAction::Nothing => {}
@@ -1901,7 +1907,7 @@ impl<A: Arch> Desk<A> {
                         let allowed = self.queue.with(&mut at, |queue, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
                             let this = unsafe { seat.as_ref() };
-                            queue.has_a_cpu(this, me, A::now);
+                            queue.has_a_cpu(this, me, A::now());
                             queue.may_run_on(this, me)
                         });
                         if !allowed {
@@ -1974,7 +1980,7 @@ impl<A: Arch> Desk<A> {
         let id = self.cpu.id();
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
-            let first = self.cpu.catch_up(at);
+            let Looked { now, first } = self.cpu.catch_up(at);
             self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
@@ -1986,7 +1992,7 @@ impl<A: Arch> Desk<A> {
             self.cpu.came.set(false);
             self.cpu.slice_ended.set(false);
             let (taken, needs_alarm) = self.queue.with(at, |queue, _| {
-                let seat = queue.take(id, A::now);
+                let seat = queue.take(id, now);
                 (seat, queue.needs_alarm(id))
             });
             if let Some(seat) = taken {
@@ -1996,7 +2002,7 @@ impl<A: Arch> Desk<A> {
                     if !wrong!(TurnKeepsOldSlice) {
                         self.cpu.slice_end.set(None);
                     }
-                    self.cpu.arm_slice_if_unset(self.slice_ticks);
+                    self.cpu.arm_slice_if_unset(now, self.slice_ticks);
                 } else {
                     // Nobody else waits for this CPU; drop the slice deadline without a hardware alarm exit.
                     self.cpu.slice_end.set(None);
@@ -2219,10 +2225,7 @@ mod tests {
             PutAction::ArmOwnSlice,
             "nobody sleeps, so calling CPU arms its own slice"
         );
-        assert_eq!(
-            queue.take(CpuId(0), || Ticks(0)),
-            Some(NonNull::from(&all[0]))
-        );
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&all[0])));
         for cpu in [2, 0, 1] {
             // The third sleeps too, and isn't the last word: it wakes by itself.
             let (wakes, rest) = if cpu == 1 {
@@ -2236,15 +2239,15 @@ mod tests {
         let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
         assert_eq!(woken, [Some(1), Some(0), Some(2), None]);
         let order =
-            [0, 1, 2, 3].map(|n| queue.take(CpuId(0), || Ticks(0)) == Some(NonNull::from(&all[n])));
+            [0, 1, 2, 3].map(|n| queue.take(CpuId(0), Ticks(0)) == Some(NonNull::from(&all[n])));
         assert_eq!(order, [true; 4]);
-        assert_eq!(queue.take(CpuId(0), || Ticks(0)), None);
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), None);
     }
     #[test]
     fn no_cpu_sleeps_beside_a_thread() {
         let mut queue = RunQueue::new(2);
         let thread = seat(LAST_ON_1);
-        assert_eq!(queue.take(CpuId(0), || Ticks(0)), None);
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), None);
         // It comes just before the CPU goes to sleep, and there's nobody to wake.
         assert_eq!(
             put_from(&mut queue, &thread, CpuId(0)),
@@ -2267,7 +2270,7 @@ mod tests {
         assert!(queue.has_only(ME));
         assert_eq!(put(&mut queue, &thread), Some(LAST_ON_1));
         assert!(!queue.has_only(ME), "a CPU comes for a thread");
-        assert!(queue.take(ME, || Ticks(0)).is_some());
+        assert!(queue.take(ME, Ticks(0)).is_some());
         assert!(!queue.has_only(ME), "it comes, and there's nothing for it");
         queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
         assert!(queue.has_only(ME));
@@ -2316,7 +2319,7 @@ mod tests {
     /// Takes all that are there.
     fn order(queue: &mut RunQueue, all: &[Seat]) -> [Option<usize>; 4] {
         [(); 4].map(|()| {
-            let next = queue.take(CpuId(0), || Ticks(0))?;
+            let next = queue.take(CpuId(0), Ticks(0))?;
             all.iter().position(|one| next == NonNull::from(one))
         })
     }
@@ -2363,9 +2366,9 @@ mod tests {
         // SAFETY: as in `put`.
         let looks = |queue: &mut RunQueue, n: usize| unsafe { queue.hurry(NonNull::from(&all[n])) };
         assert!(!looks(&mut queue, 2), "two CPUs come");
-        queue.take(CpuId(0), || Ticks(0));
+        queue.take(CpuId(0), Ticks(0));
         assert!(!looks(&mut queue, 1), "one CPU still comes");
-        queue.take(CpuId(1), || Ticks(0));
+        queue.take(CpuId(1), Ticks(0));
         assert!(looks(&mut queue, 0), "no CPU comes any more");
     }
     #[test]
@@ -2398,10 +2401,7 @@ mod tests {
         let mut queue = RunQueue::new(2);
         let thread = seat(CpuId(0));
         put_from(&mut queue, &thread, CpuId(0));
-        assert_eq!(
-            queue.take(CpuId(0), || Ticks(0)),
-            Some(NonNull::from(&thread))
-        );
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&thread)));
         assert!(
             !queue.needs_alarm(CpuId(0)),
             "alone on CPU must set no alarm"
@@ -2516,7 +2516,7 @@ mod tests {
             );
         }
         put_from(&mut queue, &a, CpuId(0));
-        assert_eq!(queue.take(CpuId(0), || Ticks(0)), Some(NonNull::from(&a)));
+        assert_eq!(queue.take(CpuId(0), Ticks(0)), Some(NonNull::from(&a)));
         put_from(&mut queue, &b, CpuId(0));
         assert!(queue.needs_alarm(CpuId(0)));
         // Move `b` to CPU 1 so CPU 0 is now alone while `sliced(0)` is still set.
@@ -2548,7 +2548,7 @@ mod tests {
         });
         put_from(&mut queue, &thread, CpuId(0));
         assert_eq!(
-            queue.take(CpuId(1), || Ticks(0)),
+            queue.take(CpuId(1), Ticks(0)),
             Some(NonNull::from(&thread)),
             "idle cpu must steal front of other pinned line"
         );

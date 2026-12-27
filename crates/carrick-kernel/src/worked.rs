@@ -1,7 +1,9 @@
 //! How long threads have worked, and for whom.
 //!
-//! A thread gets a CPU and leaves it in a hold of the run queue's lock, and the clock is read in that hold. If it were read before, a CPU
-//! could wait for the lock with an old reading, somebody else could ask meanwhile, and the sum would go back after that.
+//! A thread gets a CPU and leaves it in a hold of the run queue's lock. When it leaves, the clock is read in that hold. If it were read
+//! before, the CPU could wait for the lock with an old reading, somebody else could ask meanwhile, and the sum would go back after that.
+//! When it gets one, the look that the CPU has just taken for its alarm will do. That is a little early if it had to wait for the lock, and
+//! no sum goes back for that. So a switch looks at the clock no more often than it would without all this.
 //!
 //! A process has one sum. It grows when one of its threads leaves a CPU, and whoever asks adds those that run just now. So a thread
 //! that ends is never missed, and never counted twice.
@@ -189,7 +191,7 @@ pub(crate) struct Worked {
     /// In all the stays that are over, and how much of that the program had. The process has been told of both.
     all: Cell<Ticks>,
     program: Cell<Ticks>,
-    #[cfg(carrick_planted)]
+    /// When it last had no CPU any more.
     left: Cell<Ticks>,
 }
 impl Worked {
@@ -199,7 +201,6 @@ impl Worked {
             stay: Cell::new(None),
             all: Cell::new(Ticks(0)),
             program: Cell::new(Ticks(0)),
-            #[cfg(carrick_planted)]
             left: Cell::new(Ticks(0)),
         }
     }
@@ -240,7 +241,13 @@ impl Worked {
         } else {
             now
         };
-        let before = self.stay.replace(Some(Stay { on, since: now }));
+        // The CPU looked at the clock and then waited for the lock. The thread may still have run elsewhere meanwhile, and that counts once.
+        let since = if wrong!(TwoCpusCountOneMoment) {
+            now
+        } else {
+            now.max(self.left.get())
+        };
+        let before = self.stay.replace(Some(Stay { on, since }));
         check(before.is_none(), "two CPUs have one thread");
         if let Some(account) = self.account() {
             account.on.set(account.on.get().with(on))
@@ -260,7 +267,6 @@ impl Worked {
         };
         let part = self.not_told(clock);
         self.stay.set(None);
-        #[cfg(carrick_planted)]
         self.left.set(more(stay.since, part.all()));
         self.all.set(more(self.all.get(), part.all()));
         self.program.set(more(self.program.get(), part.program));
@@ -344,7 +350,7 @@ mod tests {
         }
         fn is_taken(&mut self, n: usize, now: u64) {
             self.at(now);
-            let taken = self.queue.take(CpuId(n as u32), || self.now.get());
+            let taken = self.queue.take(CpuId(n as u32), self.now.get());
             assert_eq!(taken, Some(self.threads[n].0.into()), "who is ready")
         }
         /// It sleeps or ends.
@@ -395,9 +401,23 @@ mod tests {
         world.leaves(0, 610);
         world.at(613);
         let clock = || Ticks(613);
-        (world.queue).has_a_cpu(world.threads[0].0, CpuId(0), clock);
+        (world.queue).has_a_cpu(world.threads[0].0, CpuId(0), clock());
         world.leaves(0, 620);
         world.has_worked(1000, 37, "a thread that has slept once");
+    }
+    /// A CPU looks at the clock and waits for the lock. Another one still runs the thread then, and lets it go. No moment counts twice.
+    /// Which CPUs these are makes no difference here.
+    #[test]
+    fn a_turn_begins_after_the_one_before() {
+        let mut world = World::new(2);
+        world.is_ready(0, 0);
+        world.is_taken(0, 10);
+        world.is_ready(0, 50);
+        world.at(40);
+        let taken = world.queue.take(CpuId(0), Ticks(40));
+        assert_eq!(taken, Some(world.threads[0].0.into()));
+        world.leaves(0, 60);
+        world.has_worked(100, 50, "from its first turn to its last one");
     }
     #[test]
     fn a_program_that_never_calls_has_worked() {

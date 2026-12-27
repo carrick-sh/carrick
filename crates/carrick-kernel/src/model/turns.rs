@@ -161,7 +161,7 @@ impl<const CPUS: usize> Machine<CPUS> {
             self.pending[id].store(false, SeqCst);
             let (seat, alarm) = {
                 let mut queue = self.queue.lock().unwrap();
-                let seat = queue.take(cpu, || Ticks(0));
+                let seat = queue.take(cpu, Ticks(0));
                 if let Some(seat) = seat {
                     // SAFETY: the machine keeps its programs.
                     let may = queue.may_run_on(unsafe { seat.as_ref() }, cpu);

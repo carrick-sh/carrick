@@ -39,11 +39,13 @@ impl Machine {
             at.set(now.0);
             now
         };
+        // As a CPU does it: before it waits for the lock.
+        let before = look(&from);
         {
             let mut queue = self.queue.lock().unwrap();
             // SAFETY: the machine keeps its threads.
             unsafe { queue.put_at(NonNull::from(seat), Joins::AtTheEnd, || Ticks(0)) };
-            let taken = queue.take(CpuId(n as u32), || look(&from));
+            let taken = queue.take(CpuId(n as u32), before);
             assert_eq!(taken, Some(NonNull::from(seat)))
         }
         share.goes_in(self.now());
