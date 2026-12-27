@@ -258,7 +258,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fork`, only on x86-64:** All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals.
 
-- **`vfork`, only on x86-64:** All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
+- **`vfork`, only on x86-64:** All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. If the child has made threads, its first one counts: once that has left, the parent goes on, though the others are still in its memory. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
 
 - **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted.
 
@@ -580,9 +580,9 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It counts whole pages from where the buffer begins, and the rest stays for the next `read`. If less than one page is good, the answer is EFAULT and no byte is lost. On Linux it's the same for less than a page. After that it depends on how the bytes were written.
   *Why:* No program can know how they were written.
 
-- **`poll` after a `write` that failed.**
-  If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here.
-  *Why:* A pipe that has nothing in it isn't readable.
+- **A pipe after a `write` that failed with EFAULT.**
+  If a `write` into a pipe answered EFAULT, the pipe has no extra slot from that call: on an empty pipe `poll` and `ppoll` say that nothing is readable (and on a 4 KiB pipe the write end is still writable, `POLLOUT`), a later `write` into a 4 KiB pipe writes up to 4,096 bytes (or answers EFAULT if the buffer is bad), and `F_SETPIPE_SZ` to the pipe's current used pages succeeds. Linux 6.12 leaves an empty slot behind, so `poll` says readable (and `read` finds nothing), on a 4 KiB pipe `poll` omits `POLLOUT` and a later `write` answers EAGAIN (or `1` for 4,097 bytes), and `F_SETPIPE_SZ` to the current used pages answers EBUSY. Linux 7.0 answers as carrick does (`pipe_efault`), although `uname` says 6.12 here.
+  *Why:* A failed `write` puts nothing into a pipe.
 
 - **An answer whose end is in a bad address, on arm64.**
   The call answers EFAULT. What `wait4`, `clone`, `time`, `poll`, `get_robust_list`, `arch_prctl`, `FIONREAD`, `PR_GET_PDEATHSIG` and `PR_GET_CHILD_SUBREAPER` write is there whole or not at all, as on Linux, and so is each number of `gettimeofday`, `waitid` and `getgroups`. All else gets there byte by byte, as far as the good address goes, a set of signals too. So does Linux on x86-64. On arm64 some of the bytes that have a place are missing at most lengths.

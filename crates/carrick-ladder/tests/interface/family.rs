@@ -89,14 +89,15 @@ impl<S: Sys> Children<S> {
     }
 }
 impl<S: Sys> State for Children<S> {
+    type Shared = ();
     type Want = Whom;
     type Got = Child;
     const NAME: &'static str = "a child";
-    fn ready(&self, whom: &Whom) -> bool {
+    fn ready(&self, _: &(), whom: &Whom) -> bool {
         let (over, any) = self.look(*whom);
         over.is_some() || !any
     }
-    fn take(&mut self, whom: &Whom) -> Child {
+    fn take(&mut self, _: &(), whom: &Whom) -> Child {
         let (Some((number, end)), _) = self.look(*whom) else {
             return Child::Nobody;
         };
@@ -494,13 +495,14 @@ struct Census<S: Sys> {
     end: Option<End>,
 }
 impl<S: Sys> State for Census<S> {
+    type Shared = ();
     type Want = ();
     type Got = End;
     const NAME: &'static str = "the last process";
-    fn ready(&self, (): &()) -> bool {
+    fn ready(&self, _: &(), (): &()) -> bool {
         self.end.is_some() && self.all.starting_at(&ThreadId(0)).is_none()
     }
-    fn take(&mut self, (): &()) -> End {
+    fn take(&mut self, _: &(), (): &()) -> End {
         self.end.expect("`ready` said so")
     }
 }

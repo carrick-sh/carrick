@@ -71,16 +71,17 @@ impl WallWaiters {
     }
 }
 impl State for WallWaiters {
+    type Shared = ();
     type Want = WallVersion;
     type Got = ();
     const NAME: &'static str = "wall clock";
-    fn ready(&self, want: &WallVersion) -> bool {
+    fn ready(&self, _: &(), want: &WallVersion) -> bool {
         if wrong!(WallNumberIgnored) {
             return false;
         }
         want.is_older_than(self.latest) && self.budget > 0
     }
-    fn take(&mut self, _: &WallVersion) {
+    fn take(&mut self, _: &(), _: &WallVersion) {
         if self.budget != u32::MAX {
             self.budget = self.budget.saturating_sub(1);
         }

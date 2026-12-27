@@ -119,9 +119,9 @@ pub(crate) fn audit<S: Sys>(
                 .about(format_args!("the process of thread {first}"));
             return Err(Finding("a process is in no container"));
         }
-        if let Some(thread) = process.not_told(&mut idle.at()) {
+        if let Some((thread, why)) = process.not_told(&mut idle.at()) {
             idle.report.about(format_args!("thread {}", thread.0));
-            return Err(Finding("a process ends, and its thread hasn't heard of it"));
+            return Err(why);
         }
         idle.report.clear();
         process.role().audit(idle).inspect_err(|_| {

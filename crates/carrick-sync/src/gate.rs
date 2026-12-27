@@ -23,16 +23,36 @@ use core::{
 pub(crate) mod looks;
 
 /// Something to wait for.
+/// Whether a gate's queue still holds any waiter when a hold ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    Empty,
+    Waiting,
+}
 pub trait State: Send + 'static {
+    /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
+    /// Most states keep all their data inside `self` and use `()`.
+    type Shared: Sync + Default;
     type Want: Copy + Debug + Send;
     type Got: Send;
     const NAME: &'static str;
     /// Nobody overtakes the first waiter.
     const FIFO: bool = false;
-    /// May a waiter with this want go now? It may look only at `self` and `want`.
-    fn ready(&self, want: &Self::Want) -> bool;
+    /// True when fast-path holders may release `Shared` without taking the gate's lock.
+    const EXTERNAL_RELEASE: bool = false;
+    /// May a waiter with this want go now? It may look only at `self`, `shared` and `want`.
+    fn ready(&self, shared: &Self::Shared, want: &Self::Want) -> bool;
     /// Called only when `ready` has just said yes, under the same lock.
-    fn take(&mut self, want: &Self::Want) -> Self::Got;
+    fn take(&mut self, shared: &Self::Shared, want: &Self::Want) -> Self::Got;
+    /// Called at the start of every gate hold (before `catch_up`) to fence out fast-path entrants.
+    fn enter_hold(&self, _shared: &Self::Shared) {}
+    /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue still holds waiters.
+    fn leave_hold(&self, _shared: &Self::Shared, _line: Line) {}
+    /// For `audit` when `EXTERNAL_RELEASE` is true: checks readiness using what the gate last observed
+    /// under its lock, ignoring fast-path reader releases in flight.
+    fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
+        self.ready(shared, want)
+    }
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
     fn is_over(&self) -> bool {
@@ -50,10 +70,13 @@ pub struct Until {
     pub accept: Alerts,
 }
 
-pub struct Gate<T: State, L: Spin, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
+pub struct Gate<T: State, L: Spin, P: Platform> {
+    shared: T::Shared,
+    inner: Locked<Waiting<T, L, P>, L, P>,
+}
 
 pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
-    state: T,
+    pub(crate) state: T,
     queue: Queue<T, L, P>,
     /// Somebody queues here who could go on, because a test wants it: [`Stumble::WaitOnce`]. Whoever has the lock next,
     /// lets them go first.
@@ -86,8 +109,8 @@ fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
 
 impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// It is there, and nobody else is first in line.
-    pub(crate) fn may_go(&self, want: &T::Want) -> bool {
-        self.state.ready(want) && (!T::FIFO || self.queue.is_empty() || wrong!(Barge))
+    pub(crate) fn may_go(&self, shared: &T::Shared, want: &T::Want) -> bool {
+        (!T::FIFO || self.queue.is_empty() || wrong!(Barge)) && self.state.ready(shared, want)
     }
     /// True if `place` is the head of a FIFO queue (so removing it may unblock whoever follows).
     pub(crate) fn is_fifo_head(&self, place: &Place<T, L, P>) -> bool {
@@ -150,7 +173,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 prev
             };
             // If it's ready, the caller settles it now.
-            let first = prev.is_none() && !self.state.ready(&want);
+            let first = prev.is_none() && !self.state.ready(&home.shared, &want);
             let alarm = if first && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells)) {
                 AlarmIs::TooLate
             } else {
@@ -178,7 +201,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
 
     /// The law: nobody is left waiting for something that is already true.
-    pub(crate) fn settle(&mut self, at: &mut At<'_, L>) {
+    pub(crate) fn settle(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
         #[cfg(carrick_planted)]
         if self.late || core::mem::take(&mut self.lawless) {
             return;
@@ -193,7 +216,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 next = self.queue.after(place);
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
-                if !self.state.ready(&want) {
+                if !self.state.ready(shared, &want) {
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
                     let sorted = as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
                     if fifo || sorted {
@@ -213,18 +236,21 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         #[cfg(carrick_planted)]
                         true if wrong!(GrantOutsideLock) => self.owed = Some(place.into()),
                         true => {
-                            let got = self.state.take(&want);
+                            if self.queue.is_empty() && wrong!(ParkedClearedBeforeLastGrant) {
+                                self.state.leave_hold(shared, Line::Empty);
+                            }
+                            let got = self.state.take(shared, &want);
                             // SAFETY: as above.
                             unsafe { place.inner(|i| i.got = Some(got)) };
                             granted = true;
                         }
                         #[cfg(carrick_planted)]
-                        false if wrong!(TakeBeforeClaim) => drop(self.state.take(&want)),
+                        false if wrong!(TakeBeforeClaim) => drop(self.state.take(shared, &want)),
                         // Something else ended its wait, and it is on its way here to leave.
                         false => {}
                     },
                     Who::Object(node) => {
-                        let got = self.state.take(&want);
+                        let got = self.state.take(shared, &want);
                         // SAFETY: a node in our queue holds a count on its owner. After this, the
                         // object may run on another CPU, and be gone.
                         unsafe { Node::grant(node, at, got) };
@@ -244,14 +270,14 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         self.state.is_over() && !wrong!(OverIsNeverAsked)
     }
     /// The law for one who is in this queue: may it go?
-    fn could_go(&self, place: &Place<T, L, P>, want: &T::Want) -> bool {
+    fn could_go(&self, shared: &T::Shared, place: &Place<T, L, P>, want: &T::Want) -> bool {
         let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-        self.state.ready(want) && (!T::FIFO || first)
+        self.state.ready(shared, want) && (!T::FIFO || first)
     }
     /// Stops a test build if somebody has been overlooked. It asks everyone, and not only those whom
     /// `settle` would, and also those whose wait has ended already, because `settle` takes them out. So
     /// it touches no atomic, and a model has no more orders to try.
-    fn audit(&self) {
+    fn audit(&self, shared: &T::Shared) {
         if !cfg!(debug_assertions) {
             return;
         }
@@ -263,7 +289,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
-            let overlooked = self.could_go(place, &want);
+            let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+            let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
@@ -275,9 +302,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// For whoever has just taken the lock. Nothing has changed here since somebody queued late, so they go as they could
     /// have gone then.
     #[cfg(carrick_planted)]
-    fn catch_up(&mut self, at: &mut At<'_, L>) {
+    fn catch_up(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
         if core::mem::take(&mut self.late) {
-            self.settle(at)
+            self.settle(shared, at)
         }
     }
 
@@ -285,10 +312,15 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     ///
     /// # Safety
     /// `place` is in this queue.
-    pub(crate) unsafe fn look(&self, place: &Place<T, L, P>, out: &mut dyn fmt::Write) -> Waits {
+    pub(crate) unsafe fn look(
+        &self,
+        shared: &T::Shared,
+        place: &Place<T, L, P>,
+        out: &mut dyn fmt::Write,
+    ) -> Waits {
         // SAFETY: the caller's, and whoever can reach `self` holds the lock.
         let (_, want) = unsafe { place.waiter() };
-        let overlooked = self.could_go(place, &want);
+        let overlooked = self.could_go(shared, place, &want);
         let ready = if overlooked { ", which is there" } else { "" };
         say(out, format_args!("{} ({want:?}){ready}", T::NAME));
         if overlooked {
@@ -382,16 +414,23 @@ enum First<G> {
 
 impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn new(state: T) -> Self {
-        Gate(Locked::new(Waiting {
-            state,
-            queue: Queue::new(),
-            #[cfg(carrick_planted)]
-            late: false,
-            #[cfg(carrick_planted)]
-            lawless: false,
-            #[cfg(carrick_planted)]
-            owed: None,
-        }))
+        Gate {
+            shared: T::Shared::default(),
+            inner: Locked::new(Waiting {
+                state,
+                queue: Queue::new(),
+                #[cfg(carrick_planted)]
+                late: false,
+                #[cfg(carrick_planted)]
+                lawless: false,
+                #[cfg(carrick_planted)]
+                owed: None,
+            }),
+        }
+    }
+    /// The atomic state kept beside the gate's lock.
+    pub(crate) fn shared(&self) -> &T::Shared {
+        &self.shared
     }
     /// Takes the lock for `f`, and then restores the law.
     pub(crate) fn hold<H: Level, R>(
@@ -401,7 +440,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> R {
         self.hold_raw(at, |w, at| {
             let r = f(w, at);
-            w.settle(at);
+            w.settle(&self.shared, at);
             r
         })
     }
@@ -413,11 +452,28 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
     ) -> R {
-        self.0.hold(at, |w, at| {
+        self.inner.hold(at, |w, at| {
+            let late_enter = T::EXTERNAL_RELEASE && wrong!(SlowPathChecksBeforeSettingParked);
+            if !late_enter {
+                w.state.enter_hold(&self.shared);
+            }
             #[cfg(carrick_planted)]
-            w.catch_up(at);
+            w.catch_up(&self.shared, at);
             let r = f(w, at);
-            w.audit();
+            if late_enter {
+                w.state.enter_hold(&self.shared);
+            }
+            w.audit(&self.shared);
+            #[cfg(carrick_planted)]
+            let forget_late = w.late && wrong!(LateForgetsParked);
+            #[cfg(not(carrick_planted))]
+            let forget_late = false;
+            let line = if w.queue.is_empty() || forget_late {
+                Line::Empty
+            } else {
+                Line::Waiting
+            };
+            w.state.leave_hold(&self.shared, line);
             r
         })
     }
@@ -431,11 +487,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         let r = self.hold(at, |w, at| f(&mut w.state, at));
         #[cfg(carrick_planted)]
         if wrong!(GrantOutsideLock) {
-            self.0.hold(at, |w, _| {
+            self.inner.hold(at, |w, _| {
                 let Some(place) = w.owed.take() else { return };
                 // SAFETY: none. That's the mistake.
                 unsafe {
-                    let got = w.state.take(&place.as_ref().waiter().1);
+                    let got = w.state.take(&self.shared, &place.as_ref().waiter().1);
                     place.as_ref().inner(|i| i.got = Some(got))
                 }
             })
@@ -445,9 +501,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
         self.hold_raw(at, |w, at| {
-            let got = w.may_go(want).then(|| w.state.take(want));
+            let got = w
+                .may_go(&self.shared, want)
+                .then(|| w.state.take(&self.shared, want));
             if got.is_some() && !wrong!(TryNowWithoutLaw) {
-                w.settle(at);
+                w.settle(&self.shared, at);
             }
             got
         })
@@ -461,9 +519,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> Option<T::Got> {
         for tries in 0.. {
             let (got, queued) = self.hold_raw(at, |w, at| {
-                let got = w.may_go(want).then(|| w.state.take(want));
+                let got = w
+                    .may_go(&self.shared, want)
+                    .then(|| w.state.take(&self.shared, want));
                 if got.is_some() {
-                    w.settle(at);
+                    w.settle(&self.shared, at);
                 }
                 (got, !w.queue.is_empty())
             });
@@ -529,8 +589,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         let who = Who::Thread(me.word(), Source::Gate);
         let first = self.hold(at, |w, at| {
             let want = want(&mut w.state, at)?;
-            if w.may_go(&want) {
-                return Ok(First::Go(w.state.take(&want)));
+            if w.may_go(&self.shared, &want) {
+                return Ok(First::Go(w.state.take(&self.shared, &want)));
             }
             if let Err(due) = me.word().arm(accept) {
                 return Ok(First::Refused(due));
@@ -702,7 +762,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             #[cfg(carrick_planted)]
             if goes == Goes::Late
                 && !wrong!(NobodyQueuesLate)
-                && w.may_go(&want)
+                && w.may_go(&self.shared, &want)
                 && me.word().arm(accept.both(Alerts::KILL)).is_ok()
             {
                 w.late = true;
@@ -710,10 +770,10 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 unsafe { w.queue_up(self, &place, who, want) };
                 return Ok(First::Late);
             }
-            if w.may_go(&want) {
+            if w.may_go(&self.shared, &want) {
                 #[cfg(test)]
                 check(!w.overtakes(), "I10: a newcomer overtook the first waiter");
-                return Ok(First::Go(w.state.take(&want)));
+                return Ok(First::Go(w.state.take(&self.shared, &want)));
             }
             #[cfg(carrick_planted)]
             if wrong!(CheckThenEnrol) {
@@ -772,10 +832,10 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.hold(at, |w, at| {
             set(&mut w.state);
             if !wrong!(PulseWithoutLaw) {
-                w.settle(at);
+                w.settle(&self.shared, at);
             }
             // Afterwards, whoever has been overlooked waits for something that isn't there any more.
-            w.audit();
+            w.audit(&self.shared);
             clear(&mut w.state)
         })
     }
@@ -815,19 +875,19 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clear: impl FnOnce(&mut T) -> R,
         finish: impl FnOnce(&mut T, Option<&mut T>, &R, u32),
     ) -> Result<(R, u32), E> {
-        self.0.hold_pair(&to.0, at, |a, mut b, at| {
+        self.inner.hold_pair(&to.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
             {
-                a.catch_up(at);
+                a.catch_up(&self.shared, at);
                 if let Some(b) = &mut b {
-                    b.catch_up(at)
+                    b.catch_up(&to.shared, at)
                 }
             }
             let done = set(&mut a.state, b.as_deref_mut().map(|b| &mut b.state)).map(|()| {
                 if !wrong!(RequeueWakesWithoutLaw) {
-                    a.settle(at);
+                    a.settle(&self.shared, at);
                 }
-                a.audit();
+                a.audit(&self.shared);
                 let r = clear(&mut a.state);
                 let moved = a.shift(b.as_deref_mut(), to, n, pick);
                 finish(
@@ -839,14 +899,14 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 (r, moved)
             });
             if !wrong!(RequeueMovesWithoutLaw) {
-                a.settle(at);
+                a.settle(&self.shared, at);
             }
-            a.audit();
+            a.audit(&self.shared);
             if let Some(b) = b {
                 if !wrong!(RequeueMovesWithoutLaw) {
-                    b.settle(at);
+                    b.settle(&to.shared, at);
                 }
-                b.audit()
+                b.audit(&to.shared)
             }
             done
         })
@@ -870,23 +930,26 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clear_second: impl FnOnce(&mut T) -> R2,
         finish: impl FnOnce(&mut T, Option<&mut T>, &R1, &Option<R2>),
     ) -> Result<(R1, Option<R2>), E> {
-        self.0.hold_pair(&other.0, at, |a, mut b, at| {
+        self.inner.hold_pair(&other.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
             {
-                a.catch_up(at);
+                a.catch_up(&self.shared, at);
                 if let Some(b) = &mut b {
-                    b.catch_up(at)
+                    b.catch_up(&other.shared, at)
                 }
             }
             let ctx = prepare(&mut a.state, b.as_deref_mut().map(|b| &mut b.state))?;
             set_first(&mut a.state, &ctx);
-            a.settle(at);
-            a.audit();
+            a.settle(&self.shared, at);
+            a.audit(&self.shared);
             let first = clear_first(&mut a.state);
-            let target = b.as_deref_mut().unwrap_or(a);
+            let (target, target_shared) = match b.as_deref_mut() {
+                Some(b) => (b, &other.shared),
+                None => (&mut *a, &self.shared),
+            };
             let second = if set_second(&mut target.state, ctx) {
-                target.settle(at);
-                target.audit();
+                target.settle(target_shared, at);
+                target.audit(target_shared);
                 Some(clear_second(&mut target.state))
             } else {
                 None
@@ -945,7 +1008,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         } else {
             home
         };
-        home.0.hold(at, |w, at| node.check(w, home, at, out))
+        home.inner.hold(at, |w, at| node.check(w, home, at, out))
     }
     /// The same for a thread's place.
     ///
@@ -960,7 +1023,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         // It neither restores the law nor stops, and `check` doesn't either: the idle check says what is
         // wrong, and goes on.
         // SAFETY: the caller's.
-        self.0.hold(at, |w, _| unsafe { w.look(place, out) })
+        self.inner
+            .hold(at, |w, _| unsafe { w.look(&self.shared, place, out) })
     }
 
     /// For a thread that is armed already: claims it for this gate, or queues it. True if its wait
@@ -977,18 +1041,18 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
     ) -> bool {
         self.hold_raw(at, |w, at| {
-            if !w.may_go(&want) {
+            if !w.may_go(&self.shared, &want) {
                 // SAFETY: it is pinned, and the caller's.
                 unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
                 return false;
             }
             place.move_to(self);
             if me.word().claim(source) {
-                let got = w.state.take(&want);
+                let got = w.state.take(&self.shared, &want);
                 // SAFETY: it is in no queue, and it is this thread's own.
                 unsafe { place.inner(|i| i.got = Some(got)) };
                 if !wrong!(JoinWithoutLaw) {
-                    w.settle(at);
+                    w.settle(&self.shared, at);
                 }
             }
             true
@@ -1022,13 +1086,14 @@ impl Clock {
     }
 }
 impl State for Clock {
+    type Shared = ();
     type Want = Ticks;
     type Got = ();
     const NAME: &'static str = "the clock";
-    fn ready(&self, deadline: &Ticks) -> bool {
+    fn ready(&self, _: &(), deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &Ticks) {}
+    fn take(&mut self, _: &(), _: &Ticks) {}
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
@@ -1047,7 +1112,7 @@ impl<P: Platform> Timers<P> {
     /// The caller isn't in a hold of this clock.
     pub unsafe fn has_a_waiter<H: Spin>(&self, at: &At<'_, H>) -> bool {
         // SAFETY: the caller's.
-        unsafe { self.0.look_beside(at, |w| !w.queue.is_empty()) }
+        unsafe { self.inner.look_beside(at, |w| !w.queue.is_empty()) }
     }
     /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
     /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
@@ -1079,7 +1144,7 @@ impl<P: Platform> Timers<P> {
             } else {
                 w.state.now.max(now)
             };
-            w.settle(at);
+            w.settle(&self.shared, at);
             w.earliest()
         })
     }
@@ -1123,7 +1188,9 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
             // SAFETY: we hold the lock of its home.
             unsafe { w.queue.unlink(&place) };
             if was_first && !wrong!(LeaveWithoutLaw) {
-                w.settle(at);
+                // SAFETY: `home` is the gate whose lock we currently hold (checked above).
+                let gate = unsafe { &*home };
+                w.settle(&gate.shared, at);
             }
             // SAFETY: we hold the lock of its home, and it is unlinked now.
             Some(unsafe { place.inner(|i| i.got.take()) })

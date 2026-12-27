@@ -3,7 +3,7 @@
 //!
 //! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
 use super::{queues, sync::*};
-use carrick_wire::CpuId;
+use carrick_wire::{CpuId, Stumble};
 use loom::{
     cell::UnsafeCell,
     sync::{
@@ -42,6 +42,13 @@ std::thread_local! {
     static CLOCKS: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
     /// How often a sleeping lock tries before it queues.
     static TRIES: Cell<u32> = const { Cell::new(0) };
+    /// How many times `Platform::fast_path_check` has been called in this run.
+    static FAST_CHECKS: Cell<u32> = const { Cell::new(0) };
+    /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
+    static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// Optional Loom atomic flag set when `others_run` runs (for `Goes::Late` tests).
+    #[cfg(carrick_planted)]
+    static LATE_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 // These belong to one CPU.
 loom::thread_local! {
@@ -177,6 +184,12 @@ impl AtomU64 for Atom {
     fn clear_bits(&self, bits: u64, o: Ordering) {
         self.0.fetch_and(!bits, o);
     }
+    fn add(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_add(v, o)
+    }
+    fn sub(&self, v: u64, o: Ordering) -> u64 {
+        self.0.fetch_sub(v, o)
+    }
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
@@ -215,6 +228,9 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
     type Cell<T> = Mem<T>;
     type Lock = Lock<ONE>;
     type Seat = Seat;
+    fn fast_path_check() {
+        FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
+    }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
         at: &mut At<'_, H>,
@@ -273,6 +289,17 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         yield_now();
         tries < TRIES.get()
     }
+    fn stumbles(what: Stumble) -> bool {
+        matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
+    }
+    #[cfg(carrick_planted)]
+    fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
+        note!("late");
+        if let Some(flag) = LATE_FLAG.with(|f| f.borrow().clone()) {
+            flag.store(true, Release);
+        }
+        yield_now();
+    }
 }
 
 // ---- each CPU -----------------------------------------------------------------------------------
@@ -314,6 +341,16 @@ pub fn join<T>(t: loom::thread::JoinHandle<T>) -> T {
 pub fn set_tries(n: u32) {
     TRIES.set(n)
 }
+pub fn fast_checks() -> u32 {
+    FAST_CHECKS.get()
+}
+pub fn set_wait_once() {
+    WAIT_ONCE.set(true)
+}
+#[cfg(carrick_planted)]
+pub fn set_late_flag(flag: Arc<AtomicBool>) {
+    LATE_FLAG.with(|f| *f.borrow_mut() = Some(flag));
+}
 
 /// Before and after each run.
 /// One order of a scenario, on a machine of its own.
@@ -330,6 +367,10 @@ fn begin() {
     LIVE.set(0);
     ENROLLED.set(0);
     TRIES.set(0);
+    FAST_CHECKS.set(0);
+    WAIT_ONCE.set(false);
+    #[cfg(carrick_planted)]
+    LATE_FLAG.with(|f| *f.borrow_mut() = None);
 }
 fn finish() {
     cpu(|| ());

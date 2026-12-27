@@ -46,10 +46,11 @@ use carrick_ladder::{
     },
     run::{launch, launch_timed, status},
     times::{
-        Alone, Answer, Asked, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting, TURNS,
-        by_turns, commit_of, has_small_pages, judge,
+        Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting,
+        TURNS, by_turns, commit_of, has_small_pages, judge,
     },
 };
+use carrick_wire::Count;
 use std::{
     env,
     num::{NonZeroU32, NonZeroUsize},
@@ -343,6 +344,7 @@ fn on_carrick(
         OnCarrick {
             run,
             refused: runs.iter().map(|once| once.refused).sum(),
+            calls: (timed.threads).map(|_| Calls(runs.iter().map(|once| once.calls.0).sum())),
         }
     })
 }
@@ -353,6 +355,7 @@ struct Once {
     status: RecordStatus,
     output: Vec<u8>,
     refused: u64,
+    calls: Calls,
 }
 fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: HasBeen) -> Once {
     let machine = machine(kernel, side).start(LIMIT).expect("a machine");
@@ -372,11 +375,13 @@ fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: Ha
         stdout: Stdio::Piped,
         ..launch_timed(timed).expect("its image")
     };
+    let before = machine.count_so_far(Count::Call);
     let (start, busy) = (Instant::now(), cpu_time());
     let output = machine.run(launch).and_then(Running::wait_with_output);
     let (took, cpu) = (start.elapsed(), cpu_time() - busy);
     let output = output.expect("it runs");
     let refused = machine.entry_refusals();
+    let calls = Calls(machine.count_so_far(Count::Call) - before);
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Once {
         took,
@@ -384,6 +389,7 @@ fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: Ha
         status: status(output.end),
         output: output.stdout.bytes,
         refused,
+        calls,
     }
 }
 
