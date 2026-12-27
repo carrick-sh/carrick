@@ -264,7 +264,24 @@ impl Machine {
         machine()
     }
     fn let_the_clock_run(&self) {
+        #[cfg(carrick_planted)]
+        let saw_standing_before_lock = wrong!(AClockStartsInTwoSteps) && self.stands().is_some();
+        #[cfg(carrick_planted)]
+        if saw_standing_before_lock {
+            static FIRST: AtomicBool = AtomicBool::new(false);
+            if !FIRST.swap(true, SeqCst) {
+                // Wait briefly for the other CPU to start the clock; go on if nobody comes.
+                let until = Instant::now() + Duration::from_secs(1);
+                while self.stands().is_some() && Instant::now() < until {
+                    thread::yield_now();
+                }
+            }
+        }
         let mut state = self.clock.lock().expect("a panic ends the process");
+        #[cfg(carrick_planted)]
+        if saw_standing_before_lock && matches!(*state, ClockState::Running) {
+            panic!("a clock that was stopped cannot run again");
+        }
         match *state {
             ClockState::Running => {}
             ClockState::Stopped => panic!("a clock that was stopped cannot run again"),

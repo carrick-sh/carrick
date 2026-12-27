@@ -198,6 +198,10 @@ carrick_wire::mistakes! {
     /// Every CPU sets CPU 0's alarm.
     OneAlarmForAll => ["carrick-ladder each_cpu_has_an_alarm_of_its_own"
         says "it has another's alarm"];
+    /// Two CPUs start the clock at once, and the first looks at `stands` and `clock` outside the lock in two steps.
+    /// It waits in between until the other has started the clock, so it mistakes a running clock for a stopped one.
+    AClockStartsInTwoSteps => ["carrick-ladder two_cpus_start_the_clock_together"
+        says "a clock that was stopped cannot run again"];
     /// A machine is over once its CPUs have finished, whatever they still have to do for each other.
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
     /// The same if an alarm is due, and the clock hasn't said so yet.
