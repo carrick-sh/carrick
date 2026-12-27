@@ -7,12 +7,13 @@
 //!
 //! - `clone3` asks for processes and threads.
 //! - `clone3 order` asks which of two mistakes the call finds first, and where some limits are.
+//! - `clone3 rights` asks for what only somebody with rights gets.
 //! - `clone3 by-clone` asks `clone` instead whether it takes a stack that ends at an odd place.
 //! - `clone3 signals` asks what CLONE_CLEAR_SIGHAND makes of a signal that is held back, or that already waits.
 //! - `clone3 pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
 //!
-//! A user who has no rights gets EPERM for a new namespace, a cgroup or a number of one's own choice. So only the refusals are asked. In a
-//! container of Docker everybody gets ENOSYS for the whole call, because Docker's list of allowed calls says so.
+//! A user who has no rights gets EPERM for a new namespace, a cgroup or a number of one's own choice. So only the refusals are asked, and
+//! `rights` has that one. In a container of Docker everybody gets ENOSYS for the whole call, because Docker's list of allowed calls says so.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -334,10 +335,37 @@ fn pidfd() {
     );
     no_place_for(&[(b"    CLONE_PIDFD ", CLONE_PIDFD)]);
 }
+const NEWTIME: u64 = 0x80;
+const NEWNS: u64 = 0x2_0000;
+fn takes_the_number(number: u32) -> i64 {
+    asks(CloneArgs {
+        set_tid: &raw const number as u64,
+        set_tid_size: 1,
+        ..FORK
+    })
+}
+/// Nothing is wrong with any of these. Whoever has no rights gets EPERM.
+fn rights() {
+    title(b"`set_tid`");
+    say(b"  1, which somebody has ", takes_the_number(1));
+    for (words, flags, exit_signal) in [
+        (&b"0x80, a new kind of time "[..], NEWTIME, 0),
+        (b"  and SIGCHLD at the end ", NEWTIME, SIGCHLD),
+        (b"  and CLONE_VM ", NEWTIME | CLONE_VM, SIGCHLD),
+        (b"CLONE_NEWNS ", NEWNS, SIGCHLD),
+    ] {
+        say(
+            words,
+            asks(CloneArgs {
+                flags,
+                exit_signal,
+                ..FORK
+            }),
+        );
+    }
+}
 /// Each of these has two things wrong with it, or is just beside a limit.
 fn order() {
-    const NEWTIME: u64 = 0x80;
-    const NEWNS: u64 = 0x2_0000;
     title(b"something behind the 88 bytes, and");
     let mut long = Long {
         args: FORK,
@@ -477,28 +505,14 @@ fn order() {
         say(words, asks(args));
     }
     title(b"  a list that is there");
-    for (words, number) in [
-        (&b"    0 "[..], 0u32),
-        (b"    1, which somebody has ", 1),
-        (b"    -1 ", u32::MAX),
-    ] {
-        say(
-            words,
-            asks(CloneArgs {
-                set_tid: &raw const number as u64,
-                set_tid_size: 1,
-                ..FORK
-            }),
-        );
+    for (words, number) in [(&b"    0 "[..], 0u32), (b"    -1 ", u32::MAX)] {
+        say(words, takes_the_number(number));
     }
 
     title(b"0x80, which is a part of the signal for `clone`, and a new kind of time here");
     for (words, flags, exit_signal) in [
-        (&b"  alone "[..], NEWTIME, 0),
-        (b"  and SIGCHLD at the end ", NEWTIME, SIGCHLD),
-        (b"  and SIGCHLD in the flags ", NEWTIME | SIGCHLD, 0),
+        (&b"  and SIGCHLD in the flags "[..], NEWTIME | SIGCHLD, 0),
         (b"  and the signal 65 at the end ", NEWTIME, LAST_SIGNAL + 1),
-        (b"  and CLONE_VM ", NEWTIME | CLONE_VM, SIGCHLD),
     ] {
         say(
             words,
@@ -511,8 +525,7 @@ fn order() {
     }
     title(b"CLONE_NEWNS");
     for (words, flags) in [
-        (&b"  alone "[..], NEWNS),
-        (b"  and CLONE_FS ", NEWNS | CLONE_FS),
+        (&b"  and CLONE_FS "[..], NEWNS | CLONE_FS),
         (b"  and a thread ", NEWNS | A_THREAD),
     ] {
         say(
@@ -626,6 +639,34 @@ fn signals() {
         let answer = retried(|| call(WAIT4, [child as u64]));
         say(b"    its parent waits for it ", answer.min(0));
         Action::plain(DEFAULT).set(SIGCHLD);
+    }
+    title(b"a signal that is ignored, and has flags and a mask");
+    let ignored = Action {
+        handler: IGNORE,
+        ..Action::heard(0)
+    };
+    for (words, flags) in [
+        (&b"  CLONE_CLEAR_SIGHAND"[..], CLONE_CLEAR_SIGHAND),
+        (b"  nothing", 0),
+    ] {
+        title(words);
+        ignored.set(SIGUSR2);
+        let child = call(CLONE3, [at(&CloneArgs { flags, ..FORK }), LEN]);
+        if child == 0 {
+            let mut now = Action::UNKNOWN;
+            must(call(
+                RT_SIGACTION,
+                [SIGUSR2, 0, &raw mut now as u64, SET_LEN],
+            ));
+            say(
+                b"    the child ignores it ",
+                (now.handler == IGNORE).into(),
+            );
+            say(b"      its flags are there ", (now.flags == ignored.flags).into());
+            say(b"      its mask is there ", (now.mask != 0).into());
+            exit(0)
+        }
+        ended(must(child), 0);
     }
     title(b"CLONE_CLEAR_SIGHAND, CLONE_VM and CLONE_VFORK. A C library begins another program like this");
     static WHAT: AtomicU64 = AtomicU64::new(9);
@@ -779,6 +820,7 @@ fn main(start: Start) {
             handlers();
         }
         b"order" => without_children(order),
+        b"rights" => without_children(rights),
         b"by-clone" => by_clone(),
         b"signals" => signals(),
         b"pidfd" => pidfd(),
