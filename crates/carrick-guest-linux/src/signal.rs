@@ -16,7 +16,7 @@ use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
     Cpu, Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom, Word,
 };
-use carrick_mem::Sys;
+use carrick_mem::{Ref, Sys};
 use carrick_sync::{
     Alerts, At, Current, Ended, Law, Level, Locked, MayWaitForever, SignalsL, Top, Until, wait_any,
 };
@@ -508,11 +508,7 @@ fn send_to_thread<S: Sys>(
         signal?;
     }
     let mut sent = Ok(());
-    let mut more: Option<(
-        carrick_mem::Ref<Member<S>>,
-        carrick_mem::Ref<Process<S>>,
-        state::Walk,
-    )> = None;
+    let mut more: Option<(Ref<Member<S>>, PendingWalk<S>)> = None;
     let found = member.reaches(at, process, thread, |at, _, found| {
         if let (Ok(Some(signal)), Found::Lives { member, process }) = (signal, found) {
             let proc_ref = must(
@@ -522,24 +518,14 @@ fn send_to_thread<S: Sys>(
             let mut budget = state::Budget::ONE_HOLD;
             let walk = state::Walk::deliver(&member.signals, signal, To::Thread(thread));
             match member.signals.step_walk(at, proc_ref, walk, &mut budget) {
-                Ok(Some(walk)) => more = Some((member.clone(), proc_ref.clone(), walk)),
+                Ok(Some(walk)) => more = Some((member.clone(), PendingWalk::of(proc_ref, walk))),
                 Ok(None) => {}
                 Err(why) => sent = Err(why),
             }
         }
     });
-    if let Some((member, proc_ref, mut walk)) = more {
-        loop {
-            let mut budget = state::Budget::ONE_HOLD;
-            match member.signals.step_walk(at, &proc_ref, walk, &mut budget) {
-                Ok(Some(next)) => walk = next,
-                Ok(None) => break,
-                Err(why) => {
-                    sent = Err(why);
-                    break;
-                }
-            }
-        }
+    if let Some((member, rest)) = more {
+        sent = member.signals.finishes(at, rest)
     }
     if !found {
         return Err(Errno::ESRCH.into());

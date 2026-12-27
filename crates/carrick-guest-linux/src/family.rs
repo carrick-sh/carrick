@@ -718,10 +718,9 @@ impl<S: Sys> Known<S> {
     }
 }
 
-/// What one hold of [`Known::leaves`] has done.
 /// Up to two >64-thread signal walks deferred until `FamilyL` is released.
 type PendingPair<S> = [Option<(Ref<Member<S>>, signal::PendingWalk<S>)>; 2];
-
+/// What one hold of [`Known::leaves`] has done.
 #[must_use]
 struct AHold<S: Sys> {
     /// Whoever wanted to leave has left.

@@ -1097,6 +1097,12 @@ pub(crate) struct PendingWalk<S: Sys> {
     process: Ref<Process<S>>,
     walk: Walk,
 }
+impl<S: Sys> PendingWalk<S> {
+    pub(crate) fn of(process: &Ref<Process<S>>, walk: Walk) -> Self {
+        let process = process.clone();
+        PendingWalk { process, walk }
+    }
+}
 impl<S: Sys> OfProcess<S> {
     fn owner(&self) -> Owner {
         Owner(core::ptr::from_ref(self) as usize)
@@ -1344,10 +1350,7 @@ impl<S: Sys> OfProcess<S> {
                             pending.get_mut(target),
                             "at most two signals from a child's end",
                         );
-                        *entry = Some(PendingWalk {
-                            process: process.clone(),
-                            walk,
-                        });
+                        *entry = Some(PendingWalk::of(process, walk));
                         slot = slot.saturating_add(1);
                     }
                 }
@@ -1383,29 +1386,36 @@ impl<S: Sys> OfProcess<S> {
             let (now, more) = all.step_walk(at, owner, walk, &mut budget);
             now.happens_in_the_family(at, process);
             let walk = more?;
-            let process = process?;
-            Some(PendingWalk {
-                process: process.clone(),
-                walk,
-            })
+            Some(PendingWalk::of(process?, walk))
         })
     }
-    /// Finishes a [`PendingWalk`] once `FamilyL` has been released.
+    /// Finishes a [`PendingWalk`] once `FamilyL` has been released. Nobody is there to hear that a signal should have stopped the
+    /// process, so that is counted.
     pub(crate) fn finish_walk<H: Level>(&self, at: &mut At<'_, H>, pending: PendingWalk<S>) {
-        let PendingWalk { process, mut walk } = pending;
-        let owner = self.owner();
+        if self.finishes(at, pending).is_err() {
+            S::count(Count::UnknownCall)
+        }
+    }
+    /// The same for whoever sent the signal with a call, and answers for it.
+    pub(crate) fn finishes<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        pending: PendingWalk<S>,
+    ) -> Result<(), Unwritten> {
+        self.goes_on(at, &pending.process, pending.walk)
+    }
+    /// Takes the walk to its end, one portion in each hold.
+    fn goes_on<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+        mut walk: Walk,
+    ) -> Result<(), Unwritten> {
         loop {
-            let more = self.all.with(at, |all, at| {
-                let mut budget = Budget::ONE_HOLD;
-                let (now, more) = all.step_walk(at, owner, walk, &mut budget);
-                if now.happens_to(at, &process).is_err() {
-                    S::count(Count::UnknownCall);
-                }
-                more
-            });
-            match more {
+            let mut budget = Budget::ONE_HOLD;
+            match self.step_walk(at, process, walk, &mut budget)? {
                 Some(next) => walk = next,
-                None => return,
+                None => return Ok(()),
             }
         }
     }
@@ -1806,14 +1816,7 @@ impl<S: Sys> OfProcess<S> {
         signal: Signal,
         to: To,
     ) -> Result<(), Unwritten> {
-        let mut walk = Walk::deliver(self, signal, to);
-        loop {
-            let mut budget = Budget::ONE_HOLD;
-            match self.step_walk(at, process, walk, &mut budget)? {
-                Some(next) => walk = next,
-                None => return Ok(()),
-            }
-        }
+        self.goes_on(at, process, Walk::deliver(self, signal, to))
     }
 }
 /// The signal would stop the process.
