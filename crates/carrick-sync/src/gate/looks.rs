@@ -211,16 +211,17 @@ enum TurnedWant {
     Turn,
 }
 impl State for TurnedBucket {
+    type Shared = ();
     type Want = TurnedWant;
     type Got = ();
     const NAME: &'static str = "a turned futex";
-    fn ready(&self, want: &TurnedWant) -> bool {
+    fn ready(&self, _: &(), want: &TurnedWant) -> bool {
         match want {
             TurnedWant::Turn => !self.turn_held && self.left == 0,
             TurnedWant::Sleeps(key) => self.left > 0 && self.key == *key,
         }
     }
-    fn take(&mut self, want: &TurnedWant) {
+    fn take(&mut self, _: &(), want: &TurnedWant) {
         match want {
             TurnedWant::Turn => {
                 self.turn_held = true;

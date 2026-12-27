@@ -330,12 +330,10 @@ pub fn join<T>(t: loom::thread::JoinHandle<T>) -> T {
 pub fn set_tries(n: u32) {
     TRIES.set(n)
 }
-#[allow(dead_code)]
 pub fn set_wait_once() {
     WAIT_ONCE.set(true)
 }
 #[cfg(carrick_planted)]
-#[allow(dead_code)]
 pub fn set_late_flag(flag: Arc<AtomicBool>) {
     LATE_FLAG.with(|f| *f.borrow_mut() = Some(flag));
 }

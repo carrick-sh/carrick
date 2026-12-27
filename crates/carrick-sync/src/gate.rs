@@ -22,6 +22,12 @@ use core::{
 pub(crate) mod looks;
 
 /// Something to wait for.
+/// Whether a gate's queue still holds any waiter when a hold ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    Empty,
+    Waiting,
+}
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
@@ -39,8 +45,8 @@ pub trait State: Send + 'static {
     fn take(&mut self, shared: &Self::Shared, want: &Self::Want) -> Self::Got;
     /// Called at the start of every gate hold (before `catch_up`) to fence out fast-path entrants.
     fn enter_hold(&self, _shared: &Self::Shared) {}
-    /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue is empty.
-    fn leave_hold(&self, _shared: &Self::Shared, _queue_empty: bool) {}
+    /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue still holds waiters.
+    fn leave_hold(&self, _shared: &Self::Shared, _line: Line) {}
     /// For `audit` when `EXTERNAL_RELEASE` is true: checks readiness using what the gate last observed
     /// under its lock, ignoring fast-path reader releases in flight.
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
@@ -230,7 +236,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         true if wrong!(GrantOutsideLock) => self.owed = Some(place.into()),
                         true => {
                             if self.queue.is_empty() && wrong!(ParkedClearedBeforeLastGrant) {
-                                self.state.leave_hold(shared, true);
+                                self.state.leave_hold(shared, Line::Empty);
                             }
                             let got = self.state.take(shared, &want);
                             // SAFETY: as above.
@@ -422,7 +428,6 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
     }
     /// The atomic state kept beside the gate's lock.
-    #[allow(dead_code)]
     pub(crate) fn shared(&self) -> &T::Shared {
         &self.shared
     }
@@ -462,8 +467,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             let forget_late = w.late && wrong!(LateForgetsParked);
             #[cfg(not(carrick_planted))]
             let forget_late = false;
-            w.state
-                .leave_hold(&self.shared, w.queue.is_empty() || forget_late);
+            let line = if w.queue.is_empty() || forget_late {
+                Line::Empty
+            } else {
+                Line::Waiting
+            };
+            w.state.leave_hold(&self.shared, line);
             r
         })
     }
@@ -1094,7 +1103,9 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
             // SAFETY: we hold the lock of its home.
             unsafe { w.queue.unlink(&place) };
             if was_first && !wrong!(LeaveWithoutLaw) {
-                w.settle(&unsafe { &*home }.shared, at);
+                // SAFETY: `home` is the gate whose lock we currently hold (checked above).
+                let gate = unsafe { &*home };
+                w.settle(&gate.shared, at);
             }
             // SAFETY: we hold the lock of its home, and it is unlinked now.
             Some(unsafe { place.inner(|i| i.got.take()) })

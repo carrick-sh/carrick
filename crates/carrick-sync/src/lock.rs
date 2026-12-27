@@ -1,7 +1,9 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, check, drain::queue_woken, gate::Goes, level::spins,
+    Prompt, RawLock, Slot, Spin, State, Until, check, drain::queue_woken,
+    gate::{Goes, Line},
+    level::spins,
     order, wrong,
 };
 use core::{
@@ -329,10 +331,10 @@ impl<P: Platform> State for RwTurn<P> {
         }
     }
 
-    fn leave_hold(&self, word: &RwWord<P>, queue_empty: bool) {
-        if queue_empty && !wrong!(ParkedNeverCleared) {
-            word.0.clear_bits(RW_PARKED, Release);
-        } else if !queue_empty && wrong!(ParkedClearedWithWaiters) {
+    fn leave_hold(&self, word: &RwWord<P>, line: Line) {
+        let clear = (line == Line::Empty && !wrong!(ParkedNeverCleared))
+            || (line == Line::Waiting && wrong!(ParkedClearedWithWaiters));
+        if clear {
             word.0.clear_bits(RW_PARKED, Release);
         }
     }
@@ -495,7 +497,6 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
             P::fast_path_check();
         }
         let upgraded = if !wrong!(UpgradeLooksWithoutParked)
-            && !wrong!(UpgradesWithTwoReaders)
             && word.cas(1, RW_WRITER, AcqRel, Relaxed).is_ok()
         {
             true
