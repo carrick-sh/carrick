@@ -1,4 +1,4 @@
-//! One place picks who ends when memory runs out (#4980). These two scenarios came before the code: they say whether its plan can stand.
+//! One place picks who ends when memory runs out (#4980). These scenarios came before the code: they say whether its plan can stand.
 //!
 //! **The circle.** B and D stand in line for memory. C is D's partner: they have one memory, and D has its `change` just now, because it
 //! forks. Somebody has killed C, whose last word needs that `change` too, and there it hears no kill. If the picker waited for each
@@ -7,20 +7,30 @@
 //! The line here is a sketch with only what these two need. The gate, the lock on `change` and the threads' words are the kernel's own.
 //! These are its rules:
 //!
-//! 1. The picker waits in one place, for a line that is *dry*: somebody stands there, no frame is free, and no memory is ending.
+//! 1. The picker waits in one place, for a line that is *dry*: somebody stands there, no frame is free or on its way,
+//!    and no memory is ending.
 //! 2. It chooses and marks the memory in one hold, before the first kill. Whoever stands in line for that memory leaves it then, and so does
 //!    whoever comes later. The fourth rule marks it too, with the last kill. But a program that makes children faster than the picker kills them
 //!    would keep it busy for ever until then.
 //! 3. Then it kills one program after the other. A child that joins such a memory never begins.
-//! 4. The hold in which the last program of a memory closes gives back what it had. If somebody has killed each of them, the memory is
-//!    marked without the picker.
+//! 4. If somebody has killed each program of a memory, it's marked without the picker.
+//! 5. The hold in which the last program of a memory closes says that what it had is on its way. The frames come in a later hold: in the
+//!    kernel they go through a CPU's list. Whoever is first in line stood there before, so nobody but the close can tell it.
+//! 6. Whoever needs no page any more leaves the line. A thread that is killed alone needs one only for its last word: its partner may sleep
+//!    on that.
+//! 7. If no program is left and nothing is on its way, a wish of the kernel's own hears that there is no memory.
 //!
-//! No thread in line listens to a kill, so nothing here needs a wait that a kill ends under `change`. The mark is enough.
+//! No wait here is ended by a kill while its thread has a `change`. The line knows who is killed and which memory is marked, and lets them out.
+//! For that it must let somebody leave from the middle, and the kernel's line can't do that yet.
 //!
 //! **The gap.** A process has closed, and the stack of its last thread isn't on its CPU's list yet. Another thread of it may even be
 //! further behind, on another CPU. Whoever hears that the process has closed, and then stands in line, must wait for both. This runs
 //! `carrick-mem`'s own frames and its own bits that say who gives. A thread here is only what its end does: it says that it goes, and later
 //! somebody buries what was its stack.
+//!
+//! **What this leaves out.** Each program of the circle has one thread, so no sibling stands in line too. There are two memories at most. No page is
+//! there that nobody has used, and no CPU has a small stock. How the picker chooses is only "the largest". Loom switches threads by force
+//! twice at most, and once where three programs stand in line.
 use super::{
     machine::beside,
     memory::{Frame, over, take, with_free},
@@ -34,6 +44,9 @@ use std::{sync::Arc, vec::Vec};
 
 scenarios! {
     whoever_is_first_in_line_ends = the_first_ends::<ONE>, Some(1), Some(1);
+    another_memory_ends_meanwhile = another_ends::<ONE>, Some(2), Some(2);
+    whoever_needs_no_page_leaves = nobody_needs_it::<ONE>, Some(2), Some(2);
+    nobody_is_left_to_pick = nobody_is_left::<ONE>, Some(2), Some(2);
     whoever_changes_the_memory_ends = the_circle::<ONE>, Some(2), Some(2);
     a_child_joins_a_memory_that_ends = a_child_joins::<ONE>, Some(2), Some(2);
     a_stack_after_the_close = a_stack_after_the_close::<ONE>, Some(2), Some(2);
@@ -49,13 +62,23 @@ enum Who {
     D,
     Child,
     Picker,
+    /// A thread of the kernel's own. It belongs to no program.
+    Kernel,
 }
-const EVERYBODY: usize = 5;
+const EVERYBODY: usize = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Whose {
     Bs,
     /// C's and D's.
     Theirs,
+}
+/// What the page is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Nobody needs it once the thread is killed.
+    Itself,
+    /// A partner may sleep on it.
+    LastWord,
 }
 struct OneMemory {
     /// Those that haven't closed.
@@ -90,12 +113,17 @@ impl OneMemory {
 struct Line {
     /// Bare: a count of frames.
     free: u32,
+    /// Bare: a count of frames. Somebody has closed, and they aren't free yet.
+    on_their_way: u32,
     stand: Vec<Who>,
     memories: [OneMemory; 2],
+    /// Those that the picker has chosen, one after the other.
+    picked: Vec<Whose>,
 }
 #[derive(Clone, Copy, Debug)]
 enum Want {
-    AFrame(Who, Whose),
+    AFrame(Who, Whose, Need),
+    ForTheKernel,
     /// The picker's.
     Dry,
     /// A program that only computes. Nobody ever has this for it.
@@ -106,6 +134,10 @@ enum Got {
     AFrame,
     /// There won't be one: its memory ends.
     ItEnds,
+    /// It has been killed, and nobody else needs that page.
+    NotNeeded,
+    /// Nobody is left who could give any. Only the kernel hears this.
+    NoMemory,
     Picks(Whose),
     /// No program is left, so nobody will ever need the picker.
     NobodyIsLeft,
@@ -118,8 +150,22 @@ impl Line {
         &mut self.memories[whose as usize]
     }
     fn is_dry(&self) -> bool {
-        let somebody_ends = self.memories.iter().any(OneMemory::is_ending);
-        !self.stand.is_empty() && self.free == 0 && !somebody_ends
+        let mut all = self.memories.iter();
+        let somebody_ends = all.any(OneMemory::is_ending) && !wrong!(ThePickerKnowsOnlyItsOwn);
+        !self.stand.is_empty() && !self.has_or_gets_any() && !somebody_ends
+    }
+    fn has_or_gets_any(&self) -> bool {
+        self.free > 0 || self.on_their_way > 0 && !wrong!(ACloseForgetsWhatComes)
+    }
+    fn is_first(&self, who: Who) -> bool {
+        self.stand.first() == Some(&who)
+    }
+    fn needs_none_any_more(&self, who: Who, whose: Whose, need: Need) -> bool {
+        let needs_none = match need {
+            Need::Itself => !wrong!(WhoeverNeedsNoPageStays),
+            Need::LastWord => wrong!(ALastWordIsLost),
+        };
+        needs_none && self.of(whose).killed.contains(&who)
     }
     fn is_empty(&self) -> bool {
         let mut all = self.memories.iter();
@@ -133,9 +179,17 @@ impl State for Line {
     const NAME: &'static str = "memory, or a line that is dry";
     fn ready(&self, (): &(), want: &Want) -> bool {
         match *want {
-            Want::AFrame(who, whose) => {
-                let its_turn = self.stand.first() == Some(&who) && self.free > 0;
-                its_turn || self.of(whose).ends && !wrong!(AnEndLeavesThemInLine)
+            Want::AFrame(who, whose, need) => {
+                let is_first = self.is_first(who);
+                let hears_of_the_end = self.of(whose).ends && !wrong!(AnEndLeavesThemInLine);
+                let wants_to_leave = hears_of_the_end || self.needs_none_any_more(who, whose, need);
+                is_first && self.free > 0
+                    || wants_to_leave && (is_first || !wrong!(OnlyTheFirstMayLeave))
+            }
+            Want::ForTheKernel => {
+                let nobody_gives = self.is_empty() && !self.has_or_gets_any();
+                self.is_first(Who::Kernel) && self.free > 0
+                    || nobody_gives && !wrong!(TheKernelWaitsForNobody)
             }
             Want::Dry => self.is_dry() || self.is_empty(),
             Want::Nothing => false,
@@ -143,17 +197,33 @@ impl State for Line {
     }
     fn take(&mut self, (): &(), want: &Want) -> Got {
         match *want {
-            Want::AFrame(who, whose) => {
+            Want::AFrame(who, whose, need) => {
                 self.stand.retain(|other| *other != who);
                 if self.of(whose).ends {
                     return Got::ItEnds;
+                }
+                if self.needs_none_any_more(who, whose, need) {
+                    return Got::NotNeeded;
                 }
                 self.free -= 1;
                 self.of_mut(whose).frames += 1;
                 Got::AFrame
             }
+            Want::ForTheKernel => {
+                self.stand.retain(|other| *other != Who::Kernel);
+                if self.free == 0 {
+                    return Got::NoMemory;
+                }
+                self.free -= 1;
+                Got::AFrame
+            }
             Want::Dry if self.is_empty() => Got::NobodyIsLeft,
             Want::Dry => {
+                let mut all = self.memories.iter();
+                assert!(
+                    !all.any(|it| it.ends && !it.programs.is_empty()),
+                    "it picks although a memory is ending"
+                );
                 let [bs, theirs] = &self.memories;
                 let whose = if bs.frames > theirs.frames {
                     Whose::Bs
@@ -163,6 +233,7 @@ impl State for Line {
                 if !wrong!(TheMarkComesAfterTheKills) {
                     self.of_mut(whose).ends = true
                 }
+                self.picked.push(whose);
                 Got::Picks(whose)
             }
             Want::Nothing => unreachable!("nobody has it"),
@@ -184,7 +255,9 @@ impl<const ONE: bool> Machine<ONE> {
         Arc::new(Machine {
             line: Gate::new(Line {
                 free: 0,
+                on_their_way: 0,
                 stand: Vec::new(),
+                picked: Vec::new(),
                 memories: [
                     bs.map_or(OneMemory::new(&[], 0), |bs| OneMemory::new(&[Who::B], bs)),
                     OneMemory::new(&[Who::C, Who::D], theirs),
@@ -205,19 +278,27 @@ impl<const ONE: bool> Machine<ONE> {
         });
         self.words[who as usize].kill(&mut top())
     }
-    /// The hold in which it closes. It touches nothing of its memory afterwards.
+    /// The hold in which it closes. It touches nothing of its memory afterwards. If it was the last one, the frames come in another hold.
     fn closes(&self, who: Who, whose: Whose) {
-        self.line.with(&mut top(), |line, _| {
+        let back = self.line.with(&mut top(), |line, _| {
             let memory = line.of_mut(whose);
             memory.programs.retain(|other| *other != who);
             memory.killed.retain(|other| *other != who);
             if memory.programs.is_empty() {
                 let back = std::mem::take(&mut memory.frames);
-                line.free += back
+                line.on_their_way += back;
+                back
             } else {
-                memory.ends |= memory.killed.len() == memory.programs.len()
+                memory.ends |= memory.killed.len() == memory.programs.len();
+                0
             }
-        })
+        });
+        if back > 0 {
+            self.line.with(&mut top(), |line, _| {
+                line.on_their_way -= back;
+                line.free += back
+            })
+        }
     }
     /// The only thread that decides. It has nothing in its hands between two rounds.
     fn picks(&self) {
@@ -234,7 +315,7 @@ impl<const ONE: bool> Machine<ONE> {
                             .with(&mut top(), |line, _| line.of_mut(whose).ends = true)
                     }
                 }
-                other @ (Got::AFrame | Got::ItEnds) => {
+                other @ (Got::AFrame | Got::ItEnds | Got::NotNeeded | Got::NoMemory) => {
                     unreachable!("the picker got {other:?}")
                 }
             }
@@ -262,37 +343,55 @@ impl<const ONE: bool> Machine<ONE> {
         at: &mut carrick_sync::At<'_, H>,
         who: Who,
         whose: Whose,
+        need: Need,
     ) -> Got {
-        let want = Want::AFrame(who, whose);
+        let want = Want::AFrame(who, whose, need);
         self.line
             .wait_prompt_after(at, &self.me(who), want, |line| line.stand.push(who))
     }
     /// It wants one more frame for itself, and ends.
     fn b(&self) {
-        self.stands_in_line(&mut top(), Who::B, Whose::Bs);
+        self.stands_in_line(&mut top(), Who::B, Whose::Bs, Need::Itself);
         self.closes(Who::B, Whose::Bs)
     }
     /// It has been killed, and its last word needs a page, for which it needs the `change` first.
     fn c(&self) {
-        self.change
+        let word = self
+            .change
             .with_prompt(&mut top(), &self.me(Who::C), |(), at| {
-                self.stands_in_line(at, Who::C, Whose::Theirs)
+                self.stands_in_line(at, Who::C, Whose::Theirs, Need::LastWord)
             });
+        assert_ne!(
+            word,
+            Got::NotNeeded,
+            "its last word is lost, and its partner goes on"
+        );
         self.closes(Who::C, Whose::Theirs)
     }
-    /// It forks: it has the `change`, and needs a frame. Then it ends.
-    fn d(&self) {
+    /// It only computes, until somebody kills it.
+    fn computes(&self, who: Who, whose: Whose) {
+        let until = Until::default();
+        let computes = (self.line).wait(&mut top(), &self.me(who), Want::Nothing, until);
+        assert!(
+            matches!(computes, Err(Ended::Killed(_))),
+            "it only computes"
+        );
+        self.closes(who, whose)
+    }
+    /// It forks: it has the `change`, and needs a frame. Then it ends. `None` if a kill came before it had the `change`.
+    fn d(&self) -> Option<Got> {
         let until = Until::default();
         let forks = self
             .change
             .with(&mut top(), &self.me(Who::D), until, |(), at| {
-                self.stands_in_line(at, Who::D, Whose::Theirs)
+                self.stands_in_line(at, Who::D, Whose::Theirs, Need::Itself)
             });
-        assert!(
-            matches!(forks, Ok(_) | Err(Ended::Killed(_))),
-            "nothing else ends that wait"
-        );
-        self.closes(Who::D, Whose::Theirs)
+        self.closes(Who::D, Whose::Theirs);
+        match forks {
+            Ok(got) => Some(got),
+            Err(Ended::Killed(_)) => None,
+            Err(other) => panic!("nothing else ends that wait: {other:?}"),
+        }
     }
 }
 
@@ -302,10 +401,10 @@ fn the_circle<const ONE: bool>() {
     let it = Machine::<ONE>::new(None, 3);
     it.is_killed(Who::C, Whose::Theirs);
     let c = go!([it] it.c());
-    let d = go!([it] it.d());
+    let d = go!([it] drop(it.d()));
     it.picks();
     [c, d].into_iter().for_each(join);
-    is_over(&it, 3)
+    is_over(&it, 3, &[Whose::Theirs])
 }
 /// The same, and B stands there too. It has the most memory, so it ends. What it had is enough for the others.
 fn the_first_ends<const ONE: bool>() {
@@ -313,19 +412,75 @@ fn the_first_ends<const ONE: bool>() {
     it.is_killed(Who::C, Whose::Theirs);
     let b = go!([it] it.b());
     let c = go!([it] it.c());
-    let d = go!([it] it.d());
+    let d = go!([it] {
+        let forks = it.d();
+        assert_eq!(forks, Some(Got::AFrame), "what B had is enough, and somebody else ends too")
+    });
     it.picks();
     [b, c, d].into_iter().for_each(join);
-    is_over(&it, 4)
+    is_over(&it, 4, &[Whose::Bs])
 }
-/// Nobody is left, and all frames are back.
+/// D stands in line, and somebody kills B meanwhile, whom the picker wouldn't choose. Whichever is first, only one of the two has to go.
+fn another_ends<const ONE: bool>() {
+    let it = Machine::<ONE>::new(Some(1), 3);
+    it.closes(Who::C, Whose::Theirs);
+    let b = go!([it] it.computes(Who::B, Whose::Bs));
+    let d = go!([it] {
+        let got = it.stands_in_line(&mut top(), Who::D, Whose::Theirs, Need::Itself);
+        let is_picked = it.line.with(&mut top(), |line, _| !line.picked.is_empty());
+        assert_eq!(got == Got::ItEnds, is_picked, "D ends if somebody has picked it");
+        it.closes(Who::D, Whose::Theirs)
+    });
+    let picker = go!([it] it.picks());
+    it.is_killed(Who::B, Whose::Bs);
+    [b, d, picker].into_iter().for_each(join);
+    let picked = it.line.with(&mut top(), |line, _| line.picked.clone());
+    assert!(picked.len() <= 1, "it picks again: {picked:?}");
+    is_over(&it, 4, &picked)
+}
+/// Somebody has killed C alone, and it asks for a page of its own all the same. Its partner goes on, so nothing is marked. It leaves the
+/// line, and nobody ends for that page.
+fn nobody_needs_it<const ONE: bool>() {
+    let it = Machine::<ONE>::new(Some(3), 1);
+    it.is_killed(Who::C, Whose::Theirs);
+    let b = go!([it] it.computes(Who::B, Whose::Bs));
+    let picker = go!([it] it.picks());
+    it.stands_in_line(&mut top(), Who::C, Whose::Theirs, Need::Itself);
+    let picked = it.line.with(&mut top(), |line, _| line.picked.clone());
+    assert_eq!(picked, [], "somebody ends for a page that nobody needs");
+    it.closes(Who::C, Whose::Theirs);
+    it.closes(Who::D, Whose::Theirs);
+    it.is_killed(Who::B, Whose::Bs);
+    [b, picker].into_iter().for_each(join);
+    is_over(&it, 4, &[])
+}
+/// The kernel wants two frames, and B has one. B goes for the first. For the second nobody is left.
+fn nobody_is_left<const ONE: bool>() {
+    let it = Machine::<ONE>::new(Some(1), 0);
+    it.closes(Who::C, Whose::Theirs);
+    it.closes(Who::D, Whose::Theirs);
+    let b = go!([it] it.computes(Who::B, Whose::Bs));
+    let picker = go!([it] it.picks());
+    let me = it.me(Who::Kernel);
+    let [first, second] = [(); 2].map(|_| {
+        let stands = |line: &mut Line| line.stand.push(Who::Kernel);
+        it.line
+            .wait_prompt_after(&mut top(), &me, Want::ForTheKernel, stands)
+    });
+    assert_eq!(first, Got::AFrame, "what B had was on its way");
+    assert_eq!(second, Got::NoMemory, "nobody has any");
+    [b, picker].into_iter().for_each(join);
+    is_over(&it, 0, &[Whose::Bs])
+}
+/// Nobody is left, all frames are back, and the picker has chosen these and nobody else.
 ///
 /// Bare: a count of frames.
-fn is_over<const ONE: bool>(it: &Machine<ONE>, all: u32) {
+fn is_over<const ONE: bool>(it: &Machine<ONE>, all: u32, picked: &[Whose]) {
     it.line.with(&mut top(), |line, _| {
         assert!(line.is_empty(), "a program is left");
         assert_eq!(line.stand, [], "somebody still stands in line");
-        assert_eq!(line.free, all, "what is free")
+        assert_eq!((line.free, line.on_their_way), (all, 0), "what is free");
+        assert_eq!(line.picked, picked, "who had to end")
     })
 }
 /// D stands in line, and makes a child in the same memory just as the picker ends that. The child only computes, so nobody but a kill ends it.
@@ -345,19 +500,16 @@ fn a_child_joins<const ONE: bool>() {
             begins
         });
         if begins {
-            let me = it.me(Who::Child);
-            let computes = it.line.wait(&mut top(), &me, Want::Nothing, Until::default());
-            assert!(matches!(computes, Err(Ended::Killed(_))), "it only computes");
-            it.closes(Who::Child, Whose::Theirs)
+            it.computes(Who::Child, Whose::Theirs)
         }
     });
     let d = go!([it] {
-        it.stands_in_line(&mut top(), Who::D, Whose::Theirs);
+        it.stands_in_line(&mut top(), Who::D, Whose::Theirs, Need::Itself);
         it.closes(Who::D, Whose::Theirs)
     });
     it.picks();
     [child, d].into_iter().for_each(join);
-    is_over(&it, 3)
+    is_over(&it, 3, &[Whose::Theirs])
 }
 
 // ---- the gap ------------------------------------------------------------------------------------

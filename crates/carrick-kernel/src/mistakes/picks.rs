@@ -21,6 +21,30 @@ carrick_wire::mistakes! {
     OnlyOneOfThemIsKilled => [
         "carrick-kernel model::picks::many::a_child_joins_a_memory_that_ends" says "a thread sleeps for ever",
         "carrick-kernel model::picks::one::a_child_joins_a_memory_that_ends" says "a thread sleeps for ever"];
+    /// A memory closes, and nobody says that its frames are on their way. The first in line stood there before, and the picker takes the next one.
+    ACloseForgetsWhatComes => [
+        "carrick-kernel model::picks::many::whoever_is_first_in_line_ends" says "somebody else ends too",
+        "carrick-kernel model::picks::one::whoever_is_first_in_line_ends" says "somebody else ends too"];
+    /// A killed thread leaves the line without a page for its last word, and its partner sleeps on that.
+    ALastWordIsLost => [
+        "carrick-kernel model::picks::many::whoever_changes_the_memory_ends" says "its last word is lost, and its partner goes on",
+        "carrick-kernel model::picks::one::whoever_changes_the_memory_ends" says "its last word is lost, and its partner goes on"];
+    /// A killed thread stays in line for a page that nobody needs any more.
+    WhoeverNeedsNoPageStays => [
+        "carrick-kernel model::picks::many::whoever_needs_no_page_leaves" says "somebody ends for a page that nobody needs",
+        "carrick-kernel model::picks::one::whoever_needs_no_page_leaves" says "somebody ends for a page that nobody needs"];
+    /// The line is first come, first served also for those who only want to leave it.
+    OnlyTheFirstMayLeave => [
+        "carrick-kernel model::picks::many::whoever_is_first_in_line_ends" says "a thread sleeps for ever",
+        "carrick-kernel model::picks::one::whoever_is_first_in_line_ends" says "a thread sleeps for ever"];
+    /// The picker picks although a memory is ending that it hasn't chosen.
+    ThePickerKnowsOnlyItsOwn => [
+        "carrick-kernel model::picks::many::another_memory_ends_meanwhile" says "it picks although a memory is ending",
+        "carrick-kernel model::picks::one::another_memory_ends_meanwhile" says "it picks although a memory is ending"];
+    /// The kernel itself wants a frame when no program is left, and nobody tells it that there won't be any.
+    TheKernelWaitsForNobody => [
+        "carrick-kernel model::picks::many::nobody_is_left_to_pick" says "a thread sleeps for ever",
+        "carrick-kernel model::picks::one::nobody_is_left_to_pick" says "a thread sleeps for ever"];
     /// Only the thread that closes a process says that its CPU gives something. Nobody waits for the stack of another one.
     OnlyTheLastOneSaysThatItGives => [
         "carrick-kernel model::picks::many::a_stack_after_the_close" says "no memory, and a stack was on its way back",
