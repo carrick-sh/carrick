@@ -658,11 +658,11 @@ fn signals() {
                 RT_SIGACTION,
                 [SIGUSR2, 0, &raw mut now as u64, SET_LEN],
             ));
+            say(b"    the child ignores it ", (now.handler == IGNORE).into());
             say(
-                b"    the child ignores it ",
-                (now.handler == IGNORE).into(),
+                b"      its flags are there ",
+                (now.flags == ignored.flags).into(),
             );
-            say(b"      its flags are there ", (now.flags == ignored.flags).into());
             say(b"      its mask is there ", (now.mask != 0).into());
             exit(0)
         }
