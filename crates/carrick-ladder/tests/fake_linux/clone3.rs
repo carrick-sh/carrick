@@ -74,3 +74,33 @@ fn a_child_never_has_its_parents_handlers() {
         stop(host)
     })
 }
+/// Two numbers of one's own choice, and no process can have a 0. The first number is a mistake by itself. The second one says nothing yet:
+/// Linux first asks whether the caller may choose the first (record: `clone3-rights`), and nobody has written who may.
+#[test]
+fn only_the_first_number_is_a_mistake() {
+    const LIST: u32 = TAKES + 0x80;
+    let two = |first: u64, second: u64| first | second << 32;
+    let mut all = Family::new();
+    let begins = all.here();
+    let at_its_end = Signal::SIGCHLD.get().into();
+    all.puts(&[0, 0, 0, 0, at_its_end, 0, 0, 0, LIST.into(), 2]);
+    for (list, answer) in [
+        (two(0, 1), Errno::EINVAL),
+        (two(1, 0), Errno::ENOSYS),
+        (two(1, 1), Errno::ENOSYS),
+    ] {
+        all.0.push(Step::Store(LIST.into(), list));
+        all.asks([CLONE3, TAKES.into(), 80], answer.into());
+    }
+    all.ends();
+    alone("clone3::only_the_first_number_is_a_mistake", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "which numbers are a mistake");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 2, "what nobody has written is counted");
+        stop(host)
+    })
+}

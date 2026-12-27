@@ -1007,6 +1007,9 @@ fn an_embedder_launches_again_at_once_at_the_stream_limit() {
             let ok_code = code(&[LEAVE]);
             let bad_code = vec![0; MAX_CODE + 1];
             let mut host = in_pieces::<{ 64 << 20 }, 1>(1);
+            // Up to 50 programs are ready at once, and a turn is for nothing if its slice ends before
+            // the program's first step; on some machines nearly all turns are, when slices have no length (#5294).
+            host.stop_the_clock();
             let mut held_closes = Vec::with_capacity(STREAMS - 2);
             // Fill STREAMS - 2 streams by holding Close replies of exited output-only jobs in large batches so the
             // idle audit only runs between batches rather than after every job.

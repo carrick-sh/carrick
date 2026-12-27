@@ -40,8 +40,7 @@ const NEW: Signal = Signal::SIGUSR2;
 fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> Called<Loom<ONE>> {
     let member = its.member();
     let new = member.expects_a_thread(&mut cx.at, Begins::AtOnce);
-    let new = new.ok().expect("there is memory");
-    let its_own = new.called();
+    let (new, its_own) = new.ok().expect("there is memory");
     let ready = its.sibling(cx, |cx, _| {
         let code = ExitCode::new(0).expect("a small one");
         cx.end_thread(Status::Exited(code).into())
@@ -163,7 +162,7 @@ fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
         assert_eq!(named, Ok(()), "it's another thread of this process");
         member.thread_goes(&mut cx.at.lend(), &other);
         join_all::<ONE>();
-        let new = new.take().expect("there is memory");
+        let (new, _) = new.take().expect("there is memory");
         assert!(new.tid() >= old, "the next number that is free");
         // Somebody has to have that number still, or this stops.
         elsewhere.never_comes_a_thread(&mut cx.at, new);

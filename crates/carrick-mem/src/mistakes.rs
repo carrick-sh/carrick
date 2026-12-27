@@ -866,7 +866,7 @@ carrick_wire::mistakes! {
             says "a frame stayed behind",
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children",
-        "carrick-ladder nothing_is_left_after_two_thousand_threads"
+        "carrick-ladder threads_leave_nothing::two_thousand_exit"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (exit)",
     ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
@@ -1129,7 +1129,11 @@ carrick_wire::mistakes! {
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
-            says "the other process still waits for the lock"];
+            says "the other process still waits for the lock",
+        "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
+            says "killed owner did not finish behind computing programs",
+        "carrick-ladder robust::a_killed_owner_ends_with_many_siblings"
+            says "the fork had to finish through all three stops while the killed owner waited"];
     /// Waiting for an object page keeps list and page-table frames pinned instead of giving back all cached supplies.
     APageWaitKeepsSupplies => [
         "carrick-ladder objects::pauses::an_object_page_wait_keeps_no_supplies"

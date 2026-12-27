@@ -7,6 +7,7 @@
 //!
 //! - `set_tid_address` asks about the call, and about threads that end one by one.
 //! - `set_tid_address processes` asks what is there when a whole process ends or runs another program.
+//! - `set_tid_address unwritable` asks who is woken where the 0 can't go.
 //!
 //! **The page says that the 0 only comes if others have the same memory still.** So of a process that ends with all its threads, the
 //! last one has none, and which one is last is luck. So here somebody else has the memory too, or nobody asks.
@@ -186,6 +187,54 @@ fn sleepers() {
     }
 }
 
+/// Its number stays, because nobody may write there any more. Are those who sleep there woken all the same?
+fn unwritable() {
+    const SHARED: u64 = 0x21;
+    const PRIVATE_MEMORY: u64 = 0x22;
+    const READ: u64 = 1;
+    const READ_AND_WRITE: u64 = 3;
+    for (words, memory, rights) in [
+        (
+            &b"two sleep in a shared page, and a thread ends when one may only read there"[..],
+            SHARED,
+            READ,
+        ),
+        (b"the same in private memory", PRIVATE_MEMORY, READ),
+        (b"in a shared page, and nobody may use it", SHARED, 0),
+        (
+            b"in private memory, and nobody may use it",
+            PRIVATE_MEMORY,
+            0,
+        ),
+    ] {
+        title(words);
+        let page = must(call(
+            MMAP,
+            [0, PAGE as u64, READ_AND_WRITE, memory, u64::MAX, 0],
+        ));
+        // SAFETY: the page is there from now on, and stays. Everybody uses it as this.
+        let place = unsafe { &*(page as *const Place) };
+        place.begins();
+        BACK.store(0, Ordering::SeqCst);
+        let sleeper = Sleeper(place, 0);
+        let threads = [0, 1].map(|already| sleeper.begin(already));
+        let may = |rights| must(call(MPROTECT, [page, PAGE as u64, rights]));
+        may(rights);
+        has_left(must(clone_does(
+            A_THREAD,
+            [0; 3],
+            moves_its_place,
+            place.at(),
+        )));
+        may(READ_AND_WRITE);
+        say(b"  so many are woken ", 2 - asleep(place, 0) as i64);
+        say(b"  what is there ", place.get());
+        must(call(FUTEX, [place.at(), WAKE, ALL]));
+        threads.into_iter().for_each(Thread::join);
+        say(b"  all are back ", BACK.load(Ordering::SeqCst).into());
+    }
+}
+
 /// What both this program and its children see.
 #[derive(Clone, Copy)]
 struct Shared(&'static [Place; 4]);
@@ -252,7 +301,7 @@ fn processes() {
     // One of its threads is the last, but its parent has the same memory all the time.
     title(b"a child in its parent's memory has three threads. What is at the place of each when all have gone");
     static KEPT: [Place; 3] = [const { Place::new() }; 3];
-    static READY: AtomicU32 = AtomicU32::new(0);
+    static TELL: AtomicU64 = AtomicU64::new(0);
     extern "C" fn has_two_more(how: u64) {
         for place in &KEPT[1..] {
             must(clone_does(
@@ -263,11 +312,11 @@ fn processes() {
             ));
         }
         must(call(SET_TID_ADDRESS, [KEPT[0].at()]));
-        READY.store(1, Ordering::SeqCst);
-        match how {
-            0 => exit(0),
-            _ => sleep(),
+        if how == 0 {
+            exit(0)
         }
+        Writer(TELL.load(Ordering::SeqCst)).give(0);
+        sleep()
     }
     for (words, how) in [
         (&b"  it ends with `exit_group`"[..], 0),
@@ -275,12 +324,16 @@ fn processes() {
     ] {
         title(words);
         KEPT.iter().for_each(Place::begins);
-        READY.store(0, Ordering::SeqCst);
+        // The child has a copy of both ends. If it ends before it has said so, nobody is left who could, and its parent hears that.
+        let (told, tell) = Pipe::ends();
+        TELL.store(tell.0, Ordering::SeqCst);
         let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], has_two_more, how));
+        tell.close();
         if how == 1 {
-            until(|| READY.load(Ordering::SeqCst) == 1);
+            told.take();
             must(call(KILL, [child, SIGKILL]));
         }
+        told.close();
         say(b"    its end ", end_of(child).into());
         for place in &KEPT {
             say(b"    there ", place.get());
@@ -330,6 +383,7 @@ fn main(start: Start) {
             sleepers();
         }
         b"processes" => processes(),
+        b"unwritable" => unwritable(),
         b"after" => {}
         _ => no_such_part(),
     }

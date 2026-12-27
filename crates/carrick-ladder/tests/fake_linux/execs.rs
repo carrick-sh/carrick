@@ -13,7 +13,7 @@ const PROCESS: u32 = 2;
 const ANOTHER: u32 = 3;
 /// Who makes the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum By {
+pub(super) enum By {
     TheFirst,
     Another,
 }
@@ -310,6 +310,7 @@ fn an_exec_with_a_bad_place_for_its_farewell() {
 fn an_exec_without_memory_for_its_farewell() {
     without_memory(
         By::TheFirst,
+        Farewell::NeedsAPage,
         "execs::an_exec_without_memory_for_its_farewell",
     )
 }
@@ -318,10 +319,37 @@ fn an_exec_without_memory_for_its_farewell() {
 fn another_ones_exec_without_memory_for_its_farewell() {
     without_memory(
         By::Another,
+        Farewell::NeedsAPage,
         "execs::another_ones_exec_without_memory_for_its_farewell",
     )
 }
-fn without_memory(by: By, name: &str) {
+/// Whatever the call needs, it has before it waits for its siblings to go. They never come back, so it could no longer say ENOMEM then. All
+/// the memory goes while it waits, and it becomes the other program all the same.
+#[test]
+fn an_exec_that_waits_to_be_alone_needs_no_memory() {
+    without_memory(
+        By::TheFirst,
+        Farewell::NeedsNothing,
+        "execs::an_exec_that_waits_to_be_alone_needs_no_memory",
+    )
+}
+/// The same for a thread that isn't its process's first.
+#[test]
+fn another_ones_exec_that_waits_to_be_alone_needs_no_memory() {
+    without_memory(
+        By::Another,
+        Farewell::NeedsNothing,
+        "execs::another_ones_exec_that_waits_to_be_alone_needs_no_memory",
+    )
+}
+/// What the thread that makes the call has promised to say in the old memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Farewell {
+    /// Its last word goes into a page that nobody has written to.
+    NeedsAPage,
+    NeedsNothing,
+}
+fn without_memory(by: By, farewell: Farewell, name: &str) {
     const LENDER: u32 = 2;
     const BORROWER: u32 = 3;
     const CALLS: u64 = THIRD;
@@ -331,8 +359,10 @@ fn without_memory(by: By, name: &str) {
         other.ends();
         let mut all = Family::new();
         let execs = |all: &mut Family| {
-            // The page is still the first process's too. Nobody has written there.
-            all.0.push(Step::Call([SET_TID_ADDRESS, FAR + 0x100, 0]));
+            if farewell == Farewell::NeedsAPage {
+                // The page is still the first process's too. Nobody has written there.
+                all.0.push(Step::Call([SET_TID_ADDRESS, FAR + 0x100, 0]))
+            }
             all.comes_to(CALLS);
             all.becomes_another()
         };
@@ -355,7 +385,10 @@ fn without_memory(by: By, name: &str) {
         let lends = all.here();
         all.0.push(Step::Store(OWN, 0));
         all.lends(VFORK, borrows, BORROWER);
-        all.waits_for_one_that(BORROWER, SIGKILL);
+        match farewell {
+            Farewell::NeedsAPage => all.waits_for_one_that(BORROWER, SIGKILL),
+            Farewell::NeedsNothing => all.waits_for_a_good_one(BORROWER),
+        }
         all.waits_for_nobody();
         all.ends();
         let begins = all.here();
@@ -397,7 +430,11 @@ fn without_memory(by: By, name: &str) {
         goes(&mut host, SECOND, &[THERE]);
         assert!(
             slow.news.contains(&(1, EXITED)),
-            "an execve by {by:?} finds no memory for its farewell, and the process is killed: {:?}",
+            "an execve by {by:?} finds no memory {}: {:?}",
+            match farewell {
+                Farewell::NeedsAPage => "for its farewell, and the process is killed",
+                Farewell::NeedsNothing => "while it waits to be alone, and needs none",
+            },
             slow.news
         );
         host.let_go(THERE);

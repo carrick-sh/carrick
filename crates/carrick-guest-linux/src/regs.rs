@@ -148,6 +148,8 @@ pub trait LinuxRegs: UserRegs + Clone {
     fn thread_pointer(extra: &mut Self::Extra, to: Arg) -> Result<(), Errno>;
     /// Where the program's stack is now. It can be any number.
     fn sp(&self) -> Word;
+    /// The program goes on there, with all else as it is.
+    fn goes_on_at(&mut self, at: UserVa);
 
     /// Computes where a signal frame sits below `chosen.top`. `None` if no room in user space or bounds fail.
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces>;
@@ -346,6 +348,9 @@ mod x86_impl {
         fn sp(&self) -> Word {
             Word::from(self.rsp)
         }
+        fn goes_on_at(&mut self, at: UserVa) {
+            self.rip = at.get()
+        }
         fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
             abi::frame_below(chosen)
         }
@@ -510,6 +515,9 @@ mod arm64_impl {
         }
         fn sp(&self) -> Word {
             Word::from(self.sp)
+        }
+        fn goes_on_at(&mut self, at: UserVa) {
+            self.pc = at.get()
         }
         fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
             abi::frame_below(chosen)

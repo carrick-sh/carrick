@@ -1,7 +1,7 @@
 {
   "program": "maps_beside",
   "arch": "aarch64",
-  "program_sha256": "474dbeabbf30c71a27f303ba1575abf7018f7df8f812683ac406f3d94e7016c8",
+  "program_sha256": "f5ff6ac627da34d2dd03cd2bed5580b1c0b5fd9aff6c392d065389d4d96fa74a",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "23e0bc27577c261611d9bd16747760b742118db473182c8457d0ca6096928663",
+    "by_sha256": "67ee74905db74818158431e187718e745eada5ef1941679be1f6e72089418d85",
     "noticed": [
       64,
       98,

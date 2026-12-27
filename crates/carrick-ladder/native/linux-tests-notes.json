@@ -501,6 +501,14 @@
     "action": "leave",
     "note": "Written anew from the manual pages: `robust_list` in `crates/carrick-ladder/programs`."
   },
+  "schedaffinitysibling": {
+    "slice": "5",
+    "note": "Chooses the CPUs of another thread. The owner moved that to slice 5 on 2026-12-27."
+  },
+  "schedaffinitythreads": {
+    "slice": "5",
+    "note": "Chooses the CPUs of another thread. The owner moved that to slice 5 on 2026-12-27."
+  },
   "seccompexec": {
     "slice": "later",
     "note": "Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later."
@@ -595,6 +603,10 @@
   "vdsosymbols": {
     "slice": "later",
     "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
+  },
+  "waitidcputime": {
+    "slice": "5",
+    "note": "Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27."
   },
   "waitpgid": {
     "action": "leave",

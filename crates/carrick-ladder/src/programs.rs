@@ -11,7 +11,7 @@ use crate::{
     times::HUGE_FROM,
     toy::MAX_CODE,
 };
-use carrick_linux_abi::Call;
+use carrick_linux_abi::{Call, Features};
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -345,6 +345,14 @@ impl Input {
     }
 }
 impl Case {
+    /// What it finds of Linux on carrick. `rseq` is still off for everybody else.
+    pub fn features(&self) -> Features {
+        if ["rseq", "restarts"].contains(&self.program) {
+            Features::EVERYTHING
+        } else {
+            Features::default()
+        }
+    }
     /// Without arguments or an environment.
     pub const fn plain(program: &'static str) -> Case {
         Case {
@@ -570,10 +578,6 @@ impl Touches {
     /// Every one of them is new in each round.
     pub const fn pages(self, Rounds(rounds): Rounds) -> u64 {
         rounds as u64 * self.mib as u64 * 256
-    }
-    /// Whether carrick has all that it needs before slice 4. A single one is there from the start, so nobody makes a thread for it.
-    pub fn needs_no_thread(self) -> bool {
-        self.count == 1 || self.who == Who::Processes
     }
     /// What it writes if all of them have done this.
     pub fn says(self, Rounds(rounds): Rounds) -> String {

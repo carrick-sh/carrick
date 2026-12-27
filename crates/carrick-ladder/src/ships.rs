@@ -124,12 +124,57 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
+        test: "carrick-ladder another_container_ends_and_leaves_nothing",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
         test: "carrick-ladder nothing_is_left_after_two_thousand_children",
         why: COUNTS,
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
-        test: "carrick-ladder nothing_is_left_after_two_thousand_threads",
+        test: "carrick-ladder threads_leave_nothing::two_thousand_are_killed",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_clone3",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_execve",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_execve_other",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_exit",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_exit_group",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_return",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder threads_leave_nothing::two_thousand_robust",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
+        test: "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec",
         why: COUNTS,
         says: NOBODY_COUNTS,
     },

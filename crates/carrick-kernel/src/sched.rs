@@ -16,8 +16,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
-    wrong,
+    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
+    stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -184,7 +184,7 @@ impl<S: Sys> ThisCpu<S> {
     }
     /// Arms a 3 ms slice on this CPU if it does not already have one in the future.
     pub(crate) fn arm_slice_if_unset(&self, slice_ticks: Ticks) {
-        if self.slice_end.get().is_some() {
+        if self.slice_end.get().is_some() || stumbling().is_some_and(|test| !test.slices_end()) {
             return;
         }
         let end = Ticks(S::A::now().0.saturating_add(slice_ticks.0));
@@ -396,6 +396,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
+            trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Nudge as u64);
             A::wake(cpu)
         }
     }
@@ -1564,6 +1565,9 @@ unsafe fn leave_a_program<A: Arch>(seat: *const Seat, left: Left) {
     A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
+    // SAFETY: the caller's, and the thread is back.
+    let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    thread.got_a_cpu.store(1, Relaxed);
     if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
@@ -1750,7 +1754,7 @@ impl<A: Arch> Desk<A> {
         match action {
             PutAction::Wake(cpu) if !wrong!(QueueDoesntWake) => {
                 count::<Real<A>>(Count::Wake);
-                trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
+                trace::<Real<A>>(Event::Wake, cpu.0.into(), WakeKind::Queued as u64);
                 A::wake(cpu);
                 if wrong!(EachWakeTwice) {
                     count::<Real<A>>(Count::Wake);

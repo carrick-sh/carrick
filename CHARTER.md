@@ -65,8 +65,10 @@ commit.
 12. **At most twice as slow as Docker.** On KVM and on a Mac, a program takes at
     most twice as long as it does on native Linux in Docker, on the same host.
     Work counts, such as trips to the host for each call, are exact and block
-    every change. The comparison with Docker runs at the end of each slice, and
-    a slice that misses the target can't close. A shared host folder is compared
+    every change. The comparison with Docker runs at the end of each slice. Twice
+    Docker's time stays the goal. A program that takes between two and four times
+    as long goes on a list with its number, and only more than four times keeps a
+    slice from closing (owner, 2026-12-27). A shared host folder is compared
     with the same folder shared into Docker. On x86-64, carrick and Docker run in
     the same virtual machine, like for like. Nothing waits for a run on bare metal.
     (Owner, 2026-12-26)
@@ -136,9 +138,10 @@ straight after the proof.
   before the core is built, including running beside Linux. One small trial
   comes right after slice 2: a Windows program that prints a line and ends, next
   to a Linux one (#4699). It is there to find where the core is shaped like Linux
-  by accident. Real work on NT starts when slice 4 closes, beside slice 5 and
-  with one builder. If it slows the Linux slices down, it gives way (owner,
-  2026-12-27). The trial and the real work both stand on
+  by accident. Real work on NT needn't wait for the end of slice 4. It has one
+  builder. Until slice 4 has closed it stays in its own
+  repository and changes nothing in the core. If it slows the Linux slices down,
+  it gives way (owner, 2026-12-27). The trial and the real work both stand on
   Windows libraries that we write ourselves (owner, 2026-12-24).
 - A C interface.
 
@@ -146,7 +149,7 @@ straight after the proof.
 
 - Anything not on this page is out of scope until the first proof passes. The only
   exceptions are the NT trial above (owner, 2026-12-23) and one builder's work on
-  NT once slice 4 has closed (owner, 2026-12-27).
+  NT (owner, 2026-12-27).
 - The first proof is built as thin slices that run real programs. No subsystem
   is finished before something uses it.
 - Every rule we rely on is a type or a test, not a paragraph.

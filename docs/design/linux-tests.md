@@ -10,8 +10,8 @@ The old carrick has 564 small programs in `conformance-probes/`. Each tries one 
 |---|---|---:|
 | **2** | Children: a program forks, and waits for its children. Memory, pipes | 40 |
 | **3** | Programs from an image: `execve`, and files that nobody can change | 25 |
-| **4** | Threads, futexes and clocks | 36 |
-| **5** | Signals, job control, timers, `poll` and `epoll` | 118 |
+| **4** | Threads, futexes and clocks | 33 |
+| **5** | Signals, job control, timers, `poll` and `epoll` | 121 |
 | **6** | Files that a program can change | 109 |
 | **7** | Terminals, Unix sockets, and installing packages | 63 |
 | **8** | The network | 30 |
@@ -46,13 +46,13 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 
 `accessx`, `closedstdio`, `devnullseek`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
-## Programs that slice 4 must pass (29)
+## Programs that slice 4 must pass (26)
 
-`altstacktid`, `clockgetres`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexrealtime`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `schedaffinitysibling`, `schedaffinitythreads`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`, `waitidcputime`
+`altstacktid`, `clockgetres`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexrealtime`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`
 
-## Programs that slice 5 must pass (118)
+## Programs that slice 5 must pass (121)
 
-`abortdeath`, `alarmretval`, `blockingpipewrite`, `brkbeyondbreak` (arm64 only), `bsd_signal_xlate`, `childrusage`, `childsubreaper`, `clone3exithandled`, `clone3pidfdsig`, `clone3signalflight`, `cloneexithandled`, `cloneexitsig`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollexclusive`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `eventfdsignalmatrix`, `execsig`, `execvereset`, `faultaddr`, `forkchildkernelcow`, `forkexecstorm`, `forkprotectexec`, `forksigwalk`, `forksleepfork`, `futexcheckpointexit`, `futexforkrequeue`, `futexforkwakegroups`, `futexwaiterstates`, `itimer`, `itimerprofidle`, `killchld`, `killfault`, `killgroup`, `killreap`, `killrt`, `killtarget`, `maskfork`, `mprotectexec`, `mremapshrink`, `mtforkcorrupt`, `mtsigrelease`, `nanosleeprem`, `nativebrk` (arm64 only), `nxwritableimage` (arm64 only), `pauseeintr`, `pauseinterrupt2`, `pendingunblock`, `pidnsinitsig`, `pidnswait`, `pipelargewrite`, `pollevent`, `ppollunblock`, `preemptsigstorm`, `procladder`, `procladder_mt`, `proclife`, `procselfstatleader`, `procsignalmask`, `procsignalmulti`, `procstat`, `procstatstate`, `ringclockchild`, `roprotect`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `rtsigtimedwaitsiginfo`, `saresethand`, `selectnfds`, `selecttimeout`, `selfraise`, `setpgidparentgroup`, `shmnestedfork`, `sigactionresetinfo`, `sigbadstack`, `sigchld`, `siginfo`, `signalexit`, `signalfd4`, `signalfdread`, `signals`, `sigpairrace`, `sigpipewrite`, `sigqueueusr1`, `sigreenter`, `sigstopjobcontrol`, `sigsuspendxthread`, `sigtimedwaitintr`, `sigunblockpending`, `sigwaitalarm`, `sigwaitblock`, `sigwaitmatrix`, `sigwaitthread`, `tgsigqueue`, `threadstatstate`, `timeclock`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `waitidspec`, `waitrestart`, `waitsiblingsigchld`, `windowcoherence` (change it first), `xprocsigign`, `xsignal`, `xthreadsig`
+`abortdeath`, `alarmretval`, `blockingpipewrite`, `brkbeyondbreak` (arm64 only), `bsd_signal_xlate`, `childrusage`, `childsubreaper`, `clone3exithandled`, `clone3pidfdsig`, `clone3signalflight`, `cloneexithandled`, `cloneexitsig`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollexclusive`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `eventfdsignalmatrix`, `execsig`, `execvereset`, `faultaddr`, `forkchildkernelcow`, `forkexecstorm`, `forkprotectexec`, `forksigwalk`, `forksleepfork`, `futexcheckpointexit`, `futexforkrequeue`, `futexforkwakegroups`, `futexwaiterstates`, `itimer`, `itimerprofidle`, `killchld`, `killfault`, `killgroup`, `killreap`, `killrt`, `killtarget`, `maskfork`, `mprotectexec`, `mremapshrink`, `mtforkcorrupt`, `mtsigrelease`, `nanosleeprem`, `nativebrk` (arm64 only), `nxwritableimage` (arm64 only), `pauseeintr`, `pauseinterrupt2`, `pendingunblock`, `pidnsinitsig`, `pidnswait`, `pipelargewrite`, `pollevent`, `ppollunblock`, `preemptsigstorm`, `procladder`, `procladder_mt`, `proclife`, `procselfstatleader`, `procsignalmask`, `procsignalmulti`, `procstat`, `procstatstate`, `ringclockchild`, `roprotect`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `rtsigtimedwaitsiginfo`, `saresethand`, `schedaffinitysibling`, `schedaffinitythreads`, `selectnfds`, `selecttimeout`, `selfraise`, `setpgidparentgroup`, `shmnestedfork`, `sigactionresetinfo`, `sigbadstack`, `sigchld`, `siginfo`, `signalexit`, `signalfd4`, `signalfdread`, `signals`, `sigpairrace`, `sigpipewrite`, `sigqueueusr1`, `sigreenter`, `sigstopjobcontrol`, `sigsuspendxthread`, `sigtimedwaitintr`, `sigunblockpending`, `sigwaitalarm`, `sigwaitblock`, `sigwaitmatrix`, `sigwaitthread`, `tgsigqueue`, `threadstatstate`, `timeclock`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `waitidcputime`, `waitidspec`, `waitrestart`, `waitsiblingsigchld`, `windowcoherence` (change it first), `xprocsigign`, `xsignal`, `xthreadsig`
 
 ## Programs that slice 6 must pass (109)
 
@@ -570,8 +570,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `rtsigqueueinfoxthread` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid`, `rt_sigqueueinfo`, `rt_sigreturn` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `rtsigtimedwaitsiginfo` | 5 | `getpid`, `getuid`, `rt_sigqueueinfo`, `rt_sigtimedwait` | — | yes, exit [0] | — | — | keep | — |
 | `saresethand` | 5 | `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
-| `schedaffinitysibling` | 4 | `clock_gettime`, `clone`, `futex`, `getpid`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `schedaffinitythreads` | 4 | `clock_gettime`, `clone`, `futex`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `schedaffinitysibling` | 5 | `clock_gettime`, `clone`, `futex`, `getpid`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | Chooses the CPUs of another thread. The owner moved that to slice 5 on 2026-12-27. |
+| `schedaffinitythreads` | 5 | `clock_gettime`, `clone`, `futex`, `gettid`, `sched_getaffinity`, `sched_setaffinity` | — | yes, exit [0] | — | multi-thread | keep | Chooses the CPUs of another thread. The owner moved that to slice 5 on 2026-12-27. |
 | `schedgetattr` | later | `sched_getattr` | — | yes, exit [0] | — | — | keep | — |
 | `schedparam` | later | `sched_get_priority_max`, `sched_get_priority_min`, `sched_getparam`, `sched_getscheduler`, `sched_rr_get_interval` | — | yes, exit [0] | — | — | keep | — |
 | `schedprio` | later | `getpriority`, `sched_getparam`, `sched_getscheduler`, `sched_setparam`, `sched_setscheduler`, `setpriority` | — | yes, exit [0] | — | — | keep | — |
@@ -690,7 +690,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `vfs_mount_rw` | 6 | `close`, `fcntl`, `fstat`, `getdents64`, `link`, `lseek`, `open`, `read`, `rename`, `unlink` | `/dev`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
 | `vmsplicepipe` | 6 | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
 | `waitexitstorm` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `waitidcputime` | 4 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | — |
+| `waitidcputime` | 5 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27. |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitidspec` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitpgid` | 2 | `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `wait4` in `crates/carrick-ladder/programs`. |

@@ -17,6 +17,12 @@ carrick_wire::mistakes! {
     AnExecTakesASpare => ["carrick-ladder a_start_costs_exactly_this" says "25 rounds of exec on 1 CPUs"];
     /// A program is killed when the next one is all there but for its first step. That one's memory never comes back.
     AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_at_each_wait" says "frames are out"];
+    /// It takes a bit more memory once its siblings have gone. If there is none, the old program hears so, and is left without its threads.
+    AloneNeedsMemory => [
+        "carrick-ladder execs::an_exec_that_waits_to_be_alone_needs_no_memory"
+            says "an execve by TheFirst finds no memory while it waits to be alone, and needs none",
+        "carrick-ladder execs::another_ones_exec_that_waits_to_be_alone_needs_no_memory"
+            says "an execve by Another finds no memory while it waits to be alone, and needs none"];
     /// The thread is called as its new program before that one is there. If there never is one, the old program has the name.
     ANameComesTooEarly => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "what /renamed is called"];
     /// The process is never told that its new program may have more threads.
@@ -55,7 +61,9 @@ carrick_wire::mistakes! {
     /// It has the process's number, and its old one still leads to it.
     TheOldNumberStays => ["carrick-ladder execs::an_exec_waits_for_a_sibling_in_each_wait"
         says "a number is still taken, and the whole family has gone",
-        "carrick-ladder execs::execs_leave_nothing" says "what is out after 1,000 and after 2,000"];
+        "carrick-ladder execs::execs_leave_nothing" says "what is out after 1,000 and after 2,000",
+        "carrick-ladder nothing_is_left_of_a_crowd_beside_an_exec"
+        says "what a process has after 100 times beside a crowd, and after 200, on 1 CPUs"];
     /// Its old number is nobody's before it has the process's. Whoever has found nobody there and then goes by the process's number
     /// means the first thread, which has gone.
     TheNameComesInTwoHolds => ["carrick-kernel model::names::one::a_name_beside_a_signal_for_it"

@@ -515,7 +515,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 - **A thread keeps one count on its space for its whole life,** in the field `cx.space`, which only `commit_space` changes. Counting at each call would make every thread of a process fight over one number. So objects that copy, such as `Stream::read` and `write`, take `at`, `me` and an `Until`, and never the whole `Cx`. A list of a folder needs that anyway, because it copies while the folder's position is locked.
 - **The control thread has no program.** A `Thread` holds its process and role in `program: Option<Program>`, and only a thread that has one can make a `Cx`. So no code for programs can run on the control thread by mistake. *(slice 1)*
-- **A command from the host is carried out, however busy the programs are.** There are no time slices yet, so a program that computes keeps its CPU, and the control thread might never get one. But a command interrupts a CPU. On its way back to a program, that CPU looks whether another thread is ready. If so, `give_way` puts the program at the end of the run queue. The control thread goes to the front of it, and so does a thread that was killed, because both are done with the CPU soon and by themselves, and never wait for their turn twice. So does a thread that has waited for memory on its way back, for that one time: it may have a turn that others wait for (#4964). Nobody else does. Everything else is first come, first served. *(slice 1)*
+- **A command from the host is carried out, however busy the programs are.** A program that computes keeps its CPU for a whole slice, and the control thread shouldn't have to wait for that. So a command interrupts a CPU. On its way back to a program, that CPU looks whether another thread is ready. If so, `give_way` puts the program at the end of the run queue. The control thread goes to the front of it, and so does a thread that was killed, because both are done with the CPU soon and by themselves, and never wait for their turn twice. So does a thread that has waited for memory on its way back, for that one time: it may have a turn that others wait for (#4964). Nobody else does. Everything else is first come, first served. *(slice 1)*
   - **This isn't fairness.** Only an interrupt or a kill makes a program give way, so a new program may wait for as long as the others compute. Slice 2's `sched_yield` and slice 4's time slices leave the CPU by the same `give_way`.
   - **The CPU itself remembers that something has come,** in `ThisCpu::came`, until it has looked for a thread. An interrupt, an answer of the host and a time all count. Going by interrupts alone isn't enough. The host sends none if a call has just taken the answer. A time may be over before its alarm has rung. And if a thread's wait ends as it leaves its CPU, it goes on there first, and may be long in the kernel.
   - **A thread that goes to the front counts too, whoever has put it there.** A program may kill another one from a call, and then nothing comes to its CPU at all. So the CPU where that happens looks as well, or the killed one would keep its memory for as long as its killer computes. But if another CPU has been woken and hasn't got a thread yet, that one takes it, and the killer keeps its own.
@@ -658,7 +658,7 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
 
-**A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything but `rseq`, which nobody has written yet. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
+**A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything but `rseq`, which has not run on every backend yet. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
@@ -752,7 +752,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machines that use it, and `docs/linux.md` says how. Nobody inside a machine can.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. On an M4 HVF runs Debian's and Alpine's programs from a mapped file.
-- *The kernel says what it will use* (slice 4, #5146). KVM brings each 4 KiB of an image by itself, and each costs a trip out of the machine. In a virtual machine on x86-64 that is about 40 µs, and a sort that reads 98 MB spent a third of its time there. So the first use of each 256 KiB of an image is a request, `Arch::wanted_soon`, and KVM brings all of it at once with `KVM_PRE_FAULT_MEMORY`. The bits that say what has been asked belong to the machine: a fork, another container and the next exec find them. It is asked at the top level, with no lock held. A host that can't do it says so once, or its boot record says so at once, as on a Mac and on a soft CPU. Then nobody asks. Bringing the whole image at once was tried, and it made `/bin/true` five times as slow.
+- *The kernel says what it will use* (slice 4, #5146). KVM brings each 4 KiB of an image by itself, and each costs a trip out of the machine. In a virtual machine on x86-64 that is about 40 µs, and a sort that reads 98 MB spent a third of its time there. So the first time that a program uses a page of one of an image's 256 KiB, that is a request, `Arch::wanted_soon`, and KVM brings all of it at once with `KVM_PRE_FAULT_MEMORY`. The bits that say what has been asked belong to the machine: a fork, another container and the next exec find them. It is asked at the top level, with no lock held. A host that can't do it says so once, or its boot record says so at once, as on a Mac and on a soft CPU. Then nobody asks. If the host can't read a page of them, the wish is dropped, and the embedder can see how often that was (`Machine::image_misses`). The machine ends only if a program uses such a page. A copy between the kernel and a mapped file doesn't ask, and neither does the kernel's own look at an image's tables: those pages come one by one. A stop waits until the host has brought all 64 pages. Bringing the whole image at once was tried, and it made `/bin/true` five times as slow.
 
 **Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).
 
@@ -764,7 +764,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 ## 7. The build plan
 
-**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and its timed programs take at most twice Docker's time. Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
+**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and none of its timed programs takes more than four times Docker's time. Those that take more than twice as long are on a list (CHARTER.md, point 12). Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
 
 | | Demonstration | The soft engines, beside it | Rough size, lines |
 |---|---|---|---:|
@@ -868,7 +868,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Counts, on every change.** A test does an operation many times and compares the counters of 4.1 with exact numbers. That needs no quiet machine and finds the cause, not only the symptom. A number changes only in the pull request that means to change it, which says why.
 
-**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The median ratio may be 2.0 at most, for each program by itself. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
+**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The goal is a median ratio of 2.0 at most, for each program by itself. One between 2.0 and 4.0 goes on a list, and more than 4.0 keeps the slice open. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
 
 | Slice | Exact counts | Timed |
 |---|---|---|
@@ -962,11 +962,12 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 |---|---|---|---|
 | **Save** | The lane's own tests on the fake CPU, and its loom models. For a soft engine, its harness | any laptop. An engine needs Linux on its own CPU | 1 min |
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Every test, the exact counts among them, and the planted mistakes that the change can reach. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
+| **Pull request** | The quick set: every test but the slowest, the exact counts among them, and the planted mistakes that the change is about | hosted Linux, with KVM on x86-64, and on arm64 | 10 min |
+| **Before a batch** | The full set, if the change touches more than `scripts/quick.list` has: Miri, the soft arm64 CPU, the kernel that ships, and each mistake that the change can reach | the same | an hour |
 | **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
-**Not there yet.** A pull request doesn't go by lanes. It plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
+**Not there yet.** A pull request doesn't go by lanes. In the full set it plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
 - **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
@@ -985,7 +986,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
 - **An import is two commits,** copy then trim. Whoever writes the Linux part may look things up in the old `kernel/src/dispatch`, but its shape is no model (owner, 2026-12-23).
 
-**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
+**What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 
 ### Lanes
 
@@ -1000,7 +1001,7 @@ A lane is work that goes on beside the others for good, with its own files, test
 | **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
 
 - **Why the others wait for slice 5:** until then each family still changes waiting, signals or threads. From slice 5 on `pipe`, `signal` and `family` can leave the core lane too.
-- **NT is no lane yet.** From the end of slice 4 on, one builder works on it in NT's own crates (charter). What it needs from the core goes through the core lane, and gets there without a word about NT.
+- **NT is no lane yet.** One builder works on it in NT's own repository, and changes nothing in the core before slice 4 has closed (charter). What it needs from the core after that goes through the core lane, and gets there without a word about NT.
 - **The files lane works ahead.** Slices 4 and 5 have no work on files, so it goes on with slice 6's writable layer. What needs threads or signals there waits for slice 5.
 - **Why speed isn't called hardware virtualization:** `carrick-kvm` and `carrick-hvf` are thin. The time goes into exits, flushes and wakes that the shared kernel causes. So this lane overlaps the others most.
 - **Interfaces are settled before the work splits,** in a pull request of their own with signatures that compile, as F0 does for slice 2. The core lane's owner is their keeper.
@@ -1072,7 +1073,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change, and times block the close of a slice | I had only a few limits, for single programs |
 | 11 | **Soft CPUs finish the proof inside a limit,** set from measurements | I proposed under 10 times native for calls |
 | 12 | **NUMBER, BYTES, STACK and CLEAN** join the rules, and tools catch the habits of 3.1 | new |
-| 13 | **Pull requests start from `main` and never stack.** At most four builders at a time | I had planned seven at once |
+| 13 | **Pull requests start from `main`,** but for one that needs another open one: that goes on top of it, as a stack (owner, 2026-12-27; `AGENTS.md`). At most four builders at a time | I had planned seven at once |
 | 14 | **macOS 15 stays the promise,** though we have tested only macOS 27 on an M4 | I had asked whether to narrow it |
 | 15 | **Slice 9 decides** how live folders and the speed target fit together | I had asked now |
 
@@ -1084,7 +1085,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** NT code before slice 4 closes, but for the trial after slice 2 (#4699). From then on one builder works on it, as the charter says. 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** changes for NT in the core before slice 4 closes, but for the trial after slice 2 (#4699). One builder works on NT in its own repository until then, as the charter says. 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 

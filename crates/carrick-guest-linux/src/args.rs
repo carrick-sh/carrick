@@ -22,8 +22,8 @@ use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
     CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind,
-    WaitidBounds, WaitsFor, Word,
+    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
+    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -34,6 +34,7 @@ use core::{
     cmp::Ordering,
     marker::PhantomData,
     mem::offset_of,
+    num::NonZeroU64,
     ops::{Deref, Range},
 };
 
@@ -423,11 +424,7 @@ impl PlaceOfCloneRecord {
             return Err(Errno::E2BIG.into());
         }
         let all = range(self.at.0, len).ok_or(Errno::EFAULT)?;
-        let copied = copied_with_what_is_behind(cx, all);
-        let (record, behind) = copied.map_err(|why| not_copied(cx, why))?;
-        if behind == Behind::Something && !wrong!(NonsenseBehindTheEndIsFine) {
-            return Err(Errno::E2BIG.into());
-        }
+        let record = record_without_more(cx, all)?;
         let chosen = record.chosen_tids(size)?;
         if let Some(chosen) = chosen {
             can_be_chosen(cx, chosen)?
@@ -442,7 +439,23 @@ impl PlaceOfCloneRecord {
         })
     }
 }
-/// Whether a child could have all of these numbers.
+/// The record, if a program asks for nothing behind its end. What is behind comes first, also if nobody can read the record (record:
+/// `clone3-order`).
+fn record_without_more<S: Sys>(cx: &mut Cx<'_, S>, all: UserRange) -> Result<CloneRecord, Early> {
+    let known = all.len().min(size_of::<CloneRecord>());
+    let (known, behind) = must(all.split_at(known), "no more than there is");
+    if wrong!(TheRecordComesFirst) {
+        let first: Result<CloneRecord, _> = copied_once(cx, known);
+        first.map_err(|why| not_copied(cx, why))?;
+    }
+    let is_more = asks_for_more(cx, behind);
+    if is_more.map_err(|why| not_copied(cx, why))? && !wrong!(NonsenseBehindTheEndIsFine) {
+        return Err(Errno::E2BIG.into());
+    }
+    Ok(copied_once(cx, known).map_err(|why| not_copied(cx, why))?)
+}
+/// Whether a child could have the first of these numbers. Linux looks at the next one only if the caller has the right to choose the one before
+/// it, and nobody has written that yet (record: `clone3-rights`).
 fn can_be_chosen<S: Sys>(
     cx: &mut Cx<'_, S>,
     ChosenTids { at, count }: ChosenTids,
@@ -457,33 +470,47 @@ fn can_be_chosen<S: Sys>(
         from.get(&mut cx.at, &cx.me, &must(to, "no more than the most"))
     });
     let list = list.map_err(|why| not_copied(cx, why))?;
-    if list.iter().take(count).all(|one| one.is_possible()) {
+    let looks_at = if wrong!(EachChosenNumberCounts) {
+        count
+    } else {
+        1
+    };
+    if list.iter().take(looks_at).all(|one| one.is_possible()) {
         Ok(())
     } else {
         Err(Errno::EINVAL.into())
     }
 }
 
-/// What a program has behind the last byte that this kernel knows of a record.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Behind {
-    OnlyZeros,
-    Something,
-}
-fn copied_with_what_is_behind<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    all: UserRange,
-) -> Result<(CloneRecord, Behind), AccessError> {
-    let mut from = Transfer::new(&cx.space, all);
-    let record = received(|to| {
-        let to = to.part(0, from.left().min(size_of::<CloneRecord>()));
+/// The first bytes of a record. The rest of it is zeros.
+fn copied_once<S: Sys, T: Record>(cx: &mut Cx<'_, S>, known: UserRange) -> Result<T, AccessError> {
+    let mut from = Transfer::new(&cx.space, known);
+    received(|to| {
+        let to = to.part(0, from.left());
         from.get(&mut cx.at, &cx.me, &must(to, "no longer than what we know"))
-    })?;
-    /// A record can be a page long, so nobody has all of it on the stack.
+    })
+}
+/// A record can be a page long, so nobody has all of it on the stack: only so many bytes of it at a time.
+const PIECE: NonZeroU64 = NonZeroU64::new(64).unwrap();
+/// Whether a program has anything but zeros behind the last byte that this kernel knows of a record.
+///
+/// The first piece ends where an address can be divided by [`PIECE`], and so does each other one. So none lies in two pages, and what is in
+/// the first page counts, also if nobody can read the next one (record: `clone3-order`).
+fn asks_for_more<S: Sys>(cx: &mut Cx<'_, S>, behind: UserRange) -> Result<bool, AccessError> {
     type Piece = [Word; 8];
+    const _: () = check(
+        size_of::<Piece>() as u64 == PIECE.get(),
+        "a piece has room for it",
+    );
+    let mut from = Transfer::new(&cx.space, behind);
+    let mut len = if wrong!(APieceLiesInTwoPages) {
+        size_of::<Piece>()
+    } else {
+        index(behind.to_a_multiple_of(PIECE))
+    };
     while from.left() > 0 {
         let piece: Piece = received(|to| {
-            let to = to.part(0, from.left().min(size_of::<Piece>()));
+            let to = to.part(0, from.left().min(len));
             from.get(
                 &mut cx.at,
                 &cx.me,
@@ -491,10 +518,11 @@ fn copied_with_what_is_behind<S: Sys>(
             )
         })?;
         if piece.iter().any(|&word| word != Word::ZERO) {
-            return Ok((record, Behind::Something));
+            return Ok(true);
         }
+        len = size_of::<Piece>()
     }
-    Ok((record, Behind::OnlyZeros))
+    Ok(false)
 }
 
 /// How long the program thinks that a record is: [`Arg::length_of`].
@@ -736,6 +764,26 @@ impl<T: Record> Place<T> {
         done.map_err(|why| not_copied(cx, why))
     }
 }
+impl<T> Place<T> {
+    /// So many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn behind(&self, at: usize) -> Option<UserVa> {
+        let start = self.at?.get().checked_add(at as u64)?;
+        UserVa::new(start)
+    }
+    /// One part of it, so many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn put_part<S: Sys, P: Gives>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        at: usize,
+        part: P,
+    ) -> Result<(), NotCopied> {
+        give(cx, self.behind(at), part)
+    }
+}
 impl Place<SigInfo> {
     /// The two parts that `waitid` writes. The four bytes between them, and all that come behind them, stay as they are.
     pub(crate) fn put_news<S: Sys>(
@@ -753,21 +801,38 @@ impl Place<SigInfo> {
         self.put_part(cx, what_at, what)?;
         self.put_part(cx, child_at, child)
     }
-    /// One part of it, so many bytes behind its start.
-    ///
-    /// Bare: an offset in bytes, which the record has worked out itself.
-    fn put_part<S: Sys, P: Gives>(
+}
+/// `struct rseq` stays where it is as long as its thread has it, and each of these is one step there.
+impl Place<RseqArea> {
+    pub(crate) fn of_a_thread(at: UserVa) -> Self {
+        Place {
+            at: Some(at),
+            what: PhantomData,
+        }
+    }
+    /// Where the sequence is described that the thread says it's in, or 0.
+    pub(crate) fn sequence<S: Sys>(&self, cx: &mut Cx<'_, S>) -> Result<Word, NotCopied> {
+        let at = self.behind(offset_of!(RseqArea, sequence));
+        let what = PhantomData;
+        Place { at, what }.get(cx)
+    }
+    /// It's in none any more.
+    pub(crate) fn is_in_no_sequence<S: Sys>(&self, cx: &mut Cx<'_, S>) -> Result<(), NotCopied> {
+        self.put_part(cx, offset_of!(RseqArea, sequence), Word::ZERO)
+    }
+    pub(crate) fn runs_on<S: Sys>(
         &self,
         cx: &mut Cx<'_, S>,
-        at: usize,
-        part: P,
+        cpus: RseqCpus,
+        place: RseqPlace,
     ) -> Result<(), NotCopied> {
-        let start = self
-            .at
-            .and_then(|base| base.get().checked_add(at as u64))
-            .and_then(UserVa::new);
-        give(cx, start, part)
+        self.put_part(cx, offset_of!(RseqArea, cpus), cpus)?;
+        self.put_part(cx, offset_of!(RseqArea, place), place)
     }
+}
+/// Where the program says that something is, in a record of its own. It's no better than an address in a register.
+pub(crate) fn named_there<T: Record>(at: Word) -> Place<T> {
+    left_in_memory(at).place()
 }
 /// As Linux does it: whole numbers, one after the other, or byte by byte. So if the end of the record has no place, the program may have
 /// what comes before.

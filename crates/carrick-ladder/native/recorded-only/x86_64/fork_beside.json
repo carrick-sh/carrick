@@ -1,7 +1,7 @@
 {
   "program": "fork_beside",
   "arch": "x86_64",
-  "program_sha256": "b234d977fa9d193cbabf0aaa78e150151c727e8f6b4d9811c3fd66e3b837698b",
+  "program_sha256": "7f43d0863d9db7cda369b1dd2af4717c3a67f189273023161947a977687008ab",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "eb6f18092a172af3bf5187d8d5b10cedeafbc9078166cb55169434420ae35cfb",
+    "by_sha256": "14d804d46701eacf3743d9516a9fd8214eeb1582e8277ac9dd4c578e9a594486",
     "noticed": [
       1,
       9,
