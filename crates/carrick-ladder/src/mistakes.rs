@@ -1,5 +1,7 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A hundred rounds have one fault too many. That is 4.01 in each and not 4, and somebody calls it 4.
+    ACountIsRounded => ["carrick-ladder rounds::tests::one_more_in_a_hundred_rounds_shows" says "is as good as"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];

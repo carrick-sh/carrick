@@ -384,9 +384,12 @@ carrick_wire::mistakes! {
         "carrick-ladder a_fork_costs_exactly_this" says "100 rounds of fork [0, 0, 0, 0] on 1 CPUs"];
     /// Whoever goes through new memory in order takes a fault for each page.
     ATouchBringsOnlyItself => ["carrick-ladder rows::new_pages_in_order_come_together" says "faults at page 3",
+        "carrick-ladder a_new_page_costs_exactly_this" says "Fault: 64 in each round, and not 1",
         "carrick-ladder first_touch_makes_no_exit" says "what the 100 MiB cost"];
     /// Whoever touches one page here and one there gets 64 pages each time.
     ATouchAlwaysBringsMany => ["carrick-ladder rows::new_pages_here_and_there_come_alone" says "page 0"];
+    /// Memory goes that nobody has touched, such as a thread's stack, and every CPU flushes for it.
+    WhatNobodyTouchedIsFlushed => ["carrick-ladder what_nobody_waits_for_costs_exactly_this" says "Flush: 1 in each round, and not 0"];
     /// A touch brings pages from behind the end of its mapping, where there may be another one with other rights.
     ATouchGoesPastItsMapping => [
         "carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping",

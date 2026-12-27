@@ -1084,20 +1084,23 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 - **All 36 programs and ours,** also as a second container beside one that ends.
 - **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
 
-**Counts that must be exact before a timing is worth taking.** *(These are my predictions, but for the zeros, which are fixed.)*
+**Counts that must be exact before a timing is worth taking.** The program is `thread_costs`, and the tests are those in `tests/children.rs` that end with `costs_exactly_this` and are about threads.
 
 | What | Calls | Faults | Flushes | Copied pages | Switches | Wakes |
 |---|---|---|---|---|---|---|
 | A lock that nobody else wants, taken and given back | 0 | 0 | 0 | 0 | 0 | 0 |
 | A wake that finds nobody | 1 | 0 | 0 | 0 | 0 | 0 |
 | From one thread to another and back, on one CPU | 4 | 0 | 0 | 0 | 2 | 0 |
-| … on two | 4 | 0 | 0 | 0 | 2 at most, for the thread that sleeps each time | 2 at most |
-| A thread's whole life in memory that has been touched: made, ends, is waited for | 3 at most | 0 | 0 | 0 | 2 at most | 2 at most |
+| … on two | 4, and 6 at most | 0 | 0 | 0 | 2 at most, for the thread that sleeps each time | 2 at most |
+| A thread's whole life in memory that has been touched: made, ends, is waited for | 3, and on two CPUs 4 at most | 0 | 0 | 0 | 2 at most | 2 at most |
 | A new page, whatever number of threads there is | 0 | 1 | 0 | 0 | 0 | 0 |
+| 64 new pages in order, from the first one up, once 64 before them are touched | 0 | 1 | 0 | 0 | 0 | 0 |
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each turn also pays for the first read of the file, as somebody who starts a container does. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
+Two of these were predicted lower for two CPUs. A number is new before anybody is woken for it. So a wake may come late, find somebody who sleeps for the next one already, and make it ask once more. **No count shows an alarm.** The test sees only that nobody else gets the CPU.
+
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each of carrick's turns pays for the first read of the file, as somebody who starts a machine does. Docker's turns don't, but for the first one: they share one host, and it keeps the file in its memory. That counts against us, and we leave it so. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too.
 
 **The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
 
@@ -1106,7 +1109,9 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | 2 | 1.88 | 1.21 |
 | 4 | 2.36 | 1.71 |
 
-The largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
+On an M4 with macOS 27 the same line took 1.04 times as long as in Docker with 2 CPUs, and 1.09 times with 4 *(the director's run of #5221)*.
+
+On KVM the largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 

@@ -1,5 +1,8 @@
 //! What can go wrong in `process.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// With more than one CPU, whoever makes a thread is queued twice for nothing. A thread's life takes at least one turn there and at
+    /// most two, so these are the fewest that always show.
+    AThreadTakesTwoMore => ["carrick-ladder a_threads_life_costs_exactly_this" says "in the machine's whole life, and"];
     /// A child has its number and all else that its family needs, and then the kernel has no memory for it. Nobody else gets that
     /// number again.
     FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
