@@ -6,22 +6,26 @@
 //! every thread, and allocators count for each CPU with it.
 //!
 //! The Linux man-pages have no page for this call. What is asked here comes from the page rseq(2) that its author's library `librseq`
-//! has, and from nothing else of that library. The page leaves open what a child, a thread and a new program have of it, and what becomes
-//! of whoever describes a sequence that is none. Real Linux has answered that.
+//! has, and from nothing else of that library. Its licence is the one of the Linux man-pages (`Linux-man-pages-copyleft`). The page leaves
+//! open what a child, a thread and a new program have of it, and what becomes of whoever describes a sequence that is none. Real Linux has
+//! answered that.
 //!
 //! - `rseq` asks what may be registered, and what the kernel writes there.
 //! - `rseq sequence` asks when a sequence is left. It's an endless loop, so nothing else ends it. In `rseq moved` another thread moves this
 //!   one to another CPU meanwhile.
 //! - `rseq signal` asks what a handler makes of a sequence.
-//! - `rseq vfork` and `rseq vm` ask what a child has of it that shares its parent's memory.
+//! - `rseq vfork` and `rseq vm` ask what a child has of it that shares its parent's memory. `vm` also asks about one that its parent waits
+//!   for, with a copy of the memory.
 //! - `rseq wrong` asks how a program ends that has broken its record or its sequence.
 //! - `rseq otherwise` asks what carrick does in another way on purpose, and what nobody can ask who listens to the calls: whether the
-//!   kernel writes its numbers again on the same CPU, and what a program's handlers hear of a broken sequence.
+//!   kernel writes its numbers again on the same CPU, and what a program's handlers hear of a broken sequence. It also asks about a page
+//!   that somebody has to fetch in the middle of a sequence, with userfaultfd(2), which carrick hasn't got.
 //!
 //! All but `signal` need two CPUs.
 //!
-//! **Two versions of Linux differ** in what they think of a sequence that is odd and could be used all the same. The program says 1 there
-//! if the kernel does what 7.0 does. It also does if `uname` says that this is an older one, and it does what 6.12 does.
+//! **Two versions of Linux differ** in what they think of a sequence that is odd and could be used all the same. The program says what
+//! 7.0 does. If `uname` says that this is an older one, and it does what 6.12 does, the program says the same. Whatever else it does is said
+//! as it is. carrick has to do as 7.0 does, so there the answer of 6.12 is wrong.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -262,7 +266,7 @@ fn registered() {
     let refused = (LEN + 1..=160).filter(|len| takes(*len) == EINVAL).count();
     let all = 160 - LEN as u32;
     as_seven(
-        b"  1 if every length up to 160 beyond that is EINVAL, as in 7.0 ",
+        b"  of the 128 lengths up to 160 beyond that, so many are EINVAL ",
         refused as u32,
         all,
         0,
@@ -429,6 +433,17 @@ core::arch::global_asm!(
     "moves_itself_to:",
     "xor eax, eax",
     "ret",
+    ".globl reads_there",
+    "reads_there:",
+    "mov [rdi], rsi",
+    ".globl reads_there_from",
+    "reads_there_from:",
+    "mov rax, [rdx]",
+    "nop",
+    ".globl reads_there_to",
+    "reads_there_to:",
+    "xor eax, eax",
+    "ret",
     // This CPU's instructions may begin anywhere.
     ".p2align 2",
     "nop",
@@ -489,6 +504,17 @@ core::arch::global_asm!(
     "moves_itself_to:",
     "mov x0, #0",
     "ret",
+    ".globl reads_there",
+    "reads_there:",
+    "str x1, [x0]",
+    ".globl reads_there_from",
+    "reads_there_from:",
+    "ldr x3, [x2]",
+    "nop",
+    ".globl reads_there_to",
+    "reads_there_to:",
+    "mov x0, #0",
+    "ret",
     // And this one's may not.
     ".byte 0",
     ".long 0x5ca1ab1e",
@@ -515,6 +541,10 @@ unsafe extern "C" {
     fn moves_itself(place: *const AtomicU64, which: u64, len: u64, mask: *const u64) -> u64;
     fn moves_itself_from();
     fn moves_itself_to();
+    /// The same with one look at this address, and no call.
+    fn reads_there(place: *const AtomicU64, which: u64, address: u64) -> u64;
+    fn reads_there_from();
+    fn reads_there_to();
     fn goes_on_here();
     fn goes_on_at_an_odd_place();
 }
@@ -605,20 +635,22 @@ fn end_with(sequence: u64) -> u32 {
 fn a_child(words: &[u8], sequence: u64) {
     say(words, end_with(sequence).into())
 }
-/// The first number of the release.
-fn version() -> u64 {
+/// Is this a Linux before 7.0? carrick says that it's 6.12, and does as 7.0 does.
+fn is_older() -> bool {
     const UNAME: u64 = number(63, 160);
     /// `struct utsname` has six texts. The third is the release.
     const TEXT: usize = 65;
     let mut name = [0u8; 6 * TEXT];
     must(call(UNAME, [name.as_mut_ptr() as u64]));
-    let digits = name[2 * TEXT..].iter().take_while(|c| c.is_ascii_digit());
-    digits.fold(0, |all, c| all * 10 + u64::from(c - b'0'))
+    let release = &name[2 * TEXT..3 * TEXT];
+    let digits = release.iter().take_while(|c| c.is_ascii_digit());
+    let first = digits.fold(0, |all, c| all * 10 + u64::from(c - b'0'));
+    first < 7 && !release.windows(7).any(|part| part == b"carrick")
 }
-/// 1 if it's what Linux 7.0 says, or if this is an older one and it's what 6.12 says. Otherwise what it is.
+/// Says what it is. If an older Linux does what 6.12 does, this says what 7.0 does.
 fn as_seven(words: &[u8], is: u32, seven: u32, six: u32) {
-    let fits = is == seven || version() < 7 && is == six;
-    say(words, if fits { 1 } else { is.into() })
+    let is = if is == six && is_older() { seven } else { is };
+    say(words, is.into())
 }
 /// Somebody else moves the thread in the middle of a sequence.
 fn is_moved() {
@@ -685,7 +717,7 @@ fn sequences() {
     }
     a_child(b"  has it nowhere ", NOWHERE);
 
-    title(b"an odd one. 1 if the kernel takes it like any other, as 7.0 does");
+    title(b"an odd one. The end is 0 if the kernel takes it like any other, as 7.0 does");
     let odd: [(&[u8], fn(&mut Sequence)); 9] = [
         (b"  of version 1 ", |one| one.version = 1),
         (b"  with the lowest flag ", |one| one.flags = 1),
@@ -758,15 +790,14 @@ enum Wrong {
     RecordReadOnly,
 }
 impl Wrong {
-    /// The program ends, and no handler hears of that. In 6.12 one does.
-    fn is_unheard(self) -> bool {
-        matches!(
-            self,
-            Wrong::SequenceNowhere
-                | Wrong::SequenceInTheKernel
-                | Wrong::RecordGone
-                | Wrong::RecordReadOnly
-        )
+    /// In 7.0 the program ends before any handler has begun. In 6.12 the one for SIGSEGV begins.
+    fn is_unheard(self, by: By) -> bool {
+        match self {
+            Wrong::RecordGone | Wrong::RecordReadOnly => true,
+            // The handler for the signal that made the kernel look runs, and then the program ends.
+            Wrong::SequenceNowhere | Wrong::SequenceInTheKernel => by == By::ALostCpu,
+            _ => false,
+        }
     }
 }
 /// What becomes of SIGSEGV in the child.
@@ -949,7 +980,7 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
             .each_ref()
             .map(|one| one.load(Ordering::SeqCst));
         let is_sure = left.count.load(Ordering::SeqCst) != 0 && before == then;
-        if by != By::ASignal || wrong.is_unheard() || is_sure {
+        if by != By::ASignal || wrong.is_unheard(by) || is_sure {
             break status;
         }
         if time_by(MONOTONIC) > end {
@@ -989,7 +1020,8 @@ fn last_words(cpus: [u32; 2], by: By) {
     for &(words, wrong) in WRONG_ONES {
         title(words);
         let may_hear =
-            by == By::ALostCpu && !wrong.is_unheard() && wrong != Wrong::GoesOnAtAnOddPlace;
+            by == By::ALostCpu && !wrong.is_unheard(by) && wrong != Wrong::GoesOnAtAnOddPlace;
+        let is_unreadable = matches!(wrong, Wrong::SequenceNowhere | Wrong::SequenceInTheKernel);
         let mut end = a_victim(cpus, wrong, Segv::Handled, by, left);
         // Nobody promises it that. On 6.12 (x86-64) some of them end before their handler has begun, or in the middle of it. So this asks
         // until one has come back.
@@ -1000,7 +1032,11 @@ fn last_words(cpus: [u32; 2], by: By) {
             end = a_victim(cpus, wrong, Segv::Handled, by, left)
         }
         let count = left.count.load(Ordering::SeqCst) as usize;
-        if by == By::ASignal && !wrong.is_unheard() && wrong != Wrong::GoesOnAtAnOddPlace {
+        if by == By::ASignal
+            && !wrong.is_unheard(by)
+            && !is_unreadable
+            && wrong != Wrong::GoesOnAtAnOddPlace
+        {
             // In 6.12 only the handler for SIGSEGV runs, and then the program ends.
             let lives = end == 0 && count == 2;
             as_seven(
@@ -1012,8 +1048,15 @@ fn last_words(cpus: [u32; 2], by: By) {
             continue;
         }
         say(b"    the end ", end.into());
-        if wrong.is_unheard() {
-            as_seven(b"    no handler has run ", count as u32, 0, 1);
+        if wrong.is_unheard(by) {
+            as_seven(b"    so many handlers have run ", count as u32, 0, 1);
+            continue;
+        }
+        if is_unreadable {
+            as_seven(b"    so many handlers have run ", count as u32, 1, 1);
+            let first = left.heard[0][0].load(Ordering::SeqCst) as u32;
+            let [usr1, segv] = [SIGUSR1, SIGSEGV].map(|signal| signal as u32);
+            as_seven(b"      the first one for signal ", first, usr1, segv);
             continue;
         }
         for [signal, code, _, waits, is_kept] in &left.heard[..count.min(8)] {
@@ -1055,7 +1098,7 @@ fn gives_up_what_it_cant_write_to() {
     }
     let end = end_of(child);
     as_seven(
-        b"1 if a program ends that gives up a record and may only read it, as in 7.0 ",
+        b"the end of a program that gives up a record, and may only read it ",
         end,
         SIGSEGV as u32,
         0,
@@ -1082,7 +1125,7 @@ const WRONG_ONES: &[(&[u8], Wrong)] = &[
     (b"  one may only read the record", Wrong::RecordReadOnly),
 ];
 
-/// A child in the memory of its parent, which waits for it or not.
+/// What a child has that `clone` has made.
 extern "C" fn has_what(other_cpu: u64) {
     say(b"  it goes from the child ", AREA.unregisters());
     goes_to(0, other_cpu as u32);
@@ -1097,8 +1140,7 @@ extern "C" fn has_what(other_cpu: u64) {
     AREA.say(b"    and that says", other_cpu as u32);
     exit(0)
 }
-fn in_one_memory(flags: u64) {
-    let (cpus, _) = two_cpus();
+fn a_child_of(flags: u64, cpus: [u32; 2]) {
     goes_to(0, cpus[0]);
     must(AREA.registers());
     let child = must(clone_does(
@@ -1192,16 +1234,111 @@ fn is_moved_in_a_call(cpus: [u32; 2]) {
         };
         how == 1
     };
-    let ended = (0..ROUNDS).filter(|_| is_ended()).count();
+    let (mut goes_on, mut is_named) = (0, 0);
+    for _ in 0..ROUNDS {
+        if !is_ended() {
+            goes_on += 1;
+            is_named += usize::from(AREA.sequence.load(Ordering::SeqCst) == at(&sequence))
+        }
+    }
     title(b"a call in the middle of a sequence moves this thread to another CPU");
-    let goes_on = ended <= ROUNDS / 2;
     as_seven(
         b"  1 if the sequence goes on all the same, as in 7.0 ",
-        goes_on.into(),
+        (goes_on > ROUNDS / 2).into(),
+        1,
+        0,
+    );
+    as_seven(
+        b"  1 if rseq_cs still names it behind the call, as in 7.0 ",
+        (is_named > ROUNDS / 2).into(),
         1,
         0,
     );
     AREA.say(b"  it runs on the second one now", cpus[1]);
+}
+/// The sequence looks at a page that somebody has to fetch, and the thread sleeps until then. userfaultfd(2) makes that sure: another thread
+/// hears of the fault, and brings the page. Both have the same CPU, so whoever hears of it has taken it from the one that sleeps.
+///
+/// Somebody else on this machine may want the CPU just before the page is asked for. Then nobody has slept, and this begins again.
+fn waits_for_a_page(cpus: [u32; 2]) {
+    const USERFAULTFD: u64 = number(323, 282);
+    const IOCTL: u64 = number(16, 29);
+    /// UFFD_USER_MODE_ONLY: only the program's own faults count. For that nobody needs a right.
+    const OWN_CODE_ONLY: u64 = 1;
+    const UFFD_API: u64 = 0xaa;
+    // The numbers of ioctl(2) hold how long a structure is: UFFDIO_API, UFFDIO_REGISTER and UFFDIO_ZEROPAGE.
+    const API: u64 = 0xc018_aa3f;
+    const REGISTER: u64 = 0xc020_aa00;
+    const ZEROPAGE: u64 = 0xc020_aa04;
+    /// UFFDIO_REGISTER_MODE_MISSING
+    const MISSING: u64 = 1;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    const ROUNDS: usize = 20;
+    static HEARS: AtomicU64 = AtomicU64::new(0);
+    static PLACE: AtomicU64 = AtomicU64::new(0);
+    /// The thread that sleeps, and the CPU where it goes on.
+    static WHO: AtomicU64 = AtomicU64::new(0);
+    static WHERE: AtomicU32 = AtomicU32::new(0);
+    static HAS_SLEPT: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn brings(times: u64) {
+        for _ in 0..times {
+            // `struct uffd_msg`. Nothing but a missing page is ever told.
+            let mut heard = [0u64; 4];
+            let hears = HEARS.load(Ordering::SeqCst);
+            must(call(READ, [hears, heard.as_mut_ptr() as u64, 32]));
+            goes_to(WHO.load(Ordering::SeqCst), WHERE.load(Ordering::SeqCst));
+            HAS_SLEPT.store(1, Ordering::SeqCst);
+            let mut zeros = [PLACE.load(Ordering::SeqCst), PAGE as u64, 0, 0];
+            must(call(IOCTL, [hears, ZEROPAGE, zeros.as_mut_ptr() as u64]));
+        }
+    }
+    title(b"a page has to be fetched in the middle of a sequence");
+    goes_to(0, cpus[0]);
+    let hears = must(call(USERFAULTFD, [OWN_CODE_ONLY]));
+    let mut api = [UFFD_API, 0, 0];
+    must(call(IOCTL, [hears, API, api.as_mut_ptr() as u64]));
+    HEARS.store(hears, Ordering::SeqCst);
+    WHO.store(must(call(GETTID, [])), Ordering::SeqCst);
+    must(AREA.registers());
+    let thread = Thread::new(brings, 2 * ROUNDS as u64);
+    let sequence = Sequence::of(reads_there_from, reads_there_to);
+    let end = time_by(MONOTONIC) + 60_000_000_000;
+    let is_ended = |cpu: u32| {
+        goes_to(0, cpus[0]);
+        let args = [0, PAGE as u64, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0];
+        let page = must(call(MMAP, args));
+        let mut register = [page, PAGE as u64, MISSING, 0];
+        must(call(IOCTL, [hears, REGISTER, register.as_mut_ptr() as u64]));
+        PLACE.store(page, Ordering::SeqCst);
+        WHERE.store(cpu, Ordering::SeqCst);
+        HAS_SLEPT.store(0, Ordering::SeqCst);
+        let is_ended = loop {
+            // SAFETY: the page is there, and the sequence uses only registers that a call may use.
+            let how = unsafe { reads_there(&raw const AREA.sequence, at(&sequence), page) };
+            if HAS_SLEPT.load(Ordering::SeqCst) == 1 {
+                break how == 1;
+            }
+            if time_by(MONOTONIC) > end {
+                stop(b"  nobody has asked for the page ", -1)
+            }
+        };
+        must(call(MUNMAP, [page, PAGE as u64]));
+        is_ended
+    };
+    for (words, cpu) in [
+        (&b"  of 20 on the same CPU, so many are ended "[..], cpus[0]),
+        (b"  of 20 that go on on another one ", cpus[1]),
+    ] {
+        let ended = (0..ROUNDS).filter(|_| is_ended(cpu)).count();
+        say(words, ended as i64);
+    }
+    say(
+        b"    rseq_cs is 0 then ",
+        (AREA.sequence.load(Ordering::SeqCst) == 0).into(),
+    );
+    AREA.say(b"  it runs on the second one now", cpus[1]);
+    thread.join();
+    must(AREA.unregisters());
 }
 fn main(start: Start) {
     match start.part {
@@ -1219,11 +1356,15 @@ fn main(start: Start) {
         b"signal" => signals(),
         b"vfork" => {
             title(b"a child in the same memory, and its parent waits for it");
-            in_one_memory(CLONE_VM | CLONE_VFORK)
+            a_child_of(CLONE_VM | CLONE_VFORK, two_cpus().0)
         }
         b"vm" => {
             title(b"a child in the same memory, beside its parent");
-            in_one_memory(CLONE_VM)
+            let (cpus, _) = two_cpus();
+            a_child_of(CLONE_VM, cpus);
+            must(AREA.unregisters());
+            title(b"a child with a copy of the memory, and its parent waits for it");
+            a_child_of(CLONE_VFORK, cpus)
         }
         b"wrong" => {
             no_core_dumps();
@@ -1252,6 +1393,7 @@ fn main(start: Start) {
             must(AREA.unregisters());
             AREA.clear();
             stays();
+            waits_for_a_page(cpus);
             no_core_dumps();
             gives_up_what_it_cant_write_to();
             // Since 7.0 it also asks for a little more time in the middle of something, and that flag switches this on at once.

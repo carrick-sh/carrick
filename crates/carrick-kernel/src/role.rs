@@ -4,7 +4,7 @@ use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random:
 use carrick_arch::{Access, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must};
+use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -152,6 +152,8 @@ impl LeftAt {
     pub(crate) fn of(trap: &Trap) -> LeftAt {
         match trap {
             Trap::Syscall { .. } => LeftAt::ACall,
+            // The page may have to be fetched, and then the thread has lost its CPU in the middle of its own code.
+            Trap::PageFault { .. } if wrong!(AFaultIsLikeACall) => LeftAt::ACall,
             Trap::PageFault { .. } | Trap::Fault(_) | Trap::Pending => LeftAt::AnyPlace,
         }
     }
