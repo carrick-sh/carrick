@@ -323,30 +323,40 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
-            otherwise_on_linux: &[facts::OlderLinux {
-                version: "6.12",
-                why: "",
-            }],
+            otherwise_on_linux: const {
+                &[facts::OlderLinux {
+                    version: facts::OlderLinuxVersion::new(6, 12),
+                    archs: &[facts::TargetArch::X86_64],
+                    why: "",
+                }]
+            },
             ..PLAIN
         },
         Facts {
-            otherwise_on_linux: &[facts::OlderLinux {
-                version: "",
-                why: "differs",
-            }],
+            otherwise_on_linux: const {
+                &[facts::OlderLinux {
+                    version: facts::OlderLinuxVersion::new(6, 12),
+                    archs: &[],
+                    why: "differs",
+                }]
+            },
             ..PLAIN
         },
         Facts {
-            otherwise_on_linux: &[
-                facts::OlderLinux {
-                    version: "6.12",
-                    why: "first",
-                },
-                facts::OlderLinux {
-                    version: "6.12",
-                    why: "duplicate",
-                },
-            ],
+            otherwise_on_linux: const {
+                &[
+                    facts::OlderLinux {
+                        version: facts::OlderLinuxVersion::new(6, 12),
+                        archs: &[facts::TargetArch::X86_64],
+                        why: "first",
+                    },
+                    facts::OlderLinux {
+                        version: facts::OlderLinuxVersion::new(6, 12),
+                        archs: &[facts::TargetArch::X86_64],
+                        why: "duplicate",
+                    },
+                ]
+            },
             ..PLAIN
         },
         Facts {

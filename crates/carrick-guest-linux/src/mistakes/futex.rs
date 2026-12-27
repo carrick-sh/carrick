@@ -58,6 +58,10 @@ carrick_wire::mistakes! {
     /// A private wake reaches whoever sleeps at the same address, in any process of any container.
     APrivateKeyForgetsWhose => ["carrick-ladder another_container_ends_and_leaves_nothing"
         says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)"];
+    /// Two processes run in one memory, and each sleeps at numbers of its own. So one never wakes the other.
+    EachProcessHasItsOwnNumbers => [
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other" says "who is where after",
+        "carrick-ladder vfork::two_in_one_memory_wake_each_other_without_the_flag" says "who is where after"];
     /// Memory that two processes share is taken for each one's own. So one never wakes the other.
     SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already" says "sharedanonfutexfork: not as on Linux"];
     /// Somebody sleeps at zeros of its own that it can't write to. Linux says EFAULT.

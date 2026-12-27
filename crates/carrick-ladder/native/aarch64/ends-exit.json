@@ -1,7 +1,7 @@
 {
   "program": "ends",
   "arch": "aarch64",
-  "program_sha256": "c47a3828706839f38a015c6aa58e908fe93050b7c9edf0e3ab9ddd6fd773e4bc",
+  "program_sha256": "b8f3d3f86a0881061ef2f5ac57b2020a6102cd26eb2b00f34846810b472949fb",
   "args": [
     "exit",
     "2000"
@@ -17,7 +17,7 @@
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
   "refused": {
-    "by_sha256": "304bc6374bcfcac4c831d07519a6c2d63ed7fbb0c44aaf1bf0baa06d19ae1bd3",
+    "by_sha256": "b8eca3b77eb514978c6d37e0d26917c3d714845648be10703faf41fd10a6d884",
     "noticed": [
       57,
       59,

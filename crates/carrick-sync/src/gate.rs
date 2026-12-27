@@ -11,6 +11,7 @@ use crate::{
 use carrick_wire::Stumble;
 use core::{
     any::{Any, TypeId},
+    cmp::Ordering,
     convert::Infallible,
     fmt::{self, Debug},
     marker::PhantomData,
@@ -38,6 +39,13 @@ pub trait State: Send + 'static {
     const NAME: &'static str;
     /// Nobody overtakes the first waiter.
     const FIFO: bool = false;
+    /// Waiters are kept ordered by [`Self::cmp_want`], so `settle` stops at the first non-ready
+    /// waiter without blocking later-arriving ready waiters in `may_go`.
+    const SORTED: bool = false;
+    /// Ordering for a [`Self::SORTED`] state's queue (earliest woken first).
+    fn cmp_want(_a: &Self::Want, _b: &Self::Want) -> Ordering {
+        Ordering::Equal
+    }
     /// True when fast-path holders may release `Shared` without taking the gate's lock.
     const EXTERNAL_RELEASE: bool = false;
     /// May a waiter with this want go now? It may look only at `self`, `shared` and `want`.
@@ -184,6 +192,28 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
                 P::time_was_set(clock, alarm)
             }
+        } else if T::SORTED {
+            let before_first = self.queue.first().is_some_and(|f| {
+                // SAFETY: we hold the lock, and `f` is in our queue.
+                let (_, its) = unsafe { f.waiter() };
+                T::cmp_want(&want, &its) == Ordering::Less
+            });
+            let prev = if before_first {
+                None
+            } else {
+                let mut prev = self.queue.tail();
+                while let Some(p) = prev {
+                    // SAFETY: we hold the lock, and `p` is in our queue.
+                    let (_, its) = unsafe { p.waiter() };
+                    if T::cmp_want(&want, &its) != Ordering::Less {
+                        break;
+                    }
+                    prev = self.queue.before(p);
+                }
+                prev
+            };
+            // SAFETY: the caller's.
+            unsafe { self.queue.insert_after(prev, place) };
         } else {
             // SAFETY: the caller's.
             unsafe { self.queue.push(place) };
@@ -218,7 +248,11 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(shared, &want) {
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
-                    let sorted = as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne);
+                    let sorted = if T::SORTED {
+                        !wrong!(SortedScansAll)
+                    } else {
+                        as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne)
+                    };
                     if fifo || sorted {
                         break;
                     }
@@ -246,8 +280,11 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         }
                         #[cfg(carrick_planted)]
                         false if wrong!(TakeBeforeClaim) => drop(self.state.take(shared, &want)),
-                        // Something else ended its wait. For a plain wait it is on its way here to leave;
-                        // for a `wait_with_rearm` wait it may re-arm in place, so grant and count it.
+                        // Something else ended its wait. For a plain wait it is on its way here to leave,
+                        // so the wake skips it and moves on to the next sleeper. For a `wait_with_rearm`
+                        // wait it may re-arm in place, so grant and count it (a re-armable sleeper that
+                        // has just been killed while still queued therefore uses up a wake; both orders
+                        // — woken first, then killed — are valid).
                         false => {
                             // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
                             if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
@@ -295,6 +332,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             return;
         }
         let (mut next, mut before) = (self.queue.first(), None);
+        let mut before_want = None;
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
@@ -304,6 +342,15 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
+            if T::SORTED {
+                if let Some(prev) = &before_want {
+                    check(
+                        T::cmp_want(prev, &want) != Ordering::Greater,
+                        "I2: a sorted queue is out of order",
+                    );
+                }
+                before_want = Some(want);
+            }
             next = self.queue.after(place);
         }
     }
@@ -598,16 +645,34 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
         mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
-    ) -> Result<Result<T::Got, RearmEnd>, E>
-    where
-        T::Got: Default,
-    {
+    ) -> Result<Result<T::Got, RearmEnd>, E> {
         let accept = until.accept.or(Alerts::KILL);
+        #[cfg(carrick_planted)]
+        let goes = Goes::here::<P>();
+        #[cfg(carrick_planted)]
+        let killed = goes == Goes::Late && P::stays_until_killed(at);
+        #[cfg(carrick_planted)]
+        let goes = if killed { Goes::AtOnce } else { goes };
         let place = pin!(Place::new_rearmable());
         let place = place.as_ref();
         let who = Who::Thread(me.word(), Source::Gate);
         let first = self.hold(at, |w, at| {
             let want = want(&mut w.state, at)?;
+            #[cfg(carrick_planted)]
+            if killed && accept.both(Alerts::KILL).any() {
+                return Ok(First::Refused(Alerts::KILL));
+            }
+            #[cfg(carrick_planted)]
+            if goes == Goes::Late
+                && !wrong!(NobodyQueuesLate)
+                && w.may_go(&self.shared, &want)
+                && me.word().arm(accept.both(Alerts::KILL)).is_ok()
+            {
+                w.late = true;
+                // SAFETY: it is pinned here, and we don't return before we have left the queue.
+                unsafe { w.queue_up(self, &place, who, want) };
+                return Ok(First::Late);
+            }
             if w.may_go(&self.shared, &want) {
                 return Ok(First::Go(w.state.take(&self.shared, &want)));
             }
@@ -623,7 +688,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             First::Refused(due) => return Ok(Err(RearmEnd::BeforeQueue(Ended::by(due)))),
             First::Queued => {}
             #[cfg(carrick_planted)]
-            First::Late => stop("wait_with_rearm never queues late"),
+            First::Late => {
+                P::others_run(at);
+                // Whoever had the lock meanwhile has let it go, or this does.
+                self.hold(at, |_, _| {});
+                // Or somebody else was faster, and from now on it waits as everybody does.
+                me.word().accept_too(accept)
+            }
         }
         let mut deadline = until.deadline;
         loop {
@@ -1249,10 +1320,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
     accept: Alerts,
-) -> Rearm<T::Got>
-where
-    T::Got: Default,
-{
+) -> Rearm<T::Got> {
     loop {
         let home = place.home();
         // SAFETY: as in `leave`.
@@ -1266,8 +1334,7 @@ where
                 return Some(Rearm::Granted(got));
             }
             if !linked {
-                // A concurrent wake matched this waiter while its word was Woken and unlinked it.
-                return Some(Rearm::Granted(T::Got::default()));
+                stop("I3: a re-arming waiter left its queue without a result");
             }
             match me.word().arm(accept) {
                 Ok(()) => {
