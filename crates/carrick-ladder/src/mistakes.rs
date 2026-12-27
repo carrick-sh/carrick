@@ -261,6 +261,8 @@ carrick_wire::mistakes! {
     AMissNeedsNoCut => ["carrick-ladder a_kill_may_miss_its_place_only_after_a_cut" says "nobody cut its order"];
     /// Slices end in most runs, and then every kill may miss its place.
     ACutExcusesAll => ["carrick-ladder a_kill_may_miss_its_place_only_after_a_cut" says "a cut excuses more than a few"];
+    /// A slice ends in the run that names the places. Other runs never get to many of them, and it looks like a mistake in the kernel.
+    ACutRunNamesThePlaces => ["carrick-ladder a_run_with_a_cut_names_no_places" says "the places are those of a run with a cut"];
     /// A new program goes wrong alone, and all is well because the others did it right before.
     NobodyHearsOfARunAlone => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "nobody hears of it"];
     /// Its facts have changed, and the runner has heard of no new program.
