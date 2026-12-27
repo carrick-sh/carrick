@@ -2,8 +2,8 @@
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use carrick_ladder::random::{
-        NativeResult, OutcomeStatus, PlayRunner, RuleCounts, classify_diff, format_diff,
-        generate_pipes, shrink,
+        CompareResult, NativeResult, OutcomeStatus, PlayRunner, RuleCounts,
+        compare_outcomes_for_linux, format_diff, generate_pipes, host_linux_is_before_7, shrink,
     };
     use std::{
         collections::BTreeSet,
@@ -16,77 +16,14 @@ fn main() -> std::process::ExitCode {
     let mut count: u64 = 1000;
     let mut max_diffs: usize = 20;
     let mut seconds: Option<u64> = None;
+    let mut strict = false;
+    let mut prove_planted = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--prove-planted" => {
-                use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
-                let exe = env::current_exe().expect("current exe");
-                let parse_diffs = |stderr: &str| -> Option<usize> {
-                    stderr.lines().rev().find_map(|line| {
-                        let rest = line.split("diffs=").nth(1)?;
-                        let num = rest.split_whitespace().next()?;
-                        num.parse::<usize>().ok()
-                    })
-                };
-                // 1. Healthy run first: must exit 0 and report diffs=0.
-                let healthy = std::process::Command::new(&exe)
-                    .env_remove("CARRICK_PLANTED")
-                    .args([
-                        "--seed",
-                        "1",
-                        "--count",
-                        &PLANTED_BUDGET.to_string(),
-                        "--max-diffs",
-                        "1",
-                    ])
-                    .output()
-                    .expect("spawn healthy random-calls");
-                let healthy_err = String::from_utf8_lossy(&healthy.stderr);
-                if !healthy.status.success() || parse_diffs(&healthy_err) != Some(0) {
-                    eprintln!(
-                        "FAIL: healthy run was NOT green (status={:?}):\n{}\n{}",
-                        healthy.status,
-                        String::from_utf8_lossy(&healthy.stdout),
-                        healthy_err
-                    );
-                    return ExitCode::FAILURE;
-                }
-                eprintln!("OK: healthy run green across {PLANTED_BUDGET} seeds");
-
-                // 2. Each planted mistake must exit non-zero AND report at least one real difference.
-                for &mistake in PLANTED_MISTAKES {
-                    let out = std::process::Command::new(&exe)
-                        .env("CARRICK_PLANTED", mistake)
-                        .args([
-                            "--seed",
-                            "1",
-                            "--count",
-                            &PLANTED_BUDGET.to_string(),
-                            "--max-diffs",
-                            "1",
-                        ])
-                        .output()
-                        .expect("spawn random-calls");
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let diffs = parse_diffs(&stderr).unwrap_or(0);
-                    let has_mismatch = stdout.contains("=== MISMATCH seed=");
-                    if out.status.success() || diffs == 0 || !has_mismatch {
-                        eprintln!(
-                            "FAIL: {mistake} did NOT report a difference within {PLANTED_BUDGET} seeds (status={:?}, diffs={diffs}, has_mismatch={has_mismatch})! (Note: --prove-planted requires a planted build: CARGO_TARGET_DIR=$PWD/target/planted RUSTFLAGS=\"--cfg carrick_planted\")\n{stdout}\n{stderr}",
-                            out.status
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                    eprintln!("OK: caught {mistake} (diffs={diffs})");
-                }
-                eprintln!(
-                    "all {} planted mistakes caught within {PLANTED_BUDGET} seeds",
-                    PLANTED_MISTAKES.len()
-                );
-                return ExitCode::SUCCESS;
+                prove_planted = true;
             }
             "--build-play" => {
                 use carrick_ladder::programs::{self, ProgramKind, Spec, TargetArch};
@@ -130,11 +67,81 @@ fn main() -> std::process::ExitCode {
                     seconds = Some(v.parse().expect("u64 seconds"));
                 }
             }
+            "--strict" => {
+                strict = true;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if prove_planted {
+        use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
+        let exe = env::current_exe().expect("current exe");
+        let parse_diffs = |stderr: &str| -> Option<usize> {
+            stderr.lines().rev().find_map(|line| {
+                let rest = line.split("diffs=").nth(1)?;
+                let num = rest.split_whitespace().next()?;
+                num.parse::<usize>().ok()
+            })
+        };
+        let budget_str = PLANTED_BUDGET.to_string();
+        let mut base_args = vec![
+            "--seed",
+            "1",
+            "--count",
+            budget_str.as_str(),
+            "--max-diffs",
+            "1",
+        ];
+        if strict {
+            base_args.push("--strict");
+        }
+        // 1. Healthy run first: must exit 0 and report diffs=0.
+        let healthy = std::process::Command::new(&exe)
+            .env_remove("CARRICK_PLANTED")
+            .args(&base_args)
+            .output()
+            .expect("spawn healthy random-calls");
+        let healthy_err = String::from_utf8_lossy(&healthy.stderr);
+        if !healthy.status.success() || parse_diffs(&healthy_err) != Some(0) {
+            eprintln!(
+                "FAIL: healthy run was NOT green (status={:?}):\n{}\n{}",
+                healthy.status,
+                String::from_utf8_lossy(&healthy.stdout),
+                healthy_err
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!("OK: healthy run green across {PLANTED_BUDGET} seeds");
+
+        // 2. Each planted mistake must exit non-zero AND report at least one real difference.
+        for &mistake in PLANTED_MISTAKES {
+            let out = std::process::Command::new(&exe)
+                .env("CARRICK_PLANTED", mistake)
+                .args(&base_args)
+                .output()
+                .expect("spawn random-calls");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let diffs = parse_diffs(&stderr).unwrap_or(0);
+            let has_mismatch = stdout.contains("=== MISMATCH seed=");
+            if out.status.success() || diffs == 0 || !has_mismatch {
+                eprintln!(
+                    "FAIL: {mistake} did NOT report a difference within {PLANTED_BUDGET} seeds (status={:?}, diffs={diffs}, has_mismatch={has_mismatch})! (Note: --prove-planted requires a planted build: CARGO_TARGET_DIR=$PWD/target/planted RUSTFLAGS=\"--cfg carrick_planted\")\n{stdout}\n{stderr}",
+                    out.status
+                );
+                return ExitCode::FAILURE;
+            }
+            eprintln!("OK: caught {mistake} (diffs={diffs})");
+        }
+        eprintln!(
+            "all {} planted mistakes caught within {PLANTED_BUDGET} seeds",
+            PLANTED_MISTAKES.len()
+        );
+        return ExitCode::SUCCESS;
     }
 
     let kernel =
@@ -192,7 +199,10 @@ fn main() -> std::process::ExitCode {
                 {
                     both_hung += 1;
                 }
-                if let Some(kind) = classify_diff(&seq, &linux, &carrick, &mut rules) {
+                let allow_pre7_stop = !strict && host_linux_is_before_7();
+                if let CompareResult::Diff(kind) =
+                    compare_outcomes_for_linux(&seq, &linux, &carrick, &mut rules, allow_pre7_stop)
+                {
                     total_diffs += 1;
                     let mismatch = shrink(&mut runner, seed, &seq, kind, linux, carrick);
                     let key = (mismatch.diff_kind, mismatch.minimized.format_human());
