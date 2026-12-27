@@ -5,8 +5,8 @@
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
-# So a new crate and a new file of tests are always in one of them, and a new part needs no change of the workflow. The job `sync` has
-# the crate that is left out here. If `limits` says that a part comes close to its limit, move something from it, or add one.
+# So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
+# cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits` says that a part comes close to its limit, move something from it, or add one.
 # It goes on after a failure, and is red at its end: a test may be red only because a record is missing, and a later one prints that
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
