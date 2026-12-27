@@ -283,6 +283,8 @@ fn the_closest_look_counts() {
 }
 /// Once a second, a look where every sample was delayed past `max_span` is skipped instead of
 /// feeding a bogus jump to the wall clock.
+///
+/// No mistake: unit test of `wall_at_zero_if_prompt` span filtering.
 #[test]
 fn a_slow_look_is_skipped() {
     let hz = NonZeroU64::new(1_000_000_000).unwrap();

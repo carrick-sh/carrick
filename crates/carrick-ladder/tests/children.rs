@@ -354,8 +354,8 @@ fn each_timed_program_runs() {
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"])
     })
 }
-/// The same for what it only measures, once. Those with several threads wait until `touches_beside-threads` is no longer waiting for
-/// slice 4, and real Linux runs them in `tests/native.rs`.
+/// The same for what it only measures, once. `pairs-1` and `pairs-4` already run; `touches` rows with several threads wait until
+/// `touches_beside-threads` is no longer waiting for slice 4, and real Linux runs them in `tests/native.rs`.
 #[test]
 fn each_measured_program_runs() {
     let threads_wait = carrick_ladder::facts::programs()

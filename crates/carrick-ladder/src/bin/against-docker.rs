@@ -10,8 +10,8 @@
 //!
 //! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or another number.
 //!
-//! **`touches-1` to `touches-8`** aren't judged, and run only for whoever names them: `programs::MEASURED`. They say how long one new
-//! page took on each side. `docs/design/SLICE4.md`, section 4, says what is good enough.
+//! **`touches-1` to `touches-8` and `pairs-1`, `pairs-4`** aren't judged, and run only for whoever names them: `programs::MEASURED`.
+//! They say how long one new page or one wake in a pair took on each side. `docs/design/SLICE4.md`, section 4, says what is good enough.
 //!
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick

@@ -67,8 +67,16 @@ impl Setting {
     }
     /// When the wall clock reaches `target` under this setting, given a single counter reading `now`.
     pub fn when(&self, target: WallTime, now: Ticks, hz: NonZeroU64) -> WallDeadline {
-        if self.shows(now, hz) >= target {
+        let shown_now = self.shows(now, hz);
+        let wait = target.since(shown_now);
+        if wait.is_zero() {
             return WallDeadline::Reached;
+        }
+        if shown_now >= target {
+            return match Ticks::after(wait, hz).and_then(|extra| now.0.checked_add(extra.0)) {
+                Some(tick) => WallDeadline::At(Ticks(tick)),
+                None => WallDeadline::Never,
+            };
         }
         let at_base = |base: WallTime| -> WallDeadline {
             let Some(mut tick) = Ticks::after(target.since(base), hz) else {

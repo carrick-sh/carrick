@@ -432,6 +432,9 @@ fn notify_wall_clock(host: &mut Host) {
 }
 /// If the wall clock jumps ahead while a program sleeps on `CLOCK_REALTIME`, `Verb::WallClock`
 /// wakes it at once (0 more ticks), while a monotonic sleeper beside it stays asleep.
+///
+/// No mistake: end-to-end witness for `WallNumberIgnored` (which is already checked by
+/// `carrick-kernel model::wall::one::a_setting_beside_going_to_sleep`).
 #[test]
 fn a_wall_sleep_wakes_at_once_on_a_jump_ahead() {
     alone(
@@ -541,11 +544,17 @@ fn wall_sleep_gradual(name: &str, off_ms: i64) {
     })
 }
 /// A wall-clock sleeper follows a gradual faster (+100 ms) correction and wakes 100 ms earlier.
+///
+/// No mistake: end-to-end witness for `Setting::when` across a faster ramp; wake-on-setting is
+/// already checked by `WallNumberIgnored`.
 #[test]
 fn a_wall_sleep_follows_a_faster_clock() {
     wall_sleep_gradual("sleeping::a_wall_sleep_follows_a_faster_clock", 100)
 }
 /// A wall-clock sleeper follows a gradual slower (-100 ms) correction and wakes 100 ms later.
+///
+/// No mistake: end-to-end witness for `Setting::when` across a slower ramp; wake-on-setting is
+/// already checked by `WallNumberIgnored`.
 #[test]
 fn a_wall_sleep_follows_a_slower_clock() {
     wall_sleep_gradual("sleeping::a_wall_sleep_follows_a_slower_clock", -100)

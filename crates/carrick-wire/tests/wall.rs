@@ -103,6 +103,8 @@ fn one_correction_ends_before_the_next() {
 }
 /// `Setting::when` finds the exact first tick at or past a target across constant settings,
 /// faster ramps, and slower ramps, and reports `Reached` when already at or past the target.
+///
+/// No mistake: pure arithmetic unit test of `Setting::when` inverting `Setting::shows`.
 #[test]
 fn when_finds_the_exact_tick_across_a_ramp() {
     use carrick_wire::WallDeadline;
