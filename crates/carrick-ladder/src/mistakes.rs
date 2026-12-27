@@ -360,6 +360,8 @@ carrick_wire::mistakes! {
     AFileIsInNoPart => ["carrick-ladder every_test_is_in_one_part" says "stumble: in 0 parts"];
     /// A part leaves out some tests by their names, and nobody asks who has them.
     AHalfIsAWhole => ["carrick-ladder two_halves_are_one_part" says "the tests with a word are lost"];
+    /// A bare word before `--` chooses among tests unnoticed.
+    ABareWordIsFine => ["carrick-ladder two_halves_are_one_part" says "a bare word before --"];
     /// The workflow doesn't start the parts of the tests that the script names, and nobody says so.
     APartOfTheChecksIsForgotten => ["carrick-ladder part::tests::a_workflow_that_forgets_the_checks_is_noticed"
         says "forgotten"];
