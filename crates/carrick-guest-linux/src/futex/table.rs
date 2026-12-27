@@ -309,7 +309,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             &mut At<'_, H>,
             Ended,
         ) -> core::ops::ControlFlow<Ended, Option<carrick_wire::Ticks>>,
-    ) -> Result<Result<(), Ended>, Awake> {
+    ) -> Result<Result<(), carrick_sync::RearmEnd>, Awake> {
         let futex = self.of(&whom.key);
         let looks = || match look()? {
             now if now == expected => Ok(()),

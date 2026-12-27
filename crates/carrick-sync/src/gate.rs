@@ -246,8 +246,17 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         }
                         #[cfg(carrick_planted)]
                         false if wrong!(TakeBeforeClaim) => drop(self.state.take(shared, &want)),
-                        // Something else ended its wait, and it is on its way here to leave.
-                        false => {}
+                        // Something else ended its wait. For a plain wait it is on its way here to leave;
+                        // for a `wait_with_rearm` wait it may re-arm in place, so grant and count it.
+                        false => {
+                            // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
+                            if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
+                                let got = self.state.take(shared, &want);
+                                // SAFETY: as above.
+                                unsafe { place.inner(|i| i.got = Some(got)) };
+                                granted = true;
+                            }
+                        }
                     },
                     Who::Object(node) => {
                         let got = self.state.take(shared, &want);
@@ -366,7 +375,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             // lock of the gate that it calls home.
             unsafe {
                 self.queue.unlink(place);
-                if !(*word).waiting() && !wrong!(RequeueMovesClaimed) {
+                let rearmable = place.is_rearmable() && !wrong!(RequeueSkipsRearmable);
+                if !(*word).waiting() && !rearmable && !wrong!(RequeueMovesClaimed) {
                     continue; // it has its answer already
                 }
                 note!("a waiter is moved");
@@ -400,6 +410,15 @@ impl Goes {
             Goes::AtOnce
         }
     }
+}
+
+/// How a [`Gate::wait_with_rearm`] ended when it was not granted.
+#[derive(Debug)]
+pub enum RearmEnd {
+    /// An alert was already due before the thread entered the gate's queue (so no wake could have targeted it).
+    BeforeQueue(Ended),
+    /// The thread entered the queue, then ended by timeout, kill, or an alert that `rearm` did not absorb.
+    AfterQueue(Ended),
 }
 
 /// How a wait begins.
@@ -579,12 +598,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
         mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
-    ) -> Result<Result<T::Got, Ended>, E>
+    ) -> Result<Result<T::Got, RearmEnd>, E>
     where
         T::Got: Default,
     {
         let accept = until.accept.or(Alerts::KILL);
-        let place = pin!(Place::new());
+        let place = pin!(Place::new_rearmable());
         let place = place.as_ref();
         let who = Who::Thread(me.word(), Source::Gate);
         let first = self.hold(at, |w, at| {
@@ -601,7 +620,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         })?;
         match first {
             First::Go(got) => return Ok(Ok(got)),
-            First::Refused(due) => return Ok(Err(Ended::by(due))),
+            First::Refused(due) => return Ok(Err(RearmEnd::BeforeQueue(Ended::by(due)))),
             First::Queued => {}
             #[cfg(carrick_planted)]
             First::Late => stop("wait_with_rearm never queues late"),
@@ -631,7 +650,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                         if let Some(got) = got {
                             return Ok(Ok(got));
                         }
-                        return Ok(Err(final_end));
+                        return Ok(Err(RearmEnd::AfterQueue(final_end)));
                     }
                     ControlFlow::Continue(next_deadline) => {
                         match rearm_in_place(place, at, me, accept) {

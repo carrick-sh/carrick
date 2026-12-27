@@ -20,4 +20,8 @@ carrick_wire::mistakes! {
     /// The wall-clock walk stops after the first chunk of 32 sleepers.
     WallWalkStopsAtOneChunk => [
         "carrick-kernel model::wall::a_walk_wakes_more_than_one_chunk" says "all 40 sleepers wake"];
+    /// `WallWaiters::is_over` returns false at rest, so every idle hold walks the whole wall-clock queue.
+    WallWaitersNeverOver => [
+        "carrick-kernel time::tests::a_thousand_sleepers_are_not_walked_at_rest"
+            says "idle hold walked the wall-clock queue"];
 }

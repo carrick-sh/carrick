@@ -19,7 +19,7 @@ use carrick_linux_abi::{
     FutexOperation, TimeSpec,
 };
 use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
-use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, Top, Until};
+use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, RearmEnd, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
 use table::{Awake, Moves, Rack, Table, WakeTwo, Want};
 
@@ -339,28 +339,36 @@ fn wait<S: Sys>(
             };
             let whom = Want { key, bits };
             let result = match time {
-                FutexTime::None => me.futexes().0.sleep(
-                    &mut cx.at,
-                    &cx.me,
-                    whom,
-                    Until {
-                        deadline: None,
-                        ..signal::until_a_signal()
-                    },
-                    expected,
-                    look,
-                ),
-                FutexTime::Moment(deadline) => me.futexes().0.sleep(
-                    &mut cx.at,
-                    &cx.me,
-                    whom,
-                    Until {
-                        deadline,
-                        ..signal::until_a_signal()
-                    },
-                    expected,
-                    look,
-                ),
+                FutexTime::None => me
+                    .futexes()
+                    .0
+                    .sleep(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        Until {
+                            deadline: None,
+                            ..signal::until_a_signal()
+                        },
+                        expected,
+                        look,
+                    )
+                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
+                FutexTime::Moment(deadline) => me
+                    .futexes()
+                    .0
+                    .sleep(
+                        &mut cx.at,
+                        &cx.me,
+                        whom,
+                        Until {
+                            deadline,
+                            ..signal::until_a_signal()
+                        },
+                        expected,
+                        look,
+                    )
+                    .map(|r| r.map_err(RearmEnd::AfterQueue)),
                 FutexTime::Wall(wall) => {
                     let kernel = cx.kernel();
                     let thread = cx.thread();
@@ -378,6 +386,7 @@ fn wait<S: Sys>(
                         deadline,
                         accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
                     };
+                    let word = cx.me.word();
                     let result = me.futexes().0.sleep_rearm(
                         &mut cx.at,
                         &cx.me,
@@ -399,6 +408,7 @@ fn wait<S: Sys>(
                             if !should_recheck {
                                 return Break(ended);
                             }
+                            let _ = word.take_alert(WALL_CLOCK_ALERT);
                             kernel.withdraw_wall_wait(at, thread);
                             let (next_deadline, next_version) = kernel.wall_deadline(wall);
                             match next_deadline {
@@ -420,8 +430,18 @@ fn wait<S: Sys>(
             };
             match result {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(Ended::TimedOut)) => return Err(Errno::ETIMEDOUT.into()),
-                Ok(Err(why)) => {
+                Ok(Err(
+                    RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut),
+                )) => {
+                    return Err(Errno::ETIMEDOUT.into());
+                }
+                Ok(Err(RearmEnd::BeforeQueue(why))) => {
+                    was_woken = wrong!(WallAlertBeforeQueueSkipsLook)
+                        && !is_again
+                        && matches!(why, Ended::Attention(_));
+                    return Err(NotYet::Ended(why));
+                }
+                Ok(Err(RearmEnd::AfterQueue(why))) => {
                     was_woken = !is_again && matches!(why, Ended::Attention(_));
                     return Err(NotYet::Ended(why));
                 }
