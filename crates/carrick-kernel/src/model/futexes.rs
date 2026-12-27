@@ -36,6 +36,8 @@ scenarios! {
     a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(2);
     two_moves_in_opposite_directions = two_moves_in_opposite_directions::<ONE>, Some(2);
     a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(2);
+    a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<ONE>, Some(2);
+    two_turns_keep_one_order = two_turns_keep_one_order::<ONE>, Some(2);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -458,4 +460,50 @@ fn a_killed_waker_finishes_and_passes_the_turn<const ONE: bool>() {
     for s in [s0, s1] {
         assert_eq!(join(s), Slept::Woken);
     }
+}
+/// With `AT_ONCE = 1`, `REQUEUE(HERE -> OTHER, all)` in two portions beside `WAKE(OTHER, all)`: the move holds the second gate's turn too,
+/// so the wake at `OTHER` finds either both sleepers or neither.
+fn a_move_holds_the_second_gates_turn<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, HERE));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 2 {
+        it.stores(1);
+        it.wakes_as(2, HERE, FutexBits::ANY, u32::MAX);
+        for s in [s0, s1] {
+            join(s);
+        }
+        return;
+    }
+    let mover = go!([it] it.moves_between(3, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_as(2, OTHER, FutexBits::ANY, u32::MAX);
+    let moved = join(mover);
+    assert_eq!(moved, 2);
+    assert!(woken == 0 || woken == 2, "all or none there: {woken}");
+    it.wakes_as(2, OTHER, FutexBits::ANY, u32::MAX);
+    for s in [s0, s1] {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// With `AT_ONCE = 1`, a two-portion `WAKE(HERE, 2)` on one sleeper holds `HERE`'s turn while two opposite moves (`HERE -> THERE` and
+/// `THERE -> HERE`) both enter `take_two_turns`. Taking the two turns in address order never deadlocks.
+fn two_turns_keep_one_order<const ONE: bool>() {
+    let it = Memory::<ONE>::new();
+    let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 1 {
+        it.stores(1);
+        it.wakes_as(1, HERE, FutexBits::ANY, u32::MAX);
+        join(s0);
+        return;
+    }
+    let one = go!([it] it.moves_between(2, HERE, THERE, 0));
+    let two = go!([it] it.moves_between(3, THERE, HERE, 0));
+    it.wakes_as(1, HERE, FutexBits::ANY, 2);
+    join(one);
+    join(two);
+    it.wakes_as(1, HERE, FutexBits::ANY, u32::MAX);
+    it.wakes_as(1, THERE, FutexBits::ANY, u32::MAX);
+    assert_eq!(join(s0), Slept::Woken);
 }

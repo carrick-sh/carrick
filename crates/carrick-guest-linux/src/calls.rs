@@ -96,7 +96,7 @@ impl LinuxRegs for FakeRegs {
         self.pc = self.pc.wrapping_sub(Step::LEN)
     }
     fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
-        unreachable!("no program here forks")
+        Ok(())
     }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {

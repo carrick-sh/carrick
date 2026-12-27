@@ -290,7 +290,10 @@ fn a_signal_is_taken<const ONE: bool>() {
         beside::<ONE>(run_the_last::<ONE>);
         quit_all(its.member(), &mut cx.at);
         reach::<ONE>(IT_IS_SENT);
-        let forks = member.signals.copy(&mut cx.at).expect("there is memory");
+        let forks = member
+            .signals
+            .copy(&mut cx.at, carrick_linux_abi::Tid::first_of(member.pid()))
+            .expect("there is memory");
         let goes_on = thread.word().alive().is_ok();
         assert!(
             forks.is_none() || !goes_on,

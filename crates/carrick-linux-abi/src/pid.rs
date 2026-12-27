@@ -57,6 +57,8 @@ impl InARow for Pid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tid(u32);
 impl Tid {
+    /// The first thread of the first process.
+    pub const FIRST: Tid = Tid(1);
     /// A process has the number of its first thread.
     pub const fn first_of(process: Pid) -> Tid {
         Tid(process.0)
@@ -73,6 +75,11 @@ impl Tid {
     /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+impl InARow for Tid {
+    fn after(self) -> Option<Tid> {
+        Tid::new(self.0.saturating_add(1))
     }
 }
 record! {

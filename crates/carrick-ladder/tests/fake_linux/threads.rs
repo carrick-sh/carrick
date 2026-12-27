@@ -57,9 +57,9 @@ pub(super) fn number_of([_, flags, _]: &[u64; 3]) -> Option<u32> {
 pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
     futex(number, WAIT, had as u32)
 }
-/// So often a `clone` that makes a thread needs memory: for its number, for what Linux knows of it, its vector state, its place in the
-/// process, and its record. Its stack comes last.
-pub(super) const PLACES: u32 = 5;
+/// So often a `clone` that makes a thread needs memory: for its number, its signal state, for what Linux knows of it, its vector state,
+/// its place in the process, and its record. Its stack comes last.
+pub(super) const PLACES: u32 = 6;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
 fn so_many(woken: u32) -> Answer {
@@ -74,6 +74,14 @@ impl Family {
     /// It sleeps until that thread has gone. It hasn't yet.
     pub(super) fn joins(&mut self, id: u32, number: u32) {
         self.does(futex(number, WAIT, id))
+    }
+    /// It makes no call until this word is there.
+    fn computes_until(&mut self, at: u64, n: u32) {
+        self.0.push(Step::Load(at));
+        self.0.push(Step::Until {
+            back: 1,
+            n: n.into(),
+        })
     }
     /// Only this thread goes.
     pub(super) fn leaves(&mut self) {
@@ -165,8 +173,7 @@ fn a_threads_number_goes_last() {
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, word);
-        host.let_go(word);
-        host.hold(word);
+        host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         held.sort();
@@ -462,29 +469,80 @@ fn what_isnt_written_is_counted() {
         stop(host)
     })
 }
-/// A process has one mask for all its threads until 4.8. So only one of them can sleep with another one, and the next is told that
-/// nobody has written that. The first one sleeps on.
+/// Two threads sleep in `rt_sigsuspend` at the same time with different masks. Each wakes on its own unblocked signal
+/// and restores its own mask behind the handler.
 #[test]
-fn only_one_thread_sleeps_with_a_mask() {
+fn two_threads_sleep_with_their_own_masks() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let usr2 = Signal::SIGUSR2;
     let a_sleep = [cuts::RT_SIGSUSPEND, TAKES.into(), SET.into()];
     let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.handler_marks(HANDLED + 8, 2);
+
+    // Thread 2: runs on its own stack so its signal frame doesn't overlap thread 1's.
+    // Inherits SIGUSR2, adds SIGUSR1, sleeps in rt_sigsuspend allowing SIGUSR1 (blocking SIGUSR2), checks mask restored.
+    let second_takes = TAKES + 16;
+    let second_gives = GIVES + 16;
     let second = all.here();
-    all.does(a_sleep);
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(hold_back(second_takes, 0));
+    all.0.push(Step::Store(second_takes.into(), bit(usr2)));
+    all.asks(
+        [cuts::RT_SIGSUSPEND, second_takes.into(), SET.into()],
+        Errno::EINTR.into(),
+    );
+    all.does(hold_back(0, second_gives));
+    all.finds_at(second_gives.into(), bit(usr1) | bit(usr2));
+    all.leaves();
+
+    // Thread 3 (sender): blocks both signals so it never takes them, waits at FIRST until both sleepers sleep,
+    // sends SIGUSR1 then SIGUSR2, then exits.
+    let sender_takes = TAKES + 32;
+    let sender = all.here();
+    all.0
+        .push(Step::Store(sender_takes.into(), bit(usr1) | bit(usr2)));
+    all.does(hold_back(sender_takes, 0));
+    all.comes_to(FIRST);
+    all.does([KILL, 1, usr1.get().into()]);
+    all.does([KILL, 1, usr2.get().into()]);
+    all.leaves();
+
+    // Thread 1: blocks SIGUSR2, installs handlers, spawns thread 2 (with its own stack at FAR + 0x800) and sender,
+    // sleeps in rt_sigsuspend allowing SIGUSR2 (blocking SIGUSR1).
     let begins = all.here();
-    all.0.push(Step::Store(TAKES.into(), 0));
-    all.adds(second, 2, NUMBER);
-    all.does([SCHED_YIELD, 0, 0]);
-    all.asks(a_sleep, Errno::ENOSYS.into());
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.0.push(Step::Store(HANDLED + 8, 0));
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, 0, 0);
+    all.puts(&[bit(usr2)]);
+    all.does(hold_back(TAKES, 0));
+    let flags = A_THREAD | TELLS_PARENT | CLEARS;
+    let second_stack = (FAR as u32) + 0x800;
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(flags, NUMBER),
+        with_a_fourth(second_stack, NUMBER),
+    ]));
+    all.back(second, 2);
+    all.adds(sender, 3, NUMBER + 8);
+    all.puts(&[bit(usr1)]);
+    all.asks(a_sleep, Errno::EINTR.into());
+    all.comes_to(SECOND);
+    all.finds_at(HANDLED, 1);
+    all.finds_at(HANDLED + 8, 2);
+    all.does(hold_back(0, GIVES));
+    all.finds_at(GIVES.into(), bit(usr2));
     all.ends();
-    alone("threads::only_one_thread_sleeps_with_a_mask", || {
-        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
-        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        let last = slow.news.last();
-        assert_eq!(last, Some(&(1, EXITED)), "how the first thread ended");
-        let counted = host.counts()[Count::UnknownCall as usize];
-        assert_eq!(counted, 1, "what is counted");
-        stop(host)
+
+    alone("threads::two_threads_sleep_with_their_own_masks", || {
+        let mut one = OneByOne::on(linux_with(3));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+        assert_eq!(end, EXITED, "both threads woke on their own signals");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
     })
 }
 /// A second thread sleeps in `rt_sigsuspend`, and the first one calls `execve`. The new program keeps the mask from before that sleep,
@@ -588,6 +646,586 @@ fn a_wait_with_all_bits_sleeps_and_wakes() {
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, 0, "nothing here is unwritten");
         stop(host)
+    })
+}
+/// Like glibc's thread exit: a thread blocks every signal and leaves. Its sibling's mask is its own, and the process still dies
+/// of SIGTERM and of SIGPIPE.
+#[test]
+fn a_glibc_thread_exit_does_not_block_siblings() {
+    const SIGPIPE: u64 = 13;
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = bit(Signal::SIGUSR1);
+    let usr2 = bit(Signal::SIGUSR2);
+
+    let mut all = Family::new();
+    // Helper thread: blocks all signals and exits (like glibc's pthread exit).
+    let mask_all_and_leave = all.here();
+    all.puts(&[u64::MAX]);
+    all.does(hold_back(TAKES, 0));
+    all.leaves();
+
+    // Child 1: spawns mask_all_and_leave, joins it, checks own mask is still 0, then kills self with SIGTERM.
+    let child_term = all.here();
+    all.adds(mask_all_and_leave, 3, NUMBER);
+    all.joins(3, NUMBER);
+    all.does(hold_back(0, GIVES));
+    all.finds_at(GIVES.into(), 0);
+    all.does([KILL, 2, SIGTERM]);
+    all.ends();
+
+    // Child 2: spawns mask_all_and_leave, joins it, writes to a broken pipe -> dies of SIGPIPE.
+    let child_pipe = all.here();
+    all.adds(mask_all_and_leave, 5, NUMBER);
+    all.joins(5, NUMBER);
+    all.asks([PIPE2, GIVES.into(), 0], ().into());
+    all.does([CLOSE, 3, 0]);
+    all.0.push(Step::Store(TAKES.into(), 0x41));
+    all.does([WRITE, with_a_third(4, 1), TAKES.into()]);
+    all.ends();
+
+    // Sibling for Child 3: inherits SIGUSR1, adds SIGUSR2, checks it sees both, exits.
+    let sibling_mask = all.here();
+    all.does(hold_back(0, GIVES));
+    all.finds_at(GIVES.into(), usr1);
+    all.puts(&[usr2]);
+    all.does(hold_back(TAKES, 0));
+    all.does(hold_back(0, GIVES));
+    all.finds_at(GIVES.into(), usr1 | usr2);
+    all.leaves();
+
+    // Child 3: blocks SIGUSR1, spawns sibling_mask, joins it, checks own mask is still only SIGUSR1.
+    let child_mask = all.here();
+    all.puts(&[usr1]);
+    all.does(hold_back(TAKES, 0));
+    all.adds(sibling_mask, 7, NUMBER);
+    all.joins(7, NUMBER);
+    all.does(hold_back(0, GIVES));
+    all.finds_at(GIVES.into(), usr1);
+    all.ends();
+
+    let begins = all.here();
+    all.forks(child_term, 2);
+    all.waits_for_one_that(2, SIGTERM);
+    all.forks(child_pipe, 4);
+    all.waits_for_one_that(4, SIGPIPE);
+    all.forks(child_mask, 6);
+    all.waits_for_a_good_one(6);
+    all.ends();
+
+    alone(
+        "threads::a_glibc_thread_exit_does_not_block_siblings",
+        || {
+            // One CPU: the new thread waits for the CPU until its maker sleeps in `joins`.
+            let mut one = OneByOne::on(linux_with(1));
+            let (end, gaps) = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, EXITED, "all three children ended as expected");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+            stop(one.host)
+        },
+    )
+}
+impl Family {
+    /// Another thread with its own stack so its signal frames never overlap its maker's.
+    fn adds_on_stack(&mut self, does: Begin, id: u32, number: u32, stack: u32) {
+        let flags = A_THREAD | TELLS_PARENT | CLEARS;
+        self.0.push(Step::Call([
+            CLONE,
+            with_a_third(flags, number),
+            with_a_fourth(stack, number),
+        ]));
+        self.back(does, id)
+    }
+}
+/// A signal arrives beside a new thread: the new thread inherits its maker's mask and receives signals cleanly once it runs.
+#[test]
+fn a_signal_beside_a_new_thread() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+
+    // New thread: inherits SIGUSR1 blocked, waits at FIRST until its maker is in `joins`, then unblocks it and runs the handler.
+    let second_takes = TAKES + 16;
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(HANDLED, 0);
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(let_through(second_takes));
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.does([KILL, 1, usr1.get().into()]);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.joins(2, NUMBER);
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::a_signal_beside_a_new_thread", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST]);
+        assert_eq!(end, EXITED, "new thread inherited mask and took the signal");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// Thread 2 is alerted for a process-directed signal while exiting (`CLONE_CHILD_CLEARTID` held at `NUMBER`, before
+/// `thread_goes`). Once released, `thread_goes` calls `pass_on_signals`, waking Thread 3 from `pause` to run the handler.
+#[test]
+fn a_signal_beside_a_thread_that_goes() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+
+    // Thread 2 (TID 2): unblocks SIGUSR1 (inherited blocked), then immediately calls raw exit(0).
+    // Its CLONE_CHILD_CLEARTID write to NUMBER is held by the test so SIGUSR1 arrives while it is leaving!
+    let leaving_takes = TAKES + 16;
+    let leaving = all.here();
+    all.0.push(Step::Store(leaving_takes.into(), bit(usr1)));
+    all.does(let_through(leaving_takes));
+    all.leaves();
+
+    // Thread 3 (TID 3): unblocks SIGUSR1, sleeps in pause. Woken by passes_on when Thread 2's thread_goes runs.
+    let waiter_takes = TAKES + 32;
+    let waiter = all.here();
+    all.0.push(Step::Store(waiter_takes.into(), bit(usr1)));
+    all.does(let_through(waiter_takes));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.leaves();
+
+    // Thread 1 (TID 1): blocks SIGUSR1, spawns Thread 2 (held at NUMBER on exit) and Thread 3 (sleeping in pause),
+    // waits at FIRST until Thread 2 is held at NUMBER and Thread 3 is in pause, sends SIGUSR1 (picks TID 2 < TID 3),
+    // then waits at SECOND until Thread 3 finishes and exits.
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.adds(leaving, 2, NUMBER);
+    all.adds_on_stack(waiter, 3, NUMBER + 8, (FAR as u32) + 0x800);
+    all.comes_to(FIRST);
+    all.does([KILL, 1, usr1.get().into()]);
+    all.comes_to(SECOND);
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::a_signal_beside_a_thread_that_goes", || {
+        let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
+        let word = u64::from(NUMBER);
+        for at in [word, FIRST, SECOND] {
+            host.hold(at);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // First hold on `word` is Thread 1 writing CLONE_PARENT_SETTID for Thread 2.
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(word);
+        // Re-arm `word` so Thread 2 is held on its CLONE_CHILD_CLEARTID clear inside `says_farewell`!
+        host.hold(word);
+        slow.serve(&mut host, |_, _| ());
+        // Now Thread 2 is held at `word` (leaving), Thread 3 is sleeping in `pause`, and Thread 1 is held at `FIRST`.
+        // Let Thread 1 send SIGUSR1 (which alerts Thread 2 because TID 2 < TID 3) and stop at SECOND.
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        // Release Thread 2 to finish `says_farewell` -> `thread_goes` -> `pass_on_signals` -> wakes Thread 3!
+        host.let_go(word);
+        slow.serve(&mut host, |_, _| ());
+        // Release Thread 1 to verify HANDLED == 1 and exit.
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(
+            last,
+            Some(&(1, EXITED)),
+            "exiting thread passed the signal to its sibling"
+        );
+        stop(host)
+    })
+}
+/// Whoever was told of a process-directed signal holds it back before taking it — via all three paths:
+/// 1. `rt_sigprocmask(SIG_BLOCK)`
+/// 2. another signal's handler `sa_mask`
+/// 3. returning from `ppoll` with a temporary mask (which restores the old mask via `wakes`).
+///
+/// In every case, `passes_on` alerts an eligible sibling so the signal is never lost.
+#[test]
+fn whoever_was_told_holds_it_back() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let usr2 = Signal::SIGUSR2;
+
+    alone("threads::whoever_was_told_holds_it_back", || {
+        let mut one = OneByOne::on(linux_with(3));
+
+        // Path 1: rt_sigprocmask(SIG_BLOCK)
+        // Thread 1 (TID 1) is held reading its new mask at TAKES inside rt_sigprocmask; Thread 3 sends SIGUSR1
+        // (alerting TID 1 < TID 2); when TAKES is released, Thread 1 blocks SIGUSR1 and passes it on to Thread 2.
+        {
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+
+            let second = all.here();
+            all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+            all.leaves();
+
+            let sender_takes = TAKES + 16;
+            let sender = all.here();
+            all.0.push(Step::Store(sender_takes.into(), bit(usr1)));
+            all.does(hold_back(sender_takes, 0));
+            all.comes_to(FIRST);
+            all.does([KILL, 1, usr1.get().into()]);
+            all.leaves();
+
+            let begins = all.here();
+            all.0.push(Step::Store(FAR, 0));
+            all.0.push(Step::Store(HANDLED, 0));
+            all.catches(usr1, handler, 0, 0);
+            all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+            all.adds(sender, 3, NUMBER + 8);
+            all.puts(&[bit(usr1)]);
+            all.comes_to(SECOND);
+            // Inside rt_sigprocmask, kernel reads TAKES (held!) before taking SignalsL.
+            all.does(hold_back(TAKES, 0));
+            all.comes_to(THIRD);
+            all.finds_at(HANDLED, 1);
+            all.ends();
+
+            let mask_at = u64::from(TAKES);
+            for at in [FIRST, SECOND, THIRD] {
+                one.host.hold(at);
+            }
+            one.ran += 1;
+            let job = one.ran;
+            launch_linux(&mut one.host, job, [0; 3], &program(&all.0, begins.0));
+            one.slow.serve(&mut one.host, |_, _| ());
+            one.host.hold(mask_at);
+            one.host.let_go(SECOND);
+            one.slow.serve(&mut one.host, |_, _| ());
+            one.host.let_go(FIRST);
+            one.slow.serve(&mut one.host, |_, _| ());
+            one.host.let_go(mask_at);
+            one.slow.serve(&mut one.host, |_, _| ());
+            one.host.let_go(THIRD);
+            one.slow.serve(&mut one.host, |_, _| ());
+            let last = one.slow.news.last();
+            assert_eq!(
+                last,
+                Some(&(job, EXITED)),
+                "all paths passed the signal on (sigprocmask)"
+            );
+        }
+
+        // Path 2: handler sa_mask blocks SIGUSR2 when Thread 1 enters SIGUSR1's handler
+        {
+            let mut all = Family::new();
+            let handler1 = all.here();
+            all.0.push(Step::Store(HANDLED, 1));
+            all.comes_to(THIRD);
+            all.does([RT_SIGRETURN, 0, 0]);
+            let handler2 = all.handler_marks(HANDLED + 8, 2);
+
+            let second_takes = TAKES + 16;
+            let second = all.here();
+            all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+            all.does(hold_back(second_takes, 0));
+            all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+            all.leaves();
+
+            let sender_takes = TAKES + 32;
+            let sender = all.here();
+            all.0
+                .push(Step::Store(sender_takes.into(), bit(usr1) | bit(usr2)));
+            all.does(hold_back(sender_takes, 0));
+            all.comes_to(FIRST);
+            all.does([KILL, 1, usr1.get().into()]);
+            all.does([KILL, 1, usr2.get().into()]);
+            all.leaves();
+
+            let begins = all.here();
+            all.0.push(Step::Store(FAR, 0));
+            all.0.push(Step::Store(HANDLED, 0));
+            all.0.push(Step::Store(HANDLED + 8, 0));
+            all.catches(usr1, handler1, 0, bit(usr2));
+            all.catches(usr2, handler2, 0, 0);
+            all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+            all.adds(sender, 3, NUMBER + 8);
+            all.comes_to(SECOND);
+            all.is_told(GETTID, 1);
+            all.finds_at(HANDLED, 1);
+            all.finds_at(HANDLED + 8, 2);
+            all.ends();
+
+            let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND, THIRD]);
+            assert_eq!(end, EXITED, "all paths passed the signal on (sa_mask)");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        }
+
+        // Path 3: ppoll with a temporary mask unblocks SIGUSR1 while polling; a byte arrives so ppoll returns
+        // without taking SIGUSR1, `wakes` restores the mask blocking SIGUSR1, and passes SIGUSR1 on to Thread 2.
+        {
+            const POLLIN: u64 = 1;
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+
+            let second_takes = TAKES + 16;
+            let second = all.here();
+            all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+            all.does(let_through(second_takes));
+            all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+            all.leaves();
+
+            let sender_buf = TAKES + 32;
+            let sender = all.here();
+            all.comes_to(FIRST);
+            all.0.push(Step::Store(sender_buf.into(), 0x42));
+            all.asks(
+                [WRITE, with_a_third(4, 1), sender_buf.into()],
+                ByteCount::capped(1).into(),
+            );
+            all.does([KILL, 1, usr1.get().into()]);
+            all.leaves();
+
+            let begins = all.here();
+            all.0.push(Step::Store(FAR, 0));
+            all.0.push(Step::Store(HANDLED, 0));
+            all.catches(usr1, handler, 0, 0);
+            all.asks([PIPE2, GIVES.into(), 0], ().into());
+            all.puts(&[bit(usr1)]);
+            all.does(hold_back(TAKES, 0));
+            all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+            all.adds(sender, 3, NUMBER + 8);
+            let pfd = TAKES + 64;
+            let empty_mask = TAKES + 48;
+            all.0.push(Step::Store(pfd.into(), 3 | (POLLIN << 32)));
+            all.0.push(Step::Store(empty_mask.into(), 0));
+            all.asks(
+                [
+                    with_a_fifth(PPOLL, SET),
+                    with_a_third(pfd, 0),
+                    with_a_fourth(1, empty_mask),
+                ],
+                ByteCount::capped(1).into(),
+            );
+            all.comes_to(SECOND);
+            all.finds_at(HANDLED, 1);
+            all.ends();
+
+            let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+            assert_eq!(end, EXITED, "all paths passed the signal on (ppoll end)");
+            assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        }
+        stop(one.host)
+    })
+}
+/// A thread-directed signal (`tgkill`) goes only to its target thread's `for_thread`, never to a sibling.
+#[test]
+fn a_signal_goes_to_its_thread() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let usr2 = Signal::SIGUSR2;
+    let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.handler_marks(HANDLED + 8, 2);
+
+    // Thread 2: unblocks SIGUSR1 (inherited blocked), and sleeps in pause until SIGUSR2 comes for it. It stays until thread 1 has sent
+    // both, so whichever signal wakes it, thread 1 gets as far as its comparison.
+    let second_takes = TAKES + 16;
+    let second = all.here();
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(let_through(second_takes));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.comes_to(SECOND);
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.0.push(Step::Store(HANDLED + 8, 0));
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, 0, 0);
+    // Block SIGUSR1 on Thread 1; spawn Thread 2 (which unblocks SIGUSR1).
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.comes_to(FIRST);
+    // Direct SIGUSR1 to Thread 1 (TID 1): Thread 2 unblocks SIGUSR1, so if it went to for_process Thread 2 would steal it!
+    all.does([TGKILL, with_a_third(1, usr1.get().into()), 1]);
+    // Direct SIGUSR2 to Thread 2 (TID 2): Thread 2 wakes from pause and handles SIGUSR2.
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 2]);
+    all.comes_to(THIRD);
+    all.finds_at(HANDLED, 0);
+    all.finds_at(HANDLED + 8, 2);
+    // SIGUSR1 is still pending for Thread 1 alone; unblocking it runs handler1.
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds_at(GIVES.into(), bit(usr1));
+    all.puts(&[bit(usr1)]);
+    all.does(let_through(TAKES));
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::a_signal_goes_to_its_thread", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND, THIRD]);
+        assert_eq!(end, EXITED, "each thread took its own signal");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// Unblocking a signal via `rt_sigprocmask` checks `for_process` as well as `for_thread`.
+#[test]
+fn unblocking_finds_process_signals() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.does([KILL, 1, usr1.get().into()]);
+    all.finds_at(HANDLED, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(let_through(TAKES));
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::unblocking_finds_process_signals", || {
+        let mut one = OneByOne::on(linux_with(1));
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, EXITED, "unblocking took the waiting signal");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// `fork` looks only at its caller's own signals and unblocked process signals (N6): a sibling holding a pending signal does not
+/// block or livelock `fork`.
+/// No mistake: checks N6 (copy ignores a sibling's pending signal) alongside the per-thread queue mistakes.
+#[test]
+fn fork_beside_siblings_pending_signal() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+
+    // Thread 2: unblocks SIGUSR1, is held at FIRST (so SIGUSR1 stays pending and unblocked for Thread 2), then handles it and exits.
+    let second_takes = TAKES + 16;
+    let second = all.here();
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(let_through(second_takes));
+    all.comes_to(FIRST);
+    all.is_told(GETTID, 2);
+    all.leaves();
+
+    let child = all.here();
+    all.ends();
+
+    // Thread 1: blocks SIGUSR1, spawns Thread 2, sends SIGUSR1 to Thread 2 (and process), and forks while Thread 2 still holds it pending.
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.comes_to(SECOND);
+    all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
+    all.forks(child, 3);
+    all.waits_for_a_good_one(3);
+    all.ends();
+
+    alone("threads::fork_beside_siblings_pending_signal", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[SECOND, FIRST]);
+        assert_eq!(
+            end, EXITED,
+            "fork succeeded beside sibling's pending signal"
+        );
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// Process-wide signal delivery and `SIG_IGN` `for_thread` clearing scan across >64 threads in 64-thread portions (N7, N9).
+/// No mistake: exercises 64-thread portioned delivery and SIG_IGN clearing across >64 threads (N7, N9).
+#[test]
+fn portioned_delivery_over_many_threads() {
+    const WORKERS: u32 = 68;
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let usr1 = Signal::SIGUSR1;
+    let usr2 = Signal::SIGUSR2;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+
+    // 68 worker threads: inherit SIGUSR1 | SIGUSR2 blocked, sleep on futex WORD until woken.
+    let worker = all.here();
+    all.does(futex(WORD, WAIT | PRIVATELY, 0));
+    all.leaves();
+
+    // Last thread (TID 70, past the first 64-thread portion!): unblocks SIGUSR1, sleeps in pause, verifies handler ran,
+    // and verifies SIG_IGN cleared SIGUSR2 from its for_thread (N9).
+    let last_takes = TAKES + 16;
+    let last_thread = all.here();
+    all.0.push(Step::Store(last_takes.into(), bit(usr1)));
+    all.does(let_through(last_takes));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.finds_at(HANDLED, 1);
+    let last_gives = GIVES + 16;
+    all.does([RT_SIGPENDING, last_gives.into(), SET.into()]);
+    all.finds_at(last_gives.into(), 0);
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(WORD.into(), 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.puts(&[bit(usr1) | bit(usr2)]);
+    all.does(hold_back(TAKES, 0));
+    // Spawn 68 workers in a compact loop so the fake-CPU program fits in 1 page.
+    let last_spawned = WORD + 8;
+    let spawn_loop = all.here();
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(A_THREAD | TELLS_PARENT, last_spawned),
+        0,
+    ]));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - worker.0,
+        n: 1,
+    });
+    all.0.push(Step::Load(last_spawned.into()));
+    all.0.push(Step::Until {
+        back: all.here().0 - spawn_loop.0,
+        n: u64::from(1 + WORKERS),
+    });
+    let last_tid = 2 + WORKERS;
+    all.adds_on_stack(last_thread, last_tid, NUMBER, (FAR as u32) + 0x800);
+    all.comes_to(FIRST);
+    // Queue SIGUSR2 directly to the last thread (past 64!), then ignore SIGUSR2 -> clears for_thread in portions (N9).
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), last_tid.into()]);
+    all.puts(&[1, 0, 0, 0]);
+    all.does(action(usr2, TAKES, 0));
+    // Send SIGUSR1 to the process -> scans past the 68 blocked threads in 64-thread portions and wakes last_thread!
+    all.does([KILL, 1, usr1.get().into()]);
+    all.comes_to(SECOND);
+    all.finds_at(HANDLED, 1);
+    all.0.push(Step::Store(WORD.into(), 1));
+    all.asks(futex(WORD, WAKE | PRIVATELY, WORKERS), so_many(WORKERS));
+    all.ends();
+
+    alone("threads::portioned_delivery_over_many_threads", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+        assert_eq!(end, EXITED, "portioned delivery reached thread past 64");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
     })
 }
 /// A second thread's number names its process for `kill`, `tkill`, `tgkill` (with the right process), `getpgid`, `getsid`,
@@ -757,4 +1395,123 @@ fn a_signal_to_a_second_thread_ends_its_process() {
             stop(one.host);
         },
     )
+}
+
+/// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
+/// `clone` has answered. The handler asks which thread it is on, and none of the signals has gone to whoever sent it.
+#[test]
+fn a_signal_finds_a_new_and_busy_thread() {
+    const ALL_SENT: u64 = HANDLED + 8;
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.here();
+    all.is_told(GETTID, 2);
+    all.0.push(Step::Store(HANDLED, 1));
+    all.0.push(Step::Call([RT_SIGRETURN, 0, 0]));
+    let second = all.here();
+    all.computes_until(HANDLED, 1);
+    all.computes_until(ALL_SENT, 1);
+    all.leaves();
+    let begins = all.here();
+    for word in [FAR, HANDLED, ALL_SENT] {
+        all.0.push(Step::Store(word, 0));
+    }
+    all.catches(usr1, handler, 0, 0);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    for _ in 0..5 {
+        all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
+    }
+    all.0.push(Step::Store(ALL_SENT, 1));
+    // The kernel clears it as the thread leaves, and that may already have happened.
+    all.computes_until(NUMBER.into(), 0);
+    all.ends();
+    alone("threads::a_signal_finds_a_new_and_busy_thread", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, EXITED, "the new thread took the signal, and no other");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// A thread sleeps in a `read` of the host's input, and a sibling sends it a signal with a handler. The read answers EINTR. What comes later
+/// is for the next one.
+#[test]
+fn a_sibling_cuts_a_read_of_the_input_short() {
+    let usr1 = Signal::SIGUSR1;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let second = all.here();
+    all.moves(READ, [0, 100], OWN, Errno::EINTR.into());
+    all.finds_at(HANDLED, 1);
+    // It stays until the first thread sleeps, or that would find nobody to wait for.
+    all.comes_to(SECOND);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(usr1, handler, 0, 0);
+    all.moves(READ, [0, 1], OWN, super::bytes(1));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.comes_to(FIRST);
+    all.does([TGKILL, with_a_third(1, usr1.get().into()), 2]);
+    all.joins(2, NUMBER);
+    all.comes_to(THIRD);
+    all.moves(READ, [0, 100], OWN, super::bytes(4));
+    all.ends();
+    alone("threads::a_sibling_cuts_a_read_of_the_input_short", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        host.hold(THIRD);
+        launch_linux(&mut host, 1, [1, 0, 0], &program(&all.0, begins.0));
+        let first = slow.keep_the_recv(&mut host);
+        host.brings(first, b"1");
+        let recv = slow.keep_the_recv(&mut host);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let at: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(at, [SECOND], "the signal has cut the sibling's read short");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.brings(recv, b"late");
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "the next read has what came late");
+        stop(host)
+    })
+}
+
+/// A process sends itself SIGCONT, which first takes the stop signals back from each of its threads. It comes back from `kill`, whether it
+/// has fewer threads than one hold looks at, as many or more. With exactly 64, which is one hold, it once never did.
+fn cont_comes_back_with(name: &str, threads: u32) {
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    for n in 2..=threads {
+        all.adds(sleeper, n, NUMBER);
+    }
+    all.does([KILL, 1, Signal::SIGCONT.get().into()]);
+    all.ends();
+    alone(name, || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE), "{threads} threads");
+        stop(one.host)
+    })
+}
+#[test]
+fn sigcont_comes_back_with_63_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_63_threads", 63)
+}
+#[test]
+fn sigcont_comes_back_with_64_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_64_threads", 64)
+}
+#[test]
+fn sigcont_comes_back_with_65_threads() {
+    cont_comes_back_with("threads::sigcont_comes_back_with_65_threads", 65)
 }

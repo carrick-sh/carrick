@@ -355,8 +355,10 @@ impl<S: Sys> Drop for PageSlot<S> {
     }
 }
 
-/// The pages of a turn, which lie side by side in one list, as whoever writes their entries gets them. It comes with the note
-/// that a space keeps with each block, so nobody can write an entry and forget that.
+/// The pages of a turn, which lie side by side in one list, as whoever writes their entries under `LayoutLock::write`
+/// gets them. It comes with the note that a space keeps with each block, so no exclusive writer can write an entry and
+/// forget that. (The shared-list fast path in `Tables::fill_one_shared` bypasses `Turn` because `repair_shared` has
+/// already checked `!b.list.is_shared()` and `(!rights.write || b.is_open)` in the same hold.)
 pub(crate) struct Turn<'a, S: Sys> {
     pub(crate) range: VaRange,
     pub(crate) slots: &'a [PageSlot<S>],
@@ -365,8 +367,9 @@ pub(crate) struct Turn<'a, S: Sys> {
     pub(crate) is_open: &'a mut bool,
 }
 impl<S: Sys> Turn<'_, S> {
-    /// What a program may do with this page of it now. Only `Tables` writes entries, and it always asks here, whatever rights a
-    /// mapping has. So nobody may write where another space would see it (PAGE).
+    /// What a program may do with this page of it now. On the exclusive path `Tables` always asks here, whatever rights
+    /// a mapping has, so nobody may write where another space would see it (PAGE). `Tables::fill_one_shared` only runs
+    /// on a private, unshared block whose `is_open` is already set for writes, checked by `repair_shared` in the same hold.
     pub(crate) fn rights_now(&self, mapping: Rights, page: &PageSlot<S>) -> Rights {
         Rights {
             write: mapping.write && !self.others.have(page),
