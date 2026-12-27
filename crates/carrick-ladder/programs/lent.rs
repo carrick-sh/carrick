@@ -9,7 +9,8 @@
 //! - `lent numbers` asks who sees the child's number: CLONE_PARENT_SETTID and CLONE_CHILD_SETTID.
 //! - `lent zero` asks when a 0 is there instead: CLONE_CHILD_CLEARTID, also when the child runs another program.
 //! - `lent register` asks for a thread register of the child's own: CLONE_SETTLS.
-//! - `lent stops` asks what a stop does to a process that waits for its child, and to its other threads.
+//! - `lent stops` asks what a stop does to a process whose first thread waits for a child, and to its other threads.
+//! - `lent stops-beside` asks the same of one whose first thread goes on, and another one waits.
 
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -421,6 +422,7 @@ struct Both {
     /// A thread of the process counts here, and makes a call each time.
     counts: AtomicU64,
     counter: AtomicU64,
+    waiter: AtomicU64,
     child: AtomicU64,
     /// The process goes on.
     goes_on: AtomicU64,
@@ -433,7 +435,13 @@ fn both() -> &'static Both {
     // SAFETY: `Waits::new` has put a page there that is all 0, and everybody uses it as this.
     unsafe { &*(BOTH.load(Ordering::SeqCst) as *const Both) }
 }
-/// A process whose first thread waits in `clone` with CLONE_VFORK, and another one that counts.
+/// Who waits in `clone` with CLONE_VFORK. The other one of the two counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    TheFirst,
+    Another,
+}
+/// A process with two threads, of which one waits.
 struct Waits {
     id: u64,
     /// The child goes when it hears something, or nobody is left.
@@ -447,7 +455,7 @@ const STOPPED: u8 = b'T';
 impl Waits {
     /// All of them are where they should be when this comes back.
     #[track_caller]
-    fn new() -> Waits {
+    fn new(who: Who) -> Waits {
         const READ_WRITE: u64 = 3;
         const SHARED_ANONYMOUS: u64 = 0x21;
         extern "C" fn counts(_: u64) {
@@ -462,9 +470,17 @@ impl Waits {
                 }
             }
         }
+        // The child.
         extern "C" fn waits(from: u64) {
             both().child.store(must(call(GETPID, [])), Ordering::SeqCst);
             Reader(from).wait()
+        }
+        extern "C" fn makes_a_child(from: u64) {
+            let flags = CLONE_VM | CLONE_VFORK | SIGCHLD;
+            let child = must(clone_does(flags, [0; 3], waits, from));
+            both().goes_on.store(1, Ordering::SeqCst);
+            ended(child, 0);
+            exit(7)
         }
         let args = [0, PAGE as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
         BOTH.store(must(call(MMAP, args)), Ordering::SeqCst);
@@ -472,13 +488,20 @@ impl Waits {
         let id = fork();
         if id == 0 {
             lets_go.close();
-            let counter = Thread::new(counts, 0);
-            both().counter.store(counter.id, Ordering::SeqCst);
-            let flags = CLONE_VM | CLONE_VFORK | SIGCHLD;
-            let child = must(clone_does(flags, [0; 3], waits, from.descriptor()));
-            both().goes_on.store(1, Ordering::SeqCst);
-            ended(child, 0);
-            exit(7)
+            let me = must(call(GETPID, []));
+            let from = from.descriptor();
+            if who == Who::TheFirst {
+                both().waiter.store(me, Ordering::SeqCst);
+                let counter = Thread::new(counts, 0);
+                both().counter.store(counter.id, Ordering::SeqCst);
+                makes_a_child(from)
+            } else {
+                both().counter.store(me, Ordering::SeqCst);
+                let waiter = Thread::new(makes_a_child, from);
+                both().waiter.store(waiter.id, Ordering::SeqCst);
+                counts(0)
+            }
+            exit(1)
         }
         from.close();
         let its = Waits { id, lets_go };
@@ -492,10 +515,10 @@ impl Waits {
         });
         its
     }
-    /// Whether its first thread sleeps in `clone`.
+    /// Whether the one that waits sleeps in `clone`.
     #[track_caller]
     fn is_in_its_call(&self) -> bool {
-        match sleeps_in(self.id, self.id) {
+        match sleeps_in(self.id, both().waiter.load(Ordering::SeqCst)) {
             Ok(call) => call == Some(CLONE),
             Err(why) => stop(b"  nobody says where the thread is: ", why),
         }
@@ -507,7 +530,7 @@ impl Waits {
             Err(why) => stop(b"  nobody says what the thread does: ", why),
         }
     }
-    /// Whether its other thread runs on. That has made a whole call since, or it has stopped: one of the two comes.
+    /// Whether the one that counts runs on. That has made a whole call since, or it has stopped: one of the two comes.
     #[track_caller]
     fn counts_still(&self) -> i64 {
         let counts = || both().counts.load(Ordering::SeqCst);
@@ -535,6 +558,60 @@ impl Waits {
         );
     }
 }
+/// The first thread goes on, and another one waits for a child.
+fn stops_beside() {
+    let look = |its: &Waits| {
+        say(b"  its first thread runs on ", its.counts_still());
+        say(
+            b"  the one that waits is still in its call ",
+            its.is_in_its_call().into(),
+        );
+    };
+    let hears = |its: &Waits| {
+        let mut status = 0u32;
+        let how = WUNTRACED | WCONTINUED | WNOHANG;
+        let it = call(WAIT4, [its.id, &raw mut status as u64, how]);
+        say(
+            b"  its parent hears of a stop ",
+            (it > 0 && status == HAS_STOPPED).into(),
+        );
+        say(
+            b"  its parent hears that it goes on ",
+            (it > 0 && status == GOES_ON).into(),
+        );
+    };
+    title(b"another thread of a process waits for its child, and the process gets SIGSTOP");
+    let its = Waits::new(Who::Another);
+    must(call(KILL, [its.id, SIGSTOP]));
+    look(&its);
+    hears(&its);
+    title(b" the child lets go");
+    its.lets_go.give(1);
+    say(
+        b"  its parent hears of a stop ",
+        (wait_for(its.id, WUNTRACED) == HAS_STOPPED).into(),
+    );
+    say(
+        b"  the one that has waited has gone on ",
+        both().goes_on.load(Ordering::SeqCst) as i64,
+    );
+    must(call(KILL, [its.id, SIGCONT]));
+    say(b"  after SIGCONT, its end ", end_of(its.id).into());
+    its.lets_go.close();
+
+    title(b"the same, and SIGCONT comes before the child lets go");
+    let its = Waits::new(Who::Another);
+    must(call(KILL, [its.id, SIGSTOP]));
+    look(&its);
+    let before = both().counts.load(Ordering::SeqCst);
+    must(call(KILL, [its.id, SIGCONT]));
+    hears(&its);
+    until(|| both().counts.load(Ordering::SeqCst) != before || has_gone(its.id));
+    say(b"  its first thread goes on ", 1);
+    its.lets_go.give(1);
+    say(b"  its end ", end_of(its.id).into());
+    its.lets_go.close();
+}
 fn stops() {
     for (words, to_its_thread) in [
         (
@@ -544,7 +621,7 @@ fn stops() {
         (b"its other thread alone gets it, with `tgkill`", true),
     ] {
         title(words);
-        let its = Waits::new();
+        let its = Waits::new(Who::TheFirst);
         if to_its_thread {
             let thread = both().counter.load(Ordering::SeqCst);
             must(call(TGKILL, [its.id, thread, SIGSTOP]));
@@ -569,7 +646,7 @@ fn stops() {
     }
 
     title(b"it gets SIGSTOP, and then SIGCONT, before the child lets go");
-    let its = Waits::new();
+    let its = Waits::new(Who::TheFirst);
     must(call(KILL, [its.id, SIGSTOP]));
     must(call(KILL, [its.id, SIGCONT]));
     its.say();
@@ -588,7 +665,7 @@ fn stops() {
     its.lets_go.close();
 
     title(b"its child gets SIGSTOP");
-    let its = Waits::new();
+    let its = Waits::new(Who::TheFirst);
     let child = both().child.load(Ordering::SeqCst);
     must(call(KILL, [child, SIGSTOP]));
     // Only its parent can wait for it, and one thread of that has nothing else to do.
@@ -608,7 +685,7 @@ fn stops() {
     its.lets_go.close();
 
     title(b"a process that has got SIGSTOP and waits for its child gets SIGKILL");
-    let its = Waits::new();
+    let its = Waits::new(Who::TheFirst);
     must(call(KILL, [its.id, SIGSTOP]));
     must(call(KILL, [its.id, SIGKILL]));
     say(b"  its end ", end_of(its.id).into());
@@ -623,6 +700,7 @@ fn main(start: Start) {
         b"later" => later(),
         b"register" => without_children(register),
         b"stops" => stops(),
+        b"stops-beside" => stops_beside(),
         _ => no_such_part(),
     }
 }
