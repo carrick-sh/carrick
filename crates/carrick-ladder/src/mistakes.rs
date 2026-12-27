@@ -16,6 +16,7 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_beside_sleepers" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_after_a_first_child" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_fork" says "with 1 cuts at",
+        "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
     /// A layer that takes a name away has none of the marks for it.
