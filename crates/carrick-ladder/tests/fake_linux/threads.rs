@@ -5,18 +5,18 @@ use super::*;
 const EXIT: u64 = 60;
 const GETPGID: u64 = 121;
 const GETSID: u64 = 124;
-const GETTID: u64 = 186;
+pub(super) const GETTID: u64 = 186;
 const TKILL: u64 = 200;
 const FUTEX: u64 = 202;
-const SET_TID_ADDRESS: u64 = 218;
+pub(super) const SET_TID_ADDRESS: u64 = 218;
 pub(super) const TGKILL: u64 = 234;
 /// What pthread_create(3) shares: the memory, the folders, the descriptors, the actions, and the process.
-const A_THREAD: u32 = 0x1_0f00;
+pub(super) const A_THREAD: u32 = 0x1_0f00;
 const ITS_OWN_POINTER: u32 = 0x8_0000;
 /// Operations of futex(2), and the flag for a number that only this process means.
-const WAIT: u32 = 0;
+pub(super) const WAIT: u32 = 0;
 const WAKE: u32 = 1;
-const PRIVATELY: u32 = 128;
+pub(super) const PRIVATELY: u32 = 128;
 pub(super) const THIRD: u64 = SECOND + 8;
 pub(super) const FOURTH: u64 = THIRD + 8;
 pub(super) const FIFTH: u64 = FOURTH + 8;
@@ -26,10 +26,10 @@ pub(super) const EIGHTH: u64 = SEVENTH + 8;
 /// Where a second thread's number goes, and later the 0.
 pub(super) const NUMBER: u32 = GIVES;
 /// A number that threads sleep at, and one beside it.
-const WORD: u32 = GIVES + 0x40;
-const BESIDE: u32 = WORD + 8;
+pub(super) const WORD: u32 = GIVES + 0x40;
+pub(super) const BESIDE: u32 = WORD + 8;
 
-fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
+pub(super) fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
     let time = 0;
     [
         FUTEX,
@@ -38,7 +38,7 @@ fn futex(number: u32, operation: u32, value: u32) -> [u64; 3] {
     ]
 }
 /// The maker hears the new one's number, and the kernel puts it there. Once the thread has gone there is a 0.
-fn thread(flags: u32, number: u32, pointer: u32) -> [u64; 3] {
+pub(super) fn thread(flags: u32, number: u32, pointer: u32) -> [u64; 3] {
     let flags = A_THREAD | TELLS_PARENT | CLEARS | flags;
     // On the fake CPU nobody uses the stack.
     let stack = 0;
@@ -76,7 +76,7 @@ impl Family {
         self.does(futex(number, WAIT, id))
     }
     /// It makes no call until this word is there.
-    fn computes_until(&mut self, at: u64, n: u32) {
+    pub(super) fn computes_until(&mut self, at: u64, n: u32) {
         self.0.push(Step::Load(at));
         self.0.push(Step::Until {
             back: 1,
@@ -423,8 +423,8 @@ fn a_clone_without_memory_is_refused() {
         stop(host)
     })
 }
-/// Each is counted, and nobody dies of it: the operations of futex(2) for locks that know their owner, its two newer calls, a thread with
-/// folders of its own, and a program that wants to be another one, from a thread that isn't its first.
+/// Each is counted, and nobody dies of it: the operations of futex(2) for locks that know their owner, its two newer calls, and a thread
+/// with folders of its own.
 /// No mistake: checks that each unwritten thread call and flag answers ENOSYS and is counted.
 #[test]
 fn what_isnt_written_is_counted() {
@@ -435,11 +435,8 @@ fn what_isnt_written_is_counted() {
     const FUTEX_WAIT: u64 = 455;
     let own_folders = [CLONE, u64::from(A_THREAD & !FOLDERS), with_a_fourth(0, 0)];
     let mut all = Family::new();
-    let second = all.here();
-    all.asks([EXECVE, FAR, 0], Errno::ENOSYS.into());
-    all.leaves();
     let begins = all.here();
-    let mut unwritten = 1;
+    let mut unwritten = 0;
     let newer = [FUTEX_WAITV, FUTEX_WAIT].map(|call| [call, WORD.into(), 1]);
     for call in [own_folders]
         .into_iter()
@@ -449,15 +446,8 @@ fn what_isnt_written_is_counted() {
         all.asks(call, Errno::ENOSYS.into());
         unwritten += 1
     }
-    all.adds(second, 2, NUMBER);
-    all.joins(2, NUMBER);
     all.ends();
-    let first = file(b"/other\0", &all.0, begins.0);
-    let other = File {
-        path: c"/other",
-        ..File::unnamed(&first)
-    };
-    let file = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    let file = program(&all.0, begins.0);
     alone("threads::what_isnt_written_is_counted", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
         launch_linux(&mut host, 1, [0; 3], &file);
@@ -717,6 +707,8 @@ fn a_glibc_thread_exit_does_not_block_siblings() {
         || {
             // One CPU: the new thread waits for the CPU until its maker sleeps in `joins`.
             let mut one = OneByOne::on(linux_with(1));
+            // Nor does its slice end before that.
+            one.host.stop_the_clock();
             let (end, gaps) = one.goes_through(&all, begins, &[]);
             assert_eq!(end, EXITED, "all three children ended as expected");
             assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");

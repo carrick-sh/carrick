@@ -332,7 +332,7 @@ fn after_the_highest_number() {
     alone("family::tests::after_the_highest_number", || {
         first_process(|at, first| {
             let last_was = |at: &mut At<'_, Top>, n: u32| {
-                (first.family.known).with(at, |known, _| known.last = pid(n))
+                first.gave_out_last(at, pid(n))
             };
             let next = |at: &mut At<'_, Top>| {
                 first
@@ -381,7 +381,7 @@ fn many_numbers_hold_nobody_up() {
                 let first = ALL.first(at).expect("memory");
                 Member::begins(&first, at);
                 let last_was = |at: &mut At<'_, Top>, n: u32| {
-                    (first.family.known).with(at, |known, _| known.last = pid(n))
+                    first.gave_out_last(at, pid(n))
                 };
                 let next = |at: &mut At<'_, Top>| {
                 first
@@ -2682,7 +2682,7 @@ fn only_another_thread_gets_the_name() {
         first_process(|at, first| {
             let child = has_a_child(at, first);
             let as_the_first = Called::as_the_first(child.pid);
-            let named = child.gives_its_name_to(at, &as_the_first);
+            let named = child.gives_its_name_unproven(at, &as_the_first);
             assert_eq!(named, Err(NotAnother), "the first thread has the name");
             let calls = |at: &mut At<'_, Top>, tid: Tid| {
                 let who = first.find(at, tid).expect("it's there");
@@ -2690,14 +2690,14 @@ fn only_another_thread_gets_the_name() {
             };
             let strange = has_a_thread(at, first);
             let theirs = calls(at, strange);
-            let named = child.gives_its_name_to(at, &theirs);
+            let named = child.gives_its_name_unproven(at, &theirs);
             assert_eq!(named, Err(NotAnother), "a thread of another process");
             assert_eq!(theirs.tid(), strange);
             a_thread_goes(at, first, strange);
 
             let old = has_a_thread(at, &child);
             let its = calls(at, old);
-            assert_eq!(child.gives_its_name_to(at, &its), Ok(()));
+            assert_eq!(child.gives_its_name_unproven(at, &its), Ok(()));
             let name = Tid::first_of(child.pid);
             assert_eq!(its.tid(), name, "the number that the thread itself knows");
             assert_eq!(first.find(at, old), None, "its old number is nobody's");
@@ -2741,7 +2741,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
                 leaves = one.after()
             }
             let its = Called::new(pid(tid.get()), nth);
-            assert_eq!(child.gives_its_name_to(at, &its), Ok(()));
+            assert_eq!(child.gives_its_name_unproven(at, &its), Ok(()));
             assert!(rest.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
             assert_eq!(first.find(at, tid), None, "its old number is nobody's");
             let waits = child.signals.first_waits_for(at);

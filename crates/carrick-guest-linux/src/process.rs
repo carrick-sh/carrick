@@ -188,16 +188,14 @@ where
         told.to_its_parent = None
     }
     let pointer = sets_the_thread_pointer.then_some(tls);
+    if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
+        told.as_it_ends = None
+    }
     let (memory, maker, at_its_end) = match makes {
         Makes::Thread => {
             regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
         }
-        // Slice 4: a 0 in a shared memory. An `execve` has to write it too, and doesn't yet (4.9).
-        Makes::Process {
-            shares_memory: true,
-            ..
-        } if told.as_it_ends.is_some() => return Err(Early::Unwritten),
         Makes::Process {
             shares_memory,
             waits,
