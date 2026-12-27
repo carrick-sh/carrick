@@ -1040,13 +1040,22 @@ A page may be missing there. Then it's brought, and because that can sleep, the 
 fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 ```
 
-**The rules** *(asked, and gVisor's documentation and code, Apache-2.0)*: too short, or not a multiple of 32, is EINVAL. The same again is EBUSY, another place is EINVAL, a wrong signature EPERM. Taking it back writes 0 and −1. If the piece of code is named, and the thread was inside it, it goes to the address given, but only if the four bytes before that are the signature: otherwise SIGSEGV. The name is cleared in any case. A `fork`'s child keeps the registration, and a new thread and an `execve` have none *(record)*.
+**The rules** *(record: the cases of `rseq`, on Linux 7.0 and both CPUs)*:
+
+- **What can be registered.** A size below 32 bytes is EINVAL, and so are a place that isn't at a multiple of 32, and an unknown flag. A size above 32 needs a place at a multiple of 64, and then any size will do. 6.12 takes every size at a multiple of 32. All of this comes before EFAULT.
+- **Once more.** An unknown flag, another place or another size is EINVAL, then another signature is EPERM, and the same again is EBUSY.
+- **What is written.** `rseq_cs` is 0 once a place is registered, whatever was there. When it's taken back, `cpu_id` is −1, and `cpu_id_start`, `node_id` and `mm_cid` are 0.
+- **A named piece of code.** If the thread lost its CPU inside it, or gets a signal there, it goes on at the address given, but only if the four bytes before that are the signature. The name is cleared then, and also if the thread was somewhere else in its own code. Nobody looks at the version, the flags or whether the length makes sense. 6.12 ends a program for these. **A page fault counts as the thread's own code:** if somebody has to fetch the page and the thread sleeps for it, it is sent back, on the same CPU too. **Only a call is different.** A thread that lost its CPU in a call goes on behind the call, even if that is inside such a piece of code. The name stays, so the thread is still sent back if it loses its CPU a moment later. 6.12 clears the name and sends it back at once. A program must not make a call there anyway.
+- **Who has it.** A `fork`'s child keeps the registration. So does one that `CLONE_VFORK` alone has made, with a copy of the memory. A new thread, a new program and a child in its parent's memory have none. An `execve` that fails keeps it.
+- **Something is wrong with the record or the piece of code.** The program ends with SIGSEGV, also if that is blocked. With a handler it still ends, but the handler may run once before that. If it's a signal that finds a wrong piece of code, 7.0 runs both handlers and the program goes on, and 6.12 ends it. If the record or the description can't be read, it always ends. When a signal finds a description that can't be read, both run the handler for SIGSEGV once before the end. When the record itself has gone, 7.0 runs none, and 6.12 runs that one. *We end it at once in each of these cases.* Nobody is promised that handler: a thread that loses its CPU once more before it begins doesn't get there on Linux either.
 
 - **We promise only the first form of the record.** 7.0 told glibc of a longer one with a "number within the process" *(asked: it registers 33 bytes)*. Without the entry in the auxiliary vector, a program uses the first form *(inferred, record)*.
 
+*What holds carrick to 7.0:* where the two versions differ, the program `rseq` takes 6.12's answer only from a real Linux. carrick says that it's 6.12, and that answer is wrong there all the same.
+
 *Tests:* our own `restarts`: each thread adds to its CPU's number with such a piece of code, no atomic operation and no lock, with more threads than CPUs. The sum is right. *Planted:* `AStaleCpu`, `NobodyIsSentBack`, `AnySignatureWillDo`, `TheNameStays`, `SentBackOutsideIt`.
 
-*Done when* `restarts` is right a thousand times on both hosts, and the feature is on for everybody.
+*Done when* `restarts` is right a thousand times on KVM on x86-64, and on arm64 on KVM or a Mac and on the soft CPU, and the feature is on for everybody. x86-64's soft CPU doesn't run carrick yet, so nothing waits for it.
 
 ---
 
