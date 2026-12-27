@@ -10,6 +10,7 @@ use super::{
         start, wait_for,
     },
     platform::{Loom, top, whole},
+    threads::{Does, beside_a_siblings_end, has_ended, is_alone, is_as_the_end_says},
 };
 use crate::{Cx, Kill, Process};
 use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
@@ -31,6 +32,8 @@ scenarios! {
     the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
     a_signal_to_a_group = a_signal_to_a_group::<ONE>, Some(3);
     a_signal_is_taken = a_signal_is_taken::<ONE>, Some(3);
+    a_siblings_end = beside_a_siblings_end::<ForksOnce, ONE>, Some(2);
+    a_sibling_that_wants_to_be_alone = a_fork_beside_the_lone_one::<ONE>, Some(2);
     a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
 }
 
@@ -140,6 +143,50 @@ fn a_fork_beside<W: Meets, const GOES_FIRST: bool, const ONE: bool>() {
     });
     run_all::<ONE>();
     everybody_has_left(parent, W::ENDS_ALL || GOES_FIRST)
+}
+
+/// A thread forks just as a sibling ends the process with `exit_group`.
+struct ForksOnce;
+impl Does for ForksOnce {
+    fn does<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        // The process is the first of its container, so its end is the child's too.
+        let child = its.fork(cx, |_, _| {
+            panic!("a child runs, and its container has ended")
+        });
+        reach::<ONE>(1);
+        let had_ended = has_ended();
+        let done = its.commit(&mut cx.at, child).is_ok();
+        reach::<ONE>(2);
+        is_as_the_end_says(cx, had_ended, done);
+        its.sleeps(cx)
+    }
+}
+/// A thread forks just as a sibling wants to be alone, for its `execve`. The child is a process of its own: it lives on, or it never was. The
+/// sibling is alone only once this thread has gone, so no child comes after that.
+fn a_fork_beside_the_lone_one<const ONE: bool>() {
+    CHILDREN.take();
+    start::<ONE>(add);
+    let process = launch(kernel::<ONE>(), |cx, its| {
+        its.gets_a_sibling(cx, |cx, its| {
+            let child = its.fork(cx, makes_a_step::<ONE>);
+            reach::<ONE>(1);
+            if its.commit(&mut cx.at, child).is_ok() {
+                CHILDREN.set([1, 0]);
+                its.sleeps(cx)
+            }
+            knows_of_its_end(cx)
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        wait_for::<ONE>(1);
+        assert!(is_alone(cx), "nobody ends it");
+        join_all::<ONE>();
+        // The child, if there is one.
+        beside::<ONE>(run_all::<ONE>);
+        join_all::<ONE>();
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
+    everybody_has_left(process, false)
 }
 
 /// With the first process that makes 16, and so many are killed in one hold of a container's end. So whoever forks is

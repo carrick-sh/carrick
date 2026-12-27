@@ -1194,7 +1194,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 
 | | They meet | What must hold | Test |
 |---|---|---|---|
-| **1** | `clone` beside another thread's `exit_group` | The new thread is among the members before the end, and is told. Or it never was | **Model:** `a_thread_joins_beside_an_end`. Real: `ends` |
+| **1** | `clone` beside another thread's `exit_group` | The new thread is among the members before the end, and is told. Or it never was | **Model:** `a_thread_joins_beside_an_end`, and `a_thread_joins_beside_a_siblings_end` with a maker that nobody has told yet. Real: `ends` |
 | **2** | `clone` beside a kill of the whole container | The same, by the same hold: the container's end comes to each process, and there to each thread | **Model:** `a_thread_joins_beside_the_containers_end` |
 | **3** | `clone` beside another thread's `execve` | The new one is told to go, or never was. The caller of `execve` isn't alone before it has gone | **Model:** `a_thread_joins_beside_one_who_wants_to_be_alone` |
 | **4** | The last two threads leave at once, each by itself | One is the last, and the process's status is that one's | **Model:** `two_last_ones`. Real: `ends` |
@@ -1226,6 +1226,9 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **30** | A thread with `rseq` goes to another CPU as its page is missing | The number that it finds is that of the CPU that it's on | Real: `restarts` |
 | **31** | One thread closes a descriptor, another's call has it, a third opens a file that gets its number | The call ends on the old one (S8) | Real: with a pipe |
 | **32** | A write to a full pipe beside a sibling's fork | The writer has the pipe's turn and waits for the list of mappings. The fork has the list and never wants a turn. So both go on | Fake: with the pipe's reader waiting too |
+| **33** | `fork` beside another thread's `exit_group` | The child is there before the end and goes with its container, or it never was. The one that forks hears of the end by asking | **Model:** `forks::a_siblings_end` |
+| **34** | `fork` beside another thread's `execve` | The child lives on, or it never was. Nobody is alone while the one that forks is still there | **Model:** `forks::a_sibling_that_wants_to_be_alone` |
+| **35** | `exit_group` beside another thread's `execve` | One of them has its way: the new program goes on alone, or the process ends with `exit_group`'s code | **Model:** `alone_beside_an_end` |
 
 **Where `DESIGN.md:882`'s list is.** S2: rows 3, 7, 8, 9 and 4.9. S5 and N3: 12, 15, 16, and the scenarios with times that `carrick-sync` has. S6, S7, N7: 23, 24 and 4.11. S8: 31. S9: 27, 28 and 4.10. N5: 32. N8: 1 and 3. Of the rows in `lessons.md`: 11 is 4.4, 12 is 4.5 and `crowd`, 13 is 4.11, 18 and 19 are `ends`, 20 is `replaced`, 21 is 4.10. Row 10, every CPU in a program at once, is `touches` with as many threads as CPUs.
 
