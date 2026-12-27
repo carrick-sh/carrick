@@ -383,6 +383,11 @@ static CLOCK: AtomicPtr<Timers<Machine>> = AtomicPtr::new(null_mut());
 static NOBODYS_TIME: AtomicU64 = AtomicU64::new(0);
 static TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
 static LEFT_BELL: AtomicPtr<Bell> = AtomicPtr::new(null_mut());
+/// Each bell that rings keeps its CPU until the first thread says that it isn't held any more.
+static HOLDS: AtomicBool = AtomicBool::new(false);
+static IS_HELD: AtomicBool = AtomicBool::new(false);
+/// For [`Does::PassBesideAnAlarm`]: how long after it is set each alarm rings, on the CPUs' clock.
+static RINGS_AFTER: AtomicU64 = AtomicU64::new(0);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -410,6 +415,10 @@ impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
         RANG.store(true, Relaxed);
+        if HOLDS.load(Relaxed) {
+            IS_HELD.store(true, Release);
+            spin_until(|| !IS_HELD.load(Acquire))
+        }
         if GOES_DEEP.load(Relaxed) {
             go_down(11);
             WENT_DEEP.store(trace_of(Cpu::cpu().id.0).next.load(Relaxed), Release)
@@ -470,6 +479,11 @@ enum Does {
     TimesCopies,
     /// Has an object wait on its CPU's clock for a time that is far away, and ends.
     LeavesATime,
+    /// Sleeps until this CPU has no alarm set any more.
+    OutlastsItsAlarm,
+    /// As program 0 of [`Does::Pass`], for as long as a bell [`HOLDS`]. While it waits for its turn, an alarm rings on its CPU, and
+    /// that waits until the first thread [lets it go on](IS_HELD).
+    PassBesideAnAlarm,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -494,6 +508,8 @@ impl Does {
             Does::KeepsACpu => [18, 0, 0],
             Does::TimesCopies => [17, 0, 0],
             Does::LeavesATime => [19, 0, 0],
+            Does::OutlastsItsAlarm => [20, 0, 0],
+            Does::PassBesideAnAlarm => [21, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -525,6 +541,8 @@ impl Does {
             Some([18, ..]) => Does::KeepsACpu,
             Some([17, ..]) => Does::TimesCopies,
             Some([19, ..]) => Does::LeavesATime,
+            Some([20, ..]) => Does::OutlastsItsAlarm,
+            Some([21, ..]) => Does::PassBesideAnAlarm,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -609,6 +627,24 @@ fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, deadline: Ticks)
     };
     let end = never.wait(at, me, (), until);
     assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}")
+}
+/// An idle CPU leaves an alarm set that nobody waits for (#5236). This returns once none is set on this CPU, and until somebody asks for
+/// another one, only another CPU wakes it. Nobody may wake it meanwhile.
+///
+/// We sleep until a time that is later than the end of any old slice. So whatever is set rings no later than that, and only a ring can
+/// end the sleep. If the host has kept us from sleeping until that time was over, nothing had to ring. Then it begins again.
+fn outlast_the_alarm(cx: &mut Cx<'_, Machine>) {
+    let ring = trace_of(Cpu::cpu().id.0);
+    let mut has_slept = false;
+    while !has_slept {
+        let before = ring.next.load(Relaxed);
+        let later = Ticks(Cpu::now().0 + record().counter_hz / 100);
+        sleep_until(&mut cx.at, &cx.me, later);
+        has_slept = (before..ring.next.load(Relaxed)).any(|nth| {
+            let entry = &ring.entries[nth as usize % ring.entries.len()];
+            entry.event.load(Relaxed) == Event::Idle as u32
+        })
+    }
 }
 struct Never;
 impl State for Never {
@@ -995,13 +1031,21 @@ impl ThreadRole<Machine> for Role {
                 let bell = NonNull::new(LEFT_BELL.load(Acquire)).expect("a bell");
                 // SAFETY: the first thread has left it there for us, with a count.
                 let bell = unsafe { Ref::from_raw(bell) };
-                // An idle CPU leaves an alarm that nobody waits for. If one from an old slice were still set, it would ring early,
-                // and that would end the wait that `quiet` looks for. It has rung once this has slept for longer than a slice.
-                let rung = Ticks(Cpu::now().0 + record().counter_hz / 100);
-                sleep_until(&mut cx.at, &cx.me, rung);
+                // If an alarm from an old slice were still set, it would ring early, and that would end the wait that `quiet` looks
+                // for.
+                outlast_the_alarm(cx);
                 let far = Ticks(Cpu::now().0 + 30 * record().counter_hz);
                 ring_at(&mut cx.at, &bell, Machine::clock(), far);
                 NOBODYS_TIME.store(far.0, Release)
+            }
+            Does::OutlastsItsAlarm => outlast_the_alarm(cx),
+            Does::PassBesideAnAlarm => {
+                let bell = Ref::new(&mut cx.at, bells(), Bell::new(false))?;
+                while HOLDS.load(Relaxed) {
+                    let soon = Ticks(Cpu::now().0 + RINGS_AFTER.load(Relaxed));
+                    ring_at(&mut cx.at, &bell, Machine::clock(), soon);
+                    self.pass(cx, 0)?
+                }
             }
             Does::TellsNobody => {
                 // SAFETY: the first thread has made it, and it stays.

@@ -679,6 +679,79 @@ fn the_next_owner_relinks_the_entry() {
     })
 }
 
+/// The mark comes before the wake. Whoever is woken looks at the word again, and sleeps again if it isn't marked. The word is in a page
+/// that a first fork has left to be copied, and a test holds a second one. So the owner reads the word at once, but its mark has to wait for that fork.
+#[test]
+fn the_mark_comes_before_the_wake() {
+    let head = FAR;
+    let a = head + 0x40;
+    let word = a + WORD_OFFSET;
+    let num_sleeper = NUMBER + 0x20;
+    let mut all = Family::new();
+    let copy = all.here();
+    all.ends();
+    let sleeper = all.here();
+    let waits = futex(word as u32, WAIT, (3 | FUTEX_WAITERS) as u32);
+    all.does(waits);
+    all.0.push(Step::Call(waits));
+    all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.leaves();
+    let owner = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.leaves();
+    let begins = all.here();
+    for (at, what) in [
+        (head, a),
+        (head + 8, WORD_OFFSET),
+        (head + 16, 0),
+        (a, head),
+        (word, 3 | FUTEX_WAITERS),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    super::very_many_mappings(&mut all, 100);
+    all.adds(sleeper, 2, num_sleeper);
+    all.adds(owner, 3, NUMBER);
+    all.forks(copy, 4);
+    all.comes_to(SECOND);
+    all.forks(copy, 5);
+    all.0.push(Step::Call(futex(num_sleeper, WAIT, 2)));
+    all.finds_at(num_sleeper.into(), 0);
+    all.waits_for_a_good_one(4);
+    all.waits_for_a_good_one(5);
+    all.ends();
+    alone("robust::the_mark_comes_before_the_wake", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        let sorted = |h: &Host| {
+            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
+            v.sort();
+            v
+        };
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, SECOND], "before the fork");
+        host.hold(Host::IN_FORK);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![FIRST, Host::IN_FORK], "in the fork");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), vec![Host::IN_FORK], "the mark waits");
+        host.let_go(Host::IN_FORK);
+        slow.serve(&mut host, |_, _| ());
+        let &(_, news) = slow.news.last().expect("the launch");
+        assert_eq!(
+            news, EXITED,
+            "woken before the mark, it sleeps for ever: {:?}",
+            slow.news
+        );
+        stop(host)
+    })
+}
+
 /// If a lock in the robust list requires a page copy when memory is exhausted, the process is
 /// killed (`OutOfMemory`) AND the walk still continues to later locks whose pages are already
 /// mapped (such as a shared-memory lock).

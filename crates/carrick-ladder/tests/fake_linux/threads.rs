@@ -1936,3 +1936,200 @@ fn sigcont_comes_back_with_64_threads() {
 fn sigcont_comes_back_with_65_threads() {
     cont_comes_back_with("threads::sigcont_comes_back_with_65_threads", 65)
 }
+
+/// A thread sleeps in a wait for a group, where one child is that lives. Another child has ended, and is moved there. There is one CPU, so
+/// the thread does sleep by then: it has told the first one just before that, which goes on once nobody else runs.
+///
+/// Here it wakes and hears of the one that has come. On Linux it sleeps on, and hears of the other one: `moved_late`. docs/linux.md has the
+/// reason, under "Different on purpose".
+#[test]
+fn a_child_that_has_ended_comes_into_a_group() {
+    const STAYS: u32 = 2;
+    const MOVED: u32 = 3;
+    let mut all = Family::new();
+    let stays = all.here();
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.ends();
+    let moved = all.here();
+    all.ends();
+    let second = all.here();
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.asks(
+        [WAIT4, STAYS.wrapping_neg().into(), 0],
+        Pid::new(MOVED).into(),
+    );
+    all.moves(WRITE, [6, 1], OWN, bytes(1));
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(stays, STAYS);
+    all.forks(moved, MOVED);
+    all.asks([SETPGID, STAYS.into(), STAYS.into()], ().into());
+    all.asks(looks_at(MOVED), ().into());
+    all.adds_on_stack(second, 4, NUMBER, (FAR as u32) + 0x800);
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.asks([SETPGID, MOVED.into(), STAYS.into()], ().into());
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.moves(READ, [5, 1], OWN, bytes(1));
+    all.waits_for_a_good_one(STAYS);
+    all.ends();
+    alone("threads::a_child_that_has_ended_comes_into_a_group", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "whom the sleeper hears of"
+        );
+        stop(host)
+    })
+}
+
+/// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
+/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
+/// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
+/// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads.
+#[test]
+fn each_one_is_told() {
+    const WORKERS: u32 = 33;
+    const AT_MOST: usize = 16;
+    let mut all = Family::new();
+    let worker = all.here();
+    all.does(futex(WORD, WAIT | PRIVATELY, 0));
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    let last_spawned = WORD + 8;
+    let spawn_loop = all.here();
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(A_THREAD | TELLS_PARENT, last_spawned),
+        0,
+    ]));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - worker.0,
+        n: 1,
+    });
+    all.0.push(Step::Load(last_spawned.into()));
+    all.0.push(Step::Until {
+        back: all.here().0 - spawn_loop.0,
+        n: u64::from(1 + WORKERS),
+    });
+    all.ends();
+
+    alone("threads::each_one_is_told", || {
+        let host = boot_with(2, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, Linux::add)
+        });
+        let mut one = OneByOne::on(host);
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        let holds = one.host.told_in_holds();
+        assert!(
+            holds.len() >= 2,
+            "expected more than one portion hold: {holds:?}"
+        );
+        assert!(
+            holds.iter().all(|&n| n <= AT_MOST),
+            "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
+        stop(one.host)
+    })
+}
+
+/// Row 11 of `SLICE4.md` section 5: a leaving thread's user stack (holding its clear-tid word) is
+/// unmapped and replaced with a new page holding a sentinel while the leaving thread is still
+/// inside `clear_tid` right after waking the joiner (`Host::AFTER_CLEAR_TID`). After the leaving
+/// thread finishes, the sentinel must still be intact.
+#[test]
+fn a_stack_goes_at_once() {
+    const STACK: u32 = 0x3100_0000;
+    const MUNMAP: u64 = 11;
+    const SENTINEL: u64 = 0x1234_5678;
+    let mut all = Family::new();
+
+    let child = all.here();
+    all.0.push(Step::Load(STACK.into()));
+    all.comes_to(SECOND);
+    all.leaves();
+
+    let begins = all.here();
+    let here = UserVa::new(STACK.into()).expect("a user address").into();
+    let mmap_flags = with_a_fourth(PAGE as u32, PRIVATE | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(STACK, 3), mmap_flags], here);
+    all.0.push(Step::Store(STACK.into(), 2));
+    all.0.push(Step::Call([
+        CLONE,
+        with_a_third(A_THREAD | CLEARS, STACK),
+        with_a_fourth(STACK, STACK),
+    ]));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - child.0,
+        n: 1,
+    });
+    all.comes_to(FIRST);
+    all.does(futex(STACK, WAIT, 2));
+    all.asks([MUNMAP, STACK.into(), PAGE as u64], ().into());
+    all.asks([MMAP, with_a_third(STACK, 3), mmap_flags], here);
+    all.0.push(Step::Store(STACK.into(), SENTINEL));
+    all.comes_to(THIRD);
+    all.finds_at(STACK.into(), SENTINEL);
+    all.ends();
+
+    alone("threads::a_stack_goes_at_once", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| one.host.hold(at));
+        one.ran += 1;
+        let program = program(&all.0, begins.0);
+        launch_linux(&mut one.host, one.ran, [0; 3], &program);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let held = one.host.held();
+        assert!(
+            held.iter().any(|&(_, at)| at == SECOND),
+            "thread 2 is held at SECOND: {held:x?}"
+        );
+        assert!(
+            held.iter().any(|&(_, at)| at == FIRST),
+            "thread 1 is held at FIRST: {held:x?}"
+        );
+        // Let thread 1 enter futex(STACK, WAIT, 2) and sleep.
+        one.host.let_go(FIRST);
+        one.slow.serve(&mut one.host, |_, _| ());
+        // Hold Host::AFTER_CLEAR_TID so thread 2 stops inside clear_tid right after wake_one, while
+        // thread 1 unmaps STACK, maps a new page with SENTINEL, and reaches THIRD.
+        one.host.hold(Host::AFTER_CLEAR_TID);
+        one.host.let_go(SECOND);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let held = one.host.held();
+        assert!(
+            held.iter().any(|&(_, at)| at == THIRD),
+            "thread 1 did not replace STACK and reach THIRD: {held:x?}"
+        );
+        assert!(
+            held.iter().any(|&(_, at)| at == Host::AFTER_CLEAR_TID),
+            "thread 2 was not still inside clear_tid after waking thread 1: {held:x?}"
+        );
+        one.host.let_go(Host::AFTER_CLEAR_TID);
+        one.slow.serve(&mut one.host, |_, _| ());
+        one.host.let_go(THIRD);
+        one.slow.serve(&mut one.host, |_, _| ());
+        let &(whose, news) = one.slow.news.last().expect("the launch");
+        assert_eq!(
+            (whose, news),
+            (one.ran, EXITED),
+            "the leaving thread overwrote the reused stack page"
+        );
+        stop(one.host)
+    })
+}

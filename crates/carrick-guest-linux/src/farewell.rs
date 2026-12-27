@@ -244,6 +244,10 @@ fn handle_futex_death<S: Sys>(
                 uval & RobustList::FUTEX_WAITERS
             };
             let nval = waiters | RobustList::FUTEX_OWNER_DIED;
+            let mark_after = wrong!(MarkAfterWake);
+            if mark_after && !pi && waiters != 0 {
+                wake_one(me, how, at);
+            }
             let was = how.user_u32(
                 at,
                 UserOp::CompareAndSwap {
@@ -255,7 +259,7 @@ fn handle_futex_death<S: Sys>(
                 uval = was;
                 continue;
             }
-            if !pi && waiters != 0 {
+            if !mark_after && !pi && waiters != 0 {
                 wake_one(me, how, at);
             }
             return Ok(());
@@ -331,6 +335,11 @@ fn clear_tid<S: Sys>(me: &LinuxThread<S>, leaves: &mut Leaves<'_, '_, S>) {
         return;
     }
     wake_one(me, leaves, place);
+    S::after_clear_tid();
+    #[cfg(carrick_planted)]
+    if wrong!(AThreadTouchesItsStackAfterClearing) {
+        let _ignored = clears(leaves, place).is_ok();
+    }
 }
 
 /// The 4 bytes from there on become 0, in one step if they are one number. Whoever joins a thread may give its memory back as soon as it

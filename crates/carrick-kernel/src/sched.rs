@@ -296,6 +296,15 @@ impl<A: Arch> Sys for Real<A> {
     fn after_copy() {
         A::after_copy()
     }
+    fn zero_object_at(addr: usize) {
+        A::zero_object_at(addr)
+    }
+    fn after_clear_tid() {
+        A::after_clear_tid()
+    }
+    fn told_in_one_hold(count: usize) {
+        A::told_in_one_hold(count)
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,
@@ -922,6 +931,9 @@ impl RunQueue {
         };
         if (coming | (self.sliced.0 & eligible)) != 0 {
             return PutAction::Nothing;
+        }
+        if wrong!(WakesACpuThatRuns) {
+            return PutAction::Wake(best);
         }
         if wrong!(ASliceNeverEnds) {
             return PutAction::Nothing;
@@ -2018,7 +2030,7 @@ impl<A: Arch> Desk<A> {
             self.asks.set(true);
             may = self.queue.with(at, |queue, _| {
                 let may = !(looks_again && self.checker.at_work());
-                if may {
+                if may && !wrong!(AnAwakeCpuCountsAsAsleep) {
                     queue.awake(self.cpu.id())
                 }
                 may

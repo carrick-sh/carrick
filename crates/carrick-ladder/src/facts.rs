@@ -242,6 +242,12 @@ pub enum Stumbles {
     },
     /// Only if there is more time than in a pull request, because one run of it takes seconds.
     AtNight(&'static str),
+    /// As time allows in a pull request. Alone, all of its places take longer than a test may, so the night tries them in parts, on a
+    /// machine each: `CARRICK_ALONE=1/4`. Each run lists the places that it has seen and tries its part of them once. Threads come in another
+    /// order each time, so some places are missed, and some are on nobody's list.
+    ///
+    /// **Whoever changes such a case runs all of its parts by hand once, and puts the output into the pull request.**
+    InParts(&'static str),
     Nowhere(&'static str),
 }
 /// How a program gets on with one CPU if no time slice ends.
@@ -542,6 +548,7 @@ pub mod check {
             Stumbles::Everywhere(why)
             | Stumbles::EachPlaceToo { why, .. }
             | Stumbles::AtNight(why)
+            | Stumbles::InParts(why)
             | Stumbles::Nowhere(why) => Some(why),
         };
         let lacks = match facts.lacks {
