@@ -629,7 +629,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
-        ThisCpu::<S>::mine().calls.set(false); // whoever it wakes from here on isn't for its CPU to keep: it may still have much to do
+        if !wrong!(WhoLeavesOwesToo) {
+            ThisCpu::<S>::mine().calls.set(false)
+        } // whoever it wakes from here on isn't for its CPU to keep: it may still have much to do
         let Cx {
             mut at,
             me,

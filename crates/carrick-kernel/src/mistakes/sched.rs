@@ -245,7 +245,7 @@ carrick_wire::mistakes! {
     ADebtIsForgotten => ["carrick-ladder debts::a_waker_that_goes_on_pays"
         says "wakes for one that was owed"];
     /// No CPU ever puts off a wake.
-    EachWakeCrosses => ["carrick-ladder debts::the_first_two_wakes_cross"
+    EachWakeCrosses => ["carrick-ladder debts::the_first_wakes_cross"
         says "wakes in a later round"];
     /// A CPU owes a wake and sets no limit, and its program computes.
     ADebtHasNoLimit => ["carrick-ladder debts::the_brake_rings"
@@ -257,17 +257,47 @@ carrick_wire::mistakes! {
     EachSleepIsSoon => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
         says "wakes by one that sleeps late"];
     /// A thread has slept soon after one wake, and that's enough.
-    OnceIsEnough => ["carrick-ladder debts::the_first_two_wakes_cross"
-        says "wakes in the first two rounds"];
+    OnceIsEnough => ["carrick-ladder debts::the_first_wakes_cross"
+        says "wakes in the first three rounds"];
     /// A thread has shown nothing, and its CPU puts off its wake.
-    EverybodyMayOwe => ["carrick-ladder debts::the_first_two_wakes_cross"
-        says "wakes in the first two rounds"];
+    EverybodyMayOwe => ["carrick-ladder debts::the_first_wakes_cross"
+        says "wakes in the first three rounds"];
     /// A CPU has put off a wake for nothing, and does it again at the next one.
     AWrongGuessIsForgiven => ["carrick-ladder debts::one_wrong_guess_takes_it_away"
         says "wakes with a wrong guess"];
-    /// The same once it has shown it twice again. So a program with two short rounds before each long one loses each time.
-    AWrongGuessCostsNothing => ["carrick-ladder debts::who_is_wrong_each_time_seldom_owes"
+    /// A thread has waited for nothing, and that changes nothing. So one whose waker is wrong each time loses each time.
+    WhatIsLostCostsNothing => ["carrick-ladder debts::who_is_wrong_each_time_seldom_owes"
         says "wakes put off by a program that is wrong each time"];
+    /// A thread that nobody has kept yet may lose as much as an old one. A program that makes threads all the time never pays then.
+    ANewThreadHasSavedUp => ["carrick-ladder debts::a_new_thread_has_saved_nothing"
+        says "wakes for new threads"];
+    /// Only one brake of a wait counts. But it can go on for a whole slice, or for as long as the host holds a CPU up.
+    ALossHasALimit => [
+        "carrick-ladder debts::nobody_loses_more_than_a_twentieth" says "ticks, and waits again",
+        "carrick-ladder debts::who_waits_for_long_pays_for_all_of_it" says "wakes before the wait is paid for",
+        "carrick-ladder debts::a_call_without_a_pause_is_paid_for" says "wakes before the wait is paid for",
+        "carrick-ladder debts::a_debt_that_nobody_can_pay_costs_a_slice" says "wakes before the wait is paid for"];
+    /// How long a thread was kept counts as the time that a CPU needs to come.
+    AWaitIsACrossing => ["carrick-kernel sched::tests::a_wait_is_no_crossing"
+        says "a crossing after a long wait"];
+    /// All guesses are right, so nobody ever crosses, and the last crossing was on a busy machine.
+    ACrossingIsNeverMeasuredAgain => ["carrick-ladder debts::a_crossing_is_measured_again"
+        says "wakes put off by what was measured long ago"];
+    /// The CPU that takes a thread leaves the beginning of its wait there. So the next CPU charges it again.
+    AWaitIsNeverOver => ["carrick-kernel model::turns::the_waker_goes_on"
+        says "a thread has its CPU, and its wait goes on"];
+    /// A thread is killed while a CPU keeps it, and nobody knows any more how long it has waited.
+    AKillForgetsTheWait => ["carrick-kernel sched::tests::a_wait_is_known_until_a_cpu_takes_the_thread"
+        says "it was kept, and then killed"];
+    /// The same if it may run elsewhere from now on.
+    AMoveForgetsTheWait => ["carrick-kernel sched::tests::a_wait_is_known_until_a_cpu_takes_the_thread"
+        says "it was kept, and then moved"];
+    /// A thread ends and wakes the one that waits for that. Its CPU puts this off, though a thread's end may take long.
+    WhoLeavesOwesToo => ["carrick-ladder debts::who_leaves_owes_nothing"
+        says "wakes by the one that leaves"];
+    /// The host's answer comes in the middle of a program's call. The wake that it makes counts as the program's, which goes on then.
+    TheHostsWakeIsTheProgramsOwn => ["carrick-ladder debts::the_hosts_wake_isnt_the_programs"
+        says "wakes by one that has shown it"];
     /// The waker sleeps soon, and that's enough, though the woken one works for long.
     OneIsEnough => ["carrick-ladder debts::who_sleeps_late_owes_nothing"
         says "wakes for one that works for long"];
