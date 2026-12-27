@@ -322,7 +322,8 @@ impl OneEach {
     pub fn brings(pages: Pages) {
         AT_ONCE.store(pages.0, Relaxed)
     }
-    /// Sets how many frames a CPU's pocket may refill on host tests. `0` leaves pockets disabled.
+    /// Sets how many frames a CPU's pocket may refill on host tests. `0` stops new refills;
+    /// any pocket that still holds frames or stays marked remains visible so nothing is lost.
     #[cfg(not(target_os = "none"))]
     pub fn set_pocket_limit(pages: Pages) {
         POCKET_LIMIT.store(pages.0, Relaxed)
@@ -372,11 +373,12 @@ impl Sys for OneEach {
     }
     #[cfg(not(target_os = "none"))]
     fn with_pocket<R>(f: impl FnOnce(&mut carrick_mem::Pocket<OneEach>) -> R) -> Option<R> {
-        if POCKET_LIMIT.load(Relaxed) == 0 {
+        // SAFETY: each CPU owns its own pocket, and `f` never sleeps or switches CPUs.
+        let pocket = unsafe { &mut *here().pocket.get() };
+        if POCKET_LIMIT.load(Relaxed) == 0 && pocket.is_empty() && !pocket.may_be_marked() {
             return None;
         }
-        // SAFETY: each CPU owns its own pocket, and `f` never sleeps or switches CPUs.
-        Some(f(unsafe { &mut *here().pocket.get() }))
+        Some(f(pocket))
     }
     #[cfg(not(target_os = "none"))]
     fn pocket_limit(_all: Pages) -> Pages {

@@ -564,7 +564,9 @@ carrick_wire::mistakes! {
     ALookDropsAMovesTargetBlock => ["carrick-ladder unused::a_look_beside_a_move_keeps_its_block"
         says "PAGE: nobody has touched this block"];
     /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
-    NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
+    NewMemoryIsReadFirst => [
+        "carrick-ladder new_memory_is_written_first" says "the host has given nothing yet",
+        "carrick-ladder new_memory_is_written_first_with_a_pocket" says "the host has given nothing yet"];
     /// Pages that came for nothing are free only after the next drain point.
     UnusedPagesTakeTheirTime => ["carrick-ladder what_a_wish_took_is_there_for_others" says "free at once"];
     /// Whoever sleeps until a change of rights is over keeps the frames that it took before, and needs none of them.
@@ -1143,6 +1145,14 @@ carrick_wire::mistakes! {
     PocketRefillAsksMayAllocateTwice => [
         "carrick-ladder a_pocket_refill_asks_may_allocate_once"
             says "a refill that found nothing asked may_allocate twice"];
+    /// When `may_allocate` refuses a pocket request, the refusal is dropped so the fallback asks again.
+    PocketLosesRefusal => [
+        "carrick-ladder memory_runs_out_at_each_allocation_with_a_pocket"
+            says "left: Ok(())"];
+    /// A frame popped from a non-empty pocket skips asking `may_allocate`.
+    PocketSkipsMayAllocate => [
+        "carrick-ladder memory_runs_out_at_each_allocation_with_a_pocket"
+            says "asks for something else"];
     /// `take_or_with` empties this CPU's own pocket before its first try on `free.runs`.
     OwnPocketEmptiedBeforeFirstTry => [
         "carrick-ladder own_pocket_stays_on_multi_page_request"

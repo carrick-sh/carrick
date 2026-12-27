@@ -489,6 +489,9 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that a waiter has asked to empty its [`Pocket`]. Set under `free`'s lock
     /// when joining `free.line`; cleared under `free`'s lock in [`Frames::empty_pocket`].
     asks_pocket: S::U64,
+    /// How many times a waiter joined `free.line` (host tests and models only).
+    #[cfg(not(target_os = "none"))]
+    waits: S::U64,
     is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
@@ -899,6 +902,8 @@ impl<S: Sys> Frames<S> {
             gives: S::U64::new(0),
             alone: S::U64::new(0),
             asks_pocket: S::U64::new(0),
+            #[cfg(not(target_os = "none"))]
+            waits: S::U64::new(0),
             is_gone: Gone {
                 thread: S::U64::new(0),
                 space: S::U64::new(0),
@@ -913,11 +918,13 @@ impl<S: Sys> Frames<S> {
     pub fn all(&self) -> Pages {
         Pages(self.table.len())
     }
-    /// So many nobody has now. Frames resting in a CPU's [`Pocket`] count as out; empty every
-    /// pocket first for an exact free count.
+    /// So many nobody has now. Frames resting in this CPU's [`Pocket`] count as free; frames in
+    /// another CPU's pocket still count as out until that CPU empties its pocket (for example,
+    /// before sleeping).
     pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
+        let in_pocket = S::with_pocket(|pocket| pocket.len().0).unwrap_or(0);
         let out = self.free.with(at, |free, _| index(free.out));
-        Pages(self.table.len() - out)
+        Pages(self.table.len() - (out - in_pocket))
     }
     /// For a test build, wherever this CPU goes on to another thread, to a program, or to sleep: others may wait for all that it
     /// has on its way, so it has nothing there.
@@ -989,10 +996,14 @@ impl<S: Sys> Frames<S> {
         let Some(has_one) = S::with_pocket(|pocket| !pocket.is_empty()) else {
             return PocketTry::NoPocket;
         };
-        let may = if S::may_allocate() {
+        let may = if (has_one && wrong!(PocketSkipsMayAllocate)) || S::may_allocate() {
             MayAllocateNow::Yes
         } else {
-            return PocketTry::Fallback(MayAllocateNow::No);
+            return if wrong!(PocketLosesRefusal) {
+                PocketTry::NoPocket
+            } else {
+                PocketTry::Fallback(MayAllocateNow::No)
+            };
         };
         let (frame, used) = if has_one {
             match S::with_pocket(Pocket::pop_one) {
@@ -1119,6 +1130,13 @@ impl<S: Sys> Frames<S> {
     #[cfg(not(target_os = "none"))]
     pub fn has_waiters<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.free.with(at, |free, _| free.line.long > 0)
+    }
+    /// How many times a waiter joined `free.line` on this machine (host tests and models only).
+    ///
+    /// Bare: a count of waits.
+    #[cfg(not(target_os = "none"))]
+    pub fn line_waits(&self) -> u64 {
+        self.waits.load(Relaxed)
     }
     /// Set of CPUs whose pocket may hold frames.
     #[cfg(not(target_os = "none"))]
@@ -1320,6 +1338,8 @@ impl<S: Sys> Frames<S> {
                         );
                     }
                     free.has_looked(gives);
+                    #[cfg(not(target_os = "none"))]
+                    self.waits.add(1, Relaxed);
                     free.line.join(gives, free.pockets)
                 });
                 if !before_unused && matches!(answer, Answer::Refused) {
@@ -1792,6 +1812,14 @@ impl<S: Sys> Pocket<S> {
     }
     pub fn is_empty(&self) -> bool {
         self.pages.left == 0
+    }
+    /// How many unused frames currently rest in this pocket.
+    pub fn len(&self) -> Pages {
+        Pages(self.pages.left)
+    }
+    /// True if this CPU's bit may still be set in `FreeFrames::pockets`.
+    pub fn may_be_marked(&self) -> bool {
+        self.may_be_marked
     }
     /// Marks that a refill hold has set this CPU's bit in `FreeFrames.pockets` and `fill` has not
     /// stored the frames yet. Nothing may empty this pocket until `fill` runs.

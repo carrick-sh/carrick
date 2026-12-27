@@ -269,6 +269,7 @@ fn once(ram: u64, test: impl Fn(&mut Cx) + Sync) {
 /// For the only CPU, or while the others wait.
 fn finding(cx: &mut Cx) -> Result<(), &'static str> {
     cx.drain();
+    memory().frames.empty_pocket(&mut cx.at);
     // SAFETY: nobody makes a stack meanwhile.
     unsafe { memory().check(&mut cx.at.lend()) }
 }
@@ -679,6 +680,62 @@ fn new_memory_is_written_first() {
                 assert!(is_given(next), "the host has given nothing yet");
                 next += TWO_MIB
             }
+        })
+    })
+}
+/// Same as [`new_memory_is_written_first`], with a per-CPU pocket enabled so untouched 2 MiB
+/// heads handed out through a pocket must still be written before `check_zeroed` reads them.
+///
+/// In debug builds `check_zeroed` reads the page right after `begins`, so `mincore` alone would
+/// report the read-only shared zero page as present even when `begins` skipped its write. On Linux
+/// we also check that writing the page causes zero minor faults on this thread.
+#[test]
+#[cfg_attr(miri, ignore = "it asks the host")]
+fn new_memory_is_written_first_with_a_pocket() {
+    const TWO_MIB: usize = 2 << 20;
+    fn is_given(at: usize) -> bool {
+        let mut says = 0;
+        // SAFETY: it only looks, and writes one byte for the one page that begins there.
+        let done = unsafe { libc::mincore(at as *mut _, 1, (&raw mut says).cast()) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        says & 1 != 0
+    }
+    #[cfg(target_os = "linux")]
+    fn write_faults(at: usize) -> i64 {
+        let mut before = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        let mut after = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: `getrusage` fills `before` and `after`, and `at` is an owned frame in `all`.
+        unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, before.as_mut_ptr()), 0);
+            (at as *mut u8).write_volatile(0);
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, after.as_mut_ptr()), 0);
+            after.assume_init().ru_minflt - before.assume_init().ru_minflt
+        }
+    }
+    alone("new_memory_is_written_first_with_a_pocket", || {
+        once(4 * TWO_MIB as u64, |cx| {
+            OneEach::set_pocket_limit(Pages(32));
+            let take = |cx: &mut Cx| memory().frames.take(&mut cx.at).expect("there is memory");
+            let at = |page: &Counted<Fake>| FakeCpu::window(page.frame()).addr().get();
+            let mut all = vec![take(cx)];
+            assert_eq!(
+                memory().frames.pocket_mask(&mut cx.at),
+                PocketCpus::of(CpuId(0)),
+                "pocket must hold frames after refill"
+            );
+            let mut next = at(&all[0]).next_multiple_of(TWO_MIB);
+            for _ in 0..2 {
+                assert!(!is_given(next), "nobody has been there");
+                while all.iter().all(|page| at(page) != next) {
+                    all.push(take(cx))
+                }
+                assert!(is_given(next), "the host has given nothing yet");
+                #[cfg(target_os = "linux")]
+                assert_eq!(write_faults(next), 0, "the host has given nothing yet");
+                next += TWO_MIB
+            }
+            memory().frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
         })
     })
 }
@@ -6118,7 +6175,10 @@ fn a_pocket_refill_asks_may_allocate_once() {
 }
 
 /// Runs the same allocation-by-allocation refusal matrix as `memory_runs_out_at_each_allocation`,
-/// but with a per-CPU pocket enabled.
+/// but with a per-CPU pocket enabled. It does not test an empty refill (that is
+/// `a_pocket_refill_asks_may_allocate_once`); it exists to catch `PocketLosesRefusal` (dropping a
+/// refusal on the way from the pocket to the ordinary path) and `PocketSkipsMayAllocate` (handing
+/// a page out of a non-empty pocket without asking `may_allocate`).
 #[test]
 fn memory_runs_out_at_each_allocation_with_a_pocket() {
     alone("memory_runs_out_at_each_allocation_with_a_pocket", || {
@@ -6183,7 +6243,7 @@ fn own_pocket_stays_on_multi_page_request() {
             );
             assert!(
                 frames.empty_pocket(&mut cx.at),
-                "own pocket had frames left after 64-frame request"
+                "own pocket was still marked and could be cleared cleanly"
             );
 
             OneEach::set_pocket_limit(Pages(0));
@@ -6194,9 +6254,10 @@ fn own_pocket_stays_on_multi_page_request() {
     })
 }
 
-/// With pockets enabled (32 frames), frames resting in a pocket count as out in `Frames::free`,
-/// and after 1,000 and 2,000 rounds of taking/mapping/dropping pages followed by emptying pockets,
-/// exact free counts match between 1,000 and 2,000 rounds and nothing is left behind.
+/// With pockets enabled (32 frames), `Frames::free` counts this CPU's resting pocket frames as
+/// free, and after 1,000 and 2,000 rounds of taking/mapping/dropping pages, exact free counts
+/// match between 1,000 and 2,000 rounds and nothing is left behind (with `nothing_is_out` emptying
+/// the pocket itself).
 #[test]
 fn pocket_rounds_leave_nothing_behind() {
     alone("pocket_rounds_leave_nothing_behind", || {
@@ -6205,21 +6266,26 @@ fn pocket_rounds_leave_nothing_behind() {
             let all = frames.all();
             OneEach::set_pocket_limit(Pages(32));
 
-            // While frames rest in the pocket, `Frames::free` counts them as out.
+            // While frames rest in this CPU's pocket, `Frames::free` still counts them as free.
             let one = frames.take(&mut cx.at).expect("refills pocket of 32");
-            let while_held = frames.free(&mut cx.at.lend());
-            assert!(
-                while_held.0 < all.0 - 1,
-                "expected pocket frames to count as out: free={while_held:?}, all={all:?}"
-            );
-            assert!(
-                frames.empty_pocket(&mut cx.at),
-                "pocket should hold unused frames after first take"
+            assert_eq!(
+                frames.pocket_mask(&mut cx.at),
+                PocketCpus::of(CpuId(0)),
+                "pocket must hold frames after refill"
             );
             assert_eq!(
                 frames.free(&mut cx.at.lend()).0,
                 all.0 - 1,
-                "emptying the pocket must return every unused frame immediately"
+                "Frames::free must count this CPU's own pocket frames as free"
+            );
+            assert!(
+                frames.empty_pocket(&mut cx.at),
+                "pocket should clear cleanly after first take"
+            );
+            assert_eq!(
+                frames.free(&mut cx.at.lend()).0,
+                all.0 - 1,
+                "emptying the pocket must leave the exact same free count"
             );
             drop(one);
             cx.drain();
@@ -6242,14 +6308,10 @@ fn pocket_rounds_leave_nothing_behind() {
             };
 
             run_rounds(cx, 1_000);
-            frames.empty_pocket(&mut cx.at);
-            cx.drain();
             let after_1000 = frames.free(&mut cx.at.lend());
             nothing_is_out(cx, "1,000 rounds with pocket");
 
             run_rounds(cx, 1_000);
-            frames.empty_pocket(&mut cx.at);
-            cx.drain();
             let after_2000 = frames.free(&mut cx.at.lend());
             assert_eq!(
                 after_2000, after_1000,
@@ -6258,6 +6320,46 @@ fn pocket_rounds_leave_nothing_behind() {
             nothing_is_out(cx, "2,000 rounds with pocket");
 
             OneEach::set_pocket_limit(Pages(0));
+        })
+    })
+}
+
+/// Setting `OneEach::set_pocket_limit(Pages(0))` stops new refills but must never hide or lose
+/// frames still resting in a CPU's pocket.
+#[test]
+fn pocket_limit_zero_does_not_lose_frames() {
+    alone("pocket_limit_zero_does_not_lose_frames", || {
+        once(2 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let all = frames.all();
+            OneEach::set_pocket_limit(Pages(8));
+            let one = frames.take(&mut cx.at).expect("refills pocket of 8");
+            assert_eq!(
+                frames.pocket_mask(&mut cx.at),
+                PocketCpus::of(CpuId(0)),
+                "pocket must be marked after refill"
+            );
+
+            // Switch limit to 0 while frames still sit in the pocket.
+            OneEach::set_pocket_limit(Pages(0));
+            assert_eq!(
+                frames.free(&mut cx.at.lend()).0,
+                all.0 - 1,
+                "pocket frames must still count as free after limit becomes 0"
+            );
+            assert!(
+                frames.empty_pocket(&mut cx.at),
+                "empty_pocket must still reclaim frames after limit becomes 0"
+            );
+            assert_eq!(
+                frames.pocket_mask(&mut cx.at),
+                PocketCpus::EMPTY,
+                "pocket mark must clear once emptied"
+            );
+            drop(one);
+            cx.drain();
+            assert_eq!(frames.free(&mut cx.at.lend()), all);
+            nothing_is_out(cx, "limit 0 after refill");
         })
     })
 }

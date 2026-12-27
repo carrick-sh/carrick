@@ -323,6 +323,8 @@ impl<A: Arch> Sys for Real<A> {
         Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
     fn pocket_limit(all: Pages) -> Pages {
+        // Returning `Pages(0)` only stops new refills; `with_pocket` still exposes any existing
+        // pocket so frames are never hidden or lost. Any runtime switch off must empty first.
         pocket_limit_for(all, ThisCpu::<Self>::mine().ground.cpus as usize)
     }
     #[cfg(carrick_planted)]

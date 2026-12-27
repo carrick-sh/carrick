@@ -1437,6 +1437,8 @@ fn pocket_before_unused<const ONE: bool>() {
 /// CPU 0 holds the last 3 free frames in its own pocket (alongside a 1-frame free piece `f1`),
 /// and asks for a 4-frame aligned run. Its first try fails, so it must empty its own pocket before
 /// waiting; otherwise it asks itself and sleeps forever (`OwnPocketNotEmptiedBeforeWait`).
+/// Counting `line_waits` also ensures the mistake stays caught even if the model ever empties
+/// pockets before sleep the way `Desk::next` does.
 fn own_pocket_emptied_before_wait<const ONE: bool>() {
     let (_world, all) = with_pocket_12::<ONE>(4);
     let f1 = take::<ONE>().expect("refills pocket of 4");
@@ -1449,10 +1451,16 @@ fn own_pocket_emptied_before_wait<const ONE: bool>() {
     drop(f1);
     drain_here::<Loom<ONE>>(&mut top().lend());
 
+    let waits_before = Loom::<ONE>::memory().frames.line_waits();
     let got = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
     assert!(
         got.is_ok(),
         "CPU 0 was refused while its own pocket held the missing neighbours"
+    );
+    assert_eq!(
+        Loom::<ONE>::memory().frames.line_waits(),
+        waits_before,
+        "CPU 0 waited in line for its own pocket"
     );
     drop((got, filler));
     pocket_over(all);

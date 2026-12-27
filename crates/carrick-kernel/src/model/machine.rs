@@ -451,6 +451,7 @@ pub fn nothing_is_left<const ONE: bool>() {
         "slots or stream numbers are left"
     );
     let home = home::<Loom<ONE>>();
+    home.memory.frames.empty_pocket(&mut top());
     assert_eq!(out(), home.before.get(), "what is out");
     // SAFETY: every other CPU has stopped.
     let check = unsafe { home.memory.check(&mut top().lend()) };
