@@ -77,6 +77,11 @@ struct OneCpu {
     steps: AtomicU64,
     /// The most of them in one hold of a spinlock.
     longest_hold: AtomicU64,
+    /// How many spinlocks this CPU has taken.
+    taken: AtomicU64,
+    /// What `steps` was when it last opened one, and the most of them from one such moment to the next.
+    opened: AtomicU64,
+    longest_way: AtomicU64,
 }
 /// More spinlocks than anybody holds at once. Each has a level of its own.
 const DEEPEST: usize = 16;
@@ -104,11 +109,22 @@ static ALL: All = All {
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            opened: AtomicU64::new(0),
+            longest_way: AtomicU64::new(0),
         }
     }; MAX_CPUS],
 };
 fn here() -> &'static OneCpu {
     &ALL.cpus[Cpu::cpu().id.0 as usize]
+}
+impl OneCpu {
+    /// It opens a spinlock, or somebody has a look at it in between.
+    fn opens(&self) {
+        let steps = self.steps.load(Relaxed);
+        let before = self.opened.swap(steps, Relaxed);
+        self.longest_way.fetch_max(steps - before, Relaxed);
+    }
 }
 impl OneEach {
     /// CPU 0 makes the memory. The others wait until it's there.
@@ -232,6 +248,29 @@ impl OneEach {
         here().longest_hold.store(0, Relaxed);
         let done = body();
         (done, here().longest_hold.load(Relaxed))
+    }
+    /// The same from one spinlock that this CPU opens to the next, with what comes before the first and after the last. A sleeping lock
+    /// has a spinlock for its turn, which opens as somebody takes it and as they let go of it. So whoever holds one, and takes no other
+    /// lock meanwhile, has had it for no more steps than this.
+    ///
+    /// Bare: a count of steps.
+    pub fn longest_way<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        let here = here();
+        here.opened.store(here.steps.load(Relaxed), Relaxed);
+        here.longest_way.store(0, Relaxed);
+        let done = body();
+        here.opens();
+        (done, here.longest_way.load(Relaxed))
+    }
+    /// How many spinlocks this CPU takes while it does `body`, those inside another one too. At each of them another CPU may have to
+    /// wait for this one.
+    ///
+    /// Bare: a count of holds.
+    pub fn holds_of<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        let taken = || here().taken.load(Relaxed);
+        let before = taken();
+        let done = body();
+        (done, taken() - before)
     }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
@@ -397,9 +436,11 @@ impl RawLock for OwnLock {
                     let before = steps();
                     let depth = here().depth.fetch_add(1, Relaxed);
                     here().holds[depth].store(from_ref(self).addr(), Relaxed);
+                    here().taken.fetch_add(1, Relaxed);
                     let done = f();
                     here().depth.store(depth, Relaxed);
                     here().longest_hold.fetch_max(steps() - before, Relaxed);
+                    here().opens();
                     done
                 },
             )

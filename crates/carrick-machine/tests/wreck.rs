@@ -64,6 +64,9 @@ impl Backend for Toy {
     fn ram(&self) -> &Arc<GuestRam> {
         &self.ram
     }
+    fn now(&self) -> Ticks {
+        Ticks(0)
+    }
     fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
         unreachable!()
     }

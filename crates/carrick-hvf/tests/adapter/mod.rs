@@ -699,6 +699,7 @@ fn a_freshly_loaded_kernel_runs() {
         cpus: m.cpus,
         facts: &m.facts,
         seed: [0; 32],
+        wall: WallTime(0),
         own: 0,
     };
     let load = |n: u32| {
@@ -735,7 +736,7 @@ fn a_counter_begins_with_its_machine() {
         const ABOUT: Duration = Duration::from_secs(1);
         let [begins, made] = m.made;
         let may = wall_time(begins.wall - ABOUT)..=wall_time(made.wall + ABOUT);
-        let says = m.facts.wall;
+        let says = wall_at_zero(m.facts.counter_hz, || m.vm.now(), SystemTime::now);
         assert!(
             may.contains(&says),
             "the wall clock said {says:?} when the counter was 0, and not one of {may:?}"

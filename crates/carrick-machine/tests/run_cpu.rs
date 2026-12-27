@@ -78,6 +78,9 @@ impl Backend for Fake {
     fn ram(&self) -> &Arc<GuestRam> {
         unreachable!()
     }
+    fn now(&self) -> Ticks {
+        unreachable!()
+    }
     fn map_image(&self, _: ImageFile) -> Result<Gpa, MapError> {
         unreachable!()
     }

@@ -34,17 +34,24 @@ pub(crate) fn nanosleep<S: Sys>(
 ) -> Result<(), Early> {
     let time = asked(cx, args.time.read())?;
     let until = cx.kernel().moment_after(time);
-    sleeps(cx, me, until, args.left.read(), time)
+    sleeps(cx, me, Target::Moment(until), args.left.read(), time)
 }
 /// What a sleep goes by. The two clocks go equally fast, so that makes a difference only for a time until when.
 enum By {
     SinceZero,
     TheWall,
 }
+/// What a sleep waits for: a fixed tick on the monotonic counter, or a time on the wall clock (which may be set back while waiting).
+#[derive(Clone, Copy)]
+enum Target {
+    Moment(Moment),
+    Wall(WallTime),
+}
 /// clock_nanosleep(2). Linux's order: whether there is such a clock (EINVAL), whether anybody can sleep by it (EOPNOTSUPP), and then the
 /// time as in `nanosleep`. After a time until when, nobody hears what is left.
 ///
-/// If the wall clock is set while somebody sleeps by it, Linux wakes them by the new time. Nobody can set it here.
+/// If the wall clock is set back while somebody sleeps until a wall-clock time, it looks at the clock again when its timer ends and sleeps
+/// on until the new time. If it jumps ahead, a sleeper still waits for its original tick.
 pub(crate) fn clock_nanosleep<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -78,19 +85,16 @@ pub(crate) fn clock_nanosleep<S: Sys>(
     match args.means.read() {
         SleepTime::HowLong => {
             let until = cx.kernel().moment_after(time);
-            sleeps(cx, me, until, args.left.read(), time)
+            sleeps(cx, me, Target::Moment(until), args.left.read(), time)
         }
         SleepTime::UntilWhen => {
-            let until = match by {
-                By::SinceZero => Moment::since_zero(time),
-                By::TheWall => {
-                    let wall = WallTime(0).saturating_add(time);
-                    cx.kernel().moment_on_the_wall(wall)
-                }
+            let target = match by {
+                By::SinceZero => Target::Moment(Moment::since_zero(time)),
+                By::TheWall => Target::Wall(WallTime(0).saturating_add(time)),
             };
             let nobody_hears = wrong!(AnAbsoluteSleepSaysWhatIsLeft);
             let left = args.left.read().filter(|_| nobody_hears);
-            sleeps(cx, me, until, left, time)
+            sleeps(cx, me, target, left, time)
         }
     }
 }
@@ -113,28 +117,39 @@ fn asked<S: Sys>(cx: &mut Cx<'_, S>, from: Place<TimeSpec>) -> Result<Duration, 
 fn sleeps<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    until: Moment,
+    target: Target,
     left: Option<Place<TimeSpec>>,
     asked: Duration,
 ) -> Result<(), Early> {
     let slept = waits(cx, me, Cut::Interrupted, |cx| {
-        // A look at the clock comes first, so a time that has come wins over a signal that came with it.
-        if cx.kernel().left_until(until).is_none() {
-            return Ok(());
-        }
-        let deadline = cx.kernel().deadline(until);
-        let limit = Until {
-            deadline,
-            ..until_a_signal()
-        };
-        match wait_any(&mut cx.at, &cx.me, &[], limit) {
-            Ok(_) => stop("it waits for nothing, and that has come"),
-            Err(Ended::TimedOut) => Ok(()),
-            Err(why) => Err(why.into()),
+        loop {
+            let until = match target {
+                Target::Moment(until) => until,
+                Target::Wall(wall) => cx.kernel().moment_on_the_wall(wall),
+            };
+            // A look at the clock comes first, so a time that has come wins over a signal that came with it.
+            if cx.kernel().left_until(until).is_none() {
+                return Ok(());
+            }
+            let deadline = cx.kernel().deadline(until);
+            let limit = Until {
+                deadline,
+                ..until_a_signal()
+            };
+            match wait_any(&mut cx.at, &cx.me, &[], limit) {
+                Ok(_) => stop("it waits for nothing, and that has come"),
+                Err(Ended::TimedOut) => match target {
+                    Target::Moment(_) => return Ok(()),
+                    Target::Wall(_) if wrong!(AWallSleepNeverLooksAgain) => return Ok(()),
+                    Target::Wall(_) => continue,
+                },
+                Err(why) => return Err(why.into()),
+            }
         }
     });
     if let Err(Early::Refused(_)) = slept
         && let Some(left) = left
+        && let Target::Moment(until) = target
     {
         let rest = cx.kernel().left_until(until).unwrap_or_default();
         let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {

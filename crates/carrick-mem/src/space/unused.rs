@@ -371,7 +371,7 @@ impl<S: Sys> Space<S> {
                     start: page_of(pages, first),
                     pages: Pages(run.len()),
                 };
-                self.change_turn(at, &mut layout.front, run, To::Gone, &mut old);
+                layout.change_turn(run, To::Gone, &mut old);
                 if layout.is_ahead && !wrong!(ALookBesideAChangeDoesntFlush) {
                     old.flushes(run)
                 }

@@ -20,6 +20,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "new_pages_in_order_come_together" => alone(cx, new_pages_in_order_come_together),
         "new_pages_here_and_there_come_alone" => alone(cx, new_pages_here_and_there_come_alone),
+        "a_new_page_takes_few_holds" => alone(cx, a_new_page_takes_few_holds),
         "new_pages_stay_in_their_place" => alone(cx, new_pages_stay_in_their_place),
         "new_code_comes_page_by_page" => alone(cx, new_code_comes_page_by_page),
         "new_pages_go_back_one_by_one" => alone(cx, new_pages_go_back_one_by_one),
@@ -156,6 +157,32 @@ fn new_pages_here_and_there_come_alone(cx: &mut Cx) {
             (70..119).contains(&page),
             "the page behind {page}"
         )
+    }
+}
+/// How many spinlocks the first touch of a new page takes. At each of them it may meet the other CPUs (#5146). Its block and
+/// its page table are there, and nothing comes along with it.
+///
+/// - 4 for the list of what is mapped, a sleeping lock that has a spinlock for its turn. The touch takes the list and lets go of it
+///   twice: first it hears that it needs a frame, and then it has one.
+/// - 1 for that frame.
+/// - None for the page tables: whoever has the list alone has them too.
+/// - None at the next drain point: nothing has left its place, so nothing is on its way back.
+fn a_new_page_takes_few_holds(cx: &mut Cx) {
+    const HOLDS: u64 = 4 + 1;
+    let space = Active::own(cx);
+    map(cx, &space, Some(place(0)), BLOCK, WRITE).expect("room");
+    touch(cx, &space, 500);
+    // Going down, so each comes alone. The first of them may still have something to do for what was before.
+    touch(cx, &space, 400);
+    cx.drain();
+    for page in (300..400).rev() {
+        let (took, holds) = OneEach::holds_of(|| {
+            let took = touch(cx, &space, page);
+            cx.drain();
+            took
+        });
+        assert_eq!(took, [1, 1, 0, 0], "page {page}");
+        assert_eq!(holds, HOLDS, "holds of a spinlock for the new page {page}")
     }
 }
 /// The pages that come along end where the mapping does, at the end of 2 MiB, and before a page that is there. And only what lies

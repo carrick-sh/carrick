@@ -2,11 +2,12 @@
 use carrick_elf::*;
 use carrick_machine::{
     BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LOOKS, LoadError, Loaded, Start, Ticks,
-    WallTime, most_ram, wall_at_zero,
+    WallTime, most_ram, wall_at_zero, wall_clock,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer, bytes_of,
+    REACH, RegisterValue, Seed, Setting, SlotTable, Stumbling, TraceRing, WallClock, Writer,
+    bytes_of,
 };
 use std::{
     cell::Cell,
@@ -113,7 +114,6 @@ fn kernel(load: &[(u64, Vec<u8>, u64)]) -> Vec<u8> {
 }
 const FACTS: HostFacts = HostFacts {
     counter_hz: NonZeroU64::new(1_000_000).unwrap(),
-    wall: WallTime(-5),
     max_ram: 1 << 40,
     images_base: Gpa(0x77_0000),
     images_len: 0x88_0000,
@@ -124,6 +124,7 @@ fn start(cpus: u32, own: u64) -> Start<'static> {
         cpus: CpuCount::new(cpus).unwrap(),
         facts: &FACTS,
         seed: [5; 32],
+        wall: WallTime(-5),
         own,
     }
 }
@@ -150,6 +151,7 @@ fn places(loaded: &Loaded, own: u64) -> Vec<(u64, u64)> {
         (record.slots, len::<SlotTable>(1)),
         (record.trace, len::<TraceRing>(record.cpus)),
         (record.seed, len::<Seed>(1)),
+        (record.wall, len::<WallClock>(1)),
     ];
     let all = all.into_iter();
     all.chain(cfg!(carrick_planted).then_some(stumbling))
@@ -192,12 +194,13 @@ fn a_kernel_lands_where_it_says() {
         images_len: 0x88_0000,
         counter_hz: 1_000_000,
         platform: [1, 2, 3, 4],
-        wall: WallTime(-5),
         ..record
     };
     assert_eq!(record, want);
     assert_eq!(read(&ram, entry.record, 144), bytes_of(&want));
     assert_eq!(read(&ram, record.seed, 32), [5; 32]);
+    let wall = wall_clock(&ram, &record).get();
+    assert_eq!(wall, Setting::always(WallTime(-5)));
     assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
@@ -297,11 +300,13 @@ fn the_loader_tells_of_all_that_it_writes() {
     let file = KernelFile::parse(&file, MACHINE).unwrap();
     let Loaded { entry, record, .. } = file.load(&ram, &start(3, 64)).unwrap();
     let heard = std::mem::take(&mut *heard.lock().unwrap());
+    let clock = read(&ram, record.wall, size_of::<WallClock>());
     let wanted = [
         (RAM, text),
         (RAM + 0x5000, data),
         (entry.record, bytes_of(&record).to_vec()),
         (record.seed, vec![5; 32]),
+        (record.wall, clock),
     ];
     let places = |all: &[(u64, Vec<u8>)]| -> Vec<_> {
         all.iter().map(|(at, bytes)| (*at, bytes.len())).collect()

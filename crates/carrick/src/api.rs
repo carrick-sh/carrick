@@ -1,6 +1,7 @@
 //! What an embedder sees.
 use crate::{
     backend::{self, Vm},
+    clock::{Clock, Wall},
     images::{Images, Place},
     jobs::{Board, Launched, Theirs},
     link::Link,
@@ -11,7 +12,7 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, MapError,
-    Noted, Roster, Start, VmConfig, Wreck,
+    Noted, Roster, Start, VmConfig, Wreck, wall_at_zero,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
 use std::{
@@ -22,7 +23,7 @@ use std::{
     mem::take,
     sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// What runs in the machine: a kernel, and the kinds of program that it knows.
@@ -54,6 +55,7 @@ struct Up {
     images: Images,
     /// One for each CPU.
     threads: Mutex<Vec<JoinHandle<()>>>,
+    clock: Mutex<Option<Clock>>,
 }
 impl Machine {
     /// Two CPUs and 1 GiB. As [`Builder::start`], it returns when the kernel is up.
@@ -68,6 +70,7 @@ impl Machine {
             memory: 1 << 30,
             seed: None,
             kick_signal: None,
+            wall: Box::new(SystemTime::now),
         }
     }
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
@@ -228,6 +231,9 @@ impl Up {
             let good = thread.join().is_ok() || thread::panicking();
             debug_assert!(good, "a CPU's thread panicked on its way out");
         }
+        if let Some(clock) = lock(&self.clock).take() {
+            clock.end()
+        }
         self.board.end_lenders()
     }
 }
@@ -246,6 +252,7 @@ pub struct Builder {
     memory: u64,
     seed: Option<[u8; 32]>,
     kick_signal: Option<i32>,
+    wall: Wall,
 }
 impl Builder {
     /// Each is a thread of this process.
@@ -261,6 +268,14 @@ impl Builder {
     /// All of the machine's chance comes from it. Without one, the host's own.
     pub fn seed(mut self, seed: [u8; 32]) -> Builder {
         self.seed = Some(seed);
+        self
+    }
+    /// What time it is for the machine's programs. Without one, that is what the host's own clock says, [`SystemTime::now`].
+    ///
+    /// The machine asks once a second, on a thread of its own, so it has to answer at once. If its own clock is up to 100 ms ahead or behind,
+    /// that goes a little slower or faster for a second. If it's further away, it jumps. A program's monotonic clock doesn't go by this.
+    pub fn wall_clock(mut self, says: impl Fn() -> SystemTime + Send + 'static) -> Builder {
+        self.wall = Box::new(says);
         self
     }
     /// KVM needs a signal to stop a CPU, and no handler for it ever runs. It must be a standard one, from 1 to
@@ -303,6 +318,7 @@ impl Builder {
             cpus,
             facts: &facts,
             seed,
+            wall: wall_at_zero(facts.counter_hz, || vm.now(), &self.wall),
             own: 0,
         };
         let loaded = kernel.load(vm.ram(), &first)?;
@@ -336,7 +352,14 @@ impl Builder {
             link,
             images: Images::default(),
             threads,
+            clock: Mutex::default(),
         };
+        match Clock::start(up.link.clone(), self.wall, up.board.alarm()) {
+            Ok(clock) => *lock(&up.clock) = Some(clock),
+            Err(_) if wrong!(NoClockThreadIsFine) => {}
+            // If there is no thread for a CPU either, the error says that.
+            Err(why) => return Err(up.end_now(format!("its clock has no thread: {why}"))),
+        }
         if up.board.is_up(within.saturating_sub(start.elapsed()))? {
             return Ok(Machine(Arc::new(up)));
         }
@@ -982,6 +1005,25 @@ mod tests {
             };
             assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
             assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            // And it's gone, so the next one can start.
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    /// If the clock's thread can't start, the machine refuses and stops its CPUs so the next one can start.
+    #[test]
+    fn a_machine_without_a_clock_thread_stops() {
+        alone(|| {
+            crate::clock::refuse_next_start();
+            let why = builder().start(LIMIT.time() / 2).err();
+            let Some(Error::Kernel(wreck)) = why else {
+                panic!("a machine started without its clock thread: {why:?}")
+            };
+            assert!(
+                wreck.why.starts_with("its clock has no thread:"),
+                "{}",
+                wreck.why
+            );
             // And it's gone, so the next one can start.
             machine().shutdown(Duration::ZERO).expect("it stops");
         });
