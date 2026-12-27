@@ -1068,8 +1068,8 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 *Files:* the ladder.
 
-- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed.
-- **The same as `sort --parallel=4 -S 600M < input`,** once slice 3's standard input is there.
+- **The demonstration:** `sort --parallel=4 -S 600M` over a file of four million lines in the image, with its output compared by a digest. On KVM and on a Mac, with 2 and 4 CPUs, 1,000 times in all, and on a busy machine. *The file:* it's in our own image, made when that is packed, from a fixed seed. `carrick-ladder/src/lines.rs` makes it, 98 MB. Real Linux gives the same digest. The test is `four_million_lines_are_sorted_a_thousand_times` in `tests/images/closing.rs`, and each night runs a shorter one. It also counts the threads: a `sort` that gets none does all the work alone and says nothing.
+- **The same as `sort --parallel=4 -S 600M < input`.** The embedder writes the lines there. The same tests do both.
 - **All 36 programs and ours,** also as a second container beside one that ends.
 - **CLEAN** after 10,000 threads that ended in each way: no frame, piece, stack or number is left.
 
@@ -1086,7 +1086,16 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 | Mapping and unmapping a stack that nobody touched | 2 | 0 | 0 | 0 | 0 | 0 |
 | A thread that computes alone for a second | 0 | 0 | 0 | 0 | 0 | 0, and no alarm |
 
-**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages.
+**Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: one sort in each turn, on a machine of its own. So each turn also pays for the first read of the file, as somebody who starts a container does.
+
+**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
+
+| CPUs | Times Docker's median | The same with the image in large pages, an experiment |
+|---|---|---|
+| 2 | 1.88 | 1.21 |
+| 4 | 2.36 | 1.71 |
+
+The largest part of the difference is no thread and no lock. It's the first read of the file: KVM brings an image in one page of 4 KiB at a time, some 40 µs each there. The trace is in #5146.
 
 **What decides `sort`,** worked out before anything has run on carrick:
 
