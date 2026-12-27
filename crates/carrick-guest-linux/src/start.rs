@@ -2,7 +2,7 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull,
     about::Stays,
     args::not_copied,
     arguments,
@@ -121,26 +121,6 @@ pub(crate) fn get_robust_list<S: Sys>(
     args.len.read().put(cx, len)?;
     args.head.read().put(cx, head)?;
     Ok(())
-}
-arguments! {
-    pub(crate) unwritten struct RseqArgs {
-        area: Undecided,
-        len: Undecided,
-        flags: Undecided,
-        signature: Undecided,
-    }
-}
-/// It comes in slice 4. Whoever only remembered the area would promise a program what it doesn't do: Linux writes the CPU's
-/// number there each time that the thread moves. ENOSYS is what a program hears from an old Linux, so each knows what to do. Until then
-/// nobody comes here unless somebody switches the feature on: [`Features::default`](carrick_linux_abi::Features).
-///
-/// `rseq` has no man page, and nobody has asked Linux yet which of its mistakes comes first.
-pub(crate) fn rseq<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: RseqArgs,
-) -> Result<(), Early> {
-    Err(Early::Unwritten)
 }
 arguments! {
     pub(crate) struct Prlimit64Args {

@@ -336,7 +336,7 @@ where
         as_it_ends,
     } = told;
     let its = OfThread::new(Tid::first_of(child.member().pid()), to_itself, as_it_ends);
-    let roles = me.copy(cx, child.member(), its);
+    let roles = me.copy(cx, child.member(), its, memory);
     let goes = memory::goes_to_a_child::<S>;
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {

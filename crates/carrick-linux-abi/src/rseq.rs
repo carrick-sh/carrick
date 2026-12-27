@@ -43,7 +43,13 @@ record! {
 record! {
     /// It stands before each place where a thread may go on, and the program says at first what it is. So nobody can send a thread to any
     /// place that he likes, only because he can write to this memory.
-    pub struct RseqSignature(pub(crate) u32);
+    pub struct RseqSignature(u32);
+}
+impl RseqSignature {
+    /// Bare: any number, for whoever keeps it.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
 }
 impl RseqCpus {
     /// The thread runs there.
@@ -84,7 +90,11 @@ impl RseqSequence {
     }
     /// Where the [`RseqSignature`] is that this place has to have.
     pub fn signature(&self) -> Word {
-        Word(self.goes_on.0.wrapping_sub(size_of::<RseqSignature>() as u64))
+        Word(
+            self.goes_on
+                .0
+                .wrapping_sub(size_of::<RseqSignature>() as u64),
+        )
     }
 }
 impl OnlyHere for RseqSignature {}

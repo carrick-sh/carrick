@@ -108,6 +108,9 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+    fn goes_on_at(&mut self, at: UserVa) {
+        self.pc = at.get()
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
