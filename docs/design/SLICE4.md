@@ -825,11 +825,20 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 - At the end of a slice the running thread goes behind the others by `give_way`, as it does today when something has come. If still more wait, this CPU gives the next one a new slice, and interrupts *one* other CPU that has no end yet. So after a few slices every busy CPU takes turns, and nobody is interrupted by each new thread.
 - The alarm is the earlier of the slice's end and the CPU's next time. `catch_up` already sets one alarm for all (`sched.rs:115–131`).
 - An alarm that nobody waits for any more stays, also when the CPU goes to sleep. It rings at most once for nothing. Taking it back and setting the next one would be two trips out of the guest for each sleep (#5236).
+
+**A CPU may put off a wake, if its thread is about to sleep anyway** (#5236). Two threads that hand something to and fro never work at the same time. If each wake crosses to another CPU, it costs an interrupt, and a CPU that sleeps has to wake. So the CPU of the waker may *owe* the wake: whoever was woken waits in that CPU's own line, and the debt names him.
+
+- **Who may:** only if both have shown that they sleep soon. *Soon* means in the same call as their wake or in the next one, and in less time than another CPU has lately needed to come. The queue measures that. Both must have done so after each of their last two wakes. If the waker alone had to, a thread that computes for long would move to the waker's CPU, and the CPU that it left would sleep for longer.
+- **How it ends:** the waker sleeps, and its CPU takes the thread. Or another CPU runs out of work and takes it. Or the waker goes on: at the end of its next call, at a pause of a long one, or 300 µs after the wake, its CPU wakes another one. That limit is an alarm.
+- **What a wrong guess costs:** the waker has to show it twice again. And the thread that waited pays, when a CPU takes it, however the debt ended. What it has waited longer than a crossing it has lost, and all of that counts: if no CPU sleeps any more when the alarm rings, that can be a whole slice.
+- **What nobody loses:** beyond one crossing for each wake, a thread loses at most a twentieth of the time on the clock, and the last wait on top of that. For 20 times what it has lost, nobody keeps it. It saves up two limits at most, and a new thread has saved nothing. A stretch of a call without a pause has no limit yet, as nothing in the kernel has, but it is paid for like any other wait. Threads that wait for each other in a ring add up: two of them lose a tenth together.
+- **The crossing stays fresh:** while all guesses are right, nobody crosses, and a number from a busy moment would stay for good. So one wake crosses if the last one was 100 ms ago. How long a thread was kept never counts as a crossing.
+- **What must hold:** if a CPU sleeps and a thread waits that may run anywhere, a CPU comes for that thread or owes it. Whoever is owed has the time of its wake, and whoever has a CPU doesn't. `model/turns.rs` checks both after each hold, with two and three CPUs. The clock and who may owe are in `fake_linux/debts.rs`.
 - `give_way` also leaves a CPU that the thread may no longer run on, even if nobody waits.
 
 **Why 3 ms,** and first come first served, and nothing better: it's the design's choice, and the programs of this slice have no more busy threads than CPUs. `nice` and a fairer share come when a program needs them. Until then `docs/linux.md` says that everybody is equal.
 
-**Processor time.** At each switch the clock is read once and the thread's sum grows: that is exact. How much of it was the *program's* needs a look at the clock at each way in and out of the kernel. The trace makes these today (`trace.rs:13–25`), and #4742 wants to save them on arm64. **Whoever does #4742 has to know that this uses them.** Without them the split would come from where each slice's end found the thread, which is coarser, and getrusage(2) promises no more.
+**Processor time.** At each switch the clock is read once and the thread's sum grows: that is exact. How much of it was the *program's* needs a look at the clock at each way in and out of the kernel. The trace makes these today (`trace.rs:13–25`), and #4742 wants to save them on arm64. **Whoever does #4742 has to know that this uses them.** Without them the split would come from where each slice's end found the thread, which is coarser, and getrusage(2) promises no more. `carrick-kernel/src/worked.rs` keeps the sums. The clock is read in the hold of the run queue's lock in which a thread gets a CPU or leaves it, a process has one sum of its own, and whoever asks looks only at the CPUs that run a thread of it.
 
 | Call | What we say |
 |---|---|
@@ -839,9 +848,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | `getcpu` | the CPU, and node 0. Either place may be null |
 | `getrusage` | for the process and the thread: both times. The children that somebody has waited for are slice 5's (owner, 2026-12-27). A thread that has gone still counts for its process *(asked)*. The other fields are 0 where we don't count, which getrusage(2) knows of real Linux too |
 | the times in `wait4` and `waitid` | slice 5, with the children's (owner, 2026-12-27) |
-| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one |
+| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. The clocks of other processes, by their numbers, come with `getrusage` |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 

@@ -4,6 +4,7 @@ use crate::{
     Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
+    worked::{Share, Used},
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
@@ -60,6 +61,8 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// How much of its time was its program's. Only the thread itself writes it.
+    pub(crate) share: Share<S::U64>,
     /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
     /// uses it.
     pub(crate) got_a_cpu: S::U64,
@@ -169,6 +172,7 @@ impl<S: Sys> Thread<S> {
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            share: Share::new(),
             got_a_cpu: S::U64::new(1),
             note: Note::default(),
             errand: Errand::new(),
@@ -405,6 +409,15 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
     }
+    /// How long this thread has had a CPU, until now.
+    pub fn used_by_the_thread(&self) -> Used {
+        (self.kernel().sched.used_here)()
+    }
+    /// The same for all threads of this process together, and those that have gone.
+    pub fn used_by_the_process(&mut self) -> Used {
+        let used = self.kernel().sched.used;
+        used(&self.program.process.account, &mut self.at.lend())
+    }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
     pub fn turns_for_nothing(&mut self, turns: u32) {
@@ -541,9 +554,13 @@ impl<'a, S: Sys> Cx<'a, S> {
                 !self.thread.note.is_here(),
                 "PAGE: a program goes on, and it was refused a page",
             );
-            trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            let now = S::A::now();
+            trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
+            self.thread.share.goes_in(now);
             let trap = S::A::enter_user(self.regs);
-            trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            let now = S::A::now();
+            trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
+            self.thread.share.comes_out(now);
             left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
@@ -577,12 +594,15 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
-            if ThisCpu::<S>::mine().came.take() {
+            if ThisCpu::<S>::mine().has_to_look() {
                 (self.kernel().sched.give_way)(&mut self.at.lend());
                 continue;
             }
             // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after
             // that. So it's cleared first, and all of this begins again.
+            //
+            // The call is over by then: `has_to_look` ends it once. So a wake that this CPU still owes stays owed while the role does its
+            // part, and if that sleeps, it's paid as the CPU takes the next thread.
             let got_a_cpu = &self.thread.got_a_cpu;
             if got_a_cpu.load(Relaxed) == 0 {
                 return true;
@@ -599,6 +619,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         match trap {
             Trap::Syscall { imm } => {
                 count::<S>(Count::Call);
+                ThisCpu::<S>::mine().calls.set(true);
                 role.syscall(self, imm)
             }
             Trap::PageFault { va, access } => {
@@ -656,6 +677,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// its CPU does too. After that it retires, and only the last one of its process does the rest.
     fn leave(self) {
         S::is_about(Doing::Leaves);
+        if !wrong!(WhoLeavesOwesToo) {
+            ThisCpu::<S>::mine().calls.set(false)
+        } // whoever it wakes from here on isn't for its CPU to keep: it may still have much to do
         let Cx {
             mut at,
             me,

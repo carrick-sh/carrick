@@ -1,0 +1,26 @@
+//! What can go wrong in `worked.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A slice is over, and the thread waits for its next one. It hears that it has worked all the time.
+    TimeInTheQueueCounts => [
+        "carrick-kernel worked::tests::whoever_waits_for_a_cpu_doesnt_work" says "after two turns, and a while in the queue",
+        "carrick-ladder only_a_cpu_makes_time" says "how the parent ended"];
+    /// A CPU looks at the clock, and waits for the lock while another one still runs the thread. Then it takes that one, and the time between
+    /// counts for both turns.
+    TwoCpusCountOneMoment => ["carrick-kernel worked::tests::a_turn_begins_after_the_one_before" says "from its first turn to its last one"];
+    /// A thread is woken, and its process hears that it has worked while it slept.
+    SleepCounts => [
+        "carrick-kernel worked::tests::whoever_sleeps_doesnt_work" says "a thread that has slept once",
+        "carrick-ladder a_sleep_makes_no_time" says "how the parent ended"];
+    /// The kernel looks only at what each program had when it last came into the kernel. One that computes seems to do nothing.
+    OnlyTrapsCount => ["carrick-kernel worked::tests::a_program_that_never_calls_has_worked" says "it computes"];
+    /// A thread leaves its CPU, and its process never hears how long it had one.
+    AStayIsForgotten => [
+        "carrick-kernel worked::tests::a_process_has_what_its_threads_had" says "three have gone",
+        "carrick-kernel model::worked::a_look_beside_two_that_leave" says "all that both have had"];
+    /// The CPU that asks how long a process has worked is a little behind the one that asked last. So the process has worked for less now.
+    TheSumGoesBack => ["carrick-kernel worked::tests::a_cpu_whose_clock_is_behind" says "the one that is behind asks after it"];
+    /// Whoever asks what a process has worked looks at each CPU of the machine, and all others wait for the run queue meanwhile.
+    EachCpuIsAsked => ["carrick-kernel worked::tests::whoever_asks_looks_only_where_it_runs" says "looks at the clock"];
+    /// Two looks at a process, and the second one says that its program has worked less than the first one did.
+    TheProgramsShareGoesBack => ["carrick-kernel worked::tests::neither_half_ever_goes_back" says "the program's half went back"];
+}
