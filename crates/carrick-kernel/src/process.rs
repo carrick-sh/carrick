@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    ThisCpu, Thread, ThreadId, Usage,
+    Spent, ThisCpu, Thread, ThreadId, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -18,7 +18,7 @@ use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
 use carrick_sync::Prompt;
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
-use core::{convert::Infallible, marker::PhantomData, mem::ManuallyDrop};
+use core::{convert::Infallible, mem::ManuallyDrop};
 
 /// The core's own number for a process: that of its first thread, which nobody gets twice. It stays the process's when that thread
 /// has gone. A program never sees it.
@@ -376,7 +376,8 @@ impl<S: Sys> Process<S> {
         }
         let mut last = LastOut {
             at,
-            of: PhantomData,
+            of: self,
+            kernel: thread.kernel(),
         };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
@@ -518,6 +519,13 @@ impl<S: Sys> Kernel<S> {
     /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
     pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
         (self.sched.usage)(&process.account, at)
+    }
+    /// All that this process has used, until now. It may have ended.
+    pub fn spent(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Spent {
+        Spent {
+            usage: self.used(process, at),
+            most: process.most_pages(at),
+        }
     }
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
@@ -1038,12 +1046,17 @@ impl Prompt for Lent {}
 /// The last thread out, after the process has let go of its space.
 pub struct LastOut<'a, S: Sys> {
     at: At<'a, Top>,
-    of: PhantomData<&'a Process<S>>,
+    of: &'a Process<S>,
+    kernel: &'static Kernel<S>,
 }
 impl<S: Sys> LastOut<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// All that the process has used, until now. What this thread still does after it counts for nobody.
+    pub fn spent(&mut self) -> Spent {
+        self.kernel.spent(self.of, &mut self.at.lend())
     }
     /// For long loops: a drain point, a look at the clock, and if this CPU's slice ended, a turn for whoever waits (N21).
     /// No kill ends the loop, because the process is over already, and what is left of it has to go.

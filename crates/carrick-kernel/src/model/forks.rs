@@ -266,7 +266,11 @@ fn a_signal_to_a_group<const ONE: bool>() {
         for number in 2..=2 + there {
             let pid = Pid::new(number).expect("a number");
             let got = its.waits(cx, Whom::One(pid), WaitOptions::from_arg(0).expect("none"));
-            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT));
+            let of_it = Got::Child(
+                pid,
+                Status::Signalled(Signal::SIGQUIT),
+                crate::Spent::NOTHING,
+            );
             assert_eq!(got, of_it, "how each of the group has ended")
         }
         leaves(cx, its)

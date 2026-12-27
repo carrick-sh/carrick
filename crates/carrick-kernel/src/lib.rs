@@ -45,4 +45,4 @@ pub use sched::*;
 pub use stream::*;
 pub use thread::*;
 pub use time::{Moment, Now, WallWaitGuard, WallWaiters};
-pub use worked::{HowOften, Switches, Usage, Used};
+pub use worked::{HowOften, Spent, Switches, Usage, Used};

@@ -103,9 +103,8 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("wait4")
             })
         },
-        // What children have used comes in slice 5 (owner, 2026-12-27).
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "wait4-usage",
                 args: &["usage"],

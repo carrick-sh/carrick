@@ -33,6 +33,10 @@ carrick_wire::mistakes! {
     AFaultIsntCounted => ["carrick-ladder threads::a_touch_of_a_new_page_is_counted" says "how the parent ended"];
     /// Somebody hears of a sleep that a thread is about to begin. That one goes on instead, and the next answer has one sleep less.
     TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
+    /// Two processes have had their memory one after the other. Together they have had as much as both.
+    PeaksAreAddedUp => [
+        "carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "a child and its own",
+        "carrick-ladder cases_that_run_already" says "getrusage-children: not as on Linux"];
     /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
     AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
     /// Two CPUs say at one moment how long a thread has worked. The one that is behind has the last word, and the next answer is less.

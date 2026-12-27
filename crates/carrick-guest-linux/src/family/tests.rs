@@ -3,7 +3,8 @@
 extern crate std;
 
 use super::*;
-use carrick_arch::PAGE;
+use carrick_arch::{PAGE, Pages, Ticks};
+use carrick_kernel::{HowOften, Switches, Usage, Used};
 use carrick_ladder::{
     alone::{alone, stops},
     barrier::Barrier,
@@ -76,6 +77,24 @@ fn pid(n: u32) -> Pid {
 fn end_of(pid: Pid) -> Status {
     Status::Exited(ExitCode::new(pid.get() & 0xff).expect("it's small"))
 }
+/// What a process with this number has used itself. It is another amount for each, so nobody has another one's.
+fn used_by(pid: Pid) -> Spent {
+    let n = u64::from(pid.get());
+    Spent {
+        usage: Usage {
+            time: Used {
+                program: Ticks(1000 * n),
+                kernel: Ticks(n),
+            },
+            faults: HowOften(2 * n),
+            switches: Switches {
+                slept: HowOften(3 * n),
+                gave_way: HowOften(4 * n),
+            },
+        },
+        most: Pages(5 * pid.get() as usize),
+    }
+}
 /// It leaves its family, however many holds that takes.
 fn goes(who: &Member<Fake>, at: &mut At<'_, Drain>, how: Status) {
     while !who.leaves(at, how) {}
@@ -104,11 +123,13 @@ fn gets_all(at: &mut At<'_, Top>, first: &Member<Fake>, row: &[Pid]) {
     for (n, one) in row.iter().enumerate() {
         let looks = |all: &mut Children<Fake>, _: &mut At<'_, _>| all.over(&just(*one));
         let looks = first.children.with(at, looks);
+        let looks = looks.map(|(pid, over)| (pid, over.how));
         assert_eq!(looks, Some((*one, end_of(*one))), "a wait for just one");
         match asks(at, first, &anybody()) {
-            Some(Got::Child(got, how)) => {
+            Some(Got::Child(got, how, spent)) => {
                 assert_eq!(got, *one, "whom a wait takes, number {n} of {row:?}");
-                assert_eq!(how, end_of(got))
+                assert_eq!(how, end_of(got));
+                assert_eq!(spent, used_by(got), "what {got:?} has used itself")
             }
             _ => panic!("nobody is there, and it should be {one:?}"),
         }
@@ -204,6 +225,7 @@ fn has_a_child_that_sends(
         let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
         (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end, group))
     });
+    member.has_used(&mut at.lend(), used_by(member.pid));
     member
 }
 /// `test` has families of its own, and each has to go with the last one who has it.
@@ -561,6 +583,64 @@ impl Mixed {
 }
 /// `WNOHANG`, `WSTOPPED`, `WEXITED`, `WNOWAIT`, `__WALL` and `__WCLONE`.
 const FLAGS: [u64; 6] = [1, 2, 4, 1 << 24, 1 << 30, 1 << 31];
+/// A child counts for its parent once that has waited for it, and brings with it all whom it has waited for itself: getrusage(2),
+/// RUSAGE_CHILDREN. A look adds nothing, and nor does a child that nobody waits for.
+#[test]
+fn whom_a_parent_has_waited_for_counts() {
+    alone("family::tests::whom_a_parent_has_waited_for_counts", || {
+        first_process(|at, first| {
+            let waits = |at: &mut At<'_, Top>, who: &Member<Fake>, flags| {
+                let got = asks(at, who, &wants(Whom::Everybody, flags));
+                let Some(Got::Child(pid, _, spent)) = got else {
+                    panic!("a child has ended: {got:?}")
+                };
+                (pid, spent)
+            };
+            let ends = |at: &mut At<'_, Top>, who: &Member<Fake>| {
+                goes(who, &mut at.lend(), end_of(who.pid))
+            };
+            let parent = has_a_child(at, first);
+            let [child, orphan] = [(); 2].map(|_| has_a_child(at, &parent));
+            ends(at, &child);
+            assert_eq!(parent.waited_for(at), Spent::NOTHING, "nobody has waited yet");
+            let look = Wants {
+                whom: Means::All,
+                how: WaitidOptions::from_arg(4 | 1 << 24).expect("good flags").0,
+            };
+            let looks = asks(at, &parent, &look);
+            let its = Got::Child(child.pid, end_of(child.pid), used_by(child.pid));
+            assert_eq!(looks, Some(its), "whoever only looks hears it too");
+            assert_eq!(parent.waited_for(at), Spent::NOTHING, "a look adds nothing");
+            assert_eq!(waits(at, &parent, 0), (child.pid, used_by(child.pid)));
+            parent.forgets(at, child.pid);
+            assert_eq!(parent.waited_for(at), used_by(child.pid), "one child");
+            ends(at, &orphan);
+            ends(at, &parent);
+            let both = used_by(parent.pid).and(used_by(child.pid));
+            let larger = used_by(parent.pid.max(child.pid)).most;
+            assert_eq!(both.most, larger, "the peak of a child and its own");
+            let its_clock = |at: &mut At<'_, Top>| {
+                let whose = Worker::Process(Some(Tid::first_of(parent.pid)));
+                first.who_works(at, Tid::FIRST, (whose, Asks::WhatItShows))
+            };
+            let its = used_by(parent.pid).usage.time;
+            let shows = matches!(its_clock(at), Some(Works::Over(worked)) if worked == its);
+            assert!(shows, "its clock is only its own");
+            assert_eq!(waits(at, first, 0), (parent.pid, both), "a child and its own");
+            assert_eq!(first.waited_for(at), both, "a child and its own");
+            first.forgets(at, parent.pid);
+            assert!(its_clock(at).is_none(), "it has gone, and its clock too");
+            assert_eq!(waits(at, first, 0), (orphan.pid, used_by(orphan.pid)));
+            first.forgets(at, orphan.pid);
+            let all = both.and(used_by(orphan.pid));
+            assert_eq!(first.waited_for(at), all, "an orphan counts here, and not before");
+            wants_with_sigchld(at, first, ChildSignal::Ignored);
+            let ignored = has_a_child(at, first);
+            ends(at, &ignored);
+            assert_eq!(first.waited_for(at), all, "nobody has waited for this one");
+        })
+    })
+}
 /// What `waitid` may ask. Every flag beside every other, but for those that ask for nothing.
 fn each_way_to_wait() -> impl Iterator<Item = WaitOptions> {
     (0..1 << FLAGS.len()).filter_map(|some: u32| {
@@ -666,7 +746,7 @@ fn ignored_children_leave_nothing() {
             );
             let got = hears(at, first, anybody());
             assert!(
-                matches!(got, Some(Got::Child(pid, _)) if pid == early.pid),
+                matches!(got, Some(Got::Child(pid, ..)) if pid == early.pid),
                 "one that ended before"
             );
             first.forgets(at, early.pid);
@@ -676,7 +756,7 @@ fn ignored_children_leave_nothing() {
             ends(at, &last);
             let got = hears(at, first, anybody());
             assert!(
-                matches!(got, Some(Got::Child(pid, _)) if pid == last.pid),
+                matches!(got, Some(Got::Child(pid, ..)) if pid == last.pid),
                 "no longer ignored"
             );
             first.forgets(at, last.pid);
@@ -687,7 +767,7 @@ fn ignored_children_leave_nothing() {
             let all = wants(Whom::Everybody, 1 << 30);
             let got = hears(at, first, all);
             assert!(
-                matches!(got, Some(Got::Child(pid, _)) if pid == silent.pid),
+                matches!(got, Some(Got::Child(pid, ..)) if pid == silent.pid),
                 "one that sends no SIGCHLD"
             );
             first.forgets(at, silent.pid);
@@ -1456,7 +1536,7 @@ impl Known<Fake> {
 }
 fn hears(got: Got) -> Hears {
     match got {
-        Got::Child(pid, how) => {
+        Got::Child(pid, how, _) => {
             assert_eq!(how, end_of(pid));
             Hears::Child(pid.get())
         }
@@ -2188,7 +2268,7 @@ fn all_who_hear_of_an_end_hear_all_of_it() {
             for who in [&parent, &above] {
                 goes(who, &mut at.lend(), end_of(who.pid))
             }
-            while let Some(Got::Child(pid, _)) = asks(at, first, &anybody()) {
+            while let Some(Got::Child(pid, ..)) = asks(at, first, &anybody()) {
                 first.forgets(at, pid)
             }
             assert_eq!(taken(at, first), [])

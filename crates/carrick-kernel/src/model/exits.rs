@@ -53,7 +53,7 @@ fn pid(number: u32) -> Pid {
 /// Each ends with its own number.
 pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
-    Got::Child(pid(number), Status::Exited(code))
+    Got::Child(pid(number), Status::Exited(code), crate::Spent::NOTHING)
 }
 /// As `wait4` waits without any options.
 pub fn usual() -> WaitOptions {
@@ -76,7 +76,7 @@ pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, s
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
     let got = its.waits(cx, Whom::Everybody, usual());
-    let Got::Child(who, _) = got else {
+    let Got::Child(who, ..) = got else {
         panic!("a child is there, and its parent hears of nobody")
     };
     assert_eq!(got, has_ended(who.get()), "how it has ended");
@@ -449,7 +449,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
         join_all::<ONE>();
         drop(rest);
         let mut all = vec![];
-        while let Got::Child(who, _) = its.waits(cx, Whom::Everybody, at_once()) {
+        while let Got::Child(who, ..) = its.waits(cx, Whom::Everybody, at_once()) {
             all.push(who.get())
         }
         let last = if KILLS { 4 } else { 3 };

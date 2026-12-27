@@ -14,6 +14,7 @@
               thread has two partners: that thread, and whoever has the lock"
 )]
 use crate::CpuSet;
+use carrick_arch::Pages;
 use carrick_sync::AtomU64;
 use carrick_wire::{CpuId, Ticks, check, must, wrong};
 use core::{
@@ -128,6 +129,42 @@ impl Usage {
         faults: HowOften::NEVER,
         switches: Switches::NONE,
     };
+}
+/// All that a process has used, or several of them together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spent {
+    pub usage: Usage,
+    /// The most memory that one of them had at one time.
+    pub most: Pages,
+}
+impl Spent {
+    pub const NOTHING: Spent = Spent {
+        usage: Usage::NOTHING,
+        most: Pages(0),
+    };
+    /// What both have used. They may have had their memory one after the other, so that isn't added up.
+    pub fn and(self, other: Spent) -> Spent {
+        let (one, two) = (self.usage, other.usage);
+        let (Pages(its), Pages(others)) = (self.most, other.most);
+        Spent {
+            usage: Usage {
+                time: Used {
+                    program: more(one.time.program, two.time.program),
+                    kernel: more(one.time.kernel, two.time.kernel),
+                },
+                faults: one.faults.and(two.faults),
+                switches: Switches {
+                    slept: one.switches.slept.and(two.switches.slept),
+                    gave_way: one.switches.gave_way.and(two.switches.gave_way),
+                },
+            },
+            most: if wrong!(PeaksAreAddedUp) {
+                Pages(its.saturating_add(others))
+            } else {
+                Pages(its.max(others))
+            },
+        }
+    }
 }
 fn more(sum: Ticks, by: Ticks) -> Ticks {
     Ticks(sum.0.saturating_add(by.0))

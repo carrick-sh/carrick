@@ -198,6 +198,9 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
+    pub(crate) fn kernel(&self) -> &'static Kernel<S> {
+        self.kernel
+    }
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
