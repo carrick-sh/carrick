@@ -1687,17 +1687,24 @@ fn a_place_that_nobody_got_to_is_named() {
             };
             // It is as if the first list came from an order that never comes again.
             let real = its.list.replace(vec![nobodys]).expect("it has few places");
-            let ControlFlow::Continue(left) = trial.goes_to_each(&its) else {
+            let went = trial.goes_to_each(&its);
+            let is_tried = |place| trial.got_to.contains(place) || trial.missed.contains(place);
+            let is_there = trial.got_to.contains(&nobodys);
+            assert!(!is_there, "it says that it was at {nobodys}");
+            // Both of these leave too many places too, and that would only say how many.
+            assert!(is_tried(&nobodys), "chance decides about {nobodys}");
+            assert!(
+                real.iter().all(is_tried),
+                "a rare order has made the only list"
+            );
+            let ControlFlow::Continue(left) = went else {
                 panic!("{:?}", trial.wrong)
             };
             println!("{what:?}: {} of {} places are left", left.len(), its.all);
-            assert!(left.contains(&nobodys), "it says that it was at {nobodys}");
+            assert!(left.contains(&nobodys), "nobody names {nobodys}");
             // Another one may be left if its thread was slower, but only after some runs that wanted to go there.
             let is_missed = |place| trial.missed.contains(place);
-            assert!(left.iter().all(is_missed), "chance decides about {left:?}");
-            let is_tried = |place| trial.got_to.contains(place) || is_missed(place);
-            let is_all = real.iter().all(is_tried);
-            assert!(is_all, "a rare order has made the only list");
+            assert!(left.iter().all(is_missed), "nobody has gone to {left:?}");
             // If every list is like that, hardly anything was tried.
             let is_enough = |lists: &[BTreeSet<Place>]| {
                 let together = Together::default();
