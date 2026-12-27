@@ -4,6 +4,20 @@ const AFTER: Option<After> = After::ends(
     &[exits(0), exits(1)],
     "it says how its children have ended, and goes on. Without a pipe or a child it gives up",
 );
+// Either thread may end the process, and which one was first is luck. So such a pair says the same if there is never a new program.
+const MAY_NEVER_BEGIN: &[Miss] = &[
+    Miss {
+        name: "execve",
+        call: both(59, 221),
+        why: "execve: the other thread has ended the process before that fails, or says so, and that is one of the two right ends",
+    },
+    Miss {
+        name: "read",
+        call: both(0, 63),
+        why: "read: it asks how many new programs have begun, and none is right if the other thread was first",
+    },
+    SCHED_YIELD,
+];
 pub const PROGRAM: Program = Program::manual(
     "execve_threads",
     &[
@@ -35,6 +49,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: &[SCHED_YIELD],
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-execs",
@@ -45,6 +60,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: &[SCHED_YIELD],
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-ends",
@@ -55,6 +71,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: &[SCHED_YIELD],
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-threads",
@@ -65,6 +82,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: MAY_NEVER_BEGIN,
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-ends-all",
@@ -75,6 +93,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: MAY_NEVER_BEGIN,
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-kills",
@@ -85,6 +104,7 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: AFTER,
+            may_miss: &[SCHED_YIELD],
             stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "execve_threads-pair-processes",
