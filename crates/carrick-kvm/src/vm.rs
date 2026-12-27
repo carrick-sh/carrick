@@ -11,9 +11,10 @@ use carrick_machine::{
 };
 use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
-    CpuId as Leaves, KVM_API_VERSION, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_VCPU_ATTRIBUTES,
-    KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES,
-    KVM_MEM_READONLY, kvm_cpuid_entry2, kvm_enable_cap, kvm_msi, kvm_userspace_memory_region,
+    CpuId as Leaves, KVM_API_VERSION, KVM_CAP_PRE_FAULT_MEMORY, KVM_CAP_SPLIT_IRQCHIP,
+    KVM_CAP_VCPU_ATTRIBUTES, KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+    KVM_MAX_CPUID_ENTRIES, KVM_MEM_READONLY, kvm_cpuid_entry2, kvm_enable_cap, kvm_msi,
+    kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Cap, VmFd};
 use std::{
@@ -34,7 +35,7 @@ use std::{
 pub struct Kvm {
     pub(crate) vm: VmFd,
     ram: Arc<GuestRam>,
-    images: Images,
+    pub(crate) images: Images,
     pub(crate) bell: Arc<dyn Bell>,
     pub(crate) kicks: Vec<Kick>,
     model: CpuModel,
@@ -76,6 +77,15 @@ const PV_TLB_FLUSH: u32 = 1 << 9;
 fn supports_parked_flush(features_eax: u32) -> bool {
     let both = STEAL_TIME | PV_TLB_FLUSH;
     features_eax & both == both
+}
+
+fn brings(vm: &VmFd) -> bool {
+    vm.check_extension_raw(KVM_CAP_PRE_FAULT_MEMORY.into()) > 0
+}
+/// Whether this host's KVM can bring many pages of an image at once. If so, the kernel makes a trip to the host for each 256 KiB
+/// of an image that it's the first to use. An error is why there is no KVM here.
+pub fn brings_images() -> io::Result<bool> {
+    Ok(brings(&kvm_ioctls::Kvm::new()?.create_vm()?))
 }
 
 impl Backend for Kvm {
@@ -139,12 +149,20 @@ impl Backend for Kvm {
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let hz = NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).expect("not zero"));
         let counter = Counter::begin(host_ticks);
+        // One that is older brings each page by itself, and the kernel doesn't ask.
+        let brings = brings(&vm) && !wrong!(NobodyIsToldThatItBrings);
         let facts = HostFacts {
             counter_hz: hz,
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
-            platform: [if flushes { x86::FLUSHES_PARKED } else { 0 }, 0, 0, 0],
+            platform: [
+                if flushes { x86::FLUSHES_PARKED } else { 0 }
+                    | if brings { x86::BRINGS_IMAGES } else { 0 },
+                0,
+                0,
+                0,
+            ],
         };
         let kicks = (0..cfg.cpus.get()).map(|_| Kick::new(own.kick_signal));
         let kvm = Kvm {

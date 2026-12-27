@@ -993,6 +993,7 @@ mod tests {
                 takes: mib,
                 touches: None,
                 pairs: None,
+                beside: None,
                 threads: None,
                 starts: Starts(1),
                 finds: Finds::OnlyItsOwn,
