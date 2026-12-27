@@ -2194,10 +2194,12 @@ struct Children<S: Sys> {
     row: Map<Stand, Pid, S>,
     /// The oldest of this process's threads. What another one leaves behind is this one's.
     oldest: Nth,
-    /// Whose turn is next.
+    /// Whoever comes next to the end of the row gets this.
     next: Turn,
-    /// Whoever came before this turn came before this parent last became another program.
-    since: Turn,
+    /// Whoever came last to its front has this.
+    front: Turn,
+    /// The program that this process runs now.
+    program: Program,
     /// Another parent is just leaving it these. Until it has left, they are here for nobody.
     coming: Option<Coming>,
     /// Only while it is told, in one hold of the gate: this one has ended. Whoever sleeps in a wait for it looks again.
@@ -2227,14 +2229,26 @@ pub(crate) enum Remains {
     /// Its parent ignores SIGCHLD, or has `SA_NOCLDWAIT` with it. That counts only for children that send SIGCHLD (#4694).
     Nothing,
 }
-/// When a child came to its parent.
+/// How many programs a process ran before this one, since its fork.
+///
+/// Each child remembers under which one it came. So whether it's older than an execve stays true wherever it stands in the row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Program(u64);
+impl Program {
+    const FIRST: Program = Program(0);
+    fn next(self) -> Program {
+        Program(must(self.0.checked_add(1), "2^64 programs"))
+    }
+}
+/// Where a child stands among its parent's: in the order in which they came.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Turn {
     batch: Batch,
-    /// So many had come before it. For an orphan, to its first parent.
+    /// Whoever comes to the end of the row gets one more than the last, from 0 on, and whoever comes to its front one less than the first,
+    /// from -1 on. An orphan keeps the one that it had with its first parent.
     ///
-    /// Bare: a count of children.
-    before: u64,
+    /// Bare: a place in a row.
+    place: i64,
 }
 /// Whoever wants orphans gets all of one parent's at once, and so does the first process. So its children stand in batches: its own, then
 /// the orphans of one parent, then its own again, and so on. Those of a parent that had several batches itself keep them: they come
@@ -2257,20 +2271,28 @@ impl Batch {
 }
 const FULL: &str = "2^64 parents";
 impl Turn {
-    /// The first one in a batch.
-    fn first_in(batch: Batch) -> Turn {
-        Turn { batch, before: 0 }
+    /// Nobody in this batch stands before this.
+    const fn first_in(batch: Batch) -> Turn {
+        let place = i64::MIN;
+        Turn { batch, place }
     }
-    const FIRST: Turn = Turn {
+    const FIRST: Turn = Turn::first_in(Batch::FIRST);
+    /// What the first child of all gets.
+    const BEGIN: Turn = Turn {
         batch: Batch::FIRST,
-        before: 0,
+        place: 0,
+    };
+    /// Nobody stands behind this.
+    const LAST: Turn = Turn {
+        batch: Batch(u64::MAX),
+        place: i64::MAX,
     };
 }
 /// Which of its parent's threads a child belongs to. Only a wait with `__WNOTHREAD` minds that, and the order in which a wait looks: see
 /// [`Children::first`].
 ///
-/// If a thread goes, the oldest one that is left gets its children, behind its own. So as long as the first thread is there, each child
-/// changes this once at most, and one thread's end costs no more than what that thread has made.
+/// If a thread goes, the oldest one that is left gets its children, behind its own. Each child changes this once at most, so one thread's end
+/// costs no more than what that thread has made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Of {
     /// The oldest one, whichever that is by now. It has made it as such, or has it from another thread, or it's an orphan.
@@ -2282,6 +2304,8 @@ enum Of {
 struct Child {
     of: Of,
     turn: Turn,
+    /// Its parent ran this when it came. An orphan has sent SIGCHLD since it became one, so there nobody asks.
+    under: Program,
     life: Life,
     /// The signal that its parent gets when it ends.
     at_its_end: Option<Signal>,
@@ -2389,8 +2413,9 @@ impl<S: Sys> Children<S> {
             all: Map::new(),
             row: Map::new(),
             oldest: Nth::FIRST,
-            next: Turn::FIRST,
-            since: Turn::FIRST,
+            next: Turn::BEGIN,
+            front: Turn::BEGIN,
+            program: Program::FIRST,
             coming: None,
             ended: None,
             came_in: None,
@@ -2487,7 +2512,7 @@ impl<S: Sys> Children<S> {
     /// The end of the row.
     fn next_turn(&mut self) -> Turn {
         let turn = self.next;
-        self.next.before = must(turn.before.checked_add(1), "2^64 children");
+        self.next.place = must(turn.place.checked_add(1), "2^63 children");
         match self.coming {
             Some(orphans) if wrong!(AForkMeanwhileComesLast) => Turn {
                 batch: orphans.ends,
@@ -2495,6 +2520,11 @@ impl<S: Sys> Children<S> {
             },
             _ => turn,
         }
+    }
+    /// The front of the row.
+    fn front_turn(&mut self) -> Turn {
+        self.front.place = must(self.front.place.checked_sub(1), "2^63 children");
+        self.front
     }
     /// It is new, and comes to the end of the row.
     fn gets(
@@ -2513,6 +2543,7 @@ impl<S: Sys> Children<S> {
         let child = Child {
             of,
             turn: self.next_turn(),
+            under: self.program,
             life: Life::Lives,
             at_its_end,
             group,
@@ -2523,8 +2554,8 @@ impl<S: Sys> Children<S> {
     fn puts(&mut self, place: Place<S>, pid: Pid, child: Child) {
         let turn = if wrong!(ARowGoesByTheNumbers) {
             Turn {
-                before: pid.get().into(),
-                ..Turn::FIRST
+                place: pid.get().into(),
+                ..Turn::BEGIN
             }
         } else {
             child.turn
@@ -2567,7 +2598,7 @@ impl<S: Sys> Children<S> {
                 next = pid.get().checked_add(1).and_then(Pid::new)
             }
         }
-        self.since = self.next
+        self.program = self.program.next()
     }
     fn loses(&mut self, pid: Pid) -> Option<(Place<S>, Child)> {
         let (number, child) = self.all.take(&pid)?;
@@ -2598,6 +2629,10 @@ impl<S: Sys> Children<S> {
     /// This thread has gone, and `oldest` is the oldest one that is left. So many of its children go to that one, behind those that it has.
     /// Says whether these were all.
     ///
+    /// If the one that goes was the oldest itself, it has others besides, from threads that went before it. Its own come before these, for
+    /// every wait and also for whoever gets them all: that is their order on real Linux *(record: `wait4_threads-whose`)*. So they go to
+    /// the front of these, the last one first.
+    ///
     /// Nobody hears of it. A thread that sleeps in a wait with `__WNOTHREAD` looks again all the same, and may find one that has ended.
     #[must_use = "until this says so, it still has some"]
     fn thread_goes(&mut self, nth: Nth, oldest: Nth) -> bool {
@@ -2606,13 +2641,9 @@ impl<S: Sys> Children<S> {
         } else {
             AT_ONCE
         };
+        let to_the_front = self.oldest == nth && !wrong!(TheOldestOnesOwnComeLast);
         for _ in 0..at_once {
-            let one = [Half::Over, Half::Living].into_iter().find_map(|half| {
-                let each = [Sort::Ordinary, Sort::Clone].into_iter();
-                each.filter_map(|sort| self.first_of(None, half, sort, Of::Thread(nth)))
-                    .min()
-            });
-            let Some((_, pid)) = one else {
+            let Some(pid) = self.one_that_goes(nth, to_the_front) else {
                 if self.oldest == nth && !wrong!(NobodyIsTheOldestAfterwards) {
                     self.oldest = oldest
                 }
@@ -2620,10 +2651,42 @@ impl<S: Sys> Children<S> {
             };
             let (place, mut child) = must(self.loses(pid), NOT_IN_THE_ROW);
             child.of = Of::Oldest;
-            child.turn = self.next_turn();
+            child.turn = if to_the_front {
+                self.front_turn()
+            } else {
+                self.next_turn()
+            };
+            if wrong!(WhoeverGetsAnotherThreadIsNew) {
+                child.under = self.program
+            }
             self.puts(place, pid, child)
         }
         false
+    }
+    /// The first child that this thread has made, or the last one. None of these is still coming.
+    fn one_that_goes(&self, nth: Nth, last: bool) -> Option<Pid> {
+        let of = Of::Thread(nth);
+        let halves = [Half::Over, Half::Living].into_iter();
+        let each = halves.flat_map(|half| [Sort::Ordinary, Sort::Clone].map(|sort| (half, sort)));
+        let one = if last {
+            each.filter_map(|(half, sort)| {
+                let end = Stand {
+                    group: None,
+                    half,
+                    sort,
+                    of,
+                    turn: Turn::LAST,
+                };
+                let (&stand, &pid) = self.row.up_to(&end)?;
+                let turn = stand.turn;
+                (stand == Stand { turn, ..end }).then_some((turn, pid))
+            })
+            .max()
+        } else {
+            each.filter_map(|(half, sort)| self.first_of(None, half, sort, of))
+                .min()
+        };
+        one.map(|(_, pid)| pid)
     }
     /// The signal that this one sends when it ends.
     fn at_its_end(&self, pid: Pid) -> Option<Signal> {
@@ -2631,7 +2694,7 @@ impl<S: Sys> Children<S> {
     }
     /// SIGCHLD if this parent has become another program since the child came: see [`begins_again`](Member::begins_again).
     fn sent_by(&self, child: &Child) -> Option<Signal> {
-        let is_older = child.turn < self.since || wrong!(EveryChildIsAnOldOne);
+        let is_older = child.under != self.program || wrong!(EveryChildIsAnOldOne);
         if is_older && !wrong!(TheOldOnesSendTheSame) {
             Some(Signal::SIGCHLD)
         } else {

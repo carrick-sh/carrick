@@ -268,7 +268,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`vfork`, only on x86-64:** All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. If the child has made threads, its first one counts: once that has left, the parent goes on, though the others are still in its memory. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
 
-- **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted. With `__WNOTHREAD` a thread finds only the children that it has made itself. If a thread leaves, the oldest one that is left gets its children, and that one gets orphans too. After an `execve` the new program has all of them. Without `__WNOTHREAD` a thread finds its own children first, then those of the threads made after it, and then those of the older ones, beginning with the oldest *(record: `wait4_threads-whose`)*. "Different on purpose" has two things about a thread that leaves.
+- **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted. With `__WNOTHREAD` a thread finds only the children that it has made itself. If a thread leaves, the oldest one that is left gets its children, and that one gets orphans too. After an `execve` the new program has all of them, and each sends it SIGCHLD when it ends, whatever the old program asked for. Without `__WNOTHREAD` a thread finds its own children first, then those of the threads made after it, and then those of the older ones, beginning with the oldest *(record: `wait4_threads-whose`)*. "Different on purpose" has more about a thread that leaves.
 
 - **`waitid`:** The same. EBADF for a process by its descriptor, because there are none.
 
@@ -613,8 +613,6 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **A thread's children, once it has left.**
   The oldest thread that is left gets them. If that one sleeps in a wait with `__WNOTHREAD`, and one of them has ended already, it wakes and has it. On Linux it sleeps on until something else wakes it, although the same call made anew would find that child at once (6.12, x86-64).
   *Why:* No wait here sleeps beside what it waits for. A program that relies on the longer sleep would have to know that no other child ends.
-  And the order can differ, in one case: the first thread has left, then the second-oldest too, which had made children before that. Whoever is next finds what that one had inherited, and then those. On Linux it should be the other way round, going by `wait4_threads-whose`. Nobody has asked it about just this.
-  *Why:* What the oldest thread has made and what it has got are in one row, in the order in which they came to it. Only a wait for any child can tell, and wait(2) promises no order.
 
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.

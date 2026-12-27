@@ -355,6 +355,15 @@ carrick_wire::mistakes! {
     AThreadKeepsItsChildren => ["carrick-ladder cases_that_run_already" says "wait4_threads-whose: it hasn't ended"];
     /// The oldest thread goes, and nobody takes its place.
     NobodyIsTheOldestAfterwards => ["carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom"];
+    /// The oldest thread goes. The next one gets what it had from others first, and then what it made itself.
+    TheOldestOnesOwnComeLast => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+    /// A thread makes a child that sends no SIGCHLD, and calls execve. Then the thread goes that has the child by now, and the child sends
+    /// what it did at first.
+    WhoeverGetsAnotherThreadIsNew => [
+        "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "what",
+        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
     /// A thread goes, and all of its children go to another one in one hold.
     AThreadsChildrenGoInOneHold => ["carrick-guest-linux family::tests::a_threads_end_is_short" says "steps in one hold"];
     /// A thread with very many children goes, and nobody else gets its CPU before all of them have.

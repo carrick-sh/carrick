@@ -2776,6 +2776,8 @@ struct OneOfAThread {
     group: Group,
     over: bool,
     ordinary: bool,
+    /// Its parent has become another program since.
+    is_older: bool,
 }
 impl PlainThreads {
     fn waits(&self, by: Nth, Wants { whom, how, .. }: &Wants<Means>) -> Option<Got> {
@@ -2801,7 +2803,8 @@ impl PlainThreads {
         }
     }
 }
-/// Whose child one is, and in which order a wait finds the children of several threads. The first thread goes too, once.
+/// Whose child one is, in which order a wait finds the children of several threads, and what each of them sends when it ends. Any thread goes,
+/// and so does whichever is the oldest then. Now and then the process becomes another program.
 #[test]
 fn each_thread_has_its_own_children() {
     const ROUNDS: usize = if cfg!(miri) { 3 } else { 400 };
@@ -2817,14 +2820,12 @@ fn each_thread_has_its_own_children() {
             };
             let mut plain = PlainThreads((0..3).map(|_| comes()).collect());
             let mut number = 1;
-            let mut first_has_gone = false;
             for _ in 0..40 {
                 let which = mixed.below(plain.0.len() as u32) as usize;
                 let by = plain.0[which].0;
-                match mixed.below(8) {
+                match mixed.below(9) {
                     0 if plain.0.len() < 5 => plain.0.push(comes()),
-                    1 if plain.0.len() > 1 && (which > 0 || !first_has_gone) => {
-                        first_has_gone |= which == 0;
+                    1 if plain.0.len() > 1 => {
                         let (nth, list) = plain.0.remove(which);
                         let (oldest, its) = &mut plain.0[0];
                         its.extend(list);
@@ -2847,7 +2848,14 @@ fn each_thread_has_its_own_children() {
                             group,
                             over: false,
                             ordinary,
+                            is_older: false,
                         })
+                    }
+                    // Other threads may be there. A real execve ends them first, but that's nothing to a child.
+                    8 => {
+                        (first.children).with(at, |all, _| all.their_parent_is_another());
+                        let all = plain.0.iter_mut().flat_map(|(_, list)| list);
+                        all.for_each(|one| one.is_older = true)
                     }
                     5 => {
                         let list = &mut plain.0[which].1;
@@ -2884,6 +2892,12 @@ fn each_thread_has_its_own_children() {
                             })
                         }
                     }
+                }
+                for one in plain.0.iter().flat_map(|(_, list)| list) {
+                    let sends = CHLD.filter(|_| one.ordinary || one.is_older);
+                    let its = |all: &mut Children<Fake>, _: &mut At<'_, _>| all.at_its_end(one.pid);
+                    let now = first.children.with(at, its);
+                    assert_eq!(now, sends, "what {:?} sends in round {round}", one.pid)
                 }
             }
             // Its family knows nothing of these children, so they go before it looks.
