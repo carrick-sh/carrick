@@ -263,6 +263,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("long_calls"),
     ladder("native"),
     ladder("plant"),
+    ladder("random_calls"),
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),
