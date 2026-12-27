@@ -136,18 +136,17 @@ fn give(to: u64) -> i64 {
 /// themselves. With any other arguments it ends with 2.
 fn rounds(stack: *const u64) -> (i64, i64) {
     // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
-    let count = unsafe { *stack };
-    let number = |nth: usize| {
-        // SAFETY: there are so many, and each is a string.
-        let digits = unsafe { CStr::from_ptr(*stack.add(1 + nth) as *const _) }.to_str();
-        match digits.map(str::parse) {
-            Ok(Ok(number)) => number,
-            _ => exit(2),
-        }
+    let (count, second) = unsafe { (*stack, *stack.add(2)) };
+    if count != 2 {
+        exit(2)
+    }
+    // SAFETY: there are two, and each is a string.
+    let Ok(words) = unsafe { CStr::from_ptr(second as *const _) }.to_str() else {
+        exit(2)
     };
-    match count {
-        2 => (number(1), 1),
-        3 => (number(1), number(2)),
+    let (rounds, many) = words.split_once(' ').unwrap_or((words, "1"));
+    match (rounds.parse(), many.parse()) {
+        (Ok(rounds), Ok(many)) => (rounds, many),
         _ => exit(2),
     }
 }
