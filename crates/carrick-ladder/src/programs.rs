@@ -565,6 +565,9 @@ impl InTheWay {
                     UnderTheLock::Short => "short",
                     UnderTheLock::Long => "long",
                 };
+                if wrong!(ThreadsAreTakenForRounds) {
+                    return format!("{count} {rounds} {work}");
+                }
                 format!("{rounds} {count} {work}")
             }
             InTheWay::InTheAllocator { count, levels } => format!("{count} {levels} {rounds}"),

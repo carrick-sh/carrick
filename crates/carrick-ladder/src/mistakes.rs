@@ -497,6 +497,9 @@ carrick_wire::mistakes! {
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
+    /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
+    ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
+        only_on "x86_64";
     /// The tree that each thread keeps is forgotten, so what is right looks wrong.
     TheKeptTreeIsForgotten => ["carrick-ladder trees_writes_what_its_record_says" says "not what trees asks for",
         "carrick-ladder each_timed_program_runs" says "trees"];
