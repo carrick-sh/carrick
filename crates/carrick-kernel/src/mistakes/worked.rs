@@ -16,6 +16,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::worked::a_look_beside_two_that_leave" says "all that both have had"];
     /// The CPU that asks how long a process has worked is a little behind the one that asked last. So the process has worked for less now.
     TheSumGoesBack => ["carrick-kernel worked::tests::a_cpu_whose_clock_is_behind" says "the one that is behind asks after it"];
+    /// Whoever asks what a process has worked looks at each CPU of the machine, and all others wait for the run queue meanwhile.
+    EachCpuIsAsked => ["carrick-kernel worked::tests::whoever_asks_looks_only_where_it_runs" says "looks at the clock"];
     /// Two looks at a process, and the second one says that its program has worked less than the first one did.
     TheProgramsShareGoesBack => ["carrick-kernel worked::tests::neither_half_ever_goes_back" says "the program's half went back"];
 }

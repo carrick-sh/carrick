@@ -424,6 +424,26 @@ mod tests {
         world.has_worked(5000, 4000 + 3000 + 2000 + 1000, "three have gone");
         world.has_worked(5007, 10_007, "one still works");
     }
+    /// Eight CPUs, and three of them run a thread of this process.
+    #[test]
+    fn whoever_asks_looks_only_where_it_runs() {
+        let mut world = World::new(8);
+        for n in 0..8 {
+            world.is_ready(n, 0);
+            world.is_taken(n, 10);
+        }
+        for n in [0, 2, 3, 5, 7] {
+            world.leaves(n, 20)
+        }
+        let looks = Cell::new(0);
+        let clock = || {
+            looks.set(looks.get() + 1);
+            Ticks(30)
+        };
+        let all = world.queue.used(world.account, clock).all();
+        assert_eq!(all, Ticks(5 * 10 + 3 * 20), "all that it has worked");
+        assert_eq!(looks.get(), 3, "looks at the clock");
+    }
     /// One CPU reads that a program runs. Before it looks at the clock, that one is in the kernel, on another CPU. So the program seems to have
     /// had a bit more than it had. Nobody hears less of it later, and the sum of both halves is right all the time.
     #[test]

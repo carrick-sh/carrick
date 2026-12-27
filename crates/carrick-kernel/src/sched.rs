@@ -1161,6 +1161,9 @@ impl RunQueue {
     }
     /// What a process has used until now. It looks only at the CPUs that run a thread of it, so at one for most.
     pub(crate) fn used(&self, account: &Account, clock: impl Fn() -> Ticks) -> Used {
+        if wrong!(EachCpuIsAsked) {
+            self.each.runs.iter().for_each(|_| drop(clock()))
+        }
         let runs = account.on().each().map(|cpu| {
             let seat = self.each.runs.get(cpu.0 as usize).copied().flatten();
             let seat = must(seat, "a CPU runs a thread and doesn't know it");
