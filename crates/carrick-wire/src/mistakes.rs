@@ -31,7 +31,8 @@ crate::mistakes! {
     OnlyLaunchesStumble => [
         "carrick-ladder memory_may_run_out_anywhere" says "again at Clone: it got there, and nothing has happened",
         "carrick-ladder every_wait_may_take_a_while" says "it got there, and nothing has happened",
-        "carrick-ladder each_wait_of_threads_may_take_a_while" says "it got there, and nothing has happened"];
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "it got there, and nothing has happened",
+        "carrick-ladder another_thread_ends_an_exec_at_its_waits" says "it got there, and nothing has happened"];
     /// A thread has another name in each launch. So whoever tries the places of an earlier one never gets there.
     NamesOfTheFirstLaunch => [
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",

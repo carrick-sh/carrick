@@ -1,7 +1,7 @@
 {
   "program": "execve_threads",
   "arch": "x86_64",
-  "program_sha256": "8b3a030c81a842eeede2d76ab0771ec8be320c9c111674f2550d3afa261c047b",
+  "program_sha256": "9203b60d6ea142ccc19b1e7719c7cc2e2bd45a15f1c3d6a30f0778484d260dcb",
   "args": [
     "pair-kills"
   ],
@@ -21,23 +21,25 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9d8775657685d73fc59d65fb8721cd799171a6e8471fd9b6661cd69ed00092e5",
+    "by_sha256": "ea1cedcbedb0a0d75b75abb4f0cfe2c4bbd51362a17ef533460470536c01679c",
     "noticed": [
       1,
       3,
       9,
       24,
-      39,
       56,
       61,
-      62,
       202,
       292,
       293
     ],
     "unnoticed": [
-      0,
-      59
+      0
+    ],
+    "sometimes": [
+      39,
+      59,
+      62
     ]
   }
 }
