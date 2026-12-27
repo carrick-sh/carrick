@@ -59,6 +59,8 @@ struct Now {
 
     /// Nobody starts a program any more.
     stopping: bool,
+    /// The host has moved the wall clock ahead while another command was in flight.
+    wall_changed: bool,
     /// Every CPU is to leave, and nobody has asked the kernel.
     leaving: bool,
     /// What went wrong first.
@@ -358,6 +360,7 @@ impl Board {
                 reactor: None,
                 lenders: Lenders::default(),
                 stopping: false,
+                wall_changed: false,
                 leaving: false,
                 fault: None,
                 late: None,
@@ -798,9 +801,28 @@ impl Board {
             why: "asks for a command, and has no room for one".into(),
             reply: Some(reply),
         })?;
+        if now.wall_changed && !now.stopping && now.over.is_none() {
+            now.wall_changed = false;
+            drop(now);
+            question.wall_clock();
+            return Ok(());
+        }
         now.asking = Some(question);
         self.changed.notify_all();
         Ok(())
+    }
+    /// Tells the kernel that the host has moved the wall clock ahead. Never blocks shutdown.
+    pub fn wall_clock_changed(&self) {
+        let mut now = self.now();
+        if now.stopping || now.over.is_some() {
+            return;
+        }
+        if let Some(question) = now.asking.take() {
+            drop(now);
+            question.wall_clock();
+        } else if !wrong!(BoardForgetsWallJump) {
+            now.wall_changed = true;
+        }
     }
     pub fn open(&self, stream: StreamId, offer: Offer) -> Result<Reply, String> {
         let mut now = self.now();
@@ -1944,5 +1966,22 @@ mod tests {
             panic!("it broke")
         };
         assert_eq!(wreck.why, "the first");
+    }
+
+    /// If the host moves the wall clock while another command is in flight (nobody is asking for a command yet),
+    /// the board remembers it and replies with `Verb::WallClock` as soon as the kernel asks again.
+    #[test]
+    fn wall_clock_change_waits_for_next_command() {
+        let (board, kernel) = (board(), Kernel::new());
+        board.wall_clock_changed();
+        let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+        assert!(board.wants_command(into, reply).is_ok());
+        let got = kernel.hears_within(Duration::from_millis(200));
+        assert!(got.is_some(), "board forgot a pending wall-clock change");
+        assert_eq!(
+            kernel.command().verb,
+            Verb::WallClock as u32,
+            "board forgot a pending wall-clock change"
+        );
     }
 }

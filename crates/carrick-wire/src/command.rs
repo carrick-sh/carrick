@@ -35,6 +35,8 @@ numbered! {
         /// End every program. When all have been reported, halt with
         /// [`HaltCode::DONE`](crate::HaltCode::DONE).
         Stop = 3,
+        /// The host has moved the wall clock ahead; wake sleepers waiting on a wall-clock time.
+        WallClock = 4,
     }
 }
 

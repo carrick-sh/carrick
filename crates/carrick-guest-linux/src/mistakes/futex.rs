@@ -72,4 +72,10 @@ carrick_wire::mistakes! {
     AFileKeyHasNoContainer => [
         "carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1",
         "carrick-guest-linux futex::tests::a_kernel_page_key_has_its_container" says "a key of the kernel's page also has its container"];
+    /// A wall-clock alert that arrives before a futex sleeper enters its queue is treated as a post-queue signal, skipping the number check on retry.
+    WallAlertBeforeQueueSkipsLook => [
+        "carrick-kernel model::futexes::many::a_wall_alert_before_queue_reads_the_number_again"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::futexes::one::a_wall_alert_before_queue_reads_the_number_again"
+            says "a thread sleeps for ever"];
 }
