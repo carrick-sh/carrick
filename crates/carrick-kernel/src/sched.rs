@@ -2585,6 +2585,7 @@ mod tests {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
         seat.has_run.set(true);
+        seat.shown.set(Shown::Twice);
         seat.cpu.moved_to(cpu);
         seat
     }
