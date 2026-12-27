@@ -275,28 +275,39 @@ fn a_clock_that_stops_never_goes_back() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static STANDS: AtomicU64 = AtomicU64::new(0);
     static SEEN: AtomicBool = AtomicBool::new(false);
+    fn in_time(what: &str, is_so: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !is_so() {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "after 60 s {what}"
+            );
+            thread::yield_now()
+        }
+    }
     fn looks(_: &'static BootRecord, _: CpuId) -> ! {
-        loop {
+        while !SEEN.load(Relaxed) {
             let stands = STANDS.load(Relaxed);
             let Ticks(now) = FakeCpu::now();
             let before = LAST.swap(now, Relaxed);
             assert!(before <= now, "time went back from {before} to {now}");
             if stands != 0 {
                 assert_eq!(now, stands, "the clock runs on");
-                SEEN.store(true, Release)
+                SEEN.store(true, Relaxed)
             }
             thread::yield_now()
+        }
+        loop {
+            thread::park()
         }
     }
     alone("a_clock_that_stops_never_goes_back", || {
         let ram = 16 << 20;
         let mut host = Host::boot(Setup { ram, ..setup(1) }, looks);
-        while LAST.load(Relaxed) == 0 {
-            thread::yield_now()
-        }
+        in_time("no CPU has looked at the clock", || LAST.load(Relaxed) != 0);
         let Ticks(stands) = host.stop_the_clock();
         STANDS.store(stands, Relaxed);
-        wait_for(&SEEN)
+        in_time("no CPU has seen where it stands", || SEEN.load(Relaxed))
     })
 }
 /// Also under Miri, which can't run a test that stops.

@@ -7,7 +7,7 @@
 //! It remembers what the kernel has asked for, and a request that breaks a rule of the protocol ends the test.
 use super::{Machine, Power, Setup, book::Book, here, machine, place, threads};
 use carrick_arch::*;
-use carrick_machine::{counts, crashes};
+use carrick_machine::{Noted, counts, crashes, trace};
 use carrick_wire::{
     BootRecord, Command, Count, CpuRings, HostError, MAX_CPUS, Out, Reply, Request, Slot, SlotId,
     SlotTable, Span, StreamId, bytes_of,
@@ -200,6 +200,10 @@ impl Host {
         let first = first(&power)?;
         Some((power, first))
     }
+    /// The latest trace notes of each CPU, oldest first.
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        trace(&self.machine.ram, self.machine.record())
+    }
     /// If the idle check finds something, the kernel says so in its crash record, and sends nothing more.
     fn has_not_given_up(&self, power: &Power) {
         if power.has_failed() {
@@ -272,9 +276,11 @@ impl Host {
         let now = stands.unwrap_or_else(|| self.machine.runs());
         #[cfg(carrick_planted)]
         if carrick_wire::wrong!(TheClockGoesBack) {
-            // Somebody looks at it after this one, and before it stands.
+            // A CPU looks at it after this one, and before it stands.
             drop(stands);
+            let began = std::time::Instant::now();
             while self.machine.seen.load(std::sync::atomic::Ordering::Relaxed) <= now.0 {
+                assert!(began.elapsed().as_secs() < 60, "no CPU looks at the clock");
                 std::thread::yield_now()
             }
             stands = self.machine.stands.write().expect("nobody panics here");

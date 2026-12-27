@@ -17,8 +17,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
-    wrong,
+    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
+    stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -79,7 +79,8 @@ pub struct ThisCpu<S: Sys> {
     /// it has now stays in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
 }
-/// What a CPU has seen at its last look at the clock.
+/// What a CPU has seen at its last look at the clock. It may have waited for a lock since then. So the note of a switch, which has this time,
+/// can say a little less than the note before it, and the numbers of the notes give the order.
 pub(crate) struct Looked {
     pub(crate) now: Ticks,
     /// The next time that somebody here waits for.
@@ -403,8 +404,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
-            // `b = 1` marks a nudge IPI (distinct from `do_put_action`'s `Event::Wake` with `b = 0`).
-            trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), 1);
+            trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), WakeKind::Nudge as u64);
             A::wake(cpu)
         }
     }
@@ -1648,6 +1648,9 @@ unsafe fn leave_a_program<A: Arch>(seat: *const Seat, left: Left) {
     A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
+    // SAFETY: the caller's, and the thread is back.
+    let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    thread.got_a_cpu.store(1, Relaxed);
     if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
@@ -1839,7 +1842,7 @@ impl<A: Arch> Desk<A> {
         match action {
             PutAction::Wake(cpu) if !wrong!(QueueDoesntWake) => {
                 count::<Real<A>>(Count::Wake);
-                trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), 0);
+                trace::<Real<A>>(A::now(), Event::Wake, cpu.0.into(), WakeKind::Queued as u64);
                 A::wake(cpu);
                 if wrong!(EachWakeTwice) {
                     count::<Real<A>>(Count::Wake);

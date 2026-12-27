@@ -92,7 +92,7 @@ pub struct Machine {
     /// What time it is, once the [`Host`] has stopped the clock. Whoever looks at the clock has this lock from the first step to the last,
     /// and so has the host while it stops it. Without that a CPU could look in between, and time would go back for it.
     stands: RwLock<Option<Ticks>>,
-    /// The latest time that anybody has seen on the running clock.
+    /// The latest time that a CPU has seen. The thread that rings the alarms looks at the clock too, and that doesn't count.
     #[cfg(carrick_planted)]
     seen: AtomicU64,
     cpus: Vec<One>,
@@ -322,10 +322,7 @@ impl Machine {
     fn runs(&self) -> Ticks {
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
-        let now = since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed);
-        #[cfg(carrick_planted)]
-        self.seen.fetch_max(now, Relaxed);
-        Ticks(now)
+        Ticks(since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed))
     }
 
     fn wake(&self, cpu: CpuId) {
@@ -993,7 +990,10 @@ unsafe impl Arch for FakeCpu {
     }
     /// Since the machine was made.
     fn now() -> Ticks {
-        machine().now()
+        let now = machine().now();
+        #[cfg(carrick_planted)]
+        machine().seen.fetch_max(now.0, Relaxed);
+        now
     }
     /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
     /// On arm64 that depends on when the interrupt comes, because it turns the timer off. If the clock stands still, it

@@ -886,6 +886,12 @@ pub struct Sole {
     spent: bool,
 }
 impl Sole {
+    /// Proof that this sole thread may stay in a wait on `Space::change` past a kill while
+    /// replacing its old address space.
+    pub(crate) fn staying(&self) -> carrick_mem::Staying<'_> {
+        // SAFETY: `Sole` proves this thread is alone in its process and leaving its old space.
+        unsafe { carrick_mem::Staying::new() }
+    }
     fn spend(mut self) -> ThreadId {
         self.spent = true;
         self.thread
