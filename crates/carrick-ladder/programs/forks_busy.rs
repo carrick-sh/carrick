@@ -11,6 +11,9 @@
 //!   and again. `writes`: it writes into the same pages again and again, so after each `fork` they have to be copied;
 //! - so many threads. The first one, which makes the children, isn't among them. Each gives way once in each round,
 //!   because it never sleeps: without time slices, or on a single CPU, the others would wait for ever.
+//!
+//! A thread counts as busy once it has finished a round after the first child began. If one hasn't by the last child, more children come
+//! until it has, and nobody counts those. So the answer is never luck, and a thread that does nothing keeps the program from its end.
 
 use core::{
     arch::asm,
@@ -97,6 +100,14 @@ fn writes(at: u64, [old, number]: [u64; 2]) -> i64 {
     };
     (0..PAGES).map(one).sum()
 }
+/// So many rounds has each thread finished.
+static ROUNDS: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
+fn finished(thread: usize) -> u64 {
+    ROUNDS[thread].load(Ordering::Relaxed)
+}
+fn finishes_one(thread: u64) {
+    ROUNDS[thread as usize].fetch_add(1, Ordering::Relaxed);
+}
 /// How many threads are at work, and whether they may stop.
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicU64 = AtomicU64::new(0);
@@ -106,17 +117,18 @@ fn goes_on() -> bool {
     must(call(SCHED_YIELD, []));
     STOP.load(Ordering::Relaxed) == 0
 }
-extern "C" fn maps(_: u64) {
+extern "C" fn maps(thread: u64) {
     let mut wrong = 0;
     BEGUN.fetch_add(1, Ordering::SeqCst);
     while goes_on() {
         let at = new();
         wrong += writes(at, [0, 1]);
         must(call(MUNMAP, [at, (PAGES * PAGE) as u64]));
+        finishes_one(thread);
     }
     WRONG.fetch_add(wrong as u64, Ordering::SeqCst);
 }
-extern "C" fn writes_again(_: u64) {
+extern "C" fn writes_again(thread: u64) {
     let (at, mut wrong) = (new(), 0);
     BEGUN.fetch_add(1, Ordering::SeqCst);
     for round in 0.. {
@@ -124,6 +136,7 @@ extern "C" fn writes_again(_: u64) {
             break;
         }
         wrong += writes(at, [round, round + 1]);
+        finishes_one(thread);
     }
     WRONG.fetch_add(wrong as u64, Ordering::SeqCst);
 }
@@ -150,6 +163,18 @@ fn vfork() -> u64 {
     must(answer)
 }
 
+/// One child comes and goes.
+fn one(child: Child) {
+    let child = match child {
+        Child::Fork => match fork() {
+            0 => exit(0),
+            child => child,
+        },
+        Child::Vfork => vfork(),
+    };
+    ended(child, 0)
+}
+
 fn main(start: Start) {
     let Some(work) = Work::of(start.part) else {
         no_such_part()
@@ -159,31 +184,28 @@ fn main(start: Start) {
         Busy::Writes => writes_again,
     };
     let mut threads = [const { None }; MOST];
-    for thread in &mut threads[..work.threads] {
-        *thread = Some(Thread::new(does, 0))
+    for (number, thread) in threads[..work.threads].iter_mut().enumerate() {
+        *thread = Some(Thread::new(does, number as u64))
     }
     while BEGUN.load(Ordering::SeqCst) < work.threads as u64 {
         must(call(SCHED_YIELD, []));
     }
+    let before: [u64; MOST] = core::array::from_fn(finished);
     for _ in 0..work.children {
-        let child = match work.child {
-            Child::Fork => match fork() {
-                0 => exit(0),
-                child => child,
-            },
-            Child::Vfork => vfork(),
-        };
-        ended(child, 0)
+        one(work.child)
     }
+    let was_busy = |thread: usize| finished(thread) != before[thread];
+    let busy = || (0..work.threads).filter(|&thread| was_busy(thread)).count();
+    while busy() < work.threads {
+        one(work.child)
+    }
+    let busy = busy();
     STOP.store(1, Ordering::SeqCst);
     for thread in threads.into_iter().flatten() {
         thread.join()
     }
     say(b"children that came and went: ", work.children as i64);
-    say(
-        b"threads that were busy meanwhile: ",
-        BEGUN.load(Ordering::SeqCst) as i64,
-    );
+    say(b"threads that were busy meanwhile: ", busy as i64);
     say(
         b"pages that had something else: ",
         WRONG.load(Ordering::SeqCst) as i64,
