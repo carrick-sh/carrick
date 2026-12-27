@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Threads, each on a CPU of its own. Each writes its own word of the page.
-const THREADS: usize = 4;
+const THREADS: usize = 5;
 const SPACES: usize = 3;
 const FRAMES: usize = 5;
 /// What is in a frame that is free.
@@ -51,8 +51,10 @@ enum Mistake {
     GoesStraightOver,
     /// The old page loses this space's count before the flush is over.
     CountGoesBeforeTheFlush,
-    /// The only one that has the page gets its right back, and the CPUs aren't told.
+    /// The only one that has the page gets its right back, and the CPUs aren't told, though they need it.
     RaisedRightDoesntFlush,
+    /// Nobody is told because a CPU looks again after a refusal, and it doesn't.
+    ARefusedCpuKeepsItsEntry,
     /// The lock is only shared meanwhile, so others hear of the new right before the flush is over. Nothing goes
     /// wrong, but they fault in vain.
     RaisesBesideOthers,
@@ -77,12 +79,20 @@ struct Way {
     swaps_at_once: bool,
     /// Whoever only has to fill an empty entry holds the lock shared.
     fills_together: bool,
+    /// Whoever gets its right back tells every CPU, as on arm64: a refusal alone doesn't make one forget its entry there.
+    /// Otherwise nobody is told, as on x86-64, where it does.
+    tells_everybody: bool,
 }
 /// What F2 should build.
 const PLAIN: Way = Way {
     copies_first: true,
     swaps_at_once: true,
     fills_together: false,
+    tells_everybody: false,
+};
+const ON_ARM64: Way = Way {
+    tells_everybody: true,
+    ..PLAIN
 };
 #[derive(Clone, Copy)]
 struct Setup<'a> {
@@ -381,6 +391,9 @@ impl State {
                     Some(()) => s.next_op(t, setup, false),
                     None => {
                         s.cost.faults = (s.cost.faults + 1).min(9);
+                        if !setup.way.tells_everybody && !is(ARefusedCpuKeepsItsEntry) {
+                            s.threads[t].known = None
+                        }
                         let two = setup.way.fills_together
                             || is(BreaksBesideAnother)
                             || is(BreaksBesideAnotherUnchecked)
@@ -443,10 +456,10 @@ impl State {
                     _ if me.shares && setup.way.fills_together => s.open(t).go(t, Step::Alone),
                     Some(_) if !others => {
                         s.space(t).entry = Some(Entry { frame, write: true });
-                        if is(RaisedRightDoesntFlush) {
-                            s.go(t, Step::Open)
-                        } else {
+                        if setup.way.tells_everybody && !is(RaisedRightDoesntFlush) {
                             s.flush(t, Next::Open)
+                        } else {
+                            s.go(t, Step::Open)
                         }
                     }
                     _ if me.shares && (is(TrustsItsFirstLook) || is(RaisesBesideOthers)) => {
@@ -849,6 +862,15 @@ const THREE_THREADS: Threads = &[
     (0, &[Read, Read]),
     (1, &[After(0)]),
 ];
+/// The second thread's CPU may keep an entry from before its page got the right back, through a fork and whatever the
+/// others do meanwhile. Only then it reads and writes.
+const AN_OLD_ENTRY: Threads = &[
+    (0, &[Fork(1), Write, Fork(2)]),
+    (0, &[After(0), Read, Write]),
+    (0, &[Write]),
+    (1, &[Read]),
+    (2, &[Read]),
+];
 const ALL: [(&str, Threads); 10] = [
     ("three threads", THREE_THREADS),
     ("two threads", TWO_THREADS),
@@ -868,11 +890,13 @@ const ALL: [(&str, Threads); 10] = [
 fn nothing_is_lost_in_any_order() {
     let ways = [(true, true), (true, false), (false, false)];
     let ways = ways.into_iter().flat_map(|way| [(way, false), (way, true)]);
-    for ((copies_first, swaps_at_once), fills_together) in ways {
+    let ways = ways.flat_map(|way| [(way, false), (way, true)]);
+    for (((copies_first, swaps_at_once), fills_together), tells_everybody) in ways {
         let way = Way {
             copies_first,
             swaps_at_once,
             fills_together,
+            tells_everybody,
         };
         let mut all = 0;
         for (name, threads) in ALL {
@@ -898,6 +922,22 @@ fn nothing_is_lost_in_any_order() {
     }
 }
 
+/// A CPU that nobody tells of the new right may keep the old entry for as long as it likes. It has a test of its own because it
+/// has by far the most orders, and what a lack of memory does is above.
+#[test]
+fn an_old_entry_does_no_harm() {
+    for way in [PLAIN, ON_ARM64] {
+        let found = explore(&Setup {
+            threads: AN_OLD_ENTRY,
+            way,
+            mistake: None,
+            memory_may_run_out: false,
+        });
+        assert!(found.wrong.is_empty(), "{way:?}: {:#?}", found.wrong);
+        println!("HOLDS {way:?}: {} states", found.states)
+    }
+}
+
 /// What each mistake does, with the shortest way there.
 #[test]
 fn every_mistake_shows() {
@@ -910,6 +950,7 @@ fn every_mistake_shows() {
         (GoesStraightOver, THREE_THREADS, OLD),
         (CountGoesBeforeTheFlush, ALL_THREE, OLD),
         (RaisedRightDoesntFlush, THE_OTHER_ENDS, STUCK),
+        (ARefusedCpuKeepsItsEntry, THE_OTHER_ENDS, STUCK),
         (ProtectOpensSharedPages, BESIDE_RIGHTS, OTHERS),
         (NobodyCounts, PARENT_AND_CHILD, OTHERS),
         (UnmapGivesBackEarly, BESIDE_UNMAP, FREE),
@@ -917,7 +958,11 @@ fn every_mistake_shows() {
     ] {
         let setup = Setup {
             threads,
-            way: PLAIN,
+            way: if mistake == RaisedRightDoesntFlush {
+                ON_ARM64
+            } else {
+                PLAIN
+            },
             mistake: Some(mistake),
             memory_may_run_out: false,
         };
@@ -930,10 +975,10 @@ fn every_mistake_shows() {
     }
 }
 
-fn costs(threads: Threads, mistake: Option<Mistake>) -> BTreeSet<Cost> {
+fn costs(threads: Threads, way: Way, mistake: Option<Mistake>) -> BTreeSet<Cost> {
     let setup = Setup {
         threads,
-        way: PLAIN,
+        way,
         mistake,
         memory_may_run_out: false,
     };
@@ -1002,14 +1047,35 @@ fn what_a_page_costs() {
             flushes,
             copies,
         };
-        assert_eq!(costs(threads, None), BTreeSet::from([want]), "{what}")
+        assert_eq!(
+            costs(threads, ON_ARM64, None),
+            BTreeSet::from([want]),
+            "{what}, on arm64"
+        );
+        // These two get their own page's right back. Then nobody flushes. But a CPU may look ahead between its fault and the new
+        // entry, and find the old one: once more, and never twice.
+        let raises = [
+            "then the parent does too",
+            "the child ends, and the parent writes",
+        ];
+        let want = if raises.contains(&what) {
+            let flushes = flushes - 1;
+            [faults, faults + 1].map(|faults| Cost {
+                faults,
+                flushes,
+                copies,
+            })
+        } else {
+            [want; 2]
+        };
+        assert_eq!(costs(threads, PLAIN, None), BTreeSet::from(want), "{what}")
     }
 }
 /// Parent and child write at once: each may find two that have the page, and then both copy it. So a test must not
 /// count on one copy, unless it keeps the two apart.
 #[test]
 fn two_that_meet_may_both_copy() {
-    let costs = costs(PARENT_AND_CHILD, None);
+    let costs = costs(PARENT_AND_CHILD, PLAIN, None);
     let copies: BTreeSet<u8> = costs.iter().map(|cost| cost.copies).collect();
     assert_eq!(copies, BTreeSet::from([1, 2]))
 }
@@ -1018,7 +1084,7 @@ fn two_that_meet_may_both_copy() {
 #[test]
 fn a_right_raised_beside_others_costs_faults() {
     let most = |mistake| {
-        costs(THE_OTHER_ENDS, mistake)
+        costs(THE_OTHER_ENDS, ON_ARM64, mistake)
             .iter()
             .map(|cost| cost.faults)
             .max()

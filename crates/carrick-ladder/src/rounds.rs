@@ -26,6 +26,31 @@ impl Did {
         }
     }
 }
+/// Whether every CPU flushes here if a page only gets its right to write back, as on arm64: `Arch::may_write_now`. The fake CPU does as
+/// x86-64 does, wherever it runs.
+pub const TELLS_OF_A_RIGHT: bool = cfg!(target_arch = "aarch64");
+/// After a fork both write to their stack, and the parent has an entry for it. If the parent is first, that one goes from every CPU, which is
+/// a flush. If the child is first, it gets the copy, and the parent's right comes back. Where nobody is told of that, it stands for the
+/// flush.
+///
+/// This counts all as if the parent had been first, and says how often it wasn't. `rights_back` of them come back whoever is first, because
+/// the other one has gone. **So a flush is only excused by a right that did come back,** and every rule here is about both together.
+pub fn as_if_the_parent_was_first(
+    counts: &[u64; Count::ALL],
+    rights_back: u64,
+    tells: bool,
+) -> ([u64; Count::ALL], u64) {
+    let mut first = *counts;
+    let mut child = first[Count::RightBack as usize].saturating_sub(rights_back);
+    first[Count::RightBack as usize] -= child;
+    if wrong!(ACutIsARight) {
+        child = first[Count::SliceEnd as usize]
+    }
+    if !tells {
+        first[Count::Flush as usize] += child
+    }
+    (first, child)
+}
 /// So much at most does a single cut change a number.
 ///
 /// Bare: both are counts.
@@ -95,7 +120,8 @@ pub const NOBODY_ELSE: Cuts = &[];
 pub const OF_A_FORK: Cuts = &[switches(2)];
 /// On x86-64 the first thing after `clone` in `first_child` is a `ret`, which only reads the stack. The parent has an entry for that still, and
 /// its child has none. If the parent is cut before it has written there, the child finds a page that both have. It gets an entry to read, and
-/// then the write is a second fault, and that entry has to go. If the parent was first, the page is the child's alone, and one fault is
+/// then the write is a second fault, and that entry has to go. The parent's right comes back beside that, and stands for the flush that it
+/// would have needed: [`as_if_the_parent_was_first`]. If the parent was first, the page is the child's alone, and one fault is
 /// enough. `costs` writes there first, so none of its forks can cost this.
 pub const OF_A_FIRST_CHILD: Cuts = &[switches(1), READS_FIRST[0], READS_FIRST[1]];
 const READS_FIRST: [(Count, Cut); 2] = [
@@ -136,6 +162,16 @@ pub const OF_SLEEPERS: Cuts = &[
     (Count::Call, Cut { less: 0, more: 2 }),
     (Count::GaveWay, Cut { less: 1, more: 1 }),
 ];
+
+/// How many rights come back in such a fork, if `rights_back` do without a cut. Whoever is first at one of the pages may change with it.
+///
+/// Bare: counts of pages.
+pub const fn of_a_shells_rights(copied: i64, rights_back: i64) -> Cut {
+    Cut {
+        less: rights_back,
+        more: copied - rights_back,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -199,5 +235,21 @@ mod tests {
         }
         assert_eq!(Cut::CHANGES_NOTHING.allows(9), 0);
         assert_eq!(CUT.allows(9), 18);
+    }
+    /// One round of a fork, with one cut in it. Either side may be first. But a cut by itself is no reason for a flush less.
+    #[test]
+    fn only_a_right_stands_for_a_flush() {
+        let run = |flushes, rights| {
+            let mut counts = [0; Count::ALL];
+            counts[Count::Flush as usize] = flushes;
+            counts[Count::RightBack as usize] = rights;
+            counts[Count::SliceEnd as usize] = 1;
+            let (counts, child) = as_if_the_parent_was_first(&counts, 0, false);
+            let count = |what: Count| counts[what as usize];
+            (count(Count::Flush), count(Count::RightBack), child)
+        };
+        assert_eq!(run(1, 0), (1, 0, 0), "a flush is lost");
+        assert_eq!(run(2, 0), (2, 0, 0), "the parent was first");
+        assert_eq!(run(1, 1), (2, 0, 1), "the child was first");
     }
 }

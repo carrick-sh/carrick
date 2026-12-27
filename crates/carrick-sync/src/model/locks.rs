@@ -18,6 +18,7 @@ scenarios! {
     mutex_gives_up = mutex_gives_up(), None;
     mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
+    mutex_prompt_stays_through_kill = mutex_prompt_stays_through_kill(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
     // Bounded after RwWord added atomic steps on the fast path; unbounded exceeded 5 minutes.
     readers_share = readers_share(), Some(3);
@@ -509,6 +510,27 @@ fn mutex_kill_meets_handover<const ONE: bool>() {
     let n = m.with(&mut top(), &w.me(2), FOREVER, |n, _| *n).unwrap();
     assert_eq!(n, sum);
     assert!(sum >= 2);
+}
+/// A leaving thread waits on `ChangeL` with `with_prompt` while killed before enrol, during enrol,
+/// or during handover. Neither the turn nor the kill is lost.
+fn mutex_prompt_stays_through_kill<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let m = Arc::new(Mutex::<u32, ChangeL, Loom<ONE>>::new(0));
+    let holder = go!([w, m] {
+        let _ = m.with(&mut top(), &w.me(0), FOREVER, |n, _| *n += 1);
+    });
+    let leaving = go!([w, m] {
+        m.with_prompt(&mut top(), &w.me(1), |n, _| *n += 1);
+    });
+    w.kill(1);
+    join(holder);
+    join(leaving);
+    let n = m.with_prompt(&mut top(), &w.me(2), |n, _| *n);
+    assert_eq!(
+        n, 2,
+        "both holder and killed leaving thread took their turn"
+    );
+    assert!(w.word[1].alive().is_err(), "the kill was not lost");
 }
 fn parked(n: usize) -> bool {
     let me = std::format!("ThreadId({n})");

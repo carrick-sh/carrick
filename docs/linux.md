@@ -210,9 +210,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`futex`:** Sleeps and wakes at a number (`FUTEX_WAIT`, `FUTEX_WAKE` and both with bits), moves sleepers to another one (`FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`), and changes a number on the way (`FUTEX_WAKE_OP`). It works in one process and across shared memory. Two processes that run in one memory (`CLONE_VM`) also meet there with `FUTEX_PRIVATE_FLAG`, though futex(2) says that this flag is for one process *(record: `lent-wakes`)*. Locks that know their owner (`FUTEX_LOCK_PI` and its family) are ENOSYS, and counted as unknown.
 
-- **`set_robust_list`:** It remembers the list, and nobody looks at it yet, also when a thread ends.
+- **`set_robust_list`:** Each thread remembers its own list. When a thread leaves or calls `execve`, the kernel walks it (up to 2,048 entries and `pending`), marks owned locks `FUTEX_OWNER_DIED` while keeping `FUTEX_WAITERS`, wakes one non-private sleeper, marks PI entries without waking, and stops at the first fault without handling `pending`. See "Different on purpose" for what happens if memory runs out.
 
-- **`get_robust_list`:** All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
+- **`get_robust_list`:** All of it, for every thread in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
 
 - **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
 
@@ -648,6 +648,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own.
   *Why:* No program can have a list there.
 
+- **A robust list when memory runs out.**
+  If walking a thread's robust list needs a page and the machine has none, the whole process ends with `SIGKILL` (`OutOfMemory`), including during `execve`. A program that was refused memory reads its list without asking for more, and the walk continues past entries or locks that need memory so locks on already-mapped shared pages are still marked and woken.
+  *Why:* Every waiter in private memory ends with the process, while waiters in other processes share a lock whose page is already mapped because this thread wrote to it to take the lock. Continuing without a separate kernel reserve keeps other processes from hanging.
+
+- **How long a killed thread's end can take beside a `vfork` child.**
+  While a leaving thread (or `execve` with its `Sole`) walks its robust list, each page access that needs a repair waits for any in-progress mapping or `fork` change on that address space without ending on its own kill. Across up to 2,048 entries (about 6,000 accesses), a `vfork` child that keeps starting long mapping changes can delay its killed parent for minutes, though never for ever. Stopping the machine kills the `vfork` child too, so the machine can still be stopped promptly.
+  *Why:* Ending the wait on the leaving thread's own kill would leave shared robust locks unmarked and hang waiters in other processes; taking the change lock once per page avoids holding it across the whole walk.
+
 - **`poll` at the last bytes of an input.**
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
@@ -833,6 +841,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **`rseq`.**
   A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it.
+
+  Linux 6.12 and 7.0 differ here, and carrick will do as 7.0 does, although `uname` says 6.12. 6.12 takes a record longer than 32 bytes at any multiple of 32, and 7.0 only at a multiple of 64. 6.12 ends a program whose sequence has another version than 0, has flags, or goes over the end of the user half. 7.0 looks at none of these. When a signal finds a sequence that can't be left, 6.12 ends the program, and 7.0 runs both handlers and lets it go on. 6.12 ends a sequence whose thread has lost its CPU in a call. 7.0 lets it go on, and only ends one whose thread was in its own code. A page fault counts as its own code, also if the thread sleeps until somebody has fetched the page.
 
 - **How many processes there may be.**
   The machine's memory is a limit. There are also 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. And each process that runs needs a stack in the kernel. There are 32,704 places for those, for all containers of a machine together. Without one `fork` answers ENOMEM. Linux has settings for how many processes there may be, and Docker can set a limit for each container. Here nobody can. So one program that forks without end can use up the memory of the others.
