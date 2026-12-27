@@ -144,6 +144,15 @@ impl Host {
             }
         }
     }
+    /// Lets whoever is held at `at` go on, while keeping `at` held for whoever comes next.
+    pub fn let_one_pass(&mut self, at: u64) {
+        let mut power = self.machine.power();
+        for (one, held) in self.machine.cpus.iter().zip(&mut power.held) {
+            if held.take_if(|held| *held == at).is_some() {
+                one.woken.notify_one()
+            }
+        }
+    }
     /// The next request, but for the one that wants a command. `None` if the kernel sleeps, and will until the
     /// host does something. A CPU that is held counts as one that sleeps. Or the kernel has halted.
     ///

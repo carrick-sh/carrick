@@ -91,6 +91,18 @@ carrick_wire::mistakes! {
     ABusyListMakesAWriter => [
         "carrick-ladder a_busy_list_makes_no_extra_writers"
             says "exclusive holds in fault path"];
+    /// A new code page claimed on the shared path isn't published for instruction fetch before its entry is written.
+    ASharedCodePageRunsOldCode => [
+        "carrick-ladder a_warm_new_page_runs_no_old_code"
+            says "it runs what was in the frame before"];
+    /// `repair_shared` skips `!b.list.is_shared()`, claiming a page into a list shared with another space.
+    ASharedTouchUsesASharedList => [
+        "carrick-ladder a_shared_touch_never_claims_in_a_shared_list"
+            says "shared touch claimed into a shared list"];
+    /// `repair_shared` skips `mapping.is_touched`, leaving a newly touched mapping marked untouched.
+    ASharedTouchSkipsFirstTouch => [
+        "carrick-ladder a_shared_touch_never_skips_first_touch"
+            says "a first touch on a warm block must mark the mapping touched"];
     /// A list goes, and says so only once all its pages have been counted down.
     AListTellsNobody => ["carrick-ladder a_touch_waits_for_a_list_that_goes_at_a_copy"
         says "no memory, and a list was on its way back"];
@@ -799,7 +811,13 @@ carrick_wire::mistakes! {
         says "the parent reads what its child wrote"];
     /// The kernel repairs a page for its own copy, and lets go of the mappings before the bytes are there.
     RepairLetsGoBeforeTheBytes => ["carrick-ladder rows::a_fork_beside_a_copy"
-        says "copies of two pages"];
+        says "copies of two pages",
+        "carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+            says "the bytes don't come with the repair"];
+    /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
+    /// between ended the whole run (#4374).
+    ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
+        says "what a call says beside forks"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";

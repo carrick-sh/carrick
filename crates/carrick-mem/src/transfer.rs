@@ -265,6 +265,8 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             len - unsafe { part(done, len).by_cpu::<S::A>(place(done)) }
         };
         let mut copied = 0;
+        #[cfg(carrick_planted)]
+        let mut was_repaired = false;
         let end = loop {
             if copied == len {
                 break Ok(());
@@ -277,6 +279,17 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             }
             if wrong!(ACopyTriesOnce) {
                 break Err(TouchError::Fault);
+            }
+            #[cfg(carrick_planted)]
+            if wrong!(ASecondRefusalIsAFault) {
+                if was_repaired {
+                    break Err(TouchError::Fault);
+                }
+                was_repaired = true;
+                match self.space.resolve(at, me, place(copied), access) {
+                    Ok(()) => continue,
+                    Err(why) => break Err(why),
+                }
             }
             let first = index(place(copied).get() % PAGE as u64);
             let piece = (PAGE - first).min(len - copied);
