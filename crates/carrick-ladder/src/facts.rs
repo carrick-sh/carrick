@@ -228,6 +228,8 @@ pub enum Stumbles {
     AtNight(&'static str),
     /// As time allows in a pull request. Alone, all of its places take longer than a test may, so the night tries them in parts, on a
     /// machine each: `CARRICK_ALONE=1/4`.
+    ///
+    /// **Whoever changes such a case runs all of its parts by hand once, and puts the output into the pull request.**
     InParts(&'static str),
     Nowhere(&'static str),
 }

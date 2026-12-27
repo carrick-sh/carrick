@@ -26,6 +26,8 @@ pub const CASE: &str = "CARRICK_CASE";
 pub const ALONE: &str = "CARRICK_ALONE";
 /// A line that begins like this says what a run hasn't tried. It goes to whoever asked for the run, also if all is well.
 pub const LEFT_OUT: &str = "left out: ";
+/// What the night alone would notice too late: [`Stumbles::InParts`].
+const BY_HAND: &str = "Whoever changes a case with parts runs all of them by hand once, and puts the output into the pull request";
 /// What stands behind the name of a case that differs.
 const DIFFERS: &str = ": not as on Linux";
 /// A test that tries some places of each case says this of all of them together. No single place shows it.
@@ -186,7 +188,7 @@ pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Cas
         let is_long = long.contains(&case.name) && !wrong!(ALongOneRunsAlone);
         if is_long {
             println!(
-                "{LEFT_OUT}most places of {}, because all of them take longer than a test may. The night tries them in parts",
+                "{LEFT_OUT}most places of {}, because all of them take longer than a test may. The night tries them in parts. {BY_HAND}",
                 case.name
             )
         }
@@ -336,9 +338,9 @@ fn part(alone: Option<&str>, case: Option<&str>) -> Result<Part, String> {
 pub fn only_a_part(part: Part, case: &str) -> Option<String> {
     match part {
         Part::OneOf { this, of } if !wrong!(APartLooksWhole) => Some(format!(
-            "NOT A WHOLE RUN, only the part {this}/{of} of the places of {case}"
+            "NOT A WHOLE RUN, only the part {this}/{of} of the places of {case}. {BY_HAND}"
         )),
-        _ => None,
+        Part::All | Part::OneOf { .. } | Part::Elsewhere => None,
     }
 }
 /// What the runner has put into the environment, or somebody by hand.
@@ -522,7 +524,10 @@ mod tests {
         assert_eq!(only_a_part(Part::All, "forks"), None);
         assert_eq!(
             only_a_part(first, "forks").as_deref(),
-            Some("NOT A WHOLE RUN, only the part 1/4 of the places of forks"),
+            Some(
+                "NOT A WHOLE RUN, only the part 1/4 of the places of forks. Whoever changes a case with parts runs all of them by hand \
+                 once, and puts the output into the pull request"
+            ),
             "it looks like a whole run"
         )
     }

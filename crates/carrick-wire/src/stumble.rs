@@ -435,19 +435,20 @@ struct Row {
     first: AtomicU64,
     any: AtomicU64,
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 9);
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 10);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 128 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 9,
+    size_of::<Stumbling>() == 128 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 10,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
 
 /// For the test.
 impl Stumbling {
-    /// How many places there are with their names, in the order in which they came.
+    /// How many places there are with their names, in the order in which they came. More than any case has that the night tries in
+    /// parts: `descriptors_beside` had 9,459 once.
     ///
     /// Bare: a count of places.
-    pub const LIST: usize = 4096;
+    pub const LIST: usize = 1 << 14;
     /// From now on this is about `what`, all counts begin at 0, and it happens there, if a program gets there. Nothing may
     /// run meanwhile.
     pub fn begin(&self, what: Stumble, place: Spots) {

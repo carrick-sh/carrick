@@ -259,6 +259,10 @@ struct Stumbles {
     is_wrong: Arc<AtomicBool>,
     /// What the thread was about that has stumbled first in the last [`run`](Stumbles::run). `None` if none has.
     about: Option<Doing>,
+    /// Whoever has more places than this gets no list of them.
+    ///
+    /// Bare: a count of places.
+    most: u64,
 }
 /// One run of a program, and what the kernel says about it.
 struct Ran {
@@ -277,6 +281,10 @@ struct Ran {
     unused: u64,
 }
 impl Stumbles {
+    /// So many places have a list if a run takes all of them. With more, only the budget says how many it tries.
+    ///
+    /// Bare: a count of places.
+    const SOME: u64 = 4_096;
     fn new(cpus: u32) -> Stumbles {
         let mut new = Stumbles {
             machine: machine(cpus),
@@ -285,6 +293,7 @@ impl Stumbles {
             hello: Program::new(&Case::plain("hello")),
             is_wrong: Arc::default(),
             about: None,
+            most: Self::SOME,
         };
         new.greets(Stumble::NoMemory)
             .expect("the first program runs");
@@ -478,9 +487,10 @@ impl Stumbles {
         let test = self.test();
         let mut kinds: Vec<_> = test.kinds().expect("the list has room for all").collect();
         kinds.sort_unstable_by_key(|turns| turns.first);
+        let has_few = test.places() <= self.most;
         Ok(Places {
             all: test.places(),
-            list: test.list().map(Iterator::collect),
+            list: (test.list()).filter(|_| has_few).map(Iterator::collect),
             kinds,
             work: self.work() - before,
         })
@@ -932,6 +942,10 @@ impl Together {
         if !wrong!(ItKeepsItToItself) {
             new.is_wrong = Arc::clone(&self.is_wrong)
         }
+        if self.part != Part::All {
+            // Its places have to be in a part, however many they are.
+            new.most = u64::MAX
+        }
         new
     }
     fn went(&self, deepest: u64, who: impl FnOnce() -> String) {
@@ -1043,6 +1057,14 @@ impl<'a> Trial<'a> {
             Stumble::WaitOnce => &[Spots::At],
         };
         let has_all = its.list.is_some();
+        if self.together.part != Part::All && !has_all && !wrong!(APartNeedsNoList) {
+            let why = format!(
+                "it has {} places, and that is more than the kernel can list, so no part knows its own",
+                its.all
+            );
+            self.goes_wrong(&self.who(), &why);
+            return ControlFlow::Break(());
+        }
         let alone = has_time_for_all(self.together.only.as_deref());
         let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
         let mut done = BTreeSet::new();
@@ -1655,6 +1677,42 @@ fn the_parts_of_a_case_are_all_its_places() {
         }
         assert!(left.is_empty(), "nobody has tried these: {left:?}");
         assert_eq!(Some(often_in_parts), often, "runs that stumble often")
+    })
+}
+/// The parts promise every place. If the kernel has no list of them, chance would find a few, and each part would pass.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_part_without_a_list_is_wrong() {
+    carrick_bare::alone(LIMIT, || {
+        let hello = Program::new(&Case::plain("hello"));
+        let together = Together {
+            only: Some("hello".to_owned()),
+            part: Part::OneOf { this: 1, of: 4 },
+            ..Together::default()
+        };
+        let mut trial = Trial::new(
+            &hello,
+            Stumble::NoMemory,
+            1,
+            Budget(0),
+            Chance(0),
+            &together,
+        );
+        let ControlFlow::Continue(its) = trial.looks() else {
+            panic!("nothing happens to it: {:?}", trial.wrong)
+        };
+        let without = Places { list: None, ..its };
+        let its_end = trial.goes_through(&without);
+        assert!(its_end.is_break(), "a part passes without its places");
+        assert!(
+            trial
+                .wrong
+                .concat()
+                .contains("more than the kernel can list")
+        )
     })
 }
 /// Where a program misses its place depends on which of its threads was faster. That may say something about the names of all programs, and
