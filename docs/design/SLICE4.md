@@ -26,6 +26,7 @@ That means: programs with threads run, whether they use glibc or musl. Threads w
 
 - Go programs. Their runtime ends itself if it can't have `epoll` *(asked)*, and that is slice 5's. So is `pthread_cancel`, which needs a signal's handler.
 - Mutexes that lend their owner a priority (`PTHREAD_PRIO_INHERIT`). glibc's `pthread_mutex_init` says "not supported" then, and goes on *(asked)*.
+- Choosing the CPUs of another thread or process, and how long ended children have worked. Both are slice 5's (owner, 2026-12-27).
 - `sort` with too small a buffer for its input. It writes temporary files, and nothing can be written before slice 6 (1.1, item 7).
 
 ### 1.1 What I found, and what it changes
@@ -227,7 +228,7 @@ Everything missing from the original table, mostly added by step 3. The worst ca
 | **N17** | `carrick-guest-linux/src/clock.rs`: `clock_gettime`, `clock_getres`; `carrick-guest-linux/src/about.rs`: `NEVER_USED`, `nobody_holds_it` | a wrong answer | `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`, and `ClockId::CpuTimeOfOne` return `ENOSYS` (`Early::Unwritten`), and `RLIMIT_CPU` below `NEVER_USED` (`2^32` s, assuming one thread cannot reach it) returns `ENOSYS` | 4.12 |
 | **N18** | `carrick-guest-linux/src/regs.rs`: `LinuxRegs::thread_pointer`; `carrick-guest-linux/src/process.rs`: `new_thread` | right as it is | `thread_pointer` sets it in the new thread's own state, on both CPUs. Planted: `ASiblingHasItsMakersThreadPointer` | 4.4 (done) |
 | **N19** | `carrick-guest-linux/src/machine.rs`: `sysinfo`; `carrick-kernel/src/boot.rs`: `Kernel::processes_now` | a wrong answer | `sysinfo.procs` returns `self.processes.live()` (processes only), whereas real Linux counts threads (asking Linux with 20 extra threads raised `sysinfo.procs` by 20) | 4.8 |
-| **N20** | `carrick-guest-linux/src/machine.rs`: `sched_getaffinity` | a wrong answer | Always returns every CPU of the machine (`cx.kernel().cpus`), ignoring per-thread affinity (and looks up `who` via `about` → `process_of`, L14) | 4.7 |
+| **N20** | `carrick-guest-linux/src/turns.rs`: `sched_getaffinity`, `sched_setaffinity` | right as it is | `sched_getaffinity` says the set of the thread that is asked about. `threads::a_siblings_affinity_is_read_by_the_first_thread`; planted: `GetAffinityIgnoresTarget`. A thread can choose its own CPUs. **To choose another thread's or process's moves to slice 5** (owner, 2026-12-27), and is ENOSYS until then | 4.7 (done), slice 5 |
 | **N21** | `carrick-kernel/src/sched.rs`: `SLICE`, `give_way`; `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` | right as it is | An end pauses after each stretch, and gives way if its slice is over. `threads::an_ending_process_gives_way_to_a_waiter` | 4.7 (done) |
 
 #### Five worst missing places, and proofs
@@ -831,14 +832,14 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | Call | What we say |
 |---|---|
 | `sched_yield` | `give_way`: behind everybody who is ready (sched_yield(2)) |
-| `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be |
+| `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be. Only for the caller itself: another thread or process is slice 5's (owner, 2026-12-27) |
 | `sched_getaffinity` | the thread's own set, in place of slice 3's "all". A new thread and a child get their maker's |
 | `getcpu` | the CPU, and node 0. Either place may be null |
-| `getrusage` | for the process, the thread, and the children that somebody has waited for: both times. A thread that has gone still counts for its process *(asked)*. The other fields are 0 where we don't count, which getrusage(2) knows of real Linux too |
-| the times in `wait4` and `waitid` | the same |
+| `getrusage` | for the process and the thread: both times. The children that somebody has waited for are slice 5's (owner, 2026-12-27). A thread that has gone still counts for its process *(asked)*. The other fields are 0 where we don't count, which getrusage(2) knows of real Linux too |
+| the times in `wait4` and `waitid` | slice 5, with the children's (owner, 2026-12-27) |
 | `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `schedaffinitysibling`, `schedaffinitythreads`; `waitidcputime`. On the fake CPU: `nobody_waits_longer_than_everybody_before_it`, `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`, `moved_while_it_waits`, `moved_while_it_runs`. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`. `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` are slice 5's now (owner, 2026-12-27). On the fake CPU: `nobody_waits_longer_than_everybody_before_it`, `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`, `moved_while_it_waits`; `moved_while_it_runs` comes with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 
@@ -1281,7 +1282,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 | **17** | A futex in shared memory, whose last mapping goes in one process while another waits there | The one who waits keeps the object, by its own mapping. A new object never has its number | Fake |
 | **18** | An owner dies beside a thread that is about to wait for its mutex | It sees the mark, or it sleeps and is woken | **Model:** `two_at_a_word_that_dies`. Real: `robust` |
 | **19** | A thread is queued beside a CPU that falls asleep and may not run it | Another CPU is woken, or the one that may. Nobody waits beside a sleeping CPU that could take him | **Model:** the run queue's own, new: `put`, `take` and `sleep` with two CPUs and one restricted thread |
-| **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look | Fake: `moved_while_it_runs` |
+| **20** | `sched_setaffinity` beside the switch of the thread that it means | It runs on a CPU of the old set only until its next look | **Slice 5** for another thread or process (owner, 2026-12-27). Fake: `moved_while_it_runs` |
 | **21** | A slice ends beside a wake of the thread that was waiting | Each thread is in the queue once | Fake. The queue checks it by itself (`sched.rs:433`) |
 | **22** | A time is set for a CPU that sleeps with a later alarm | The CPU whose list it is sets it itself, so there is no other | `carrick-sync`'s: `thread_timer_moves_cpu`, which is there |
 | **23** | Two threads touch one new page; a touch beside a fork, an `munmap`, an `mprotect` | As in slice 2, now from Linux programs | Fake, Real: 4.11 |
@@ -1342,7 +1343,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 It closes when
 
 - the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs, and takes at most twice Docker's time,
-- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Three of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads` and `waitidcputime` (owner, 2026-12-27),
 - the exact counts of 4.16 hold, and `contended` and `trees` take at most twice Docker's time,
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
@@ -1352,7 +1353,7 @@ It closes when
 
 **Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.
 
-**What it leaves for the next ones.** Slice 5 gets `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
+**What it leaves for the next ones.** Slice 5 gets `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, `sched_setaffinity` for another thread or process and the processor time of ended children (both: owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
 
 ## Handed over from slice 3
 
