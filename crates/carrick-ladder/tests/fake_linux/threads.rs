@@ -375,6 +375,35 @@ fn only_a_shared_memory_hears_a_farewell() {
         stop(one.host)
     })
 }
+/// A thread says that its number is in shared memory, and one sleeps there. Then nobody may write there any more, and the thread leaves. Its
+/// number stays, and the sleeper goes on *(record: `set_tid_address-unwritable`)*.
+#[test]
+fn a_farewell_wakes_where_nobody_may_write() {
+    const SHARED_PAGE: u32 = 0x3000_0000;
+    let place = u64::from(SHARED_PAGE);
+    let mut all = Family::new();
+    let second = all.here();
+    all.0.push(Step::Call([SET_TID_ADDRESS, place, 0]));
+    all.back(WRONG, 2);
+    all.comes_to(FIRST);
+    all.does([MPROTECT, with_a_third(SHARED_PAGE, 1), PAGE as u64]);
+    all.leaves();
+    let begins = all.here();
+    let there = UserVa::new(place).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(SHARED_PAGE, 3), len], there.into());
+    all.0.push(Step::Store(place, 5));
+    all.adds(second, 2, NUMBER);
+    all.does(futex(SHARED_PAGE, WAIT, 5));
+    all.finds_at(place, 5);
+    all.ends();
+    alone("threads::a_farewell_wakes_where_nobody_may_write", || {
+        let mut one = OneByOne::new();
+        let (end, _) = one.goes_through(&all, begins, &[FIRST]);
+        assert_eq!(end, EXITED, "a sleeper where nobody may write");
+        stop(one.host)
+    })
+}
 /// A thread leaves, and there is no memory for the page where it says so. Its sibling would sleep for ever, so the process is killed, as if
 /// a program had written there.
 #[test]

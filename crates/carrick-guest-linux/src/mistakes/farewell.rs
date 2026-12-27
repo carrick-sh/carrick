@@ -17,6 +17,10 @@ carrick_wire::mistakes! {
     /// The word where a thread's number was is at a place where nothing is, and that ends the process.
     ABadPlaceEndsTheProcess => ["carrick-ladder execs::an_exec_with_a_bad_place_for_its_farewell"
         says "nothing is there, by TheFirst"];
+    /// A thread's number is in shared memory that has become read-only. It stays there, and whoever sleeps there sleeps for ever.
+    WhereNobodyWritesNobodyWakes => [
+        "carrick-ladder threads::a_farewell_wakes_where_nobody_may_write" says "a sleeper where nobody may write",
+        "carrick-ladder cases_that_run_already" says "set_tid_address-unwritable: not as on Linux"];
     /// A thread becomes another program, and whoever still has its old memory hears nothing of that.
     AnExecSaysNoFarewell => ["carrick-ladder execs::an_exec_says_farewell_to_whoever_has_the_memory"
         says "whose word it clears, by TheFirst"];

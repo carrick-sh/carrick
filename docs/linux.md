@@ -286,7 +286,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sched_yield`:** All of it: the thread goes behind everybody who is ready.
 
-- **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory. The same happens if a thread becomes another program and another process still has the old memory.
+- **`set_tid_address`:** All of it. As a thread ends, a 0 goes there and one who waits there goes on, if anybody else has its memory. The same happens if a thread becomes another program and another process still has the old memory. Where one may only read, the number stays, and only in shared memory does the sleeper go on *(record: `set_tid_address-unwritable`)*.
 
 - **`exit`:** All of it. Only the caller ends, and the process with its last thread.
 
