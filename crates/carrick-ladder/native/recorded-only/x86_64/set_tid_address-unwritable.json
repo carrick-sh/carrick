@@ -1,0 +1,38 @@
+{
+  "program": "set_tid_address",
+  "arch": "x86_64",
+  "program_sha256": "58ff8df351d074380d128998e21d3ef2eebc582e2689990ec61de2df7ded5963",
+  "args": [
+    "unwritable"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 411,
+  "stdout_sha256": "40714a733aced7386e919e94f2ab3ca37a87f5787ff7a375356ad503545aaa56",
+  "stdout": "two sleep in a shared page, and a thread ends when one may only read there\n  so many are woken 1\n  what is there 7\n  all are back 2\nthe same in private memory\n  so many are woken 0\n  what is there 7\n  all are back 2\nin a shared page, and nobody may use it\n  so many are woken 0\n  what is there 7\n  all are back 2\nin private memory, and nobody may use it\n  so many are woken 0\n  what is there 7\n  all are back 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8c0d9b9ac92e5d5d4e6a5a8039cb1035a19b900ad9be839891d3204badfbfb06",
+    "noticed": [
+      1,
+      9,
+      10,
+      24,
+      39,
+      56,
+      202,
+      218,
+      234
+    ],
+    "unnoticed": []
+  }
+}
