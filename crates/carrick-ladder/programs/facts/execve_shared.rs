@@ -15,13 +15,10 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("execve_shared")
             })
         },
-        Facts {
-            due: Due::With(Slice(4)),
-            ..Facts::of(Case {
-                name: "execve_shared-parents",
-                args: &["parents"],
-                ..Case::plain("execve_shared")
-            })
-        },
+        Facts::of(Case {
+            name: "execve_shared-parents",
+            args: &["parents"],
+            ..Case::plain("execve_shared")
+        }),
     ],
 );

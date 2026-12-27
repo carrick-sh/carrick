@@ -6,11 +6,11 @@ use crate::{Answer, Dumpable, FromAnyArg, FromArg, Signal, call::only_here::Only
 use carrick_wire::{record, wrong};
 use core::fmt;
 
-/// All that a thread has said. Before slice 4 a process has one thread, so nobody has to know yet what is the whole process's.
+/// The per-thread `prctl(2)` settings stored on [`Thread`](crate::ThreadName)'s owner (`about::OfThread`).
+/// `Orphans` (`PR_SET_CHILD_SUBREAPER`) is process-wide on `About`, and `AtItsParentsEnd`
+/// (`PR_SET_PDEATHSIG`) is per-thread on the family table (`Known`) because exiting threads read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Itself {
-    pub at_its_parents_end: AtItsParentsEnd,
-    pub orphans: Orphans,
     pub keeps_rights: KeepsRights,
     late: TimerSlack,
     /// What the thread began with. An `execve` doesn't change it.
@@ -20,31 +20,25 @@ pub struct Itself {
 impl Itself {
     /// For the first process of a container.
     pub const FIRST: Itself = Itself {
-        at_its_parents_end: AtItsParentsEnd(None),
-        orphans: Orphans::GoOn,
         keeps_rights: KeepsRights::No,
         late: TimerSlack::FIRST,
         late_at_first: TimerSlack::FIRST,
         broken_memory: BrokenMemory::AsTheMachine,
     };
-    /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first.
+    /// For a child process: keeps all fields, and its default timer slack becomes the caller's current value.
     pub fn for_a_child(self) -> Itself {
         let mut child = Itself {
-            at_its_parents_end: AtItsParentsEnd(None),
-            orphans: Orphans::GoOn,
             late_at_first: self.late,
             ..self
         };
-        if wrong!(AChildGetsItsParentsSignal) {
-            child.at_its_parents_end = self.at_its_parents_end
-        }
-        if wrong!(AChildGetsOrphansToo) {
-            child.orphans = self.orphans
-        }
         if wrong!(AChildsTimersBeginAnew) {
             (child.late, child.late_at_first) = (TimerSlack::FIRST, TimerSlack::FIRST)
         }
         child
+    }
+    /// For a new thread (`CLONE_THREAD`): inherits `keeps_rights`, `broken_memory`, and current timer slack as both current and default.
+    pub fn for_a_thread(self) -> Itself {
+        self.for_a_child()
     }
     /// After an `execve` a thread has said nothing about its rights. All else stays.
     pub fn for_another_program(self) -> Itself {

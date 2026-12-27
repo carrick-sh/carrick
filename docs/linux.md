@@ -240,7 +240,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getcpu`:** Returns the current CPU and node 0. Either pointer may be null.
 
-- **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
+- **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many threads there are. The rest is 0: see "Different for now".
 
 - **`clock_gettime`:** Every clock but those that say how long a process or a thread has worked: ENOSYS. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
@@ -306,14 +306,14 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 |---|---|
 | `PR_SET_NAME` `PR_GET_NAME` | What the thread is called, at most 15 bytes. A new program has the last part of the path that somebody has run, and a script has its own, not its interpreter's. A child has its parent's |
 | `PR_SET_DUMPABLE` `PR_GET_DUMPABLE` | Whether the process may leave a core file. After `execve` it may. A process that has ended keeps what it was at its end, whatever others in the same memory say after that (Linux 6.12: `vforks` with `others`). Nobody writes one yet |
-| `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the process more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
+| `PR_SET_NO_NEW_PRIVS` `PR_GET_NO_NEW_PRIVS` | No program gives the thread more rights, and there is no way back. It changes nothing yet, because no program gets rights from its file here |
 | `PR_SET_CHILD_SUBREAPER` `PR_GET_CHILD_SUBREAPER` | Orphans from below come to this process, and not to process 1. A child doesn't have it, and the next program does |
-| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when its parent ends (on Linux: when the thread ends that made it). A child doesn't have it, and the next program does |
-| `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the process keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
+| `PR_SET_PDEATHSIG` `PR_GET_PDEATHSIG` | The signal that the process gets when the thread ends that made it (also if a sibling's `execve` ends that thread). A child doesn't have it, and the next program does |
+| `PR_SET_KEEPCAPS` `PR_GET_KEEPCAPS` | Whether the thread keeps its capabilities as another user. It's forgotten after `execve`. Nothing goes by it, because nobody can become another user yet |
 | `PR_GET_SECUREBITS` | The same as a bit. No other bit can be set |
 | `PR_CAPBSET_READ` | Which capabilities a program may ever have: the 14 that Docker gives a container. Every program is root, and has all of them |
 | `PR_CAP_AMBIENT` | The set is empty, and stays so. To raise one is EPERM, because no process can pass one on yet |
-| `PR_SET_TIMERSLACK` `PR_GET_TIMERSLACK` | It remembers how late timers may come. They are always as exact as they can be |
+| `PR_SET_TIMERSLACK` `PR_GET_TIMERSLACK` | It remembers how late timers may come for this thread. They are always as exact as they can be |
 | `PR_SET_TIMING` `PR_GET_TIMING` | Only 0, as on Linux |
 | `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
 | `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
@@ -601,8 +601,6 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
-  And it comes when the parent *process* ends. On Linux it comes when the *thread* ends that made the child, though its process goes on, also if a sibling's `execve` ends that thread (Linux 7.0 and 6.12: `execve_shared parents`). prctl(2) warns of that. So here a child of a program with several threads may get it later, or not before the last of them has gone.
-  *Why:* The family keeps who made a child by the process, and not by the thread. #5225 has it.
 
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.

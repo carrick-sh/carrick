@@ -190,19 +190,34 @@ fn has_a_child_that_sends(
     parent: &Member<Fake>,
     at_its_end: Option<Signal>,
 ) -> Ref<Member<Fake>> {
+    has_a_child_by(at, parent, Nth::FIRST, parent.pid, at_its_end)
+}
+/// As after a `clone` made by thread `(creator, creator_tid)` that asks for this signal when the child ends.
+fn has_a_child_by(
+    at: &mut At<'_, Top>,
+    parent: &Member<Fake>,
+    creator: Nth,
+    creator_tid: Pid,
+    at_its_end: Option<Signal>,
+) -> Ref<Member<Fake>> {
     let child = parent
-        .expects(at, Nth::FIRST, at_its_end, Memory::Copied)
+        .expects(at, creator, creator_tid, at_its_end, Memory::Copied)
         .ok()
         .expect("memory");
     let Unborn {
         member,
         place,
         at_its_end,
+        creator,
+        creator_tid,
         ..
     } = child;
     parent.family.known.with(at, |known, at| {
         let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
-        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end, group))
+        (parent.children).with(at, |all, _| {
+            all.gets(place, member.pid, at_its_end, group, creator, creator_tid)
+        });
+        known.link_child(at, parent.pid, &parent.children, member.pid, creator, creator_tid)
     });
     member
 }
@@ -251,7 +266,7 @@ fn nobody_goes_before_a_child() {
         || {
             families(|at, all| {
                 let first = all.first(at).expect("memory");
-                drop(first.expects(at, Nth::FIRST, CHLD, Memory::Copied))
+                drop(first.expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied))
             })
         },
     )
@@ -299,7 +314,7 @@ fn no_memory_for_a_child() {
                 for size in 0..SIZES {
                     for few in 0..=ENOUGH {
                         let child = with_few(at, (size, few), |at| {
-                            first.expects(at, Nth::FIRST, CHLD, memory)
+                            first.expects(at, Nth::FIRST, first.pid, CHLD, memory)
                         });
                         match child {
                             Ok(child) => {
@@ -336,7 +351,7 @@ fn after_the_highest_number() {
             };
             let next = |at: &mut At<'_, Top>| {
                 first
-                    .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                    .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                     .ok()
                     .expect("a number")
             };
@@ -385,7 +400,7 @@ fn many_numbers_hold_nobody_up() {
                 };
                 let next = |at: &mut At<'_, Top>| {
                 first
-                    .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                    .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                     .ok()
                     .expect("a number")
             };
@@ -447,7 +462,7 @@ fn each_number_is_the_next_that_is_free() {
                         let mut numbers = (last + 1..=HIGHEST).chain(AND_THEN..=HIGHEST);
                         let free = numbers.find(|n| !all.contains_key(n)).expect("a number");
                         let child = first
-                            .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                            .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                             .ok()
                             .expect("a number");
                         let got = child.member().pid().get();
@@ -485,7 +500,7 @@ fn whom_a_call_means() {
             let child = has_a_child(at, &parent);
             goes(&over, &mut at.lend(), end_of(over.pid));
             let comes = first
-                .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                 .ok()
                 .expect("a number");
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
@@ -827,7 +842,7 @@ fn orphans_go_to_the_nearest_that_wants_them() {
                 };
                 let whose = |at: &mut At<'_, Top>, all: &[Ref<Member<Fake>>], who: Pid| {
                     for child in all {
-                        assert_eq!(child.parent(at), Some(who), "whose child {:?} is", child.pid)
+                        assert_eq!(child.parent(at, Tid::first_of(child.pid)), Some(who), "whose child {:?} is", child.pid)
                     }
                 };
                 let many = children(at, &one, AT_ONCE + 1);
@@ -878,7 +893,7 @@ fn whoever_has_its_signal_has_another_parent() {
                 let child = has_a_child(at, &parent);
                 child.signals.holds_back(at, IT);
                 if n > 0 {
-                    child.hears_of_its_parent(at, ONE)
+                    child.hears_of_its_parent(at, Tid::first_of(child.pid), ONE)
                 }
                 children.push(child)
             }
@@ -893,11 +908,11 @@ fn whoever_has_its_signal_has_another_parent() {
             assert_eq!(they_have, AT_ONCE - 1, "how many have it after one hold");
             match question {
                 0 => {
-                    let its = children[1].parent(at);
+                    let its = children[1].parent(at, Tid::first_of(children[1].pid));
                     assert_eq!(its, Some(nearest.pid), "whose child has its signal")
                 }
-                1 => children[AT_ONCE].hears_of_its_parent(at, AtItsParentsEnd(None)),
-                _ => children[0].hears_of_its_parent(at, ONE),
+                1 => children[AT_ONCE].hears_of_its_parent(at, Tid::first_of(children[AT_ONCE].pid), AtItsParentsEnd(None)),
+                _ => children[0].hears_of_its_parent(at, Tid::first_of(children[0].pid), ONE),
             }
             for (n, child) in children.iter().enumerate() {
                 let has_come = child.signals.has_come(at, IT);
@@ -905,7 +920,7 @@ fn whoever_has_its_signal_has_another_parent() {
             }
             for (n, child) in children.iter().enumerate() {
                 let what = std::format!("child {n} after question {question}");
-                assert_eq!(child.parent(at), Some(nearest.pid), "the parent of {what}")
+                assert_eq!(child.parent(at, Tid::first_of(child.pid)), Some(nearest.pid), "the parent of {what}")
             }
             goes(&parent, &mut at.lend(), end);
             goes(&nearest, &mut at.lend(), end_of(nearest.pid));
@@ -945,7 +960,7 @@ fn whoever_ends_while_its_parent_leaves_comes_after_it() {
             let child = |_| has_a_child_that_sends(at, &parent, sends);
             let children: Vec<_> = (0..=AT_ONCE).map(child).collect();
             children[0].signals.holds_back(at, Signal::SIGTERM);
-            children[0].hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)));
+            children[0].hears_of_its_parent(at, Tid::first_of(children[0].pid), AtItsParentsEnd(Some(Signal::SIGTERM)));
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
@@ -1213,14 +1228,14 @@ impl<'a> World<'a> {
         if let Some(signal) = signal {
             member.signals.holds_back(at, signal)
         }
-        member.hears_of_its_parent(at, AtItsParentsEnd(signal));
+        member.hears_of_its_parent(at, Tid::first_of(member.pid), AtItsParentsEnd(signal));
         self.has_helped(at);
         let its = self.plain.0.iter_mut().find(|one| one.pid == me);
         its.expect("it lives").wants = signal
     }
     /// getppid(2). Whoever may have its signal already hears of its new parent, and then the old one has left for everybody.
     fn asks_for_its_parent(&mut self, at: &mut At<'_, Top>, me: u32) {
-        let got = self.get(me).parent(at);
+        let got = self.get(me).parent(at, Tid::first_of(pid(me)));
         self.has_helped(at);
         let its = self.plain.get(me).expect("it lives");
         assert_eq!(got, Pid::new(its.parent), "whose child {me} is, and it wants {:?}", its.wants)
@@ -1696,7 +1711,7 @@ impl World<'_> {
         let numbers = self.plain.numbers();
         assert_eq!(taken(at, self.first), numbers, "whose number is taken");
         while let Some(one) = self.living.first().cloned() {
-            assert_eq!(one.parent(at), None, "a parent that has gone");
+            assert_eq!(one.parent(at, Tid::first_of(one.pid)), None, "a parent that has gone");
             self.ends(at, one.pid.get())
         }
         assert_eq!(taken(at, self.first), [], "whose number is taken in the end")
@@ -1714,7 +1729,7 @@ fn whoever_helps_gives_its_cpu_away() {
             let children: Vec<_> = children.collect();
             for child in &children {
                 child.signals.holds_back(at, Signal::SIGTERM);
-                child.hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)))
+                child.hears_of_its_parent(at, Tid::first_of(child.pid), AtItsParentsEnd(Some(Signal::SIGTERM)))
             }
             let is_done = parent.leaves(&mut at.lend(), end_of(parent.pid));
             assert!(!is_done, "one hold is enough");
@@ -1724,9 +1739,9 @@ fn whoever_helps_gives_its_cpu_away() {
                 false
             };
             Fake::during_if(Place::Pauses, counts, || match what {
-                0 => assert_eq!(one.parent(at), Some(Pid::FIRST), "whose child it is"),
+                0 => assert_eq!(one.parent(at, Tid::first_of(one.pid)), Some(Pid::FIRST), "whose child it is"),
                 1 => one.gets_orphans(at, Orphans::ComeHere),
-                2 => one.hears_of_its_parent(at, AtItsParentsEnd(None)),
+                2 => one.hears_of_its_parent(at, Tid::first_of(one.pid), AtItsParentsEnd(None)),
                 _ => first.helps_whoever_leaves(at),
             });
             assert_eq!(pauses, 2, "how often a helper gives its CPU away, number {what}");
@@ -1895,7 +1910,7 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     for one in &all.living {
         let its = all.plain.get(one.pid.get()).expect("it lives");
         if its.wants.is_none() {
-            let got = one.parent(at);
+            let got = one.parent(at, Tid::first_of(one.pid));
             assert_eq!(got, Pid::new(its.parent), "whose child {:?} is", one.pid)
         }
         let has_ended = |who| all.ended.iter().any(|one| one.pid.get() == who);
@@ -2020,7 +2035,7 @@ fn whoever_leaves_hears_nothing() {
             let (lives, ends) = (&children[0], &children[AT_ONCE]);
             for one in [lives, ends] {
                 one.signals.holds_back(at, IT);
-                one.hears_of_its_parent(at, AtItsParentsEnd(Some(IT)))
+                one.hears_of_its_parent(at, Tid::first_of(one.pid), AtItsParentsEnd(Some(IT)))
             }
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
@@ -2070,7 +2085,7 @@ fn kill_past_others_stays_within_hold_budget() {
                 let taken: Vec<_> = (0..2000)
                     .map(|_| {
                         first
-                            .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                            .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                             .ok()
                             .expect("a number")
                     })
@@ -2119,7 +2134,7 @@ fn a_parents_end_is_short() {
             let parent = has_a_child(at, first);
             let children: Vec<_> = (0..AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
             for child in &children {
-                child.hears_of_its_parent(at, AtItsParentsEnd(Some(signal)));
+                child.hears_of_its_parent(at, Tid::first_of(child.pid), AtItsParentsEnd(Some(signal)));
                 has_threads(at, child, threads, signal.into())
             }
             let (_, steps) =
@@ -2251,6 +2266,8 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
             of: of.pid,
             nth: new.nth,
             robust_list: Word::ZERO,
+            at_its_parents_end: AtItsParentsEnd(None),
+            children_by_me: None,
         };
     });
     tid
@@ -2259,7 +2276,7 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
 fn a_thread_goes(at: &mut At<'_, Top>, of: &Member<Fake>, tid: Tid) {
     let nth = of.find(at, tid).expect("it's there").nth;
     let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
-    of.thread_goes(&mut at.lend(), &its)
+    let _ = of.thread_goes(&mut at.lend(), &its);
 }
 
 fn come(meeting: &Barrier) {
@@ -2494,7 +2511,7 @@ fn known_find_and_setpgid_for_a_thread() {
             let child = has_a_child(at, first);
             let child_tid = has_a_thread(at, &child);
             let unborn = first
-                .expects(at, Nth::FIRST, CHLD, Memory::Copied)
+                .expects(at, Nth::FIRST, first.pid, CHLD, Memory::Copied)
                 .ok()
                 .expect("memory");
             let dead = has_a_child(at, first);
@@ -2759,6 +2776,83 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             goes(&child, &mut at.lend(), end_of(child.pid));
             gets_all(at, first, &[child.pid]);
             assert_eq!(waits, CONT.into(), "what waits behind SIGCONT and a new name")
+        })
+    })
+}
+/// When a non-last thread exits, its children that asked for `PR_SET_PDEATHSIG` are notified across as many holds as
+/// needed (`AT_ONCE` per hold), while the main thread's children are untouched. When the parent process later exits,
+/// children already notified at their creator thread's exit do not receive the signal a second time.
+#[test]
+fn a_creator_thread_notifies_its_children_once() {
+    const IT: Signal = Signal::SIGUSR1;
+    const ONE: AtItsParentsEnd = AtItsParentsEnd(Some(IT));
+    let name = "family::tests::a_creator_thread_notifies_its_children_once";
+    alone(name, || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let main_child = has_a_child_by(at, &parent, Nth::FIRST, parent.pid, CHLD);
+            main_child.signals.holds_back(at, IT);
+            main_child.hears_of_its_parent(at, Tid::first_of(main_child.pid), ONE);
+
+            let tid = has_a_thread(at, &parent);
+            let nth = parent.find(at, tid).and_then(|who| who.nth);
+            let nth = nth.expect("sibling thread lives");
+            parent.signals.enters(at, nth, SignalSet::EMPTY, None);
+
+            let sib_children: Vec<_> = (0..AT_ONCE + 2)
+                .map(|_| {
+                    let child = has_a_child_by(at, &parent, nth, pid(tid.get()), CHLD);
+                    child.signals.holds_back(at, IT);
+                    child.hears_of_its_parent(at, Tid::first_of(child.pid), ONE);
+                    child
+                })
+                .collect();
+
+            let sib = Called::new(pid(tid.get()), nth);
+            assert!(
+                !parent.thread_goes(&mut at.lend(), &sib),
+                "more than AT_ONCE children must pause between holds"
+            );
+            assert!(
+                parent.find(at, tid).is_some(),
+                "creator TID stays taken until all its children are notified"
+            );
+            while !parent.thread_leaves(&mut at.lend(), &sib) {}
+            assert_eq!(parent.find(at, tid), None, "creator TID freed once done");
+
+            for (i, child) in sib_children.iter().enumerate() {
+                assert!(
+                    child.signals.has_come(at, IT),
+                    "child {i} must hear SIGUSR1 on creator thread exit"
+                );
+            }
+            assert!(
+                !main_child.signals.has_come(at, IT),
+                "main thread's child must not hear sibling exit"
+            );
+
+            // Parent process now exits: sibling's children were already notified and must not get IT twice,
+            // while main's child now gets IT once.
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            for (i, child) in sib_children.iter().enumerate() {
+                assert!(
+                    !child.signals.has_come(at, IT),
+                    "child {i} was notified twice"
+                );
+            }
+            assert!(
+                main_child.signals.has_come(at, IT),
+                "main thread's child must hear SIGUSR1 when parent process exits"
+            );
+
+            goes(&main_child, &mut at.lend(), end_of(main_child.pid));
+            for child in &sib_children {
+                goes(child, &mut at.lend(), end_of(child.pid));
+            }
+            let mut all = [parent.pid, main_child.pid].to_vec();
+            all.extend(sib_children.iter().map(|one| one.pid));
+            gets_all(at, first, &all);
+            assert_eq!(taken(at, first), [])
         })
     })
 }

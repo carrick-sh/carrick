@@ -275,12 +275,15 @@ impl<S: Sys> Kernel<S> {
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
     }
-    /// How many processes run, in all containers and of every kind. One that has ended counts no more, though its parent may not have
-    /// waited for it. It's exact once all CPUs are idle.
+    /// How many user threads run, in all containers and of every kind (excluding the kernel's
+    /// control thread). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
     ///
-    /// Bare: a count of processes.
-    pub fn processes_now(&self) -> usize {
-        self.processes.live()
+    /// Bare: a count of threads.
+    pub fn threads_now(&self) -> usize {
+        if wrong!(OnlyProcessesCount) {
+            return self.processes.live();
+        }
+        self.threads.live().saturating_sub(1)
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {

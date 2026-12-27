@@ -401,4 +401,21 @@ carrick_wire::mistakes! {
             says "a signal reached a thread after it had left",
         "carrick-guest-linux family::tests::tkill_finds_a_thread_in_one_hold"
             says "one hold of the family's lock"];
+    /// A child gets a signal at its parent's end that only its parent has asked for.
+    AChildGetsItsParentsSignal => [
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A new thread inherits its creator's `PR_SET_PDEATHSIG` instead of starting with none.
+    AThreadGetsItsCreatorsSignal => [
+        "carrick-ladder threads::thread_own_settings_are_per_thread"
+            says "every per-thread prctl setting stayed per-thread"];
+    /// A thread exits while siblings live, and its children never receive `PR_SET_PDEATHSIG`.
+    AThreadsExitSendsNoSignal => [
+        "carrick-guest-linux family::tests::a_creator_thread_notifies_its_children_once"
+            says "creator thread exit",
+        "carrick-ladder threads::pdeathsig_fires_when_creator_thread_ends"
+            says "child2 must hear SIGUSR1 on creator thread exit while child1 does not"];
+    /// A child that already heard of its creator thread's exit receives `PR_SET_PDEATHSIG` a second time when the parent process ends.
+    DeadCreatorsChildGetsItTwice => [
+        "carrick-guest-linux family::tests::a_creator_thread_notifies_its_children_once"
+            says "notified twice"];
 }

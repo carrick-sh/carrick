@@ -565,7 +565,8 @@ fn expects<S: Sys>(
 ) -> Result<Unborn<S>, Early> {
     let member = &me.process.family.member;
     let nth = me.family.called.nth();
-    let child = member.expects(&mut cx.at, nth, as_a.at_its_end, as_a.memory);
+    let tid = me.family.called.number();
+    let child = member.expects(&mut cx.at, nth, tid, as_a.at_its_end, as_a.memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
     // Before anybody can find the child, on its own copy. A signal that came to it before that would run its parent's handler, maybe in
     // its parent's memory.
@@ -751,7 +752,11 @@ pub(crate) fn getppid<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
 ) -> Result<Option<Pid>, Early> {
-    let parent = me.process.family.member.parent(&mut cx.at);
+    let parent = me
+        .process
+        .family
+        .member
+        .parent(&mut cx.at, me.family.called.tid());
     Ok(parent.filter(|_| !wrong!(NobodyHasAParent)))
 }
 /// gettid(2)

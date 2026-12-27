@@ -1,7 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     LinuxRegs,
-    about::{About, OfTheMemory},
+    about::{self, About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Member},
@@ -75,6 +75,11 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn about(&self) -> &About<S> {
         &self.process.family.member.about
     }
+    /// Per-thread `prctl(2)` settings owned by this thread (`PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`,
+    /// `PR_SET_KEEPCAPS`, `PR_SET_TIMERSLACK`, `PR_MCE_KILL`).
+    pub(crate) fn about_thread(&self) -> &about::OfThread<S> {
+        &self.about
+    }
     pub(crate) fn futexes(&self) -> &'static Futexes<S> {
         &self.process.linux.futexes
     }
@@ -138,6 +143,7 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             self.signal.copy(at)
         };
+        let about = self.about.for_a_child(at);
         let thread = |process| LinuxThread {
             process,
             family,
@@ -145,6 +151,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
             signal,
+            about,
         };
         let process = Ref::new(at, &linux.processes, process)?;
         Ok(linux.roles(at, process, thread)?)
@@ -166,6 +173,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe,
             memory,
             signal,
+            about,
         } = self;
         let thread = LinuxThread {
             process: process.clone(),
@@ -174,6 +182,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.beside(at),
+            about: about.for_a_thread(at),
         };
         let thread = Ref::new(at, &process.linux.threads, thread)?;
         Ok(as_dyn!(thread, dyn ThreadRole<S>))
@@ -194,6 +203,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: _,
             memory: _,
             signal: its_signals,
+            about,
         } = self;
         let LinuxProcess {
             linux: _,
@@ -213,7 +223,8 @@ impl<S: Sys> LinuxThread<S> {
         // in 40,000 tries (6.12, x86-64).
         member.signals.begin_again(at, family.called.nth());
         its_signals.begin_again(at);
-        member.about.begin_again(at, memory, before, name)
+        about.begin_again(at, name);
+        member.about.begin_again(at, memory, before)
     }
 }
 impl<S: Sys> Linux<S>
@@ -255,6 +266,7 @@ where
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
+            about: about::OfThread::first(),
         };
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
@@ -319,6 +331,7 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
+    pub(crate) about: about::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -361,12 +374,19 @@ where
     /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
+        let leaves = |member: &Member<S>, exiting: &mut Exiting<'_, S>| {
+            let mut done = member.thread_goes(&mut exiting.at(), &self.family.called);
+            while !done {
+                exiting.pauses();
+                done = member.thread_leaves(&mut exiting.at(), &self.family.called);
+            }
+        };
         if wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), &self.family.called)
+            leaves(member, exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), &self.family.called)
+            leaves(member, exiting)
         }
     }
     #[cfg(carrick_planted)]

@@ -70,6 +70,8 @@ enum CanTake {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Nth(u64);
 impl Nth {
+    /// No thread (e.g. a child whose creator thread already died and sent `PR_SET_PDEATHSIG`).
+    pub(crate) const NOBODY: Nth = Nth(0);
     /// The one that a process begins with, and that its program's `main` runs in. A signal for the process goes to the lowest that takes it,
     /// so this one comes before all others.
     pub(crate) const FIRST: Nth = Nth(1);
@@ -1306,21 +1308,31 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// Removes a leaving thread's signal state and passes on any unblocked `for_process` signals to a sibling.
-    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, nth: Nth) {
-        let orphan = self.loses(at, nth);
+    /// Returns `true` if at least one other thread of this process still lives.
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, nth: Nth) -> bool {
+        let (orphan, others_live) = self.loses(at, nth);
         self.pass_on_signals(at, nth, orphan, goes_on_at_once);
+        others_live
     }
-    /// This thread has gone, and here is what it could have taken.
-    fn loses(&self, at: &mut At<'_, Drain>, nth: Nth) -> SignalSet {
-        let (gone, orphan) = self.all.with(at, |all, _| {
+    /// This thread has gone, and here is what it could have taken, plus whether others remain.
+    fn loses(&self, at: &mut At<'_, Drain>, nth: Nth) -> (SignalSet, bool) {
+        let (gone, orphan, others_live) = self.all.with(at, |all, _| {
             let Some(gone) = all.each.remove(&nth) else {
-                return (None, SignalSet::EMPTY);
+                return (
+                    None,
+                    SignalSet::EMPTY,
+                    all.each.starting_at(&Nth::FIRST).is_some(),
+                );
             };
             let orphan = all.for_process.without(gone.held_back);
-            (Some(gone), orphan)
+            (
+                Some(gone),
+                orphan,
+                all.each.starting_at(&Nth::FIRST).is_some(),
+            )
         });
         drop(gone);
-        orphan
+        (orphan, others_live)
     }
     /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
     fn pass_on_signals<H: Level>(

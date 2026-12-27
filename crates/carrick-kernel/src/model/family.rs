@@ -150,6 +150,7 @@ impl<S: Sys> Its<S> {
         let child = self.member.expects(
             &mut cx.at,
             Nth::FIRST,
+            self.member.pid(),
             Some(Signal::SIGCHLD),
             Memory::Copied,
         );
@@ -176,6 +177,7 @@ impl<S: Sys> Its<S> {
         let child = self.member.expects(
             &mut cx.at,
             Nth::FIRST,
+            self.member.pid(),
             Some(Signal::SIGCHLD),
             Memory::Shared,
         );

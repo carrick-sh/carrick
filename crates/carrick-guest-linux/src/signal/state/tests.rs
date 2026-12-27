@@ -733,7 +733,7 @@ impl Crowd {
     fn leaves(&mut self, at: &mut At<'_, Top>, who: Nth) {
         if self.live.len() > 1 {
             self.live.retain(|one| *one != who);
-            let orphan = self.it.loses(&mut at.lend(), who);
+            let (orphan, _) = self.it.loses(&mut at.lend(), who);
             self.passes_on(at, who, orphan)
         }
     }
