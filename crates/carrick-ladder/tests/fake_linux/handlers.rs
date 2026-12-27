@@ -2,6 +2,7 @@
 //! frame-setup OOM, termination during frame write, arbitrary stack pointers, single-copy
 //! `rt_sigreturn` against concurrent shared-memory mutation, unmasked `SIGKILL` protection,
 //! restarted syscall register preservation, and long non-waiting calls keeping their work.
+use super::threads::{NUMBER, THIRD};
 use super::*;
 
 const SIGUSR1: u64 = 10;
@@ -10,6 +11,8 @@ const SIGUSR2: u64 = 12;
 /// Page-aligned base for two-page alternate stacks (`2 * PAGE = 8192` bytes).
 const ALT_AT: u32 = 0x1000_0000;
 const ALT_LEN: u32 = 2 * PAGE as u32;
+/// Nothing is there at first.
+const NEW: u32 = 0x1400_0000;
 /// Known x86-64 frame offsets inside an 8192-byte alternate stack starting at `ALT_AT`.
 /// `fpstate = align_down(8192 - 836, 64) = 7296`, `bottom = 6840`, `ucontext = 6848`.
 const UCONTEXT_AT: u64 = ALT_AT as u64 + 6848;
@@ -847,4 +850,133 @@ fn x86_cpuid_xsave_size_matches_frame_and_minsigstksz() {
             "{name}: AT_MINSIGSTKSZ follows guest CPUID leaf 0xD"
         );
     }
+}
+
+/// The other stack of [`install_altstack`] ends so soon behind its first page that a frame is in both.
+const IN_BOTH_PAGES: u64 = PAGE as u64 + 1024;
+/// Here a test can hold whoever has written a frame's first part and not its second.
+const IN_THE_FRAME: u64 = ALT_AT as u64 + PAGE as u64;
+
+/// There is one CPU, and `mmap` over ten blocks takes so long that it gives way more than once. Another thread wants to change the memory too
+/// then, and has to wait, and a child sends a signal. The answer is still the whole new mapping, and then the handler starts on a stack that nobody has
+/// touched. Go does all of this at once, and in the old carrick it died now and then (#5204, #3694).
+#[test]
+fn a_signal_in_the_middle_of_an_mmap() {
+    const LEN: u32 = 10 * BLOCK;
+    const LAST: u32 = MANY_PAGES + LEN - BLOCK;
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.maps([NEW, 2 * PAGE as u32], READ_AND_WRITE, 0, true);
+    all.0.push(Step::Store(NEW.into(), 1));
+    all.allows([NEW, PAGE as u32], 0, true);
+    all.leaves();
+    let child = all.here();
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.comes_to(THIRD);
+    all.asks([KILL, 1, SIGUSR1], ().into());
+    all.ends();
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.pipes(OWN, 0, [3, 4]);
+    install_altstack(&mut all, PRIVATE, IN_BOTH_PAGES);
+    all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
+    Much::Pages.comes(&mut all);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.adds(second, 3, NUMBER);
+    all.maps([MANY_PAGES, LEN], READ_AND_WRITE, 0, true);
+    all.finds_at(HANDLED, 1);
+    for at in [MANY_PAGES, LAST] {
+        all.finds_at(at.into(), 0)
+    }
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("handlers::a_signal_in_the_middle_of_an_mmap", || {
+        let mut one = OneByOne::on(linux_with(1));
+        let places = [FIRST, SECOND, THIRD, IN_THE_FRAME];
+        let (end, gaps) = one.goes_through(&all, begins, &places);
+        assert_eq!(end, EXITED, "a handler begins right after a long mmap");
+        assert_eq!(gaps, Gaps::NONE);
+        stop(one.host)
+    })
+}
+/// A thread's frame is half written, and nobody has touched the page for the rest. Then another thread changes the memory.
+#[test]
+fn a_frame_is_written_beside_a_change() {
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        /// Somewhere else.
+        Maps,
+        /// So the half that is there belongs to two processes, and the child writes to it.
+        Forks,
+        /// And gives them back.
+        TakesTheRights,
+        TakesThemForGood,
+        Unmaps,
+    }
+    const EACH: [Does; 5] = [
+        Does::Maps,
+        Does::Forks,
+        Does::TakesTheRights,
+        Does::TakesThemForGood,
+        Does::Unmaps,
+    ];
+    const STACK: [u32; 2] = [ALT_AT, ALT_LEN];
+    let family = |does| {
+        let mut all = Family::new();
+        let handler = all.handler_marks(HANDLED, 1);
+        let child = all.here();
+        for at in [IN_THE_FRAME - 8, IN_THE_FRAME] {
+            all.0.push(Step::Store(at, u64::MAX))
+        }
+        all.ends();
+        let second = all.here();
+        all.comes_to(SECOND);
+        match does {
+            Does::Maps => {
+                all.maps([NEW, PAGE as u32], READ_AND_WRITE, 0, true);
+                all.0.push(Step::Store(NEW.into(), 1))
+            }
+            Does::Forks => {
+                all.forks(child, 3);
+                all.waits_for_a_good_one(3)
+            }
+            Does::TakesTheRights => {
+                all.allows(STACK, 0, true);
+                all.allows(STACK, READ_AND_WRITE, true)
+            }
+            Does::TakesThemForGood => all.allows(STACK, 0, true),
+            Does::Unmaps => all.asks([MUNMAP, ALT_AT.into(), ALT_LEN.into()], ().into()),
+        }
+        all.leaves();
+        let begins = all.here();
+        all.0.push(Step::Store(HANDLED, 0));
+        install_altstack(&mut all, PRIVATE, IN_BOTH_PAGES);
+        all.catches(Signal::SIGUSR1, handler, SA_ONSTACK, 0);
+        all.adds(second, 2, NUMBER);
+        all.comes_to(FIRST);
+        all.asks([KILL, 1, SIGUSR1], ().into());
+        all.finds_at(HANDLED, 1);
+        all.ends();
+        (all, begins)
+    };
+    alone("handlers::a_frame_is_written_beside_a_change", || {
+        let mut one = OneByOne::new();
+        for does in EACH {
+            let (all, begins) = family(does);
+            let (end, _) = one.goes_through(&all, begins, &[FIRST, SECOND, IN_THE_FRAME]);
+            let has_to = match does {
+                Does::Maps | Does::Forks | Does::TakesTheRights => EXITED,
+                Does::TakesThemForGood | Does::Unmaps => News::Ended(End {
+                    how: How::Faulted,
+                    code: SIGSEGV as u32,
+                }),
+            };
+            assert_eq!(end, has_to, "a frame beside another thread: {does:?}")
+        }
+        stop(one.host)
+    })
 }

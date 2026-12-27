@@ -23,7 +23,7 @@ use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
     Ref, Shows, Source, Space, Sys,
 };
-use carrick_sync::{At, ChangeL, Current, Killed, Level, Top};
+use carrick_sync::{Alerts, At, ChangeL, Current, Killed, Level, Top};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -907,6 +907,9 @@ where
             source,
         )
     });
+    if wrong!(AMappingHearsOfASignal) && cx.me.word().take_attention() != Alerts::NONE {
+        return Err(Errno::EINTR.into());
+    }
     done.map_err(|why| match why {
         Denied::Early(why) => why,
         // It's a file, so it can't be of another kind.
