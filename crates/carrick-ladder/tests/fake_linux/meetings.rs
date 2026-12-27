@@ -382,27 +382,32 @@ fn a_call_keeps_its_file_after_close_and_reuse() {
 
 /// Row 32 of `SLICE4.md` section 5 (N5): a writer holds the pipe's turn while copying from an
 /// untouched page and waits for a sibling's fork (`layout.is_forking`), while the fork never wants
-/// the pipe's turn and a reader waits on the pipe's turn too. Once the fork goes on, the writer
-/// fills the pipe to 16 pages, sleeps for the reader, and all three finish cleanly.
+/// the pipe's turn and a reader waits on the pipe's turn too. The reader uses a pre-written
+/// `MAP_SHARED` page so only the pipe's turn (not the fork) can hold it up. Once the fork goes on,
+/// the writer fills the pipe to 16 pages, sleeps for the reader, and all 17 pages arrive in order
+/// with their expected values.
 #[test]
 fn a_write_to_a_full_pipe_beside_a_fork() {
     const FRESH: u32 = 0x3100_0000;
     const FILL: u32 = 0x3110_0000;
-    const OUT: u64 = FAR + 0x1000;
+    const OUT: u32 = 0x3120_0000;
     const FIFTEEN_PAGES: usize = 15 * PAGE;
     const TWO_PAGES: usize = 2 * PAGE;
     let mut all = Family::new();
 
     // Thread 2 (reader): waits at SECOND, then reads the first page (reaching FOURTH) and the
-    // remaining 16 pages.
+    // remaining 16 pages, verifying each read's length and leading word (0x100..=0x10e for FILL,
+    // 0 for the two untouched FRESH pages).
     let reader = all.here();
     all.comes_to(SECOND);
-    all.0
-        .push(Step::Call([READ, with_a_third(OUT_OF, PAGE as u32), OUT]));
+    all.moves(READ, [OUT_OF, PAGE as u32], OUT.into(), bytes(PAGE));
+    all.finds_at(OUT.into(), 0x100);
     all.comes_to(FOURTH);
-    all.0
-        .push(Step::Call([READ, with_a_third(OUT_OF, PAGE as u32), OUT]));
-    all.0.push(Step::Repeat { back: 1, times: 15 });
+    for i in 1..17u64 {
+        let want = if i < 15 { 0x100 + i } else { 0 };
+        all.moves(READ, [OUT_OF, PAGE as u32], OUT.into(), bytes(PAGE));
+        all.finds_at(OUT.into(), want);
+    }
     all.leaves();
 
     // Thread 3 (forker): waits at FIRST, then forks (paused at Host::IN_FORK).
@@ -414,12 +419,28 @@ fn a_write_to_a_full_pipe_beside_a_fork() {
     all.waits(4, 4);
     all.leaves();
 
-    // Thread 1 (writer): fills the pipe to 15 pages, spawns reader and forker, waits at THIRD,
-    // then writes 2 untouched pages from FRESH (taking pipe.turn and blocking on layout.is_forking).
+    // Thread 1 (writer): maps a pre-written MAP_SHARED buffer for the reader, maps untouched FRESH
+    // and FILL with a distinct word on each of FILL's 15 pages, fills the pipe to 15 pages, spawns
+    // reader and forker, waits at THIRD, then writes 2 untouched pages from FRESH (taking pipe.turn
+    // and blocking on layout.is_forking).
     let begins = all.here();
     all.pipes(OWN, 0, [OUT_OF, INTO]);
+    let shared_page = UserVa::new(OUT.into()).expect("a user address").into();
+    all.asks(
+        [
+            MMAP,
+            with_a_third(OUT, 3),
+            with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS),
+        ],
+        shared_page,
+    );
+    all.0.push(Step::Store(OUT.into(), 0));
     all.maps([FRESH, TWO_PAGES as u32], 3, 0, true);
     all.maps([FILL, FIFTEEN_PAGES as u32], 3, 0, true);
+    for i in 0..15u64 {
+        all.0
+            .push(Step::Store(u64::from(FILL) + i * PAGE as u64, 0x100 + i));
+    }
     all.moves(
         WRITE,
         [INTO, FIFTEEN_PAGES as u32],
@@ -459,9 +480,10 @@ fn a_write_to_a_full_pipe_beside_a_fork() {
         assert_eq!(
             one.held(),
             [SECOND, Host::IN_FORK],
-            "a writer or reader went past a fork in progress"
+            "writer did not stay behind the fork"
         );
-        // Let the reader enter read(3, ...): it waits on pipe.turn while writer waits on the fork.
+        // Let the reader enter read(3, ...) into its pre-written MAP_SHARED page: only pipe.turn
+        // can hold it up while the writer waits on the fork.
         one.lets_go(SECOND);
         assert_eq!(
             one.held(),
@@ -470,7 +492,11 @@ fn a_write_to_a_full_pipe_beside_a_fork() {
         );
         // Release the fork: it never wants pipe.turn, so fork, writer, and reader all finish.
         one.lets_go(Host::IN_FORK);
-        assert_eq!(one.held(), [FOURTH]);
+        assert_eq!(
+            one.held(),
+            [FOURTH],
+            "the fork waited for the pipe's turn, so nobody reached FOURTH"
+        );
         one.lets_go(FOURTH);
         one.ends_well("how the process ended beside a fork");
         stop(one.host)

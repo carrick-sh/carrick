@@ -783,6 +783,10 @@ carrick_wire::mistakes! {
             says "a child has a page that came in the middle of its fork",
         "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
             says "a writer or reader went past a fork in progress"];
+    /// A fork waits for a pipe's turn while holding `layout.is_forking`, deadlocking with a writer.
+    AForkTakesAPipesTurn => [
+        "carrick-ladder meetings::a_write_to_a_full_pipe_beside_a_fork"
+            says "the fork waited for the pipe's turn"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
