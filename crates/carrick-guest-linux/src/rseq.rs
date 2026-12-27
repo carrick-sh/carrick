@@ -210,8 +210,15 @@ where
     if !sequence.has(RegVal::new(cx.regs().pc())) || wrong!(NobodyIsSentBack) {
         return Ok(());
     }
-    // In front of a user address there can be a signature, and in front of a kernel's too: the last page of a program ends there.
-    let to = sequence.goes_on().ok_or(NotCopied::Fault)?;
+    // The signature alone doesn't say that a program can go on there: behind the last page of a program there is none, and the page itself
+    // can end with one.
+    let Some(to) = sequence.goes_on() else {
+        return if wrong!(AnyPlaceWillDo) {
+            Ok(())
+        } else {
+            Err(NotCopied::Fault)
+        };
+    };
     let signature = named_there::<RseqSignature>(sequence.signature()).get(cx)?;
     if u64::from(signature.get()) != its.signature && !wrong!(AnySignatureWillDo) {
         return Err(NotCopied::Fault);

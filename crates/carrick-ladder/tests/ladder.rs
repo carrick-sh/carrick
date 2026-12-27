@@ -653,7 +653,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
                 || STACK.contains(&args[1])
         }
         // Nobody has written these.
-        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
+        // A record in its image would be written over each time that the program gets a CPU.
+        Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

@@ -293,7 +293,7 @@ fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..by_its_name(Features::default(), image(&runs), &args, &env)
+        ..by_its_name(case.features(), image(&runs), &args, &env)
     })
 }
 /// The form in which it really runs.

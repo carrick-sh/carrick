@@ -27,6 +27,10 @@ carrick_wire::mistakes! {
     /// A program loads, which may take long, and only then its role hears that there is one.
     LoadsBeforeItBegins => ["carrick-ladder a_program_that_loads_can_be_found"
         says "nobody knows of a program that loads"];
+    /// A role looks at something before its program goes on, and sleeps meanwhile. The thread gets another CPU, and nobody looks again. The
+    /// page of a thread's `rseq` record may be missing, and then it says another CPU.
+    ComesBackOnlyOnce => ["carrick-ladder a_look_on_another_cpu_doesnt_count"
+        says "its role looked on another CPU than its program ran on"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;

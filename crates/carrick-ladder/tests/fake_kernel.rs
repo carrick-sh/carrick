@@ -48,6 +48,8 @@ struct Test {
     program: fn(&mut Cx<'_, Machine>, u8) -> Result<(), StartError>,
     /// What a program's calls do.
     call: fn(&mut Cx<'_, Machine>),
+    /// Before a program goes on behind another turn of its CPU.
+    comes_back: fn(&mut Cx<'_, Machine>),
     audit: fn(),
     cpus: u32,
 }
@@ -57,6 +59,7 @@ const PLAIN: Test = Test {
     begins: |_| {},
     program: |_, _| Err(StartError::BadProgram),
     call: |_| unreachable!("no program ever loads"),
+    comes_back: |_| {},
     audit: || {},
     cpus: 2,
 };
@@ -205,6 +208,9 @@ impl ThreadRole<Machine> for Role {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts one")
     }
+    fn comes_back(&self, cx: &mut Cx<'_, Machine>) {
+        (test().comes_back)(cx)
+    }
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}
 }
 impl ProcessRole<Machine> for Role {
@@ -287,6 +293,52 @@ fn a_thread_is_whole_on_the_next_cpu() {
         ..PLAIN
     };
     runs("a_thread_is_whole_on_the_next_cpu", it)
+}
+
+/// What a role looks at before its program goes on can take long, such as a page that has to come first. The thread is on another CPU then,
+/// and what the role has found is about the old one. So it looks again, and only then the program goes on.
+#[test]
+fn a_look_on_another_cpu_doesnt_count() {
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    const NOWHERE: u32 = u32::MAX;
+    static LOOKED_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+    static HAS_MOVED: AtomicBool = AtomicBool::new(false);
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    let it = Test {
+        first: |row| {
+            let process = row.launch(0);
+            assert_eq!(row.end_of(&process), EXITED);
+            assert!(CALLED.load(Relaxed), "the program has made its call")
+        },
+        program: |cx, _| load_code(cx, &code(&[Step::Call([0; 3])])),
+        comes_back: |cx| {
+            let here = cx.cpu();
+            LOOKED_ON.store(here.0, Relaxed);
+            if !HAS_MOVED.swap(true, Relaxed) {
+                let other = CpuId(1 - here.0);
+                assert!(
+                    cx.thread()
+                        .restrict(&mut cx.at, [other].into_iter().collect())
+                );
+                assert_eq!(cx.cpu(), other, "it has gone to the other one")
+            }
+        },
+        call: |cx| {
+            let on = LOOKED_ON.load(Relaxed);
+            assert_eq!(
+                on,
+                cx.cpu().0,
+                "its role looked on another CPU than its program ran on"
+            );
+            CALLED.store(true, Relaxed);
+            cx.end_process(EXITED)
+        },
+        ..PLAIN
+    };
+    runs("a_look_on_another_cpu_doesnt_count", it)
 }
 
 /// One CPU. A program's call wakes a thread of the kernel's own, and that one gets the CPU before the program goes on.

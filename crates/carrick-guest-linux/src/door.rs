@@ -341,7 +341,7 @@ where
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
-    let forgotten = wrong!(RseqStaysReachable) && feature == Feature::Rseq;
+    let forgotten = wrong!(PtraceStaysReachable) && feature == Feature::Ptrace;
     !me.process.features.has(feature) && !forgotten
 }
 impl Passed {

@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "rseq",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -13,8 +13,8 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("rseq"))
         },
         Facts {
-            due: Due::With(Slice(4)),
-            cpus: Cpus::Two("somebody moves it from one to the other"),
+            due: Due::AlreadyIn(Slice(4)),
+            cpus: Cpus::Two("its children go from one to the other"),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
@@ -26,7 +26,20 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::AProgramNeedsIt,
+                why: "nobody has written `sched_setaffinity` for another thread yet",
+            },
+            cpus: Cpus::Two("somebody moves it from one to the other"),
+            ..Facts::of(Case {
+                name: "rseq-moved",
+                args: &["moved"],
+                ..Case::plain("rseq")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("it goes from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-vfork",
@@ -48,7 +61,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             cpus: Cpus::Two("its parent waits on the other one"),
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -78,7 +91,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "rseq-signal",
                 args: &["signal"],

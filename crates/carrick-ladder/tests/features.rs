@@ -80,9 +80,9 @@ fn a_call_that_is_off_is_no_gap() {
             0,
             "the written ones off"
         );
-        let rseq = calls_of(Feature::Rseq).count() as u64;
-        let at_first = count(Features::default(), &open);
-        assert_eq!(at_first, every - rseq, "`rseq` is off at first");
+        let with_rseq = asks_for(gaps().chain(calls_of(Feature::Rseq)));
+        let at_first = count(Features::default(), &with_rseq);
+        assert_eq!(at_first, every, "`rseq` is off at first");
         for &feature in Feature::ALL {
             // The internet needs sockets, so it goes with them.
             let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
