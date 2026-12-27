@@ -326,12 +326,18 @@ pub enum Input {
     Counted(u32),
     /// Whoever runs it answers each of its lines `more N` with so many letters, and closes it after the line `the end`.
     Letters,
+    /// A batch of generated call sequences for `play` (#5193): `count` seeds starting at `first`.
+    Sequences { first: u64, count: u16 },
 }
 impl Input {
     pub fn bytes(self) -> Option<Vec<u8>> {
         match self {
             Input::Nothing | Input::Letters => None,
             Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
+            Input::Sequences { first, count } => {
+                let arch = TargetArch::host().unwrap_or(TargetArch::X86_64);
+                Some(crate::random::encode_batch(first, count, arch))
+            }
         }
     }
     pub(crate) fn is_nothing(&self) -> bool {
@@ -473,6 +479,8 @@ pub struct Timed {
     pub pairs: Option<u32>,
     /// What its children come beside, and only `forks_busy` hears of it.
     pub beside: Option<Beside>,
+    /// What its threads want of each other, and only `contended` and `trees` hear of that.
+    pub threads: Option<InTheWay>,
     pub starts: Starts,
     pub finds: Finds,
 }
@@ -584,6 +592,58 @@ impl Touches {
         format!("{rounds} {mib} {count} {who} {way}")
     }
 }
+/// Threads that stand in each other's way in every round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InTheWay {
+    /// Each takes the same lock once.
+    AtOneLock { count: u32, work: UnderTheLock },
+    /// Each builds a tree and frees it, node by node. musl's allocator has one lock for all of them.
+    InTheAllocator { count: u32, levels: u32 },
+}
+/// How much each has to do while it has the lock, and as much again without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnderTheLock {
+    Short,
+    Long,
+}
+impl InTheWay {
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        match self {
+            InTheWay::AtOneLock { count, work } => {
+                let count = if wrong!(OneThreadHasTheLock) {
+                    1
+                } else {
+                    count
+                };
+                let work = match work {
+                    UnderTheLock::Short => "short",
+                    UnderTheLock::Long => "long",
+                };
+                if wrong!(ThreadsAreTakenForRounds) {
+                    return format!("{count} {rounds} {work}");
+                }
+                format!("{rounds} {count} {work}")
+            }
+            InTheWay::InTheAllocator { count, levels } => format!("{count} {levels} {rounds}"),
+        }
+    }
+    /// What it writes if all of them have done this.
+    pub fn says(self, Rounds(rounds): Rounds) -> String {
+        match self {
+            InTheWay::AtOneLock { .. } => format!(
+                "so often each has had the lock: {rounds}\nthe sum is right: 1\nso often two had it at once: 0\n"
+            ),
+            InTheWay::InTheAllocator { count, levels } => {
+                // Each thread keeps one until its end.
+                let kept = if wrong!(TheKeptTreeIsForgotten) { 0 } else { 1 };
+                let trees = u64::from(count) * (u64::from(rounds) + kept);
+                let nodes = trees * ((1 << levels) - 1);
+                format!("threads={count}\nnodes={nodes}\neach_tree_was_whole=true\n")
+            }
+        }
+    }
+}
 /// What it runs, in Docker and on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
@@ -642,6 +702,7 @@ impl Timed {
             touches: None,
             pairs: None,
             beside: None,
+            threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
         }
@@ -661,6 +722,7 @@ impl Timed {
             touches: None,
             pairs: None,
             beside: None,
+            threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
         }
@@ -704,6 +766,14 @@ impl Timed {
             name,
             beside: Some(Beside { child, busy }),
             ..Timed::plain("forks_busy", Some(rounds))
+        }
+    }
+    /// Four, because the slice is about that many. On two CPUs, two of them wait for a CPU too.
+    const fn at_one_lock(name: &'static str, work: UnderTheLock, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            threads: Some(InTheWay::AtOneLock { count: 4, work }),
+            ..Timed::plain("contended", Some(rounds))
         }
     }
     /// How many MiB it has in use, whoever has said so.
@@ -753,11 +823,13 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
-        let rounds = rounds.map(|rounds| match (self.touches, self.pairs, self.beside) {
-            (Some(touches), _, _) => touches.word(&rounds),
-            (None, Some(pairs), _) => format!("{rounds} {pairs}"),
-            (None, None, Some(beside)) => beside.word(&rounds),
-            (None, None, None) => rounds,
+        let rest = (self.pairs, self.beside, self.threads);
+        let rounds = rounds.map(|rounds| match (self.touches, rest) {
+            (Some(touches), _) => touches.word(&rounds),
+            (None, (Some(pairs), _, _)) => format!("{rounds} {pairs}"),
+            (None, (None, Some(beside), _)) => beside.word(&rounds),
+            (None, (None, None, Some(threads))) => threads.word(&rounds),
+            (None, (None, None, None)) => rounds,
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -772,8 +844,8 @@ impl Timed {
         rounds.chain(mib).chain(then).collect()
     }
     /// The same without a round, if it has much memory: it starts, writes to all of that for the first time, and ends. That is over at
-    /// once. So a turn has as many starts as write to 20 GiB in all, which takes Docker more than a second: 10 GiB were
-    /// there in 0.7. 1 MiB is there as fast as the program starts, so nobody could tell that by itself.
+    /// once. So a turn has as many starts as write to 30 GiB in all, which takes Docker more than a second: 20 GiB were
+    /// there in 0.94 on one of GitHub's machines. 1 MiB is there as fast as the program starts, so nobody could tell that by itself.
     pub fn first_touch(&self) -> Option<Timed> {
         let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });
         let memory = self.memory.filter(|memory| memory.mib >= HUGE_FROM)?;
@@ -789,7 +861,7 @@ impl Timed {
         })
     }
     /// In MiB.
-    const IN_A_TURN: u32 = 20 << 10;
+    const IN_A_TURN: u32 = 30 << 10;
 }
 /// What `forks` writes if it has done all of this.
 pub fn forks_says(rounds: u32, memory: Memory) -> String {
@@ -806,7 +878,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, those of slice 2, four of slice 3, and the last four of slice 4. In Docker each of them has to take a second at least, on every machine that we time.
+/// Two of slice 1, those of slice 2, four of slice 3, and those of slice 4 at the end. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -877,7 +949,17 @@ pub const TIMED: &[Timed] = &[
         Busy::Writes,
         Rounds(60_000),
     ),
-    // What slice 4 is about: four threads. Each start is on a machine of its own, so each of them reads the file for the first time.
+    // What slice 4 is about: threads that want the same thing. A lock that is taken again at once, and one that is worth a wait.
+    Timed::at_one_lock("contended", UnderTheLock::Short, Rounds(6_000_000)),
+    Timed::at_one_lock("contended-long", UnderTheLock::Long, Rounds(400_000)),
+    Timed {
+        threads: Some(InTheWay::InTheAllocator {
+            count: 4,
+            levels: 16,
+        }),
+        ..Timed::plain("trees", Some(Rounds(120)))
+    },
+    // And an ordinary program with four threads. Each start is on a machine of its own, so each of them reads the file for the first time.
     Timed {
         takes: 460,
         finds: Finds::TheLines,
@@ -1378,6 +1460,17 @@ mod tests {
         });
         wrong.map(|(name, _)| *name).collect()
     }
+    /// Four threads, or nobody is in the way.
+    #[test]
+    fn whoever_stands_in_the_way_is_told_all() {
+        let told = |name| {
+            let timed = TIMED.iter().find(|timed| timed.name == name);
+            timed.expect(name).args()
+        };
+        let all = ["contended", "contended-long", "trees"].map(told);
+        let want = ["6000000 4 short", "400000 4 long", "4 16 120"];
+        assert_eq!(all, want.map(|one| [one]), "what the threads are told");
+    }
     /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.
     #[test]
     fn whoever_touches_is_told_all() {
@@ -1440,19 +1533,19 @@ mod tests {
         let all: Vec<_> = with_memory.collect();
         let want = [
             ["forks-1-mib", "45000 1", ""],
-            ["forks-64-mib", "20000 64", "320 times 0 64"],
+            ["forks-64-mib", "20000 64", "480 times 0 64"],
             [
                 "forks-64-mib-written",
                 "20000 64 written",
-                "320 times 0 64 written",
+                "480 times 0 64 written",
             ],
             [
                 "forks-64-mib-written-beside",
                 "3000 64 written-beside",
-                "320 times 0 64 written-beside",
+                "480 times 0 64 written-beside",
             ],
-            ["forks-512-mib", "6000 512", "40 times 0 512"],
-            ["forks-64-mib-read", "8000 64 read", "320 times 0 64 read"],
+            ["forks-512-mib", "6000 512", "60 times 0 512"],
+            ["forks-64-mib-read", "8000 64 read", "480 times 0 64 read"],
         ];
         assert_eq!(all, want, "what forks is told")
     }

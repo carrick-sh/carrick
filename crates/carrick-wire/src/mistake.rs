@@ -36,6 +36,8 @@ pub struct Witness {
     pub test: &'static str,
     /// A few words that it says only then, on one line.
     pub says: &'static str,
+    /// Optional platform filter for this witness alone (e.g. `"linux"` when a test compares against native Linux).
+    pub only_on: Option<&'static str>,
 }
 
 /// A name in 32 bits (FNV-1a). Never 0, which means that nothing is planted. The runner sees to it that
@@ -150,8 +152,8 @@ fn a_build_without_mistakes_takes_none() {
 #[macro_export]
 macro_rules! mistakes {
     ($($(#[$about:meta])* $name:ident =>
-        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?;)+) => {
-        $($($crate::mistakes!(@known $cpu);)?)+
+        [$($test:literal says $words:literal $(only_on $wcpu:tt)?),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?;)+) => {
+        $($($crate::mistakes!(@known $cpu);)? $($($crate::mistakes!(@known_witness $wcpu);)?)+)+
         // What `wrong!` may name.
         $(
             $(#[$about])*
@@ -164,7 +166,11 @@ macro_rules! mistakes {
         pub const MISTAKES: &[&[$crate::Planted]] = &[&[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
             list: module_path!(),
-            tests: &[$($crate::Witness { test: $test, says: $words }),+],
+            tests: &[$($crate::Witness {
+                test: $test,
+                says: $words,
+                only_on: $crate::mistakes!(@cpu $($wcpu)?),
+            }),+],
             only_on: $crate::mistakes!(@cpu $($cpu)?),
             only_waits: $crate::mistakes!(@waits $($cores)?),
         }),+]];
@@ -180,6 +186,10 @@ macro_rules! mistakes {
     (@known "miri") => {};
     (@known $cpu:tt) => {
         compile_error!("a mistake shows only on \"aarch64\", on \"aarch64-linux\", on \"x86_64\", or under \"miri\"");
+    };
+    (@known_witness "linux") => {};
+    (@known_witness $cpu:tt) => {
+        $crate::mistakes!(@known $cpu);
     };
 }
 

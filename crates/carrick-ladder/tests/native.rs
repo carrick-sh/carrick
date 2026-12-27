@@ -720,6 +720,40 @@ fn each_measured_program_does_its_share() {
     }
 }
 
+/// Those whose threads want the same thing write what we expect of them, on real Linux. `trees` lies in an archive, so what Linux says
+/// of it comes from its record: `children.rs`.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn each_timed_thread_does_its_share() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::programs::{
+            InTheWay, Rounds, TIMED, TargetArch, Timed, committed_path,
+        };
+        use std::process::Command;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let once = Rounds(1);
+        let mut ran = Vec::new();
+        for timed in TIMED {
+            let Some(threads @ InTheWay::AtOneLock { .. }) = timed.threads else {
+                continue;
+            };
+            let few = Timed {
+                rounds: Some(once),
+                ..*timed
+            };
+            let program = committed_path(timed.ours().expect("it's one of ours"), arch);
+            let output = Command::new(program).args(few.args()).output();
+            let output = output.expect("Linux runs it");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{}: {said}", timed.name);
+            assert_eq!(said, threads.says(once), "not what {} asks for", timed.name);
+            ran.push(timed.name)
+        }
+        assert_eq!(ran, ["contended", "contended-long"]);
+    }
+}
 /// How `against-docker` runs this line, with three rounds: what it ends with, and what it writes. The shell and its programs are this
 /// host's.
 fn three_rounds(line: &'static str) -> (Option<i32>, String) {
@@ -736,6 +770,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         touches: None,
         pairs: None,
         beside: None,
+        threads: None,
         starts: Starts(1),
         finds: Finds::OnlyItsOwn,
     }

@@ -1,0 +1,516 @@
+//! Tests for random syscall sequence generation, validation, known rules, and fixed-seed proof (#5193).
+use carrick_ladder::{
+    programs::TargetArch,
+    random::{
+        CompareResult, DiffKind, MismatchKind, OP_PIPE2, OP_POLL, OP_WRITE, OutcomeStatus,
+        PTR_NOWHERE, PTR_VALID, RuleCounts, Sequence, Step, StoppedReason,
+        compare_outcomes_for_linux, count_arm64_omitted_half_bytes, exceeds_discard_limit,
+        generate_pipes,
+    },
+};
+
+fn step(op: u8) -> Step {
+    Step {
+        op,
+        flags: PTR_VALID,
+        slot_a: 255,
+        slot_b: 255,
+        slot_out: 255,
+        slot_out2: 255,
+        aux: 0,
+        arg0: 0,
+        arg1: 0,
+        arg2: 0,
+        arg3: 0,
+    }
+}
+
+/// No mistake: checks determinism of the PRNG sequence generator, the deliberate hanging share,
+/// and the actual-output arm64 omitted-byte counter.
+#[test]
+fn random_sequence_generation_is_deterministic() {
+    let a = generate_pipes(42, TargetArch::X86_64);
+    let b = generate_pipes(42, TargetArch::X86_64);
+    assert_eq!(a, b);
+    assert_eq!(a.encode(), b.encode());
+
+    let c = generate_pipes(43, TargetArch::X86_64);
+    assert_ne!(a, c);
+
+    // `count_arm64_omitted_half_bytes` counts only what `play.rs` actually omitted in its output
+    // (`half=omitted(<n>)` on EFAULT), never from the plan.
+    let sample_out = "\
+0: 0 buf=0000000001000000\n\
+1: -14 half=omitted(7)\n\
+2: 1 half=41a5a5a5\n\
+3: -14 half=omitted(127)\n";
+    assert_eq!(count_arm64_omitted_half_bytes(sample_out), (2, 134));
+    assert_eq!(
+        count_arm64_omitted_half_bytes("0: 1 half=41a5a5a5\n"),
+        (0, 0)
+    );
+}
+
+#[test]
+fn known_rule_poll_after_failed_write_counts_and_is_strict() {
+    // 0: pipe2 -> (s0=0, s1=1)  [pipe A]
+    // 1: pipe2 -> (s2=2, s3=3)  [pipe B]
+    // 2: write(s1, NOWHERE, 10) -> -14  [EFAULT on empty pipe A]
+    // 3: poll([(s0, POLLIN)], nfds=1)   [polls empty pipe A]
+    let mut mk_a = step(OP_PIPE2);
+    mk_a.slot_out = 0;
+    mk_a.slot_out2 = 1;
+    let mut mk_b = step(OP_PIPE2);
+    mk_b.slot_out = 2;
+    mk_b.slot_out2 = 3;
+    let mut bad_write_a = step(OP_WRITE);
+    bad_write_a.slot_a = 1;
+    bad_write_a.flags = PTR_NOWHERE;
+    bad_write_a.arg1 = 10;
+    let mut poll_a = step(OP_POLL);
+    poll_a.slot_a = 0;
+    poll_a.aux = 1;
+    let seq = Sequence {
+        steps: vec![mk_a, mk_b, bad_write_a, poll_a],
+    };
+
+    // Linux 6.12 reports POLLIN (0x0001) on empty pipe A after EFAULT write; carrick reports 0.
+    // Comparison stops at step 3 with `StoppedEarly`, never `Equal`.
+    let linux_6 = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 1 buf=0000000001000100ffffffff00005a5a\n"
+            .to_owned(),
+    };
+    let carrick = Ok(carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 0 buf=0000000001000000ffffffff00005a5a\n"
+            .to_owned(),
+    });
+    let mut rules = RuleCounts::default();
+    assert_eq!(
+        compare_outcomes_for_linux(&seq, &linux_6, &carrick, &mut rules, true),
+        CompareResult::StoppedEarly {
+            step: 3,
+            reason: StoppedReason::Poll,
+        }
+    );
+    assert_eq!(rules.stopped_linux6_poll, 1);
+
+    // On Linux 7.0+, nothing is ever stopped early or excused.
+    let mut rules_7 = RuleCounts::default();
+    assert!(
+        matches!(
+            compare_outcomes_for_linux(&seq, &linux_6, &carrick, &mut rules_7, false),
+            CompareResult::Diff(_)
+        ),
+        "poll rule must never apply on Linux 7.0+"
+    );
+    assert_eq!(rules_7.total_stopped_early(), 0);
+
+    // Other revents bits (e.g. POLLERR = 0x0008) must NOT stop early; must report Diff.
+    let linux_err = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 1 buf=0000000001000800ffffffff00005a5a\n"
+            .to_owned(),
+    };
+    let mut rules_err = RuleCounts::default();
+    assert!(
+        matches!(
+            compare_outcomes_for_linux(&seq, &linux_err, &carrick, &mut rules_err, true),
+            CompareResult::Diff(_)
+        ),
+        "known rule must not excuse other poll bits"
+    );
+
+    // Reviewer's exact scenario: write to pipe A fails with EFAULT, 5 bytes go into pipe B,
+    // Linux says pipe B is readable, carrick says 0 -> must report Diff!
+    let mut write_b = step(OP_WRITE);
+    write_b.slot_a = 3;
+    write_b.arg1 = 5;
+    let mut poll_b = step(OP_POLL);
+    poll_b.slot_a = 2;
+    poll_b.aux = 1;
+    let seq_b = Sequence {
+        steps: vec![mk_a, mk_b, bad_write_a, write_b, poll_b],
+    };
+    let linux_b = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 5\n\
+4: 1 buf=0200000001000100ffffffff00005a5a\n"
+            .to_owned(),
+    };
+    let carrick_b = Ok(carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 5\n\
+4: 0 buf=0200000001000000ffffffff00005a5a\n"
+            .to_owned(),
+    });
+    let mut rules_b = RuleCounts::default();
+    assert!(
+        matches!(
+            compare_outcomes_for_linux(&seq_b, &linux_b, &carrick_b, &mut rules_b, true),
+            CompareResult::Diff(_)
+        ),
+        "known rule must not excuse a diff on another pipe (pipe B)"
+    );
+
+    // Bytes written into pipe A after EFAULT: pipe A is no longer empty, so poll diff must report Diff!
+    let mut write_a = step(OP_WRITE);
+    write_a.slot_a = 1;
+    write_a.arg1 = 5;
+    let seq_a_nonempty = Sequence {
+        steps: vec![mk_a, mk_b, bad_write_a, write_a, poll_a],
+    };
+    let linux_a_nonempty = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 5\n\
+4: 1 buf=0000000001000100ffffffff00005a5a\n"
+            .to_owned(),
+    };
+    let carrick_a_nonempty = Ok(carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "\
+0: 0 buf=0000000001000000\n\
+1: 0 buf=0200000003000000\n\
+2: -14\n\
+3: 5\n\
+4: 0 buf=0000000001000000ffffffff00005a5a\n"
+            .to_owned(),
+    });
+    let mut rules_a_nonempty = RuleCounts::default();
+    assert!(
+        matches!(
+            compare_outcomes_for_linux(
+                &seq_a_nonempty,
+                &linux_a_nonempty,
+                &carrick_a_nonempty,
+                &mut rules_a_nonempty,
+                true
+            ),
+            CompareResult::Diff(_)
+        ),
+        "known rule must not excuse a diff once pipe A is non-empty"
+    );
+}
+
+/// Reviewer's six cases after a failed write and `F_SETPIPE_SZ`:
+/// - On Linux 7.0 (`linux_is_before_7 = false`): EVERY case is reported as `Diff`.
+/// - On Linux 6.12 (`linux_is_before_7 = true`):
+///   - When step 2 (`F_SETPIPE_SZ`) itself differs (`-16` vs `4096`), comparison stops at step 2
+///     with `StoppedEarly` (never `Equal`).
+///   - When step 2 agreed (`4096` on both sides), EVERY later wrong answer is reported as `Diff`
+///     (never `Equal` and never `StoppedEarly`).
+mod review {
+    use super::*;
+    use carrick_ladder::random::{OP_CLOSE, OP_FCNTL, OP_FSTAT, OP_READ, RunOutcome};
+
+    fn out(s: &str) -> RunOutcome {
+        RunOutcome {
+            status: OutcomeStatus::Exited(0),
+            stdout: s.to_owned(),
+        }
+    }
+
+    fn check_six(more: Vec<Step>, l: &str, c: &str, msg: &str) {
+        let mut mk = step(OP_PIPE2);
+        mk.slot_out = 0;
+        mk.slot_out2 = 1;
+        let mut bad = step(OP_WRITE);
+        bad.slot_a = 1;
+        bad.flags = PTR_NOWHERE;
+        bad.arg1 = 10;
+        let mut sz = step(OP_FCNTL);
+        sz.slot_a = 1;
+        sz.arg1 = 1031;
+        sz.arg2 = 4096;
+        let mut steps = vec![mk, bad, sz];
+        steps.extend(more);
+        let seq = Sequence { steps };
+        let head = "0: 0 buf=0000000001000000\n1: -14\n";
+
+        // 1. On Linux 7.0, step 2 differing (-16 vs 4096) AND step 2 agreeing (4096 vs 4096)
+        //    both report `Diff`.
+        let mut rules_7 = RuleCounts::default();
+        let got_7 = compare_outcomes_for_linux(
+            &seq,
+            &out(&format!("{head}2: -16\n{l}")),
+            &Ok(out(&format!("{head}2: 4096\n{c}"))),
+            &mut rules_7,
+            false,
+        );
+        assert!(
+            matches!(got_7, CompareResult::Diff(_)),
+            "Linux 7.0 must report Diff ({msg}): {got_7:?}"
+        );
+        assert_eq!(rules_7.total_stopped_early(), 0);
+
+        // 2. On Linux 6.12, when step 2 differs (-16 vs 4096), comparison stops at step 2 with
+        //    `StoppedEarly` and NEVER reports `Equal`.
+        let mut rules_6_stop = RuleCounts::default();
+        let got_6_stop = compare_outcomes_for_linux(
+            &seq,
+            &out(&format!("{head}2: -16\n{l}")),
+            &Ok(out(&format!("{head}2: 4096\n{c}"))),
+            &mut rules_6_stop,
+            true,
+        );
+        assert_eq!(
+            got_6_stop,
+            CompareResult::StoppedEarly {
+                step: 2,
+                reason: StoppedReason::SetPipeSz,
+            },
+            "stopped early must not count as equal ({msg})"
+        );
+        assert_eq!(rules_6_stop.stopped_linux6_setpipe_sz, 1);
+
+        // 3. On Linux 6.12, when step 2 agreed (4096 vs 4096), the wrong answer at step 3+
+        //    is NEVER excused or stopped early; it must report `Diff`.
+        let mut rules_6_later = RuleCounts::default();
+        let got_6_later = compare_outcomes_for_linux(
+            &seq,
+            &out(&format!("{head}2: 4096\n{l}")),
+            &Ok(out(&format!("{head}2: 4096\n{c}"))),
+            &mut rules_6_later,
+            true,
+        );
+        assert!(
+            matches!(got_6_later, CompareResult::Diff(_)),
+            "Linux 6.12 must report Diff for later wrong answer ({msg}): {got_6_later:?}"
+        );
+        assert_eq!(rules_6_later.total_stopped_early(), 0);
+    }
+
+    #[test]
+    fn a_wrong_flag() {
+        let mut s = step(OP_FCNTL);
+        s.slot_a = 1;
+        s.arg1 = 3;
+        check_six(vec![s], "3: 1025\n", "3: 1\n", "F_GETFL without O_APPEND");
+    }
+
+    /// No mistake: shares the `StoppedEarlyCountsAsEqual` check with `review::a_wrong_flag`
+    /// and guards against excusing a mismatched `read` buffer after a failed write.
+    #[test]
+    fn wrong_bytes() {
+        let mut w = step(OP_WRITE);
+        w.slot_a = 1;
+        w.arg1 = 5;
+        let mut r = step(OP_READ);
+        r.slot_a = 0;
+        r.arg1 = 5;
+        check_six(
+            vec![w, r],
+            "3: 5\n4: 5 buf=0102030405\n",
+            "3: 5\n4: 5 buf=ffffffffff\n",
+            "read gives other bytes",
+        );
+    }
+
+    /// No mistake: guards against excusing `close` returning `EBADF` after a failed write.
+    #[test]
+    fn a_close_that_fails() {
+        let mut s = step(OP_CLOSE);
+        s.slot_a = 1;
+        check_six(vec![s], "3: 0\n", "3: -9\n", "close answers EBADF");
+    }
+
+    /// No mistake: guards against excusing `fstat` returning `EFAULT` after a failed write.
+    #[test]
+    fn a_wrong_fstat() {
+        let mut s = step(OP_FSTAT);
+        s.slot_a = 0;
+        check_six(
+            vec![s],
+            "3: 0 buf=00\n",
+            "3: -14 buf=a5\n",
+            "fstat answers EFAULT",
+        );
+    }
+
+    /// No mistake: guards against excusing `poll` missing 5 bytes after a failed write.
+    #[test]
+    fn a_poll_that_misses_bytes() {
+        let mut w = step(OP_WRITE);
+        w.slot_a = 1;
+        w.arg1 = 5;
+        let mut p = step(OP_POLL);
+        p.slot_a = 0;
+        p.aux = 1;
+        check_six(
+            vec![w, p],
+            "3: 5\n4: 1 buf=0000000001000100ffffffff00005a5a\n",
+            "3: 5\n4: 0 buf=0000000001000000ffffffff00005a5a\n",
+            "poll misses 5 bytes",
+        );
+    }
+
+    /// No mistake: guards against confusing `pipe2` flags=0 with fd 0 after a failed write.
+    #[test]
+    fn another_pipe2() {
+        let mut p = step(OP_PIPE2);
+        p.slot_out = 5;
+        p.slot_out2 = 6;
+        check_six(
+            vec![p],
+            "3: 0 buf=0200000003000000\n",
+            "3: -24 buf=a5a5a5a5a5a5a5a5\n",
+            "new pipe2 answers EMFILE",
+        );
+    }
+}
+
+#[test]
+fn invalid_outcomes_never_count_as_agreement() {
+    let seq = Sequence {
+        steps: vec![step(OP_PIPE2)],
+    };
+    let bad = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(12),
+        stdout: String::new(),
+    };
+    let mut rules = RuleCounts::default();
+    assert_eq!(
+        compare_outcomes_for_linux(&seq, &bad, &Ok(bad.clone()), &mut rules, true),
+        CompareResult::Diff(DiffKind {
+            op: None,
+            kind: MismatchKind::InvalidOutcome,
+        }),
+        "both exited 12 must not count as agreement"
+    );
+
+    let short_zero = carrick_ladder::random::RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: String::new(),
+    };
+    assert_eq!(
+        compare_outcomes_for_linux(&seq, &short_zero, &Ok(short_zero.clone()), &mut rules, true),
+        CompareResult::Diff(DiffKind {
+            op: None,
+            kind: MismatchKind::InvalidOutcome,
+        }),
+        "exited 0 with missing step lines must not count as agreement"
+    );
+}
+
+#[test]
+fn discard_rate_limit_enforces_one_in_hundred() {
+    assert!(!exceeds_discard_limit(0, 100));
+    assert!(!exceeds_discard_limit(1, 100));
+    assert!(
+        exceeds_discard_limit(2, 100),
+        "over 1 in 100 discarded must fail"
+    );
+}
+
+/// Runs the fixed descriptor/pipe seeds against both real Linux and carrick, holding the 1-in-100
+/// discard limit and stopped-early limit, verifying deliberate hanging sequences wait forever on
+/// both sides, and catching all 14 planted descriptor/pipe mistakes (the 10 existing ones plus the
+/// 4 reviewer mistakes).
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn fixed_seeds_match_linux() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_bare::{HangLimit, alone, build_kernel};
+        use carrick_ladder::{
+            random::{
+                FIXED_SEEDS, HANG_SHARE_DENOM, NativeResult, PlayRunner, compare_outcomes,
+                exceeds_stopped_early_limit, format_diff, shrink,
+            },
+            run::watched,
+        };
+        use std::{sync::LazyLock, time::Duration};
+
+        static KERNEL: LazyLock<Vec<u8>> =
+            LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+
+        alone(HangLimit::secs(180), || {
+            let sys = carrick::System::from_kernel_file(KERNEL.clone());
+            let machine = carrick::Machine::builder(sys)
+                .cpus(1)
+                .memory(64 << 20)
+                .start(Duration::from_secs(30))
+                .expect("start carrick machine");
+            let mut runner = PlayRunner::with_machine(watched(machine), KERNEL.clone())
+                .expect("start PlayRunner");
+            let arch = runner.arch();
+            let mut rules = RuleCounts::default();
+            let mut discarded_seeds: Vec<u64> = Vec::new();
+            let mut both_hung = 0u64;
+            let expected_hangs = FIXED_SEEDS
+                .iter()
+                .filter(|&&s| s.is_multiple_of(HANG_SHARE_DENOM))
+                .count() as u64;
+
+            for &seed in FIXED_SEEDS {
+                let seq = generate_pipes(seed, arch);
+                let linux = match runner.run_native_checked(&seq) {
+                    NativeResult::Ok(o) => o,
+                    NativeResult::NonDeterministic => {
+                        discarded_seeds.push(seed);
+                        continue;
+                    }
+                    NativeResult::Error(e) => {
+                        panic!("native runner error on seed {seed}: {e}");
+                    }
+                };
+                let carrick = runner.run_carrick(&seq);
+                if linux.status == OutcomeStatus::DidNotEnd
+                    && matches!(&carrick, Ok(c) if c.status == OutcomeStatus::DidNotEnd)
+                {
+                    both_hung += 1;
+                }
+                if let CompareResult::Diff(kind) =
+                    compare_outcomes(&seq, &linux, &carrick, &mut rules)
+                {
+                    let mismatch = shrink(&mut runner, seed, &seq, kind, linux, carrick);
+                    panic!(
+                        "fixed seed mismatch on seed {seed}:\n{}",
+                        format_diff(&mismatch)
+                    );
+                }
+            }
+            let discarded = discarded_seeds.len() as u64;
+            assert!(
+                !exceeds_discard_limit(discarded, FIXED_SEEDS.len() as u64),
+                "discarded {discarded}/{} (> 1%), seeds={discarded_seeds:?}",
+                FIXED_SEEDS.len()
+            );
+            let stopped = rules.total_stopped_early();
+            assert!(
+                !exceeds_stopped_early_limit(stopped, FIXED_SEEDS.len() as u64),
+                "not compared to end {stopped}/{} (> 1%): {rules}",
+                FIXED_SEEDS.len()
+            );
+            assert_eq!(
+                both_hung, expected_hangs,
+                "deliberate hanging seeds must wait forever on both Linux and carrick"
+            );
+        });
+    }
+}

@@ -350,6 +350,9 @@ carrick_wire::mistakes! {
     /// The workflow starts the parts of the tests, but for one that another line takes away.
     APartOfTheChecksIsLeftOut => ["carrick-ladder part::tests::a_workflow_that_leaves_a_part_out_is_noticed"
         says "left out"];
+    /// A file looks like tests, and no program has it. Nobody says so.
+    AFileOfTestsIsLost => ["carrick-ladder part::tests::a_file_of_tests_that_nobody_compiles_is_noticed"
+        says "nobody compiles these"];
     /// The build script overlooks a program's file, so nobody runs that program.
     AFileIsLeftOut => ["carrick-ladder every_file_is_found_and_formatted" says "the files, and what we know"];
     /// It sees that something is wrong with a file, and builds.
@@ -497,6 +500,17 @@ carrick_wire::mistakes! {
     /// A `vfork` beside a busy thread is what the old carrick was so slow at, and a `fork` is timed in its place.
     AVforkIsTimedAsAFork => ["carrick-ladder programs::tests::whoever_has_a_busy_thread_is_told_all"
         says "what they are told"];
+    /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
+    OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
+        says "what the threads are told"];
+    /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
+    ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
+        only_on "x86_64";
+    /// One thread runs through before the next has begun, and the lock seems to be fast. Nobody sees that it had no work.
+    NobodyHearsOfTheCalls => ["carrick-ladder times::tests::a_turn_says_what_was_taken" says "5000 calls"];
+    /// The tree that each thread keeps is forgotten, so what is right looks wrong.
+    TheKeptTreeIsForgotten => ["carrick-ladder trees_writes_what_its_record_says" says "not what trees asks for",
+        "carrick-ladder each_timed_program_runs" says "trees"];
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];
@@ -601,4 +615,16 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
+    /// The known Linux 6.12 poll-after-failed-write rule excuses any poll revents mismatch.
+    KnownRuleExcusesAnyPollDiff => ["carrick-ladder known_rule_poll_after_failed_write_counts_and_is_strict"
+        says "known rule must not excuse other poll bits"];
+    /// The 1-in-100 discarded-sequence limit is ignored.
+    DiscardLimitIgnored => ["carrick-ladder discard_rate_limit_enforces_one_in_hundred"
+        says "over 1 in 100 discarded must fail"];
+    /// Two players that both exit early with a non-zero error code count as agreement.
+    InvalidOutcomeCountsAsEqual => ["carrick-ladder invalid_outcomes_never_count_as_agreement"
+        says "both exited 12 must not count as agreement"];
+    /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
+    StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
+        says "stopped early must not count as equal"];
 }
