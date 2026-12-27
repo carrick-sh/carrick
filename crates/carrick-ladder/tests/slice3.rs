@@ -25,7 +25,7 @@ use std::{
     io::Read,
     sync::{LazyLock, mpsc::channel},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// It checks its own laws.
@@ -145,6 +145,78 @@ fn all_of(which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static)
 #[test]
 fn cases_that_run_already() {
     all_of(|arch| named::asked(named::run_already(arch)))
+}
+/// `restarts` so many times, one after the other in one machine, on each number of CPUs. Its threads add to the numbers of their CPUs
+/// without a lock, and one addition that is missing or too much in any round is a sequence that wasn't left as it should.
+fn restarts_is_right(rounds: u32) {
+    const EACH: [u32; 2] = [2, 4];
+    LazyLock::force(&KERNEL);
+    let arch = TargetArch::host().expect("one of our two CPUs");
+    let its = |one: &&Case| one.name == "restarts";
+    for cpus in EACH {
+        // So long for each round, and not for all of them, so whoever hangs is noticed as soon in many rounds as in few.
+        let limit = HangLimit::secs(60 + 3 * u64::from(rounds));
+        carrick_bare::alone(limit, move || {
+            let early = SLICES
+                .iter()
+                .find(|early| early.run(arch).any(|one| its(&one)));
+            let early = early.expect("it's on a list");
+            let case = early.run(arch).find(its).expect("it's on this one");
+            let image = ForCarrick::new(early, arch).expect("its image");
+            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+            let linux = early_record_of(case, arch, &now).expect("its record");
+            let kernel = System::from_kernel_file(KERNEL.clone());
+            let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+            let machine = machine.start(HANGS).expect("a machine");
+            let begin = Instant::now();
+            for round in 1..=rounds {
+                let running = machine.run(image.launch(case)).expect("it starts");
+                let (tell, ended) = channel();
+                let waits = thread::spawn(move || tell.send(running.wait_with_output()));
+                let Ok(output) = ended.recv_timeout(HANGS) else {
+                    panic!(
+                        "round {round} on {cpus} CPUs hasn't ended\n{}",
+                        machine.give_up()
+                    )
+                };
+                waits.join().expect("it has told us").expect("we listen");
+                let output = output.expect("it runs");
+                let here = RunDigest::of(
+                    status(output.end),
+                    &output.stdout.bytes,
+                    &output.stderr.bytes,
+                );
+                if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
+                    panic!("round {round} on {cpus} CPUs: not as on Linux: {why:?}")
+                }
+            }
+            println!(
+                "{rounds} of {rounds} rounds on {cpus} CPUs are as on Linux, in {:.1?}",
+                begin.elapsed()
+            );
+            let counts = machine.shutdown_counted(Duration::ZERO);
+            assert_eq!(
+                left(&counts.expect("every CPU halts")),
+                [0; 3],
+                "what is left"
+            )
+        })
+    }
+}
+/// `docs/design/SLICE4.md`, 4.13, wants a thousand rounds on each backend. A pull request takes this much.
+///
+/// No mistake: `cases_that_run_already` has the same program, and this is only more rounds of it.
+#[test]
+fn restarts_is_right_fifty_times() {
+    restarts_is_right(50)
+}
+/// The whole one.
+///
+/// No mistake: as above.
+#[test]
+#[ignore = "it takes minutes, and is wanted once on each backend"]
+fn restarts_is_right_a_thousand_times() {
+    restarts_is_right(1_000)
 }
 #[test]
 #[ignore = "it may ask a registry on the internet"]
