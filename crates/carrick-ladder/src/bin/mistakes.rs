@@ -168,7 +168,7 @@ fn main() -> ExitCode {
                 cargo.env("MIRIFLAGS", flags).args([NIGHTLY, "miri"]);
                 cargo.args(["test", "--locked", "--no-fail-fast", "-p", package]);
                 cargo.args(only_with(&tests, test));
-                cargo.args(["--", "--exact", path]);
+                cargo.args(["--", "--exact", "--nocapture", path]);
                 match plant {
                     Some(name) => cargo.env("CARRICK_PLANTED", name),
                     None => cargo.env_remove("CARRICK_PLANTED"),
