@@ -6,6 +6,7 @@ use super::*;
 use carrick_arch::PAGE;
 use carrick_ladder::{
     alone::{alone, stops},
+    barrier::Barrier,
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
@@ -17,7 +18,11 @@ use carrick_sync::{Node, Observer};
 use std::{
     collections::BTreeMap,
     iter,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::yield_now,
     vec::Vec,
 };
 
@@ -394,6 +399,17 @@ fn many_numbers_hold_nobody_up() {
                 assert!(steps <= limit, "too many steps in one hold: {steps} past {many} numbers");
                 assert_eq!(steps, exactly, "steps past {many} numbers");
                 taken.push(child);
+                last_was(at, HIGHEST);
+                let (thread, thread_steps) = Fake::longest_hold(|| {
+                    first.expects_a_thread(at, Begins::AtOnce).ok().expect("a thread number")
+                });
+                assert_eq!(thread.tid(), Tid::first_of(pid(AND_THEN + many + 1)));
+                assert!(
+                    thread_steps <= limit,
+                    "too many steps in one hold: {thread_steps} past {many} numbers for a thread"
+                );
+                assert_eq!(thread_steps, exactly, "thread steps past {many} numbers");
+                first.never_comes_a_thread(at, thread);
                 taken.into_iter()
                     .for_each(|child| first.never_comes(at, child));
                 Member::never_ran(&first, &mut at.lend());
@@ -2074,4 +2090,426 @@ fn kill_past_others_stays_within_hold_budget() {
             });
         },
     )
+}
+/// As after `clone` for another thread of `of`.
+fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
+    let new = of.expects_a_thread(at, Begins::AtOnce).ok().expect("memory");
+    let tid = new.tid();
+    of.family.known.with(at, |known, _| {
+        let its = known.people.get_mut(&new.number).expect("its number");
+        its.person = Person::Thread { of: of.pid };
+    });
+    tid
+}
+
+fn come(meeting: &Barrier) {
+    let waits = || {
+        yield_now();
+        true
+    };
+    assert!(meeting.come(2, waits))
+}
+
+/// Looking up a thread's `About` and deciding whether it belongs to the caller (`get_robust_list`) must happen in one hold of the
+/// family's lock. Otherwise a sibling that leaves right after the first hold turns its own process into another one, or a reused
+/// number lets another non-dumpable process pass for this one.
+#[test]
+fn a_threads_about_is_found_in_one_hold() {
+    alone("family::tests::a_threads_about_is_found_in_one_hold", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        let first_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let other_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let tid_slot: Mutex<Option<Tid>> = Mutex::new(None);
+        let meeting = Barrier::new();
+        struct Seen {
+            met1: bool,
+            its1: bool,
+            is_mine1: bool,
+            met2: bool,
+            its2: bool,
+            is_mine2: bool,
+        }
+        let results: Mutex<Option<Seen>> = Mutex::new(None);
+        Fake::run(setup, |cpu, at, _| {
+            if cpu.0 == 0 {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let other = has_a_child(at, &first);
+                let own_tid = has_a_thread(at, &first);
+                *first_slot.lock().unwrap() = Some(first.clone());
+                *other_slot.lock().unwrap() = Some(other.clone());
+                *tid_slot.lock().unwrap() = Some(own_tid);
+                come(&meeting);
+                // Case 1: own second thread leaves at the first lock release.
+                let mut met1 = false;
+                let meet1 = || {
+                    come(&meeting);
+                    come(&meeting);
+                    met1 = true;
+                    true
+                };
+                let (its1, is_mine1) = Fake::during_if(Place::Opens, meet1, || {
+                    match first.finds(at, Some(own_tid)) {
+                        Some(FoundAbout::Mine(_)) => (true, true),
+                        Some(FoundAbout::Another(_)) => (true, false),
+                        None => (false, false),
+                    }
+                });
+                // Case 2: another process's thread leaves and this process reuses its number.
+                let other_tid = has_a_thread(at, &other);
+                *tid_slot.lock().unwrap() = Some(other_tid);
+                come(&meeting);
+                let mut met2 = false;
+                let meet2 = || {
+                    come(&meeting);
+                    come(&meeting);
+                    met2 = true;
+                    true
+                };
+                let (its2, is_mine2) = Fake::during_if(Place::Opens, meet2, || {
+                    match first.finds(at, Some(other_tid)) {
+                        Some(FoundAbout::Mine(_)) => (true, true),
+                        Some(FoundAbout::Another(_)) => (true, false),
+                        None => (false, false),
+                    }
+                });
+                come(&meeting);
+                *results.lock().unwrap() = Some(Seen {
+                    met1,
+                    its1,
+                    is_mine1,
+                    met2,
+                    its2,
+                    is_mine2,
+                });
+                first.thread_goes(&mut at.lend(), other_tid);
+                goes(&other, &mut at.lend(), end_of(other.pid));
+                let _ = first.children.with(at, |all, _| all.take(&just(other.pid)));
+                first.forgets(at, other.pid);
+                Member::never_ran(&first, &mut at.lend());
+                *first_slot.lock().unwrap() = None;
+                *other_slot.lock().unwrap() = None;
+                drop(other);
+                drop(first);
+                own_errands(&mut at.lend());
+                assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+                assert_eq!((ALL.abouts.live(), ALL.memories.live()), (0, 0));
+            } else {
+                come(&meeting);
+                let first = first_slot.lock().unwrap().clone().unwrap();
+                let other = other_slot.lock().unwrap().clone().unwrap();
+                let own_tid = tid_slot.lock().unwrap().unwrap();
+                come(&meeting);
+                first.thread_goes(&mut at.lend(), own_tid);
+                come(&meeting);
+                come(&meeting);
+                let other_tid = tid_slot.lock().unwrap().unwrap();
+                come(&meeting);
+                other.thread_goes(&mut at.lend(), other_tid);
+                let before = pid(other_tid.get() - 1);
+                first.family.known.with(at, |known, _| known.last = before);
+                let reused = has_a_thread(at, &first);
+                assert_eq!(reused, other_tid, "reused the same thread number");
+                come(&meeting);
+                drop(other);
+                drop(first);
+                own_errands(&mut at.lend());
+                come(&meeting);
+            }
+        });
+        let seen = results.lock().unwrap().take().unwrap();
+        assert!(seen.met1 && seen.met2, "the two CPUs never met");
+        assert!(seen.its1, "the own thread was there");
+        assert!(seen.is_mine1, "own thread became another process after it left");
+        assert!(seen.its2, "the other thread was there");
+        assert!(
+            !seen.is_mine2,
+            "another process passed for this one after number reuse"
+        );
+    })
+}
+
+/// Resolving a thread for `tkill` or `tgkill` and acting on its process must happen in one hold of the family's lock. Otherwise the
+/// thread can leave in between, and the signal still reaches the process after the thread is gone.
+#[test]
+fn a_signal_to_a_thread_finds_it_in_one_hold() {
+    alone("family::tests::a_signal_to_a_thread_finds_it_in_one_hold", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        let first_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let tid_slot: Mutex<Option<Tid>> = Mutex::new(None);
+        let gone = AtomicBool::new(false);
+        let meeting = Barrier::new();
+        struct Reached {
+            met: bool,
+            found: bool,
+            acted_after_gone: bool,
+            seen: Option<Who>,
+        }
+        let results: Mutex<Option<Reached>> = Mutex::new(None);
+        Fake::run(setup, |cpu, at, _| {
+            if cpu.0 == 0 {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let tid = has_a_thread(at, &first);
+                *first_slot.lock().unwrap() = Some(first.clone());
+                *tid_slot.lock().unwrap() = Some(tid);
+                come(&meeting);
+                let mut met = false;
+                let meet = || {
+                    come(&meeting);
+                    come(&meeting);
+                    met = true;
+                    true
+                };
+                let mut acted_after_gone = false;
+                let mut seen = None;
+                let found = Fake::during_if(Place::Opens, meet, || {
+                    let process = Some(Tid::first_of(first.pid));
+                    first.reaches(at, process, tid, |_, who, _| {
+                        acted_after_gone = gone.load(Ordering::Acquire);
+                        seen = Some(who);
+                    })
+                });
+                come(&meeting);
+                *results.lock().unwrap() = Some(Reached {
+                    met,
+                    found,
+                    acted_after_gone,
+                    seen,
+                });
+                Member::never_ran(&first, &mut at.lend());
+                *first_slot.lock().unwrap() = None;
+                drop(first);
+                own_errands(&mut at.lend());
+                assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+                assert_eq!((ALL.abouts.live(), ALL.memories.live()), (0, 0));
+            } else {
+                come(&meeting);
+                let first = first_slot.lock().unwrap().clone().unwrap();
+                let tid = tid_slot.lock().unwrap().unwrap();
+                come(&meeting);
+                first.thread_goes(&mut at.lend(), tid);
+                gone.store(true, Ordering::Release);
+                come(&meeting);
+                drop(first);
+                own_errands(&mut at.lend());
+                come(&meeting);
+            }
+        });
+        let reached = results.lock().unwrap().take().unwrap();
+        assert!(reached.met, "the two CPUs never met");
+        assert!(reached.found, "the thread was there");
+        assert_eq!(
+            reached.seen,
+            Some(Who {
+                process: Pid::FIRST,
+                thread: Tid::new(2).unwrap(),
+            }),
+            "which process and thread were reached"
+        );
+        assert!(
+            !reached.acted_after_gone,
+            "a signal reached a thread after it had left"
+        );
+    })
+}
+
+/// `Known::find` distinguishes living processes, ended processes, second threads, unborn numbers and names kept only for a group.
+/// `setpgid` (`Member::moves`) refuses a second thread's number with `Stays::IsAThread` (`EINVAL`), even on a child that could move.
+#[test]
+fn known_find_and_setpgid_for_a_thread() {
+    alone("family::tests::known_find_and_setpgid_for_a_thread", || {
+        first_process(|at, first| {
+            let child = has_a_child(at, first);
+            let child_tid = has_a_thread(at, &child);
+            let unborn = first
+                .expects(at, Tid::first_of(first.pid), CHLD, Memory::Copied)
+                .ok()
+                .expect("memory");
+            let dead = has_a_child(at, first);
+            let leader = has_a_child(at, first);
+            let group_member = has_a_child(at, &leader);
+            // `leader` makes a group that outlives it, so its number becomes `Person::OnlyAName`.
+            assert_eq!(
+                leader.moves(at, ToGroup { who: None, group: None }),
+                Ok(())
+            );
+            assert_eq!(
+                leader.moves(
+                    at,
+                    ToGroup {
+                        who: Some(Tid::first_of(group_member.pid)),
+                        group: Some(Group::made_by(leader.pid)),
+                    }
+                ),
+                Ok(())
+            );
+            goes(&dead, &mut at.lend(), end_of(dead.pid));
+            goes(&leader, &mut at.lend(), end_of(leader.pid));
+            let _ = first.children.with(at, |all, _| all.take(&just(leader.pid)));
+            first.forgets(at, leader.pid);
+
+            assert_eq!(
+                first.find(at, Tid::first_of(child.pid)),
+                Some(Who {
+                    process: child.pid,
+                    thread: Tid::first_of(child.pid),
+                })
+            );
+            assert_eq!(
+                first.find(at, child_tid),
+                Some(Who {
+                    process: child.pid,
+                    thread: child_tid,
+                })
+            );
+            assert_eq!(
+                first.find(at, Tid::first_of(dead.pid)),
+                Some(Who {
+                    process: dead.pid,
+                    thread: Tid::first_of(dead.pid),
+                })
+            );
+            assert_eq!(first.find(at, Tid::first_of(unborn.member().pid())), None);
+            assert_eq!(first.find(at, Tid::first_of(leader.pid)), None);
+            assert_eq!(first.find(at, Tid::new(HIGHEST + 1).unwrap()), None);
+
+            // `reaches` requires the right process when one is named, and finds a dead process too.
+            let mut got = None;
+            assert!(first.reaches(at, Some(Tid::first_of(child.pid)), child_tid, |_, who, _| {
+                got = Some(who)
+            }));
+            assert_eq!(
+                got,
+                Some(Who {
+                    process: child.pid,
+                    thread: child_tid,
+                })
+            );
+            assert!(!first.reaches(at, Some(child_tid), child_tid, |_, _, _| {}));
+            assert!(!first.reaches(at, Some(Tid::first_of(first.pid)), child_tid, |_, _, _| {}));
+            assert!(first.reaches(
+                at,
+                Some(Tid::first_of(dead.pid)),
+                Tid::first_of(dead.pid),
+                |_, _, found| assert!(matches!(found, Found::Over))
+            ));
+
+            // `setpgid` refuses a second thread's number even when its process could move.
+            assert_eq!(
+                first.moves(
+                    at,
+                    ToGroup {
+                        who: Some(child_tid),
+                        group: None,
+                    }
+                ),
+                Err(Stays::IsAThread),
+                "setpgid on a second thread"
+            );
+            assert_eq!(
+                child.moves(
+                    at,
+                    ToGroup {
+                        who: Some(child_tid),
+                        group: None,
+                    }
+                ),
+                Err(Stays::IsAThread),
+                "setpgid on a second thread"
+            );
+            // Moving the child by its process number still works.
+            assert_eq!(
+                first.moves(
+                    at,
+                    ToGroup {
+                        who: Some(Tid::first_of(child.pid)),
+                        group: None,
+                    }
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                first.belongs(at, Some(child_tid)),
+                Some(Belongs {
+                    group: Group::made_by(child.pid),
+                    session: Session::made_by(Pid::FIRST),
+                })
+            );
+
+            // Clean up.
+            child.thread_goes(&mut at.lend(), child_tid);
+            assert_eq!(first.find(at, child_tid), None);
+            first.never_comes(at, unborn);
+            goes(&group_member, &mut at.lend(), end_of(group_member.pid));
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            for one in [dead.pid, group_member.pid, child.pid] {
+                let _ = first.children.with(at, |all, _| all.take(&just(one)));
+                first.forgets(at, one);
+            }
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
+
+/// `signal::tkill` and `signal::tgkill` themselves resolve and check a thread in a single hold of the family's lock, so reverting
+/// either call to a lookup followed by `send` is noticed even if `Member::reaches` stays intact.
+#[test]
+fn tkill_finds_a_thread_in_one_hold() {
+    use crate::{Arg, Arguments};
+    alone("family::tests::tkill_finds_a_thread_in_one_hold", || {
+        first_process(|at, first| {
+            let tid = has_a_thread(at, first);
+            let z = || Arg::new(0);
+            let tkill_args =
+                signal::TkillArgs::of([Arg::new(tid.get().into()), z(), z(), z(), z(), z()]);
+            let mut opens = 0usize;
+            let got = Fake::during_if(
+                Place::Opens,
+                || {
+                    opens += 1;
+                    false
+                },
+                || signal::tkill(at, first, tkill_args),
+            );
+            assert!(got.is_ok(), "tkill(tid, 0) finds the thread");
+            assert_eq!(opens, 1, "tkill must look up in one hold of the family's lock");
+
+            let tgkill_args = signal::TgkillArgs::of([
+                Arg::new(first.pid.get().into()),
+                Arg::new(tid.get().into()),
+                z(),
+                z(),
+                z(),
+                z(),
+            ]);
+            let mut opens = 0usize;
+            let got = Fake::during_if(
+                Place::Opens,
+                || {
+                    opens += 1;
+                    false
+                },
+                || signal::tgkill(at, first, tgkill_args),
+            );
+            assert!(got.is_ok(), "tgkill(pid, tid, 0) finds the thread");
+            assert_eq!(
+                opens, 1,
+                "tgkill must look up in one hold of the family's lock"
+            );
+
+            first.thread_goes(&mut at.lend(), tid);
+            assert_eq!(taken(at, first), []);
+        })
+    })
 }

@@ -364,9 +364,31 @@ carrick_wire::mistakes! {
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
     /// Whoever names a second thread of a process hears that nobody has that number.
-    NobodyHasASecondThread => ["carrick-ladder threads::a_threads_number_goes_last"
-        says "who has the thread's number"];
+    NobodyHasASecondThread => [
+        "carrick-ladder threads::a_threads_number_goes_last" says "who has the thread's number",
+        "carrick-ladder threads::a_threads_number_names_its_process"
+            says "nobody has come to place",
+        "carrick-ladder threads::a_signal_to_a_second_thread_ends_its_process"
+            says "kill to a second thread ends its process"];
     /// A thread has gone, and its number still stands for its process.
     AThreadsNumberStaysTaken => ["carrick-ladder threads::a_threads_number_goes_last"
         says "a number is still taken, and the whole family has gone"];
+    /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
+    AThreadsNumberIsAProcess => [
+        "carrick-guest-linux family::tests::known_find_and_setpgid_for_a_thread"
+            says "setpgid on a second thread",
+        "carrick-ladder threads::a_threads_number_goes_last" says "who has the thread's number",
+        "carrick-ladder threads::a_threads_number_names_its_process"
+            says "nobody has come to place"];
+    /// `get_robust_list` looks up a thread's `About` in one hold of the family's lock and checks whether it is this process in a second
+    /// hold. A thread that leaves or whose number is reused in between changes the answer.
+    AboutIsCheckedTwice => ["carrick-guest-linux family::tests::a_threads_about_is_found_in_one_hold"
+        says "own thread became another process after it left"];
+    /// `tkill` and `tgkill` resolve a thread's number in one hold of the family's lock and send the signal in a second hold. If the
+    /// thread leaves in between, the signal still reaches its process.
+    TkillLooksTwice => [
+        "carrick-guest-linux family::tests::a_signal_to_a_thread_finds_it_in_one_hold"
+            says "a signal reached a thread after it had left",
+        "carrick-guest-linux family::tests::tkill_finds_a_thread_in_one_hold"
+            says "one hold of the family's lock"];
 }

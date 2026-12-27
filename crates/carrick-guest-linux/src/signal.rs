@@ -6,7 +6,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::Remains,
+    family::{Found, Member, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
@@ -14,8 +14,7 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
-    Word,
+    Cpu, Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom, Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
@@ -472,20 +471,12 @@ arguments! {
 }
 /// tkill(2). No such number is EINVAL. Then it goes like `kill`: nobody there (ESRCH) comes before a bad signal (EINVAL).
 pub(crate) fn tkill<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    let process = me.process.family.member.process_of(&mut cx.at, thread);
-    let process = process.ok_or(Errno::ESRCH)?;
-    send(
-        cx,
-        me,
-        Whom::One(process),
-        args.signal.read(),
-        To::Thread(thread),
-    )
+    send_to_thread(at, member, None, thread, args.signal.read())
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -497,22 +488,64 @@ arguments! {
 }
 /// tgkill(2). A thread of another process is nobody (ESRCH), and that also comes before a bad signal.
 pub(crate) fn tgkill<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
     args: TgkillArgs,
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
-    let is_its = |process: &Pid| Tid::first_of(*process) == first || wrong!(AnyProcessHasTheThread);
-    let process = me.process.family.member.process_of(&mut cx.at, thread);
-    let process = process.filter(is_its);
-    let process = process.ok_or(Errno::ESRCH)?;
-    send(
-        cx,
-        me,
-        Whom::One(process),
-        args.signal.read(),
-        To::Thread(thread),
-    )
+    let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
+    send_to_thread(at, member, process, thread, args.signal.read())
+}
+/// As [`send`], for one thread, found and reached in one hold of the family's lock.
+fn send_to_thread<S: Sys>(
+    at: &mut At<'_, Top>,
+    member: &Member<S>,
+    process: Option<Tid>,
+    thread: Tid,
+    signal: Result<Option<Signal>, Errno>,
+) -> Result<(), Early> {
+    if wrong!(ABadSignalComesFirst) {
+        signal?;
+    }
+    let mut sent = Ok(());
+    let mut more: Option<(
+        carrick_mem::Ref<Member<S>>,
+        carrick_mem::Ref<Process<S>>,
+        state::Walk,
+    )> = None;
+    let found = member.reaches(at, process, thread, |at, _, found| {
+        if let (Ok(Some(signal)), Found::Lives { member, process }) = (signal, found) {
+            let proc_ref = must(
+                process,
+                "somebody runs before the first process has a thread",
+            );
+            let mut budget = state::Budget::ONE_HOLD;
+            let walk = state::Walk::deliver(&member.signals, signal, To::Thread(thread));
+            match member.signals.step_walk(at, proc_ref, walk, &mut budget) {
+                Ok(Some(walk)) => more = Some((member.clone(), proc_ref.clone(), walk)),
+                Ok(None) => {}
+                Err(why) => sent = Err(why),
+            }
+        }
+    });
+    if let Some((member, proc_ref, mut walk)) = more {
+        loop {
+            let mut budget = state::Budget::ONE_HOLD;
+            match member.signals.step_walk(at, &proc_ref, walk, &mut budget) {
+                Ok(Some(next)) => walk = next,
+                Ok(None) => break,
+                Err(why) => {
+                    sent = Err(why);
+                    break;
+                }
+            }
+        }
+    }
+    if !found {
+        return Err(Errno::ESRCH.into());
+    }
+    signal?;
+    Ok(sent?)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {
