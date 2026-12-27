@@ -50,7 +50,7 @@ pub const RUN: [Part; 8] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("killed_calls"), ladder("space")],
+        files: &[ladder("space")],
         long: &[(
             ladder("children"),
             "nothing_is_left_after_two_thousand_children",
@@ -63,7 +63,11 @@ pub const RUN: [Part; 8] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("random_calls"), ladder("shared")],
+        files: &[
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("shared"),
+        ],
         long: &[],
         libraries: &[],
     },
