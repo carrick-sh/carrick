@@ -97,16 +97,58 @@ pub const STARTS_CHECKS: [&str; 5] = [
     "parts=$(scripts/checks.sh parts)",
     "echo \"checks=$parts\" | tee -a \"$GITHUB_OUTPUT\"",
     "checks: ${{ steps.checks.outputs.checks }}",
-    "part: ${{ fromJSON(needs.what.outputs.checks) }}",
+    EACH_PART,
     "- run: scripts/checks.sh ${{ matrix.part }}",
 ];
-/// Which of these a workflow lacks.
-pub fn checks_not_started(workflow: &str) -> Vec<&'static str> {
+const EACH_PART: &str = "part: ${{ fromJSON(needs.what.outputs.checks) }}";
+/// What keeps a workflow from starting them all, and from being red if one of them is.
+pub fn checks_not_started(workflow: &str) -> Vec<String> {
     let lacks = |line: &&str| !workflow.lines().any(|its| its.trim() == *line);
     let lines = STARTS_CHECKS.into_iter().filter(lacks);
-    lines
-        .filter(|_| !wrong!(APartOfTheChecksIsForgotten))
-        .collect()
+    let lines = lines.filter(|_| !wrong!(APartOfTheChecksIsForgotten));
+    let mut wrong: Vec<_> = lines.map(|line| format!("it lacks `{line}`")).collect();
+    let jobs = jobs(workflow);
+    let Some((_, its)) = jobs.iter().find(|(name, _)| *name == "checks") else {
+        wrong.push("there is no job `checks`".to_owned());
+        return wrong;
+    };
+    let its = its.iter().filter(|line| !line.starts_with('#'));
+    let its: Vec<&str> = its.copied().collect();
+    let matrix = its.iter().skip_while(|line| **line != "matrix:").skip(1);
+    let more = matrix
+        .take_while(|line| **line != "steps:")
+        .filter(|line| **line != EACH_PART);
+    // It has to run whenever there is code, and a step of its own may look at the machine after a failure.
+    let known = ["if: needs.what.outputs.code == 'true'", "- if: failure()"];
+    let excuses = its.iter().filter(|line| {
+        let key = line.trim_start_matches("- ");
+        (key.starts_with("if:") && !known.contains(line)) || key.starts_with("continue-on-error:")
+    });
+    let more = more
+        .chain(excuses)
+        .filter(|_| !wrong!(APartOfTheChecksIsLeftOut));
+    wrong.extend(more.map(|line| format!("the job `checks` has `{line}`")));
+    wrong
+}
+
+/// The jobs of a workflow, each with its lines.
+fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    let lines = workflow.lines().skip_while(|line| *line != "jobs:").skip(1);
+    for line in lines {
+        let name = line
+            .strip_prefix("  ")
+            .and_then(|name| name.strip_suffix(':'));
+        match name.filter(|name| !name.starts_with([' ', '#', '-'])) {
+            Some(name) => jobs.push((name, Vec::new())),
+            None => jobs
+                .iter_mut()
+                .last()
+                .into_iter()
+                .for_each(|(_, its)| its.push(line.trim())),
+        }
+    }
+    jobs
 }
 
 #[cfg(test)]
@@ -175,36 +217,72 @@ mod tests {
         assert_eq!(parts_of(&[]), None);
     }
 
+    /// The least that starts every part.
+    fn starts_them() -> String {
+        let [parts, echo, output, part, run] = STARTS_CHECKS;
+        format!(
+            "\
+jobs:
+  what:
+    outputs:
+      {output}
+    steps:
+      - run: |
+          {parts}
+          {echo}
+  checks:
+    if: needs.what.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        {part}
+    steps:
+      {run}
+      # What machine this was.
+      - if: failure()
+        run: lscpu
+  others:
+    if: false
+"
+        )
+    }
     #[test]
     fn a_workflow_that_forgets_the_checks_is_noticed() {
-        let whole = STARTS_CHECKS.map(|line| format!("    {line}\n"));
-        assert_eq!(checks_not_started(&whole.concat()), [""; 0]);
-        for (at, line) in STARTS_CHECKS.iter().enumerate() {
-            let mut lacks = whole.clone();
-            lacks[at] = format!("    # {line}\n");
-            assert_eq!(checks_not_started(&lacks.concat()), [*line], "forgotten");
+        let whole = starts_them();
+        assert_eq!(checks_not_started(&whole), [""; 0]);
+        for line in STARTS_CHECKS {
+            let lacks = whole.replacen(line, &format!("# {line}"), 1);
+            let said = checks_not_started(&lacks);
+            assert_eq!(said, [format!("it lacks `{line}`")], "forgotten");
+        }
+        let gone = whole.replacen("  checks:\n    if", "  other:\n    if", 1);
+        assert_eq!(checks_not_started(&gone), ["there is no job `checks`"]);
+    }
+    /// All its lines are there, and one more takes a part away, or its verdict.
+    #[test]
+    fn a_workflow_that_leaves_a_part_out_is_noticed() {
+        let whole = starts_them();
+        for (before, more) in [
+            (
+                "    steps:\n      - run: scripts",
+                "        exclude: [{part: guests}]\n",
+            ),
+            ("    steps:\n      - run: scripts", "        exclude:\n"),
+            ("    strategy:\n", "    continue-on-error: true\n"),
+            ("      # What machine", "        continue-on-error: true\n"),
+            (
+                "      # What machine",
+                "        if: matrix.part != 'guests'\n",
+            ),
+            ("      # What machine", "        if: failure()\n"),
+        ] {
+            let bad = whole.replacen(before, &format!("{more}{before}"), 1);
+            assert_ne!(bad, whole, "{before:?} isn't there");
+            let error = format!("the job `checks` has `{}`", more.trim());
+            assert_eq!(checks_not_started(&bad), [error], "left out");
         }
     }
 
-    /// The jobs of a workflow, each with its lines.
-    fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
-        let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
-        let lines = workflow.lines().skip_while(|line| *line != "jobs:").skip(1);
-        for line in lines {
-            let name = line
-                .strip_prefix("  ")
-                .and_then(|name| name.strip_suffix(':'));
-            match name.filter(|name| !name.starts_with([' ', '#', '-'])) {
-                Some(name) => jobs.push((name, Vec::new())),
-                None => jobs
-                    .iter_mut()
-                    .last()
-                    .into_iter()
-                    .for_each(|(_, its)| its.push(line.trim())),
-            }
-        }
-        jobs
-    }
     /// What is wrong with a workflow in which some job leaves the questions to another one.
     fn nobody_asks(workflow: &str) -> Vec<String> {
         const PART: &str = "CARRICK_PART: ${{ matrix.part }}";
