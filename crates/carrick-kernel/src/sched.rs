@@ -150,6 +150,9 @@ impl<S: Sys> ThisCpu<S> {
             if !wrong!(LooksThenClears) {
                 drain_here::<S>(at);
             }
+            // After clearing `pending`: if an ask arrives after this check, its wake bit stays set
+            // in `pending` so this CPU returns to `catch_up` before sleeping or running user code.
+            self.ground.memory.frames.empty_pocket_if_asked(at);
             let now = S::A::now();
             let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
             if timer_due && !wrong!(LateAlarmsDontCount) {
@@ -1962,6 +1965,11 @@ impl<A: Arch> Desk<A> {
             } else {
                 Wakes::IfAnotherWants
             };
+            // Empty this CPU's pocket before sleeping so an idle CPU never holds free frames, and
+            // re-check the queue if returning them may have woken a waiter.
+            if self.cpu.ground.memory.frames.empty_pocket_before_sleep(at) {
+                continue;
+            }
             let enrolled = self.cpu.drain_list.enrolled();
             let rest = self.queue.with(at, |queue, at| {
                 let has_a_waiter =
@@ -1989,6 +1997,7 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
+            self.cpu.ground.memory.frames.check_pocket_is_empty();
             trace::<Real<A>>(Event::Idle, 0, 0);
             A::idle();
             self.wake_up(at);

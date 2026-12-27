@@ -1089,9 +1089,13 @@ impl<S: Sys> Frames<S> {
         }
     }
     /// Empties this CPU's [`Pocket`] before going idle so an idle CPU never holds free frames.
-    pub fn empty_pocket_before_sleep<H: Level>(&self, at: &mut At<'_, H>) {
+    /// Returns `true` if unused frames were returned or the pocket mark was cleared (which may
+    /// have woken a waiter).
+    pub fn empty_pocket_before_sleep<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         if !wrong!(NobodyEmptiesPocketBeforeSleep) {
-            self.empty_pocket(at);
+            self.empty_pocket(at)
+        } else {
+            false
         }
     }
     /// Checks only what this CPU itself decides: its pocket is empty before it sleeps.
