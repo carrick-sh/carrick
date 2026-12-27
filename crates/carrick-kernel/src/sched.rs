@@ -1839,7 +1839,8 @@ impl RunQueue {
         more: isize,
         has_a_waiter: impl Fn(CpuId) -> bool,
     ) -> Rest {
-        let one_waits = self.has_work_for(cpu) || self.one_was_kept_for(cpu);
+        let was_kept = self.one_was_kept_for(cpu) && !wrong!(AKeptOneIsOverlooked);
+        let one_waits = self.has_work_for(cpu) || was_kept;
         if one_waits && !wrong!(SleepsBesideAThread) {
             return Rest::No;
         }
@@ -3020,6 +3021,33 @@ mod tests {
         );
         assert_eq!(queue.take(LAST_ON_1, Ticks(0)), Some(NonNull::from(&owed)));
         assert_eq!(queue.take(CpuId(2), Ticks(0)), Some(NonNull::from(&other)));
+    }
+    /// CPU 1 has looked and found nobody. Before it sleeps, CPU 0 keeps a thread, because CPU 2 sleeps. That one wakes for something else,
+    /// so CPU 0 has nobody left to wake: it owes nothing any more, and the thread waits in its line.
+    #[test]
+    fn a_cpu_stays_awake_for_one_that_another_has_kept() {
+        const ME: CpuId = CpuId(0);
+        const LOOKS: CpuId = CpuId(1);
+        const ASLEEP: CpuId = CpuId(2);
+        let mut queue = RunQueue::new(3);
+        let [mine, kept] = [LOOKS; 2].map(seat);
+        put(&mut queue, &mine);
+        assert_eq!(queue.takes(ME).0, Some(NonNull::from(&mine)));
+        let rest = queue.sleep(ASLEEP, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+        assert_eq!(rest, Rest::Sleep);
+        assert_eq!(queue.takes(LOOKS), (None, None), "nobody waits yet");
+        // SAFETY: as in `put`.
+        let wakes = unsafe { queue.put_by_call(NonNull::from(&kept), ME) };
+        assert_eq!(wakes, PutAction::Owes { until: Ticks(0) });
+        queue.awake(ASLEEP);
+        assert_eq!(queue.leaves(ME, &mine), Some(PutAction::ArmOwnSlice));
+        let rest = queue.sleep(LOOKS, Wakes::IfAnotherWants, 0, NOBODY_WAITS);
+        assert_eq!(
+            rest,
+            Rest::No,
+            "a CPU sleeps, and another one has kept a thread for which it has no time"
+        );
+        assert_eq!(queue.takes(LOOKS).0, Some(NonNull::from(&kept)));
     }
     /// A CPU keeps a thread. Whatever happens to it then, the CPU that takes it hears once that it was kept.
     #[test]

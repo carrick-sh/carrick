@@ -720,6 +720,9 @@ fn two_owe() {
     })
 }
 /// One is owed, and a CPU comes for the other one. Just then the owed one is killed, and goes before that one.
+///
+/// If a third CPU sleeps beside them, it has to be woken as well. That takes a fourth CPU here, and too many orders for each run. So the
+/// queue's own test `a_kill_pays_for_the_owed_one` has it.
 fn owed_is_killed() {
     let machine = two_are_woken();
     machine.whole(|| {
