@@ -165,6 +165,7 @@ fn two_mistakes() {
         (b"  nowhere, and 8 bytes further ", nowhere + 8, LEN, 0),
         (b"  it goes from nowhere ", nowhere, LEN, UNREGISTER),
         (b"  it goes with a flag ", at, LEN, UNREGISTER | FLAG),
+        (b"  DBG flag 2 ", at, LEN, 2),
     ] {
         say(words, rseq(at, len, flags, SIGNATURE))
     }
@@ -185,6 +186,7 @@ fn two_mistakes() {
     for (words, at, len, flags, signature) in [
         (&b"  the same, and a flag "[..], at, LEN, FLAG, SIGNATURE),
         (b"  another place, and a flag ", other, LEN, FLAG, SIGNATURE),
+        (b"  DBG same flag 2 ", at, LEN, 2, SIGNATURE),
         (b"  another place and signature ", other, LEN, 0, !SIGNATURE),
         (b"  another size and signature ", at, 2 * LEN, 0, !SIGNATURE),
         (b"  nowhere ", nowhere, LEN, 0, SIGNATURE),
@@ -234,6 +236,16 @@ fn stays() {
         is_so
     };
     say(b"  if it's there already ", is_so_at_last(registers));
+    let child = fork();
+    if child == 0 {
+        AREA.sequence.store(NOWHERE, Ordering::SeqCst);
+        must(AREA.registers());
+        exit((AREA.sequence.load(Ordering::SeqCst) == 0).into())
+    }
+    say(
+        b"  and if it leads nowhere, the program ends with ",
+        end_of(child).into(),
+    );
     must(AREA.registers());
     let calls = || {
         AREA.sequence.store(its, Ordering::SeqCst);
@@ -658,8 +670,11 @@ struct Left {
     /// How often it had been off its CPU before it began.
     switches: AtomicU64,
     count: AtomicU64,
-    /// Each signal that a handler has heard: which one, its code, and whether `rseq_cs` was 0 then.
-    heard: [[AtomicI64; 3]; 8],
+    /// 1 once a handler has come back, and 2 once the sequence has been left.
+    far: AtomicU64,
+    /// Each signal that a handler has heard: which one, its code, whether `rseq_cs` was 0 then, whether another SIGSEGV waited, and
+    /// whether that one would have a handler.
+    heard: [[AtomicI64; 5]; 8],
 }
 const READ_WRITE: u64 = 3;
 /// Memory that a child has together with its parent.
@@ -712,18 +727,25 @@ extern "C" fn keeps(signal: i32, info: *const Info, _: u64) {
     // SAFETY: the same.
     let sequence = unsafe { &*(SEEN_AT.load(Ordering::SeqCst) as *const AtomicU64) };
     let which = left.count.fetch_add(1, Ordering::SeqCst) as usize;
-    if let Some([its, code, is_zero]) = left.heard.get(which) {
-        its.store(signal.into(), Ordering::SeqCst);
-        // SAFETY: the kernel has given a whole one.
-        code.store(unsafe { (*info).code }.into(), Ordering::SeqCst);
-        is_zero.store(
-            (sequence.load(Ordering::SeqCst) == 0).into(),
-            Ordering::SeqCst,
-        );
-    } else {
+    let Some(places) = left.heard.get(which) else {
         // It goes round.
         exit(9)
+    };
+    let mut action = Action::UNKNOWN;
+    let at = &raw mut action as u64;
+    must(call(RT_SIGACTION, [SIGSEGV, 0, at, SET_LEN]));
+    let all: [i64; 5] = [
+        signal.into(),
+        // SAFETY: the kernel has given a whole one.
+        unsafe { (*info).code }.into(),
+        (sequence.load(Ordering::SeqCst) == 0).into(),
+        (waiting() & only(SIGSEGV) != 0).into(),
+        (action.handler == keeps as *const () as u64).into(),
+    ];
+    for (place, is) in places.iter().zip(all) {
+        place.store(is, Ordering::SeqCst)
     }
+    left.far.store(1, Ordering::SeqCst);
     LIMIT.store(0, Ordering::SeqCst);
 }
 /// The last page that a program can have, with a signature at its end. The answer is the address behind it.
@@ -807,7 +829,9 @@ fn is_a_victim(wrong: Wrong, segv: Segv, by: By, left: &Left) -> ! {
     }
     let [number, place, limit] = [&left.rounds, &second.sequence, &LIMIT].map(|at| &raw const *at);
     // SAFETY: all of these places are there, and the sequence uses only registers that a call may use.
-    exit(unsafe { goes_round(number, place, which, limit) })
+    let how = unsafe { goes_round(number, place, which, limit) };
+    left.far.store(2, Ordering::SeqCst);
+    exit(how)
 }
 /// A child breaks something. How does it end, and what do its handlers hear before that?
 #[track_caller]
@@ -818,6 +842,7 @@ fn a_victim(words: &[u8], wrong: Wrong, segv: Segv, by: By, cpus: [u32; 2]) {
     let end = time_by(MONOTONIC) + 60_000_000_000;
     let status = loop {
         left.count.store(0, Ordering::SeqCst);
+        left.far.store(0, Ordering::SeqCst);
         left.rounds.store(0, Ordering::SeqCst);
         left.switches.store(u64::MAX, Ordering::SeqCst);
         goes_to(0, cpus[0]);
@@ -855,18 +880,31 @@ fn a_victim(words: &[u8], wrong: Wrong, segv: Segv, by: By, cpus: [u32; 2]) {
     };
     say(words, status.into());
     let count = left.count.load(Ordering::SeqCst) as usize;
-    for [signal, code, is_zero] in &left.heard[..count.min(8)] {
+    for [signal, code, is_zero, waits, is_kept] in &left.heard[..count.min(8)] {
         say(
             b"      a handler hears signal ",
             signal.load(Ordering::SeqCst),
         );
         say(b"        with the code ", code.load(Ordering::SeqCst));
         say(b"        and rseq_cs is 0 ", is_zero.load(Ordering::SeqCst));
+        say(
+            b"        another SIGSEGV waits ",
+            waits.load(Ordering::SeqCst),
+        );
+        say(
+            b"        and would have the handler ",
+            is_kept.load(Ordering::SeqCst),
+        );
+    }
+    if count != 0 {
+        say(
+            b"      0 no handler has come back, 1 one has, 2 the sequence is over ",
+            left.far.load(Ordering::SeqCst) as i64,
+        );
     }
     must(call(MUNMAP, [page, PAGE as u64]));
 }
-fn wrong_ones(by: By, all: &[(&[u8], Wrong)]) {
-    let (cpus, _) = two_cpus();
+fn wrong_ones(cpus: [u32; 2], by: By, all: &[(&[u8], Wrong)]) {
     for &(words, wrong) in all {
         title(words);
         for (words, segv) in [
@@ -1014,21 +1052,24 @@ fn main(start: Start) {
         }
         b"wrong" => {
             no_core_dumps();
+            let (cpus, _) = two_cpus();
             title(b"it loses its CPU, and the kernel looks at the record");
-            wrong_ones(By::ALostCpu, WRONG_SEQUENCES);
-            wrong_ones(By::ALostCpu, WRONG_RECORDS);
+            wrong_ones(cpus, By::ALostCpu, WRONG_SEQUENCES);
+            wrong_ones(cpus, By::ALostCpu, WRONG_RECORDS);
             title(b"a signal with a handler comes, and the kernel looks at the record");
-            wrong_ones(By::ASignal, WRONG_SEQUENCES)
+            wrong_ones(cpus, By::ASignal, WRONG_SEQUENCES)
         }
         b"gone" => {
             no_core_dumps();
+            let (cpus, _) = two_cpus();
             title(b"a signal with a handler comes, and the kernel looks at the record");
-            wrong_ones(By::ASignal, WRONG_RECORDS)
+            wrong_ones(cpus, By::ASignal, WRONG_RECORDS)
         }
         b"again" => {
             title(b"numbers that somebody has overwritten are right again on the same CPU");
             again_on_the_same_cpu();
             must(AREA.unregisters());
+            no_core_dumps();
             stays()
         }
         _ => no_such_part(),
