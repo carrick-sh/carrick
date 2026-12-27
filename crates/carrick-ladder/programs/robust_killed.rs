@@ -22,8 +22,11 @@ const TOTAL: usize = WAVES * PER_WAVE;
 
 const FUTEX_OWNER_DIED: u32 = 1 << 30;
 const TID: u32 = (1 << 30) - 1;
+const FAILED: u32 = 1 << 31;
 const WAIT: u64 = 0;
 const WAKE: u64 = 1;
+const EINTR: i64 = -4;
+const EAGAIN: i64 = -11;
 const SHARED_ANONYMOUS: u64 = 0x21;
 const READ_WRITE: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -42,6 +45,7 @@ struct Held {
 struct Both {
     ready: AtomicU32,
     go: AtomicU32,
+    failed: AtomicI64,
     held: [Held; TOTAL],
 }
 
@@ -61,12 +65,24 @@ extern "C" fn hold_mutex(idx: u64) {
     slot.next.store(head, SeqCst);
     slot.first.store(&raw const slot.next as u64, SeqCst);
     slot.word.store(me, SeqCst);
-    must(call(SET_ROBUST_LIST, [head, 3 * size_of::<u64>() as u64]));
-    if b.ready.fetch_add(1, SeqCst) + 1 == PER_WAVE as u32 {
+    let r = call(SET_ROBUST_LIST, [head, 3 * size_of::<u64>() as u64]);
+    if r < 0 {
+        b.failed.store(r, SeqCst);
+        b.ready.fetch_or(FAILED, SeqCst);
         let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
+        exit(2)
+    }
+    if b.ready.fetch_add(1, SeqCst) + 1 == PER_WAVE as u32 {
+        must(call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]));
     }
     loop {
-        let _ = call(FUTEX, [b.go.as_ptr() as u64, WAIT, 0]);
+        let r = call(FUTEX, [b.go.as_ptr() as u64, WAIT, 0]);
+        if r != 0 && r != EAGAIN && r != EINTR {
+            b.failed.store(r, SeqCst);
+            b.ready.fetch_or(FAILED, SeqCst);
+            let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAKE, 1]);
+            exit(2)
+        }
     }
 }
 
@@ -97,10 +113,16 @@ fn main(_: Start) {
         }
         loop {
             let cur = b.ready.load(SeqCst);
+            if cur & FAILED != 0 {
+                stop(b"  child thread failed: ", b.failed.load(SeqCst));
+            }
             if cur == PER_WAVE as u32 {
                 break;
             }
-            let _ = call(FUTEX, [b.ready.as_ptr() as u64, WAIT, u64::from(cur)]);
+            let r = call(FUTEX, [b.ready.as_ptr() as u64, WAIT, u64::from(cur)]);
+            if r != 0 && r != EAGAIN && r != EINTR {
+                stop(b"  it can't wait for its threads: ", r);
+            }
         }
         must(call(KILL, [child, SIGKILL]));
         let status = end_of(child);
