@@ -296,13 +296,20 @@ pub fn run_the_first<const ONE: bool>() {
 }
 /// The one that this CPU has started last gets a CPU of its own. Unlike [`run_the_last`], that is right beside others that start threads.
 pub fn runs_beside<const ONE: bool>() {
+    runs_beside_and::<ONE>(|| ())
+}
+/// The same, and that CPU does `then` once the thread is through.
+pub fn runs_beside_and<const ONE: bool>(then: impl FnOnce() + 'static) {
     let here = HERE.with(Cell::get);
     let mine = STARTED.with_borrow_mut(|all| {
         let place = all.iter().rposition(|(cpu, _)| *cpu == here)?;
         all.remove(place)
     });
     let (_, mine) = mine.expect("this CPU has started one");
-    beside::<ONE>(move || run::<ONE>(mine))
+    beside::<ONE>(move || {
+        run::<ONE>(mine);
+        then()
+    })
 }
 /// Only the one that has started last.
 pub fn run_the_last<const ONE: bool>() {

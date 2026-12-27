@@ -452,7 +452,7 @@ impl<S: Sys> Cx<'_, S> {
         let members = &self.process().members;
         members.with(&mut self.at, |members, _| members.reopen(sole.spend()))
     }
-    fn is_ours(&self, sole: &Sole) {
+    pub(crate) fn is_ours(&self, sole: &Sole) {
         let ours = sole.thread == self.thread().id();
         check(
             ours || wrong!(AnyonesSoleWillDo),
@@ -659,7 +659,12 @@ impl<S: Sys> Members<S> {
             Phase::Ending(_) => None,
             Phase::Open | Phase::Closed(_) => return 0,
         };
-        let (mut told, mut left) = (0, AT_ONCE);
+        let so_many = if wrong!(AllHearInOneHold) {
+            usize::MAX
+        } else {
+            AT_ONCE
+        };
+        let (mut told, mut left) = (0, so_many);
         while left > 0
             && let Some((&id, thread)) = self.all.starting_at(&self.told.next())
         {
@@ -762,7 +767,7 @@ impl<S: Sys> Members<S> {
         let mut last = ThreadId::NONE;
         let (mut unaware, mut somebody_knows) = (None, false);
         while let Some((&id, thread)) = self.all.starting_at(&last.next()) {
-            if alone == Some(id) {
+            if alone == Some(id) && !wrong!(TheLoneOneHasToGoToo) {
                 // It stays, so nobody tells it, and it tells nobody.
             } else if thread.word().alive().is_err() {
                 somebody_knows = true
@@ -899,6 +904,9 @@ pub struct Loan<S: Sys> {
 pub(crate) struct Borrowed<S: Sys>(Option<Loan<S>>);
 impl<S: Sys> Borrowed<S> {
     pub(crate) const NOTHING: Self = Borrowed(None);
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.0.is_none()
+    }
 }
 impl<S: Sys> carrick_sync::Law for Borrowed<S> {
     /// Nothing waits for it.

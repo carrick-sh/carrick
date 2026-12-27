@@ -5,7 +5,8 @@ use crate::{
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Member},
-    farewell, files,
+    farewell::{self, Leaves},
+    files,
     futex::Futexes,
     launch, memory,
     node::Node,
@@ -357,7 +358,7 @@ where
         if wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), &self.family.called)
         }
-        farewell::says_farewell(self, exiting);
+        farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
             member.thread_goes(&mut exiting.at(), &self.family.called)
         }

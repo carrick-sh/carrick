@@ -25,8 +25,8 @@
 use super::{
     family::{Its, add, knows_of_its_end, launch, leaves, runs_where},
     machine::{
-        beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last, start,
-        wait_for,
+        beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last,
+        runs_beside_and, start, wait_for,
     },
     platform::{Loom, top, whole},
 };
@@ -46,6 +46,7 @@ scenarios! {
     a_borrowers_threads_leave_at_once = a_borrower_has_two::<BothLeave, false, ONE>, Some(1), Some(1);
     a_borrowers_second_one_becomes_another = a_borrower_has_two::<TheSecondExecs, false, ONE>, Some(1), Some(1);
     a_borrowers_second_one_becomes_another_beside_a_kill = a_borrower_has_two::<TheSecondExecs, true, ONE>, Some(0), Some(0);
+    a_borrowers_second_one_becomes_another_beside_a_loan = a_borrower_has_two::<TheSecondExecsBesideALoan, false, ONE>, Some(0), Some(0);
 }
 
 std::thread_local! {
@@ -112,6 +113,8 @@ trait Does {
 }
 /// The second thread has left, and nothing of it is on its way any more.
 const THE_SECOND_HAS_LEFT: u32 = 1;
+/// The child's first thread has lent the space to a child of its own.
+const IT_IS_LENT_ON: u32 = 2;
 /// The child's first thread gives the space back from now on.
 fn the_first_goes<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>) {
     IS_THROUGH.set(true);
@@ -169,6 +172,24 @@ impl Does for TheSecondExecs {
         }
     }
 }
+/// The first one has lent the space on, to a child of its own, and sleeps. It has to go all the same, and its own parent goes on. That
+/// child still has the space, and sleeps until the parent's end.
+struct TheSecondExecsBesideALoan;
+impl Does for TheSecondExecsBesideALoan {
+    fn first<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        let child = its.lend(cx, |cx, its| its.sleeps(cx));
+        (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
+        runs_beside_and::<ONE>(|| ());
+        reach::<ONE>(IT_IS_LENT_ON);
+        let killed = cx.has_it_back();
+        assert!(killed.is_err(), "it goes on, and its child has the space");
+        IS_THROUGH.set(true)
+    }
+    fn second<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+        wait_for::<ONE>(IT_IS_LENT_ON);
+        TheSecondExecs::second(cx, its)
+    }
+}
 /// The child has two threads by the time that it does anything. `KILL`: from then on, somebody
 /// may kill the parent.
 fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
@@ -181,10 +202,7 @@ fn a_borrower_has_two<D: Does, const KILL: bool, const ONE: bool>() {
                 let parent = runs_where(its.member(), Pid::FIRST).process;
                 beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
             }
-            beside::<ONE>(|| {
-                run_the_last::<ONE>();
-                reach::<ONE>(THE_SECOND_HAS_LEFT)
-            });
+            runs_beside_and::<ONE>(|| reach::<ONE>(THE_SECOND_HAS_LEFT));
             D::first(cx, its)
         });
         (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");

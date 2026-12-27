@@ -30,6 +30,8 @@ use carrick_wire::{
 };
 #[path = "fake_linux/cuts.rs"]
 mod cuts;
+#[path = "fake_linux/execs.rs"]
+mod execs;
 #[path = "fake_linux/futexes.rs"]
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
@@ -307,40 +309,39 @@ fn with_a_thief(cpus: u32) -> Host {
         })
     })
 }
+/// It takes all the memory between [`HERE`] and [`THERE`], and gives it back after that.
+///
+/// A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
+/// any other job until it goes on: there is one slot for all reports. So it stops at the first place, and takes the answer after that.
+const THIEF: [Step; 4] = [
+    Step::Load(HERE),
+    Step::Call([TAKE, 0, 0]),
+    Step::Load(THERE),
+    Step::Call([GIVE, 0, 0]),
+];
 /// The program is held at [`FIRST`]. While it goes on to the `last` place, a thief takes all the memory. The thief is held at [`THERE`] then,
 /// and gives it back after that.
 fn a_thief_comes(host: &mut Host, slow: &mut Slow, last: u64) {
-    // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
-    // any other job until it goes on: there is one slot for all reports. So it stops here first, and takes the answer after that.
-    let thief = [
-        Step::Load(HERE),
-        Step::Call([TAKE, 0, 0]),
-        Step::Load(THERE),
-        Step::Call([GIVE, 0, 0]),
-    ];
-    launch(host, 2, [0; 3], &code(&thief));
+    launch(host, 2, [0; 3], &code(&THIEF));
     // Only one CPU hears of that. If it's the other one, the thief is there after this.
     slow.serve(host, |_, _| ());
     // If it's the program's, it hears of it now, and before the program's next step.
     host.let_go(FIRST);
     slow.serve(host, |_, _| ());
-    let places = |host: &Host| {
-        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        places.sort();
-        places
-    };
-    let sorted = |mut places: [u64; 2]| {
-        places.sort();
-        places
-    };
-    assert_eq!(places(host), sorted([HERE, last]), "both are there");
+    are_held(host, &[HERE, last]);
     host.let_go(HERE);
     slow.serve(host, |_, _| ());
-    assert_eq!(
-        places(host),
-        sorted([THERE, last]),
-        "all the memory is gone, and it goes on"
-    );
+    // All the memory is gone, and it goes on.
+    are_held(host, &[THERE, last])
+}
+/// Somebody is at each of these places, and nobody anywhere else.
+#[track_caller]
+fn are_held(host: &Host, places: &[u64]) {
+    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    let mut places = places.to_vec();
+    held.sort();
+    places.sort();
+    assert_eq!(held, places, "who is held, and where")
 }
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
