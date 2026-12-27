@@ -365,7 +365,30 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
         "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
     /// A thread goes, and its children stay its own. No wait with `__WNOTHREAD` ever finds them.
-    AThreadKeepsItsChildren => ["carrick-ladder cases_that_run_already" says "wait4_threads-whose: it hasn't ended"];
+    AThreadKeepsItsChildren => ["carrick-guest-linux family::tests::a_threads_end_is_short" says "whose they are then"];
+    /// A thread has left, and its children are still being sorted. A wait looks everywhere but there.
+    ALookForgetsWhoeverHasLeft => [
+        "carrick-guest-linux family::tests::a_look_beside_two_threads_that_leave" says "it lives, and two threads leave",
+        "carrick-guest-linux family::tests::threads_leave_side_by_side" says "whom",
+        "carrick-kernel model::exits::many::a_thread_waits_beside_two_that_leave" says "whom the thread hears of",
+        "carrick-kernel model::exits::one::a_thread_waits_beside_two_that_leave" says "whom the thread hears of"];
+    /// The same, and a wait with `__WNOTHREAD` still takes them for the children of the one that has left.
+    WhoeverLeftKeepsThem => ["carrick-guest-linux family::tests::threads_leave_side_by_side" says "whom"];
+    /// The same, and a wait finds them where those of the younger threads stand, before the oldest one's own.
+    WhoeverHasLeftIsStillYounger => ["carrick-guest-linux family::tests::threads_leave_side_by_side" says "whom"];
+    /// A thread leaves while another one's row is still being sorted. Nobody sorts the rest of that one.
+    ARowIsntDoneFirst => ["carrick-guest-linux family::tests::whoever_leaves_finishes_the_row_before" says "another row is there"];
+    /// A thread has sorted a row to its end, and goes on with the next one's. So it may never be done.
+    WhoeverSortsGoesOn => ["carrick-guest-linux family::tests::whoever_leaves_finishes_the_row_before" says "whoever sorts the first row stops here"];
+    /// A thread leaves, and the oldest one makes another child before all of that thread's are sorted. The new one comes between them.
+    ARowGetsItsPlaceLate => ["carrick-guest-linux family::tests::threads_leave_side_by_side" says "whom"];
+    /// Two threads sleep. Their only child ends, and leaves an orphan that has ended before. The first one gets the child, and the second one hears
+    /// that nobody is there.
+    NobodyIsLeftBeforeTheOrphansCount => [
+        "carrick-guest-linux family::tests::each_sleeper_gets_one_of_those_that_come_together" says "what three sleepers hear"];
+    /// Two threads sleep in a wait for a group that their last child has left. A dead orphan of that group comes in. The first one gets it, and the
+    /// second one sleeps on.
+    WhoeverIsTakenNeverCame => ["carrick-guest-linux family::tests::an_orphan_concerns_its_group" says "what each of the three hears"];
     /// The oldest thread goes, and nobody takes its place.
     NobodyIsTheOldestAfterwards => ["carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom"];
     /// The oldest thread goes. The next one gets what it had from others first, and then what it made itself.

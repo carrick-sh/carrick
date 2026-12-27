@@ -378,18 +378,27 @@ where
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let called = &self.family.called;
-        if wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), called);
-            member.thread_has_gone(&mut exiting.at(), called)
-        }
-        farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
-        if !wrong!(TheNumberGoesFirst) {
-            member.thread_goes(&mut exiting.at(), called);
-            while !member.leaves_its_children(&mut exiting.at(), called) {
+        // Whichever row it has to sort, it stops as soon as that one is done.
+        let sorts = |exiting: &mut Exiting<'_, S>, row| {
+            while !member.sorts(&mut exiting.at(), row) {
                 if !wrong!(AThreadsEndKeepsItsCpu) {
                     exiting.pauses()
                 }
             }
+        };
+        let leaves_its_children = |exiting: &mut Exiting<'_, S>| {
+            while let Err(before) = member.thread_goes(&mut exiting.at(), called) {
+                sorts(exiting, before)
+            }
+            sorts(exiting, called.row())
+        };
+        if wrong!(TheNumberGoesFirst) {
+            leaves_its_children(exiting);
+            member.thread_has_gone(&mut exiting.at(), called)
+        }
+        farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
+        if !wrong!(TheNumberGoesFirst) {
+            leaves_its_children(exiting);
             member.thread_has_gone(&mut exiting.at(), called)
         }
     }

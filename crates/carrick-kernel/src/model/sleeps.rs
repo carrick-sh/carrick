@@ -184,7 +184,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         // Thread 1 enters OnlyFatal in one SignalsL hold (passing on SIGUSR1 if it arrived first).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
         join_all::<ONE>();
-        signals.thread_goes(&mut cx.at.lend(), nth3);
+        signals.thread_goes_alone(&mut cx.at.lend(), nth3);
         drop((sleeper, sender, process));
         leaves(cx, its)
     })

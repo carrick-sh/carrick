@@ -789,6 +789,13 @@ impl<S: Sys> Signals<S> {
         self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals")
     }
     /// All threads that there are now.
+    /// The oldest thread there is, but for this one.
+    fn oldest_but(&self, nth: Nth) -> Option<Nth> {
+        match self.each.starting_at(&Nth::FIRST)? {
+            (&oldest, _) if oldest != nth => Some(oldest),
+            _ => (self.each.starting_at(&nth.after()?)).map(|(&next, _)| next),
+        }
+    }
     fn everybody(&self) -> Ahead {
         Ahead {
             next: Nth::FIRST,
@@ -1306,28 +1313,41 @@ impl<S: Sys> OfProcess<S> {
         })
     }
     /// Removes a leaving thread's signal state and passes on any unblocked `for_process` signals to a sibling.
-    pub(crate) fn thread_goes(&self, at: &mut At<'_, Drain>, nth: Nth) {
-        let orphan = self.loses(at, nth);
+    ///
+    /// This list says which threads there are. `leaves` hears of it before anybody else can look, and which is the oldest one that is left. It may say
+    /// that the thread can't leave yet. Then nothing has happened.
+    pub(crate) fn thread_goes<E>(
+        &self,
+        at: &mut At<'_, Drain>,
+        nth: Nth,
+        leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let orphan = self.loses(at, nth, leaves)?;
         self.pass_on_signals(at, nth, orphan, goes_on_at_once);
-    }
-    /// The oldest of those that haven't gone.
-    pub(crate) fn oldest<H: Level>(&self, at: &mut At<'_, H>) -> Option<Nth> {
-        self.all.with(at, |all, _| {
-            let (&oldest, _) = all.each.starting_at(&Nth::FIRST)?;
-            Some(oldest)
-        })
+        Ok(())
     }
     /// This thread has gone, and here is what it could have taken.
-    fn loses(&self, at: &mut At<'_, Drain>, nth: Nth) -> SignalSet {
-        let (gone, orphan) = self.all.with(at, |all, _| {
+    fn loses<E>(
+        &self,
+        at: &mut At<'_, Drain>,
+        nth: Nth,
+        leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
+    ) -> Result<SignalSet, E> {
+        let (gone, orphan) = self.all.with(at, |all, at| {
+            leaves(at, all.oldest_but(nth))?;
             let Some(gone) = all.each.remove(&nth) else {
-                return (None, SignalSet::EMPTY);
+                return Ok((None, SignalSet::EMPTY));
             };
             let orphan = all.for_process.without(gone.held_back);
-            (Some(gone), orphan)
-        });
+            Ok((Some(gone), orphan))
+        })?;
         drop(gone);
-        orphan
+        Ok(orphan)
+    }
+    /// The same if nobody else has to hear of it (used by the loom model).
+    #[cfg(test)]
+    pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth) {
+        let Ok(()) = self.thread_goes(at, nth, |_, _| Ok::<_, core::convert::Infallible>(()));
     }
     /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
     fn pass_on_signals<H: Level>(

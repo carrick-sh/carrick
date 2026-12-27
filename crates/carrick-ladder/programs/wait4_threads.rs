@@ -269,6 +269,35 @@ fn several_wait() {
     say(b"    its end ", end_of(id).into());
 }
 
+/// The only child ends, and leaves an orphan that has ended before. Both come to those who sleep at once.
+fn an_orphan_comes_with_it() {
+    title(b"three threads wait for any. Their only child ends, and leaves an orphan that has ended already");
+    const PR_SET_CHILD_SUBREAPER: u64 = 36;
+    let process = fork();
+    if process == 0 {
+        must(call(PRCTL, [PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0]));
+        let ((hears, says), (told, go)) = (Pipe::ends(), Pipe::ends());
+        let child = fork();
+        if child == 0 {
+            must(call(CLOSE, [go.0]));
+            let orphan = fork();
+            if orphan == 0 {
+                exit(2)
+            }
+            has_ended(orphan);
+            says.give(orphan as i64);
+            told.take();
+            exit(1)
+        }
+        let orphan = hears.take() as u64;
+        let waiters = wait_here::<3>(ANY, 0);
+        go.give(1);
+        say_all(waiters, &[child, orphan]);
+        exit(0)
+    }
+    ended(process, 0)
+}
+
 /// What a thread that sleeps hears of what another one does meanwhile.
 fn meanwhile() {
     title(b"a thread waits for any child. Another thread");
@@ -989,6 +1018,7 @@ fn main(start: Start) {
         b"" => {
             whose_child_it_is();
             several_wait();
+            an_orphan_comes_with_it();
             meanwhile();
         }
         b"crowd" => crowd(),
