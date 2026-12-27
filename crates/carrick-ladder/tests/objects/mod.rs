@@ -1293,9 +1293,10 @@ fn an_images_page_takes_no_extra_holds() {
                     .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
                     .expect("copy write")
             });
-            // In a planted build, image reads also run the object-page wait hook.
+            // In a planted build, image reads also run the object-page wait hook (+1 hold each;
+            // the uncontended RwMutex re-acquire no longer takes ObjectL).
             let want = if cfg!(carrick_planted) {
-                (11, 3, 1)
+                (9, 1, 1)
             } else {
                 (8, 0, 1)
             };
