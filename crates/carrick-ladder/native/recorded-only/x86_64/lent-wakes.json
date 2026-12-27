@@ -1,0 +1,35 @@
+{
+  "program": "lent",
+  "arch": "x86_64",
+  "program_sha256": "e66badc3c230d1340b94abcf05d451ecc738f69c67139169e327a104b12e7b4e",
+  "args": [
+    "wakes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 186,
+  "stdout_sha256": "a4196418df7af2b2d8d4510b70f03e9e9e98fc6222c03802f791c384a0118a25",
+  "stdout": "FUTEX_PRIVATE_FLAG\n  the child is woken 0\n  it wakes 1\n  its parent has woken 1\n  and is woken 0\nwithout it\n  the child is woken 0\n  it wakes 1\n  its parent has woken 1\n  and is woken 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "826532673cfc25e7b49cde1f2e49d0a623bfa572ece03f20f389f8e7e594e6d0",
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      61,
+      202
+    ],
+    "unnoticed": []
+  }
+}

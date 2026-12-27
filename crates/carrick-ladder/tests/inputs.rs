@@ -803,7 +803,7 @@ where
         let lend_at = |cx: &mut Cx<'_, S>, pc: u64| -> Ref<Process<S>> {
             let roles = self.kind.roles(&mut cx.at, stdio.clone()).expect("roles");
             let ready = cx
-                .lend(roles, Maker::Waits, |regs| regs.pc = pc)
+                .lend(roles, Maker::Waits, |regs, _| regs.pc = pc)
                 .expect("lend");
             let forked = self
                 .kind

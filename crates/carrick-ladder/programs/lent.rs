@@ -9,6 +9,7 @@
 //! - `lent numbers` asks who sees the child's number: CLONE_PARENT_SETTID and CLONE_CHILD_SETTID.
 //! - `lent zero` asks when a 0 is there instead: CLONE_CHILD_CLEARTID, also when the child runs another program.
 //! - `lent register` asks for a thread register of the child's own: CLONE_SETTLS.
+//! - `lent wakes` asks whether two that both run wake each other at a number: futex(2).
 //! - `lent stops` asks what a stop does to a process whose first thread waits for a child, and to its other threads.
 //! - `lent stops-beside` asks the same of one whose first thread goes on, and another one waits.
 
@@ -692,12 +693,57 @@ fn stops() {
     its.lets_go.close();
 }
 
+/// One sleeps until the other wakes it, and then the other way round.
+fn wakes() {
+    const WAKE: u64 = 1;
+    const PRIVATELY: u64 = 128;
+    struct Numbers {
+        /// What each operation is asked with.
+        flag: u64,
+        childs: AtomicU32,
+        parents: AtomicU32,
+    }
+    impl Numbers {
+        /// The answer of a wait at the one, while there is a 0.
+        fn sleep(&self, here: &AtomicU32) -> i64 {
+            call(FUTEX, [at(here), self.flag, 0, 0])
+        }
+        /// Until somebody sleeps there. The answer of the call that has woken them.
+        fn wake(&self, there: &AtomicU32) -> i64 {
+            let ask = || must(call(FUTEX, [at(there), WAKE | self.flag, 1]));
+            until_some(|| Some(ask()).filter(|&woken| woken != 0)) as i64
+        }
+    }
+    extern "C" fn sleeps_first(numbers: u64) {
+        // SAFETY: its parent keeps it until this child has ended.
+        let numbers = unsafe { &*(numbers as *const Numbers) };
+        say(b"  the child is woken ", numbers.sleep(&numbers.childs));
+        say(b"  it wakes ", numbers.wake(&numbers.parents));
+    }
+    for (words, flag) in [(&b"FUTEX_PRIVATE_FLAG"[..], PRIVATELY), (b"without it", 0)] {
+        title(words);
+        let numbers = Numbers {
+            flag,
+            childs: AtomicU32::new(0),
+            parents: AtomicU32::new(0),
+        };
+        let with = &raw const numbers as u64;
+        let child = must(clone_does(CLONE_VM | SIGCHLD, [0; 3], sleeps_first, with));
+        // Said only once the child has gone, because it speaks too.
+        let woken = numbers.wake(&numbers.childs);
+        let answer = numbers.sleep(&numbers.parents);
+        ended(child, 0);
+        say(b"  its parent has woken ", woken);
+        say(b"  and is woken ", answer);
+    }
+}
 fn main(start: Start) {
     match start.part {
         b"" => ends(),
         b"numbers" => numbers(),
         b"zero" => zero(start.path),
         b"later" => later(),
+        b"wakes" => wakes(),
         b"register" => without_children(register),
         b"stops" => stops(),
         b"stops-beside" => stops_beside(),
