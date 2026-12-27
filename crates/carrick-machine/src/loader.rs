@@ -29,6 +29,8 @@ pub struct Start<'a> {
     pub seed: [u8; 32],
     /// What the wall clock said when the counter was 0: [`wall_at_zero`](crate::wall_at_zero).
     pub wall: WallTime,
+    /// Whether per-CPU pockets are enabled before the machine starts.
+    pub pockets: bool,
     /// So many bytes for whoever starts the machine, such as a test. No kernel looks there.
     pub own: u64,
 }
@@ -165,6 +167,8 @@ impl KernelFile {
             seed: seed.0,
             stumbling: stumbling.0,
             wall: wall.0,
+            no_pockets: u32::from(!start.pockets),
+            _pad: 0,
         };
         write(ram, at, bytes_of(&record));
         write(ram, seed, &start.seed);

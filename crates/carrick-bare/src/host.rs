@@ -670,6 +670,7 @@ fn run_inner<B: Backend>(
         facts: &facts,
         seed: [0; 32],
         wall: WallTime(0),
+        pockets: true,
         own: size_of::<Shared>() as u64,
     };
     let loaded = kernel.load(ram, &start).expect("room for the guest");

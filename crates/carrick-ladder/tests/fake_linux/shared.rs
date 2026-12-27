@@ -989,3 +989,47 @@ fn fork_copies_thp_with_memory() {
         0,
     );
 }
+
+/// With `Start::pockets` set to `false` (recorded as `BootRecord::no_pockets`), `Real::pocket_limit`
+/// returns `Pages(0)` and touching pages never fills a pocket.
+#[test]
+fn pockets_disabled_by_boot_record_never_fills_a_pocket() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.maps([FREE, (16 * PAGE) as u32], READ_PROT | WRITE_PROT, 0, true);
+    for i in 0..16u64 {
+        all.0
+            .push(Step::Store(FREE as u64 + i * PAGE as u64, i + 1));
+    }
+    all.comes_to(FIRST);
+    all.ends();
+    alone(
+        "shared::pockets_disabled_by_boot_record_never_fills_a_pocket",
+        || {
+            let setup = carrick_ladder::fake_cpu::Setup {
+                cpus: 2,
+                ram: RAM,
+                drain: |_| unreachable!("this kernel has its own"),
+            };
+            let mut host = Host::boot_without_pockets(setup, |record, cpu| {
+                assert_eq!(record.no_pockets, 1);
+                assert!(!record.pockets_enabled());
+                run::<FakeCpu>(record, cpu, Linux::add)
+            });
+            let mut slow = Slow::new(PAGE);
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            assert!(
+                host.pockets_checked() > 0,
+                "hold check did not run: news={:?} held={:?}",
+                slow.news,
+                host.held()
+            );
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{:?}", slow.news);
+            stop(host);
+        },
+    );
+}

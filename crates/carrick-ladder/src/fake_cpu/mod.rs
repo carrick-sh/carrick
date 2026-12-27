@@ -99,6 +99,8 @@ pub struct Machine {
     hosted: OnceLock<&'static BootRecord>,
     /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
     holds: AtomicBool,
+    /// Number of times a held CPU observed `pocket_state_here` while `no_pockets` was set.
+    pockets_checked: AtomicUsize,
 }
 struct One {
     head: CpuHead,
@@ -218,6 +220,7 @@ impl Machine {
             threads: threads::Threads::new(setup.cpus),
             hosted: OnceLock::new(),
             holds: AtomicBool::new(false),
+            pockets_checked: AtomicUsize::new(0),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");

@@ -229,6 +229,15 @@ pub(super) fn start(
     main: fn(&'static BootRecord, CpuId) -> !,
     hosted: bool,
 ) -> (&'static Machine, &'static BootRecord) {
+    start_with(setup, main, hosted, true)
+}
+/// Same as [`start`], letting a test boot with `Start::pockets` disabled.
+pub(super) fn start_with(
+    setup: Setup,
+    main: fn(&'static BootRecord, CpuId) -> !,
+    hosted: bool,
+    pockets: bool,
+) -> (&'static Machine, &'static BootRecord) {
     let machine = Machine::new(&setup);
     let facts = HostFacts {
         counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
@@ -242,6 +251,7 @@ pub(super) fn start(
         facts: &facts,
         seed: [7; 32],
         wall: FakeCpu::WALL,
+        pockets,
         own: 0,
     };
     let loaded = KernelFile::none().load(&machine.ram, &start);

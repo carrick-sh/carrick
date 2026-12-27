@@ -5,8 +5,8 @@
 use super::{
     machine::{
         beside, catch_up_here, enable_pockets, faults, have_pages, idle_until_wake, join_all,
-        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
-        reach, register_wake, runs, start_with, take_wake, wait_for, wake_cpu,
+        nothing_is_left, on_before_claim, on_before_pending_clear, on_before_pocket_fill, on_claim,
+        on_count, on_pause, on_wake, reach, register_wake, runs, start_with, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
@@ -68,6 +68,7 @@ scenarios! {
     own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<ONE>, None, None;
     a_long_run_asks_pockets = pocket_long_run::<ONE>, Some(2), Some(2);
     a_program_ends_with_pockets = pocket_program_ends::<ONE>, Some(2), Some(2);
+    a_pocket_ask_between_check_and_clear = pocket_ask_between_check_and_clear::<ONE>, Some(2), Some(2);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -834,7 +835,6 @@ fn pocket_holder_idle<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -902,7 +902,6 @@ fn pocket_holder_computes<const ONE: bool>() {
         // One computing check before entering the idle-safe wake loop.
         catch_up_here::<ONE>();
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -952,7 +951,6 @@ fn pocket_refill_in_middle<const ONE: bool>() {
         let first = take::<ONE>().expect("refills pocket of 4");
         on_before_pocket_fill(None);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -993,7 +991,6 @@ fn pocket_holder_last_page<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1028,7 +1025,6 @@ fn pocket_two_in_line<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1134,7 +1130,6 @@ fn pocket_long_run<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1170,7 +1165,6 @@ fn pocket_program_ends<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1237,7 +1231,6 @@ fn pocket_two_in_line_one_page<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1291,7 +1284,6 @@ fn pocket_two_rounds<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if round1_done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1302,7 +1294,7 @@ fn pocket_two_rounds<const ONE: bool>() {
         drain_here::<Loom<ONE>>(&mut top().lend());
         // Wait until CPU 0's round-1 wake has been sent, then consume it so round 2 starts idle.
         wait_for::<ONE>(3);
-        let _ = take_wake();
+        catch_up_here::<ONE>();
         // Round 2.
         let f2 = take::<ONE>().expect("round 2 refills pocket of 4");
         reach::<ONE>(4);
@@ -1395,7 +1387,6 @@ fn pocket_before_unused<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1566,7 +1557,6 @@ fn pocket_holder_in_pauses<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             Loom::<ONE>::pauses(&mut top().lend());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1608,7 +1598,6 @@ fn pocket_holder_switches_threads<const ONE: bool>() {
         reach::<ONE>(1);
         wait_for::<ONE>(2);
         loop {
-            let _ = take_wake();
             catch_up_here::<ONE>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1625,6 +1614,59 @@ fn pocket_holder_switches_threads<const ONE: bool>() {
     assert!(
         got.is_some(),
         "no memory, and a CPU that switched threads held pages in its pocket"
+    );
+    done.store(true, loom::sync::atomic::Ordering::SeqCst);
+    wake_cpu(1);
+    drop((got, filler));
+    pocket_over(all);
+}
+
+/// CPU 1 enters `ThisCpu::catch_up` and pauses right before `pending.swap(0, SeqCst)`. CPU 0 then
+/// asks CPU 1's pocket (setting `asks_pocket` and `HEADS[1].pending` via `Arch::wake`), releasing
+/// CPU 1 right after `pending` is set. If `catch_up` checked `asks_pocket` before clearing
+/// `pending` (`PocketAskBeforePendingClear`), CPU 1 clears the wake bit without emptying its
+/// pocket and both CPUs sleep forever.
+fn pocket_ask_between_check_and_clear<const ONE: bool>() {
+    let (world, all) = with_pocket_12::<ONE>(4);
+    let done = Arc::new(AtomicBool::new(false));
+    let done1 = Arc::clone(&done);
+    beside::<ONE>(move || {
+        runs(world.me(1));
+        register_wake();
+        let first = take::<ONE>().expect("refills pocket of 4");
+        reach::<ONE>(1);
+        wait_for::<ONE>(2);
+        fn pause_before_clear<const ONE: bool>() {
+            on_before_pending_clear(None);
+            reach::<ONE>(3);
+            wait_for::<ONE>(4);
+        }
+        on_before_pending_clear(Some(pause_before_clear::<ONE>));
+        loop {
+            catch_up_here::<ONE>();
+            if done1.load(loom::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            idle_until_wake();
+        }
+        drop(first);
+        drain_here::<Loom<ONE>>(&mut top().lend());
+    });
+    wait_for::<ONE>(1);
+    let filler = take_filler_after_refill::<ONE>();
+    fn wake_seen<const ONE: bool>(cpu: usize) {
+        if cpu == 1 {
+            reach::<ONE>(4);
+        }
+    }
+    on_wake(Some(wake_seen::<ONE>));
+    reach::<ONE>(2);
+    wait_for::<ONE>(3);
+    let got = take::<ONE>();
+    on_wake(None);
+    assert!(
+        got.is_some(),
+        "no memory, and a wake arrived between catch_up's check and clear"
     );
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);

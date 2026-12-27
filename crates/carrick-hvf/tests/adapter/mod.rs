@@ -700,6 +700,7 @@ fn a_freshly_loaded_kernel_runs() {
         facts: &m.facts,
         seed: [0; 32],
         wall: WallTime(0),
+        pockets: true,
         own: 0,
     };
     let load = |n: u32| {

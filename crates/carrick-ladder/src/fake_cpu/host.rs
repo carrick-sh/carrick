@@ -71,6 +71,16 @@ impl Host {
         let (machine, _) = threads::start(setup, main, true);
         Host { machine }
     }
+    /// Same as [`boot`](Self::boot), with `Start::pockets` set to `false` so `BootRecord::no_pockets`
+    /// disables per-CPU pockets before boot.
+    pub fn boot_without_pockets(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
+        let (machine, _) = threads::start_with(setup, main, true, false);
+        Host { machine }
+    }
+    /// How many times a held user access verified disabled pockets stayed empty.
+    pub fn pockets_checked(&self) -> usize {
+        self.machine.pockets_checked.load(Acquire)
+    }
     /// Where a CPU is that is about to map a new kernel stack, for [`hold`](Host::hold). It has no locks there.
     /// No program has such an address.
     pub const NEW_STACK: u64 = 1 << 63;
@@ -434,6 +444,46 @@ pub(super) fn doorbell() {
     machine.over.notify_one()
 }
 impl Machine {
+    /// Like [`stop_if_held`](Self::stop_if_held), for user-mode and user-copy accesses where no
+    /// `HeapL` or `Drain` lock is held. Empties this CPU's pocket before freezing on the host
+    /// condvar because a frozen `FakeCpu` cannot answer `Arch::wake` interrupts (and helpers like
+    /// `takes_all_but` check `Frames::free`, which only sees this CPU's own pocket).
+    pub(super) fn stop_if_held_user(&self, at: u64, len: usize) {
+        if !self.holds.load(Acquire) {
+            return;
+        }
+        let (one, me) = (self.cpu(here()), here().0 as usize);
+        let hold = |hold: &&u64| (at..at + len as u64).contains(*hold);
+        let mut power = self.power();
+        if power.holds.iter().find(hold).is_none() {
+            return;
+        }
+        if let Some(record) = self.hosted.get() {
+            drop(power);
+            if !record.pockets_enabled() {
+                // SAFETY: user-mode and user-copy paths hold no `HeapL` or `Drain` lock.
+                let (limit, mask) =
+                    unsafe { carrick_kernel::pocket_state_here::<super::FakeCpu>() };
+                assert_eq!(limit, Pages(0), "disabled pockets must return limit 0");
+                assert!(
+                    mask.is_empty(),
+                    "disabled pockets must never fill: {mask:?}"
+                );
+                self.pockets_checked.fetch_add(1, Release);
+            }
+            // SAFETY: user-mode and user-copy paths hold no `HeapL` or `Drain` lock.
+            unsafe { carrick_kernel::empty_pocket_here::<super::FakeCpu>() };
+            power = self.power();
+        }
+        let Some(hold) = power.holds.iter().find(hold).copied() else {
+            return;
+        };
+        power.held[me] = Some(hold);
+        self.over.notify_one();
+        let held = |power: &mut Power| power.held[me].is_some();
+        let power = one.woken.wait_while(power, held);
+        drop(power.expect("a panic ends the process"))
+    }
     /// This CPU is about to touch these bytes of its program.
     pub(super) fn stop_if_held(&self, at: u64, len: usize) {
         if !self.holds.load(Acquire) {

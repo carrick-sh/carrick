@@ -427,6 +427,7 @@ impl<A: Arch> Home<A> {
                 requests: &(*home).requests,
                 rings: seen::<A>(record.trace).cast(),
                 cpus: record.cpus,
+                pockets: record.pockets_enabled(),
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);

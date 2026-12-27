@@ -161,8 +161,12 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
                 (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
             }
+            if wrong!(PocketAskBeforePendingClear) {
+                self.ground.memory.frames.empty_pocket_if_asked(at);
+            }
+            S::before_pending_clear();
             // First of all, or we'd lose what comes while we look.
-            let came = S::A::cpu().pending.swap(0, SeqCst);
+            let came = S::take_pending();
             if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
@@ -174,7 +178,9 @@ impl<S: Sys> ThisCpu<S> {
             }
             // After clearing `pending`: if an ask arrives after this check, its wake bit stays set
             // in `pending` so this CPU returns to `catch_up` before sleeping or running user code.
-            self.ground.memory.frames.empty_pocket_if_asked(at);
+            if !wrong!(PocketAskBeforePendingClear) {
+                self.ground.memory.frames.empty_pocket_if_asked(at);
+            }
             let now = S::A::now();
             let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
             if timer_due && !wrong!(LateAlarmsDontCount) {
@@ -324,8 +330,13 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn pocket_limit(all: Pages) -> Pages {
         // Returning `Pages(0)` only stops new refills; `with_pocket` still exposes any existing
-        // pocket so frames are never hidden or lost. Any runtime switch off must empty first.
-        pocket_limit_for(all, ThisCpu::<Self>::mine().ground.cpus as usize)
+        // pocket so frames are never hidden or lost. `ground.pockets` is set once before boot and
+        // never changes while the machine runs.
+        let ground = ThisCpu::<Self>::mine().ground;
+        if !ground.pockets {
+            return Pages(0);
+        }
+        pocket_limit_for(all, ground.cpus as usize)
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
@@ -378,6 +389,36 @@ impl<A: Arch> Sys for Real<A> {
         }
         done
     }
+}
+/// Empties this CPU's [`Pocket`](carrick_mem::Pocket). For host test harnesses that freeze a CPU
+/// in user mode or at a user-copy breakpoint where it cannot answer `Arch::wake`.
+///
+/// # Safety
+/// The caller must hold no `HeapL` or `Drain` lock and have no active `At` token on this CPU.
+#[cfg(not(target_os = "none"))]
+pub unsafe fn empty_pocket_here<A: Arch>() {
+    // SAFETY: the caller's.
+    let mut at = unsafe { At::<Top>::enter() };
+    let _ = ThisCpu::<Real<A>>::mine()
+        .ground
+        .memory
+        .frames
+        .empty_pocket(&mut at);
+}
+/// Returns `(pocket_limit(all), pocket_mask)` on this CPU. For host tests checking that a machine
+/// booted with pockets disabled never fills one.
+///
+/// # Safety
+/// The caller must hold no `HeapL` lock and have no active `At` token on this CPU.
+#[cfg(not(target_os = "none"))]
+pub unsafe fn pocket_state_here<A: Arch>() -> (Pages, carrick_mem::PocketCpus) {
+    // SAFETY: the caller's.
+    let mut at = unsafe { At::<Top>::enter() };
+    let frames = &ThisCpu::<Real<A>>::mine().ground.memory.frames;
+    (
+        Real::<A>::pocket_limit(frames.all()),
+        frames.pocket_mask(&mut at),
+    )
 }
 /// The running thread's. `None` if this CPU is on its own stack.
 fn errand<'a, A: Arch>() -> Option<&'a Errand> {

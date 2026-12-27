@@ -71,6 +71,7 @@ impl Machine {
             seed: None,
             kick_signal: None,
             wall: Box::new(SystemTime::now),
+            pockets: true,
         }
     }
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
@@ -253,6 +254,7 @@ pub struct Builder {
     seed: Option<[u8; 32]>,
     kick_signal: Option<i32>,
     wall: Wall,
+    pockets: bool,
 }
 impl Builder {
     /// Each is a thread of this process.
@@ -276,6 +278,14 @@ impl Builder {
     /// that goes a little slower or faster for a second. If it's further away, it jumps. A program's monotonic clock doesn't go by this.
     pub fn wall_clock(mut self, says: impl Fn() -> SystemTime + Send + 'static) -> Builder {
         self.wall = Box::new(says);
+        self
+    }
+    /// Turns off per-CPU take-only pockets of free pages (they are on by default).
+    ///
+    /// Set once before [`Builder::start`]; it never changes while the machine runs. With pockets
+    /// off, no pocket is ever filled.
+    pub fn without_pockets(mut self) -> Builder {
+        self.pockets = false;
         self
     }
     /// KVM needs a signal to stop a CPU, and no handler for it ever runs. It must be a standard one, from 1 to
@@ -320,6 +330,7 @@ impl Builder {
             facts: &facts,
             seed,
             wall: initial_wall,
+            pockets: self.pockets,
             own: 0,
         };
         let loaded = kernel.load(vm.ram(), &first)?;

@@ -925,6 +925,7 @@ fn left_over(ram: u64, cpus: u32) -> u64 {
         },
         seed: [0; 32],
         wall: WallTime(0),
+        pockets: true,
         own: 0,
     };
     let ram = GuestRam::new(RAM_BASE, ram).expect("RAM");

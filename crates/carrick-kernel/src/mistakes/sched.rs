@@ -112,6 +112,13 @@ carrick_wire::mistakes! {
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"] only_waits 0;
+    /// A CPU checks `asks_pocket` before clearing `CpuHead::pending`, so a wake arriving in between
+    /// is cleared and lost.
+    PocketAskBeforePendingClear => [
+        "carrick-kernel model::memory::many::a_pocket_ask_between_check_and_clear"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::one::a_pocket_ask_between_check_and_clear"
+            says "a thread sleeps for ever"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => [
         "carrick-ladder a_command_gets_a_cpu"

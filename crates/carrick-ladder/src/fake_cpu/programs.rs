@@ -167,7 +167,7 @@ fn reach_word<R>(at: u64, access: Access, f: impl FnOnce(&AtomicU64) -> R) -> Re
     if !at.is_multiple_of(8) {
         return Err(Trap::Fault(UserFault::Unaligned { va: at }));
     }
-    let word = reach(at, 8, access, |there| {
+    let word = reach(at, 8, access, super::memory::ReachFrom::User, |there| {
         f(there.view(0).expect("eight aligned bytes"))
     });
     word.map_err(|Refused| Trap::PageFault { va, access })

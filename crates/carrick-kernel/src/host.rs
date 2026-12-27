@@ -36,6 +36,8 @@ pub struct Ground<S: Sys> {
     ///
     /// Bare: a count of CPUs.
     pub cpus: u32,
+    /// Whether per-CPU pockets are enabled for this machine (set once before boot).
+    pub pockets: bool,
 }
 impl<S: Sys> Clone for Ground<S> {
     fn clone(&self) -> Self {

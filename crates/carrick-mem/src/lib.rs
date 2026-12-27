@@ -96,6 +96,19 @@ pub trait Sys: Platform {
     /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
     /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
+    /// Called in `ThisCpu::catch_up` right before clearing `CpuHead::pending`, so the loom model
+    /// can force a pocket ask between the check and the clear when their order is swapped.
+    fn before_pending_clear() {}
+    /// Clears and returns this CPU's pending wake bits (`CpuHead::pending.swap(0, SeqCst)`).
+    /// Overridden in the Loom model so the single wake word participates in Loom's causal order.
+    ///
+    /// Bare: the wake bits of `CpuHead::pending`.
+    #[inline]
+    fn take_pending() -> u32 {
+        Self::A::cpu()
+            .pending
+            .swap(0, core::sync::atomic::Ordering::SeqCst)
+    }
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.
     fn after_copy() {}

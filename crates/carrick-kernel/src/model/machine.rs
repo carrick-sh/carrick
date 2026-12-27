@@ -15,7 +15,7 @@ use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
-    sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
+    sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
 };
 use std::{
@@ -89,26 +89,27 @@ std::thread_local! {
     /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
 }
-/// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
+/// Per-CPU wake word and thread handle for the Loom model. This single `AtomicU32` is what
+/// `Cpu::wake` sets, `Sys::take_pending` clears inside `ThisCpu::catch_up`, and `idle_until_wake`
+/// waits on — so Loom tracks the exact `SeqCst` order of `CpuHead::pending` without a second flag.
 struct WakeLines {
-    pending: [LoomBool; CPUS],
+    pending: [AtomicU32; CPUS],
     threads: [std::sync::OnceLock<loom::thread::Thread>; CPUS],
 }
 impl WakeLines {
     fn new() -> Self {
         WakeLines {
-            pending: [(); CPUS].map(|_| LoomBool::new(false)),
+            pending: [(); CPUS].map(|_| AtomicU32::new(0)),
             threads: [(); CPUS].map(|_| std::sync::OnceLock::new()),
         }
     }
     fn wake(&self, cpu: usize) {
-        if let Some(head) = HEADS.get(cpu) {
-            head.pending.fetch_or(1, SeqCst);
+        if let Some(word) = self.pending.get(cpu) {
+            word.fetch_or(1, SeqCst);
         }
-        let Some(flag) = self.pending.get(cpu) else {
-            return;
-        };
-        flag.store(true, SeqCst);
+        if let Some(f) = ON_WAKE.with(Cell::get) {
+            f(cpu);
+        }
         if let Some(t) = self.threads.get(cpu).and_then(std::sync::OnceLock::get) {
             t.unpark();
         }
@@ -127,6 +128,8 @@ loom::thread_local! {
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
     static ON_BEFORE_CLAIM: Cell<Option<fn()>> = Cell::new(None);
     static ON_BEFORE_POCKET_FILL: Cell<Option<fn()>> = Cell::new(None);
+    static ON_BEFORE_PENDING_CLEAR: Cell<Option<fn()>> = Cell::new(None);
+    static ON_WAKE: Cell<Option<fn(usize)>> = Cell::new(None);
 }
 
 /// All that one order's machine has.
@@ -250,6 +253,7 @@ fn sit_down<const ONE: bool>(cpu: usize) {
         requests: &home.requests,
         rings: RINGS.at().cast(),
         cpus: CPUS as u32,
+        pockets: true,
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
     // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
@@ -290,6 +294,14 @@ pub fn enable_pockets<const ONE: bool>(limit: Pages) {
 pub fn on_before_pocket_fill(f: Option<fn()>) {
     ON_BEFORE_POCKET_FILL.with(|slot| slot.set(f))
 }
+/// Registers a hook called in `ThisCpu::catch_up` right before clearing `CpuHead::pending`.
+pub fn on_before_pending_clear(f: Option<fn()>) {
+    ON_BEFORE_PENDING_CLEAR.with(|slot| slot.set(f))
+}
+/// Registers a hook called inside `Cpu::wake` right after setting `CpuHead::pending`.
+pub fn on_wake(f: Option<fn(usize)>) {
+    ON_WAKE.with(|slot| slot.set(f))
+}
 /// Registers this CPU's loom thread for `Cpu::wake` and `idle_until_wake`.
 pub fn register_wake() {
     let cpu = HERE.with(Cell::get);
@@ -298,24 +310,12 @@ pub fn register_wake() {
         let _ = slot.set(current());
     }
 }
-/// Clears and returns this CPU's simulated wake bit (`CpuHead::pending.swap(0, SeqCst)`).
-pub fn take_wake() -> bool {
-    let cpu = HERE.with(Cell::get);
-    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-    wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
-}
 /// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`).
+/// Leaves the bit set for `ThisCpu::catch_up` (via `Sys::take_pending`) to clear.
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-    while !wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
-    {
+    while wakes.pending[cpu].load(SeqCst) == 0 {
         park();
     }
 }
@@ -552,6 +552,16 @@ impl<const ONE: bool> Sys for Loom<ONE> {
         if let Some(f) = ON_BEFORE_POCKET_FILL.with(Cell::get) {
             f()
         }
+    }
+    fn before_pending_clear() {
+        if let Some(f) = ON_BEFORE_PENDING_CLEAR.with(Cell::get) {
+            f()
+        }
+    }
+    fn take_pending() -> u32 {
+        let cpu = HERE.with(Cell::get);
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.pending[cpu].swap(0, SeqCst)
     }
 }
 

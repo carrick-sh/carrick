@@ -362,17 +362,30 @@ impl User {
     }
 }
 
+/// Whether [`reach`] may empty this CPU's pocket before stopping at a host breakpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReachFrom {
+    /// User mode or user-copy path (no `HeapL` or `Drain` lock held).
+    User,
+    /// `user_u32` (may run under a futex bucket lock).
+    AtomicWord,
+}
+
 /// Gives `f` the `len` bytes that the program has at `at`, all in one page. A flush waits until it's done.
 pub(super) fn reach<R>(
     at: u64,
     len: usize,
     access: Access,
+    from: ReachFrom,
     f: impl FnOnce(Racy<'_>) -> R,
 ) -> Result<R, Refused> {
     let within = index(at % PAGE as u64);
     check(within + len <= PAGE, "more than one page");
     let machine = machine();
-    machine.stop_if_held(at, len);
+    match from {
+        ReachFrom::User => machine.stop_if_held_user(at, len),
+        ReachFrom::AtomicWord => machine.stop_if_held(at, len),
+    }
     let mut user = lock(machine.cpu(here()));
     let frame = user.find(at, access)?;
     let is_theirs = access == Access::Write && machine.is_an_images(frame);
@@ -602,7 +615,10 @@ fn copy(program: UserVa, len: usize, access: Access, piece: impl Fn(&Racy<'_>, u
         } else {
             1
         };
-        let refused = reach(at, most, access, |program| piece(&program, done)).is_err();
+        let refused = reach(at, most, access, ReachFrom::User, |program| {
+            piece(&program, done)
+        })
+        .is_err();
         if refused && !wrong!(ACopyJumpsOverAHole) {
             break;
         }
@@ -619,7 +635,7 @@ pub(super) fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
     if !at.get().is_multiple_of(4) {
         return Err(Refused);
     }
-    reach(at.get(), 4, access, |there| {
+    reach(at.get(), 4, access, ReachFrom::AtomicWord, |there| {
         let word = there.view::<AtomicU32>(0).expect("four aligned bytes");
         match op {
             UserOp::Load => word.load(Relaxed),

@@ -842,6 +842,8 @@ pub(crate) mod fake {
             seed: 0,
             stumbling: 0,
             wall: 0,
+            no_pockets: 0,
+            _pad: 0,
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Says {

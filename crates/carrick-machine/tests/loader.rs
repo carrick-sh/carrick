@@ -125,6 +125,7 @@ fn start(cpus: u32, own: u64) -> Start<'static> {
         facts: &FACTS,
         seed: [5; 32],
         wall: WallTime(-5),
+        pockets: true,
         own,
     }
 }
@@ -186,7 +187,7 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.record, RAM + 0x5000);
     let want = BootRecord {
         protocol: PROTOCOL,
-        bytes: 144,
+        bytes: 152,
         cpus: 3,
         ram_base: RAM,
         ram_len: LEN,
@@ -194,10 +195,13 @@ fn a_kernel_lands_where_it_says() {
         images_len: 0x88_0000,
         counter_hz: 1_000_000,
         platform: [1, 2, 3, 4],
+        no_pockets: 0,
+        _pad: 0,
         ..record
     };
     assert_eq!(record, want);
-    assert_eq!(read(&ram, entry.record, 144), bytes_of(&want));
+    assert_eq!(read(&ram, entry.record, 152), bytes_of(&want));
+    assert!(record.pockets_enabled());
     assert_eq!(read(&ram, record.seed, 32), [5; 32]);
     let wall = wall_clock(&ram, &record).get();
     assert_eq!(wall, Setting::always(WallTime(-5)));
@@ -205,6 +209,19 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
+}
+
+#[test]
+fn a_disabled_pocket_switch_is_recorded() {
+    let ram = ram();
+    let file = kernel(&[(RAM, vec![0xc3; 16], 16)]);
+    let file = KernelFile::parse(&file, MACHINE).unwrap();
+    let mut cfg = start(2, 0);
+    cfg.pockets = false;
+    let Loaded { entry, record, .. } = file.load(&ram, &cfg).unwrap();
+    assert_eq!(record.no_pockets, 1);
+    assert!(!record.pockets_enabled());
+    assert_eq!(read(&ram, entry.record, 152), bytes_of(&record));
 }
 
 /// A guest has no other clock than its counter, and adds this to it.
