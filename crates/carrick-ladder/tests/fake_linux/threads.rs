@@ -376,6 +376,7 @@ fn a_programs_second_and_the_kernels() {
 fn a_touch_of_a_new_page_is_counted() {
     let mut all = Family::new();
     let second = all.here();
+    all.comes_to(FIRST);
     all.has_used(ITSELF, &[(FAULTS, 0)]);
     all.0.push(Step::Store(FAR, 1));
     all.has_used(ITSELF, &[(FAULTS, 1)]);
@@ -388,7 +389,12 @@ fn a_touch_of_a_new_page_is_counted() {
     all.joins(2, NUMBER);
     alone("threads::a_touch_of_a_new_page_is_counted", || {
         let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        // What the kernel writes for the second is where the first waits, so that one has to sleep by then.
+        host.hold(FIRST);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
