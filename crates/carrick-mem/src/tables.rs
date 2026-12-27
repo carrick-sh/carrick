@@ -50,8 +50,8 @@ pub(crate) struct Tables<S: Sys> {
     /// there be more than ever.
     most: Pages,
 }
-/// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all, four
-/// threads that touched new pages took a fifth longer (#5146).
+/// What the CPUs count while they share the list. Each has a place of its own, up to eight of them. With one place for all,
+/// `touches-4-apart` seemed to take longer: 1.19 times as long as without a count, and somewhere from 1.02 to 1.55 (#5146).
 struct Beside<S: Sys>([OfACpu<S>; 8]);
 /// A line of an x86-64's cache. An M4's is twice as wide, so two CPUs share one there. All of this goes over the stack once, as a new
 /// space, and there's no room for more.

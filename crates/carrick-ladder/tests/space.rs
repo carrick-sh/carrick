@@ -205,11 +205,11 @@ fn somebody_is_there_before_new_pages() {
 #[ignore = "it only measures"]
 fn touches_in_time() {
     println!("Ticks of the CPU's clock for one touch of a new page");
-    println!("CPUs   all in one mapping   each in its own");
+    println!("CPUs   all in one mapping   each in its own   all in one, from the last page down");
     for cpus in [1, 2, 4, 8] {
         let end = machine::passes_with(&KERNEL, "touches_in_time", cpus, 50);
-        let [.., one, own, _, _] = end.out;
-        let [one, own] = [one, own].map(|ticks| ticks / u64::from(cpus));
-        println!("{cpus:4} {one:20} {own:17}")
+        let [.., one, own, down, _] = end.out;
+        let [one, own, down] = [one, own, down].map(|ticks| ticks / u64::from(cpus));
+        println!("{cpus:4} {one:20} {own:17} {down:20}")
     }
 }
