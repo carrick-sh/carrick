@@ -321,6 +321,9 @@ enum Brought {
     Some,
     /// None. Each comes when a CPU uses it, as it always did. Nobody asks again for these.
     NotNow,
+    /// The host can't read a page there. Perhaps no program ever uses that one, so only the embedder hears of it. If one does, `KVM_RUN` says
+    /// the same, and the machine ends.
+    BadPage,
     /// This host can't, whatever the pages are.
     Never,
     /// Something is wrong with the machine, or with an image.
@@ -334,21 +337,28 @@ impl Brought {
             Err(why) => why,
         };
         match why.raw_os_error() {
-            // Something changed the machine's memory map meanwhile, or a signal waits for this thread.
+            // Something changed the machine's memory map meanwhile, or a signal waits for this thread that it doesn't block. It blocks the
+            // kick's, so a kick is none.
             Some(libc::EAGAIN | libc::EINTR) if !wrong!(ALaterEndsTheMachine) => Brought::NotNow,
             // There is no second table of pages that KVM could fill before the guest has a program.
             Some(libc::EOPNOTSUPP) if !wrong!(ANoIsALater) => Brought::Never,
             Some(libc::EOPNOTSUPP) => Brought::NotNow,
+            // The file is shorter than it was, the disk can't read it, or the host's memory is broken there.
+            Some(libc::EFAULT | libc::EHWPOISON) if !wrong!(ABadPageEndsTheMachine) => {
+                Brought::BadPage
+            }
             _ if wrong!(AnyErrorIsALater) => Brought::NotNow,
-            _ => Brought::Broken(format!(
-                "KVM can't bring an image's pages: {why}. Perhaps the image was cut short while it was mapped"
-            )),
+            _ => Brought::Broken(format!("KVM can't bring an image's pages: {why}")),
         }
     }
 }
 impl KvmCpu {
     /// The guest will soon want some of these pages, so all of them come now. KVM has a call for it, which only the CPU's own
     /// thread may make while the CPU isn't in the guest. An error is why the machine can't go on.
+    ///
+    /// **A stop waits for the whole call,** and so does another CPU that wants this one to forget a translation. The thread blocks the kick's
+    /// signal here, so KVM doesn't see it. That is as long as the host needs for 64 pages, where one page's fault was the longest before.
+    /// Mostly the file is in the host's memory. If not, it can be 64 reads of a slow disk. Then the next `KVM_RUN` returns at once.
     fn bring(&self, which: Soon) -> Result<(), String> {
         let images = &self.vm.images;
         let there = which.place(images.base());
@@ -370,8 +380,17 @@ impl KvmCpu {
         };
         // SAFETY: KVM reads the range during the call, and writes there what it has left.
         let answer = unsafe { ioctl(&self.cpu, request::PRE_FAULT_MEMORY, &raw mut range) };
+        if wrong!(AWishTakesTheKick) {
+            self.vm.kick_of(self.seat.id()).take_signal()
+        }
         match Brought::of(answer) {
             Brought::Some | Brought::NotNow => Ok(()),
+            Brought::BadPage => {
+                if !wrong!(NobodyCountsABadPage) {
+                    self.vm.image_misses.fetch_add(1, Relaxed);
+                }
+                Ok(())
+            }
             Brought::Never => {
                 // The guest still is in its OUT, and has EAX when it goes on.
                 let says = || {
@@ -572,7 +591,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Backed {
         SmallPages,
-        /// If there is memory for one.
+        /// If there is memory for one. If the host gives none for another reason, the test fails.
         ALargePage,
     }
     /// This file as an image, where a large page could be. Elsewhere Linux may bring a few neighbours for this process, up to a
@@ -628,8 +647,15 @@ mod tests {
                 assert_eq!(done, 0, "{}", io::Error::last_os_error())
             }
             Backed::ALargePage => {
-                let is_large = advise(libc::MADV_COLLAPSE) == 0;
-                println!("the host has it in a large page: {is_large}");
+                // madvise(2): these two say that there is no memory for one, or not for this group of processes.
+                let has_no_memory = |why: &io::Error| {
+                    matches!(why.raw_os_error(), Some(libc::ENOMEM | libc::EBUSY))
+                };
+                if advise(libc::MADV_COLLAPSE) != 0 {
+                    let why = io::Error::last_os_error();
+                    assert!(has_no_memory(&why), "the host gives no large page: {why}");
+                    println!("no memory for a large page, so this shows nothing: {why}")
+                }
                 assert_eq!(advise(libc::MADV_DONTNEED), 0, "nobody has touched it")
             }
         }
