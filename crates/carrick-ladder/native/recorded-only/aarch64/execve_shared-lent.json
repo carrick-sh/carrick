@@ -1,0 +1,44 @@
+{
+  "program": "execve_shared",
+  "arch": "aarch64",
+  "program_sha256": "67ca34a8e50a4c0e364fc5bbdf5a706c7b07a01648359c56b42815dda1e19d1f",
+  "args": [
+    "lent"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 634,
+  "stdout_sha256": "8b0d0e77e81566643c98b9cd478789908e282ead49cb8be345f68b4df68452e1",
+  "stdout": "a child in its parent's memory runs another program\n  its parent goes on, and the new program is there\n    it is this child, and hasn't ended 0\n  the child's first thread\n    its lock 110\n    its place for a 0 0\nanother thread of the child does\n  its parent goes on, and the new program is there\n    it is this child, and hasn't ended 0\n  the child's first thread\n    its lock 110\n    its place for a 0 0\n  its second one\n    its lock 101\n    its place for a 0 0\na thread waits for its child in this memory, and another one runs a new program\n    its child hasn't ended 0\n    it ends with 6\n    it's the one that has the old memory 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cd1231ff3d4119a188ddcef216e0c779b634cfe5faab4df6209b8f793e2e2bf8",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      96,
+      98,
+      99,
+      124,
+      172,
+      178,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

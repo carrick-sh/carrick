@@ -1,0 +1,45 @@
+{
+  "program": "execve_shared",
+  "arch": "x86_64",
+  "program_sha256": "5ab206b592a614dfba0c6a1ef79dcb854a16122c3e683a15baa8d7c86aa93a01",
+  "args": [
+    "parents"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 166,
+  "stdout_sha256": "f5c8d142cee705e588c7e58787934f2d7a52b3ace1f9192611915d5054d418d5",
+  "stdout": "a thread has made a child, and ends\n    signals that its child has 1\n      10\nit sleeps, and another one runs a new program\n    signals that its child has 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ee750b2feef9a06a11d751358b358397a60cd1b138f8625e627111d0eebca0c4",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      14,
+      24,
+      39,
+      56,
+      59,
+      61,
+      127,
+      157,
+      202,
+      234,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}
