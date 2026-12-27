@@ -152,7 +152,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
     /// A C library asks for `rseq` at each start, and finds it before it has run with that on every backend.
     RseqIsOnAtFirst => [
-        "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first"];
+        "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first",
+        "carrick-ladder a_call_that_is_off_is_no_gap" says "`rseq` is off at first"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
     SentBackOutsideIt => ["carrick-ladder cases_that_run_already" says "rseq-sequence: not as on Linux"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.

@@ -63,6 +63,11 @@ fn missing_ending(host: &mut Host, job: u32, features: Features, steps: &[Step],
 /// program hears the same. And one that somebody has written is gone with its feature too.
 #[test]
 fn a_call_that_is_off_is_no_gap() {
+    // Before anybody asks for it: were it on, the program below would wait for its ENOSYS for ever.
+    assert!(
+        !Features::default().has(Feature::Rseq),
+        "`rseq` is off at first"
+    );
     alone("a_call_that_is_off_is_no_gap", || {
         let mut host = boot_linux(2);
         let (all, open) = (asks_for(all_calls()), asks_for(gaps()));
@@ -82,7 +87,7 @@ fn a_call_that_is_off_is_no_gap() {
         );
         let with_rseq = asks_for(gaps().chain(calls_of(Feature::Rseq)));
         let at_first = count(Features::default(), &with_rseq);
-        assert_eq!(at_first, every, "`rseq` is off at first");
+        assert_eq!(at_first, every, "gaps at first");
         for &feature in Feature::ALL {
             // The internet needs sockets, so it goes with them.
             let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
