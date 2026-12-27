@@ -1,0 +1,41 @@
+{
+  "program": "execve_shared",
+  "arch": "x86_64",
+  "program_sha256": "6f0950441ced9c7b926d6ad4ddc053ef8a568dbae2fe6901a8a544571d898cd4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 670,
+  "stdout_sha256": "6ee1788082cfa33e5a395d6f46759349a0c4d1a4e5c3a6c247ba47a4d8f3267e",
+  "stdout": "three threads have a lock each, and the first runs another program\n  the first one\n    its lock 110\n    its place for a 0 1\n  the second one\n    its lock 110\n    its place for a 0 0\n  the third one\n    its lock 110\n    its place for a 0 0\nthe second one does\n  the first one\n    its lock 110\n    its place for a 0 0\n  the second one\n    its lock 101\n    its place for a 0 1\n  the third one\n    its lock 110\n    its place for a 0 0\nthe second one does, and its lock has the process's number already\n  the first one\n    its lock 110\n    its place for a 0 0\n  the second one\n    its lock 110\n    its place for a 0 1\n  the third one\n    its lock 110\n    its place for a 0 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "89711bc58e4a078d552f62f6359afb63393c62cd1c2fa1399764b11ad1078ac3",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      59,
+      61,
+      186,
+      202,
+      218,
+      273,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}

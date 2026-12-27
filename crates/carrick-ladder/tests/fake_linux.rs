@@ -38,10 +38,14 @@ mod handlers;
 mod meetings;
 #[path = "fake_linux/polls.rs"]
 mod polls;
+#[path = "fake_linux/rights.rs"]
+mod rights;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
+#[path = "fake_linux/tgkills.rs"]
+mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
 #[path = "fake_linux/vfork.rs"]
@@ -959,6 +963,16 @@ impl OneByOne {
         begins: Begin,
         places: &[(u64, Ticks)],
     ) -> (News, Gaps) {
+        self.goes_through_and_looks(all, begins, places, |_, _| ())
+    }
+    /// The same. `looks` hears of each place just before it lets go of it, and of all where somebody is held then.
+    fn goes_through_and_looks(
+        &mut self,
+        all: &Family,
+        begins: Begin,
+        places: &[(u64, Ticks)],
+        looks: impl Fn(u64, &[u64]),
+    ) -> (News, Gaps) {
         let counted = |host: &Host| {
             let counts = host.counts();
             [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
@@ -976,6 +990,7 @@ impl OneByOne {
                 held.contains(&at),
                 "nobody has come to place {n}: {held:x?}"
             );
+            looks(at, &held);
             if passes != Ticks(0) {
                 self.host.time_passes(passes)
             }
@@ -5402,17 +5417,17 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// knows of a process and its thread, and the rest for the kernel's half. That part grows by one for each mapping, and by one for
 /// each 2 MiB in which the program has touched a page. The list of those pages needs nothing, because the child gets its parent's.
 /// It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be one more.
-const PLACES: u32 = 30;
-/// The first fourteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
+const PLACES: u32 = 31;
+/// The first fifteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
-const PLACES_OF_A_VFORK: u32 = 19;
+const PLACES_OF_A_VFORK: u32 = 20;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 15 | 0b11 << 24;
+const HAS_ITS_OWN: u64 = 1 << 16 | 0b11 << 25;
 /// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 14 | 1 << 16;
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 15 | 1 << 17;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -5439,9 +5454,9 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, once for what it wants done with its signals, once for what others may ask about it, once for what is said of its
+/// descriptors, twice for its signals (actions and first thread), once for what others may ask about it, once for what is said of its
 /// memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 14;
+const ADMITS: u32 = 15;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {

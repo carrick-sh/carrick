@@ -71,7 +71,14 @@ pub fn holds(test: &str, limit: Option<usize>, order: fn()) {
 /// # Panics
 /// If no order stops, or the first that does says something else.
 pub fn stops(test: &str, why: &str, order: fn()) {
-    match explore(test, None, order) {
+    stops_within(test, None, why, order)
+}
+/// The same, with the scenario's limit on forced switches: does it come to this at all, among the orders that it tries?
+///
+/// # Panics
+/// If no order stops, or the first that does says something else.
+pub fn stops_within(test: &str, limit: Option<usize>, why: &str, order: fn()) {
+    match explore(test, limit, order) {
         Ok(n) => panic!("{test}: it didn't stop in {n} orders"),
         Err(said) if said.starts_with(why) => println!("STOPS {test}: {why}"),
         Err(said) => panic!("{test}: {said}"),
