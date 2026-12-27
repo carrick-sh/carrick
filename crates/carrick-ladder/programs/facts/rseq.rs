@@ -67,6 +67,9 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
             ),
+            otherwise_on_arm64: Some(
+                "no instruction is at an odd address there, so that is SIGBUS",
+            ),
             ..Facts::of(Case {
                 name: "rseq-wrong",
                 args: &["wrong"],
@@ -84,6 +87,9 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(4),
                 why: "whoever listens to its calls takes its CPU away in each of them",
             }),
+            otherwise_on_arm64: Some(
+                "no instruction is at an odd address there, so that is SIGBUS",
+            ),
             ..Facts::of(Case {
                 name: "rseq-otherwise",
                 args: &["otherwise"],
