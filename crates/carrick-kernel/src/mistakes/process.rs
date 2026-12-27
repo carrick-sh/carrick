@@ -93,6 +93,8 @@ carrick_wire::mistakes! {
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.
     ABorrowerIsntCounted => [
+        "carrick-ladder nothing_is_left_of_a_hundred_who_start_programs"
+            says "a program lets go of a space twice",
         "carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
             says "a program lets go of a space twice",
         "carrick-kernel model::lends::one::two_run_in_one_space"
