@@ -556,10 +556,6 @@ impl Touches {
     pub const fn pages(self, Rounds(rounds): Rounds) -> u64 {
         rounds as u64 * self.mib as u64 * 256
     }
-    /// Whether carrick has all that it needs before slice 4. A single one is there from the start, so nobody makes a thread for it.
-    pub fn needs_no_thread(self) -> bool {
-        self.count == 1 || self.who == Who::Processes
-    }
     /// What it writes if all of them have done this.
     pub fn says(self, Rounds(rounds): Rounds) -> String {
         let (pages, count) = (self.pages(Rounds(1)), self.count);
