@@ -30,6 +30,15 @@ impl UserRange {
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
+    /// The first address in the range, or `None` if it is empty.
+    pub fn first(self) -> Option<UserVa> {
+        (!self.is_empty()).then(|| {
+            must(
+                UserVa::new(self.start),
+                "all of the range is in the user half",
+            )
+        })
+    }
     /// The first `n` bytes, and the rest. `None` if there aren't that many.
     ///
     /// Bare: a count of bytes.

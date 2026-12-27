@@ -524,3 +524,165 @@ fn a_robust_list_goes_on_without_memory() {
         without_memory_from(SECOND, &program(&all.0, begins.0))
     })
 }
+
+/// A program that was refused memory reads its list without asking for more.
+#[test]
+fn probe_a_refused_program_has_a_list() {
+    const LIST: u32 = 0x5000_0000;
+    const OTHER: u32 = 0x6000_0000;
+    let mut all = Family::new();
+    let child = all.here();
+    for at in [LIST, OTHER] {
+        all.maps([at, PAGE as u32], 3, 0, true)
+    }
+    all.does([SET_ROBUST_LIST, LIST.into(), HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(OTHER.into(), 1));
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.ends();
+    alone("robust::probe_a_refused_program_has_a_list", || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+
+/// An owner killed by a signal (`SIGKILL`) still walks its robust list, marks its lock
+/// `FUTEX_OWNER_DIED | FUTEX_WAITERS`, and wakes a sleeper in another process.
+#[test]
+fn a_killed_owner_marks_its_lock() {
+    let head = u64::from(AREA);
+    let lock0 = head + 0x40;
+    let word0 = lock0 + WORD_OFFSET;
+    let mut all = Family::new();
+
+    // Child (`pid = 2`): sets up lock0, registers robust list, waits at FIRST to be killed.
+    let child = all.here();
+    all.0.push(Step::Store(head, lock0));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock0, head));
+    all.0.push(Step::Store(word0, 2 | FUTEX_WAITERS));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.does(futex(word0 as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
+    all.ends();
+
+    // Sibling thread in parent (`tid = 3`): waits at THIRD, then kills child 2 with SIGKILL.
+    let killer = all.here();
+    all.comes_to(THIRD);
+    all.does([KILL, 2, SIGKILL]);
+    all.leaves();
+
+    // Parent (`pid = 1`): maps shared AREA, forks child, spawns killer, sleeps on lock0.
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.adds(killer, 3, NUMBER);
+    all.does(futex(word0 as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
+    all.finds_at(word0, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_one_that(2, SIGKILL);
+    all.0.push(Step::Call(futex(NUMBER, WAIT, 3)));
+    all.finds_at(NUMBER.into(), 0);
+    all.ends();
+
+    alone("robust::a_killed_owner_marks_its_lock", || {
+        let mut one = OneByOne::on(linux_with(3));
+        let (end, gaps) = one.goes_through(&all, begins, &[SECOND, FIRST, THIRD]);
+        assert_eq!(end, EXITED, "killed owner marks lock and wakes sleeper");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+
+/// An owner killed by a memory fault (`SIGSEGV`) still walks its robust list, marks its lock
+/// `FUTEX_OWNER_DIED | FUTEX_WAITERS`, and wakes a sleeper in another process.
+#[test]
+fn a_faulting_owner_marks_its_lock() {
+    const SIGSEGV: u64 = 11;
+    let head = u64::from(AREA);
+    let lock0 = head + 0x40;
+    let word0 = lock0 + WORD_OFFSET;
+    let mut all = Family::new();
+
+    // Child (`pid = 2`): sets up lock0, registers robust list, waits at FIRST, then faults.
+    let child = all.here();
+    all.0.push(Step::Store(head, lock0));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock0, head));
+    all.0.push(Step::Store(word0, 2 | FUTEX_WAITERS));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.0.push(Step::Store(0x2000_0000, 1));
+    all.ends();
+
+    // Parent (`pid = 1`): maps shared AREA, forks child, sleeps on lock0.
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.does(futex(word0 as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
+    all.finds_at(word0, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.waits_for_one_that(2, SIGSEGV);
+    all.ends();
+
+    alone("robust::a_faulting_owner_marks_its_lock", || {
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, gaps) = one.goes_through(&all, begins, &[SECOND, FIRST]);
+        assert_eq!(end, EXITED, "faulting owner marks lock and wakes sleeper");
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+
+/// If a program was refused memory and reading an entry's `next` pointer hits `NoMemory`, the
+/// `pending` lock on an already-mapped shared page still gets its try and is marked
+/// `FUTEX_OWNER_DIED`.
+#[test]
+fn a_pending_lock_is_marked_when_an_entry_has_no_memory() {
+    const UNTOUCHED: u32 = 0x5000_0000;
+    const OTHER: u32 = 0x6000_0000;
+    let head = u64::from(AREA);
+    let lock_pending = head + 0x40;
+    let word_pending = lock_pending + WORD_OFFSET;
+    let mut all = Family::new();
+
+    // Child (`pid = 2`): maps untouched pages for `first` and `OTHER`, puts `lock_pending` in
+    // `pending`, triggers OOM on `OTHER`, then walks its list without asking for more memory.
+    let child = all.here();
+    for at in [UNTOUCHED, OTHER] {
+        all.maps([at, PAGE as u32], 3, 0, true);
+    }
+    all.0.push(Step::Store(head, UNTOUCHED.into()));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, lock_pending));
+    all.0.push(Step::Store(lock_pending, head));
+    all.0.push(Step::Store(word_pending, 2));
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(OTHER.into(), 1));
+    all.ends();
+
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.finds_at(word_pending, FUTEX_OWNER_DIED);
+    all.ends();
+
+    alone(
+        "robust::a_pending_lock_is_marked_when_an_entry_has_no_memory",
+        || without_memory_from(SECOND, &program(&all.0, begins.0)),
+    )
+}

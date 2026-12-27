@@ -210,9 +210,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`futex`:** `FUTEX_WAIT` without a time, `FUTEX_WAIT_BITSET` without a time and with all bits set (with `FUTEX_CLOCK_REALTIME` or without), and `FUTEX_WAKE`, all with `FUTEX_PRIVATE_FLAG` or without. Without it a number in shared memory is one for everybody who has that, at whatever address. Any other operation is ENOSYS, and so is a wait with a time or a subset of bits. Both are counted as unknown.
 
-- **`set_robust_list`:** It remembers the list, and nobody looks at it yet, also when a thread ends.
+- **`set_robust_list`:** Each thread remembers its own list. When a thread leaves or calls `execve`, the kernel walks it (up to 2,048 entries and `pending`), marks owned locks `FUTEX_OWNER_DIED` while keeping `FUTEX_WAITERS`, wakes one non-private sleeper, marks PI entries without waking, and stops at the first fault without handling `pending`. See "Different on purpose" for what happens if memory runs out.
 
-- **`get_robust_list`:** All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
+- **`get_robust_list`:** All of it, for every thread in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
 
 - **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
 
@@ -627,6 +627,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **A robust list at one of the last 4,095 addresses.**
   `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own.
   *Why:* No program can have a list there.
+
+- **A robust list when memory runs out.**
+  If walking a thread's robust list needs a page and the machine has none, the whole process ends with `SIGKILL` (`OutOfMemory`), including during `execve`. A program that was refused memory reads its list without asking for more, and the walk continues past entries or locks that need memory so locks on already-mapped shared pages are still marked and woken.
+  *Why:* Every waiter in private memory ends with the process, while waiters in other processes share a lock whose page is already mapped because this thread wrote to it to take the lock. Continuing without a separate kernel reserve keeps other processes from hanging.
 
 - **`poll` at the last bytes of an input.**
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.

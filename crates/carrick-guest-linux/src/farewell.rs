@@ -1,10 +1,10 @@
 //! What a thread leaves behind when it exits or runs another program: its robust futex list
 //! (set_robust_list(2)) and, on exit, its `CLONE_CHILD_CLEARTID` / `set_tid_address(2)` word.
 use crate::{futex::Key, linux::LinuxThread};
-use carrick_arch::{Access, Arch, UserOp, UserVa};
+use carrick_arch::{UserOp, UserVa};
 use carrick_kernel::{Cx, Exiting, Kill, Sole};
 use carrick_linux_abi::{FutexCount, RobustEntry, RobustList, RobustOffset, Word};
-use carrick_mem::{AccessError, SpaceNr, Sys, TouchError, Transfer, UserRange, Whose};
+use carrick_mem::{AccessError, SpaceNr, Sys, UserRange, Whose};
 use carrick_sync::{At, Drain};
 use carrick_wire::{Racy, Record, received, wrong};
 
@@ -46,33 +46,14 @@ impl<S: Sys> Leaves<'_, '_, S> {
     fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
         match self {
             Leaves::ForGood(exiting) => exiting.read_user(range, to),
-            Leaves::ForAnotherProgram(cx, _) => {
-                Transfer::new(&cx.space, range).get(&mut cx.at, &cx.me, to)
-            }
+            Leaves::ForAnotherProgram(cx, _) => cx.read_user(range, to),
         }
     }
+    /// Bare: a word of the program's, that means something only to its personality.
     fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
         match self {
             Leaves::ForGood(exiting) => exiting.user_u32(at, op),
-            Leaves::ForAnotherProgram(cx, _) => {
-                let access = match op {
-                    UserOp::Load => Access::Read,
-                    UserOp::CompareAndSwap { .. } => Access::Write,
-                };
-                loop {
-                    if let Ok(before) = S::A::user_u32(at, op) {
-                        return Ok(before);
-                    }
-                    let done = cx.space.resolve(&mut cx.at, &cx.me, at, access);
-                    done.map_err(|why| match why {
-                        TouchError::Killed(why) => AccessError::Killed(why),
-                        TouchError::NoMemory => AccessError::NoMemory,
-                        TouchError::Fault | TouchError::PastTheEnd => {
-                            AccessError::Fault { done: 0 }
-                        }
-                    })?
-                }
-            }
+            Leaves::ForAnotherProgram(cx, _) => cx.user_u32(at, op),
         }
     }
     fn has_no_memory(&mut self) {
@@ -109,8 +90,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, mut how: Leaves<'_, '_,
 /// Each record (`RobustList` head and each entry's `next` pointer) is copied from user memory
 /// once. Any fault on the head, an entry's `next` pointer, or a lock word ends the walk
 /// immediately (without handling `pending`, matching Linux `robust_ends-lists`). On
-/// [`AccessError::NoMemory`] at a lock word, the process is marked out-of-memory and the walk
-/// continues to the next entry so shared-memory waiters on already-mapped pages are still woken.
+/// [`AccessError::NoMemory`] at an entry or lock word, the process is marked out-of-memory and
+/// the walk continues (to the next entry or to `pending`) so shared-memory waiters on
+/// already-mapped pages are still woken.
 fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
     let keep = match how {
         Leaves::ForAnotherProgram(_, _) => wrong!(ARobustListStays),
@@ -163,7 +145,7 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
             Ok(next) => next,
             Err(AccessError::NoMemory) => {
                 how.has_no_memory();
-                return;
+                break;
             }
             Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
         };

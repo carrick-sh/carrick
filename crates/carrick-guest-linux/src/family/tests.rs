@@ -2022,7 +2022,10 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
     let tid = new.tid();
     of.family.known.with(at, |known, _| {
         let its = known.people.get_mut(&new.number).expect("its number");
-        its.person = Person::Thread { of: of.pid };
+        its.person = Person::Thread {
+            of: of.pid,
+            robust_list: Word::ZERO,
+        };
     });
     tid
 }

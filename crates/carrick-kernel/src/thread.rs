@@ -433,6 +433,31 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         true
     }
+    /// One word of the program's memory, in one step. Same as [`Exiting::user_u32`].
+    ///
+    /// Bare: a word of the program's, that means something only to its personality.
+    pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
+    }
+    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy. Same as
+    /// [`Exiting::read_user`].
+    pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
+        read_user_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            range,
+            to,
+        )
+    }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
         while self.may_go_on() {
@@ -616,30 +641,33 @@ impl<S: Sys> Exiting<'_, S> {
     }
     /// One word of the program's memory, in one step. If its page is missing, that comes first. Says what was there.
     ///
-    /// It takes memory as any program does, and has no reserve. A thread whose program was [refused a page](Note) asks for no more:
-    /// it hears [`AccessError::NoMemory`] at once.
+    /// A program that was refused memory reads its list without asking for more: if the CPU's own
+    /// access fails and [`Note`] is set, returns [`AccessError::NoMemory`].
     ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        let access = match op {
-            UserOp::Load => Access::Read,
-            UserOp::CompareAndSwap { .. } => Access::Write,
-        };
-        // Each round but the first comes after a repair that has worked. Only another thread can undo that.
-        loop {
-            if let Ok(before) = S::A::user_u32(at, op) {
-                return Ok(before);
-            }
-            if self.thread.note.is_here() {
-                return Err(AccessError::NoMemory);
-            }
-            let done = self.space.resolve(&mut self.at, &self.me, at, access);
-            done.map_err(|why| match why {
-                TouchError::Killed(why) => AccessError::Killed(why),
-                TouchError::NoMemory => AccessError::NoMemory,
-                TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
-            })?
-        }
+        user_u32_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            at,
+            op,
+        )
+    }
+    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
+    ///
+    /// A program that was refused memory reads its list without asking for more: tries the CPU's
+    /// own copy first, and if that fails while [`Note`] is set, returns [`AccessError::NoMemory`].
+    pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
+        read_user_in(
+            &mut self.at,
+            &self.me,
+            &self.space,
+            &self.thread.note,
+            range,
+            to,
+        )
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
@@ -650,10 +678,6 @@ impl<S: Sys> Exiting<'_, S> {
             .whose(&mut self.at, &self.me, at)
             .map(|(whose, _)| whose)
     }
-    /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
-    pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
-        Transfer::new(&self.space, range).get(&mut self.at, &self.me, to)
-    }
     /// For long loops (such as walking a robust list): a drain point and a look at the clock.
     pub fn pauses(&mut self) {
         catch_up::<S>(&mut self.at)
@@ -662,4 +686,86 @@ impl<S: Sys> Exiting<'_, S> {
     pub fn has_no_memory(&mut self) {
         self.process.end(&mut self.at, Kill::OutOfMemory)
     }
+}
+
+/// Tries the CPU's own access first. If that fails and the thread's program was already refused
+/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more; otherwise
+/// runs `repair`.
+fn user_access<S: Sys, T>(
+    note: &Note<S>,
+    try_cpu: impl FnOnce() -> Option<T>,
+    repair: impl FnOnce() -> Result<T, AccessError>,
+) -> Result<T, AccessError> {
+    if let Some(done) = try_cpu() {
+        return Ok(done);
+    }
+    if note.is_here() {
+        return Err(AccessError::NoMemory);
+    }
+    repair()
+}
+
+/// Bare: a word of the program's, that means something only to its personality.
+fn user_u32_in<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    space: &Space<S>,
+    note: &Note<S>,
+    addr: UserVa,
+    op: UserOp,
+) -> Result<u32, AccessError> {
+    let access = match op {
+        UserOp::Load => Access::Read,
+        UserOp::CompareAndSwap { .. } => Access::Write,
+    };
+    // Each round but the first comes after a repair that has worked. Only another thread can undo that.
+    loop {
+        if let Some(before) = user_access(
+            note,
+            || S::A::user_u32(addr, op).ok().map(Some),
+            || {
+                let done = space.resolve(at, me, addr, access);
+                done.map_err(|why| match why {
+                    TouchError::Killed(why) => AccessError::Killed(why),
+                    TouchError::NoMemory => AccessError::NoMemory,
+                    TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                })?;
+                Ok(None)
+            },
+        )? {
+            return Ok(before);
+        }
+    }
+}
+
+fn read_user_in<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    space: &Space<S>,
+    note: &Note<S>,
+    range: UserRange,
+    to: &Racy<'_>,
+) -> Result<(), AccessError> {
+    check(to.len() <= range.len(), "a copy longer than what is left");
+    let Some(start) = range.first() else {
+        return Ok(());
+    };
+    if to.is_empty() {
+        return Ok(());
+    }
+    user_access(
+        note,
+        || {
+            // SAFETY: `range` is a `UserRange` with `to.len() <= range.len()`, so all bytes are
+            // in the user half, and `space` is the thread's active space.
+            let left = unsafe { S::A::read_user(to.as_ptr().as_ptr(), start, to.len()) };
+            if left == 0 {
+                count::<S>(Count::Copy);
+                Some(())
+            } else {
+                None
+            }
+        },
+        || Transfer::new(space, range).get(at, me, to),
+    )
 }
