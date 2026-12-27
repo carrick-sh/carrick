@@ -280,6 +280,10 @@ impl<A: Arch> Sys for Real<A> {
             errand.note(what)
         }
     }
+    fn stays_for_a_kill() -> bool {
+        cfg!(carrick_planted)
+            && errand::<A>().is_some_and(|errand| errand.is_late(Stumble::NoMemory))
+    }
     fn step() {
         if cfg!(debug_assertions) {
             let steps = &Desk::<A>::here().steps;

@@ -44,7 +44,14 @@ where
             }
             Errno::ENOSYS.into()
         }
-        Err(Early::Dying | Early::Moved) => return,
+        Err(Early::Dying) => {
+            // It may have lacked memory. A test wants to know why nobody hears of that.
+            if !wrong!(NobodySaysThatACallDied) {
+                S::notes(Noted::EndedBefore)
+            }
+            return;
+        }
+        Err(Early::Moved) => return,
         Err(Early::Again) => {
             if wrong!(ACallIsMadeAgainAfterItsAnswer) {
                 cx.regs().answer(Errno::EINTR.into());

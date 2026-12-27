@@ -2590,6 +2590,10 @@ impl<S: Sys> Space<S> {
             if let Some(lacks) = lacks
                 && (wrong!(AForkIsRefusedAtOnce) || half.takes(at, lacks).is_err())
             {
+                // Only a test wants that. Somebody else ends the process just before this thread can say why there is no child.
+                while S::stays_for_a_kill() && me.word().alive().is_ok() {
+                    gives_way(at, me)
+                }
                 failed = Some(goes_on(me).map_or_else(NoFork::Killed, |()| NoFork::NoMemory))
             }
             // Not if it has failed: then it ends first.

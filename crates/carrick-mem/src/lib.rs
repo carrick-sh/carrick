@@ -70,6 +70,10 @@ pub trait Sys: Platform {
     fn is_about(_: Doing) {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
+    /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.
+    fn stays_for_a_kill() -> bool {
+        false
+    }
     /// Called for each entry of a [`Map`] that somebody looks at, and for each page and each entry of a page table that a change
     /// goes over while it holds the lock on the tables. A checked kernel counts them, and so does a test's machine, to see how long a
     /// lock is held.
