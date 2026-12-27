@@ -403,6 +403,24 @@ fn order() {
                 ..into
             },
         ),
+        (
+            b"  that list, and the descriptor is -1 ",
+            CloneArgs {
+                set_tid: NOWHERE,
+                set_tid_size: 1,
+                cgroup: u64::MAX,
+                ..into
+            },
+        ),
+        (
+            b"  that list, and it is 2^31 ",
+            CloneArgs {
+                set_tid: NOWHERE,
+                set_tid_size: 1,
+                cgroup: 1 << 31,
+                ..into
+            },
+        ),
     ] {
         say(words, asks(args));
     }
@@ -510,8 +528,16 @@ fn order() {
     extern "C" fn leaves(_: u64) {
         exit(0)
     }
-    for (words, less) in [(&b"  it is "[..], 0), (b"  8 bytes less ", 8)] {
-        let child = FORK.does_lower(less, leaves, 0);
+    let by_clone3 = |less| FORK.does_lower(less, leaves, 0);
+    let by_clone = |less| clone_does_lower(SIGCHLD, less, leaves, 0);
+    let ways: [(&[u8], &dyn Fn(u64) -> i64, u64); 4] = [
+        (b"  it is ", &by_clone3, 0),
+        (b"  8 bytes less ", &by_clone3, 8),
+        (b"  it is, by `clone` ", &by_clone, 0),
+        (b"  8 bytes less, by `clone` ", &by_clone, 8),
+    ];
+    for (words, begins, less) in ways {
+        let child = begins(less);
         if child < 0 {
             say(words, child);
             continue;

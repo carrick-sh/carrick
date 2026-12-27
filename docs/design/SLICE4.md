@@ -401,9 +401,11 @@ One lock more took away four fifths of what all of them together do. It is the l
 | The child of a `vfork` has a thread | its parent goes on when the child's *first* thread has left, even if the other one still has the memory. If only the other one leaves, the parent goes on waiting |
 | The parent of a `vfork` is killed while it waits | it ends at once, and the child goes on in the same memory |
 | Its siblings meanwhile | run. If one calls `exit_group`, the process ends, and the child goes on |
-| The same parent gets SIGSTOP | nobody stops and nobody hears of a stop until the child has let go. Its other threads run on. Then all of them stop, before the first one goes on *(record `lent-stops`)* |
+| The parent's first thread waits, and the process gets SIGSTOP | nobody stops and nobody hears of a stop until the child has let go. Its other threads run on. Then all of them stop, before the first one goes on *(record `lent-stops`)* |
 | Only another thread of it gets that, with `tgkill` | that one stops at once. Its parent hears of the stop only when the child has let go *(the same)* |
 | SIGCONT comes after that, before the child lets go | there never was a stop, and nobody hears of one *(the same)* |
+| *Another* thread of the parent waits, and the process gets SIGSTOP | its first thread stops at once. Its parent hears of the stop only when the child has let go *(record `lent-stops-beside`)* |
+| SIGCONT comes after that, before the child lets go | the first thread runs on, and its parent hears at once that the process goes on *(the same)* |
 | The child of such a parent is stopped | the parent sleeps on. Its other threads hear of the stop *(the same)* |
 | `CLONE_VM`, and the parent ends first | the child goes on in the memory, and has another parent *(record `lent`)* |
 | Robust list of a child | none, whatever it shares *(record `lent`)* |
