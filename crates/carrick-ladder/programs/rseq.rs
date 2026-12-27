@@ -1194,7 +1194,13 @@ fn is_moved_in_a_call(cpus: [u32; 2]) {
     };
     let ended = (0..ROUNDS).filter(|_| is_ended()).count();
     title(b"a call in the middle of a sequence moves this thread to another CPU");
-    say(b"  it was ended ", (ended > ROUNDS / 2).into());
+    let goes_on = ended <= ROUNDS / 2;
+    as_seven(
+        b"  1 if the sequence goes on all the same, as in 7.0 ",
+        goes_on.into(),
+        1,
+        0,
+    );
     AREA.say(b"  it runs on the second one now", cpus[1]);
 }
 fn main(start: Start) {
