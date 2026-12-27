@@ -38,7 +38,7 @@ scenarios! {
     alone_and_a_kill = alone_and_a_kill::<ONE>, Some(1);
     two_want_to_be_alone = two_want_to_be_alone::<ONE>, Some(2);
     alone_beside_one_who_goes = alone_beside_one_who_goes::<ONE>, Some(2);
-    alone_beside_an_end = alone_beside_an_end::<ONE>, Some(2);
+    alone_beside_an_end = ends_one_way::<ONE>, Some(2);
     a_thread_joins_beside_a_siblings_end = beside_a_siblings_end::<MakesAnother, ONE>, Some(2);
 }
 
@@ -311,7 +311,7 @@ fn alone_beside_one_who_goes<const ONE: bool>() {
 }
 /// The other thread calls `exit_group` just as the first wants to be alone. If that comes first, the first one goes too. If the first one was
 /// first, the other goes without a word, or its end still counts: whoever waits to be alone has nothing yet that it couldn't lose.
-fn alone_beside_an_end<const ONE: bool>() {
+fn alone_beside_an_end<const ONE: bool>() -> u32 {
     WAS_ALONE.set(0);
     start::<ONE>(add);
     let process = launch(kernel::<ONE>(), |cx, its| {
@@ -327,7 +327,35 @@ fn alone_beside_an_end<const ONE: bool>() {
     run_the_first::<ONE>();
     join_all::<ONE>();
     let code = if WAS_ALONE.get() == 1 { 1 } else { 7 };
-    assert_eq!(code_of(process), exited(code), "how it ended")
+    assert_eq!(code_of(process), exited(code), "how it ended");
+    code
+}
+fn ends_one_way<const ONE: bool>() {
+    alone_beside_an_end::<ONE>();
+}
+/// Both ends come up. Otherwise the scenario would only show one of them, and nobody would know.
+mod each_end {
+    use super::{super::platform::whole, alone_beside_an_end};
+    const LIKE_THIS: &str = "it has ended like this";
+    fn comes_up<const CODE: u32>() {
+        whole(|| {
+            if alone_beside_an_end::<true>() == CODE {
+                panic!("{LIKE_THIS}")
+            }
+        })
+    }
+    /// No mistake: it says that the scenario beside it comes to this, and asks nothing of the kernel.
+    #[test]
+    fn the_lone_one_is_first() {
+        let test = concat!(module_path!(), "::the_lone_one_is_first");
+        carrick_model::stops_within(test, Some(2), LIKE_THIS, comes_up::<1>)
+    }
+    /// No mistake: it says that the scenario beside it comes to this, and asks nothing of the kernel.
+    #[test]
+    fn the_other_one_is_first() {
+        let test = concat!(module_path!(), "::the_other_one_is_first");
+        carrick_model::stops_within(test, Some(2), LIKE_THIS, comes_up::<7>)
+    }
 }
 fn has_no_memory<const ONE: bool>(thread: &Thread<Machine<ONE>>) -> bool {
     use carrick_sync::AtomPtr;

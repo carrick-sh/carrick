@@ -908,6 +908,9 @@ where
         )
     });
     if wrong!(AMappingHearsOfASignal) && cx.me.word().take_attention() != Alerts::NONE {
+        // The signal isn't lost. Its handler still runs, right after the wrong answer.
+        let thread = cx.thread();
+        me.signals().repost_if_any(&mut cx.at, thread);
         return Err(Errno::EINTR.into());
     }
     done.map_err(|why| match why {

@@ -218,5 +218,5 @@ carrick_wire::mistakes! {
         says "Reads with only 0 left"];
     /// A signal comes while `mmap` is at work, and the program hears of that and not where its new memory is.
     AMappingHearsOfASignal => ["carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap"
-        says "nobody has come to place 3"];
+        says "a handler begins right after a long mmap"];
 }

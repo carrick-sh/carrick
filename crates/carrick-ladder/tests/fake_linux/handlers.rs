@@ -967,7 +967,14 @@ fn a_frame_is_written_beside_a_change() {
         let mut one = OneByOne::new();
         for does in EACH {
             let (all, begins) = family(does);
-            let (end, _) = one.goes_through(&all, begins, &[FIRST, SECOND, IN_THE_FRAME]);
+            let places = [FIRST, SECOND, IN_THE_FRAME].map(|at| (at, Ticks(0)));
+            let looks = |at, held: &[u64]| {
+                assert!(
+                    at != SECOND || held.contains(&IN_THE_FRAME),
+                    "the frame is half written before the change: {held:x?}"
+                )
+            };
+            let (end, _) = one.goes_through_and_looks(&all, begins, &places, looks);
             let has_to = match does {
                 Does::Maps | Does::Forks | Does::TakesTheRights => EXITED,
                 Does::TakesThemForGood | Does::Unmaps => News::Ended(End {

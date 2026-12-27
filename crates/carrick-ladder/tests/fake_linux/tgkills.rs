@@ -16,6 +16,8 @@ enum At {
 }
 const USR1: Signal = Signal::SIGUSR1;
 const LEN: u32 = 8;
+/// What a thread leaves here at its beginning. Nobody else writes there.
+const HAS_RUN: u64 = HANDLED + 8;
 /// Private memory that nobody has touched.
 const BUFFER: u64 = FAR + 0x800;
 impl At {
@@ -30,7 +32,8 @@ impl At {
     /// The thread comes there.
     fn comes(self, all: &mut Family) {
         match self {
-            At::ItsBeginning => {}
+            // It has had no CPU before the signal, or its maker finds this.
+            At::ItsBeginning => all.0.push(Step::Store(HAS_RUN, 1)),
             // It has touched the page that it looks at later. So nothing but the signal brings it into the kernel.
             At::ItsProgram => {
                 all.0.push(Step::Load(HANDLED));
@@ -42,7 +45,7 @@ impl At {
     /// Its maker goes on once it's there.
     fn is_there(self, all: &mut Family) {
         match self {
-            At::ItsBeginning => {}
+            At::ItsBeginning => all.finds_at(HAS_RUN, 0),
             At::ItsProgram | At::ACall => all.comes_to(FIRST),
         }
     }
