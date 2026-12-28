@@ -32,6 +32,8 @@ case ${1:?which programs?} in
     shift
     # A trial, and not for `main` (#5143): nobody is asked about, and nothing is recorded. It refuses to run anywhere but at GitHub's.
     [ "${GITHUB_ACTIONS-} ${RUNNER_ENVIRONMENT-}" = "true github-hosted" ] || { echo "this trial runs only on a machine of GitHub's" >&2; exit 1; }
+    # `often` instead: one program many times, in Docker and without.
+    [ "$1" != often ] || exec scripts/trial-often.sh futex_requeue 400
     cargo build --locked -p carrick-ladder --example direct_trial
     exec sudo GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
         unshare --mount --propagation private target/debug/examples/direct_trial
