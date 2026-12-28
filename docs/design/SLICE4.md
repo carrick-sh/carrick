@@ -914,7 +914,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 1. **All that can fail.** The others still run, and notice nothing. If it fails, nobody has been hurt *(record `execve_threads fails`)*.
 2. **`narrow`:** no thread can join any more, and everybody but T is told to go, 16 in one hold (4.3). T waits until it is the only one, and holds nothing meanwhile. If the process ends, or if another thread was first, T goes like the rest: its `execve` never returns.
-3. **The names.** If T isn't F, it takes F's number, and its own is free. That is one hold of the family's lock, and T's robust list moves with it. T's signals don't move: they are kept by `Nth`, which each process counts for itself and gives to one thread only, and the entry of a number says which `Nth` it means. If they moved, a signal's walk could miss T (`model/names.rs`).
+3. **The names.** If T isn't F, it takes F's number, and its own is free. That is one hold of the family's lock, and T's robust list moves with it. T's signals don't move: they are kept by `Nth`, which each process counts for itself and gives to one thread only, and the entry of a number says which `Nth` it means. If they moved, a signal's walk could miss T (`crates/carrick-guest-linux/tests/model/names.rs`).
 4. **The farewell** (4.6), in the old memory, with proof that T is alone. **It comes after the names:** Linux marks a lock in T's list that has the *process's* number, and leaves one with T's old number as it is *(record `execve_shared`)*. T's word for `CLONE_CHILD_CLEARTID` is cleared only if another process still has this memory *(the same record)*.
 5. `commit_space`. Then handlers, the other stack, and the registers.
 6. `reopen`. **From here on the process may have threads again.**

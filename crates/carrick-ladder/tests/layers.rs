@@ -1,5 +1,11 @@
 //! Which crate may depend on which: the table in `DESIGN.md` section 2, against `cargo metadata`.
-use carrick_ladder::apart::{Crates, LEFT, differs};
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
+use carrick_ladder::{
+    apart::{Crates, LEFT, differs},
+    programs::TargetArch,
+};
+use carrick_wire::wrong;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -64,6 +70,8 @@ const TABLE: &[Row] = &[
     ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),
 ];
+/// What a feature of the first one brings in, for tests alone. [`no_kernel_file_has_the_model`] holds that.
+const FOR_MODELS: (&str, &[&str]) = ("carrick-kernel", &["carrick-model", "loom"]);
 /// The runner may use anything.
 const ANYTHING: &str = "carrick-ladder";
 
@@ -87,9 +95,13 @@ fn links() -> BTreeMap<String, BTreeSet<String>> {
     list(&all["packages"])
         .iter()
         .map(|p| {
+            let is_for_models = |d: &serde_json::Value| {
+                let (krate, brings) = FOR_MODELS;
+                d["optional"] == true && name(p) == krate && brings.contains(&&*name(d))
+            };
             let used = list(&p["dependencies"])
                 .into_iter()
-                .filter(|d| d["kind"] != "dev");
+                .filter(|d| d["kind"] != "dev" && !is_for_models(d));
             (name(p), used.map(|d| name(&d)).collect())
         })
         .collect()
@@ -120,6 +132,42 @@ fn layers() {
         "cargo metadata left crates out: {links:?}"
     );
     assert_eq!(broken(&links), Vec::<String>::new());
+}
+
+/// The kernel that ships is built without the feature `model`, which is for tests: its models are a machine of their own, on the
+/// standard library. This asks cargo about the very package that `carrick-linux` builds, for both CPUs.
+#[test]
+fn no_kernel_file_has_the_model() {
+    for arch in TargetArch::ALL {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .args(["tree", "--offline", "--locked", "--prefix=none"])
+            .args(["--package=carrick-kernel-linux", "--edges=normal,features"])
+            .args(["--target", arch.triple()])
+            .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"));
+        if wrong!(TheKernelFileHasTheModel) {
+            cargo.arg("--features=carrick-kernel/model");
+        }
+        let out = cargo.output().expect("run cargo tree");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let tree = String::from_utf8_lossy(&out.stdout);
+        let has = |what: &str| tree.lines().any(|line| line.starts_with(what));
+        assert!(has("carrick-kernel v"), "the tree has no kernel: {tree}");
+        let (krate, brings) = FOR_MODELS;
+        for what in brings {
+            assert!(
+                !has(&format!("{what} v")),
+                "the kernel file for {} is built with {what}, which is for tests",
+                arch.name()
+            )
+        }
+        assert!(
+            !has(&format!("{krate} feature \"model\"")),
+            "the kernel file for {} is built with the feature `model`",
+            arch.name()
+        )
+    }
 }
 
 /// Tests too, unlike [`layers`]. So the core can be tested without any personality of ours.

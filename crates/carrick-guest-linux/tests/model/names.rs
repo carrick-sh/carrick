@@ -4,24 +4,22 @@
 //!
 //! The first thread's end is only what the signals see of it. How a thread waits until it's the only one is in `threads.rs`.
 use super::{
-    exits::{all_but_leave, holds_back, leaves as leaves_now, runs, usual},
-    family::{Its, leaves, who_is},
+    family::{Its, all_but_leave, holds_back, leaves, leaves_now, runs, usual, who_is},
     linux_family::{Begins, Called, Found, Got, Member},
-    machine::{beside, join_all, run_the_last},
+    machine::{beside, join_all, run_the_last, takes_attention},
     platform::{Loom, top, whole},
     signal::{Budget, Nth, Numbered, To},
 };
-use crate::Cx;
+use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, Pid, SigAction, Signal, SignalSet, Status, Tid, Whom,
 };
-use carrick_sync::Alerts;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-scenarios! {
+carrick_kernel::scenarios! {
     a_name_beside_sigcont = a_name_beside_sigcont::<SHIPS>, None;
     a_name_beside_a_signal_for_all = a_name_beside_a_signal_for_all::<SHIPS>, None;
     a_name_beside_a_signal_for_it = a_name_beside_a_signal_for_it::<SHIPS>, None;
@@ -75,7 +73,7 @@ fn has_the_name_beside<const SHIPS: bool>(
     let waits = member.signals.first_waits_for(&mut cx.at);
     let thread = member.signals.first_thread(&mut cx.at);
     let thread = thread.expect("the other one is left");
-    let was_told = thread.word().take_attention() != Alerts::NONE;
+    let was_told = takes_attention(&thread);
     drop(thread);
     run_the_last::<SHIPS>();
     leaves(cx, its);

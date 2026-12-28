@@ -2202,7 +2202,7 @@ impl<S: Sys> Member<S> {
     /// signals of the thread stay where they are; its robust list moves with it via [`Known::moves_robust_list`].
     ///
     /// Only another thread of this process can get the name. If `its` is any other, nothing changes. The models show that a signal may come
-    /// beside it (`model/names.rs`).
+    /// beside it (`tests/model/names.rs`).
     ///
     /// The proof says that the caller is the only thread left, so the first one has gone and nobody else can want the name.
     pub(crate) fn gives_its_name_to(

@@ -41,17 +41,14 @@ pub const LEFT: &[Left] = &[
     left("crates/carrick-kernel/src/mistakes/thread.rs", A_LIST),
     left("crates/carrick-kernel/src/mistakes/worked.rs", A_LIST),
     left("crates/carrick-kernel/src/model/exits.rs", LINUXS),
-    left("crates/carrick-kernel/src/model/family.rs", LINUXS),
     left(
         "crates/carrick-kernel/src/model/futexes.rs",
         "it runs the table of sleepers, which is Linux's file",
     ),
-    left("crates/carrick-kernel/src/model/groups.rs", LINUXS),
     left(
         "crates/carrick-kernel/src/model/mod.rs",
         "it takes in files of Linux's for these models",
     ),
-    left("crates/carrick-kernel/src/model/names.rs", LINUXS),
     left("crates/carrick-kernel/src/model/sleeps.rs", LINUXS),
     left("crates/carrick-mem/src/mistakes.rs", A_LIST),
     left("crates/carrick-wire/src/mistakes.rs", A_LIST),
