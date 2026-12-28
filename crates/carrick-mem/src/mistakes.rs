@@ -622,6 +622,14 @@ carrick_wire::mistakes! {
     ANewRightFlushes => [
         "carrick-ladder rows::the_last_one_keeps_the_page" says "flushes for a right that comes back",
         "carrick-ladder rows::a_writer_beside_forks_flushes_for_copies_only" says "its child has gone"];
+    /// The first refusal does nothing, and only the second one brings the right back. That is a real second fault, and no old entry (#5362).
+    ANewRightTakesTwoFaults => [
+        "carrick-ladder rows::one_list_has_both" says "left: [2, 0, 0, 0]",
+        "carrick-ladder rows::an_old_entry_comes_back" says "an old entry came back"];
+    /// Every fault counts as a refusal by an old entry, so nothing would be left of any.
+    EachRefusalIsStale => ["carrick-ladder rows::one_list_has_both" says "refusals by an old entry, and only 0 can be"];
+    /// A CPU refuses something by an old entry, and nobody says so. It looks like one more fault.
+    AStaleRefusalIsNew => ["carrick-ladder rows::an_old_entry_comes_back" says "an old entry came back"];
     /// A page may be written from now on and not run any more, and only the first of it counts. Other CPUs may still run it.
     ARaiseTakesAwayRunning => ["carrick-ladder rights::a_right_that_goes_flushes" says "a CPU may still run the page"];
     /// The entry names another page than the place does, and now one may even write there.
