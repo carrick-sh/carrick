@@ -14,6 +14,8 @@
 //! question (`each_thread_of_a_child_may_ask_for_a_signal`), but its answer is only what we think. So the answer here is real Linux's.
 //!
 //! `parent_leaves number` asks what a child finds that looks for the thread again and again: can the number be gone, and the signal isn't there yet?
+//! Its answer can be 0 by luck too, if no child looks at the right moment. So it only says what Linux does. What holds the order here is the model
+//! `a_number_goes_after_the_signals`, and `a_leaving_threads_number_goes_for_all_at_once` on the fake CPU.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
