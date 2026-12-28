@@ -234,7 +234,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setgid`:** The same for the group.
 
-- **`sched_setaffinity`:** For the calling thread (`0` or its own thread ID). Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread runs on an allowed CPU. The CPUs of another thread or process can't be chosen yet: ENOSYS, or ESRCH if nobody has that number.
+- **`sched_setaffinity`:** For every thread and process that the caller can see, by its number. Everybody is root in its container, so nobody hears EPERM. Non-existent CPUs are ignored; an empty intersection with the machine's CPUs is EINVAL; short masks are zero-extended. When it returns, the thread has left each CPU that it may no longer be on. If it's in the middle of a call there, the caller waits until that call pauses or ends, as our kernel never takes a CPU away in the middle of one. The longest stretch without a pause that we know of is in `read`: it copies up to 1 MiB before others have a turn. A process that has ended keeps its CPUs, and takes others, until somebody has waited for it.
 
 - **`sched_getaffinity`:** Returns the thread's own allowed CPU set (inherited on `fork`, `vfork`, and `clone`), at most 64 CPUs, always 8 bytes.
 
