@@ -7,13 +7,13 @@
 //! Nothing that a slot says is believed. The host has its own list of the slots that are out, and of the
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
-    backend::Vm,
+    backend::{Vm, closes, looks},
     jobs::{Board, Sent},
     lock,
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    MapError, Next, Noted, Roster, Seat, Sees, Stop, counts, crashes, run_cpu, trace,
     wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
@@ -211,6 +211,10 @@ impl Link {
     pub fn image_area(&self) -> Option<Range<Gpa>> {
         Some(self.wire.get()?.record.images())
     }
+    /// For whoever looks at the kernel from outside. `None` before it is there.
+    pub fn inside(&self) -> Option<Inside> {
+        self.wire.get().cloned().map(Inside)
+    }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {
         let ram = &self.wire.get()?.ram;
@@ -339,6 +343,34 @@ struct Wire {
     out: Vec<AtomicBool>,
     /// Several threads may answer the same CPU. This is one for each.
     senders: Vec<Mutex<()>>,
+}
+/// A machine's kernel, seen from outside: for the tools of `carrick-look`. It keeps the machine's memory, and not the machine.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Inside(Arc<Wire>);
+impl Inside {
+    /// The guest's memory.
+    pub fn ram(&self) -> &Arc<GuestRam> {
+        &self.0.ram
+    }
+    /// What the kernel was told when it started.
+    pub fn record(&self) -> &BootRecord {
+        &self.0.record
+    }
+    /// The machine's time. `None` once it's gone.
+    pub fn now(&self) -> Option<Ticks> {
+        self.0.with_vm(|vm| vm.now())
+    }
+    /// Asks each CPU where it is, and doesn't wait for an answer. `false` if this kind of machine can't say, or if it's gone.
+    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> bool {
+        let cpus = (0..self.0.record.cpus).map(CpuId);
+        let asked = self.0.with_vm(|vm| looks(vm, cpus, to));
+        asked.unwrap_or(false)
+    }
+    /// Nobody asks any more. A CPU that hasn't answered is late, and `to` hears that.
+    pub fn close(&self) {
+        self.0.with_vm(closes);
+    }
 }
 impl Wire {
     fn new(vm: Arc<Vm>, record: BootRecord) -> Wire {

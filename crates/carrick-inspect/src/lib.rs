@@ -6,15 +6,22 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod image;
 mod memory;
 #[cfg(carrick_planted)]
-#[expect(missing_docs, reason = "each says what goes wrong")]
 pub mod mistakes;
+mod names;
 mod space;
 mod stack;
+mod threads;
+mod unwind;
 
+pub use image::*;
 pub use memory::*;
+pub use names::*;
 pub use space::*;
 pub use stack::*;
+pub use threads::*;
+pub use unwind::*;
 
 pub use carrick_machine::{Gpa, KernelVa};

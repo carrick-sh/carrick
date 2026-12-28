@@ -38,6 +38,12 @@ unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 // SAFETY: as above.
 unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
+impl<T, L: Spin, P: Platform> Locked<T, L, P> {
+    /// How far the value lies behind the beginning, for a [`ThreadMap`](carrick_wire::ThreadMap).
+    ///
+    /// Bare: a count of bytes.
+    pub const VALUE: usize = core::mem::offset_of!(Self, value);
+}
 impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
     pub fn with<H: Level, R>(
         &self,

@@ -124,3 +124,38 @@ mod here {
     }
 }
 pub(crate) use here::{Vm, create};
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod look {
+    use super::Vm;
+    use carrick_machine::{CpuId, LooksAtCpus, Sees};
+    use std::sync::Arc;
+
+    /// Asks each of them where it is.
+    pub(crate) fn looks(vm: &Vm, cpus: impl Iterator<Item = CpuId>, to: &Arc<dyn Sees>) -> bool {
+        cpus.for_each(|cpu| vm.ask(cpu, to));
+        true
+    }
+    pub(crate) fn closes(vm: &Vm) {
+        vm.lookout().close()
+    }
+}
+/// The soft CPU can't say it yet.
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
+mod look {
+    use super::Vm;
+    use carrick_machine::{CpuId, Sees};
+    use std::sync::Arc;
+
+    pub(crate) fn looks(_: &Vm, _: impl Iterator<Item = CpuId>, _: &Arc<dyn Sees>) -> bool {
+        false
+    }
+    pub(crate) fn closes(_: &Vm) {}
+}
+pub(crate) use look::{closes, looks};

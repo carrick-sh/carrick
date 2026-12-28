@@ -200,6 +200,10 @@ unsafe impl<P: Platform> Send for Word<P> {}
 unsafe impl<P: Platform> Sync for Word<P> {}
 
 impl<P: Platform> Word<P> {
+    /// How far the seat lies behind the beginning, for a [`ThreadMap`](carrick_wire::ThreadMap).
+    ///
+    /// Bare: a count of bytes.
+    pub const SEAT: usize = core::mem::offset_of!(Self, seat);
     pub fn new(seat: P::Seat) -> Self {
         Word {
             errand: Errand {

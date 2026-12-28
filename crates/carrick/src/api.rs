@@ -4,7 +4,7 @@ use crate::{
     clock::{Clock, Wall},
     images::{Images, Place},
     jobs::{Board, Launched, Theirs},
-    link::Link,
+    link::{Inside, Link},
     lock,
     reactor::read_until,
     stdio::Lent,
@@ -122,6 +122,11 @@ impl Machine {
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
+    }
+    /// For the tools that look at the kernel from outside. `None` before it is there.
+    #[doc(hidden)]
+    pub fn inside(&self) -> Option<Inside> {
+        self.0.link.inside()
     }
     /// How often the kernel has done each [`Count`] until now. Exact once every CPU sleeps, as when
     /// [`Stumbling::is_quiet_after`] says so.

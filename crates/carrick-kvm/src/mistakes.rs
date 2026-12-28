@@ -68,4 +68,7 @@ carrick_wire::mistakes! {
     /// The counters of all other CPUs are a hundred ticks ahead. That's a few dozen nanoseconds.
     TheOtherCpusAreAhead => ["carrick-kvm cpu::tests::every_cpu_begins_at_the_same_tick"
         says "what each CPU says"] only_on "x86_64";
+    /// A kick and a look become one signal, and the CPU stops for the kick. So nobody answers the look, and it's called late.
+    ALookWaitsForTheKick => ["carrick-kvm a_look_and_a_kick_may_come_together"
+        says "the look has an answer"] only_on "x86_64";
 }

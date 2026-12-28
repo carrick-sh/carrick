@@ -6,4 +6,13 @@ carrick_wire::mistakes! {
     /// On arm64 a program's address is looked up in the kernel's table. So it leads to a page of the kernel's.
     BothHalvesHaveOneTable => ["carrick-inspect space::tests::each_half_of_arm64_has_its_own_table"
         says "a program's address in the kernel's table"];
+    /// Another kernel's file is taken for this one's. So every address gets the name of something else.
+    AnyKernelsFileWillDo => ["carrick-inspect image::tests::another_kernels_file_is_refused" says "it has other code"];
+    /// A stack without its innermost call. So whoever waits for a lock seems to be the one who called that.
+    TheFirstCallIsLeftOut => ["carrick-ladder a_sleeping_thread_has_exactly_its_calls" says "exactly its calls"];
+    /// A place that a call comes back to is taken for the call itself. The two may be in different lines, or in different functions.
+    TheNextLineIsNamed => ["carrick-inspect names::tests::a_call_belongs_to_whoever_made_it" says "who made the call"];
+    /// A thread got a CPU while somebody read its stack. What he has is of two moments, and he shows it all the same.
+    AThreadThatRanCounts => ["carrick-inspect threads::tests::a_stack_counts_only_if_nobody_was_on_it"
+        says "a stack that somebody was on"];
 }
