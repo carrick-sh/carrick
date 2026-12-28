@@ -217,19 +217,11 @@ impl Sleeper {
     }
 }
 /// Whoever makes the call. It has what it needs, and tells so. Then it gives way, so it begins the call with a new slice.
-fn makes(
-    long: Long,
-    seen: Seen,
-    ends: [Writer; 2],
-    sleeper: Option<Sleeper>,
-    ready: Writer,
-) -> ! {
+fn makes(long: Long, seen: Seen, ends: [Writer; 2], sleeper: Option<Sleeper>, ready: Writer) -> ! {
     let mut from = 0;
     match long {
         Long::Fork => maps(MAPPINGS),
-        Long::Close => {
-            from = Many::has(ends, sleeper.map(|sleeper| sleeper.end), DESCRIPTORS)
-        }
+        Long::Close => from = Many::has(ends, sleeper.map(|sleeper| sleeper.end), DESCRIPTORS),
         Long::Computes => {}
     }
     ready.give(1);
