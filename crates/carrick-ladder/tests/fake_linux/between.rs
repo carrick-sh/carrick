@@ -23,6 +23,8 @@ struct Tries {
     slow: Slow,
     ran: u32,
     launch: LinuxLaunch,
+    /// Places count once this thread is there.
+    since: Made,
     /// Where its image is. One is enough for all.
     image: Range<Gpa>,
 }
@@ -40,6 +42,7 @@ impl Tries {
             slow,
             ran,
             launch,
+            since: Made(2),
             image,
         }
     }
@@ -69,7 +72,7 @@ impl Tries {
     }
     /// The same with a thread that stops. Every place that this shows and `known` doesn't have goes there.
     fn with(&mut self, stop: Option<Stop>, known: &mut Vec<Vec<Place>>) -> Result<(), String> {
-        self.host.stops_between(stop);
+        self.host.stops_between(stop, self.since);
         let well = self.once();
         let said = self.host.was_between();
         known.resize(known.len().max(said.places.len()), Vec::new());
@@ -86,18 +89,20 @@ impl Tries {
 /// A stop where it goes wrong is tried so often again. A mistake at that place is there each time. If it isn't, then chance has shown one
 /// that is somewhere else, and that is just as much a mistake.
 const AGAIN: u32 = 50;
-/// One thread stops at each of its places. If it goes wrong then, `wrong` says what that means.
-fn everywhere(name: &str, launch: LinuxLaunch, wrong: &str) {
+/// One thread stops at each of its places. If it goes wrong then, `wrong` says what that means. Each of `who` does that, or everybody if
+/// that names nobody, and from the moment on when thread `since` has been made.
+fn everywhere(name: &str, launch: LinuxLaunch, (who, since): (&[Made], Made), wrong: &str) {
     alone(name, || {
         let mut all = Tries::new(4, launch);
+        all.since = since;
         let (mut known, mut red) = (Vec::new(), String::new());
         let well = all.with(None, &mut known);
         well.unwrap_or_else(|why| panic!("{wrong}, without any stop: {why}"));
-        let mut who = 0;
-        while who < known.len() {
-            let mut n = 0;
-            while let Some(&at) = known[who].get(n) {
-                let who = Made(who as u32 + 1);
+        let (mut nth, named) = (0, who);
+        'all: while nth < known.len() {
+            let (who, mut n) = (Made(nth as u32 + 1), 0);
+            let stops = named.is_empty() || named.contains(&who);
+            while stops && let Some(&at) = known[nth].get(n) {
                 let stop = Some(Stop { who, at });
                 if let Err(why) = all.with(stop, &mut known) {
                     let again = (0..AGAIN).filter(|_| all.with(stop, &mut known).is_err());
@@ -106,11 +111,15 @@ fn everywhere(name: &str, launch: LinuxLaunch, wrong: &str) {
                         red,
                         "{who:?} at {at:x?}: {why}. Again {again} of {AGAIN} times"
                     )
-                    .expect("a string")
+                    .expect("a string");
+                    // One certain place is enough to look at.
+                    if again == AGAIN as usize {
+                        break 'all;
+                    }
                 }
                 n += 1
             }
-            who += 1
+            nth += 1
         }
         let places: Vec<_> = known.iter().map(Vec::len).collect();
         println!(
@@ -136,16 +145,22 @@ fn again_and_again(name: &str, cpus: u32, launch: LinuxLaunch, wrong: &str) {
         stop(all.host)
     })
 }
-/// What it means if one goes wrong. All of them run at night, and those of the first list stop everywhere too.
+/// Who stops, and once how many have been made. Without numbers everybody does, as soon as there are two.
+macro_rules! stops {
+    () => { (&[], Made(2)) };
+    ([$($who:literal),*] of $since:literal) => { (&[$(Made($who)),*], Made($since)) };
+}
+/// What it means if one goes wrong. All of them run at night, and those of the first list stop everywhere too. If one has numbers, only
+/// those threads stop, in the order in which they are made: the others prepare something, or are all alike.
 macro_rules! programs {
     (
-        everywhere { $($name:ident: $wrong:literal,)* }
+        everywhere { $($name:ident $([$($who:literal),*] of $since:literal)?: $wrong:literal,)* }
         at_night { $($more:ident: $what:literal,)* }
     ) => {
         $(#[test]
         fn $name() {
             let name = concat!("between::", stringify!($name));
-            everywhere(name, programs::$name(), $wrong)
+            everywhere(name, programs::$name(), stops!($([$($who),*] of $since)?), $wrong)
         })*
         programs!(on_two_cpus 2 $($name: $wrong,)* $($more: $what,)*);
         programs!(on_three_cpus 3 $($name: $wrong,)* $($more: $what,)*);
@@ -175,6 +190,9 @@ programs! {
     an_exec_beside_an_end: "a process ends as one of its threads says, or runs the other program",
     a_kill_for_a_group_beside_a_fork: "a kill for a group leaves nobody",
     a_dup_and_a_close_beside_a_fork: "a pipe ends once nobody has a number for it",
+    two_numbers_crosswise: "two that dup crosswise end with one file",
+    a_file_moves_beside_a_fork [1] of 2: "a child has a file at one of its two numbers",
+    a_kill_for_a_group_whose_leader_ends [2] of 20: "a kill for a group reaches those whose parent is just leaving",
     }
     at_night {
     the_last_writer_goes_beside_a_read: "a reader gets the byte, and then the end",

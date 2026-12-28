@@ -24,7 +24,8 @@ carrick_wire::mistakes! {
             says "frames, pieces of the heap and kernel stacks never came back"];
     /// `dup2` looks up the old number, and puts it over the new one some time later.
     DupOverInTwoSteps => ["carrick-guest-linux descriptors::tests::two_that_dup_crosswise"
-        says "one file twice"];
+        says "one file twice",
+        "carrick-ladder between::two_numbers_crosswise" says "two that dup crosswise end with one file"];
     /// `dup2` without memory says so, but has closed what had the number.
     NoRoomClosesTheOld => ["carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor"
         says "after ENOMEM"];
@@ -62,6 +63,7 @@ carrick_wire::mistakes! {
         says "the child's"];
     /// A child's copy looks at some descriptors after the others, and hears nothing of what has changed in between.
     CopyInSteps => [
+        "carrick-ladder between::a_file_moves_beside_a_fork" says "a child has a file at one of its two numbers",
         "carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy" says "a child has lost a file",
         "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment" says "the child's"];
     /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.

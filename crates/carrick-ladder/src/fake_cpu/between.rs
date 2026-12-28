@@ -50,6 +50,8 @@ pub struct Between {
 
 struct Plan {
     stop: Option<Stop>,
+    /// Places are noted once this one is there.
+    since: Made,
     /// It has come to a CPU, and hasn't waited for the others.
     has_come: bool,
     /// It has waited for them, is still on its CPU, and hasn't been at its place.
@@ -61,6 +63,7 @@ struct Plan {
 static ON: AtomicBool = AtomicBool::new(false);
 static PLAN: Mutex<Plan> = Mutex::new(Plan {
     stop: None,
+    since: Made(0),
     has_come: false,
     goes_first: false,
     made: Vec::new(),
@@ -85,10 +88,12 @@ const COMES: u64 = u64::MAX - 2;
 const LIMIT: Duration = Duration::from_secs(30);
 
 impl Host {
-    /// From now on kernel threads are counted, and one of them stops there. With `None` only their places are noted.
-    pub fn stops_between(&mut self, stop: Option<Stop>) {
+    /// From now on kernel threads are counted, and one of them stops there. With `None` only their places are noted, once thread `since`
+    /// has been made. As long as there is only one, nobody could come in between.
+    pub fn stops_between(&mut self, stop: Option<Stop>, since: Made) {
         *plan() = Plan {
             stop,
+            since,
             has_come: false,
             goes_first: false,
             made: vec![0; super::FakeCpu::STACKS],
@@ -159,8 +164,10 @@ pub(super) fn opens_a_lock() {
     }
     let calls = calls();
     let mut plan = plan();
-    let mut now = None;
-    if let Some(who) = plan.me() {
+    let (me, mut now) = (plan.me(), None);
+    if let Some(who) = me
+        && plan.said.places.len() >= plan.since.0 as usize
+    {
         let its = &mut plan.said.places[who.0 as usize - 1];
         let nth = its.iter().filter(|place| place.calls == calls).count() as u32;
         let at = Place { calls, nth };
@@ -175,7 +182,8 @@ pub(super) fn opens_a_lock() {
         drop(plan);
         machine().lets_them_go();
         machine().stands_at(ITS_PLACE)
-    } else if now.is_some_and(|now| now.who == stop.who) {
+    } else if me == Some(stop.who) {
+        // Also if its places don't count yet. Otherwise it would wait right after it has made somebody, until that one is through.
         if std::mem::take(&mut plan.has_come) {
             drop(plan);
             machine().stands_at(COMES);

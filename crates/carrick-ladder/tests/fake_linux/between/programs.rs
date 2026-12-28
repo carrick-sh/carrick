@@ -564,3 +564,103 @@ pub(super) fn new_memory_beside_a_fork() -> LinuxLaunch {
     all.ends();
     program(&all.0, begins.0)
 }
+/// dup3(2) looks at the old number and gives its file to the new one in one step. Two threads do it crosswise. Whoever comes first has both
+/// numbers on its own pipe, and the other one changes nothing any more. So one pipe gets both bytes.
+pub(super) fn two_numbers_crosswise() -> LinuxLaunch {
+    let mut all = Family::new();
+    let other = all.here();
+    all.tries([DUP3, with_a_third(4, 0), 6]);
+    all.back(WRONG, 6);
+    all.leaves();
+    let second = all.here();
+    all.0.push(Step::Until {
+        back: second.0,
+        n: 0,
+    });
+    all.moves(READ, [5, 3], BYTE, bytes(2));
+    all.ends();
+    let begins = all.here();
+    all.pipes(PIPE_AT, 0, [3, 4]);
+    all.pipes(PIPE_AT + 8, 0, [5, 6]);
+    all.adds(other, 2, NUMBER);
+    all.tries([DUP3, with_a_third(6, 0), 4]);
+    all.back(WRONG, 4);
+    all.until_gone(2, NUMBER);
+    for fd in [4, 6] {
+        all.moves(WRITE, [fd, 1], AT, bytes(1));
+        all.closes_it(fd.into())
+    }
+    all.tries([READ, with_a_third(3, 3), BYTE]);
+    all.back(second, 2);
+    all.gets(5, 0);
+    all.ends();
+    program(&all.0, begins.0)
+}
+/// fork(2): a child has the numbers of one moment. A thread gives a file a low number and then closes its high one. So each child has it at
+/// one of the two. There are so many numbers between them that the kernel doesn't copy all at once.
+pub(super) fn a_file_moves_beside_a_fork() -> LinuxLaunch {
+    const HIGH: u32 = 90;
+    let is_open = |fd: u32| [FCNTL, fd.into(), 1];
+    let mut all = Family::new();
+    let is_high = all.here();
+    all.asks(is_open(HIGH), CloseOnExec(false).into());
+    all.ends();
+    let child = all.here();
+    all.tries(is_open(4));
+    let n = Answer::from(CloseOnExec(false)).register();
+    let back = all.here().0 - is_high.0;
+    all.0.push(Step::Until { back, n });
+    all.ends();
+    let other = all.here();
+    all.tries([DUP3, with_a_third(HIGH, 0), 4]);
+    all.back(WRONG, 4);
+    all.closes_it(HIGH.into());
+    all.leaves();
+    let begins = all.here();
+    all.pipes(PIPE_AT, 0, [3, 4]);
+    all.fills(5, 68);
+    all.tries([DUP3, with_a_third(4, 0), HIGH.into()]);
+    all.back(WRONG, HIGH);
+    all.closes_it(4);
+    all.adds(other, 2, NUMBER);
+    all.forks(child, 3);
+    all.waits_for_a_good_one(3);
+    all.until_gone(2, NUMBER);
+    all.ends();
+    program(&all.0, begins.0)
+}
+/// kill(2) for a group reaches everybody in it. The leader ends just then, and number 1 gets its children, who are in the group all the
+/// time. There are so many that the kernel doesn't hand all of them over at once. Somebody else has made them for the leader.
+pub(super) fn a_kill_for_a_group_whose_leader_ends() -> LinuxLaunch {
+    const SET_CHILD_SUBREAPER: u64 = 36;
+    let children = 4..21;
+    let mut all = Family::new();
+    let sleeps = all.here();
+    all.tries([READ, with_a_third(5, 1), BYTE]);
+    all.ends();
+    let maker = all.here();
+    for number in children.clone() {
+        all.forks(sleeps, number)
+    }
+    all.ends();
+    let leader = all.here();
+    all.does([SETPGID, 0, 0]);
+    all.asks([PRCTL, SET_CHILD_SUBREAPER, 1], ().into());
+    all.forks(maker, 3);
+    all.waits_for_a_good_one(3);
+    all.moves(WRITE, [4, 1], AT, bytes(1));
+    all.ends();
+    let begins = all.here();
+    all.pipes(PIPE_AT, 0, [3, 4]);
+    all.pipes(PIPE_AT + 8, 0, [5, 6]);
+    all.forks(leader, 2);
+    all.gets(3, 1);
+    all.does([KILL, ITS_GROUP, SIGKILL]);
+    all.waits(2, 2);
+    for number in children {
+        all.waits_for_one_that(number, SIGKILL)
+    }
+    all.waits_for_nobody();
+    all.ends();
+    program(&all.0, begins.0)
+}
