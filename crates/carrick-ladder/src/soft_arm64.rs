@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 10] = [
+pub const RUN: [Part; 12] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -56,38 +56,15 @@ pub const RUN: [Part; 10] = [
     },
     Part {
         files: &[ladder("children")],
-        long: &[],
-        libraries: &[],
-    },
-    Part {
-        files: &[
-            ladder("killed_calls"),
-            ladder("random_calls"),
-            ladder("shared"),
-        ],
-        long: &[],
+        long: &[(ladder("space"), "a_change_gets_what_came_along")],
         libraries: &[],
     },
     Part {
         files: &[
             ladder("copies"),
-            // Without the lines of a shell: nobody asks a registry there.
-            ladder("images"),
-            ladder("ladder"),
-            TestFile {
-                package: "carrick",
-                name: "machine",
-            },
-        ],
-        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
-        libraries: &["carrick", "carrick-bare"],
-    },
-    Part {
-        // Without its long ones, `forms` has only the programs as process 1.
-        files: &[
-            ladder("exec"),
-            ladder("forms"),
-            ladder("kernel_programs"),
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("shared"),
             TestFile {
                 package: "carrick-bare",
                 name: "arm64",
@@ -98,7 +75,25 @@ pub const RUN: [Part; 10] = [
     },
     Part {
         files: &[
-            ladder("code"),
+            // Without the lines of a shell: nobody asks a registry there.
+            ladder("images"),
+            ladder("ladder"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+        ],
+        long: &[],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    Part {
+        // Without its long ones, `forms` has only the programs as process 1.
+        files: &[ladder("forms"), ladder("kernel_programs")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
             ladder("elsewhere"),
             ladder("embedder"),
             ladder("kernel_family"),
@@ -110,7 +105,7 @@ pub const RUN: [Part; 10] = [
             ladder("moves"),
             ladder("stumble"),
         ],
-        long: &[],
+        long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
         libraries: &[],
     },
     // With the rest of `children`, its long ones took it to its limit.
@@ -159,7 +154,7 @@ pub const RUN: [Part; 10] = [
     },
     // It took the part with `line` to its limit. Alone it takes six minutes.
     Part {
-        files: &[ladder("slice3")],
+        files: &[ladder("exec"), ladder("slice3")],
         long: &[],
         libraries: &[],
     },
@@ -176,6 +171,25 @@ pub const RUN: [Part; 10] = [
                 "every_form_of_every_program::after_an_exec",
             ),
         ],
+        libraries: &[],
+    },
+    Part {
+        files: &[],
+        long: &[
+            (
+                ladder("children"),
+                "threads_leave_nothing::nothing_is_left_of_a_crowd_beside_an_exec",
+            ),
+            (ladder("children"), "a_signal_at_any_moment"),
+            (ladder("children"), "programs_from_the_manuals"),
+            (ladder("children"), "programs_that_only_need_children"),
+            (ladder("space"), "a_long_change_is_one"),
+        ],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("code")],
+        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
         libraries: &[],
     },
 ];
