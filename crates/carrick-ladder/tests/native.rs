@@ -1102,7 +1102,7 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
             programs::TargetArch,
         };
         use std::{
-            io::{BufRead, BufReader},
+            io::{BufRead, BufReader, Read},
             process::{Command, Stdio},
         };
         if !directly::is_possible() {
@@ -1126,7 +1126,16 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
         let mut line = String::new();
         let mut stdout = BufReader::new(live.stdout.take().expect("piped stdout"));
         let read = stdout.read_line(&mut line).expect("read first line");
-        assert!(read > 0, "hears_letters ended before printing: {line}");
+        if read == 0 {
+            let mut stderr = String::new();
+            let _ = live
+                .stderr
+                .take()
+                .expect("piped stderr")
+                .read_to_string(&mut stderr);
+            let status = live.wait().expect("wait for hears_letters");
+            panic!("hears_letters ended before printing ({status}): {stderr}");
+        }
         // A separate child so that a mistake skipping the cgroup check never kills the test itself.
         let mut outsider = Command::new("sleep")
             .arg("60")
