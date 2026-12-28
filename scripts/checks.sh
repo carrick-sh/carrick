@@ -5,9 +5,9 @@
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `models` has
-# the kernel's models with one lock for all, by their names, and `turns` those of the scheduler that aren't there. `kernel` leaves out
-# exactly these two. How long the models take differs a lot from one of GitHub's machines to the next: `turns` and `kernel` as one part
-# took 11 minutes, and on another machine over 15 with the same code.
+# the kernel's models with the locks as the kernel has them, by their names, and `turns` those of the scheduler that aren't there.
+# `kernel` leaves out exactly these two. How long the models take differs a lot from one of GitHub's machines to the next: `turns` and
+# `kernel` as one part took 11 minutes, and on another machine over 15 with the same code.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -20,7 +20,7 @@ memory="fake_linux fake_memory"
 native="linux native stumble"
 programs="children embedder forms jobs ladder line slice3 streams"
 kernel="carrick-kernel"
-models="::one::"
+models="::ships::"
 turns="::turns::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}

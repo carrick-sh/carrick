@@ -13,17 +13,17 @@ use loom::sync::{
 use loom::thread;
 
 scenarios! {
-    a_setting_beside_going_to_sleep = setting_beside_sleep::<ONE>, Some(2), Some(2);
-    two_settings_in_one_walk = two_settings::<ONE>, Some(2), Some(2);
-    a_kill_in_the_middle_of_a_walk = kill_during_walk::<ONE>, Some(2), Some(2);
-    out_of_order_versions_wake_in_order = out_of_order_versions::<ONE>, Some(2), Some(2);
-    arming_beside_two_settings = arming_two_settings::<ONE>, Some(3), Some(3);
+    a_setting_beside_going_to_sleep = setting_beside_sleep::<SHIPS>, Some(2), Some(2);
+    two_settings_in_one_walk = two_settings::<SHIPS>, Some(2), Some(2);
+    a_kill_in_the_middle_of_a_walk = kill_during_walk::<SHIPS>, Some(2), Some(2);
+    out_of_order_versions_wake_in_order = out_of_order_versions::<SHIPS>, Some(2), Some(2);
+    arming_beside_two_settings = arming_two_settings::<SHIPS>, Some(3), Some(3);
 }
 
 /// A sleeper computes its deadline with setting 0 and sleeps on `WallWaiters` while the waker
 /// advances to setting 1. In every order, the sleeper wakes.
-fn setting_beside_sleep<const ONE: bool>() {
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(
+fn setting_beside_sleep<const SHIPS: bool>() {
+    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
         WallWaiters::new(),
     ));
     let version = Arc::new(AtomicU32::new(0));
@@ -40,7 +40,7 @@ fn setting_beside_sleep<const ONE: bool>() {
     });
     let mut at = top();
     let seen = WallVersion(version.load(SeqCst));
-    let word = Word::<Loom<ONE>>::new(Seat::new());
+    let word = Word::<Loom<SHIPS>>::new(Seat::new());
     // SAFETY: `word` belongs to this thread for the duration of the wait.
     let me = unsafe { Current::new(&word) };
     let woke = if seen == WallVersion(1) {
@@ -55,15 +55,15 @@ fn setting_beside_sleep<const ONE: bool>() {
 /// Two sleepers (versions 0 and 1) while a single waker walks for setting 1 and setting 2 arrives
 /// in the middle. Both older sleepers wake; a third sleeper that already has version 2 stays
 /// untouched.
-fn two_settings<const ONE: bool>() {
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(
+fn two_settings<const SHIPS: bool>() {
+    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
         WallWaiters::new(),
     ));
     let version = Arc::new(AtomicU32::new(0));
     let (g1, v1) = (gate.clone(), version.clone());
     let s1 = thread::spawn(move || {
         let mut at = top();
-        let word = Word::<Loom<ONE>>::new(Seat::new());
+        let word = Word::<Loom<SHIPS>>::new(Seat::new());
         // SAFETY: `word` belongs to this thread.
         let me = unsafe { Current::new(&word) };
         let woke = g1.wait(&mut at, &me, WallVersion(0), Until::default());
@@ -73,7 +73,7 @@ fn two_settings<const ONE: bool>() {
     let (g2, v2) = (gate.clone(), version.clone());
     let s2 = thread::spawn(move || {
         let mut at = top();
-        let word = Word::<Loom<ONE>>::new(Seat::new());
+        let word = Word::<Loom<SHIPS>>::new(Seat::new());
         // SAFETY: `word` belongs to this thread.
         let me = unsafe { Current::new(&word) };
         let woke = g2.wait(&mut at, &me, WallVersion(1), Until::default());
@@ -105,12 +105,12 @@ fn two_settings<const ONE: bool>() {
 
 /// A kill arrives concurrently with a wall-clock walk. The sleeper ends cleanly either by wake or
 /// by kill, with no lost wake and no stuck waiter.
-fn kill_during_walk<const ONE: bool>() {
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(
+fn kill_during_walk<const SHIPS: bool>() {
+    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
         WallWaiters::new(),
     ));
     let version = Arc::new(AtomicU32::new(0));
-    let word = Arc::new(Word::<Loom<ONE>>::new(Seat::new()));
+    let word = Arc::new(Word::<Loom<SHIPS>>::new(Seat::new()));
     let (g, v) = (gate.clone(), version.clone());
     let waker = thread::spawn(move || {
         let mut at = top();
@@ -142,8 +142,8 @@ fn kill_during_walk<const ONE: bool>() {
 /// Newer sleepers enroll before older ones while `latest` is still 0. Keeping the queue sorted
 /// by `WallVersion` ensures `wake_older` wakes only older sleepers and never overlooks a late
 /// older sleeper sitting behind a newer one.
-fn out_of_order_versions<const ONE: bool>() {
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(
+fn out_of_order_versions<const SHIPS: bool>() {
+    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
         WallWaiters::new(),
     ));
     let version = Arc::new(AtomicU32::new(0));
@@ -152,7 +152,7 @@ fn out_of_order_versions<const ONE: bool>() {
     let g0 = gate.clone();
     let t2 = thread::spawn(move || {
         let mut at = top();
-        let word = Word::<Loom<ONE>>::new(Seat::new());
+        let word = Word::<Loom<SHIPS>>::new(Seat::new());
         // SAFETY: `word` belongs to this thread.
         let me = unsafe { Current::new(&word) };
         let woke = g2.wait(&mut at, &me, WallVersion(2), Until::default());
@@ -161,7 +161,7 @@ fn out_of_order_versions<const ONE: bool>() {
     });
     let t1 = thread::spawn(move || {
         let mut at = top();
-        let word = Word::<Loom<ONE>>::new(Seat::new());
+        let word = Word::<Loom<SHIPS>>::new(Seat::new());
         // SAFETY: `word` belongs to this thread.
         let me = unsafe { Current::new(&word) };
         let woke = g1.wait(&mut at, &me, WallVersion(1), Until::default());
@@ -170,7 +170,7 @@ fn out_of_order_versions<const ONE: bool>() {
     });
     let t0 = thread::spawn(move || {
         let mut at = top();
-        let word = Word::<Loom<ONE>>::new(Seat::new());
+        let word = Word::<Loom<SHIPS>>::new(Seat::new());
         // SAFETY: `word` belongs to this thread.
         let me = unsafe { Current::new(&word) };
         let woke = g0.wait(&mut at, &me, WallVersion(0), Until::default());
@@ -269,18 +269,18 @@ fn a_walk_wakes_more_than_one_chunk() {
 /// Two settings arrive while a thread arms itself via [`WallWaiters::arm_wait`]. Whenever the
 /// gate refuses a stale version, `arm_wait` re-reads instead of queueing with an old version; in
 /// every order, the thread either reads setting 2 or is woken after queueing.
-fn arming_two_settings<const ONE: bool>() {
-    struct Armed<const ONE: bool> {
+fn arming_two_settings<const SHIPS: bool>() {
+    struct Armed<const SHIPS: bool> {
         woken: Arc<AtomicUsize>,
-        node: Node<WallWaiters, ObjectL, Loom<ONE>>,
+        node: Node<WallWaiters, ObjectL, Loom<SHIPS>>,
     }
-    impl<const ONE: bool> Observer<WallWaiters> for Armed<ONE> {
+    impl<const SHIPS: bool> Observer<WallWaiters> for Armed<SHIPS> {
         type Ref = Ref<Self>;
         fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
             this.woken.fetch_add(1, Relaxed);
         }
     }
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(
+    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
         WallWaiters::new(),
     ));
     let version = Arc::new(AtomicU32::new(0));
@@ -301,7 +301,7 @@ fn arming_two_settings<const ONE: bool>() {
     });
     let mut at = top();
     let woken = Arc::new(AtomicUsize::new(0));
-    let c = Ref::new(Armed::<ONE> {
+    let c = Ref::new(Armed::<SHIPS> {
         woken: woken.clone(),
         node: Node::new(),
     });
@@ -309,7 +309,7 @@ fn arming_two_settings<const ONE: bool>() {
         &gate,
         &mut at,
         &c,
-        |it: &Armed<ONE>| &it.node,
+        |it: &Armed<SHIPS>| &it.node,
         || {
             let seen = version.load(SeqCst);
             Ok((WallVersion(seen), seen))

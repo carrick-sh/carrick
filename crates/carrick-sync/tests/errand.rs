@@ -75,6 +75,9 @@ impl RawLock for Lock {
         // SAFETY: the caller's.
         unsafe { self.0.hold_with(|_| thread::yield_now(), f) }
     }
+    fn has_a_line(&self) -> bool {
+        self.0.has_a_line()
+    }
 }
 struct Os;
 // SAFETY: a lock is a real lock, a list belongs to one thread, and nobody sleeps.
@@ -82,7 +85,7 @@ unsafe impl Platform for Os {
     type U64 = Slow;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = Lock;
+    type Lock<L: Spin> = Lock;
     type Seat = ();
     unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
         unreachable!("nobody sleeps")
@@ -106,6 +109,7 @@ unsafe impl Platform for Os {
         unreachable!("nobody wants a sleeping lock")
     }
 }
+#[expect(clippy::disallowed_methods, reason = "each call is a CPU of its own")]
 fn top() -> At<'static, Top> {
     // SAFETY: no thread here holds a lock between two calls.
     unsafe { At::enter() }
@@ -185,6 +189,39 @@ fn waits_again(list: impl FnOnce() + Send, other: impl FnOnce(&Tray)) {
     })
 }
 
+/// Whoever holds a gate asks whether somebody stands in line at that one. A line at another gate is none of its business: a test that
+/// went by it would count a meeting that never was.
+#[test]
+fn a_line_is_at_its_own_gate() {
+    let [has_a_line, has_none] = [(); 2].map(|_| Gate::new(Tokens(0)));
+    let (has_a_line, has_none): (&Tray, &Tray) = (&has_a_line, &has_none);
+    let (is_held, there_is_one, has_asked) = (Barrier::new(3), Barrier::new(2), Barrier::new(2));
+    thread::scope(|s| {
+        s.spawn(|| {
+            is_held.wait();
+            add(has_a_line)
+        });
+        let other = s.spawn(|| {
+            is_held.wait();
+            has_none.with(&mut top(), |_, at| {
+                there_is_one.wait();
+                let others = has_none.others_want_it(at);
+                has_asked.wait();
+                others
+            })
+        });
+        has_a_line.with(&mut top(), |_, at| {
+            is_held.wait();
+            while !has_a_line.others_want_it(at) {
+                thread::yield_now()
+            }
+            there_is_one.wait();
+            has_asked.wait();
+        });
+        let others = other.join().expect("it asks and goes");
+        assert!(!others, "it stands in line at the other gate");
+    })
+}
 #[test]
 fn a_taker_may_be_gone_before_its_granter_has_left() {
     static OPENED: AtomicBool = AtomicBool::new(false);

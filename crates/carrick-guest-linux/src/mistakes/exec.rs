@@ -66,6 +66,6 @@ carrick_wire::mistakes! {
         says "what a process has after 100 times beside a crowd, and after 200, on 1 CPUs"];
     /// Its old number is nobody's before it has the process's. Whoever has found nobody there and then goes by the process's number
     /// means the first thread, which has gone.
-    TheNameComesInTwoHolds => ["carrick-kernel model::names::one::a_name_beside_a_signal_for_it"
+    TheNameComesInTwoHolds => ["carrick-kernel model::names::ships::a_name_beside_a_signal_for_it"
         says "the process's own number, and what waits"];
 }
