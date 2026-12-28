@@ -118,6 +118,17 @@ impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
         Mounts(carrick_files::Mounts::new(root.0, writable))
     }
+    #[cfg(test)]
+    pub(crate) fn mount(
+        &mut self,
+        at: &mut At<'_, impl carrick_sync::MayAllocate>,
+        parent: Place<S>,
+        name: Name<'_>,
+        root: Node<S>,
+        writable: Writable,
+    ) -> Result<carrick_files::MountNr, carrick_mem::NoMemory> {
+        self.0.mount(at, parent.0, name, root.0, writable)
+    }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())
     }

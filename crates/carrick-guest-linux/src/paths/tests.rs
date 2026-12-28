@@ -983,3 +983,86 @@ fn a_fatal_signal_ends_a_page_wait() {
         stop(host)
     })
 }
+
+/// How long walking a 10-name path takes with 1 mount and with 15 mounts in the table.
+/// `cargo test --release --locked -p carrick-guest-linux --lib how_long_a_ten_name_walk_takes -- --ignored --nocapture`
+#[test]
+#[ignore = "it only measures"]
+fn how_long_a_ten_name_walk_takes() {
+    const OFTEN: usize = 20_000;
+    let mut tree = Tree::new();
+    let mut prefix = String::new();
+    for i in 1..=9 {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&format!("d{i}"));
+        tree.insert(prefix.clone(), Is::Folder);
+    }
+    tree.insert(format!("{prefix}/file"), Is::File);
+    for i in 0..14 {
+        tree.insert(format!("m{i}"), Is::Folder);
+    }
+    let img = Image::of(image_of(&tree, |_| 0o755)).expect("image");
+    let other_img = Image::of(image_of(&Tree::new(), |_| 0o755)).expect("other");
+    let setup = Setup {
+        cpus: 1,
+        ram: 32 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |_, at, me| {
+        let by = &mut By { at, me, steps: 0 };
+        let root_node =
+            crate::node::Node::root_of(FakeCpu::image(img.file())).expect("good image");
+        let other_root =
+            crate::node::Node::root_of(FakeCpu::image(other_img.file())).expect("good other");
+        let path = by.path("/d1/d2/d3/d4/d5/d6/d7/d8/d9/file");
+
+        let one = Mounts::new(root_node.clone(), Writable::No);
+        let loc_one = Location {
+            root: one.root(),
+            folder: one.root(),
+        };
+        let mut fifteen = Mounts::new(root_node, Writable::No);
+        let root_place = fifteen.root();
+        for i in 0..14 {
+            let name_str = format!("m{i}");
+            let name = Name::new(name_str.as_bytes()).expect("name");
+            fifteen
+                .mount(
+                    by.at,
+                    root_place.clone(),
+                    name,
+                    other_root.clone(),
+                    Writable::No,
+                )
+                .expect("mount");
+        }
+        let loc_fifteen = Location {
+            root: fifteen.root(),
+            folder: fifteen.root(),
+        };
+
+        // Warm up.
+        for _ in 0..1_000 {
+            let found = walk(by, &one, loc_one.clone(), &path, Last::Follow).expect("walk");
+            assert!(found.there().is_ok());
+        }
+
+        let start = std::time::Instant::now();
+        for _ in 0..OFTEN {
+            let found = walk(by, &one, loc_one.clone(), &path, Last::Follow).expect("walk");
+            std::hint::black_box(found);
+        }
+        let ns_one = start.elapsed().as_nanos() as f64 / OFTEN as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..OFTEN {
+            let found = walk(by, &fifteen, loc_fifteen.clone(), &path, Last::Follow).expect("walk");
+            std::hint::black_box(found);
+        }
+        let ns_fifteen = start.elapsed().as_nanos() as f64 / OFTEN as f64;
+
+        std::println!("1a_1mount_ns={ns_one:.2} 1a_15mounts_ns={ns_fifteen:.2}");
+    });
+}
