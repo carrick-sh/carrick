@@ -291,9 +291,8 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
-    /// A mistake brings a test that a new program needs, and the runner runs all cases of that program a second time. So a part of a quick run
-    /// takes longer than it may.
-    ANewProgramRunsTwice => ["carrick-ladder named::tests::whoever_tries_a_new_program_does_it_once" says "a mistake brings it, and it runs twice"];
+    /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
+    EachPartTriesAllNewCases => ["carrick-ladder named::tests::all_parts_together_try_each_new_case_once" says "each new case runs once in"];
     /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
     ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
     /// A run has tried a quarter of a case's places, and its last words don't say so.
