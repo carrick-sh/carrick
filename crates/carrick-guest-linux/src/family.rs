@@ -6,7 +6,7 @@
 use super::{
     about::{About, EVERYBODY, Memory, OfTheMemory},
     fewer_in_the_model,
-    signal::{self, FromAChild, Nth, Numbered, Sent},
+    signal::{self, FromAChild, ItsPlace, Nth, Numbered, Sent},
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
@@ -2220,8 +2220,12 @@ impl<S: Sys> Member<S> {
     /// It's on its way out, and nobody finds it any more. Its signal state goes, so it isn't one of this
     /// process's threads any more. In the same hold its children become the oldest thread's that is left: see [`Children::thread_goes`].
     ///
-    /// Its number is free again in that hold of the family's lock. So whoever asks for it finds number and thread, or neither. A thread comes
-    /// like that too: see [`Member::has_a_thread`]. The first thread's number stays with the process, also if another one has it by now.
+    /// Its number is free again in the hold of the family's lock in which its signal state goes. So whoever asks for it finds number and thread, or
+    /// neither. A thread comes like that too: see [`Member::has_a_thread`]. The first thread's number stays with the process, also if another one has it
+    /// by now.
+    ///
+    /// That is this hold, unless one of its children may want a signal at its end. Then both stay until all of those have it, and go in the hold in
+    /// which its row is [done](Member::sorts). So whoever finds the number gone has the signal, as on Linux *(record: `parent_leaves-number`)*.
     ///
     /// `Err` if it hasn't left, because it has children and another row is still being [sorted](Member::sorts). Then it finishes that one
     /// first, and asks again. Threads that are always new and always have children could overtake it again and again. Each of them
@@ -2232,51 +2236,72 @@ impl<S: Sys> Member<S> {
         its: &Called<S>,
         who: Goes,
     ) -> Result<(), RowOf> {
-        let numbered = if its.number() == self.pid {
+        let number = its.number();
+        let gone = (self.family.known).with(at, |known, at| {
+            self.signals
+                .hands_over(at, its.nth, |at, oldest| {
+                    if wrong!(AThreadKeepsItsChildren) {
+                        return Ok(ItsPlace::Goes);
+                    }
+                    let mut goes = Ok(ItsPlace::Goes);
+                    let leaves = |all: &mut Children<S>| {
+                        goes = all.thread_goes((its.nth, number), oldest, who)
+                    };
+                    (self.children).pulse(at, leaves, Children::all_is_told);
+                    goes
+                })
+                .map(|its_place| match its_place {
+                    ItsPlace::Goes => self.goes_with_its_number(known, at, (its.nth, number)),
+                    ItsPlace::Stays => None,
+                })
+        })?;
+        drop(gone);
+        Ok(())
+    }
+    /// The last of a thread: its signal state and its number, in one hold of the family's lock. Whoever has that drops what comes back afterwards.
+    fn goes_with_its_number(
+        &self,
+        known: &mut Known<S>,
+        at: &mut At<'_, FamilyL>,
+        (nth, number): (Nth, Pid),
+    ) -> Option<Person<S>> {
+        let numbered = if number == self.pid {
             Numbered::AsItsProcess
         } else {
             Numbered::ByItself
         };
-        let number = its.number();
-        let gone = (self.family.known).with(at, |known, at| {
-            self.signals
-                .thread_goes(at, its.nth, numbered, |at, oldest| {
-                    if wrong!(AThreadKeepsItsChildren) {
-                        return Ok(());
-                    }
-                    let mut goes = Ok(());
-                    let leaves =
-                        |all: &mut Children<S>| goes = all.thread_goes(its.nth, oldest, who);
-                    (self.children).pulse(at, leaves, Children::all_is_told);
-                    goes
-                })?;
-            let stays = wrong!(AThreadsNumberStaysTaken);
-            let is_its_own = known.leaves_with(number, self.pid, its.nth);
-            let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
-            Ok(is_free.then(|| known.forgets(number)))
-        })?;
-        drop(gone);
-        Ok(())
+        self.signals.thread_goes(at, nth, numbered);
+        let stays = wrong!(AThreadsNumberStaysTaken);
+        let is_its_own = known.leaves_with(number, self.pid, nth);
+        let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
+        is_free.then(|| known.forgets(number)).flatten()
     }
     /// Sorts some of the children in this row into the oldest thread's, and tells those of them that want a signal then. This is one hold.
     /// Returns whether the row is done, whoever has done it. If not, the caller has to pause before the next one. Nobody can see how far it
     /// is: no wait gets another answer by it.
     ///
-    /// It needs the family's lock only if somebody may want a signal. All who get one in this hold share its [`signal::Budget`]. It ends with
+    /// If the thread of this row is [still there](Left::still_there), it goes in the hold in which the row is done, whoever does that. It does nothing
+    /// more itself then, but to find out that this is so.
+    ///
+    /// It needs the family's lock only if somebody may want a signal, or for that. All who get one in this hold share its [`signal::Budget`]. It ends with
     /// the first whose signal isn't finished. That one is finished here, before anybody goes on, whoever's row this is.
     #[must_use = "until this says so, it still has some"]
     pub(crate) fn sorts(&self, at: &mut At<'_, Drain>, row: RowOf) -> bool {
         let quietly = |all: &mut Children<S>, _: &mut At<'_, _>| {
-            all.nobody_hears_of(row).then(|| all.sorts(row))
+            let is_quiet = all.nobody_hears_of(row) && !all.is_still_there(row);
+            is_quiet.then(|| all.sorts(row))
         };
         if let Some(is_done) = self.children.with(at, quietly) {
             return is_done;
         }
-        let (is_done, unfinished) = (self.family.known).with(at, |known, at| {
+        let (is_done, unfinished, gone) = (self.family.known).with(at, |known, at| {
             let mut budget = signal::Budget::of_one_hold();
             for _ in 0..AT_ONCE {
                 match self.children.with(at, |all, _| all.sorts_one(row)) {
-                    Sorted::All => return (true, None),
+                    Sorted::All(goes) => {
+                        let gone = goes.and_then(|who| self.goes_with_its_number(known, at, who));
+                        return (true, None, gone);
+                    }
                     Sorted::One(None) => {}
                     Sorted::One(Some(child)) => {
                         if wrong!(EachHasItsOwnBudget) {
@@ -2284,13 +2309,14 @@ impl<S: Sys> Member<S> {
                         }
                         let told = known.hears_of_its_parents_end(at, child, &mut budget);
                         if told.is_some() {
-                            return (false, told);
+                            return (false, told, None);
                         }
                     }
                 }
             }
-            (false, None)
+            (false, None, None)
         });
+        drop(gone);
         finishes(at, unfinished, signal::goes_on_at_once);
         is_done
     }
@@ -2592,6 +2618,8 @@ struct Left {
     who: Goes,
     /// If it was the oldest one, it had others besides, which stay where they are. These haven't heard of it yet.
     had: Option<Had>,
+    /// Its number, if one of its children may want to hear of its end. So long it can still be found: see [`Member::thread_goes`].
+    still_there: Option<Pid>,
 }
 /// The children that the oldest thread had when it left, from `next` on, in the order of their turns.
 ///
@@ -2608,8 +2636,8 @@ struct Had {
 }
 /// What [`Children::sorts_one`] has done.
 enum Sorted {
-    /// This row is done.
-    All,
+    /// This row is done. If its thread was [still there](Left::still_there), this is that one and its number, and now both have to go.
+    All(Option<(Nth, Pid)>),
     /// It has come to one child, and this is it if it may want a signal.
     One(Option<Pid>),
 }
@@ -3072,7 +3100,14 @@ impl<S: Sys> Children<S> {
     /// `wait4_threads-order`)*. So then its row comes to the front. If nobody is left, the process ends, and they go to its heir in this order.
     ///
     /// Nobody hears of it. A thread that sleeps in a wait with `__WNOTHREAD` looks again all the same, and may find one that has ended.
-    fn thread_goes(&mut self, nth: Nth, oldest: Option<Nth>, who: Goes) -> Result<(), RowOf> {
+    ///
+    /// Says whether the thread and its number go in this hold. They stay as long as one of its children may still have to hear of its end.
+    fn thread_goes(
+        &mut self,
+        (nth, number): (Nth, Pid),
+        oldest: Option<Nth>,
+        who: Goes,
+    ) -> Result<ItsPlace, RowOf> {
         let its = Of::Thread(nth);
         let who = match oldest {
             None if !wrong!(AProcessEndsTwiceForItsChildren) => Goes::ItsProcess,
@@ -3094,6 +3129,7 @@ impl<S: Sys> Children<S> {
         let had = Some(all_it_had).filter(|had| {
             tells && (has_a_row || self.next_of(had).is_some()) && !wrong!(OnlyItsOwnHear)
         });
+        let mut its_place = ItsPlace::Goes;
         if self.first_in(its).is_some() || had.is_some() {
             if let Some(before) = self.left
                 && !wrong!(ARowIsntDoneFirst)
@@ -3111,7 +3147,16 @@ impl<S: Sys> Children<S> {
                 comes_to,
                 who,
                 had,
-            })
+                still_there: None,
+            });
+            let somebody_hears = !self.nobody_hears_of(row) && !wrong!(ANumberOutlivesItsThread);
+            let left = self.left.as_mut().filter(|_| somebody_hears);
+            if let Some(left) = left
+                && !wrong!(TheNumberGoesBeforeTheSignals)
+            {
+                left.still_there = Some(number);
+                its_place = ItsPlace::Stays
+            }
         }
         let has_ended = |of| {
             let mut sorts = [Sort::Ordinary, Sort::Clone].into_iter();
@@ -3131,7 +3176,7 @@ impl<S: Sys> Children<S> {
         if !wrong!(NobodyIsTheOldestAfterwards) {
             self.oldest = oldest.unwrap_or(nth)
         }
-        Ok(())
+        Ok(its_place)
     }
     /// So many children of this row come into the oldest thread's, each to its place there. Says whether the row is done, whoever has done it: it
     /// never goes on with the next one's.
@@ -3146,11 +3191,16 @@ impl<S: Sys> Children<S> {
             AT_ONCE
         };
         for _ in 0..at_once {
-            if let Sorted::All = self.sorts_one(row) {
+            if let Sorted::All(_) = self.sorts_one(row) {
                 return true;
             }
         }
         false
+    }
+    /// Whether this row's thread can still be found.
+    fn is_still_there(&self, row: RowOf) -> bool {
+        let its = self.left.filter(|left| left.row == row);
+        its.is_some_and(|left| left.still_there.is_some())
     }
     /// Whether no child in this row could hear that its thread has left.
     fn nobody_hears_of(&self, row: RowOf) -> bool {
@@ -3161,10 +3211,10 @@ impl<S: Sys> Children<S> {
     /// The next child in this row comes to its place. If there is none any more, the next one comes that the thread had besides, and stays where it is.
     fn sorts_one(&mut self, row: RowOf) -> Sorted {
         let Some(left) = &mut self.left else {
-            return Sorted::All;
+            return Sorted::All(None);
         };
         if left.row != row && !wrong!(WhoeverSortsGoesOn) {
-            return Sorted::All;
+            return Sorted::All(None);
         }
         let left = *left;
         let RowOf(nth) = left.row;
@@ -3185,7 +3235,7 @@ impl<S: Sys> Children<S> {
         let had = left.had.filter(|_| self.may_want != 0);
         let Some((had, pid)) = had.and_then(|had| self.next_of(&had)) else {
             self.left = None;
-            return Sorted::All;
+            return Sorted::All(left.still_there.map(|number| (nth, number)));
         };
         self.left = Some(Left {
             had: Some(had),

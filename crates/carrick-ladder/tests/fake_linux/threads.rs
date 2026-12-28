@@ -2455,22 +2455,24 @@ fn a_thread_with_many_children_gives_way() {
         while_children_are_sorted(sees, sorted)
     })
 }
-/// While a thread's children get another parent, nobody finds its number any more, whichever way they ask: by a signal, by where it may run, or
-/// by its clock. It has gone for all of them at once.
+/// While a leaving thread's children get another parent, and one of them hasn't got its signal yet, everybody finds that thread, whichever way they
+/// ask: by a signal, by where it may run, or by its clock. Its number and the thread go at once, after that signal.
 #[test]
 fn a_leaving_threads_number_goes_for_all_at_once() {
     const LEN: u64 = 8;
     let sees = |all: &mut Family| {
         let its = with_a_third(2, GIVES);
-        all.asks([TGKILL, with_a_third(1, 0), 2], Errno::ESRCH.into());
-        all.asks([SCHED_GETAFFINITY, its, LEN], Errno::ESRCH.into());
-        all.asks([SCHED_SETAFFINITY, its, LEN], Errno::ESRCH.into());
-        let clock = [CLOCK_GETTIME, clock_of(2), GIVES.into()];
-        all.asks(clock, Errno::EINVAL.into())
+        all.asks([TGKILL, with_a_third(1, 0), 2], ().into());
+        all.asks(
+            [SCHED_GETAFFINITY, its, LEN],
+            ByteCount::capped(LEN as usize).into(),
+        );
+        all.asks([SCHED_SETAFFINITY, its, LEN], ().into());
+        all.asks([CLOCK_GETTIME, clock_of(2), GIVES.into()], ().into())
     };
     alone(
         "threads::a_leaving_threads_number_goes_for_all_at_once",
-        || while_children_are_sorted(sees, "who still finds the thread's number"),
+        || while_children_are_sorted(sees, "who finds the thread's number"),
     )
 }
 /// The second thread leaves its children, and the first one does this in the middle of it. Then it looks whether that was so.

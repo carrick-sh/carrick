@@ -12,6 +12,8 @@
 //! `parent_leaves threads` asks what "the calling process" is, if the child has several threads and each asks for another signal: do all of them
 //! count, or only the first one? And what of a thread that has left since? No page says it. A unit test of carrick's family has the same
 //! question (`each_thread_of_a_child_may_ask_for_a_signal`), but its answer is only what we think. So the answer here is real Linux's.
+//!
+//! `parent_leaves number` asks what a child finds that looks for the thread again and again: can the number be gone, and the signal isn't there yet?
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -222,9 +224,51 @@ fn threads() {
     ended(CHILD.load(Ordering::SeqCst) as u64, 0)
 }
 
+/// The child of a thread that leaves. First it asks whether anybody finds that thread, and then whether its signal is there. It ends with 1 if the
+/// thread had gone and the signal wasn't there. It may well have the signal and still find the thread, and that says nothing.
+fn looks_for_its_maker([process, thread]: [u64; 2], parent: &Talk) {
+    const ESRCH: i64 = -3;
+    block_only(only(SIGUSR1));
+    must(call(PRCTL, [PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0]));
+    parent.say();
+    let has_a_signal = until_some(|| match call(TGKILL, [process, thread, 0]) {
+        0 => None,
+        ESRCH => Some(waiting() & only(SIGUSR1) != 0),
+        answer => stop(b"  whether that thread is there, nobody can say: ", answer),
+    });
+    exit((!has_a_signal).into())
+}
+extern "C" fn makes_one_that_looks(_: u64) {
+    let its = [GETPID, GETTID].map(|asks| must(call(asks, [])));
+    let (child, talk) = Talk::with(|parent| looks_for_its_maker(its, parent));
+    talk.hear();
+    CHILD.store(child as usize, Ordering::SeqCst)
+}
+fn number() {
+    const ROUNDS: usize = 20;
+    title(b"a thread leaves, and its child looks for it until nobody finds it");
+    let mut too_early = 0;
+    for _ in 0..ROUNDS {
+        Thread::new(makes_one_that_looks, 0).join();
+        let mut status = 0u32;
+        let child = CHILD.load(Ordering::SeqCst) as u64;
+        must(call(WAIT4, [child, &raw mut status as u64]));
+        match status {
+            0 => {}
+            0x100 => too_early += 1,
+            _ => stop(b"  its child has ended with the status ", status.into()),
+        }
+    }
+    say(
+        b"  so often the number had gone, and no signal was there: ",
+        too_early,
+    )
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {}
+        b"number" => return number(),
         b"threads" => return threads(),
         _ => no_such_part(),
     }

@@ -388,7 +388,7 @@ where
         rseq::comes_back(cx, self, left_at)
     }
     /// Its number goes after its farewell, with the thread itself. Whoever got it before would seem to be this one, for all who still find it in the
-    /// memory. Its children need no number of it, so it may still sort them then.
+    /// memory. If one of its children wants a signal then, both go only after that one has it.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let called = &self.family.called;
