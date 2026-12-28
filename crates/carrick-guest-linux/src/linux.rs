@@ -387,7 +387,8 @@ where
     fn comes_back(&self, cx: &mut Cx<'_, S>, left_at: LeftAt) -> bool {
         rseq::comes_back(cx, self, left_at)
     }
-    /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
+    /// Its number goes after its farewell, with the thread itself. Whoever got it before would seem to be this one, for all who still find it in the
+    /// memory. If one of its children wants a signal then, both go only after that one has it.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let called = &self.family.called;
@@ -415,16 +416,17 @@ where
             while let Err(before) = member.thread_goes(&mut exiting.at(), called, who) {
                 sorts(exiting, before)
             }
-            sorts(exiting, called.row())
+            sorts(exiting, called.row());
+            if wrong!(ANumberOutlivesItsThread) {
+                member.forgets_its_number_late(&mut exiting.at(), called)
+            }
         };
         if wrong!(TheNumberGoesFirst) {
-            leaves_its_children(exiting);
-            member.thread_has_gone(&mut exiting.at(), called)
+            leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
-            leaves_its_children(exiting);
-            member.thread_has_gone(&mut exiting.at(), called)
+            leaves_its_children(exiting)
         }
     }
     #[cfg(carrick_planted)]
