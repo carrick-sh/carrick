@@ -219,6 +219,9 @@ carrick_wire::mistakes! {
             says "LOCK: too many steps in one hold",
         "carrick-ladder threads::each_one_is_told"
             says "expected more than one portion hold"];
+    /// Each hold tells one thread, as on the models' machine. Then a thread behind the first 16 is nothing special any more, and whatever
+    /// a test wants of it shows nothing.
+    OneHearsInEachHold => ["carrick-ladder threads::each_one_is_told" says "so many hear in one hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];

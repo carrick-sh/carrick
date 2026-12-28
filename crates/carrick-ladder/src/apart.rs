@@ -121,6 +121,21 @@ impl Crates {
     /// # Errors
     /// If one of them can't be read.
     pub fn names_linux(&self, root: &Path) -> io::Result<BTreeSet<String>> {
+        self.files(root, |name, text| self.named_in(name, text).is_some())
+    }
+    /// The files of the core in which something hangs on the feature `model`, sorted. See [`asks_for_the_models`].
+    ///
+    /// # Errors
+    /// If one of them can't be read.
+    pub fn ask_for_the_models(&self, root: &Path) -> io::Result<BTreeSet<String>> {
+        self.files(root, asks_for_the_models)
+    }
+    /// The core's files that are so, by name and text.
+    fn files(
+        &self,
+        root: &Path,
+        is_so: impl Fn(&str, &str) -> bool,
+    ) -> io::Result<BTreeSet<String>> {
         let mut all = BTreeSet::new();
         let mut next: Vec<_> = self.core.iter().map(|(_, folder)| folder.clone()).collect();
         while let Some(folder) = next.pop() {
@@ -135,16 +150,41 @@ impl Crates {
                 }
                 // Some are no text, such as a program that a test runs.
                 let bytes = fs::read(entry.path())?;
-                if self
-                    .named_in(&name, &String::from_utf8_lossy(&bytes))
-                    .is_some()
-                {
+                if is_so(&name, &String::from_utf8_lossy(&bytes)) {
                     all.insert(name);
                 }
             }
         }
         Ok(all)
     }
+}
+/// Whether something in this file of the core hangs on the feature `model`, but for what brings the models in.
+///
+/// Cargo builds a crate once for all that it is asked for, with each feature that any of them wants. So a feature may add the models, and
+/// change nothing that others run: they would test another kernel than the one that ships (#5442). What is different for a model, its
+/// machine says, as with `Sys::TOLD_AT_ONCE`.
+pub fn asks_for_the_models(file: &str, text: &str) -> bool {
+    /// The standard library, which the models' machine needs, and the models.
+    const BRINGS_THEM: [&str; 2] = [
+        "#![cfg_attr(not(any(test,feature=\"model\")),no_std)]",
+        "#[cfg(any(test,feature=\"model\"))]#[doc(hidden)]pubmodmodel;",
+    ];
+    if !file.ends_with(".rs") || file.starts_with("crates/carrick-kernel/src/model/") {
+        return false;
+    }
+    let code = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"));
+    let mut code: String = code.flat_map(str::split_whitespace).collect();
+    if file == "crates/carrick-kernel/src/lib.rs" {
+        for brings in BRINGS_THEM {
+            code = code.replacen(brings, "", 1)
+        }
+    }
+    if wrong!(OnlyAnAttributeAsks) {
+        code = code.replace("cfg!(any(test,feature=\"model\"))", "")
+    }
+    code.contains("feature=\"model\"")
 }
 /// An attribute begins with `#` too, and one with a path in it can name a crate.
 fn starts(line: &str, comment: &str) -> bool {
@@ -240,6 +280,34 @@ mod tests {
                 some().named_in(file, text),
                 who,
                 "whom {file} names: {text}"
+            )
+        }
+    }
+    #[test]
+    fn only_the_models_ask_for_their_feature() {
+        const ROOT: &str = "crates/carrick-kernel/src/lib.rs";
+        const BRINGS: &str = "#![cfg_attr(not(any(test, feature = \"model\")), no_std)]\n\
+            #[cfg(any(test, feature = \"model\"))]\n#[doc(hidden)]\npub mod model;\n";
+        let file = "crates/carrick-kernel/src/process.rs";
+        let at_once =
+            "const AT_ONCE: usize = if cfg!(any(test, feature = \"model\")) { 1 } else { 16 };";
+        let over_lines = "#[cfg(any(\n    test,\n    feature = \"model\",\n))]\nfn waits() {}";
+        for (file, text, asks) in [
+            (ROOT, BRINGS, false),
+            (ROOT, &format!("{BRINGS}{at_once}"), true),
+            (ROOT, &format!("{BRINGS}{BRINGS}"), true),
+            (file, BRINGS, true),
+            (file, at_once, true),
+            (file, over_lines, true),
+            ("crates/carrick-mem/src/lib.rs", over_lines, true),
+            (file, "// Not with cfg!(feature = \"model\").", false),
+            (file, "#[cfg(feature = \"programs\")]", false),
+            ("crates/carrick-kernel/src/model/plain.rs", at_once, false),
+        ] {
+            assert_eq!(
+                asks_for_the_models(file, text),
+                asks,
+                "who asks here, in {file}: {text}"
             )
         }
     }

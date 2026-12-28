@@ -181,6 +181,20 @@ fn the_core_names_no_linux() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"))
 }
 
+/// The feature `model` adds the models, and changes nothing else. Cargo switches it on for all that it builds together, so otherwise the
+/// tests beside the models would run another kernel than the one that ships (#5442).
+#[test]
+fn a_feature_changes_no_kernel() {
+    let here = std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`");
+    let root = Path::new(&here).join("../..");
+    let crates = Crates::read(&root).expect("our crates");
+    let ask = crates.ask_for_the_models(&root).expect("their files");
+    assert!(
+        ask.is_empty(),
+        "something there hangs on the feature `model`. Let the models' machine say it, as with `Sys::TOLD_AT_ONCE`: {ask:?}"
+    )
+}
+
 #[test]
 fn layers_catches_each_mistake() {
     let one = |krate: &str, uses: &str| {

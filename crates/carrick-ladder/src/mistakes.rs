@@ -772,6 +772,8 @@ carrick_wire::mistakes! {
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
     /// Somebody builds the kernel file with the feature that is for a personality's own models.
     TheKernelFileHasTheModel => ["carrick-ladder no_kernel_file_has_the_model" says "is built with carrick-model, which is for tests"];
+    /// A line of the core asks for that feature with `cfg!`, and only attributes are looked at.
+    OnlyAnAttributeAsks => ["carrick-ladder apart::tests::only_the_models_ask_for_their_feature" says "who asks here"];
     /// A crate of the core uses the runner in its tests, and Linux with it.
     TheCoreMayUseTheRunner => ["carrick-ladder apart::tests::only_a_list_of_mistakes_names_the_runner"
         says "whom crates/carrick-new/src/lib.rs names: use carrick_ladder::run;"];
