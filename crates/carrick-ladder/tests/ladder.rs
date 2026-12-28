@@ -468,6 +468,7 @@ fn a_loop_waits_for_the_time_in_its_memory() {
 #[test]
 #[ignore = "it measures, and only a quiet machine can say"]
 fn what_a_step_costs() {
+    const PAIRS: usize = 100;
     let spec = programs::all().find(|spec| spec.name == "clock_counts");
     let spec = spec.expect("one of ours");
     let host = programs::TargetArch::host().expect("one of our two CPUs");
@@ -479,21 +480,23 @@ fn what_a_step_costs() {
         assert_eq!(ends_well(running).end.code, 0);
         began.elapsed()
     };
-    let mut best = [Duration::MAX; 2];
-    for _ in 0..10 {
-        let without = LaunchSpec::new(TOY, code.clone());
-        for (best, launch) in best.iter_mut().zip([without, launch(spec, &[])]) {
-            *best = took(launch).min(*best)
-        }
-    }
+    // One right after the other, because a CPU's own speed changes from second to second.
+    let mut pairs: Vec<_> = (0..PAIRS)
+        .map(|_| {
+            let without = took(LaunchSpec::new(TOY, code.clone()));
+            (without, took(launch(spec, &[])))
+        })
+        .collect();
+    let more = |(without, with): &(Duration, Duration)| with.as_secs_f64() / without.as_secs_f64();
+    pairs.sort_by(|one, other| more(one).total_cmp(&more(other)));
     let counts = stop(machine);
-    let alarms = count(&counts, Count::Alarm) / 10;
-    let [without, with] = best;
-    let more = with.saturating_sub(without);
+    let alarms = count(&counts, Count::Alarm) as f64 / PAIRS as f64;
+    let at = |part: usize| pairs[PAIRS * part / 4];
+    let [low, middle, high] = [1, 2, 3].map(|part| 100.0 * (more(&at(part)) - 1.0));
+    let (without, with) = at(2);
     println!(
-        "without the page {without:?}, with it {with:?}: {:.2}% more, {alarms} alarms a run, {:?} for each",
-        100.0 * more.as_secs_f64() / without.as_secs_f64(),
-        more.div_f64(alarms.max(1) as f64)
+        "{middle:.2}% more with the page (half of the pairs: {low:.2}% to {high:.2}%), {alarms:.1} alarms a run. The middle pair: {without:?} \
+         without it, {with:?} with it"
     );
 }
 /// They share this process, and nothing else. A Mac lets each process have only one.

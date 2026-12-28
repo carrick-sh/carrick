@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Program that counts down from 1,000,000,000 and never looks at the page. So `what_a_step_costs` runs it with and without one. It makes no
+//! Program that counts down from 250,000,000 and never looks at the page. So `what_a_step_costs` runs it with and without one. It makes no
 //! other call than `EXIT`, with 0.
 //!
 //! Flat position-independent code of at most 256 bytes, for the toy that has a page with the time (`src/toy.rs`). How long the machine has
@@ -19,7 +19,7 @@ fn panic(_: &PanicInfo) -> ! {
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
-    "mov rbx, 1000000000",
+    "mov rbx, 250000000",
     "2:",
     "dec rbx",
     "jnz 2b",
@@ -34,8 +34,8 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".globl _start",
     "_start:",
-    "mov x19, #0xca00",
-    "movk x19, #0x3b9a, lsl #16",
+    "mov x19, #0xb280",
+    "movk x19, #0xee6, lsl #16",
     "2:",
     "subs x19, x19, #1",
     "b.ne 2b",
