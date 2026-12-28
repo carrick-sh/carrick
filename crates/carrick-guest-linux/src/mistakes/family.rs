@@ -361,6 +361,10 @@ carrick_wire::mistakes! {
     ADeadOrphanComesUnheard => ["carrick-guest-linux family::tests::what_a_sleeper_hears" says "it sleeps on"];
     /// After a wait with `WNOWAIT` nobody can wait for that child any more.
     ALookTakes => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
+    /// A wait gets a child and leaves it there. So a second wait gets it too, and what it has used counts twice.
+    TwoWaitsGetOneChild => [
+        "carrick-kernel model::exits::many::two_wait_for_one" says "nobody is called so, and somebody is forgotten",
+        "carrick-kernel model::exits::one::two_wait_for_one" says "nobody is called so, and somebody is forgotten"];
     /// `__WCLONE` also finds children that send SIGCHLD.
     ClonesAreAll => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// `waitid` waits for a child that stops, and gets one that has ended.
