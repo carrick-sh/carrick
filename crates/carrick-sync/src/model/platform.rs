@@ -2,7 +2,7 @@
 //! its CPU is idle.
 //!
 //! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
-use super::{queues, sync::*};
+use super::{lock_comes_first, queues, sync::*};
 use carrick_wire::{CpuId, Stumble};
 use loom::{
     cell::UnsafeCell,
@@ -360,6 +360,11 @@ pub fn whole(scenario: impl FnOnce()) {
     finish()
 }
 fn begin() {
+    // Loom shows whoever uses a lazy static all that its maker had done by then. So if the first CPU that wants the lock made it, the others
+    // would see what that CPU had done without any lock, and no model would notice the race.
+    if lock_comes_first() {
+        let _: &Mutex<()> = &KERNEL;
+    }
     for (at, layout) in GRAVES.take() {
         // SAFETY: a box's memory, whose value is gone.
         unsafe { dealloc(at, layout) }
