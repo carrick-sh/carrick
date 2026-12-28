@@ -16,8 +16,9 @@ mod trial {
         early::{self, Image},
         facts::{self, Facts},
         native::{
-            Conversation, Linux, NativeRecord, RecordStatus, RunDigest, compare_run, hash_stream,
-            linux_kernel_release, record_of_on_linux, write_beside,
+            Conversation, Linux, NativeRecord, RecordStatus, RunDigest, compare_run,
+            early_record_path, hash_stream, linux_kernel_release, record_in, record_of_on_linux,
+            write_beside,
         },
         programs::{self, Case, Files, Form, Input, PLAIN, ProgramKind, TargetArch},
     };
@@ -117,7 +118,7 @@ mod trial {
     const KEEPS: [u64; 14] = [0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31];
     const MOST: Duration = Duration::from_secs(60);
     const ALL: Duration = Duration::from_secs(420);
-    const RUNS: usize = 3;
+    const RUNS: usize = 10;
     const GROUPS: &str = "/sys/fs/cgroup";
 
     pub fn main() {
@@ -173,7 +174,7 @@ mod trial {
             (cases.iter()).partition(|case| HEAVY.contains(&case.program));
         let workers = thread::available_parallelism().map_or(2, usize::from);
         println!(
-            "TRIAL {} {kernel}: {} cases, {RUNS} runs each, {workers} at once",
+            "TRIAL {} {kernel}: {} cases, {RUNS} runs in turn and {RUNS} at once, {workers} cases at a time",
             arch.name(),
             cases.len()
         );
@@ -253,6 +254,8 @@ mod trial {
         }
         for spec in programs::all().chain(early::all()) {
             match spec.kind {
+                // One case asks for a file of this name because no image has one.
+                ProgramKind::Linux if spec.name == "nothing" => {}
                 ProgramKind::Linux | ProgramKind::Std(_) if spec.is_for(arch) => {
                     write(spec.name, true, &programs::committed_bytes(spec, arch)?)?
                 }
@@ -323,8 +326,23 @@ mod trial {
     }
     /// Nobody can write to it, but for `/dev/shm`. `/dev` has a null device and nothing else.
     fn is_ready(root: &Path) -> io::Result<()> {
-        for folder in ["proc", "dev", "dev/shm"] {
+        for folder in ["proc", "dev", "dev/shm", "etc"] {
             fs::create_dir_all(root.join(folder))?
+        }
+        // Docker adds these to every image.
+        let hostname = format!("{}\n", early::HOSTNAME);
+        let hosts = format!(
+            "127.0.0.1\tlocalhost\n{}\t{}\n",
+            "127.0.1.1",
+            early::HOSTNAME
+        );
+        let resolv = format!("nameserver {}\n", early::DNS);
+        for (path, text) in [
+            ("etc/hostname", hostname),
+            ("etc/hosts", hosts),
+            ("etc/resolv.conf", resolv),
+        ] {
+            fs::write(root.join(path), text)?
         }
         let null = root.join("dev/null");
         if null.symlink_metadata().is_ok() {
@@ -409,14 +427,32 @@ mod trial {
     ) -> Result<(), String> {
         let case = case.as_a(Form::Execed);
         let says = |why: &dyn std::fmt::Debug| format!("{why:?}");
-        let record =
-            record_of_on_linux(&case.recorded_as(), arch, kernel).map_err(|why| says(&why))?;
-        for n in 1..=RUNS {
+        let recorded = case.recorded_as();
+        let record = match record_of_on_linux(&recorded, arch, kernel) {
+            Err(why) if why.is_a_gap() => {
+                let json = fs::read_to_string(early_record_path(recorded.name, arch))
+                    .map_err(|why| format!("no record: {why}"))?;
+                record_in(&json, &recorded, arch)
+            }
+            record => record,
+        };
+        let record = record.map_err(|why| says(&why))?;
+        let once = |n: usize| {
             let run = run(&case, folders, groups).map_err(|why| format!("run {n}: {why}"))?;
             compare_run(&record, &record.kernel, &run)
-                .map_err(|why| format!("run {n}: {}", says(&why)))?;
+                .map_err(|why| format!("run {n}: {}", says(&why)))
+        };
+        // As for a record: so often in turn, and then so many at once.
+        (1..=RUNS).try_for_each(once)?;
+        if HEAVY.contains(&case.program) {
+            return Ok(());
         }
-        Ok(())
+        thread::scope(|all| {
+            let all = [(); RUNS].map(|()| all.spawn(|| once(RUNS + 1)));
+            all.map(|one| one.join().expect("it answers"))
+                .into_iter()
+                .collect()
+        })
     }
 
     /// A cgroup with a limit for memory. Whoever is in it when the case is over is ended.
