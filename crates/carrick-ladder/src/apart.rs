@@ -5,11 +5,16 @@
 //! store are neither. So a new crate is the core's from its first day.
 //!
 //! It reads what a file does, and not its comments: a hint at who uses something needs nobody.
+//!
+//! **Who uses the runner uses Linux,** so the core may not name that either, but in its lists of mistakes. They say which test notices
+//! something, and many of those tests are the runner's. **So this doesn't show that the core is tested without Linux:** some of its
+//! mistakes are noticed only by a test that runs a Linux program.
 use carrick_wire::wrong;
 use std::{collections::BTreeSet, fs, io, path::Path};
 
 /// They stand on the core and on Linux.
-const BESIDE: [&str; 2] = ["carrick-ladder", "carrick-oci"];
+const BESIDE: [&str; 2] = [RUNNER, "carrick-oci"];
+const RUNNER: &str = "carrick-ladder";
 
 /// A file of the core that names a crate of Linux's, and why it still does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +29,8 @@ const fn left(file: &'static str, why: &'static str) -> Left {
 const A_LIST: &str = "a list of mistakes: a test of Linux's notices some of them";
 /// It tries what Linux makes of the core's news, and is on its way to Linux's own tests.
 const LINUXS: &str = "a model of a rule of Linux's";
-/// All that is left (#5337). A line goes with the last name in its file, and none is ever added.
+/// All that is left (#5337). A line goes with the last name in its file, or the test is red. Nothing but a reviewer stops a new line. It
+/// is right only if what a file on the list does has moved to another file, and never for something that the core didn't do before.
 pub const LEFT: &[Left] = &[
     left(
         "crates/carrick-kernel/Cargo.toml",
@@ -98,8 +104,11 @@ impl Crates {
         }
         Ok(Crates::of(all))
     }
-    /// Which crate of Linux's this text names, but for its comments. Rust writes a name with `_`, and cargo with `-`.
-    pub fn named_in(&self, text: &str) -> Option<&str> {
+    /// Which crate of Linux's this text names, or the runner, but for its comments. A list of mistakes may name the runner. Rust writes a
+    /// name with `_`, and cargo with `-`.
+    pub fn named_in(&self, file: &str, text: &str) -> Option<&str> {
+        let may_name_the_runner =
+            file.ends_with("/src/mistakes.rs") || file.contains("/src/mistakes/");
         let is_a_comment = |line: &&str| ["//", "#"].iter().any(|it| starts(line, it));
         let of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         text.lines()
@@ -111,7 +120,10 @@ impl Crates {
                 } else {
                     word.replace('_', "-")
                 };
-                self.linuxs.get(&word).map(|it| &it[..])
+                let is_the_runner =
+                    word == RUNNER && !may_name_the_runner && !wrong!(TheCoreMayUseTheRunner);
+                let linuxs = self.linuxs.get(&word).map(|it| &it[..]);
+                linuxs.or(is_the_runner.then_some(RUNNER))
             })
     }
     /// The files of the core that name Linux, sorted.
@@ -133,7 +145,10 @@ impl Crates {
                 }
                 // Some are no text, such as a program that a test runs.
                 let bytes = fs::read(entry.path())?;
-                if self.named_in(&String::from_utf8_lossy(&bytes)).is_some() {
+                if self
+                    .named_in(&name, &String::from_utf8_lossy(&bytes))
+                    .is_some()
+                {
                     all.insert(name);
                 }
             }
@@ -151,7 +166,7 @@ pub fn differs(found: &BTreeSet<String>, left: &[Left]) -> Vec<String> {
     let is_on_it = |file: &&String| left.iter().any(|left| left.file == *file);
     let new = found.iter().filter(|file| !is_on_it(file));
     let mut all: Vec<_> = new
-        .map(|file| format!("{file} is the core's, and names a crate of Linux's"))
+        .map(|file| format!("{file} is the core's, and names a crate of Linux's, or the runner"))
         .collect();
     let is_done = |left: &&Left| !found.contains(left.file) && !wrong!(AStaleLineStays);
     all.extend((left.iter().filter(is_done)).map(|left| {
@@ -205,7 +220,37 @@ mod tests {
             ("cfg!(target_os = \"linux\")", None),
             ("use carrick_kernel::Kernel;", None),
         ] {
-            assert_eq!(some().named_in(text), who, "whom this names: {text}")
+            let file = "crates/carrick-new/src/lib.rs";
+            assert_eq!(some().named_in(file, text), who, "whom this names: {text}")
+        }
+    }
+    #[test]
+    fn only_a_list_of_mistakes_names_the_runner() {
+        let test = "    x => [\"carrick-ladder a::b\"];";
+        for (file, text, who) in [
+            (
+                "crates/carrick-new/src/lib.rs",
+                "use carrick_ladder::run;",
+                Some(RUNNER),
+            ),
+            (
+                "crates/carrick-new/Cargo.toml",
+                "carrick-ladder.workspace = true",
+                Some(RUNNER),
+            ),
+            ("crates/carrick-new/src/mistakes.rs", test, None),
+            ("crates/carrick-new/src/mistakes/one.rs", test, None),
+            (
+                "crates/carrick-new/src/mistakes.rs",
+                "use carrick_linux_abi::Pid;",
+                Some("carrick-linux-abi"),
+            ),
+        ] {
+            assert_eq!(
+                some().named_in(file, text),
+                who,
+                "whom {file} names: {text}"
+            )
         }
     }
     #[test]
@@ -215,7 +260,7 @@ mod tests {
         assert_eq!(differs(&found(&["a.rs"]), &left), [""; 0]);
         assert_eq!(
             differs(&found(&["a.rs", "b.rs"]), &left),
-            ["b.rs is the core's, and names a crate of Linux's"]
+            ["b.rs is the core's, and names a crate of Linux's, or the runner"]
         );
         assert_eq!(
             differs(&found(&[]), &left),
