@@ -718,4 +718,7 @@ carrick_wire::mistakes! {
         says "agrees must use the 6.12 record"];
     /// A test has a limit of its own and says that it came close. The runner keeps what a test says, so nobody hears of it.
     NobodyHearsTheTest => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "what a test says itself"];
+    /// A case that says something else as process 1 is asked as a child, and compared with what process 1 has said.
+    ProcessOneIsNothingSpecial => ["carrick-ladder directly::tests::a_case_has_a_container_if_its_answer_depends_on_one"
+        says "it asks about process 1"];
 }

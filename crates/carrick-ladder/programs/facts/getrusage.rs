@@ -9,6 +9,9 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(4)),
+            container: Some(Container::Otherwise(
+                "orphans come to it only if it is process 1",
+            )),
             ..Facts::of(Case {
                 name: "getrusage-children",
                 args: &["children"],

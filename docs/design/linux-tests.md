@@ -124,7 +124,7 @@ An exit of `-11` means that signal 11 ended the program, and `-999` that we stop
 | Machine | `x86_64`, Linux `6.12.115+deb13.1-cloud-amd64`, paging 4-level (2^47); cpu la57=false; address sizes: 48 bits physical, 48 bits virtual |
 | Built as | `x86_64-unknown-linux-musl`, static. Those that look for a vDSO were also built as `x86_64-unknown-linux-gnu` |
 | Runs | 20: 10 one after the other, then 10 at once. An answer counts as the same only if all of them agree |
-| In each run | The program is process 1 of a container of its own (Docker), and is root there with Docker's usual capabilities. No seccomp or AppArmor filter |
+| In each run | The program is process 1 of a container of its own (Docker), and is root there with Docker's usual capabilities. No seccomp or AppArmor filter. Records are asked for in another way since 2026-12-28: only a program whose answer depends on the container has one (`crates/carrick-ladder/src/directly.rs`) |
 | Input | `/dev/null` |
 | Limits | `core=0:-1`, `cpu=-1`, `data=-1`, `fsize=-1`, `locks=-1`, `memlock=8388608`, `msgqueue=819200`, `nice=0`, `nofile=1024:524288`, `nproc=-1`, `rss=-1`, `rtprio=0`, `rttime=-1`, `sigpending=65536`, `stack=8388608:-1` |
 | Files | A read-only root folder that root owns, with the programs, `/bin/sh`, `/bin/true`, `/bin/sleep` and a few files in `/etc`. `/tmp`, `/work` and `/dev/shm` are empty and writable, and `/work` is the working folder |

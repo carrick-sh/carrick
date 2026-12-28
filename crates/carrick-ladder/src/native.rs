@@ -2,7 +2,9 @@
 
 use crate::{
     ask, crash,
+    directly::{self, Unpacked},
     early::{self, Early, Image},
+    facts::Container,
     folder::Folder,
     images::{self, Official},
     layers::Unpacks,
@@ -32,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
+        OnceLock,
         atomic::{AtomicU32, Ordering::Relaxed},
         mpsc,
     },
@@ -657,7 +660,7 @@ fn how_it_differs(stream: &str, want: Output, got: Output) -> Option<String> {
 }
 
 /// Every limit that Docker can set, so that none depends on the machine. `as` it can't, and there is none.
-const LIMITS: [&str; 15] = [
+pub(crate) const LIMITS: [&str; 15] = [
     "core=0:-1",
     "cpu=-1",
     "data=-1",
@@ -855,7 +858,8 @@ impl Layer {
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
-/// `programs/surroundings.rs` asks for all that a program finds there.
+/// `programs/surroundings.rs` asks for all that a program finds there. On GitHub's machines most programs have no container, and find the
+/// same: [`directly`].
 ///
 /// It needs Docker, for a root that is one. In a user namespace nobody could drop the groups of whoever runs this.
 /// Nothing comes from the internet. The image goes when this does.
@@ -867,12 +871,29 @@ pub struct Linux {
     create: Vec<String>,
     /// For the cases that have [files](Files::Of).
     with_files: Option<Box<Linux>>,
+    /// Which cases run without a container here.
+    directly: Directly,
+}
+/// Whether a case may run without a container: [`directly`].
+enum Directly {
+    /// None. This image is there to find out what Docker does, or somebody ends single processes with `docker exec`.
+    Nobody,
+    /// Those that need none, where that is possible. The files are unpacked for the first of them.
+    WhoeverNeedsNone(OnceLock<Result<Unpacked, String>>),
+}
+/// How a case is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// As its facts say.
+    AsItNeeds,
+    InAContainer,
+    WithoutAContainer,
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
         let mut linux = Linux::with(arch, runnable(), Vec::new(), plain_files)?;
         linux.with_files = Some(Box::new(Linux::with_files(arch, Form::First)?));
-        Ok(linux)
+        Ok(linux.as_each_needs())
     }
     /// For the cases that must pass and have an image. As a child, each program's file is another one: [`Form::Child`].
     fn with_files(arch: TargetArch, form: Form) -> io::Result<Linux> {
@@ -900,11 +921,18 @@ impl Linux {
             plain_files(root)
         })?;
         linux.with_files = Some(Box::new(Linux::with_files(arch, Form::Child)?));
-        Ok(linux)
+        Ok(linux.as_each_needs())
+    }
+    /// From now on whoever needs no container has none, where that is possible.
+    fn as_each_needs(mut self) -> Linux {
+        let with_files = self.with_files.take();
+        self.with_files = with_files.map(|linux| Box::new(linux.as_each_needs()));
+        self.directly = Directly::WhoeverNeedsNone(OnceLock::new());
+        self
     }
     /// For the programs of a slice that hasn't begun, in their image. All find a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
-        match early.image {
+        let linux = match early.image {
             Image::Small => Linux::small(arch, early.programs.iter(), |_| Ok(())),
             Image::Yardstick => {
                 let ours = early
@@ -917,7 +945,8 @@ impl Linux {
                 Linux::load(arch, Layer::all(&layers)?, &early_options())
             }
             Image::Official(which) => Linux::beside(arch, early, Layer::official(arch, which)?),
-        }
+        };
+        Ok(linux?.as_each_needs())
     }
     /// For any case whose image is the small one, with [`KILLS_ONE`], so that whoever listens can also kill. Nobody takes a record there.
     pub fn that_kills(arch: TargetArch) -> io::Result<Linux> {
@@ -1049,6 +1078,7 @@ impl Linux {
             ours: "/",
             create: options(more),
             with_files: None,
+            directly: Directly::Nobody,
         })
     }
     /// An image of these layers, the lowest first. Docker puts them together, by its own rules.
@@ -1098,6 +1128,7 @@ impl Linux {
             ours: "/",
             create: options(more),
             with_files: None,
+            directly: Directly::Nobody,
         })
     }
 
@@ -1186,7 +1217,8 @@ impl Linux {
     ) -> Result<Refused, RecordError> {
         let without = |call: u32| {
             if !matches!(case.input, Input::Counted(_) | Input::Sequences { .. }) {
-                return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+                let refuses = [REFUSES.name, &call.to_string()];
+                return self.run_by(Way::AsItNeeds, &refuses, case, REFUSED_TIMEOUT);
             }
             // Only whoever listens can bring these bytes: without them the program would always say something else.
             let (run, heard) = self.run_but(case, Does::Without(call), REFUSED_TIMEOUT)?;
@@ -1277,13 +1309,69 @@ impl Linux {
 
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
+        self.run_as(Way::AsItNeeds, case, most)
+    }
+    /// Once in a container, though it needs none. Whoever takes a new record asks this too, so that it holds for both ways.
+    pub fn run_in_a_container(&self, case: &Case) -> io::Result<RunDigest> {
+        self.run_as(Way::InAContainer, case, RUN_TIMEOUT)
+    }
+    /// Once without one, though its facts say that it says something else then. It's an error if nobody may try that.
+    pub fn run_without_a_container(&self, case: &Case) -> io::Result<RunDigest> {
+        self.run_as(Way::WithoutAContainer, case, RUN_TIMEOUT)
+    }
+    /// An error if this case doesn't belong where its facts put it. `run` is what it said there. This asks only where a case may run
+    /// without a container, and each question costs one run.
+    ///
+    /// - If it needs a container because it says something else without one, it has to do that. Else it's on the list for nothing.
+    /// - If it needs none and its record is `new`, it has to say the same in one. Everywhere but on GitHub's machines it has one, and
+    ///   the record is for both.
+    pub fn is_where_it_belongs(
+        &self,
+        case: &Case,
+        run: &RunDigest,
+        new: bool,
+    ) -> Result<(), RecordError> {
+        let is_possible = match &self.directly {
+            Directly::Nobody => false,
+            Directly::WhoeverNeedsNone(_) => directly::is_possible(),
+        };
+        let wrong = |detail: String| Err(RecordError::OutputMismatch { detail });
+        match directly::needs_a_container(case) {
+            _ if !is_possible => Ok(()),
+            None if !new => Ok(()),
+            None => {
+                let there = self.run_in_a_container(case)?;
+                if there == *run {
+                    return Ok(());
+                }
+                wrong(format!(
+                    "in a container it says something else, so its facts have to say `container`, and why. If a call answered -{} \
+                     here, it is `Container::Never`: {run:?} vs {there:?}",
+                    directly::REFUSED
+                ))
+            }
+            Some(Container::Never(_) | Container::Official) => Ok(()),
+            // One question is enough: as a child it is compared with a record of its own.
+            Some(Container::Otherwise(_)) if case.form != Form::First => Ok(()),
+            Some(Container::Otherwise(why)) => match self.run_without_a_container(case) {
+                Ok(here) if here == *run => wrong(format!(
+                    "it says the same without a container, so its facts don't have to say {why:?}"
+                )),
+                Ok(_) => Ok(()),
+                // It waits for what only a container has.
+                Err(why) if why.kind() == io::ErrorKind::TimedOut => Ok(()),
+                Err(why) => Err(why.into()),
+            },
+        }
+    }
+    fn run_as(&self, way: Way, case: &Case, most: Duration) -> io::Result<RunDigest> {
         // `start` puts the null device where the input is. Without it Docker adds strings of its own to the environment, so no
         // program with counted bytes may ask for that. Letters come through number 3, which `keeps_input` has opened.
         let front: &[&str] = match case.input {
             Input::Nothing | Input::Letters => &[START.name],
             Input::Counted(_) | Input::Sequences { .. } => &[],
         };
-        self.run_by(front, case, most)
+        self.run_by(way, front, case, most)
     }
     /// Once, and somebody hears of each call. If it still makes some when nobody listens any more, it is ended.
     #[cfg(target_os = "linux")]
@@ -1304,7 +1392,11 @@ impl Linux {
         most: Duration,
     ) -> io::Result<(RunDigest, Heard)> {
         let name = container(case);
+        let directly = self.goes_directly(Way::AsItNeeds, case)?;
         let end = |whom| {
+            if directly && whom == Whom::All {
+                return directly::end(&name);
+            }
             let mut command = Command::new("docker");
             match whom {
                 Whom::All => command.args(["kill", &name]),
@@ -1323,14 +1415,13 @@ impl Linux {
             Input::Nothing | Input::Counted(_) | Input::Sequences { .. } => Input::Nothing,
         };
         let (run, heard) = listen::while_it_runs(Ear::new()?, most, does, input, end, |socket| {
-            let socket = format!(
-                "type=bind,source={},target={}",
-                socket.display(),
-                listen::IN_THE_CONTAINER
-            );
-            let more = ["--mount", &socket];
-            let first = [REFUSES.name, "calls"];
-            self.run_in(&name, &more, &first, case, through_docker, RUN_TIMEOUT)
+            let start = Start {
+                name: &name,
+                ear: Some(socket),
+                first: &[REFUSES.name, "calls"],
+                way: Way::AsItNeeds,
+            };
+            self.run_in(start, case, through_docker, RUN_TIMEOUT)
         })?;
         // When the time is over, it is `end` that kills it.
         let run = if heard.late {
@@ -1341,50 +1432,142 @@ impl Linux {
         Ok((run, heard))
     }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
-    fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
+    fn run_by(
+        &self,
+        way: Way,
+        first: &[&str],
+        case: &Case,
+        most: Duration,
+    ) -> io::Result<RunDigest> {
         let input = case.input;
-        let run = self.run_in(&container(case), &[], first, case, input, most)?;
+        let name = container(case);
+        let start = Start {
+            name: &name,
+            ear: None,
+            first,
+            way,
+        };
+        let run = self.run_in(start, case, input, most)?;
         unless_killed(case, run)
     }
+    /// **Everything that asks real Linux about a program comes through here,** and here its facts decide whether it has a container.
     fn run_in(
         &self,
-        name: &str,
-        more: &[&str],
-        first: &[&str],
+        start: Start<'_>,
         case: &Case,
         input: Input,
         most: Duration,
     ) -> io::Result<RunDigest> {
         if let (Files::Of(_), Some(linux)) = (case.files, &self.with_files) {
-            return linux.run_in(name, more, first, case, input, most);
+            return linux.run_in(start, case, input, most);
         }
+        let mut words = Vec::new();
+        if input == Input::Letters {
+            words.push(format!("{}{}", self.ours, KEEPS_INPUT.name))
+        }
+        words.extend(
+            start
+                .first
+                .first()
+                .map(|front| format!("{}{front}", self.ours)),
+        );
+        words.extend(start.first.iter().skip(1).map(|&word| word.to_owned()));
+        words.extend(case.env.iter().map(|&one| one.to_owned()));
+        words.extend(case.started_in(self.ours));
+        let run = if self.goes_directly(start.way, case)? {
+            self.run_directly(&start, &words, case, input, most)?
+        } else {
+            self.run_docker(&start, &words, case, input, most)?
+        };
+        let said = run.stderr.as_deref().unwrap_or_default();
+        let status = status(run.status, case.is_ours)
+            .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
+        Ok(RunDigest { status, ..run })
+    }
+    /// Whether this one has no container. It's an error if somebody wants that, and nobody may.
+    fn goes_directly(&self, way: Way, case: &Case) -> io::Result<bool> {
+        let may = match &self.directly {
+            Directly::Nobody => false,
+            Directly::WhoeverNeedsNone(_) => directly::is_possible(),
+        };
+        let needs = directly::needs_a_container(case);
+        match (way, needs) {
+            (Way::InAContainer, _) => Ok(false),
+            (Way::AsItNeeds, needs) => Ok(may && needs.is_none()),
+            (Way::WithoutAContainer, Some(needs @ (Container::Never(_) | Container::Official))) => {
+                Err(io::Error::other(format!(
+                    "{} never runs without a container: {}",
+                    case.name,
+                    needs.why()
+                )))
+            }
+            (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) if may => Ok(true),
+            (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) => Err(
+                io::Error::other("only a machine of GitHub's runs programs without a container"),
+            ),
+        }
+    }
+    fn run_directly(
+        &self,
+        start: &Start<'_>,
+        words: &[String],
+        case: &Case,
+        input: Input,
+        most: Duration,
+    ) -> io::Result<RunDigest> {
+        let Directly::WhoeverNeedsNone(unpacked) = &self.directly else {
+            return Err(io::Error::other("nobody has unpacked this image"));
+        };
+        let arch = TargetArch::host()
+            .ok_or_else(|| io::Error::other("no program of ours is for this CPU"))?;
+        let unpacked = unpacked.get_or_init(|| {
+            Unpacked::new(arch, |to| self.export(to)).map_err(|why| why.to_string())
+        });
+        let unpacked = unpacked
+            .as_ref()
+            .map_err(|why| io::Error::other(why.clone()))?;
+        let run = watch(unpacked.starts(start.name, start.ear, words)?, input, most);
+        if run.is_err() {
+            // It still runs, or nobody knows. Nothing of it stays.
+            directly::end(start.name)?
+        }
+        let run = run?;
+        if run.status == RecordStatus::Exited(directly::NO_MEMORY) {
+            return Err(killed(case));
+        }
+        Ok(run)
+    }
+    fn run_docker(
+        &self,
+        start: &Start<'_>,
+        words: &[String],
+        case: &Case,
+        input: Input,
+        most: Duration,
+    ) -> io::Result<RunDigest> {
         let interactive = (!input.is_nothing()).then_some("--interactive");
         let mut create = Command::new("docker");
         create
-            .args(["create", "--name", name])
+            .args(["create", "--name", start.name])
             .args(interactive)
-            .args(&self.create)
-            .args(more);
-        let mut start = Command::new("docker");
-        start.args(["start", "--attach"]).args(interactive);
-        create.arg(&self.image);
-        if input == Input::Letters {
-            create.arg(format!("{}{}", self.ours, KEEPS_INPUT.name));
+            .args(&self.create);
+        if let Some(ear) = start.ear {
+            let to = listen::IN_THE_CONTAINER;
+            let ear = format!("type=bind,source={},target={to}", ear.display());
+            create.args(["--mount", &ear]);
         }
-        create
-            .args(first.first().map(|front| format!("{}{front}", self.ours)))
-            .args(first.iter().skip(1))
-            .args(case.env)
-            .args(case.started_in(self.ours));
+        let mut begins = Command::new("docker");
+        begins.args(["start", "--attach"]).args(interactive);
+        create.arg(&self.image).args(words);
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
-        start.arg(name);
-        let run = watch(start, input, most);
+        begins.arg(start.name);
+        let run = watch(begins, input, most);
         let state = "{{.State.OOMKilled}} {{.State.Error}}";
-        let state = docker(Command::new("docker").args(["inspect", "--format", state, name]));
+        let state = docker(Command::new("docker").args(["inspect", "--format", state, start.name]));
         // This also ends what still runs.
-        docker(Command::new("docker").args(["rm", "--force", name]))?;
+        docker(Command::new("docker").args(["rm", "--force", start.name]))?;
         // Memory first: if there was none left, that is why the program didn't end.
         let state = state?;
         let why_not = match state.strip_prefix("true") {
@@ -1392,17 +1575,25 @@ impl Linux {
             None => state.trim_start_matches("false").trim_start(),
         };
         let run = run?;
-        let said = run.stderr.as_deref().unwrap_or_default();
         if !why_not.is_empty() {
+            let said = run.stderr.as_deref().unwrap_or_default();
             return Err(io::Error::other(format!(
                 "{}: {why_not}: {said}",
                 case.name
             )));
         }
-        let status = status(run.status, case.is_ours)
-            .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
-        Ok(RunDigest { status, ..run })
+        Ok(run)
     }
+}
+/// How one run begins.
+struct Start<'a> {
+    /// What its container is called, or its cgroup.
+    name: &'a str,
+    /// The socket of whoever listens to it.
+    ear: Option<&'a Path>,
+    /// It begins as this program with these arguments, and becomes the case's.
+    first: &'a [&'a str],
+    way: Way,
 }
 /// Docker may say that the memory ran out only after it has said that the program has ended. But nobody inside of a container can
 /// kill its process 1, and none of our programs in a child is ever killed. So this ending is no answer, whatever Docker says.
