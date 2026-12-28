@@ -1,7 +1,8 @@
 //! A page that shows the time, beside whoever hears from the kernel what time it is (#5402). The clocks, the sleep, the page and the wall's
 //! setting are the real ones. Each CPU's counter is a number that the scenario gives it, so one can be behind.
 //!
-//! **What it can't see:** a store that some CPU makes in two steps, because loom has none. Here the first two of the three halves of a number
+//! **What it can't see:** a store that some CPU makes in two steps, because loom has none. If such a CPU shows
+//! the high half first, a reader can be wrong ([`Halves`](crate::Halves)). Here the first two of the three halves of a number
 //! come in one step, as all CPUs promise it at a multiple of 8.
 use super::platform::{Atom, Loom, Seat, World, cpu, go, join, top, whole};
 use crate::{

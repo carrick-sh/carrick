@@ -48,6 +48,10 @@ pub trait ClockFace: Send + Sync {
 /// the low one and then the high one again behind them, and begins anew if the two high ones differ.
 ///
 /// It takes 12 bytes, and may begin at any multiple of 4. What that means for the first kind of reader is in [`Arch::store_halves`].
+///
+/// The second kind never takes halves of two numbers for one if the CPU stores the first 8 bytes in one step, or shows the low half first. A
+/// CPU that makes two steps of it and shows the high half first isn't covered: the reader can find the new high half twice, and the old low
+/// one between them. That number is up to 2³² too large. `core.md`, 10.3, says which CPUs promise one step.
 #[repr(C)]
 pub struct Halves {
     both: [AtomicU32; 2],
@@ -65,7 +69,8 @@ impl Halves {
         })
     }
 }
-/// Whoever has read a new half in `both` finds the new high one behind them. So nobody takes halves of two numbers for one.
+/// Whoever has read a new half in `both` finds the new high one behind them. So nobody takes halves of two numbers for one, but for the case
+/// in [`Halves`].
 ///
 /// Bare: whatever number the page's readers want, and its high half.
 pub(crate) fn in_order<W: AtomU64, N: Shared<u32>>(
