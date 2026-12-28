@@ -25,6 +25,7 @@ use carrick_wire::wrong;
 use std::{
     env,
     ffi::OsStr,
+    fs::File,
     io,
     path::{Path, PathBuf},
     process::Command,
@@ -143,6 +144,10 @@ pub fn added() -> [(&'static str, String); 3] {
 }
 
 /// `on-linux`, as root.
+/// Has somebody written into the file of a run that it is over? The starter's child asks once it is in the cgroup.
+pub fn is_ended(paper: &File) -> io::Result<bool> {
+    Ok(paper.metadata()?.len() != 0 && !wrong!(NobodyLooksAfterTheMove))
+}
 fn as_root(args: &[&OsStr], holds: Option<&Path>) -> io::Result<Command> {
     // `cargo test` puts the tests into a folder below our programs.
     let here = env::current_exe()?;
@@ -154,6 +159,13 @@ fn as_root(args: &[&OsStr], holds: Option<&Path>) -> io::Result<Command> {
     command
         .arg("--non-interactive")
         .args(GITHUBS.map(|(name, value)| format!("{name}={value}")))
+        // `sudo` hands on nothing by itself. Only the build with the mistakes has this.
+        .args(
+            env::var("CARRICK_PLANTED")
+                .ok()
+                .filter(|_| cfg!(carrick_planted))
+                .map(|name| format!("CARRICK_PLANTED={name}")),
+        )
         .arg(on_linux)
         .args(
             holds
