@@ -20,7 +20,7 @@ use std::{boxed::Box, sync::Arc, vec::Vec};
 use table::{Awake, Moves, RetryLook, Table, WaitEnd, WakeTwo, Want};
 
 #[path = "../../../carrick-guest-linux/src/futex/table.rs"]
-#[expect(dead_code, reason = "`with_secret` and `wake_one` are for the kernel")]
+#[expect(dead_code, reason = "`wake_one` is for the kernel")]
 mod table;
 
 scenarios! {

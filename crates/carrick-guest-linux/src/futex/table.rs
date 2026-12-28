@@ -248,11 +248,6 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         }
         Ok(all)
     }
-    /// Bare: `secret` is random bits.
-    pub(crate) fn with_secret(mut self, secret: [u64; 2]) -> Self {
-        self.secret = secret;
-        self
-    }
     fn of(&self, key: &K) -> &'static Futex<K, P> {
         #[expect(
             deprecated,
