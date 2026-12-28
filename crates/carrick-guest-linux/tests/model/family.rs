@@ -4,13 +4,16 @@
 use super::{
     about::Memory,
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
-    machine::{first_program, starts_with},
-    platform::top,
+    machine::{
+        first_program, has_been_told, join_all, kernel, nothing_is_left, run_all, run_the_first,
+        start, starts_with,
+    },
+    platform::{Loom, top},
     signal::{Nth, To},
 };
-use crate::*;
 use carrick_arch::Pages;
-use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
+use carrick_kernel::*;
+use carrick_linux_abi::{ExitCode, MaskChange, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
@@ -131,6 +134,25 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     kernel.launch(at, what).expect("nobody stops it")
 }
 
+/// Runs `first` as process 1, to its end and to everybody else's.
+pub fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
+    start::<ONE>(add);
+    let first = launch(kernel::<ONE>(), first);
+    run_the_first::<ONE>();
+    join_all::<ONE>();
+    run_all::<ONE>();
+    drop(first);
+    nothing_is_left::<ONE>()
+}
+/// So this signal waits from now on, and its children's do too.
+pub fn holds_back<const ONE: bool>(
+    cx: &mut Cx<'_, Loom<ONE>>,
+    its: &Its<Loom<ONE>>,
+    signal: Signal,
+) {
+    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
+    (its.member().signals).changes_mask(&mut cx.at, Nth::FIRST, Some(change), &thread);
+}
 /// A child with all that its commit needs.
 pub struct Ready<'a, S: Sys> {
     ready: ForkReady<'a, S>,
@@ -317,8 +339,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
-        let not_told = cx.process().not_told(&mut cx.at.lend());
-        assert!(not_told.is_none(), "a process ends, and its thread goes on");
+        has_been_told(cx);
         (self.program)(cx, self)
     }
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {

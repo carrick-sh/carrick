@@ -8,18 +8,18 @@ use super::{
     },
     linux_family::{Got, NotNow},
     machine::{
-        beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
-        start, wait_for,
+        beside, goes_on, is_empty, join_all, kernel, nothing_is_left, reach, run_all,
+        run_the_first, run_the_last, start, wait_for,
     },
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::{Cx, Process};
+use carrick_kernel::{Cx, Process};
 use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::Ref;
 use std::cell::Cell;
 
-scenarios! {
+carrick_kernel::scenarios! {
     a_kill_of_everybody = a_kill_of_everybody::<ONE>, None;
     a_signal_to_a_group = a_signal_to_a_group::<ONE>, Some(3);
     a_signal_is_taken = a_signal_is_taken::<ONE>, Some(3);
@@ -117,7 +117,7 @@ fn a_signal_is_taken<const ONE: bool>() {
             .signals
             .copy(&mut cx.at, Nth::FIRST)
             .expect("there is memory");
-        let goes_on = thread.word().alive().is_ok();
+        let goes_on = goes_on(&thread);
         assert!(
             forks.is_none() || !goes_on,
             "a signal was taken, and its process goes on"
@@ -131,10 +131,6 @@ fn a_signal_is_taken<const ONE: bool>() {
     assert!(is_empty(&first), "somebody is still in the container");
     drop(first);
     nothing_is_left::<ONE>()
-}
-fn is_empty<const ONE: bool>(first: &Ref<Process<Loom<ONE>>>) -> bool {
-    let census = &first.container().census;
-    census.try_now(&mut top(), &()).is_some()
 }
 fn everybody_was_ended<const ONE: bool>(first: Ref<Process<Loom<ONE>>>) {
     let [there, stepped] = CHILDREN.get();

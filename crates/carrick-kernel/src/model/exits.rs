@@ -8,14 +8,11 @@
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
     family::{
-        Its, Leaves, Program, add, launch, leaves_with, put_off, used_by, waits_as, waits_by,
+        Its, Leaves, Program, holds_back, leaves_with, put_off, runs, used_by, waits_as, waits_by,
         who_is,
     },
     linux_family::{Called, Got, Member, Stays},
-    machine::{
-        beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
-        run_the_last, start, wait_for,
-    },
+    machine::{beside, join_all, join_the_last, reach, run_all, run_the_last, wait_for},
     platform::{Loom, top, whole},
     signal::Nth,
 };
@@ -78,11 +75,6 @@ fn only_looks() -> WaitOptions {
     let WaitidOptions(how) = WaitidOptions::from_arg(1 << 24 | 4).expect("good ones");
     how
 }
-/// So this signal waits from now on, and its children's do too.
-pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
-    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
-    (its.member().signals).changes_mask(&mut cx.at, Nth::FIRST, Some(change), &thread);
-}
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
     let got = its.waits(cx, Whom::Everybody, usual());
@@ -102,16 +94,6 @@ fn everybody_was_heard_of<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<
     assert_eq!(nobody, Got::Nobody, "everybody has been waited for");
 }
 
-/// Runs `first` as process 1, to its end and to everybody else's.
-pub fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
-    start::<ONE>(add);
-    let first = launch(kernel::<ONE>(), first);
-    run_the_first::<ONE>();
-    join_all::<ONE>();
-    run_all::<ONE>();
-    drop(first);
-    nothing_is_left::<ONE>()
-}
 /// Whoever has started runs to the end on another CPU, and everybody whom it starts. Each has only its family still to leave.
 pub fn all_but_leave<const ONE: bool>() -> Vec<Leaves> {
     put_off(|| {

@@ -614,7 +614,11 @@ impl<S: Sys> Kernel<S> {
 /// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
 ///
 /// The model has only a few threads.
-pub(crate) const AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+pub(crate) const AT_ONCE: usize = if cfg!(any(test, feature = "model")) {
+    1
+} else {
+    16
+};
 
 /// Who is in a process, and how far it has come.
 ///

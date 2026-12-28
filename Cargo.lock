@@ -155,6 +155,7 @@ dependencies = [
  "carrick-linux",
  "carrick-linux-abi",
  "carrick-mem",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
  "libc",

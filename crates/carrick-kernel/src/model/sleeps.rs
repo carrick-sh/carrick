@@ -1,8 +1,8 @@
 //! A child's end beside its parent's sleep, if that one has a handler for SIGCHLD: a sleep until any handler, as a shell waits for its
 //! children, and a wait for the child itself. As in `exits.rs`, only the part of the exit in which the family hears of it goes beside.
 use super::{
-    exits::{all_but_leave, at_once, has_ended, holds_back, leaves_beside, runs, usual},
-    family::{Its, leaves, leaves_with},
+    exits::{all_but_leave, at_once, has_ended, leaves_beside, usual},
+    family::{Its, holds_back, leaves, leaves_with, runs},
     linux_family::{Got, Wants},
     machine::{beside, join_all, reach, run_the_last, wait_for},
     platform::{Loom, whole},
