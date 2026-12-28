@@ -25,6 +25,7 @@ use std::{
     boxed::Box,
     cell::Cell,
     ptr::{NonNull, null},
+    rc::Rc,
     sync::Arc,
     vec::Vec,
 };
@@ -164,23 +165,19 @@ fn two_in_line<const SHIPS: bool>() {
     reach::<SHIPS>(2);
     wait_for::<SHIPS>(3);
     // Each keeps its page until the other one has its own. It stays here, because a wait would only be more orders for loom.
-    let kept = Arc::new(std::sync::Mutex::new(None));
-    let theirs = Arc::clone(&kept);
+    let kept = Rc::new(Cell::new(None));
+    let theirs = Rc::clone(&kept);
     beside::<SHIPS>(move || {
         runs(world.me(2));
         let page = take::<SHIPS>();
         assert!(page.is_some(), "no memory, and a page has come back");
-        *theirs.lock().expect("nobody panics with it") = page
+        theirs.set(page)
     });
     let page = take::<SHIPS>();
     assert!(page.is_some(), "no memory, and a page has come back");
     join_the_last::<SHIPS>();
     is_over(&over);
-    drop((
-        page,
-        kept.lock().expect("nobody panics with it").take(),
-        filler,
-    ));
+    drop((page, kept.take(), filler));
     pocket_over(all)
 }
 
