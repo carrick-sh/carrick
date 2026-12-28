@@ -120,7 +120,7 @@ carrick_wire::mistakes! {
     /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
-    LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"] only_waits 0;
+    LooksThenClears => ["carrick-ladder an_answer_as_its_cpu_rings_is_heard" says "nobody has heard the answer"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => [
         "carrick-ladder a_command_gets_a_cpu"
