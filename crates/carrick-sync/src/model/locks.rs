@@ -1,10 +1,11 @@
 //! Spinlocks inside each other, and locks whose holder may sleep.
 use super::{
     platform::*,
-    scenarios,
+    scenarios, stops,
     threads::{Event, FOREVER, SOON, Tokens, add},
 };
 use crate::*;
+use loom::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 scenarios! {
@@ -38,6 +39,9 @@ scenarios! {
     rw_mutex_tries_before_queue = rw_mutex_mix(1, [Does::Write, Does::Read, Does::Upgrade]), Some(2);
     rw_mutex_writer_beside_two_upgrades = rw_mutex_mix(0, [Does::Write, Does::Upgrade, Does::Upgrade]), Some(2);
 }
+stops! {
+    written_before_the_first_hold = written_before_the_first_hold(), "Causality violation";
+}
 
 /// The lock itself.
 fn spinlock<const ONE: bool>() {
@@ -54,6 +58,25 @@ fn spinlock<const ONE: bool>() {
     // SAFETY: as above.
     data.with(|d| assert_eq!(unsafe { *d }, 3));
     assert!(l.is_as_new(), "a number is left behind");
+}
+/// A CPU writes something without any lock, says so with a flag that promises nothing, and takes the lock for the first time. Another one
+/// that sees the flag and has the lock before it knows nothing of what was written. So this is a race, and loom must say so.
+fn written_before_the_first_hold<const ONE: bool>() {
+    // The raw lock. A `SpinLock` has numbers of its own, and another CPU could come in there.
+    let l = Arc::new(Lock::<ONE>::new());
+    let (data, written) = (Arc::new(Mem::new(0)), Arc::new(AtomicBool::new(false)));
+    let t = go!([l, data, written] {
+        // SAFETY: loom checks who uses `data`.
+        data.with(|d| unsafe { *d = 1 });
+        written.store(true, Relaxed);
+        // SAFETY: nothing else is held.
+        unsafe { l.hold(|| ()) }
+    });
+    if written.load(Relaxed) {
+        // SAFETY: as above.
+        unsafe { l.hold(|| data.read(|d| assert_eq!(*d, 1))) }
+    }
+    join(t);
 }
 /// Each wants it again at once. So one comes to a lock that is left to the other, and holds back.
 fn spinlock_somebody_new<const ONE: bool>() {
