@@ -429,6 +429,31 @@ fn a_mistake_whose_tests_are_all_skipped_is_left_out() {
     assert_eq!(report.left_out, [("a::B", "aarch64")]);
 }
 
+/// Its test does something only on GitHub's machines. Elsewhere it passes, and that isn't "nobody noticed".
+#[test]
+fn a_mistake_for_githubs_machines_is_left_out_elsewhere() {
+    const ON_GITHUB: &[Witness] = &[Witness {
+        test: "carrick-ladder stand_in::fails_if_planted",
+        says: SAYS,
+        only_on: Some("github"),
+    }];
+    let all = [planted("a::B", ON_GITHUB)];
+    let report = |on_github| {
+        let schedule = Schedule {
+            cpu: "x86_64",
+            workers: 1,
+            on_github,
+            is_vm: &|_| false,
+        };
+        check_scheduled(&all, &schedule, &run_with(LONG))
+    };
+    let elsewhere = report(false);
+    assert_eq!(elsewhere.left_out, [("a::B", "github")], "who tried it?");
+    assert_eq!(elsewhere.noticed, [""; 0]);
+    let there = report(true);
+    assert_eq!((there.noticed, there.errors), (vec!["a::B"], vec![]));
+}
+
 #[test]
 fn a_list_that_nobody_reads_is_reported() {
     let crates = ["carrick-one", "carrick-one-more"].map(str::to_owned);
@@ -1107,6 +1132,7 @@ fn run_built_reports_every_failure_mode() {
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 4,
+            on_github: false,
             is_vm: &|_| machine,
         };
         let report = check_scheduled(&all, &schedule, &run_one);
@@ -1172,6 +1198,7 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 4,
+                on_github: false,
                 is_vm: &|_| machine,
             };
             let report = check_scheduled(&[one], &schedule, &never);
@@ -1362,6 +1389,7 @@ fn a_waiter_without_a_machine_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        on_github: false,
         is_vm: &|_| false,
     };
     let report = check_scheduled(
@@ -1430,6 +1458,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 1,
+                on_github: false,
                 is_vm: &|_| machine,
             };
             let ends = catch_unwind(AssertUnwindSafe(|| check_scheduled(&all, &schedule, &run)));
@@ -1766,6 +1795,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
         &Schedule {
             cpu: "x86_64",
             workers: 3, // wait core budget = 2
+            on_github: false,
             is_vm: &|test| !test.starts_with("p non_vm_"),
         },
         &run,
@@ -1821,6 +1851,7 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        on_github: false,
         is_vm: &|_| true,
     };
     let report = check_scheduled(&all, &schedule, &run);
@@ -1864,6 +1895,7 @@ fn a_test_that_is_broken_anyway_ends_the_run() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 1,
+        on_github: false,
         is_vm: &|test| test.starts_with("p vm_"),
     };
     let report = check_scheduled(&all, &schedule, &run);
@@ -1906,6 +1938,7 @@ fn a_test_runs_healthy_in_each_company() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 8,
+        on_github: false,
         is_vm: &|_| true,
     };
     let report = check_scheduled(&all, &schedule, &run);
@@ -1939,6 +1972,7 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        on_github: false,
         is_vm: &|_| true,
     };
     let report = check_scheduled(&all, &schedule, &run);
@@ -1980,6 +2014,7 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        on_github: false,
         is_vm: &|_| true,
     };
     let report = check_scheduled(&all, &schedule, &run);
