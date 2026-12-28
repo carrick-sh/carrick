@@ -8,8 +8,12 @@
 //! So here the threads of one process leave one after the other, and only one is left when it ends. After each step this says how many signals
 //! each child has had so far. The signal is one that queues, so two of them are never one. If several threads were left at the end, real
 //! Linux would say something else each time.
+//!
+//! `parent_leaves threads` asks what "the calling process" is, if the child has several threads and each asks for another signal: do all of them
+//! count, or only the first one? And what of a thread that has left since? No page says it. A unit test of carrick's family has the same
+//! question (`each_thread_of_a_child_may_ask_for_a_signal`), but its answer is only what we think. So the answer here is real Linux's.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 mod shared;
 mod shared_signals;
@@ -129,9 +133,69 @@ fn goes(to: usize, words: &[u8], hear: &[usize]) {
     }
 }
 
+/// It has a child, and leaves as soon as that is ready.
+extern "C" fn has_a_child_with_threads(_: u64) {
+    let (child, talk) = Talk::with(asks_with_each_thread);
+    talk.hear();
+    CHILD.store(child as usize, Ordering::SeqCst)
+}
+static CHILD: AtomicUsize = AtomicUsize::new(0);
+const BY_THE_FIRST: u64 = 34;
+const BY_ANOTHER: u64 = 35;
+const BY_ONE_THAT_LEAVES: u64 = 36;
+/// How many threads have asked, or have nothing to ask.
+static HAVE_ASKED: AtomicU32 = AtomicU32::new(0);
+/// Each stays until the process ends, but for the one that leaves.
+extern "C" fn asks(signal: u64) {
+    if signal != 0 {
+        must(call(PRCTL, [PR_SET_PDEATHSIG, signal, 0, 0, 0]));
+    }
+    HAVE_ASKED.fetch_add(1, Ordering::SeqCst);
+    if signal != BY_ONE_THAT_LEAVES {
+        static NEVER: AtomicU32 = AtomicU32::new(0);
+        loop {
+            call(FUTEX, [&raw const NEVER as u64]);
+        }
+    }
+}
+fn asks_with_each_thread(parent: &Talk) {
+    // All of them wait, and none does anything.
+    block_only(only(BY_THE_FIRST) | only(BY_ANOTHER) | only(BY_ONE_THAT_LEAVES));
+    let leaves = Thread::new(asks, BY_ONE_THAT_LEAVES);
+    let its = leaves.id;
+    leaves.join();
+    // Only once nobody finds that thread any more, or it could still count.
+    const ESRCH: i64 = -3;
+    let me = must(call(GETPID, []));
+    until(|| match call(TGKILL, [me, its, 0]) {
+        0 => false,
+        ESRCH => true,
+        answer => stop(b"  whether that thread is there, nobody can say: ", answer),
+    });
+    for signal in [0, BY_ANOTHER] {
+        Thread::new(asks, signal);
+    }
+    must(call(PRCTL, [PR_SET_PDEATHSIG, BY_THE_FIRST, 0, 0, 0]));
+    until(|| HAVE_ASKED.load(Ordering::SeqCst) == 3);
+    parent.say();
+    // If one of the signals never comes, this ends all the same.
+    let end = time_by(MONOTONIC) + 10_000_000_000;
+    let both = only(BY_THE_FIRST) | only(BY_ANOTHER);
+    until(|| waiting() & both == both || time_by(MONOTONIC) > end);
+    a_moment();
+    say_set(b"  its first thread finds waiting ", waiting());
+}
+fn threads() {
+    title(b"a child's first thread asks for signal 34, another one for 35, and one that has left for 36. Its parent's thread leaves");
+    Thread::new(has_a_child_with_threads, 0).join();
+    ended(CHILD.load(Ordering::SeqCst) as u64, 0)
+}
+
 fn main(start: Start) {
-    if !start.part.is_empty() {
-        no_such_part()
+    match start.part {
+        b"" => {}
+        b"threads" => return threads(),
+        _ => no_such_part(),
     }
     const READ_WRITE: u64 = 3;
     const SHARED_ANONYMOUS: u64 = 0x21;
