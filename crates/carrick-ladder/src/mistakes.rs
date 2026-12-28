@@ -752,5 +752,5 @@ carrick_wire::mistakes! {
         says "nobody asks about its start"];
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
-        says "as a child it has a parent that is process 1"];
+        says "as a child it has a parent that is process 1"] only_on "x86_64";
 }
