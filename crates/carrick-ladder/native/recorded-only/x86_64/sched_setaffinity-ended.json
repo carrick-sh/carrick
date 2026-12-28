@@ -1,0 +1,42 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "x86_64",
+  "program_sha256": "c4c96ce0604deaec94a1c0e5a85f5fd8bfb60720d0fea61509f72bed45c2c72b",
+  "args": [
+    "ended"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 166,
+  "stdout_sha256": "e5edcc3b05ae36597039184c598dcc1516072c5ae0f7baff85e9948a81e79a55",
+  "stdout": "its first thread has ended, and another one lives\n  it still has all 1\n  it can get another set 0\n    read 0\n    it has that 1\n  the one that lives has what it had 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "928f9a580e6f2e07ef9bd977a9fa3ef8c5816cde6c0a3a25d405bb62c16b4a8e",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      35,
+      56,
+      61,
+      202,
+      203,
+      204,
+      218,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -376,6 +376,10 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            stumbles: facts::Stumbles::EachPlaceToo(""),
+            ..PLAIN
+        },
+        Facts {
             stumbles: facts::Stumbles::AtNight(""),
             ..PLAIN
         },
