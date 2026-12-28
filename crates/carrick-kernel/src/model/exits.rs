@@ -31,6 +31,7 @@ scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, SHIPS>, Some(2), Some(2);
     a_wait_for_a_parent_and_then_its_child = a_parent_and_its_child::<ByNumber, SHIPS>, Some(2), Some(2);
     a_wait_beside_two_parents = two_parents::<SHIPS>, Some(2), Some(1);
+    a_move_beside_a_wait = a_move_beside_a_wait::<SHIPS>, Some(3), Some(3);
     two_wait_for_one = two_wait_for_one::<SHIPS>, Some(2), Some(2);
     a_fork_beside_orphans = a_fork_beside_orphans::<SHIPS>, Some(2), Some(2);
     what_one_has_seen_is_so_for_all = what_one_has_seen::<SHIPS>, Some(2), Some(2);
@@ -219,6 +220,35 @@ fn two_wait_for_one<const SHIPS: bool>() {
             Got::Child(pid(3), Status::Exited(code), used_by(pid(3))),
             "one of the two gets it"
         );
+        everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+/// Process 1 moves its child 2, which has ended, to a group of its own, while another thread of process 1 waits for 2. As above, that thread is
+/// child 3's.
+fn a_move_beside_a_wait<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        beside::<SHIPS>(run_all::<SHIPS>);
+        join_all::<SHIPS>();
+        its.forks(cx, |cx, its| {
+            let parent = who_is(its.member(), pid(1));
+            let got = waits_as(&parent, cx, Whom::One(pid(2)), at_once());
+            assert_eq!(got, has_ended(2), "nobody else waits for it");
+            leaves_with(cx, 0)
+        });
+        beside::<SHIPS>(run_the_last::<SHIPS>);
+        let to = ToGroup {
+            who: Some(Tid::first_of(pid(2))),
+            group: None,
+        };
+        let said = its.member().moves(&mut cx.at, to);
+        assert!(matches!(said, Ok(()) | Err(Stays::NotMine)), "{said:?}");
+        join_all::<SHIPS>();
+        let Got::Child(who, ..) = its.waits(cx, Whom::Everybody, usual()) else {
+            panic!("3 is there")
+        };
+        assert_eq!(who, pid(3));
         everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
