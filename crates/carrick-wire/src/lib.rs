@@ -54,4 +54,4 @@ pub const fn trial(letter: u8) -> bool {
     }
     false
 }
-const TRIALS: &str = "";
+const TRIALS: &str = "s";
