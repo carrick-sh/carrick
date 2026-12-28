@@ -77,15 +77,19 @@ fn an_object_inside_another_lock<const SHIPS: bool>() {
         *n += 1;
         object.hold(at, |n, _| *n += 1)
     }));
+    let mut comes_after = true;
     object.hold(&mut top(), |n, at| {
         *n += 1;
         if wrong!(TheKernelsLockAfterAnObjects) {
+            comes_after = false;
             kernels.hold(&mut at.claims::<Drain>(), |n, _| *n += 1)
-        } else if wrong!(AnObjectsTokenIsTheKernels) {
+        }
+        if wrong!(AnObjectsTokenIsTheKernels) {
+            comes_after = false;
             kernels.hold(&mut at.claims::<FamilyL>(), |n, _| *n += 1)
         }
     });
-    if !wrong!(TheKernelsLockAfterAnObjects) && !wrong!(AnObjectsTokenIsTheKernels) {
+    if comes_after {
         kernels.hold(&mut top(), |n, _| *n += 1)
     }
     join(t);
