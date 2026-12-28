@@ -1290,9 +1290,7 @@ fn pocket_two_rounds<const SHIPS: bool>() {
         wait_for::<SHIPS>(5);
         loop {
             idle_until_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top().lend());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
