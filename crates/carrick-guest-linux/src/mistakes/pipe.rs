@@ -4,6 +4,17 @@ carrick_wire::mistakes! {
     SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
     /// A write takes one page more than it needs, and gives it back.
     AWriteTakesASpare => ["carrick-ladder a_pipe_costs_exactly_this" says "100 rounds of pipe on 1 CPUs"];
+    /// A write asks for a new page although its pipe has kept one.
+    AWriteForgetsTheKeptPage => ["carrick-kernel model::kept::ships::a_kept_page_is_on_no_way"
+        says "no memory for a write, and the pipe had kept a page"];
+    /// Whoever keeps a page for its pipe says that memory is on its way. Then somebody waits for a page that nobody gives.
+    AKeptPageIsPromised => ["carrick-kernel model::kept::ships::a_kept_page_is_on_no_way" says "a thread sleeps for ever"];
+    /// A pipe has a page to spare already, and the second one is nobody's.
+    TheSecondPageIsLost => ["carrick-kernel model::kept::ships::a_second_page_goes_back"
+        says "no memory, and a pipe has given a page back"];
+    /// A pipe goes, and the page that it has kept stays behind.
+    AKeptPageStaysBehind => ["carrick-kernel model::kept::ships::a_second_page_goes_back"
+        says "what a pipe leaves when it goes"];
     /// With more than one CPU, whoever writes to a pipe is queued four times for nothing. A byte there and back takes at most six turns
     /// there, and maybe none, so seven more always show. It has two writes, so this makes eight.
     AByteTakesFourMore => ["carrick-ladder a_pipe_costs_exactly_this"

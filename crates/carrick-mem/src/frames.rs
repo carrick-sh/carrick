@@ -1561,6 +1561,11 @@ impl<S: Sys> Frames<S> {
         let run = |n: u8| Frame(frame.0 >> n << n);
         (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
     }
+    /// Only for a mistake: this CPU says that memory is on its way, and it isn't.
+    #[cfg(carrick_planted)]
+    pub fn promises(&self) {
+        self.gives.set_bits(1 << S::A::cpu().id.0, Relaxed)
+    }
     fn set(&self, frame: Frame, now: Now) {
         self.count_of(frame).store(Word::of(now).0, Relaxed)
     }

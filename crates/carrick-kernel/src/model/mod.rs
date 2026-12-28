@@ -33,7 +33,7 @@ macro_rules! note {
     };
 }
 
-/// What `linux_family`, `signal` and `open_files` take from their own crate.
+/// What `linux_family`, `signal`, `open_files` and `kept` take from their own crate.
 mod instead {
     /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
     macro_rules! wrong {
@@ -83,6 +83,7 @@ mod family;
 mod forks;
 mod futexes;
 mod heap;
+mod kept;
 mod launches;
 mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
