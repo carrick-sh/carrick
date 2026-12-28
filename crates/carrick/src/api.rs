@@ -118,6 +118,13 @@ impl Machine {
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         self.0.link.trace()
     }
+    /// For measuring only.
+    #[doc(hidden)]
+    pub fn all_that_stands(&self) -> Vec<String> {
+        let mut all = self.0.link.all_that_stands();
+        all.push(format!("doorbells heard: {}", self.0.board.doorbells()));
+        all
+    }
     /// Asks every CPU where it is just now, and doesn't wait: `to` hears it from each of them, on that CPU's own thread. `false` if this host's
     /// CPUs can't be asked, or the machine is over. For us alone as yet: nothing about it is promised (#5429).
     #[doc(hidden)]

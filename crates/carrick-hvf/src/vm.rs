@@ -123,7 +123,10 @@ impl Backend for Hvf {
         kick.send(|handle| {
             // SAFETY: holding the lock keeps `Drop` from calling `hv_vcpu_destroy` while
             // `hv_vcpus_exit` runs, and the thread-exit guard clears leaked handles.
+            let watch = crate::watch::one(cpu.0);
+            watch.sent_at[0].store(crate::watch::ticks(), SeqCst);
             sent = unsafe { hv_vcpus_exit(&handle, 1) };
+            watch.sent_at[1].store(crate::watch::ticks(), SeqCst);
         });
         let sent = check(sent);
         debug_assert!(sent.is_ok(), "{sent:?}");

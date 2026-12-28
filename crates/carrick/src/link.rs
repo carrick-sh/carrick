@@ -213,6 +213,19 @@ impl Link {
             wire.with_vm(backend::asks_no_more);
         }
     }
+    /// For measuring only.
+    pub fn all_that_stands(&self) -> Vec<String> {
+        let Some(wire) = self.wire.get() else {
+            return Vec::new();
+        };
+        let mut all = wire.stands();
+        let noted = carrick_machine::noted(&wire.ram, &wire.record);
+        all.push(format!(
+            "events ever noted by each CPU: {noted:?}, exits {}",
+            self.exits()
+        ));
+        all
+    }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         let wire = self.wire.get();
@@ -429,7 +442,7 @@ impl Wire {
     /// What the kernel has asked for and we haven't answered, what lies in the rings, and what each CPU has noted last.
     fn stands(&self) -> Vec<String> {
         /// How many of a CPU's notes tell enough.
-        const NOTES: usize = 12;
+        const NOTES: usize = 20;
         let table = &self.table().slots;
         let out = table.iter().zip(&self.out).enumerate();
         let out = out.filter(|(_, (_, out))| out.load(Relaxed));

@@ -9,7 +9,7 @@ global_asm!(
     ".globl _looked_at",
     "_looked_at:",
     ".quad Lstand - _looked_at, Lstands - _looked_at, Lsleep - _looked_at, Lprogram - _looked_at",
-    ".quad Lalarm - _looked_at, Lalarm_waits - _looked_at",
+    ".quad Lalarm - _looked_at, Lalarm_waits - _looked_at, Lipi - _looked_at, Lsends - _looked_at",
     // Says that it's there, and stands still with numbers that the test knows.
     "Lstand:",
     "mov x2, #0x144",
@@ -66,7 +66,8 @@ global_asm!(
     "msr s3_0_c12_c12_7, x3", // ICC_IGRPEN1_EL1
     "isb",
     "4: mrs x2, cntvct_el0",
-    "add x2, x2, #0x10, lsl #12", // 2.7 ms at 24 MHz
+    "ldr x4, [x0, #0x18]", // for measuring: the test says how long
+    "add x2, x2, x4",
     "msr cntv_cval_el0, x2",
     "mov x3, #1",
     "msr cntv_ctl_el0, x3",
@@ -83,6 +84,63 @@ global_asm!(
     "add x3, x3, #1",
     "str x3, [x0]",
     "b 4b",
+    // CPU 0 alone. Sleeps until another CPU sends it interrupt 0, and counts them in word 0.
+    "Lipi:",
+    "mov x2, #0x08000000",
+    "mov w3, #0x12",
+    "str w3, [x2]",
+    "2: ldr w3, [x2]",
+    "tbnz w3, #31, 2b",
+    "mov x5, #0x0a000000",
+    "ldr w3, [x5, #0x14]",
+    "and w3, w3, #0xfffffffd",
+    "str w3, [x5, #0x14]",
+    "3: ldr w3, [x5, #0x14]",
+    "tbnz w3, #2, 3b",
+    "add x5, x5, #0x10000",
+    "mov w3, #-1",
+    "str w3, [x5, #0x80]",
+    "mov w3, #0x80808080",
+    "str w3, [x5, #0x400]",
+    "mov w3, #1",
+    "str w3, [x5, #0x100]",
+    "dsb sy",
+    "mov x3, #7",
+    "msr s3_0_c12_c12_5, x3",
+    "isb",
+    "mov x3, #0xff",
+    "msr s3_0_c4_c6_0, x3",
+    "mov x3, #1",
+    "msr s3_0_c12_c12_7, x3",
+    "isb",
+    "mov x3, #1",
+    "str x3, [x0, #0x48]", // it's up
+    "5: dsb sy",
+    "wfi",
+    "6: mrs x9, s3_0_c12_c12_0", // ICC_IAR1_EL1
+    "cmp x9, #1020",
+    "b.ge 5b",
+    "msr s3_0_c12_c12_1, x9", // ICC_EOIR1_EL1
+    "isb",
+    "ldr x3, [x0]",
+    "add x3, x3, #1",
+    "str x3, [x0]",
+    "b 6b",
+    // Another CPU. Sends one whenever word 8 changes.
+    "Lsends:",
+    "mov x3, #7",
+    "msr s3_0_c12_c12_5, x3",
+    "isb",
+    "mov x4, #0",
+    "2: ldr x3, [x0, #0x40]",
+    "cmp x3, x4",
+    "b.eq 2b",
+    "mov x4, x3",
+    "dsb sy",
+    "mov x5, #1",             // interrupt 0, to the CPU with affinity 0
+    "msr s3_0_c12_c11_5, x5", // ICC_SGI1R_EL1
+    "isb",
+    "b 2b",
     ".balign 4096",
 );
 unsafe extern "C" {
@@ -96,6 +154,8 @@ enum At {
     Program,
     Alarm,
     AlarmWaits,
+    Ipi,
+    Sends,
 }
 /// Behind the data page.
 const LOOKED_AT: u64 = DATA + 0x1000;
@@ -383,4 +443,204 @@ fn a_look_takes_no_alarm() {
             }
         },
     );
+}
+
+/// For measuring only: each look has to end one run. Without a pause, and with one that wanders over 0 to 40 us, so that it meets the CPU on
+/// its way in, while it falls asleep and while it comes out. If a CPU doesn't answer for 3 s, both sides say what they did last, and one more
+/// exit is sent.
+#[test]
+fn experiment_each_exit_ends_a_run() {
+    for pauses in [false, true] {
+        for (name, at) in [
+            ("busy", At::Stand),
+            ("asleep", At::Sleep),
+            ("alarms", At::Alarm),
+        ] {
+            let cpus: u32 = if matches!(at, At::Alarm) { 1 } else { 4 };
+            let m = with_programs(Machine::new(cpus));
+            m.while_each_runs(
+                |_| m.entry(at.place()),
+                |_| {
+                    let (start, mut lost, mut round, mut longest) =
+                        (Instant::now(), 0, 0u64, Duration::ZERO);
+                    while start.elapsed() < Duration::from_secs(6) && lost < 3 {
+                        round += 1;
+                        if pauses {
+                            let (from, ticks) = (now(), round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54);
+                            while now() - from < ticks {}
+                        }
+                        let heard = Arc::new(Heard::default());
+                        let to: Arc<dyn Sees> = heard.clone();
+                        (0..cpus).for_each(|cpu| m.vm.ask(CpuId(cpu), &to));
+                        let asked = Instant::now();
+                        while heard.0.lock().unwrap().len() < cpus as usize {
+                            std::hint::spin_loop();
+                            if asked.elapsed() < Duration::from_secs(3) {
+                                continue;
+                            }
+                            lost += 1;
+                            println!("LOST {name} pauses {pauses} round {round}");
+                            println!("{}", carrick_hvf::watch::says(cpus));
+                            let second = Arc::new(Heard::default());
+                            let again: Arc<dyn Sees> = second.clone();
+                            (0..cpus).for_each(|cpu| m.vm.ask(CpuId(cpu), &again));
+                            thread::park_timeout(Duration::from_secs(1));
+                            println!("asked again:\n{}", carrick_hvf::watch::says(cpus));
+                            println!("first {:x?}", heard.0.lock().unwrap());
+                            println!("second {:x?}", second.0.lock().unwrap());
+                            break;
+                        }
+                        longest = longest.max(asked.elapsed());
+                    }
+                    println!("EACH {name} pauses {pauses}: {round} rounds of {cpus}, lost {lost}, longest {longest:?}");
+                },
+            );
+        }
+    }
+}
+/// For measuring only: the same for kicks. `run` has to return for each.
+#[test]
+fn experiment_each_kick_ends_a_run() {
+    for pauses in [false, true] {
+        for (name, program) in [("works", Program::Spin), ("sleeps", Program::Idle)] {
+            let m = Machine::new(4);
+            m.while_running(program, |stops| {
+                let (start, mut lost, mut round) = (Instant::now(), 0, 0u64);
+                while start.elapsed() < Duration::from_secs(6) && lost < 3 {
+                    round += 1;
+                    for (cpu, stops) in stops.iter().enumerate() {
+                        if pauses {
+                            let (from, ticks) =
+                                (now(), round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54);
+                            while now() - from < ticks {}
+                        }
+                        let (before, asked) = (stops.load(SeqCst), Instant::now());
+                        m.vm.kick(CpuId(cpu as u32));
+                        while stops.load(SeqCst) == before {
+                            std::hint::spin_loop();
+                            if asked.elapsed() > Duration::from_secs(3) {
+                                lost += 1;
+                                println!(
+                                    "KICK LOST {name} pauses {pauses} round {round} cpu {cpu}"
+                                );
+                                println!("{}", carrick_hvf::watch::says(4));
+                                m.vm.kick(CpuId(cpu as u32));
+                                break;
+                            }
+                        }
+                    }
+                }
+                println!("KICKS {name} pauses {pauses}: {round} rounds of 4, lost {lost}");
+            });
+        }
+    }
+}
+
+/// How a WFI ends, and how the CPU comes out. For measuring only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meets {
+    /// From the host, with `Backend::interrupt`.
+    Host,
+    /// Its own.
+    Alarm,
+    /// From another CPU.
+    Ipi,
+    /// It rings the host's bell again and again, and never sleeps.
+    Ring,
+}
+/// For measuring only: one thread has an interrupt come and sends an exit, from 40 us before it to 40 us after it, in steps of 42 ns. The
+/// interrupt has to arrive, and the exit has to end one run, whichever comes first. As a look and as a kick.
+#[test]
+fn experiment_an_exit_meets_something() {
+    /// In ticks of 24 MHz: 40 us.
+    const REACH: u64 = 960;
+    for meets in [Meets::Ring, Meets::Host, Meets::Alarm, Meets::Ipi] {
+        for kicks in [false, true] {
+            let (cpus, begins, up) = match meets {
+                Meets::Ring => (1, Program::Ring.start(), DATA),
+                Meets::Host => (1, Program::Idle.start(), DATA + 0x200),
+                Meets::Alarm => (1, At::Alarm.place(), DATA),
+                Meets::Ipi => (2, At::Ipi.place(), DATA + 0x48),
+            };
+            let m = with_programs(Machine::new(cpus));
+            m.set(DATA + 0x18, 6000);
+            let entry = |CpuId(cpu)| m.entry(if cpu == 0 { begins } else { At::Sends.place() });
+            m.while_each_runs(entry, |stops| {
+                until("CPU 0 never came up", || m.get(up) > 0);
+                let watch = carrick_hvf::watch::one(0);
+                let within = |time, so: &dyn Fn() -> bool| {
+                    let from = Instant::now();
+                    while !so() && from.elapsed() < time {
+                        std::hint::spin_loop()
+                    }
+                    so()
+                };
+                let second = Duration::from_secs(1);
+                let (start, mut round, mut lost) = (Instant::now(), 0u64, vec![]);
+                while start.elapsed() < Duration::from_secs(10) && lost.len() < 6 {
+                    round += 1;
+                    let off = (round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) % (2 * REACH);
+                    let (taken, stopped) = (m.get(DATA), stops[0].load(SeqCst));
+                    let heard = Arc::new(Heard::default());
+                    let to: Arc<dyn Sees> = heard.clone();
+                    let exit = || {
+                        if kicks {
+                            m.vm.kick(CpuId(0))
+                        } else {
+                            m.vm.ask(CpuId(0), &to)
+                        }
+                    };
+                    let wait = |ticks| {
+                        let from = now();
+                        while now() - from < ticks {}
+                    };
+                    let comes = || match meets {
+                        Meets::Host => m.vm.interrupt(CpuId(0)),
+                        Meets::Ipi => m.set(DATA + 0x40, round),
+                        Meets::Alarm | Meets::Ring => {}
+                    };
+                    if meets == Meets::Alarm {
+                        // The next one that is far enough away.
+                        let mut due = 0;
+                        until("no alarm", || {
+                            due = m.get(DATA + 8);
+                            due > m.vm.now().0 + REACH + 480
+                        });
+                        until("the clock stands", || m.vm.now().0 + REACH >= due + off);
+                        exit()
+                    } else if off < REACH {
+                        exit();
+                        wait(REACH - off);
+                        comes()
+                    } else {
+                        comes();
+                        wait(off - REACH);
+                        exit()
+                    }
+                    let came = || match kicks {
+                        true => stops[0].load(SeqCst) > stopped,
+                        false => !heard.0.lock().unwrap().is_empty(),
+                    };
+                    let arrives = within(second, &|| m.get(DATA) > taken);
+                    if !within(second, &came) {
+                        let us = (off as f64 - REACH as f64) / 24.0;
+                        println!("LOST {meets:?} kicks {kicks} round {round}: exit {us:+.2} us after the interrupt, which arrived: {arrives}");
+                        println!("  {}", watch.around_the_exit());
+                        // What brings it out? By turns first an interrupt, or first another exit.
+                        if meets == Meets::Host && lost.len() % 2 == 0 {
+                            m.vm.interrupt(CpuId(0));
+                            println!("  after one more interrupt it came: {}", within(second / 4, &came));
+                        }
+                        m.vm.come_out(CpuId(0));
+                        println!("  after one more exit: {}", within(second, &came));
+                        lost.push(us)
+                    } else {
+                        assert!(arrives, "AN INTERRUPT GOT LOST");
+                    }
+                    wait(480) // back to sleep
+                }
+                println!("MEETS {meets:?} kicks {kicks}: {round} rounds, lost {}: {lost:.2?}", lost.len());
+            });
+        }
+    }
 }
