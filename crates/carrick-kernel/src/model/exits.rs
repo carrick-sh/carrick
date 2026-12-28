@@ -52,6 +52,7 @@ scenarios! {
     a_thread_waits_beside_anothers_end = a_thread_waits_beside_anothers_end::<true, SHIPS>, Some(2), Some(2);
     the_oldest_waits_beside_anothers_end = a_thread_waits_beside_anothers_end::<false, SHIPS>, Some(2), Some(2);
     a_thread_waits_beside_two_that_leave = a_thread_waits_beside_two_that_leave::<SHIPS>, Some(2), Some(2);
+    a_wish_beside_a_thread_that_leaves = a_wish_beside_a_thread_that_leaves::<SHIPS>, Some(2), Some(2);
     the_oldest_waits_beside_two_that_leave = the_oldest_waits_beside_two_that_leave::<SHIPS>, Some(1), Some(1);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, SHIPS>, Some(2), Some(2);
 }
@@ -815,6 +816,37 @@ fn a_thread_waits_beside_two_that_leave<const SHIPS: bool>() {
         let got = waits_by(its.member(), cx, third, Whom::Everybody, usual());
         assert_eq!(got, Got::Nobody, "nobody else is there");
         drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// A child says that it wants a signal at its parent's end, and the thread that has made it leaves at the same moment. While nobody wants one, the
+/// row of that thread is sorted with only the children's own lock. So that can come between the two steps of the wish: the child's signals know of
+/// it already, and its parent's children don't yet. Then the wish came too late for this thread, but the next one that leaves has to tell the child.
+fn a_wish_beside_a_thread_that_leaves<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        let [second, _third] =
+            [(); 2].map(|()| (its.member().signals).adds_an_entry(&mut cx.at, SignalSet::EMPTY));
+        its.forks_as(cx, second, |cx, its| {
+            holds_back(cx, its, IT);
+            leaves_with(cx, 2)
+        });
+        let lives = all_but_leave::<SHIPS>().pop().expect("one child");
+        let child = who_is(its.member(), pid(2));
+        thread_goes_beside(its, second);
+        child.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
+        join_all::<SHIPS>();
+        let hears = |cx: Cpu<'_, '_, SHIPS>| {
+            let waiting = child.signals.waiting(&mut cx.at, Nth::FIRST);
+            waiting.has(IT)
+        };
+        if !hears(cx) {
+            // It's the oldest one's child now.
+            let first = Called::new(pid(51), Nth::FIRST);
+            (its.member()).thread_goes_alone(&mut cx.at.lend(), &first)
+        }
+        assert!(hears(cx), "a child wants a signal, and nobody knows of it");
+        drop(child);
+        drop(leaves(lives));
         leaves_with(cx, 0)
     })
 }

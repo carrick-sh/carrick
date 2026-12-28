@@ -2340,7 +2340,9 @@ impl<S: Sys> Member<S> {
                 Says::ItsParent(by, signal) => {
                     self.signals.wants_at_its_parents_end(at, by, signal);
                     let parent = known.stands_with(self.pid).filter(|_| signal.0.is_some());
-                    if let Some(parent) = parent {
+                    if let Some(parent) = parent
+                        && !wrong!(ItsParentIsntToldOfAWish)
+                    {
                         (parent.children).with(at, |all, _| all.one_may_want(self.pid))
                     }
                 }

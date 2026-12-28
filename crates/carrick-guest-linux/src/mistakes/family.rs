@@ -127,6 +127,10 @@ carrick_wire::mistakes! {
     /// none.
     WantsASignalHalfway => [
         "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "the signal of child 16"];
+    /// A child has said that it wants a signal at its parent's end, and its parent's children don't know that one of them does.
+    ItsParentIsntToldOfAWish => [
+        "carrick-kernel model::exits::many::a_wish_beside_a_thread_that_leaves" says "a child wants a signal, and nobody knows of it",
+        "carrick-kernel model::exits::ships::a_wish_beside_a_thread_that_leaves" says "a child wants a signal, and nobody knows of it"];
     /// A child wants no signal at its parent's end any more, and gets it all the same.
     AWishIsForGood => [
         "carrick-kernel model::exits::many::a_child_that_wants_no_signal_any_more" says "a signal comes that nobody wants",
