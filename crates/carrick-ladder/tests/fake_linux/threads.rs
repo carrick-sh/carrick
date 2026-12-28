@@ -1663,6 +1663,87 @@ fn whoever_moves_another_one_waits_until_it_has_gone() {
         },
     )
 }
+/// Process 3 is killed while it says where process 2 may run. That one is held in its own code, so its CPU can't put it down. Process 3
+/// doesn't wait for that any more, and ends. Each has a CPU of its own, so nobody waits for anything else.
+#[test]
+fn whoever_is_killed_waits_for_no_other_thread() {
+    const THIRD: u64 = SECOND + 8;
+    const FOURTH: u64 = SECOND + 16;
+    const FIFTH: u64 = SECOND + 24;
+    const CPUS: u64 = SECOND + 32;
+    let mut all = Family::new();
+    let other = all.here();
+    all.may_run_on(0, 0b010);
+    all.comes_to(FIRST);
+    all.ends();
+    let caller = all.here();
+    all.may_run_on(0, 0b001);
+    all.comes_to(SECOND);
+    all.0
+        .push(Step::Call([SET_AFFINITY, with_a_third(2, CPUS as u32), 8]));
+    all.ends();
+    let begins = all.here();
+    all.may_run_on(0, 0b100);
+    all.0.push(Step::Store(CPUS, 0b001));
+    for (child, number) in [(other, 2), (caller, 3)] {
+        all.forks(child, number);
+        // The child waits for this CPU, and we hold that at the next place. So it goes first, and to its own.
+        all.does([SCHED_YIELD, 0, 0]);
+    }
+    all.comes_to(THIRD);
+    all.asks([KILL, 3, SIGKILL], ().into());
+    all.comes_to(FOURTH);
+    all.waits_for_one_that(3, SIGKILL);
+    all.comes_to(FIFTH);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone(
+        "threads::whoever_is_killed_waits_for_no_other_thread",
+        || {
+            let (mut host, mut slow) = (linux_then(3), Slow::new(PAGE));
+            [FIRST, SECOND, THIRD, FOURTH, FIFTH]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let are = |at: [u64; 3]| [0, 1, 2].map(|cpu: u32| (CpuId(cpu), at[cpu as usize]));
+            assert_eq!(
+                host.held(),
+                are([SECOND, FIRST, THIRD]),
+                "all three compute"
+            );
+            // The kernel stops there too, once it reads which CPUs process 2 gets.
+            host.hold(CPUS);
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held(), are([CPUS, FIRST, THIRD]), "it is in its call");
+            host.let_go(THIRD);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                host.held(),
+                are([CPUS, FIRST, FOURTH]),
+                "it is killed there"
+            );
+            host.let_go(CPUS);
+            host.let_go(FOURTH);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                host.held(),
+                [(CpuId(1), FIRST), (CpuId(2), FIFTH)],
+                "it has ended, and the other one is still there"
+            );
+            host.let_go(FIRST);
+            host.let_go(FIFTH);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "how the first one ended"
+            );
+            stop(host)
+        },
+    )
+}
 /// A child that may only have CPU 0 has ended, and nobody has waited for it. It still may, and gets another CPU instead.
 #[test]
 fn whoever_has_ended_keeps_its_cpus() {
@@ -1675,10 +1756,12 @@ fn whoever_has_ended_keeps_its_cpus() {
     // Its parent is held at the next place, and mustn't have the child's CPU there, or that one never ends.
     all.may_run_on(0, 0b10);
     all.comes_to(FIRST);
+    // Other CPUs than the child gets, or nobody would notice if the call changed the caller's too.
+    all.may_run_on(0, 0b11);
     all.runs_where(2, 0b01);
     all.may_run_on(2, 0b10);
     all.runs_where(2, 0b10);
-    all.runs_where(0, 0b10);
+    all.runs_where(0, 0b11);
     all.waits_for_a_good_one(2);
     all.0.push(Step::Store(OWN, 0b01));
     all.asks(
@@ -1702,6 +1785,44 @@ fn whoever_has_ended_keeps_its_cpus() {
         );
         stop(host)
     })
+}
+/// A process goes on without its first thread, and that one could only run on CPU 0. The process's number still says so, and gets other
+/// CPUs. Whoever asks keeps its own.
+#[test]
+fn a_first_thread_that_has_gone_keeps_its_cpus() {
+    let mut all = Family::new();
+    let second = all.here();
+    // It is held at the next place, and mustn't have the first one's CPU there, or that one never goes.
+    all.may_run_on(0, 0b10);
+    all.comes_to(FIRST);
+    all.runs_where(1, 0b01);
+    all.may_run_on(1, 0b11);
+    all.runs_where(1, 0b11);
+    all.runs_where(0, 0b10);
+    all.ends();
+    let begins = all.here();
+    all.may_run_on(0, 0b01);
+    all.adds(second, 2, NUMBER);
+    all.leaves();
+    alone(
+        "threads::a_first_thread_that_has_gone_keeps_its_cpus",
+        || {
+            let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            // Everything else is over now, and so is the first thread.
+            only_one_is_at(&host, FIRST);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "the first thread has other CPUs than before"
+            );
+            stop(host)
+        },
+    )
 }
 const SET_AFFINITY: u64 = 203;
 const GET_AFFINITY: u64 = 204;

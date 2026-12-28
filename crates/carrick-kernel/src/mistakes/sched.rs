@@ -235,6 +235,9 @@ carrick_wire::mistakes! {
     /// Its visit is over, and it may still run only there.
     AVisitorStays => ["carrick-kernel sched::tests::a_visitor_goes_back_to_where_it_may_run"
         says "the visitor doesn't have its own CPUs back"];
+    /// A thread is killed on its way to another one's CPU, and waits there all the same, as long as that one's call takes.
+    AKilledVisitorWaits => ["carrick-ladder threads::whoever_is_killed_waits_for_no_other_thread"
+        says "it has ended, and the other one is still there"];
     /// Somebody says where the visitor may run, and that ends its visit.
     AVisitorGoesElsewhere => ["carrick-kernel model::visits::whoever_waits_is_moved_too"
         says "a call has returned, and the program goes on where it may not"];
