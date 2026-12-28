@@ -321,15 +321,76 @@ fn a_look_takes_no_kick() {
         );
         assert_eq!(looks(), round, "nobody looked");
     }
-    // Now the kick is there first, and the look still gets its answer.
+    // Now a kick is there first, and the look still gets its answer. Its own kick and the first one are the same to the CPU.
     m.vm.kick(CpuId(0));
     m.vm.ask(CpuId(0), &kicks);
-    assert!(matches!(cpu.run(&all), Stop::Kicked), "the first kick");
-    assert!(matches!(cpu.run(&all), Stop::Kicked), "the look's own");
+    assert!(matches!(cpu.run(&all), Stop::Kicked), "both kicks");
     assert_eq!(looks(), 1001, "a kick took a look");
     assert_eq!(m.rings.1.load(SeqCst), 0, "the guest ran");
     // And nothing is left over.
     assert!(matches!(cpu.run(&all), Stop::Halted(HaltCode(0x0102_0304))));
+}
+
+/// The same, and the CPU sleeps in the guest when it's asked.
+#[test]
+fn a_look_takes_no_kick_from_a_sleeper() {
+    let m = with_programs(Machine::new(1));
+    let vm = m.vm.clone();
+    let kicks = Meanwhile::new(move |_| vm.kick(CpuId(0)));
+    m.while_each_runs(
+        |_| m.entry(At::Sleep.place()),
+        |stops| {
+            for round in 1..=1000 {
+                kicks.look(&m.vm);
+                until("a look took a kick", || stops[0].load(SeqCst) == round);
+            }
+        },
+    );
+}
+/// Asks the CPU that rings, on its own thread. So the exit is sent while that CPU is out for something else.
+#[derive(Default)]
+struct AsksWhoRings {
+    /// It asks once.
+    asks: Mutex<Option<Asks>>,
+    /// How often the CPU had come out when it was asked.
+    exits: AtomicU64,
+}
+struct Asks {
+    vm: Arc<Vm>,
+    to: Arc<dyn Sees>,
+}
+impl Bell for AsksWhoRings {
+    fn ring(&self, cpu: CpuId) {
+        if let Some(Asks { vm, to }) = self.asks.lock().unwrap().take() {
+            self.exits.store(vm.exits(), SeqCst);
+            vm.ask(cpu, &to)
+        }
+    }
+}
+/// A CPU answers before it goes back in, whatever it came out for. So the answer needs no exit of its own. If one is sent just while the CPU
+/// comes out for a ring, that run may use it up, and nothing would bring the CPU out again (seen on an M4, #5429).
+#[test]
+fn a_question_waits_for_no_exit() {
+    let bell = Arc::new(AsksWhoRings::default());
+    let m = Machine::with_bell(1, bell.clone(), Arc::default());
+    let (mut cpu, all) = m.bind(Program::Halt.start());
+    let (vm, answered) = (m.vm.clone(), Arc::new(AtomicU64::new(0)));
+    let exits = answered.clone();
+    let sees = Meanwhile::new(move |look: CpuLook| {
+        assert!(matches!(look.saw, Ok(Seen::InTheKernel(_))), "{look:x?}");
+        exits.store(vm.exits(), SeqCst)
+    });
+    *bell.asks.lock().unwrap() = Some(Asks {
+        vm: m.vm.clone(),
+        to: sees.clone(),
+    });
+    assert!(
+        matches!(cpu.run(&all), Stop::Halted(_)),
+        "it rings, and ends"
+    );
+    assert_eq!(sees.looks.load(SeqCst), 1, "nobody looked");
+    let [asked, answered] = [&bell.exits, &*answered].map(|exits| exits.load(SeqCst));
+    assert_eq!(answered, asked, "the CPU went back in first");
 }
 
 /// The CPU sleeps, comes out for a look, and its interrupt is sent just then.

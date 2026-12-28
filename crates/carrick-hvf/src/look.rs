@@ -1,11 +1,13 @@
 //! Where a CPU is just now, for whoever samples the kernel (#5429).
 //!
-//! `hv_vcpus_exit` brings the CPU out, and its own thread reads the registers: Apple allows that nowhere else. While nobody asks, nothing of
-//! this runs, because only a cancelled run looks for a question.
+//! `hv_vcpus_exit` brings the CPU out, and its own thread reads the registers: Apple allows that nowhere else. While nobody asks, a look costs
+//! each entry one load.
 //!
-//! **A look takes nobody's kick and nobody's wake.** `wanted` alone says that somebody has kicked the CPU. A look neither sets it nor takes it, and
-//! each cancelled run goes back to where `run` asks for it before the guest goes on. An interrupt never passes through this process: it
-//! waits in the hypervisor's controller, and ends the next WFI at once.
+//! **A look takes nobody's kick and nobody's wake.** `wanted` alone says that somebody has kicked the CPU. A look neither sets it nor takes it. An
+//! interrupt never passes through this process: it waits in the hypervisor's controller, and ends the next WFI at once.
+//!
+//! **An exit only makes the CPU come out, and says nothing.** The CPU looks for a question and for a kick before every entry, whatever the last
+//! run ended for. So it doesn't matter if one exit serves both, or if a run that ends for a ring uses it up.
 //!
 //! **It ends the sleep of an idle CPU,** which then stands right behind its WFI (measured 2,000 times out of 2,000 on an M4). Arm lets a WFI
 //! end for any reason, so whoever sleeps looks again whether there is work, and our kernel does. The hypervisor doesn't say that a CPU slept.
@@ -16,13 +18,21 @@ use carrick_machine::{
     CpuError, CpuId, KernelVa, Lookout, LooksAtCpus, Registers, Seen, TableRegister,
 };
 use carrick_wire::wrong;
-use std::io;
+use std::{
+    io,
+    sync::atomic::{Ordering::SeqCst, fence},
+};
 
 impl LooksAtCpus for Hvf {
     fn lookout(&self) -> &Lookout {
         &self.lookout
     }
     fn come_out(&self, cpu: CpuId) -> bool {
+        // Before the exit, as a kick sets `wanted`: the run that ends for it, or that uses it up, has the CPU look here.
+        if let Some(asked) = self.asked.get(cpu.0 as usize) {
+            asked.store(true, SeqCst);
+            fence(SeqCst);
+        }
         let mut sent = 0;
         let listens = self.kick_of(cpu).only_interrupt(|handle| {
             // SAFETY: as in `kick`: the CPU can't go while this runs.
@@ -41,8 +51,16 @@ const OWN_STACK: u64 = 1;
 const STACK_POINTER: TableRegister = TableRegister(31);
 
 impl HvfCpu {
+    /// Before every entry. Whoever asks from now on sends an exit after it, and that ends the next run.
+    pub(crate) fn answer(&self) {
+        let CpuId(cpu) = self.seat.id();
+        let asked = self.vm.asked.get(cpu as usize);
+        if asked.is_some_and(|asked| asked.load(SeqCst) && asked.swap(false, SeqCst)) {
+            self.vm.lookout.answer(CpuId(cpu), || self.sees())
+        }
+    }
     /// On its own thread, while it's out of the guest.
-    pub(crate) fn sees(&self) -> Result<Seen, CpuError> {
+    fn sees(&self) -> Result<Seen, CpuError> {
         self.is_at().map_err(CpuError)
     }
     fn is_at(&self) -> io::Result<Seen> {
