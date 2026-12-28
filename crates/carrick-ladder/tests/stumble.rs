@@ -1635,6 +1635,8 @@ fn whoever_misses_a_place_of_threads_is_wrong() {
                 errand: 1,
                 step: 0,
             }]);
+            // Its machine goes with it. A process on a Mac has only one.
+            drop(trial);
             let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
             let went = trial.goes_to_each(&its);
             assert!(went.is_break(), "nobody minds that no run got there");
