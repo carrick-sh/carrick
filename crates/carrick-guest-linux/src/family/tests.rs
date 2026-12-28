@@ -2440,8 +2440,7 @@ fn a_thread_goes(at: &mut At<'_, Top>, of: &Member<Fake>, tid: Tid) {
     let nth = of.find(at, tid).expect("it's there").nth;
     let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
     let at = &mut at.lend();
-    of.thread_goes_alone(at, &its);
-    of.thread_has_gone(at, &its)
+    of.thread_goes_alone(at, &its)
 }
 
 fn come(meeting: &Barrier) {
@@ -4145,6 +4144,53 @@ fn a_threads_end_is_told_in_short_holds() {
             }
             let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
             gets_all(at, first, &all)
+        })
+    })
+}
+
+/// A thread with 40 children can't leave while another one's are still sorted. Then its number stays too. Once it may, its number goes at the same
+/// moment, before any of its children is sorted, and not a step too many is taken in that hold. The first thread leaves the process its number.
+#[test]
+fn a_thread_takes_its_number_along() {
+    const MOST: u64 = 6000;
+    alone("family::tests::a_thread_takes_its_number_along", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let mut others = [(); 2].map(|()| {
+                let tid = has_a_thread(at, &parent);
+                let nth = parent.find(at, tid).expect("it's there").nth.expect("its process lives");
+                parent.signals.enters(at, nth, SignalSet::EMPTY, None);
+                (tid, Called::new(pid(tid.get()), nth))
+            });
+            for number in 100..140 {
+                for (more, (_, its)) in (0..).zip(&others) {
+                    has_one(at, &parent, number + 100 * more, its.nth())
+                }
+            }
+            let both = |at: &mut At<'_, Top>, tid| parent.finds_it_both_ways(at, tid);
+            let [(one, its), (other, others_own)] = &mut others;
+            assert_eq!(parent.thread_goes(&mut at.lend(), its, Goes::ItAlone), Ok(()));
+            assert_eq!(both(at, *one), [false; 2], "its children aren't sorted yet, and it has gone");
+            let not_yet = parent.thread_goes(&mut at.lend(), others_own, Goes::ItAlone);
+            assert_eq!(not_yet, Err(its.row()), "another row is there");
+            assert_eq!(both(at, *other), [true; 2], "it hasn't left, and has its number");
+            while !parent.sorts(&mut at.lend(), its.row()) {}
+            let (left, steps) =
+                Fake::longest_hold(|| parent.thread_goes(&mut at.lend(), others_own, Goes::ItAlone));
+            assert_eq!(left, Ok(()));
+            assert!(steps <= MOST, "{steps} steps in one hold");
+            assert_eq!(both(at, *other), [false; 2], "it has gone too");
+            while !parent.sorts(&mut at.lend(), others_own.row()) {}
+            let its_first = Called::new(parent.pid, Nth::FIRST);
+            let left = parent.thread_goes(&mut at.lend(), &its_first, Goes::ItsProcess);
+            assert_eq!(left, Ok(()));
+            let own = parent.find(at, Tid::first_of(parent.pid));
+            assert!(own.is_some(), "the process keeps its number");
+            for number in (100..140).chain(200..240) {
+                drop((parent.children).with(at, |all, _| all.loses(pid(number))))
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            gets_all(at, first, &[parent.pid])
         })
     })
 }

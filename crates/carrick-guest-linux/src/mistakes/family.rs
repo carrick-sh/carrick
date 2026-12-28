@@ -488,6 +488,18 @@ carrick_wire::mistakes! {
             says "a number is still taken, and the whole family has gone",
         "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)"];
+    /// The first thread leaves, and takes the process's own number with it.
+    TheProcessesNumberGoesToo => ["carrick-guest-linux family::tests::a_thread_takes_its_number_along"
+        says "the process keeps its number"];
+    /// A thread goes in one hold of the family's lock, and its number in a later one, once its children are sorted. In between, a signal finds
+    /// it, and nobody who asks where it may run does.
+    ANumberOutlivesItsThread => [
+        "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"
+            says "who still finds the thread's number",
+        "carrick-kernel model::names::many::a_number_goes_with_its_thread"
+            says "there is a number, and nobody has it",
+        "carrick-kernel model::names::one::a_number_goes_with_its_thread"
+            says "there is a number, and nobody has it"];
     /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
     AThreadsNumberIsAProcess => [
         "carrick-guest-linux family::tests::known_find_and_setpgid_for_a_thread"

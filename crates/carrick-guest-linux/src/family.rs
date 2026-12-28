@@ -422,6 +422,23 @@ impl<S: Sys> Known<S> {
             nth,
         })
     }
+    /// Whether this thread of `of` leaves with this number, so that it's free then. The number of its process stays with that, whichever thread has it.
+    /// Nobody gives back what is somebody else's by now. Some tests have threads without any number.
+    fn leaves_with(&self, number: Pid, of: Pid, nth: Nth) -> bool {
+        if wrong!(TheProcessesNumberGoesToo) {
+            return true;
+        }
+        let person = self.people.get(&number).map(|number| &number.person);
+        let Some(person) = person.filter(|_| number != of) else {
+            return false;
+        };
+        let is_its_own = matches!(person, Person::Thread { of: its, nth: its_nth, .. } if (*its, *its_nth) == (of, nth));
+        check(
+            is_its_own,
+            "a thread leaves, and its number is somebody else's",
+        );
+        true
+    }
     /// Moves the robust list head from a thread entry (`from`) to the process's own entry (`to`)
     /// when that thread takes over the process's number during `execve` (slice 4, 4.9).
     fn moves_robust_list(&mut self, from: Pid, to: Pid) {
@@ -2203,6 +2220,9 @@ impl<S: Sys> Member<S> {
     /// It's on its way out, and nobody finds it any more. Its signal state goes, so it isn't one of this
     /// process's threads any more. In the same hold its children become the oldest thread's that is left: see [`Children::thread_goes`].
     ///
+    /// Its number is free again in that hold of the family's lock. So whoever asks for it finds number and thread, or neither. A thread comes
+    /// like that too: see [`Member::has_a_thread`]. The first thread's number stays with the process, also if another one has it by now.
+    ///
     /// `Err` if it hasn't left, because it has children and another row is still being [sorted](Member::sorts). Then it finishes that one
     /// first, and asks again. Threads that are always new and always have children could overtake it again and again. Each of them
     /// has left by then, so somebody always gets on.
@@ -2217,16 +2237,26 @@ impl<S: Sys> Member<S> {
         } else {
             Numbered::ByItself
         };
-        self.signals
-            .thread_goes(at, its.nth, numbered, |at, oldest| {
-                if wrong!(AThreadKeepsItsChildren) {
-                    return Ok(());
-                }
-                let mut goes = Ok(());
-                let leaves = |all: &mut Children<S>| goes = all.thread_goes(its.nth, oldest, who);
-                (self.children).pulse(at, leaves, Children::all_is_told);
-                goes
-            })
+        let number = its.number();
+        let gone = (self.family.known).with(at, |known, at| {
+            self.signals
+                .thread_goes(at, its.nth, numbered, |at, oldest| {
+                    if wrong!(AThreadKeepsItsChildren) {
+                        return Ok(());
+                    }
+                    let mut goes = Ok(());
+                    let leaves =
+                        |all: &mut Children<S>| goes = all.thread_goes(its.nth, oldest, who);
+                    (self.children).pulse(at, leaves, Children::all_is_told);
+                    goes
+                })?;
+            let stays = wrong!(AThreadsNumberStaysTaken);
+            let is_its_own = known.leaves_with(number, self.pid, its.nth);
+            let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
+            Ok(is_free.then(|| known.forgets(number)))
+        })?;
+        drop(gone);
+        Ok(())
     }
     /// Sorts some of the children in this row into the oldest thread's, and tells those of them that want a signal then. This is one hold.
     /// Returns whether the row is done, whoever has done it. If not, the caller has to pause before the next one. Nobody can see how far it
@@ -2272,14 +2302,24 @@ impl<S: Sys> Member<S> {
             while !self.sorts(at, row) {}
         }
         while !self.sorts(at, its.row()) {}
+        self.forgets_its_number_late(at, its)
     }
-    /// The last of a thread that goes: its number is free again. The first thread's number stays with the process.
-    pub(crate) fn thread_has_gone(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
+    /// The planted mistake [`ANumberOutlivesItsThread`]: the thread has gone, its children have got another parent, and only now does its number go.
+    /// Without that mistake it does nothing.
+    pub(crate) fn forgets_its_number_late(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
         let number = its.number();
-        if number == self.pid || wrong!(AThreadsNumberStaysTaken) {
-            return;
+        if wrong!(ANumberOutlivesItsThread) && number != self.pid {
+            drop((self.family.known).with(at, |known, _| known.forgets(number)))
         }
-        drop((self.family.known).with(at, |known, _| known.forgets(number)))
+    }
+    /// Whether this number names somebody, and whether that thread is there, in one hold (used by the loom model).
+    #[cfg(test)]
+    pub(crate) fn finds_it_both_ways(&self, at: &mut At<'_, Top>, who: Tid) -> [bool; 2] {
+        (self.family.known).with(at, |known, at| {
+            let nth = known.find(who).and_then(|found| found.nth);
+            let is_there = nth.is_some_and(|nth| self.signals.has_an_entry(at, nth));
+            [nth.is_some(), is_there]
+        })
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
     ///
