@@ -6,7 +6,10 @@
 //!
 //! **What it can't see:** a sleep, and a long call. A thread that sleeps or ends lets go of its CPU in the same way as one that gives way.
 //! An alarm that is set always rings.
-use crate::sched::{Joins, PutAction, Rest, RunQueue, Seat, Wakes};
+use crate::{
+    sched::{Joins, PutAction, Rest, RunQueue, Seat, Wakes},
+    worked::Leaves,
+};
 use carrick_wire::{CpuId, Ticks};
 use loom::{
     sync::{
@@ -196,7 +199,7 @@ impl<const CPUS: usize> Machine<CPUS> {
                 }
                 Left::Gone => {
                     // SAFETY: the machine keeps its programs.
-                    queue.lets_go(unsafe { seat.as_ref() }, || Ticks(0));
+                    queue.lets_go(unsafe { seat.as_ref() }, Leaves::ForGood, || Ticks(0));
                     None
                 }
             };

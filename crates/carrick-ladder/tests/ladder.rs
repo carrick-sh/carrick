@@ -591,6 +591,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Getgroups
         | Call::Mincore
         | Call::Sigaltstack
+        | Call::Getrusage
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)

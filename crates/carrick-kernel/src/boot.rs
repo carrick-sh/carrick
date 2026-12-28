@@ -12,10 +12,10 @@ use crate::{
     sched::{
         CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
         hurry, inherits, leaves, may_run, out_if_alone, prepare, restrict, restrict_me, runs_here,
-        used, used_here,
+        usage, usage_here, usage_of,
     },
     time::Times,
-    worked::{Account, Used},
+    worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -169,8 +169,9 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, MembersL>) -> Option<Moved>,
     pub(crate) leaves: fn(&S::Seat, Moved, &mut At<'_, Top>),
     pub(crate) restrict_me: fn(CpuSet, &mut At<'_, Top>) -> bool,
-    pub(crate) used: fn(&Account, &mut At<'_, Drain>) -> Used,
-    pub(crate) used_here: fn() -> Used,
+    pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_here: fn() -> Usage,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -214,8 +215,9 @@ impl<A: Arch> Real<A> {
         restrict: restrict::<A, MembersL>,
         restrict_me: restrict_me::<A>,
         leaves: leaves::<A>,
-        used: used::<A>,
-        used_here: used_here::<A>,
+        usage: usage::<A>,
+        usage_of: usage_of::<A>,
+        usage_here: usage_here::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -307,13 +309,14 @@ impl<S: Sys> Kernel<S> {
         program: Option<Program<S>>,
         begin: Begin<S>,
     ) -> Result<Ref<Thread<S>>, NoMemory> {
-        let thread = Thread::new(self, id, (self.sched.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        let thread = Ref::new(at, self.threads, thread)?;
+        // It's large, so it's made where it stays.
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
+        let thread = Ref::made(at, self.threads, thread, |_| ())?;
         // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,

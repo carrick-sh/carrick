@@ -160,6 +160,8 @@ calls! {
     SchedGetaffinity,
     Getcpu,
     Sysinfo,
+    /// How long it has worked, and how much memory it had.
+    Getrusage,
     // Sockets.
     Socket,
     Getpeername,
@@ -235,6 +237,7 @@ pub mod x86_64 {
         SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
         SYS_GETTIMEOFDAY = 96 => Gettimeofday,
+        SYS_GETRUSAGE = 98 => Getrusage,
         SYS_SYSINFO = 99 => Sysinfo,
         SYS_GETUID = 102 => Getuid,
         SYS_GETGID = 104 => Getgid,
@@ -389,6 +392,7 @@ pub mod aarch64 {
         SYS_GETGID = 176 => Getgid,
         SYS_GETEGID = 177 => Getegid,
         SYS_GETTID = 178 => Gettid,
+        SYS_GETRUSAGE = 165 => Getrusage,
         SYS_SYSINFO = 179 => Sysinfo,
         SYS_SOCKET = 198 => Socket,
         SYS_GETPEERNAME = 205 => Getpeername,

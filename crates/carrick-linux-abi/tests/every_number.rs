@@ -108,7 +108,7 @@ mod libcs {
             SYS_NEWFSTATAT SYS_newfstatat,
             SYS_SCHED_SETAFFINITY SYS_sched_setaffinity, SYS_SCHED_GETAFFINITY SYS_sched_getaffinity,
             SYS_GETCPU SYS_getcpu, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
-            SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
+            SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo, SYS_GETRUSAGE SYS_getrusage,
             SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_GETGROUPS SYS_getgroups,
             SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
         };

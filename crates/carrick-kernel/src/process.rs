@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    ThisCpu, Thread, ThreadId,
+    ThisCpu, Thread, ThreadId, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -90,13 +90,14 @@ impl<S: Sys> Pooled for Process<S> {
 }
 impl<S: Sys> Process<S> {
     /// One without a thread. The container doesn't know it yet. `load` is how the load went, if it's over. That of
-    /// a copy is: its program has been running.
+    /// a copy is: its program has been running. `most_before` is how much memory counts for it already.
     pub(crate) fn new(
         id: ProcessId,
         role: Ref<dyn ProcessRole<S>>,
         space: Ref<Space<S>>,
         container: Ref<Container<S>>,
         load: Option<Result<(), StartError>>,
+        most_before: Pages,
     ) -> Process<S> {
         Process {
             id,
@@ -110,7 +111,7 @@ impl<S: Sys> Process<S> {
             }),
             space: Locked::new(CurrentSpace {
                 space: Some(space),
-                most_before: Pages(0),
+                most_before,
             }),
             role,
             container,
@@ -514,6 +515,10 @@ fn never_ran(why: StartError) -> End {
 }
 
 impl<S: Sys> Kernel<S> {
+    /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
+    pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
+        (self.sched.usage)(&process.account, at)
+    }
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
     /// hear of that, a moment before it is ended itself.
@@ -530,7 +535,14 @@ impl<S: Sys> Kernel<S> {
         let places = Places::new(at)?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
-        let process = Process::new(ProcessId::of(id), process, space, container.clone(), None);
+        let process = Process::new(
+            ProcessId::of(id),
+            process,
+            space,
+            container.clone(),
+            None,
+            Pages(0),
+        );
         let process = Ref::new(at, self.processes, process)?;
         let program = Program {
             process: process.clone(),
