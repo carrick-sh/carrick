@@ -418,4 +418,109 @@ mod tests {
             "failed duplicate bind unregistered cpu 0's kick listener"
         );
     }
+
+    /// For measuring only, and never to land: what a cancelled CPU looks like when it slept, and when it worked.
+    #[test]
+    fn experiment_where_a_cancelled_cpu_is() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+        let _alone = alone();
+        // `wfi; add x2, x2, #1; b .-8`, then `add x2, x2, #1; b .-4`, both with interrupts masked and none coming.
+        let sleeps = [0xd503_207fu32, 0x9100_0442, 0x17ff_fffe];
+        let works = [0x9100_0442u32, 0x17ff_ffff, 0];
+        for (what, code) in [("sleeps", sleeps), ("works", works)] {
+            let cpus = CpuCount::new(1).unwrap();
+            let cfg = VmConfig { cpus, ram: 4 << 20 };
+            let (hvf, _) = Hvf::create(&cfg, (), Arc::new(Silent)).unwrap();
+            let hvf = Arc::new(hvf);
+            write_code(hvf.ram(), bytes_of(&code));
+            let entry = EntryState {
+                pc: RAM_BASE.0,
+                record: 0,
+                registers: vec![],
+            };
+            let (_, mut seats) = Roster::new(cpus);
+            let cpu = hvf.bind(seats.remove(0), &entry).unwrap();
+            let handle = cpu.cpu;
+            // SAFETY: this thread's own name.
+            let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+            let (asked, answered) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let (asked2, answered2) = (asked.clone(), answered.clone());
+            const ROUNDS: u64 = 2000;
+            let looker = std::thread::spawn(move || {
+                let mut states = std::collections::BTreeMap::new();
+                let mut late = Vec::new();
+                for round in 1..=ROUNDS {
+                    std::thread::sleep(Duration::from_micros(200 + round % 7 * 100));
+                    // SAFETY: an empty record of numbers.
+                    let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+                    let mut count = (size_of_val(&info) / 4) as u32;
+                    // SAFETY: `info` has as many words as `count` says.
+                    let said = unsafe {
+                        libc::thread_info(
+                            port,
+                            libc::THREAD_BASIC_INFO as u32,
+                            (&raw mut info).cast(),
+                            &mut count,
+                        )
+                    };
+                    *states.entry((said, info.run_state)).or_insert(0) += 1;
+                    asked2.store(round, SeqCst);
+                    let start = Instant::now();
+                    // SAFETY: the CPU outlives this thread.
+                    check(unsafe { hv_vcpus_exit(&handle, 1) }).unwrap();
+                    let sent = start.elapsed();
+                    while answered2.load(SeqCst) < round {
+                        std::hint::spin_loop();
+                    }
+                    late.push((start.elapsed(), sent));
+                }
+                late.sort();
+                let nth = |n: usize| late[(late.len() - 1) * n / 100];
+                println!(
+                    "  thread states {states:?}; answered after (all, call) median {:?}, 99 % {:?}, most {:?}",
+                    nth(50),
+                    nth(99),
+                    nth(100)
+                );
+            });
+            let mut places = std::collections::BTreeMap::new();
+            let (mut reading, mut extra, mut last_exec) = (Duration::ZERO, 0, 0);
+            let (mut turned, mut count) = (0u64, 0);
+            let begin = Instant::now();
+            while answered.load(SeqCst) < ROUNDS {
+                // SAFETY: this thread's own CPU.
+                check(unsafe { hv_vcpu_run(handle) }).unwrap();
+                assert_eq!(cpu.exit_reason(), hv_exit_reason_t::CANCELED as u32);
+                let round = asked.load(SeqCst);
+                if round == answered.load(SeqCst) {
+                    extra += 1;
+                    continue;
+                }
+                let start = Instant::now();
+                let pc = cpu.get(PC).unwrap();
+                for register in [X30, X29, CPSR] {
+                    std::hint::black_box(cpu.get(register).unwrap());
+                }
+                for register in [SP_EL0, SP_EL1, TTBR0_EL1, TTBR1_EL1, TCR_EL1] {
+                    std::hint::black_box(cpu.get_special(register).unwrap());
+                }
+                reading += start.elapsed();
+                let now = cpu.get(X2).unwrap();
+                turned += u64::from(now != count);
+                count = now;
+                *places.entry(pc - RAM_BASE.0).or_insert(0) += 1;
+                // SAFETY: this thread's own CPU, and it writes one number.
+                check(unsafe { hv_vcpu_get_exec_time(handle, &mut last_exec) }).unwrap();
+                answered.store(round, SeqCst);
+            }
+            println!(
+                "{what}: places {places:x?}, it had gone on in {turned} of {ROUNDS} (x2 = {count}), stray cancels {extra}, nine registers take {:?}, it ran {:?} of {:?}",
+                reading / ROUNDS as u32,
+                Duration::from_nanos(last_exec),
+                begin.elapsed()
+            );
+            looker.join().unwrap();
+        }
+    }
 }
