@@ -1,6 +1,7 @@
 //! Several threads in one process: how they come and go, and what a wait finds at a number in their memory. `programs/two_threads.rs` asks
 //! real Linux. Here a test holds a thread wherever it wants, so each order happens each time.
 use super::*;
+use carrick_kernel::Linked;
 
 const EXIT: u64 = 60;
 const GETPGID: u64 = 121;

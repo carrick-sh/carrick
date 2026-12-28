@@ -13,8 +13,8 @@ use carrick_guest_linux::{
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Linked, Named, Personality, Real, Roles,
+    ThreadRole, Trouble, drain_here, run,
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
@@ -973,13 +973,13 @@ where
         toy.load(cx, what)
     }
 }
+impl<S: Sys> Named for Sleeper<S> {
+    const NAME: PersonalityName = SLEEPER;
+}
 impl<S: Sys> Personality<S> for Sleeper<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SLEEPER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

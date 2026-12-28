@@ -16,7 +16,7 @@ fn a_large_frame_is_named() {
     let says = String::from_utf8_lossy(&lint.stderr);
     for cpu in CPUS {
         let begins = format!(
-            "kernel-test, {}: carrick_ladder::toy::go_down_at_once takes ",
+            "kernel-test, {}: carrick_toy::go_down_at_once takes ",
             cpu.name
         );
         let bytes = says.lines().find_map(|line| {

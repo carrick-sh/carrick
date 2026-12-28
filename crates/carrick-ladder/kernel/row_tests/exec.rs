@@ -186,10 +186,10 @@ impl Exec {
         })
     }
 }
+impl Named for Exec {
+    const NAME: PersonalityName = EXEC;
+}
 impl Personality<Machine> for Exec {
-    fn name(&self) -> PersonalityName {
-        EXEC
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

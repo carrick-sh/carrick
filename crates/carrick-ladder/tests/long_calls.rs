@@ -1,7 +1,7 @@
 //! What a long call does for others. The kernel is whole, with Linux, and on the fake CPU, whose host can hold a call in the
 //! middle.
 use carrick_guest_linux::Linux;
-use carrick_kernel::run;
+use carrick_kernel::{Linked, run};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Step},

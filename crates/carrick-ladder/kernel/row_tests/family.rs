@@ -403,10 +403,10 @@ impl Kin {
         panic!("nobody else has had this CPU")
     }
 }
+impl Named for Kin {
+    const NAME: PersonalityName = KIN;
+}
 impl Personality<Machine> for Kin {
-    fn name(&self) -> PersonalityName {
-        KIN
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

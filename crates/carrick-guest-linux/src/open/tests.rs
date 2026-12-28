@@ -568,7 +568,8 @@ fn an_open_file_knows_its_flags() {
 fn a_failed_open_leaves_no_number_behind() {
     use crate::Linux;
     use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
+        Trouble, run,
     };
     use carrick_ladder::{
         fake_cpu::FakeCpu,
@@ -595,10 +596,10 @@ fn a_failed_open_leaves_no_number_behind() {
     impl carrick_mem::Pooled for ShortThread {
         fn last(&mut self, _: &mut At<'_, Drain>) {}
     }
+    impl Named for ShortOpen {
+        const NAME: PersonalityName = LINUX;
+    }
     impl Personality<Real<FakeCpu>> for ShortOpen {
-        fn name(&self) -> PersonalityName {
-            LINUX
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,

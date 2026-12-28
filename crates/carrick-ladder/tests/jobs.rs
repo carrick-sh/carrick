@@ -4,7 +4,9 @@
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
 use carrick_arch::{Arch, KernelStack, Ticks};
-use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
+use carrick_kernel::{
+    AllIdle, Cx, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, run,
+};
 use carrick_ladder::{
     alone::{alone, stops},
     barrier::Barrier,
@@ -918,10 +920,10 @@ impl Loads<Machine> for Leaver {
         toy.load(cx, what)
     }
 }
+impl Named for Leaver {
+    const NAME: PersonalityName = LEAVER;
+}
 impl Personality<Machine> for Leaver {
-    fn name(&self) -> PersonalityName {
-        LEAVER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1576,13 +1578,13 @@ where
         toy.load(cx, &stuck)
     }
 }
+impl<S: Sys> Named for Hoarder<S> {
+    const NAME: PersonalityName = HOARDER;
+}
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        HOARDER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1774,13 +1776,13 @@ where
         Ok(())
     }
 }
+impl<S: Sys> Named for Sharer<S> {
+    const NAME: PersonalityName = SHARER;
+}
 impl<S: Sys> Personality<S> for Sharer<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SHARER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

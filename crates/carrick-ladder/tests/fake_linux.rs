@@ -3,8 +3,8 @@ use carrick_arch::{Arch, CpuId, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Launch, Linked, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -98,13 +98,13 @@ const RAM: u64 = 64 << 20;
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Thief<S> {
+    const NAME: PersonalityName = TOY;
+}
 impl<S: Sys> Personality<S> for Thief<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -5711,10 +5711,10 @@ const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 15 | 1 << 17;
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<const LAUNCHES: bool> Named for Short<LAUNCHES> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

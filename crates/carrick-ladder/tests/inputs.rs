@@ -2,7 +2,7 @@
 //! CPU. The programs are the toy's.
 use carrick_arch::{PAGE, Pages, Rights, Ticks, UserVa, VaRange};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Personality, Process,
+    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Named, Personality, Process,
     ProcessRole, Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
 };
 use carrick_ladder::{
@@ -761,13 +761,13 @@ fn mid_map<S: Sys>(cx: &mut Cx<'_, S>, start: u64, pages: usize, write: bool) {
         .expect("map");
 }
 
+impl<S: Sys> Named for MidPersonality<S> {
+    const NAME: PersonalityName = MID;
+}
 impl<S: Sys> Personality<S> for MidPersonality<S>
 where
     S: Sys<A = FakeCpu>,
 {
-    fn name(&self) -> PersonalityName {
-        MID
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

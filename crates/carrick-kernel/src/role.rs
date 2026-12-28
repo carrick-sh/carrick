@@ -72,7 +72,6 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
 }
 
 pub trait Personality<S: Sys>: Send + Sync {
-    fn name(&self) -> PersonalityName;
     /// It lives as long as the machine, so its pools and tables do too.
     ///
     /// The launch can still fail after this, and then no thread ever comes that could call
@@ -85,15 +84,32 @@ pub trait Personality<S: Sys>: Send + Sync {
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
 
+/// What a launch asks for, and what a kernel file says it has. A kind of personality has one name, and it stands nowhere else.
+pub trait Named {
+    const NAME: PersonalityName;
+}
+/// A personality that a kernel file can name: [`kernel!`](crate::kernel).
+pub trait Linked<S: Sys>: Named {
+    /// Makes it, with whatever it needs, and hands it to [`Kinds::add`].
+    ///
+    /// # Errors
+    /// If there is no memory.
+    fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>;
+}
+
+struct Kind<S: Sys> {
+    name: PersonalityName,
+    personality: &'static dyn Personality<S>,
+}
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
-    kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
+    kinds: [Option<Kind<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
 }
 impl<S: Sys> Kinds<S> {
     pub(crate) fn new(random: &'static Random<S>) -> Self {
         Kinds {
-            kinds: [None; MAX_PERSONALITIES],
+            kinds: [const { None }; MAX_PERSONALITIES],
             random,
         }
     }
@@ -106,20 +122,29 @@ impl<S: Sys> Kinds<S> {
         must(Cursor::new(&bytes).take(), "as long as both numbers")
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
-        self.each().find(|kind| kind.name() == name)
+        let mut kinds = self.kinds.iter().flatten();
+        kinds
+            .find(|kind| kind.name == name)
+            .map(|kind| kind.personality)
     }
     pub(crate) fn each(&self) -> impl Iterator<Item = &'static dyn Personality<S>> {
-        self.kinds.iter().copied().flatten()
+        self.kinds.iter().flatten().map(|kind| kind.personality)
     }
-    /// Keeps it for ever.
-    pub fn add<P: Personality<S> + 'static>(
+    /// Keeps it for ever. Whoever launches a program finds it by its [`NAME`](Named::NAME).
+    pub fn add<P: Personality<S> + Named + 'static>(
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
     ) -> Result<(), NoMemory> {
+        let first = self.kinds.first().and_then(|kind| kind.as_ref());
+        let name = match first {
+            Some(first) if wrong!(TheSecondKindHasTheFirstName) => first.name,
+            Some(_) | None => P::NAME,
+        };
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
-        *place = Some(S::memory().keep(at, p)?);
+        let personality = S::memory().keep(at, p)?;
+        *place = Some(Kind { name, personality });
         Ok(())
     }
 }

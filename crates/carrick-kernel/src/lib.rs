@@ -12,6 +12,7 @@ mod fork;
 mod host;
 mod idle;
 mod job;
+mod kernel_file;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use drain::*;
 pub use fork::*;
 pub use host::*;
 pub use idle::*;
+pub use kernel_file::file;
 pub use panic::*;
 pub use process::*;
 pub use role::*;

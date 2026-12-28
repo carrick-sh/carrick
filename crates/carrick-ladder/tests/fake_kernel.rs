@@ -1,9 +1,9 @@
 //! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
 use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Personality,
-    Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run,
-    run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Named,
+    Personality, Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble,
+    drain_here, run, run_with,
 };
 use carrick_ladder::{
     alone::alone,
@@ -176,10 +176,10 @@ struct Hosted {
     threads: Pool<Role>,
     processes: Pool<Role>,
 }
+impl Named for Hosted {
+    const NAME: PersonalityName = NAME;
+}
 impl Personality<Machine> for Hosted {
-    fn name(&self) -> PersonalityName {
-        NAME
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -974,10 +974,10 @@ impl Pooled for ProbeRole {
 struct Probe {
     roles: Pool<ProbeRole>,
 }
+impl Named for Probe {
+    const NAME: PersonalityName = PROBE;
+}
 impl Personality<Machine> for Probe {
-    fn name(&self) -> PersonalityName {
-        PROBE
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

@@ -814,10 +814,10 @@ impl Rows {
         Ok(Role { keeps, rings })
     }
 }
+impl Named for Rows {
+    const NAME: PersonalityName = ROW;
+}
 impl Personality<Machine> for Rows {
-    fn name(&self) -> PersonalityName {
-        ROW
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
