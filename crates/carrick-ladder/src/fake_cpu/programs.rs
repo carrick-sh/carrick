@@ -287,7 +287,7 @@ fn reach_word<R>(at: u64, access: Access, f: impl FnOnce(&AtomicU64) -> R) -> Re
     let outside = Trap::Fault(UserFault::OutOfReach { va: at, access });
     let va = UserVa::new(at).ok_or(outside)?;
     if !at.is_multiple_of(8) {
-        return Err(Trap::Fault(UserFault::Unaligned { va: at }));
+        return Err(Trap::Fault(UserFault::Unaligned { va: Some(at) }));
     }
     let word = reach(at, 8, access, |there| {
         f(there.view(0).expect("eight aligned bytes"))

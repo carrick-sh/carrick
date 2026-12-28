@@ -341,9 +341,9 @@ mod x86_impl {
                     with(Signal::SIGSEGV, SigCode::KERNEL, Word::ZERO, cause)
                 }
                 UserFault::Stack => with(Signal::SIGBUS, SigCode::KERNEL, Word::ZERO, cause),
-                // The CPU doesn't say where.
-                UserFault::Unaligned { .. } => {
-                    with(Signal::SIGBUS, SigCode::BUS_ADRALN, Word::ZERO, cause)
+                UserFault::Unaligned { va } => {
+                    let its = va.map_or(Word::ZERO, Word::from);
+                    with(Signal::SIGBUS, SigCode::BUS_ADRALN, its, cause)
                 }
             },
         }
@@ -659,7 +659,7 @@ mod arm64_impl {
                 UserFault::Unaligned { va } => {
                     /// Memory that the program reads or writes. The others are the stack pointer and the program counter.
                     const DATA: u64 = 0x24;
-                    let its = Word::from(va);
+                    let its = va.map_or(Word::ZERO, Word::from);
                     Mistake {
                         signal: Signal::SIGBUS,
                         code: SigCode::BUS_ADRALN,

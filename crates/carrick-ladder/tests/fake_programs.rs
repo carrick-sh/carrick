@@ -930,7 +930,7 @@ fn a_page_that_may_not_run_faults() {
                         access,
                     },
                 ),
-                (0x1004, UserFault::Unaligned { va: 0x1004 }),
+                (0x1004, UserFault::Unaligned { va: Some(0x1004) }),
             ] {
                 assert_eq!(run(at).0, Trap::Fault(why))
             }

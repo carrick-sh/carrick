@@ -88,7 +88,7 @@ fn each_mistake_has_its_signal_on_x86() {
         ("the stack", cpu(UserFault::Stack, 12, 0), 7, 128, 0),
         (
             "alignment",
-            cpu(UserFault::Unaligned { va: 0 }, 17, 0),
+            cpu(UserFault::Unaligned { va: None }, 17, 0),
             7,
             1,
             0,
@@ -192,7 +192,7 @@ fn each_mistake_has_its_signal_on_arm64() {
         mistake(cpu(out, there)),
         wants(11, 1, !0xff, nothing, !0xff)
     );
-    let unaligned = UserFault::Unaligned { va: TOUCHED };
+    let unaligned = UserFault::Unaligned { va: Some(TOUCHED) };
     for (class, shown) in [
         (class(0x24, 0b10_0001), TOUCHED),
         (class(0x26, 0), 0),

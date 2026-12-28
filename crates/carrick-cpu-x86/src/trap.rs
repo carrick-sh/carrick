@@ -40,7 +40,7 @@ pub(crate) fn from_user(cause: u64, error: u64, address: u64) -> Option<Trap> {
         13 => UserFault::GeneralProtection,
         16 | 19 => UserFault::Float,
         // A program that has set the AC flag. The CPU doesn't say which address.
-        17 => UserFault::Unaligned { va: 0 },
+        17 => UserFault::Unaligned { va: None },
         // The rest need something that programs don't get: a task, a debug register, a protection
         // key.
         _ => return None,
@@ -121,7 +121,7 @@ mod tests {
             (12, UserFault::Stack),
             (13, UserFault::GeneralProtection),
             (16, UserFault::Float),
-            (17, UserFault::Unaligned { va: 0 }),
+            (17, UserFault::Unaligned { va: None }),
             (19, UserFault::Float),
         ];
         for cause in (0..SYSCALL).filter(|&cause| cause != PAGE_FAULT) {

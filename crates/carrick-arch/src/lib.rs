@@ -271,8 +271,11 @@ pub enum UserFault {
     GeneralProtection,
     /// The same, for an address that it took from the stack pointer.
     Stack,
+    /// `None` if the CPU doesn't say where. x86-64 never does.
+    ///
+    /// Bare: an address that no [`UserVa`] may hold, as in `OutOfReach`.
     Unaligned {
-        va: u64,
+        va: Option<u64>,
     },
     /// An address outside the user half, which a [`UserVa`] can't hold.
     OutOfReach {

@@ -34,8 +34,8 @@ pub(crate) fn from_user(syndrome: u64, address: u64, sp: u64) -> Option<Trap> {
             return refused(syndrome, va, Access::Write);
         }
         0x24 => return refused(syndrome, va, Access::Read),
-        0x22 => UserFault::Unaligned { va },
-        0x26 => UserFault::Unaligned { va: sp },
+        0x22 => UserFault::Unaligned { va: Some(va) },
+        0x26 => UserFault::Unaligned { va: Some(sp) },
         0x18 => reads_id(syndrome).map_or(UserFault::Undefined, UserFault::ReadsId),
         0x2c => UserFault::Float,
         0x30 | 0x34 | 0x3c => UserFault::Breakpoint,
@@ -76,7 +76,7 @@ fn refused(syndrome: u64, va: u64, access: Access) -> Option<Trap> {
             Some(va) => Trap::PageFault { va, access },
             None => Trap::Fault(UserFault::OutOfReach { va, access }),
         }),
-        _ if kind == ALIGNMENT => Some(Trap::Fault(UserFault::Unaligned { va })),
+        _ if kind == ALIGNMENT => Some(Trap::Fault(UserFault::Unaligned { va: Some(va) })),
         // The memory itself failed, or an entry was nonsense.
         _ => None,
     }
@@ -182,8 +182,8 @@ mod tests {
             (0x00, UserFault::Undefined),
             (0x07, UserFault::Undefined),
             (0x18, UserFault::Undefined),
-            (0x22, UserFault::Unaligned { va: 8 }),
-            (0x26, UserFault::Unaligned { va: 0x99 }),
+            (0x22, UserFault::Unaligned { va: Some(8) }),
+            (0x26, UserFault::Unaligned { va: Some(0x99) }),
             (0x2c, UserFault::Float),
             (0x30, UserFault::Breakpoint),
             (0x32, UserFault::Step),
@@ -192,6 +192,6 @@ mod tests {
             assert_eq!(fault(class), Some(Trap::Fault(want)), "{class:#x}");
         }
         let unaligned = from_user(syndrome(0x24, ALIGNMENT), 5, 0);
-        assert_eq!(unaligned, Some(Trap::Fault(UserFault::Unaligned { va: 5 })));
+        assert_eq!(unaligned, Some(Trap::Fault(UserFault::Unaligned { va: Some(5) })));
     }
 }
