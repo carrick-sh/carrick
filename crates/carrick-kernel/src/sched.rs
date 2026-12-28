@@ -17,15 +17,15 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
-    stumbling, wrong,
+    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind, check,
+    must, stop, stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
     cmp::Ordering,
     hint::{black_box, spin_loop},
     marker::PhantomData,
-    mem::{self, ManuallyDrop},
+    mem::{self, ManuallyDrop, offset_of},
     ptr::{self, NonNull},
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
@@ -688,6 +688,8 @@ pub struct Seat {
     /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until it [`may_run`].
     thread: Cell<*const ()>,
     state: Cell<SeatState>,
+    /// How many turns on a CPU it has begun. Nobody in the kernel reads it. A tool on the host reads the stack between two looks at it.
+    turns: AtomicU64,
     /// Its neighbours in the run queue, which only change under that one's lock. The first one there has nobody
     /// before it, and neither has one that isn't there.
     before: Cell<Option<NonNull<Seat>>>,
@@ -742,7 +744,9 @@ enum QueueOf {
     Common,
     Cpu(CpuId),
 }
+/// A tool on the host reads it too, so it's one byte whatever the compiler thinks: [`Seat::shown_to`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum SeatState {
     /// It has never run, or it runs. Either way nobody may queue it.
     Away,
@@ -757,6 +761,16 @@ unsafe impl Sync for Seat {}
 // SAFETY: as above. `thread` is a count, which may go anywhere.
 unsafe impl Send for Seat {}
 impl Seat {
+    /// Fills in what `map` says of a thread's seat, which lies `behind` its links.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) const fn shown_to(map: &mut ThreadMap, behind: usize) {
+        map.saved = (behind + offset_of!(Seat, saved)) as u64;
+        map.state = (behind + offset_of!(Seat, state)) as u64;
+        map.turns = (behind + offset_of!(Seat, turns)) as u64;
+        map.away = SeatState::Away as u64;
+        map.queued = SeatState::Queued as u64;
+    }
     /// For a thread that hasn't been started.
     pub(crate) fn new() -> Seat {
         Seat {
@@ -764,6 +778,7 @@ impl Seat {
             stack: Cell::new(None),
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
+            turns: AtomicU64::new(0),
             before: Cell::new(None),
             next: Cell::new(None),
             order: Cell::new(Order(0)),
@@ -3010,6 +3025,11 @@ impl<A: Arch> Desk<A> {
             (this, this.thread::<A>().as_ref())
         };
         this.state.set(SeatState::Away);
+        // Release: whoever sees this turn sees the state as well. The switch below has a barrier, so nothing on its stack changes before.
+        let turns = this.turns.load(Relaxed).wrapping_add(1);
+        if !wrong!(ATurnLeavesNoTrace) {
+            this.turns.store(turns, Release)
+        }
         if !wrong!(OnlyItsFirstCpuIsKnown) || thread.space.load(Relaxed).is_null() {
             this.cpu.moved_to(self.cpu.id())
         }
