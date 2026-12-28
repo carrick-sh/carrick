@@ -6107,6 +6107,39 @@ fn a_page_comes_back_into_a_pocket() {
     })
 }
 
+/// While memory is short, a page that comes back goes to all, and no CPU keeps it. So a program that takes the last page and gives it back, over
+/// and over, asks each CPU for its pocket once at most, and not each time. A CPU that has a pocket already keeps that until somebody asks.
+#[test]
+fn a_page_begins_no_pocket_while_memory_is_short() {
+    alone("a_page_begins_no_pocket_while_memory_is_short", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let short = frames.all().0 / 16;
+            let mut pages = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > short {
+                pages.push(frames.take(&mut cx.at).expect("there is memory"))
+            }
+            OneEach::set_pocket_limit(Pages(8));
+            let nobody = |cx: &mut Cx| frames.pocket_mask(&mut cx.at).is_empty();
+            for _ in 0..1000 {
+                let page = frames.take(&mut cx.at).expect("there is memory");
+                assert!(nobody(cx), "a refill, and memory is short");
+                drop(page);
+                cx.drain();
+                assert!(nobody(cx), "a CPU keeps one of the last pages")
+            }
+            // A sixteenth and two more: now a page may stay.
+            pages.truncate(pages.len() - 3);
+            cx.drain();
+            assert!(!nobody(cx), "there is enough, and no page stays");
+            frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
+            drop(pages);
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
 /// CPU 1 has an entry for a page. CPU 0 unmaps it, and its next page is the very same one, straight from its pocket. By then no CPU may
 /// remember where the page was, although nobody has taken a lock since.
 #[test]

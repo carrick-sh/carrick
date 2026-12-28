@@ -48,6 +48,8 @@ std::thread_local! {
     static FAST_CHECKS: Cell<u32> = const { Cell::new(0) };
     /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
     static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// The scheduler of this order, if it has one. Only one thread may sleep there.
+    static DESK: Cell<Option<Desk>> = const { Cell::new(None) };
     /// Optional Loom atomic flag set when `others_run` runs (for `Goes::Late` tests).
     #[cfg(carrick_planted)]
     static LATE_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -57,6 +59,16 @@ loom::thread_local! {
     static LIST: DrainList = DrainList::new();
     static HELD: Cell<u32> = Cell::new(0);
     static CPU: Cell<usize> = Cell::new(0);
+}
+/// What a scheduler hears of a thread that sleeps. A scenario without one has none, and then a CPU whose thread sleeps just stands still.
+#[derive(Clone, Copy)]
+pub struct Desk {
+    /// Its thread is about to sleep, and the CPU has nobody else.
+    pub sleeps: fn(),
+    /// The thread that sleeps may run again. Whoever has woken it says so.
+    pub is_queued: fn(),
+    /// The thread goes on.
+    pub comes: fn(),
 }
 loom::lazy_static! {
     static ref KERNEL: Mutex<()> = Mutex::new(());
@@ -251,8 +263,14 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
+            if let Some(desk) = DESK.get() {
+                (desk.sleeps)()
+            }
             while !seat.queued.swap(false, SeqCst) {
                 park()
+            }
+            if let Some(desk) = DESK.get() {
+                (desk.comes)()
             }
         }
         let cpu = seat.moves_to.get();
@@ -267,6 +285,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
         let thread = thread.expect("I5: queued before its registers were saved");
+        if let Some(desk) = DESK.get() {
+            (desk.is_queued)()
+        }
         // From here on it may run, and save them again.
         assert!(!seat.queued.swap(true, queues()), "I5: queued twice");
         thread.unpark();
@@ -354,6 +375,11 @@ pub fn set_tries(n: u32) {
 pub fn fast_checks() -> u32 {
     FAST_CHECKS.get()
 }
+/// From now on, in this order.
+#[allow(dead_code, reason = "only the kernel's models have a scheduler")]
+pub fn set_desk(desk: Desk) {
+    DESK.set(Some(desk))
+}
 pub fn set_wait_once() {
     WAIT_ONCE.set(true)
 }
@@ -384,6 +410,7 @@ fn begin() {
     TRIES.set(0);
     FAST_CHECKS.set(0);
     WAIT_ONCE.set(false);
+    DESK.set(None);
     #[cfg(carrick_planted)]
     LATE_FLAG.with(|f| *f.borrow_mut() = None);
 }

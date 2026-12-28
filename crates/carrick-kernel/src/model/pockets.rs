@@ -2,21 +2,32 @@
 //! only takes are in `memory.rs`. This has the orders in which a page comes back just as somebody wants memory.
 //!
 //! The rules are at `Frames::pockets_it` and `pockets_in_a_hold` in `carrick-mem`, and they run here as they are. No kernel has a pocket yet.
-//! So what a CPU does between two pieces of work, [`catches_up`], and before it sleeps, [`rests`], is written down here, in the order that the
-//! kernel has to keep.
+//! So what a CPU does between two pieces of work, [`catches_up`], is written down here, in the order that the kernel has to keep. A CPU may
+//! sleep with a full pocket: whoever wants that memory wakes it.
 use super::{
     machine::{
         beside, enable_pockets, faults, idle_until_wake, join_the_last, reach, register_wake, runs,
         take_wake, wait_for, wake_cpu,
     },
     memory::{Frame, pocket_over, take, take_filler_after_refill, with_pocket_12},
-    platform::{Loom, top, whole},
+    platform::{Desk, Loom, set_desk, top, whole},
 };
-use crate::drain_here;
+use crate::{
+    drain_here,
+    sched::{Joins, Question, Rest, RunQueue, Seat, Wakes},
+};
 use carrick_arch::Pages;
 use carrick_mem::{Buffer, Note, Sys};
+use carrick_sync::{CpuL, Locked};
+use carrick_wire::CpuId;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::{sync::Arc, vec::Vec};
+use std::{
+    boxed::Box,
+    cell::Cell,
+    ptr::{NonNull, null},
+    sync::Arc,
+    vec::Vec,
+};
 
 // Each has at least one more CPU, which answers until it hears that the scenario is over.
 scenarios! {
@@ -24,7 +35,7 @@ scenarios! {
     a_full_pocket_gives_half_after_the_question = half_after_the_question::<SHIPS>, Some(2), Some(2);
     two_in_line_while_pages_come_back = two_in_line::<SHIPS>, Some(2), Some(2);
     a_program_ends_into_a_pocket = ends_into_a_pocket::<SHIPS>, Some(2), Some(2);
-    a_page_comes_back_just_before_a_sleep = just_before_a_sleep::<SHIPS>, Some(2), Some(2);
+    all_sleep_and_a_question_is_out = all_sleep::<SHIPS>, Some(3), Some(3);
 }
 
 fn drains<const SHIPS: bool>() {
@@ -39,23 +50,21 @@ fn catches_up<const SHIPS: bool>() {
     drains::<SHIPS>();
     answers::<SHIPS>()
 }
-/// The list first, or a page would come into a pocket that was just emptied.
-fn rests<const SHIPS: bool>() {
+/// The scenario is over, and nothing may be left.
+fn gives_all<const SHIPS: bool>() {
     drains::<SHIPS>();
-    let frames = &Loom::<SHIPS>::memory().frames;
-    frames.empty_pocket_before_sleep(&mut top());
-    frames.check_pocket_is_empty()
+    (Loom::<SHIPS>::memory().frames).empty_pocket(&mut top());
 }
-/// This CPU has nothing to do but to answer, until the scenario is over.
+/// This CPU has nothing to do but to answer, until the scenario is over. It sleeps with whatever is in its pocket.
 fn answers_until<const SHIPS: bool>(over: &AtomicBool) {
     loop {
         catches_up::<SHIPS>();
         if over.load(SeqCst) {
             break;
         }
-        rests::<SHIPS>();
         idle_until_wake()
     }
+    gives_all::<SHIPS>()
 }
 fn is_over(over: &AtomicBool) {
     over.store(true, SeqCst);
@@ -115,7 +124,7 @@ fn half_after_the_question<const SHIPS: bool>() {
         reach::<SHIPS>(3);
         answers_until::<SHIPS>(&its);
         drop(two);
-        rests::<SHIPS>()
+        gives_all::<SHIPS>()
     });
     wait_for::<SHIPS>(1);
     let filler = take_filler_after_refill::<SHIPS>();
@@ -148,7 +157,7 @@ fn two_in_line<const SHIPS: bool>() {
         answers::<SHIPS>();
         answers_until::<SHIPS>(&its);
         drop(others);
-        rests::<SHIPS>()
+        gives_all::<SHIPS>()
     });
     wait_for::<SHIPS>(1);
     let filler = take_filler_after_refill::<SHIPS>();
@@ -209,27 +218,95 @@ fn ends_into_a_pocket<const SHIPS: bool>() {
     pocket_over(all)
 }
 
-/// CPU 1 lets go of a page as the last thing before it sleeps, and nobody wakes it for that. CPU 0 comes afterwards and wants all four.
-fn just_before_a_sleep<const SHIPS: bool>() {
+// Loom runs all its threads on one, so this belongs to the whole machine.
+std::thread_local! {
+    /// This order's [`Queue`].
+    static QUEUE: Cell<*const ()> = const { Cell::new(null()) };
+}
+/// The scheduler's own run queue, and the thread that CPU 0 runs. That one may run nowhere else.
+struct Queue<const SHIPS: bool> {
+    queue: Locked<RunQueue, CpuL, Loom<SHIPS>>,
+    seat: Seat,
+}
+fn queue<const SHIPS: bool, R>(f: impl FnOnce(&mut RunQueue, NonNull<Seat>) -> R) -> R {
+    // SAFETY: the scenario made it for this order, and keeps it to its end.
+    let its = unsafe { &*QUEUE.get().cast::<Queue<SHIPS>>() };
+    let seat = NonNull::from(&its.seat);
+    its.queue.with(&mut top(), |queue, _| f(queue, seat))
+}
+/// This CPU finds no work, and goes to sleep as `Desk::next` does. Says whether it sleeps.
+fn sleeps<const SHIPS: bool>(cpu: CpuId) -> bool {
+    // SAFETY: as in `queue`.
+    let its = unsafe { &*QUEUE.get().cast::<Queue<SHIPS>>() };
+    let rest = its.queue.with(&mut top(), |queue, at| {
+        let question = match Loom::<SHIPS>::memory().frames.a_question_is_out(at) {
+            true => Question::IsOut,
+            false => Question::No,
+        };
+        queue.sleep(cpu, Wakes::IfAnotherWants, 0, |_| false, question)
+    });
+    assert!(
+        !matches!(rest, Rest::ForEver(_)),
+        "the machine is over, and a CPU has the memory that a program waits for"
+    );
+    rest != Rest::No
+}
+
+/// CPU 1 sleeps, or is about to, with free pages in its pocket. CPU 0's program wants one, asks for them and sleeps. So all CPUs sleep, and
+/// whichever is the last must know that this isn't the end: CPU 1 has been woken, and brings the page.
+fn all_sleep<const SHIPS: bool>() {
+    const ZERO: CpuId = CpuId(0);
+    const ONE: CpuId = CpuId(1);
     let (world, all) = with_pocket_12::<SHIPS>(4);
+    let new = Box::into_raw(Box::new(Queue::<SHIPS> {
+        queue: Locked::new(RunQueue::new(2)),
+        seat: Seat::saved(1),
+    }));
+    QUEUE.set(new.cast_const().cast());
+    let over = Arc::new(AtomicBool::new(false));
+    let its = Arc::clone(&over);
     beside::<SHIPS>(move || {
         runs(world.me(1));
+        register_wake();
         let page = take::<SHIPS>().expect("a pocket of 4");
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
+        loop {
+            catches_up::<SHIPS>();
+            if its.load(SeqCst) {
+                break;
+            }
+            if sleeps::<SHIPS>(ONE) {
+                idle_until_wake();
+                queue::<SHIPS, _>(|queue, _| queue.awake(ONE))
+            }
+        }
         drop(page);
-        rests::<SHIPS>();
-        reach::<SHIPS>(3)
+        gives_all::<SHIPS>()
     });
     wait_for::<SHIPS>(1);
     let filler = take_filler_after_refill::<SHIPS>();
+    set_desk(Desk {
+        sleeps: || _ = sleeps::<SHIPS>(ZERO),
+        is_queued: || {
+            queue::<SHIPS, _>(|queue, seat| {
+                // SAFETY: it sleeps, and only its one waker puts it there.
+                let _ = unsafe { queue.put(seat, Joins::AtTheEnd) };
+            })
+        },
+        comes: || {
+            queue::<SHIPS, _>(|queue, seat| {
+                queue.awake(ZERO);
+                assert_eq!(queue.takes(ZERO).0, Some(seat), "it was queued")
+            })
+        },
+    });
     reach::<SHIPS>(2);
-    wait_for::<SHIPS>(3);
-    let pages: Vec<_> = (0..4).map(|_| take::<SHIPS>()).collect();
-    assert!(
-        pages.iter().all(Option::is_some),
-        "no memory, and a CPU sleeps with it"
-    );
-    drop((pages, filler));
-    pocket_over(all)
+    let page = take::<SHIPS>();
+    assert!(page.is_some(), "no memory, and a CPU sleeps with it");
+    is_over(&over);
+    drop((page, filler));
+    pocket_over(all);
+    // SAFETY: it came from a box above, and nobody uses it any more.
+    drop(unsafe { Box::from_raw(new) })
 }

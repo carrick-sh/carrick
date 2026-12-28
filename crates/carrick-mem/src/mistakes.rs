@@ -1181,16 +1181,19 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle"
             says "a thread sleeps for ever"];
-    /// A CPU goes to sleep without emptying its pocket first.
-    NobodyEmptiesPocketBeforeSleep => [
-        "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket",
-        "carrick-kernel model::memory::ships::a_pocket_holder_empties_before_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket",
-        "carrick-kernel model::pockets::many::a_page_comes_back_just_before_a_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket",
-        "carrick-kernel model::pockets::ships::a_page_comes_back_just_before_a_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket"];
+    /// Whoever wants memory asks all CPUs for their pockets, and wakes only those that run a program.
+    OnlyABusyCpuIsWoken => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pockets::many::all_sleep_and_a_question_is_out"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pockets::ships::all_sleep_and_a_question_is_out"
+            says "a thread sleeps for ever"];
+    /// Memory is short, and a page that comes back stays with its CPU all the same. Whoever wants it has to wake that CPU, each time.
+    TheLastPageBeginsAPocket => ["carrick-ladder a_page_begins_no_pocket_while_memory_is_short"
+        says "a CPU keeps one of the last pages"];
     /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
     RefillWhileLineWaits => [
         "carrick-kernel model::memory::many::a_refill_beside_a_line"

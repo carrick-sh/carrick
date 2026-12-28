@@ -54,7 +54,6 @@ scenarios! {
     a_shared_touch_beside_munmap = shared_touch_beside_munmap::<SHIPS>, Some(2), Some(2);
     a_shared_touch_beside_fork = shared_touch_beside_fork::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_that_is_idle = pocket_holder_idle::<SHIPS>, Some(2), Some(2);
-    a_pocket_holder_empties_before_sleep = pocket_holder_before_sleep::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_that_computes = pocket_holder_computes::<SHIPS>, Some(2), Some(2);
     a_refill_in_the_middle = pocket_refill_in_middle::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_taking_its_last_page = pocket_holder_last_page::<SHIPS>, Some(2), Some(2);
@@ -867,35 +866,6 @@ fn pocket_holder_idle<const SHIPS: bool>() {
     );
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
-    drop((got, filler));
-    pocket_over(all);
-}
-
-/// Recommended `Desk::next` rule: CPU 1 empties its pocket before going to sleep and verifies it
-/// with `check_pocket_is_empty`. CPU 0 gets a frame without waking an idle CPU.
-fn pocket_holder_before_sleep<const SHIPS: bool>() {
-    let (world, all) = with_pocket_12::<SHIPS>(4);
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        let first = take::<SHIPS>().expect("refills pocket of 4");
-        reach::<SHIPS>(1);
-        wait_for::<SHIPS>(2);
-        let frames = &Loom::<SHIPS>::memory().frames;
-        frames.empty_pocket_before_sleep(&mut top());
-        frames.check_pocket_is_empty();
-        reach::<SHIPS>(3);
-        drop(first);
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-    wait_for::<SHIPS>(1);
-    let filler = take_filler_after_refill::<SHIPS>();
-    reach::<SHIPS>(2);
-    wait_for::<SHIPS>(3);
-    let got = take::<SHIPS>();
-    assert!(
-        got.is_some(),
-        "no memory, and a sleeping CPU left pages in its pocket"
-    );
     drop((got, filler));
     pocket_over(all);
 }
