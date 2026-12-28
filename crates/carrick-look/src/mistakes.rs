@@ -7,5 +7,5 @@ carrick_wire::mistakes! {
     /// Nobody says that a stack ended too early, so whoever waits there seems not to.
     ACutStackIsWhole => ["carrick-look callers::tests::whoever_counts_says_how_many_stacks_were_cut" says "stacks that were cut"];
     /// Whoever waits for a lock is left out, and the one above seems to want it.
-    TheCallersCallerIsNamed => ["carrick-ladder whoever_waits_for_the_lock_has_a_name" says "who waits for it"];
+    TheCallersCallerIsNamed => ["carrick-ladder at_the_cpus::whoever_waits_for_the_lock_has_a_name" says "who waits for it"];
 }

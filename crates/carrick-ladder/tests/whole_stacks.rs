@@ -10,17 +10,10 @@ use carrick::{Inside, LaunchSpec, Machine, System};
 use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as, build_kernel_with_names};
 use carrick_inspect::{Gpa, KernelImage, Named, Names, StackEnd, Threads, Waits};
 use carrick_ladder::{
-    programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     run::{until, watched, within},
     toy::TOY,
 };
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-use carrick_look::{Lock, LockLevel, Looks, waiters};
 use carrick_look::{Look, Looker, Running, State};
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-use carrick_machine::Sees;
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-use carrick_sync::{FamilyL, Level, is_apart};
 use std::sync::{Arc, LazyLock};
 
 /// Far longer than any test takes.
@@ -32,12 +25,6 @@ fn machine() -> Machine {
     let kernel = System::from_kernel_file(KERNEL.as_slice());
     let machine = Machine::builder(kernel).cpus(2).memory(64 << 20);
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
-}
-fn jams() -> LaunchSpec {
-    let host = TargetArch::host().expect("one of our two CPUs");
-    let spec = PROGRAMS.iter().find(|spec| spec.name == "toy_jams");
-    let code = committed_bytes(spec.expect("it is on the list"), host);
-    LaunchSpec::new(TOY, code.expect("its code"))
 }
 /// Its functions, from the innermost one out.
 fn functions(names: &Names, look: &Look) -> Vec<Named> {
@@ -69,21 +56,6 @@ impl Watched {
     }
     fn until(&self, what: impl FnMut() -> bool) {
         until(&self.machine, within(LIMIT.time() / 4), what).expect("it comes")
-    }
-    /// One question to each CPU, and all of the answers.
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    fn at_cpus(&self) -> Looks {
-        let to: Arc<dyn Sees> = self.looker.clone();
-        assert!(self.inside.ask_cpus(&to), "this machine can say it");
-        let mut all = self.looker.taken();
-        self.until(|| {
-            let mut more = self.looker.taken();
-            all.seen.append(&mut more.seen);
-            all.lost.append(&mut more.lost);
-            all.seen.len() + all.lost.len() == 2
-        });
-        assert_eq!(all.lost, [], "each CPU says where it is");
-        all
     }
 }
 
@@ -158,16 +130,56 @@ fn a_turn_on_a_cpu_leaves_a_trace() {
         drop(program);
     })
 }
-/// One program has the kernel's lock and never gives it back. Another one wants it, on the machine's other CPU, and so it waits there for good. The
-/// looks say who wanted it: neither the lock's own functions nor whoever takes one for somebody else.
+/// A shipped kernel has no names in its file. The one with names is built apart, and it has to be the same kernel, or each address would mean
+/// something else.
 #[test]
-#[cfg_attr(
-    all(target_os = "linux", target_arch = "aarch64"),
-    ignore = "the soft CPU can't say yet where it is"
-)]
-fn whoever_waits_for_the_lock_has_a_name() {
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    {
+fn a_file_with_names_is_the_same_kernel() {
+    let kernel = "carrick-kernel-linux";
+    let ships = build_kernel_as("release", kernel, kernel);
+    let named = build_kernel_with_names("release", kernel, kernel);
+    let [ships, named] = [&ships, &named].map(|file| {
+        let image = KernelImage::parse(file).expect("a kernel");
+        image.id()
+    });
+    assert_eq!(ships, named, "a machine loads other bytes");
+}
+
+/// The soft CPU can't say yet where it is.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+mod at_the_cpus {
+    use super::*;
+    use carrick_ladder::programs::{TOY as PROGRAMS, TargetArch, committed_bytes};
+    use carrick_look::{Lock, LockLevel, Looks, waiters};
+    use carrick_machine::Sees;
+    use carrick_sync::{FamilyL, Level, is_apart};
+
+    fn jams() -> LaunchSpec {
+        let host = TargetArch::host().expect("one of our two CPUs");
+        let spec = PROGRAMS.iter().find(|spec| spec.name == "toy_jams");
+        let code = committed_bytes(spec.expect("it is on the list"), host);
+        LaunchSpec::new(TOY, code.expect("its code"))
+    }
+    impl Watched {
+        /// One question to each CPU, and all of the answers.
+        fn at_cpus(&self) -> Looks {
+            let to: Arc<dyn Sees> = self.looker.clone();
+            assert!(self.inside.ask_cpus(&to), "this machine can say it");
+            let mut all = self.looker.taken();
+            self.until(|| {
+                let mut more = self.looker.taken();
+                all.seen.append(&mut more.seen);
+                all.lost.append(&mut more.lost);
+                all.seen.len() + all.lost.len() == 2
+            });
+            assert_eq!(all.lost, [], "each CPU says where it is");
+            all
+        }
+    }
+
+    /// One program has the kernel's lock and never gives it back. Another one wants it, on the machine's other CPU, and so it waits there for good. The
+    /// looks say who wanted it: neither the lock's own functions nor whoever takes one for somebody else.
+    #[test]
+    fn whoever_waits_for_the_lock_has_a_name() {
         LazyLock::force(&KERNEL);
         alone(LIMIT, || {
             let all = Watched::new();
@@ -197,17 +209,4 @@ fn whoever_waits_for_the_lock_has_a_name() {
             drop(programs);
         })
     }
-}
-/// A shipped kernel has no names in its file. The one with names is built apart, and it has to be the same kernel, or each address would mean
-/// something else.
-#[test]
-fn a_file_with_names_is_the_same_kernel() {
-    let kernel = "carrick-kernel-linux";
-    let ships = build_kernel_as("release", kernel, kernel);
-    let named = build_kernel_with_names("release", kernel, kernel);
-    let [ships, named] = [&ships, &named].map(|file| {
-        let image = KernelImage::parse(file).expect("a kernel");
-        image.id()
-    });
-    assert_eq!(ships, named, "a machine loads other bytes");
 }
