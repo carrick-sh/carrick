@@ -13,9 +13,10 @@
 //! **Has the fork begun?** It takes a number for its child first, and copies the memory after that. So the other process makes children of
 //! its own, until one of them has the number after the next.
 //!
-//! **Does the close end by the kill?** Two sleepers tell, each at one of the last two descriptors in the range. The call goes from the
-//! lowest to the highest. At the end of a process ours closes them from the highest to the lowest. So if the very last one goes first, the
-//! call hasn't come there.
+//! **Does the close end by the kill?** Somebody sleeps at a descriptor in the middle of the range, and once it's closed, looks at the very
+//! last one. The call goes from the lowest to the highest. At the end of a process ours closes them from the highest to the lowest. So if
+//! the call has ended by the kill, the last one was closed long before, however late the sleeper looks. If it goes on, 100,000 are still to
+//! come, and the call gives way again and again before it's there. So the sleeper has very many turns, and needs a single one.
 
 use core::{
     cell::Cell,
@@ -36,13 +37,13 @@ const DESCRIPTORS: u64 = 200_000;
 
 /// What all the processes see.
 #[derive(Clone, Copy)]
-struct Seen(&'static [AtomicU64; 9]);
+struct Seen(&'static [AtomicU64; 8]);
 impl Seen {
     #[track_caller]
     fn new() -> Seen {
         let page = must(call(MMAP, [0, PAGE as u64, 3, 0x21, u64::MAX, 0]));
         // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this.
-        Seen(unsafe { &*(page as *const [AtomicU64; 9]) })
+        Seen(unsafe { &*(page as *const [AtomicU64; 8]) })
     }
     fn set(self, what: What, to: u64) {
         self.0[what as usize].store(to, Ordering::SeqCst)
@@ -70,9 +71,7 @@ enum What {
     Middle,
     Killed,
     Gone,
-    /// So many of the two sleepers have woken.
-    Woken,
-    /// The one at the very last descriptor was the first of them.
+    /// When the one in the middle closed, the very last one was closed already.
     LastFirst,
 }
 
@@ -111,8 +110,8 @@ impl Many {
             other => stop(b"  a pipe says ", other),
         }
     }
-    /// The number of the first one to close. If there are more writing ends, they are the very last ones, and no longer where they were.
-    fn has(ends: [Writer; 2], more: Option<[Writer; 2]>, many: u64) -> u64 {
+    /// The number of the first one to close. `middle` has as many before it as behind it, and is no longer where it was.
+    fn has(ends: [Writer; 2], middle: Option<Writer>, many: u64) -> u64 {
         const LOWEST: u64 = 20;
         let most = [LOWEST + many + 20; 2];
         must(call(
@@ -122,13 +121,17 @@ impl Many {
         let [first, last] = ends;
         let up = |end: &Writer| must(call(FCNTL, [end.0, F_DUPFD, LOWEST]));
         let begins = up(&first);
-        for _ in 0..many {
+        for n in 0..many {
+            if n == many / 2
+                && let Some(middle) = &middle
+            {
+                up(middle);
+            }
             up(&Writer(1));
         }
         up(&last);
-        for end in more.into_iter().flatten() {
-            up(&end);
-            end.close()
+        if let Some(middle) = middle {
+            middle.close()
         }
         first.close();
         last.close();
@@ -173,54 +176,43 @@ enum Long {
     Close,
     Computes,
 }
-/// Two pipes, and at each one somebody who sleeps until nobody has its writing end any more.
-struct Sleepers {
-    /// The end of the last but one, and of the last.
-    ends: [Writer; 2],
-    both: [u64; 2],
+/// A pipe, and somebody who sleeps until nobody has its writing end any more.
+struct Sleeper {
+    end: Writer,
+    child: u64,
 }
-impl Sleepers {
-    /// Both sleep when this comes back, because there is one CPU: each has told that it's about to, and then everybody has had a turn.
-    fn new(seen: Seen, not_theirs: &[Writer; 2]) -> Sleepers {
+impl Sleeper {
+    /// It sleeps when this comes back, because there is one CPU: it has told that it's about to, and then everybody has had a turn.
+    fn new(seen: Seen, many: &Many, not_theirs: &[Writer; 2]) -> Sleeper {
         let pipe = || {
             let mut ends = [0u32; 2];
             must(call(PIPE2, [ends.as_mut_ptr() as u64, 0]));
             let [reader, writer] = ends.map(u64::from);
             (Reader(reader), Writer(writer))
         };
-        let (one, last, told) = (pipe(), pipe(), pipe());
-        let both = [(&one.0, false), (&last.0, true)].map(|(at, is_last)| {
-            let child = fork();
-            if child == 0 {
-                told.1.give(1);
-                for end in not_theirs.iter().chain([&one.1, &last.1, &told.1]) {
-                    must(call(CLOSE, [end.0]));
-                }
-                let mut byte = 0u64;
-                let answer = call(READ, [at.0, &raw mut byte as u64, 1]);
-                if answer != 0 {
-                    stop(b"  a pipe that nobody writes to says ", answer)
-                }
-                if seen.0[What::Woken as usize].fetch_add(1, Ordering::SeqCst) == 0 {
-                    seen.set(What::LastFirst, is_last.into())
-                }
-                exit(0)
+        let (middle, told) = (pipe(), pipe());
+        let child = fork();
+        if child == 0 {
+            told.1.give(1);
+            for end in not_theirs.iter().chain([&middle.1, &told.1]) {
+                must(call(CLOSE, [end.0]));
             }
-            child
-        });
-        for _ in both {
-            told.0.take();
+            let mut byte = 0u64;
+            let answer = call(READ, [middle.0.0, &raw mut byte as u64, 1]);
+            if answer != 0 {
+                stop(b"  a pipe that nobody writes to says ", answer)
+            }
+            seen.set(What::LastFirst, Many::is_closed(&many.last).into());
+            exit(0)
         }
-        for _ in both {
-            must(call(SCHED_YIELD, []));
-        }
-        for end in [one.0, last.0, told.0] {
-            end.close()
-        }
+        told.0.take();
+        must(call(SCHED_YIELD, []));
+        middle.0.close();
+        told.0.close();
         told.1.close();
-        Sleepers {
-            ends: [one.1, last.1],
-            both,
+        Sleeper {
+            end: middle.1,
+            child,
         }
     }
 }
@@ -229,15 +221,14 @@ fn makes(
     long: Long,
     seen: Seen,
     ends: [Writer; 2],
-    sleepers: Option<Sleepers>,
+    sleeper: Option<Sleeper>,
     ready: Writer,
 ) -> ! {
     let mut from = 0;
     match long {
         Long::Fork => maps(MAPPINGS),
         Long::Close => {
-            let last = sleepers.map(|sleepers| sleepers.ends);
-            from = Many::has(ends, last, DESCRIPTORS)
+            from = Many::has(ends, sleeper.map(|sleeper| sleeper.end), DESCRIPTORS)
         }
         Long::Computes => {}
     }
@@ -298,16 +289,16 @@ fn long(long: Long) {
         let [told, tell] = both.map(u64::from);
         (Reader(told), Writer(tell))
     };
-    let sleepers = (long == Long::Close).then(|| Sleepers::new(seen, &ends));
+    let sleeper = (long == Long::Close).then(|| Sleeper::new(seen, &many, &ends));
     let maker = fork();
     if maker == 0 {
         told.close();
-        makes(long, seen, ends, sleepers, tell)
+        makes(long, seen, ends, sleeper, tell)
     }
     tell.close();
-    let sleep = sleepers.map(|sleepers| {
-        sleepers.ends.into_iter().for_each(Writer::close);
-        sleepers.both
+    let sleeps = sleeper.map(|sleeper| {
+        sleeper.end.close();
+        sleeper.child
     });
     ends.into_iter().for_each(Writer::close);
     let other = fork();
@@ -317,8 +308,8 @@ fn long(long: Long) {
     let end = end_of(maker);
     seen.notes(What::Gone);
     ended(other, 0);
-    for sleeper in sleep.iter().flatten() {
-        ended(*sleeper, 0)
+    if let Some(sleeper) = sleeps {
+        ended(sleeper, 0)
     }
     say(b"its end ", end.into());
     say(
@@ -326,9 +317,9 @@ fn long(long: Long) {
         seen.get(What::Middle) as i64,
     );
     say(b"the call came back ", (seen.get(What::Over) != 0).into());
-    if sleep.is_some() {
+    if sleeps.is_some() {
         say(
-            b"the end of the process closed the last one ",
+            b"the last one closed before the one in the middle ",
             seen.get(What::LastFirst) as i64,
         )
     }
