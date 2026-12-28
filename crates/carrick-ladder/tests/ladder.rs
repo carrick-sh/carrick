@@ -9,7 +9,7 @@
 #[path = "../../carrick-kvm/tests/refused/mod.rs"]
 mod refused;
 
-use carrick::{Counts, Machine, Output, Running, System};
+use carrick::{Counts, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
@@ -17,6 +17,7 @@ use carrick_ladder::{
     programs::{self, CHILDREN, LINUX, Spec},
     run::{if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
+    toy::TOY,
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{
@@ -32,7 +33,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// It checks its own laws, and has the toy beside Linux.
@@ -459,6 +460,41 @@ fn a_loop_waits_for_the_time_in_its_memory() {
         let paid = [Count::Alarm, Count::ClockPageWritten].map(|what| count(&counts, what));
         assert_eq!(paid, [0; 2], "what a program without the page pays");
     })
+}
+/// What the alarm costs a program that has the page and computes. The same code runs without the page, by turns. It judges nothing: a person
+/// reads the numbers, on a machine that does nothing else.
+///
+/// `cargo test --locked --release -p carrick-ladder --test ladder -- --ignored --exact what_a_step_costs --nocapture`
+#[test]
+#[ignore = "it measures, and only a quiet machine can say"]
+fn what_a_step_costs() {
+    let spec = programs::all().find(|spec| spec.name == "clock_counts");
+    let spec = spec.expect("one of ours");
+    let host = programs::TargetArch::host().expect("one of our two CPUs");
+    let code = programs::committed_bytes(spec, host).expect("its file is committed");
+    let machine = machine(1);
+    let took = |launch: LaunchSpec| {
+        let began = Instant::now();
+        let running = machine.run(launch).expect("a launch");
+        assert_eq!(ends_well(running).end.code, 0);
+        began.elapsed()
+    };
+    let mut best = [Duration::MAX; 2];
+    for _ in 0..10 {
+        let without = LaunchSpec::new(TOY, code.clone());
+        for (best, launch) in best.iter_mut().zip([without, launch(spec, &[])]) {
+            *best = took(launch).min(*best)
+        }
+    }
+    let counts = stop(machine);
+    let alarms = count(&counts, Count::Alarm) / 10;
+    let [without, with] = best;
+    let more = with.saturating_sub(without);
+    println!(
+        "without the page {without:?}, with it {with:?}: {:.2}% more, {alarms} alarms a run, {:?} for each",
+        100.0 * more.as_secs_f64() / without.as_secs_f64(),
+        more.div_f64(alarms.max(1) as f64)
+    );
 }
 /// They share this process, and nothing else. A Mac lets each process have only one.
 #[test]

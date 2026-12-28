@@ -189,6 +189,10 @@ pub const TOY: &[Spec] = &[
         name: "clock_asks",
         kind: ProgramKind::ToyWithAClock,
     },
+    Spec {
+        name: "clock_counts",
+        kind: ProgramKind::ToyWithAClock,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
