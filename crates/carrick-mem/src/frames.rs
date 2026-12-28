@@ -494,6 +494,25 @@ pub struct Frames<S: Sys> {
     first: Frame,
     /// Where the table itself is.
     start: Frame,
+    /// Only on this measuring branch: what each of the first 8 CPUs keeps. To the rest these frames are out.
+    stash: Stash,
+}
+/// `t` fetches some pages in one hold. `f` keeps those that come back as well.
+const TRIAL: u8 = b'f';
+const MOST: usize = 32;
+struct Few {
+    pages: FreeList,
+    many: usize,
+}
+struct Stash([core::cell::UnsafeCell<Few>; 8]);
+// SAFETY: each CPU uses only its own, and nothing takes a CPU away in the kernel.
+unsafe impl Sync for Stash {}
+impl Stash {
+    fn mine<S: Sys>(&self) -> Option<&mut Few> {
+        let of = self.0.get(S::A::cpu().id.0 as usize)?;
+        // SAFETY: as above, and nobody keeps the reference.
+        Some(unsafe { &mut *of.get() })
+    }
 }
 /// Some of the machine's CPUs, used to track pockets and waiters on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -887,6 +906,12 @@ impl<S: Sys> Frames<S> {
                 looking: 0,
                 from: PhantomData,
             }),
+            stash: Stash(core::array::from_fn(|_| {
+                core::cell::UnsafeCell::new(Few {
+                    pages: FreeList::new(),
+                    many: 0,
+                })
+            })),
             gives: S::U64::new(0),
             alone: S::U64::new(0),
             asks_pocket: S::U64::new(0),
@@ -948,12 +973,45 @@ impl<S: Sys> Frames<S> {
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
         may_run_out::<S>()?;
+        if let Some(run) = self.from_stash(at) {
+            return Ok(self.counts(run));
+        }
         let may = match self.take_from_pocket(at) {
             PocketTry::Got(frame) => return Ok(frame),
             PocketTry::NoPocket => None,
             PocketTry::Fallback(may) => Some(may),
         };
         Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may)?))
+    }
+    fn from_stash<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Option<Run<S>> {
+        if !S::may_allocate() {
+            return None;
+        }
+        let few = self.stash.mine::<S>()?;
+        if few.many == 0 {
+            let fresh = self.free.with(at, |free, _| {
+                while few.many < MOST / 2 {
+                    let (run, used) = free.there_now(Lengths([0, 0]), Owners::One)?;
+                    if !used {
+                        return Some(run);
+                    }
+                    let first = run.into_first();
+                    check(self.let_go(first), "PAGE: a new frame has two owners");
+                    // SAFETY: it is ours alone.
+                    unsafe { few.pages.push(S::A::window(first)) }
+                    few.many += 1;
+                }
+                None
+            });
+            if let Some(run) = fresh {
+                return Some(self.begins((run, false)));
+            }
+        }
+        let first = self.frame_at(few.pages.pop()?);
+        few.many -= 1;
+        self.set(first, Now::Out);
+        let from = PhantomData;
+        Some(self.begins((Run { first, n: 0, from }, true)))
     }
     /// The same if one is there right now, for whoever has a space's list.
     pub(crate) fn take_at_once<H: MaySleep>(
@@ -1883,6 +1941,26 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         // SAFETY: nobody uses the run.
         unsafe { poison(dead.cast(), PAGE << n) };
         let frames = &S::memory().frames;
+        if TRIAL == b'f'
+            && n == 0
+            && let Some(few) = frames.stash.mine::<S>()
+        {
+            // SAFETY: nobody uses it.
+            unsafe { few.pages.push(S::A::window(first)) }
+            few.many += 1;
+            if few.many > MOST {
+                frames.free.with(at, |free, _| {
+                    while few.many > MOST / 2
+                        && let Some(page) = few.pages.pop()
+                    {
+                        few.many -= 1;
+                        frames.give(free, frames.frame_at(page), 0);
+                        free.came_back(1, 1);
+                    }
+                });
+            }
+            return;
+        }
         frames.free.with(at, |free, _| {
             frames.give(free, first, n);
             free.came_back(1 << n, 1);
