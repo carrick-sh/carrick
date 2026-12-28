@@ -127,9 +127,10 @@ pub struct Noted {
 /// As for [`crashes`].
 pub fn trace(ram: &GuestRam, record: &BootRecord) -> Vec<Vec<Noted>> {
     let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
-    all.map(|(_, ring)| latest(ring)).collect()
+    all.map(|(_, ring)| notes(ring)).collect()
 }
-fn latest(ring: &TraceRing) -> Vec<Noted> {
+/// Those of one CPU, as [`trace`] has them. `ring` may be a copy that somebody has kept.
+pub fn notes(ring: &TraceRing) -> Vec<Noted> {
     /// We may see a note before we see that `next` has gone up, because a CPU's stores may become visible in another order. No
     /// CPU has as many of them on their way as these notes have.
     const EARLY: u64 = 128;
