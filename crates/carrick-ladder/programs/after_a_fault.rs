@@ -100,6 +100,12 @@ extern "C" fn tells(signal: i32, _: &Info, context: *mut u64) {
         }
     }
 }
+/// To this very thread. A signal to the process could go to another one.
+#[track_caller]
+fn sends_itself() {
+    let thread = must(call(GETTID, []));
+    must(call(TKILL, [thread, SIGUSR1]));
+}
 /// It writes to a page that nobody may use, and a handler mends that.
 fn a_mistake() {
     let page = must(call(
@@ -135,13 +141,13 @@ fn after(words: &[u8], does: impl FnOnce()) {
     if child == 0 {
         a_mistake();
         does();
-        send(SIGUSR1);
+        sends_itself();
         exit(0)
     }
     ended(child, 0)
 }
 extern "C" fn sends_itself_one(_: u64) {
-    send(SIGUSR1)
+    sends_itself()
 }
 extern "C" fn makes_its_own(_: u64) {
     no_such_instruction()
@@ -151,7 +157,7 @@ fn main(start: Start) {
     if start.part == b"again" {
         // Nobody has made a mistake in this program yet. The handlers have gone with the old program, and so has the page.
         hears(SIGUSR1, tells);
-        send(SIGUSR1);
+        sends_itself();
         exit(0)
     }
     hears(SIGSEGV, mends);
@@ -190,7 +196,7 @@ fn main(start: Start) {
     after(b"a child sends itself the signal first", || {
         let child = fork();
         if child == 0 {
-            send(SIGUSR1);
+            sends_itself();
             exit(0)
         }
         ended(child, 0)

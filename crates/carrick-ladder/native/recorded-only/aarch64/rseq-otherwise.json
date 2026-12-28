@@ -1,7 +1,7 @@
 {
   "program": "rseq",
   "arch": "aarch64",
-  "program_sha256": "50b630fccaf3491efced3df1a1cd0b103105f7f226340e21504c0a216ad9fcb4",
+  "program_sha256": "c76fce7993e3a3ec21e2207e407a6e60170fb6afc91a0088524a31ed11536fbb",
   "args": [
     "otherwise"
   ],
