@@ -9,7 +9,7 @@ use super::{
     linux_family::{Begins, Called, Found, Member},
     machine::{beside, join_all, run_the_last},
     platform::{Loom, top, whole},
-    signal::{Budget, Nth, Numbered, To},
+    signal::{Budget, Message, Nth, Numbered, To},
 };
 use crate::Cx;
 use carrick_linux_abi::{ExitCode, Pid, SigAction, Signal, SignalSet, Status, Tid, Whom};
@@ -83,7 +83,11 @@ fn a_name_beside_sigcont<const ONE: bool>() {
         let other = has_another(cx, its);
         let process = cx.process().clone();
         let signals = &its.member().signals;
-        let sent = signals.gets(&mut cx.at, &process, STOP, To::Thread(other.nth()));
+        let sent = signals.gets(
+            &mut cx.at,
+            &process,
+            Message::of_process_1(STOP, To::Thread(other.nth())),
+        );
         assert!(sent.is_ok(), "it's held back");
         drop(process);
         let (waits, _) = has_the_name_beside(cx, its, other, |member, _| {
@@ -188,7 +192,8 @@ fn is_sent_one<const ONE: bool>(member: &Member<Loom<ONE>>, to: Tid, signal: Sig
             panic!("its process goes on")
         };
         let process = process.map(|process| &**process);
-        let what = (signal, To::Thread(who.nth.expect("its process lives")));
+        let to = To::Thread(who.nth.expect("its process lives"));
+        let what = Message::of_process_1(signal, to);
         let sent = (member.signals).is_told(at, process, what, &mut Budget::of_one_hold());
         assert!(sent.is_ok_and(|walk| walk.is_over()), "it's for one thread");
     })

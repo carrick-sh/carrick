@@ -570,6 +570,8 @@ fn a_childs_own_signal_doesnt_cut_its_wait() {
 const EXITS: u64 = 1;
 const IS_KILLED: u64 = 2;
 const IS_SENT: u64 = 0;
+/// `SI_TKILL`, -6.
+const IS_SENT_TO_A_THREAD: u64 = 0xffff_fffa;
 impl Family {
     /// A handler for SIGCHLD that brings its siginfo out through a pipe.
     fn brings_news(&mut self) -> Begin {
@@ -603,9 +605,9 @@ impl Family {
         self.finds_at(NEWS + 16, word(child, 0));
         self.finds_at(NEWS + 24, word(status, 0))
     }
-    /// #4825, step d: who has sent it. Until then it says process 1.
-    fn hears_of_no_child(&mut self) {
-        self.hears(IS_SENT, 1, 0)
+    /// A program has sent it, with `kill` or with `tkill`.
+    fn hears_of_no_child(&mut self, code: u64, sender: u64) {
+        self.hears(code, sender, 0)
     }
 }
 /// What a handler for SIGCHLD hears: which child has ended, and how. If two end while the program holds the signal back, there is one signal, and
@@ -638,7 +640,7 @@ fn a_handler_hears_which_child_has_ended() {
     // One is sent, and then its sender ends.
     all.forks(sends, 6);
     all.does(looks_at(6));
-    all.hears_of_no_child();
+    all.hears_of_no_child(IS_SENT, 6);
     all.ends();
     alone("cuts::a_handler_hears_which_child_has_ended", || {
         assert_eq!(gaps_of(&all, begins), Gaps::NONE)
@@ -663,14 +665,14 @@ fn a_signal_by_hand_tells_of_no_child() {
     all.does(action(CHLD, TAKES, 0));
     all.catches(CHLD, handler, SA_ONSTACK | SA_SIGINFO, 0);
     all.does([KILL, 1, number(CHLD)]);
-    all.hears_of_no_child();
+    all.hears_of_no_child(IS_SENT, 1);
     all.ends();
     let to_the_thread = all.here();
     all.wants_news(handler);
     all.forks(exits, 2);
     all.does(looks_at(2));
     all.does([TKILL, 1, number(CHLD)]);
-    all.hears_of_no_child();
+    all.hears_of_no_child(IS_SENT_TO_A_THREAD, 1);
     all.hears(EXITS, 2, 5);
     all.ends();
     alone("cuts::a_signal_by_hand_tells_of_no_child", || {

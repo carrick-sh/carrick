@@ -137,7 +137,8 @@ fn gets_all(at: &mut At<'_, Top>, first: &Member<Fake>, row: &[Pid]) {
         let looks = |all: &mut Children<Fake>, _: &mut At<'_, _>| {
             let pid = all.over(&just(*one))?;
             let news = all.news_of(pid).expect("it has ended");
-            assert_eq!(news, ChildNews::new(pid, EVERYBODY, end_of(pid)));
+            let how = end_of(pid);
+            assert_eq!(news, Sender::AnEnd { child: pid, how });
             Some((pid, end_of(pid)))
         };
         let looks = first.children.with(at, looks);
@@ -371,11 +372,11 @@ fn no_memory_for_a_child() {
                 }
                 failed
             };
-            // Its actions for signals, its first thread's signal state, what is said of its memory, what others may ask about it,
+            // Its actions for signals, its first thread's signal state, two for who has sent what waits, what is said of its memory, what others may ask about it,
             // two pieces for its place with its parent, one for its number, one for the number's place, and itself. A shared
             // memory has its first owner's.
             let failed = [Memory::Copied, Memory::Shared].map(|memory| places(at, memory));
-            assert_eq!(failed, [9, 8], "places where a family needs memory");
+            assert_eq!(failed, [11, 10], "places where a family needs memory");
         })
     })
 }
@@ -2922,11 +2923,11 @@ fn a_walk_finds_a_thread_with_a_new_name() {
                 let sent = (child.signals).is_told(at, None, what, &mut signal::Budget::of_one_hold());
                 sent.ok().expect("it's held back")
             };
-            let stop = send(at, (STOP, signal::To::Thread(nth)));
+            let stop = send(at, signal::Message::of_process_1(STOP, signal::To::Thread(nth)));
             let stopped = signal::Rest::of(None, stop).expect("100 threads take more than a hold");
             assert!(stopped.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
             assert_eq!(child.signals.waiting(at, nth), STOP.into());
-            let walk = send(at, (CONT, signal::To::Process));
+            let walk = send(at, signal::Message::of_process_1(CONT, signal::To::Process));
             let rest = signal::Rest::of(None, walk).expect("100 threads take more than a hold");
             let mut leaves = Some(Nth::FIRST);
             while let Some(one) = leaves.filter(|one| *one < nth) {

@@ -57,9 +57,9 @@ pub(super) fn number_of([_, flags, _]: &[u64; 3]) -> Option<u32> {
 pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
     futex(number, WAIT, had as u32)
 }
-/// So often a `clone` that makes a thread needs memory: for its number, its signal state, for what Linux knows of it, its vector state,
+/// So often a `clone` that makes a thread needs memory: for its number, its signal state, who has sent what waits for it, for what Linux knows of it, its vector state,
 /// its place in the process, and its record. Its stack comes last.
-pub(super) const PLACES: u32 = 6;
+pub(super) const PLACES: u32 = 7;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
 pub(super) fn so_many(woken: u32) -> Answer {

@@ -87,14 +87,23 @@ carrick_wire::mistakes! {
     AShortSetIsWhole => ["carrick-ladder half_a_set_is_unwritten" says "how the parent ended"];
     /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
     ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
-    /// Two children end while their parent holds SIGCHLD back. There is one signal, and it says that the second one has ended.
-    TheLastChildCounts => ["carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended"];
+    /// A handler hears that process 1 has sent its signal with `kill`, whoever it was.
+    EverybodyIsProcessOne => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// `tgkill` and `tkill` say `SI_USER`, as `kill` does. So a C library takes its own signal for a stranger's.
+    ATgkillIsAKill => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// Two send the same signal while it's held back, or two children end. It comes once, and names the second one.
+    TheLastSenderCounts => [
+        "carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended",
+        "carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// A signal waits for the thread and for the process, from two senders. The thread's own comes first, and names the process's sender. So a SIGCHLD
+    /// that a program has sent itself with `tkill` tells of a child.
+    AThreadsOwnHasTheProcessesSender => [
+        "carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+            says "it sends SIGCHLD to the thread: how the parent ended",
+        "carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
     /// A program has ignored the signal of a child that ended, and sends itself another SIGCHLD later. That one tells of the child.
     AnIgnoredChildIsStillNews => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it has ignored SIGCHLD in between: how the parent ended"];
-    /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
-    EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
-        says "it sends SIGCHLD to the thread: how the parent ended"];
     /// All threads of a process share one signal mask, so one thread blocking signals blocks them for its siblings too.
     OneMaskForAll => [
         "carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected",
