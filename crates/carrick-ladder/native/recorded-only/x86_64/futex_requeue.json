@@ -1,8 +1,8 @@
 {
   "program": "futex_requeue",
   "arch": "x86_64",
-  "program_sha256": "a703454a53377ad9f24810b0d0a1b3e9218eaf42b48e763e835f6f273895c2d7",
-  "kernel": "7.0.0-1018-aws",
+  "program_sha256": "06eacff7d9e9ef6bcd28dc6e4ba2335685e509c564a91ea47e1acaa540e8f4b2",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f91f32673ebb1eb8f8e121164f3685db7a4d2c075bbf2327336072f58a2db9f3",
+    "by_sha256": "d3011dcacc9223f1c2149bf5aa52f0865009ede317d4358951aa9f13da82767f",
     "noticed": [
       1,
       9,
