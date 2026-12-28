@@ -420,13 +420,22 @@ impl<S: Sys> Known<S> {
             nth,
         })
     }
-    /// Whether this number is the one that this thread of `of` has beside its process's own.
-    fn names_a_thread(&self, number: Pid, of: Pid, nth: Nth) -> bool {
+    /// Whether this thread of `of` leaves with this number, so that it's free then. The number of its process stays with that, whichever thread has it.
+    /// Nobody gives back what is somebody else's by now. Some tests have threads without any number.
+    fn leaves_with(&self, number: Pid, of: Pid, nth: Nth) -> bool {
         if wrong!(TheProcessesNumberGoesToo) {
             return true;
         }
         let person = self.people.get(&number).map(|number| &number.person);
-        matches!(person, Some(Person::Thread { of: its, nth: its_nth, .. }) if (*its, *its_nth) == (of, nth))
+        let Some(person) = person.filter(|_| number != of) else {
+            return false;
+        };
+        let is_its_own = matches!(person, Person::Thread { of: its, nth: its_nth, .. } if (*its, *its_nth) == (of, nth));
+        check(
+            is_its_own,
+            "a thread leaves, and its number is somebody else's",
+        );
+        true
     }
     /// Moves the robust list head from a thread entry (`from`) to the process's own entry (`to`)
     /// when that thread takes over the process's number during `execve` (slice 4, 4.9).
@@ -2205,8 +2214,8 @@ impl<S: Sys> Member<S> {
                     goes
                 })?;
             let stays = wrong!(AThreadsNumberStaysTaken);
-            let is_named = known.names_a_thread(number, self.pid, its.nth);
-            let is_free = is_named && !stays && !wrong!(ANumberOutlivesItsThread);
+            let is_its_own = known.leaves_with(number, self.pid, its.nth);
+            let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
             Ok(is_free.then(|| known.forgets(number)))
         })?;
         drop(gone);

@@ -127,7 +127,7 @@ carrick_wire::mistakes! {
     /// A thread has its process's name, and itself still knows the old number, which is nobody's.
     AThreadKeepsItsOldNumber => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows",
-        "carrick-kernel model::names::one::a_name_beside_a_fork_elsewhere" says "nobody is called so, and somebody is forgotten"];
+        "carrick-kernel model::names::one::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];
