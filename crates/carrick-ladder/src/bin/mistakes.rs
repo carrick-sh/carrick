@@ -352,10 +352,18 @@ fn main() -> ExitCode {
                 }
             };
             let target_dir = root.join("target/planted");
-            let x86_bare = target_dir.join("x86_64-unknown-none/checked/carrick-bare");
-            let arm_bare = target_dir.join("aarch64-unknown-none-softfloat/checked/carrick-bare");
             let self_exe = target_dir.join("debug/mistakes");
-            let extras = [self_exe.as_path(), x86_bare.as_path(), arm_bare.as_path()];
+            let x86_guest = target_dir.join("x86_64-unknown-none/checked/guest");
+            let x86_peer = target_dir.join("x86_64-unknown-none/checked/peer");
+            let arm_guest = target_dir.join("aarch64-unknown-none-softfloat/checked/guest");
+            let arm_peer = target_dir.join("aarch64-unknown-none-softfloat/checked/peer");
+            let extras = [
+                self_exe.as_path(),
+                x86_guest.as_path(),
+                x86_peer.as_path(),
+                arm_guest.as_path(),
+                arm_peer.as_path(),
+            ];
             let files_path = prebuilt_files.as_deref().map(Path::new);
             if let Err(why) = save_manifest(
                 &root,

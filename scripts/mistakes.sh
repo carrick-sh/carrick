@@ -36,7 +36,7 @@ build)
     RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="$CARGO_TARGET_DIR/manifest.json" \
         CARRICK_MISTAKES_PREBUILT_FILES="$CARGO_TARGET_DIR/manifest.files" \
-        RUSTFLAGS="$planted" "$CARGO_TARGET_DIR/debug/mistakes" --all
+        RUSTFLAGS="$planted" "$CARGO_TARGET_DIR/debug/mistakes"
     ;;
 aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
 *)
