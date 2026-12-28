@@ -6024,7 +6024,7 @@ fn pocket_used_pages_are_zeroed() {
                 taken.push(frame);
             }
             // Verify the pocket actually held frames after the refill and cleared cleanly.
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             drop(taken);
             cx.drain();
 
@@ -6047,7 +6047,7 @@ fn pocket_used_pages_are_zeroed() {
                 "a mapped used page fulfilled through a pocket was not zeroed"
             );
 
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(space);
             cx.drain();
@@ -6099,7 +6099,7 @@ fn a_page_comes_back_into_a_pocket() {
             // The pocket has one, and eight have room. So the next one finds it full, and so does each fourth one after that.
             assert_eq!(back(cx, more), 1 + 2, "holds for 14 pages that come back");
             assert_eq!(finding(cx), Ok(()), "after a full pocket");
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(page);
             nothing_is_out(cx, "pages in a pocket")
@@ -6132,7 +6132,7 @@ fn a_page_begins_no_pocket_while_memory_is_short() {
             pages.truncate(pages.len() - 3);
             cx.drain();
             assert!(!nobody(cx), "there is enough, and no page stays");
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(pages);
             nothing_is_out(cx, "pages in a pocket")
@@ -6193,7 +6193,7 @@ fn a_page_of_a_pocket_has_no_old_entry() {
                 }
                 cx.round_done()
             }
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             cx.meet();
             if is_first {
                 OneEach::set_pocket_limit(Pages(0))
@@ -6214,7 +6214,7 @@ fn a_pocket_refill_asks_may_allocate_once() {
                 all.push(frame);
             }
             OneEach::set_pocket_limit(Pages(8));
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
 
             let (got, refused) = Refuse::Only(1).during(|| frames.take(&mut cx.at));
             assert_eq!(got.map(drop), Err(NoMemory));
@@ -6240,7 +6240,7 @@ fn memory_runs_out_at_each_allocation_with_a_pocket() {
             OneEach::set_pocket_limit(Pages(8));
             let mut hoard = Hoard(Default::default());
             for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
-                memory().frames.empty_pocket(&mut cx.at);
+                memory().frames.empty_pocket(&mut cx.at.lend());
                 let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
                 let frames = refuse_each(cx, &mut hoard, None, (what, make));
@@ -6262,11 +6262,11 @@ fn memory_runs_out_at_each_allocation_with_a_pocket() {
                     "{what} (pocket): {new} frames and {pieces} pieces of the heap, each refused"
                 );
                 assert_eq!((new, pieces), asks, "{what} asks for something else");
-                memory().frames.empty_pocket(&mut cx.at);
+                memory().frames.empty_pocket(&mut cx.at.lend());
                 let after = hoard.frames(cx) + stays;
                 assert_eq!(after, before, "{what}: frames got lost");
             }
-            memory().frames.empty_pocket(&mut cx.at);
+            memory().frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(hoard);
             nothing_is_out(cx, "all that with a pocket")
@@ -6296,7 +6296,7 @@ fn own_pocket_stays_on_multi_page_request() {
                 "own pocket was emptied before the first try"
             );
             assert!(
-                frames.empty_pocket(&mut cx.at),
+                frames.empty_pocket(&mut cx.at.lend()),
                 "own pocket had frames left after 64-frame request"
             );
 

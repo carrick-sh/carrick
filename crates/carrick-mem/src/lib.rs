@@ -25,6 +25,7 @@ mod transfer;
 
 pub use collections::*;
 pub use frames::*;
+pub use heap::Pieces;
 pub use image::*;
 pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
@@ -34,8 +35,9 @@ pub use tables::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::{At, ChangeL, Current, Platform};
+use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 use carrick_wire::{Count, Doing, Noted};
+use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -101,16 +103,25 @@ pub trait Sys: Platform {
     /// Called between chunks of copying an address space while `layout.is_forking` is true, so
     /// tests on a fake CPU can stop mid-fork.
     fn in_fork() {}
-    /// Lends `f` this CPU's [`Pocket`]. Only the current CPU ever touches it, and it must not sleep
-    /// while the borrow lasts. Returns `None` while no pocket is wired (the kernel doesn't wire one
-    /// yet, so callers go straight to `FreeFrames`).
+    /// Lends `f` this CPU's [`Pocket`]. No other CPU ever touches it, and `f` neither sleeps nor borrows it again. `None` if there are
+    /// no pockets here, as on a test's machine.
     fn with_pocket<R>(_: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         None
     }
-    /// How many frames a single CPU's [`Pocket`] may refill at once on a machine with `all` frames.
-    /// `FreeFrames::for_a_wish` still caps every refill so little free memory disables pockets.
-    fn pocket_limit(_all: Pages) -> Pages {
-        Pages(0)
+    /// How much may be in it.
+    fn pocket_size() -> PocketSize {
+        PocketSize::NONE
+    }
+    /// Does all that is on this CPU's list. A kernel rings the host's bell too, if something for the host was there.
+    fn drains(at: &mut At<'_, Drain>) {
+        // SAFETY: an errand gets a token that can't sleep.
+        let _ = unsafe { Self::drain_list(|list| list.run(at)) };
+    }
+    /// What others want of this CPU, which has heard it now ([`CpuHead::pending`](carrick_arch::CpuHead::pending)).
+    ///
+    /// Bare: the bits of that word.
+    fn take_pending() -> u32 {
+        Self::A::cpu().pending.swap(0, SeqCst)
     }
     /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
     /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.

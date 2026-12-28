@@ -1,11 +1,11 @@
 //! Memory for whatever is smaller than a page, by size. Everything that allocates takes from here or
 //! from the frames, so one place can check it all.
 use crate::{
-    Frames, NoMemory, Sys,
+    Frames, NoMemory, Pocket, Sys,
     frames::{Got, NotAtOnce, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
-use carrick_arch::{Arch, PAGE};
+use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
@@ -44,6 +44,32 @@ impl Law for Spare {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl Spare {
+    /// The piece is spare again. If nobody has a piece of its page any more, and enough such pages are here, the page isn't the heap's from now
+    /// on, and this says which it is.
+    ///
+    /// # Safety
+    /// It was out, has this size, and nobody uses it.
+    unsafe fn gets<S: Sys>(&mut self, piece: NonNull<u8>, size: Size) -> Option<Frame> {
+        let frames = &S::memory().frames;
+        let page = frames.frame_at(piece);
+        // SAFETY: the caller's.
+        unsafe { self.pieces.push(piece) }
+        let out = self.out.checked_sub(1);
+        self.out = must(out, "PAGE: a piece came back that wasn't out");
+        check(!frames.let_go(page), "PAGE: a piece without a page");
+        if frames.is_shared(page) {
+            return None;
+        }
+        if self.whole < STAY || wrong!(AnEmptyPageStays) {
+            self.whole += 1;
+            return None;
+        }
+        if !wrong!(AnEmptyPageGoesLater) {
+            // SAFETY: the table says that only the heap has it.
+            unsafe { self.lose(S::A::window(page), size) }
+        }
+        Some(page)
+    }
     /// The page isn't the heap's any more. That takes no longer than to cut one.
     ///
     /// # Safety
@@ -57,10 +83,52 @@ impl Spare {
     }
 }
 
+/// How many pieces of the heap, all of one size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pieces(pub usize);
+/// The pieces in a CPU's [`Pocket`](crate::Pocket). Each is its page's owner, and `Spare::out` counts it.
+pub(crate) struct Few([OfOneSize; SIZES]);
+struct OfOneSize {
+    pieces: FreeList,
+    many: Pieces,
+}
+impl Few {
+    pub(crate) const NONE: Few = Few([const {
+        OfOneSize {
+            pieces: FreeList::new(),
+            many: Pieces(0),
+        }
+    }; SIZES]);
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(|of| of.many == Pieces(0))
+    }
+    fn of(&mut self, size: Size) -> &mut OfOneSize {
+        must(self.0.get_mut(usize::from(size.0)), "no such size")
+    }
+}
+impl OfOneSize {
+    /// The last that came. It's the most likely to be in a cache.
+    fn pop(&mut self) -> Option<NonNull<u8>> {
+        let piece = self.pieces.pop()?;
+        self.many.0 -= 1;
+        Some(piece)
+    }
+    /// # Safety
+    /// It is a piece of this size, and nobody uses it.
+    unsafe fn push(&mut self, piece: NonNull<u8>) {
+        // SAFETY: the caller's. The smallest one has room for a link.
+        unsafe { self.pieces.push(piece) }
+        self.many.0 += 1
+    }
+}
+
 /// A size that the heap has.
 #[derive(Clone, Copy)]
 pub(crate) struct Size(u8);
 impl Size {
+    fn each() -> impl Iterator<Item = Size> {
+        (0..).map(Size).take(SIZES)
+    }
     /// `None` if it needs more than a page. A piece is aligned to its own size.
     pub(crate) const fn of(what: Layout) -> Option<Size> {
         let mut size = Size(0);
@@ -196,6 +264,10 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Option<NonNull<u8>> {
+        let mine = S::with_pocket(|its| its.pieces.of(size).pop()).flatten();
+        if mine.is_some() {
+            return mine;
+        }
         self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
@@ -239,37 +311,68 @@ impl<S: Sys> Heap<S> {
         // SAFETY: the caller's.
         unsafe { poison(piece, size.bytes()) };
         S::count(Count::PieceBack);
-        let frames = &S::memory().frames;
-        let page = frames.frame_at(piece);
-        let start = S::A::window(page);
-        let goes = self.spare(size).with(at, |spare, _| {
-            // SAFETY: the caller's.
-            unsafe { spare.pieces.push(piece) }
-            let out = spare.out.checked_sub(1);
-            spare.out = must(out, "PAGE: a piece came back that wasn't out");
-            check(!frames.let_go(page), "PAGE: a piece without a page");
-            if frames.is_shared(page) {
-                return false;
-            }
-            if spare.whole < STAY || wrong!(AnEmptyPageStays) {
-                spare.whole += 1;
-                return false;
-            }
-            if !wrong!(AnEmptyPageGoesLater) {
-                // SAFETY: the table says that only the heap has it.
-                unsafe { spare.lose(start, size) }
-            }
-            true
-        });
-        if goes {
+        // SAFETY: the caller's.
+        if unsafe { self.pockets_it(at, piece, size) } {
+            return;
+        }
+        // SAFETY: the caller's.
+        let goes = (self.spare(size)).with(at, |spare, _| unsafe { spare.gets::<S>(piece, size) });
+        if let Some(page) = goes {
             if wrong!(AnEmptyPageGoesLater) {
                 // SAFETY: none. That's the mistake: somebody may have taken a piece meanwhile.
-                self.spare(size)
-                    .with(at, |spare, _| unsafe { spare.lose(start, size) })
+                self.spare(size).with(at, |spare, _| unsafe {
+                    spare.lose(S::A::window(page), size)
+                })
             }
             // SAFETY: `cut` took it alone, and nobody has any of it now.
             drop(unsafe { Run::<S>::from_first(page) })
         }
+    }
+    /// True if the piece stays with this CPU, without a lock. As for a page, that needs only this CPU's bit, and room. If there is none, half
+    /// of those that are there go back in one hold.
+    ///
+    /// # Safety
+    /// As for [`give`](Heap::give).
+    unsafe fn pockets_it(&self, at: &mut At<'_, Drain>, piece: NonNull<u8>, size: Size) -> bool {
+        let most = S::pocket_size().pieces;
+        let many = |its: &mut Pocket<S>| its.takes_pieces().then(|| its.pieces.of(size).many);
+        let Some(many) = S::with_pocket(many).flatten() else {
+            return false;
+        };
+        if most == Pieces(0) {
+            return false;
+        }
+        if many >= most {
+            self.takes_back(at, size, Pieces(most.0.div_ceil(2)))
+        }
+        // SAFETY: the caller's.
+        S::with_pocket(|its| unsafe { its.pieces.of(size).push(piece) });
+        true
+    }
+    /// All pieces of this CPU's pocket are the heap's again. The pages that nobody has a piece of any more are on this CPU's list then.
+    pub(crate) fn empties_pocket(&self, at: &mut At<'_, Drain>) {
+        for size in Size::each() {
+            if let Some(many) = S::with_pocket(|its| its.pieces.of(size).many)
+                && many > Pieces(0)
+            {
+                self.takes_back(at, size, many)
+            }
+        }
+    }
+    /// So many of this CPU's pocket, in one hold.
+    fn takes_back(&self, at: &mut At<'_, Drain>, size: Size, many: Pieces) {
+        self.spare(size).with(at, |spare, _| {
+            for _ in 0..many.0 {
+                let Some(piece) = S::with_pocket(|its| its.pieces.of(size).pop()).flatten() else {
+                    break;
+                };
+                // SAFETY: it was in the pocket, so nobody uses it.
+                if let Some(page) = unsafe { spare.gets::<S>(piece, size) } {
+                    // SAFETY: as in `give`. This only puts it on this CPU's list.
+                    drop(unsafe { Run::<S>::from_first(page) })
+                }
+            }
+        })
     }
     fn spare(&self, size: Size) -> &Locked<Spare, HeapL, S> {
         must(self.spare.get(usize::from(size.0)), "no such size")
