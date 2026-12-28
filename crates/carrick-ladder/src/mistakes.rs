@@ -753,4 +753,10 @@ carrick_wire::mistakes! {
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
         says "as a child it has a parent that is process 1"] only_on "x86_64";
+    /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
+    NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
+        says "the program ran" only_on "github"] only_on "x86_64";
+    /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
+    AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
+        says "who tried it?"];
 }

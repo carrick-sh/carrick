@@ -664,6 +664,8 @@ impl fmt::Display for Report {
 pub struct Schedule<'a> {
     pub cpu: &'a str,
     pub workers: usize,
+    /// Whether this is a machine of GitHub's: `directly::is_possible`.
+    pub on_github: bool,
     pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
 }
 
@@ -799,6 +801,7 @@ pub fn check(
         &Schedule {
             cpu,
             workers: 1,
+            on_github: crate::directly::is_possible(),
             is_vm: &|_| true,
         },
         run,
@@ -1008,6 +1011,7 @@ pub fn check_scheduled(
             let runs_here = match *only_on {
                 None => true,
                 Some("linux") => cfg!(target_os = "linux"),
+                Some("github") => schedule.on_github || wrong!(AnywhereIsGithub),
                 Some(only) => only == schedule.cpu,
             };
             if !runs_here {
