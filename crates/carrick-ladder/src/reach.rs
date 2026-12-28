@@ -10,6 +10,9 @@
 
 use crate::{
     facts,
+    lanes::LANES,
+    part::Part,
+    plant::APART,
     sources::{Program, Test},
 };
 use carrick_wire::{Planted, wrong};
@@ -971,11 +974,86 @@ impl Asked {
         if asked.near && (asked.since.is_none() || asked.all) {
             return Err("--near goes with --since, and without --all".to_owned());
         }
+        if let Some(what) = asked.what.as_deref().filter(|what| !is_known(what)) {
+            let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
+            let (apart, lanes) = (APART.join("`, `"), lanes.join(", "));
+            return Err(format!(
+                "it knows `list`, `{apart}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {what:?}"
+            ));
+        }
         if asked.what.as_deref() == Some("miri") && asked.since.is_some() {
             return Err("`miri` has only a few, and always tries them all".to_owned());
         }
         Ok(asked)
     }
+}
+
+/// Whether `mistakes.sh` can be asked for this.
+fn is_known(what: &str) -> bool {
+    let is_a_part = matches!(Part::named(what), Some(Part::OneOf { .. }));
+    let is_a_lane = LANES.iter().any(|lane| lane.name == what);
+    is_a_part || is_a_lane || what == "list" || APART.contains(&what)
+}
+/// How a workflow calls the script.
+const CALL: &str = "scripts/mistakes.sh";
+/// The calls of `mistakes.sh` in this workflow that it refuses, and why. Where GitHub fills something in, each of its values is a call.
+pub fn refused_calls(workflow: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut parts = Vec::new();
+    for line in workflow.lines() {
+        let is_a_job = line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':');
+        if is_a_job {
+            parts.clear()
+        }
+        let line = line.trim();
+        if let Some(names) = line.strip_prefix("part: [") {
+            parts = names
+                .trim_end_matches(']')
+                .split(", ")
+                .map(str::to_owned)
+                .collect()
+        }
+        let call = line.split_once(CALL).filter(|_| !line.starts_with('#'));
+        let Some((_, args)) = call else { continue };
+        match filled_in(args, &parts) {
+            Ok(calls) => errors.extend(calls.into_iter().filter_map(|args| {
+                let words = args.split_whitespace().map(str::to_owned);
+                let why = Asked::read(words).err()?;
+                (!wrong!(AWorkflowMayAskAnything)).then(|| format!("`{CALL}{args}`: {why}"))
+            })),
+            Err(what) => errors.push(format!(
+                "`{CALL}{args}`: nobody here knows what `{what}` gives"
+            )),
+        }
+    }
+    errors
+}
+/// These words with each value that GitHub can put into them: a part of the job's matrix, or one of the words that a condition chooses from.
+/// `Err` has what it doesn't know.
+fn filled_in(args: &str, parts: &[String]) -> Result<Vec<String>, String> {
+    let Some((before, rest)) = args.split_once("${{") else {
+        return Ok(vec![args.to_owned()]);
+    };
+    let (what, after) = rest.split_once("}}").ok_or(rest)?;
+    let what = what.trim();
+    let values: Vec<String> = if what == "matrix.part" {
+        parts.to_vec()
+    } else {
+        // `A && 'one' || B && 'two' || ''`
+        let chosen = what
+            .split(" || ")
+            .map(|one| one.rsplit(" && ").next().unwrap_or(one));
+        let word = |one: &str| Some(one.strip_prefix('\'')?.strip_suffix('\'')?.to_owned());
+        chosen.map(word).collect::<Option<_>>().ok_or(what)?
+    };
+    if values.is_empty() {
+        return Err(what.to_owned());
+    }
+    let mut calls = Vec::new();
+    for after in filled_in(after, parts)? {
+        calls.extend(values.iter().map(|value| format!("{before}{value}{after}")))
+    }
+    Ok(calls)
 }
 
 #[cfg(test)]
@@ -1618,8 +1696,14 @@ carrick_wire::mistakes! {
             "miri --since x",
             "--near",
             "--since x --near --all",
+            "soft-arm64",
+            "soft-arm64 1/8",
+            "0/8",
         ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
+        }
+        for known in ["list", "miri", "aarch64-linux", "core"] {
+            assert_eq!(read(known).map(|asked| asked.what), Ok(some(known)))
         }
     }
 }

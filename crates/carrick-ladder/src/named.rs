@@ -217,11 +217,17 @@ pub struct NewCase {
     pub test: &'static str,
     pub case: &'static str,
 }
+/// What a part of a run tries of them.
+pub struct NewCases {
+    pub ours: Vec<NewCase>,
+    /// How many all parts have together.
+    pub of_all: usize,
+}
 /// Those of these new programs that this part of a run tries with nothing planted. Together all parts try each of them once.
 ///
 /// They have nothing to do with the mistakes that name these tests. Once each part that had such a mistake tried them all, and two parts of six ran
 /// into their limit: 7 minutes for one case, and that twice.
-pub fn new_cases(new: &[&str], arch: TargetArch, part: Part) -> Vec<NewCase> {
+pub fn new_cases(new: &[&str], arch: TargetArch, part: Part) -> NewCases {
     let each = who_tries_some().flat_map(|test| {
         let cases = alone_too(test, new, arch).into_iter();
         cases.map(move |case| NewCase {
@@ -229,37 +235,50 @@ pub fn new_cases(new: &[&str], arch: TargetArch, part: Part) -> Vec<NewCase> {
             case: case.name,
         })
     });
-    if wrong!(EachPartTriesAllNewCases) {
-        return each.collect();
-    }
-    part.of(each)
+    let all: Vec<_> = each.collect();
+    let of_all = all.len();
+    let ours = if wrong!(EachPartTriesAllNewCases) {
+        all
+    } else {
+        part.of(all)
+    };
+    NewCases { ours, of_all }
 }
 /// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
 pub fn has_time_for_all(only: Option<&str>) -> bool {
     only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
 }
-/// Runs each of these, and returns what is wrong. If one isn't right, the others still run.
-pub fn check_new_cases(cases: &[NewCase], run: impl Fn(&NewCase) -> Ran) -> Vec<String> {
+/// Runs each of these, and returns what is wrong. If one isn't right, the others still run. They may take many minutes, and GitHub may end the job
+/// before the last one. So `say` hears at once what is wrong with this one.
+pub fn check_new_cases(
+    cases: &[NewCase],
+    say: impl Fn(&str),
+    run: impl Fn(&NewCase) -> Ran,
+) -> Vec<String> {
     let mut wrong = Vec::new();
     for new in cases {
         let ran = run(new);
         let NewCase { test, case } = new;
-        println!(
+        say(&format!(
             "new case  {test}, {case} alone  ({:.2}s)",
             ran.took.as_secs_f64()
-        );
+        ));
         let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
-        left_out.for_each(|line| println!("{line}"));
+        left_out.for_each(&say);
         if ran.how != How::Passed && !wrong!(NobodyHearsOfARunAlone) {
             let said: String = ran
                 .said
                 .lines()
                 .map(|line| format!("    {line}\n"))
                 .collect();
-            wrong.push(format!(
+            let its = format!(
                 "with nothing planted, `{test}` with `{case}` alone {}\n{said}",
                 ran.how
-            ))
+            );
+            if !wrong!(ItsWordsComeAtTheEnd) {
+                say(&its)
+            }
+            wrong.push(its)
         }
     }
     wrong
@@ -472,7 +491,10 @@ pub fn never_run(all: &[Planted]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Duration,
+    };
 
     const fn by(test: &'static str, says: &'static str) -> Witness {
         Witness {
@@ -540,7 +562,13 @@ mod tests {
         let new = ["forks", "forks_like_glibc", "heirs"];
         let of = |part| -> Vec<_> {
             let its = new_cases(&new, TargetArch::X86_64, part);
-            its.iter().map(|new| (new.test, new.case)).collect()
+            if let Part::OneOf { .. } = part {
+                assert_eq!(
+                    its.of_all,
+                    new_cases(&new, TargetArch::X86_64, Part::All).ours.len()
+                );
+            }
+            its.ours.iter().map(|new| (new.test, new.case)).collect()
         };
         let mut whole = of(Part::All);
         let tests: Vec<_> = who_tries_some().collect();
@@ -611,8 +639,17 @@ mod tests {
         });
         let runs = |bad: &str| {
             let count = Cell::new(0);
-            let wrong = check_new_cases(&cases, |new| {
+            let heard = RefCell::new(String::new());
+            let says = |line: &str| *heard.borrow_mut() += line;
+            let wrong = check_new_cases(&cases, says, |new| {
                 count.set(count.get() + 1);
+                if new.case == "heirs" && bad == "forks" {
+                    let heard = heard.borrow();
+                    assert!(
+                        heard.contains("its words"),
+                        "only the end says why it failed: {heard}"
+                    )
+                }
                 Ran {
                     how: match new.case == bad {
                         true => How::Failed,
