@@ -577,6 +577,9 @@ unsafe impl<A: Arch> Platform for Real<A> {
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
         Self::notes(Noted::Queued);
+        if wrong!(AWaitLetsNobodyElseRun) {
+            return;
+        }
         let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
         // SAFETY: it's the running thread's, which may sleep now.
         unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }

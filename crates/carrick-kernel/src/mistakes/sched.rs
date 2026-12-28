@@ -268,6 +268,9 @@ carrick_wire::mistakes! {
     /// The one that is owed is killed and goes first. The CPU that comes takes it, and nobody comes for the one that this CPU was woken for.
     AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
         says "a CPU comes for the other one, and this one needs its own"];
+    /// A wait that takes a while in a test keeps the CPU all the same. So nobody else gets to do anything in the meantime.
+    AWaitLetsNobodyElseRun => ["carrick-ladder another_thread_ends_an_exec_at_its_waits"
+        says "the first wait that is too late"];
     /// A CPU finds nobody, and before it sleeps another one keeps a thread, and then has nobody to wake for it.
     AKeptOneIsOverlooked => ["carrick-kernel sched::tests::a_cpu_stays_awake_for_one_that_another_has_kept"
         says "a CPU sleeps, and another one has kept a thread for which it has no time"];

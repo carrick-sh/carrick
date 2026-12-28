@@ -75,8 +75,8 @@ carrick_wire::mistakes! {
     AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
     /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
     AProgramLosesItsMark => [
-        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
-        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "execve_threads-fails-in-turns doesn't go to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "execve_threads-fails-in-turns doesn't go to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
