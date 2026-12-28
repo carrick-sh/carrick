@@ -326,14 +326,15 @@ fn still_waits(filter: &OwnedFd, heard: &libc::seccomp_notif) -> io::Result<bool
     let mut id = heard.id;
     tell(filter, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id)
 }
-/// Tells process 1 of the container from all others.
+/// Tells the run's first process from all others.
 #[derive(Default)]
 struct Who {
-    /// At which place of the line `NStgid` the container's numbers are, counted from 0. The first call says that: it is process 1's.
-    at: Option<usize>,
+    /// At which place of the line `NStgid` the run's numbers are, counted from 0, and the first process's number there.
+    /// In a container that is 1; directly on the host it is whoever became the program.
+    first: Option<(usize, u32)>,
 }
 impl Who {
-    /// The number that a caller has in its container, if it isn't process 1 and still waits for its answer. A process has one number
+    /// The number that a caller has in its run, if it isn't the first process and still waits for its answer. A process has one number
     /// in each namespace that it is in, and the innermost comes last: proc_pid_status(5).
     fn is_not_the_first(
         &mut self,
@@ -347,10 +348,13 @@ impl Who {
         }
         let numbers = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
         let numbers: Vec<_> = numbers.map_or(Vec::new(), |its| its.split_whitespace().collect());
-        let at = *self.at.get_or_insert(numbers.len().saturating_sub(1));
+        let at = self
+            .first
+            .map_or(numbers.len().saturating_sub(1), |(at, _)| at);
         let its = numbers.get(at).and_then(|its| its.parse().ok());
         let its = its.ok_or_else(|| io::Error::other(format!("whose call is it? {status}")))?;
-        Ok(Some(its).filter(|&its| its != 1))
+        let (_, first) = *self.first.get_or_insert((at, its));
+        Ok(Some(its).filter(|&its| its != first))
     }
 }
 /// Whoever waits with this call finds it on its descriptor 0, and not what was there: seccomp_unotify(2).

@@ -259,6 +259,11 @@ impl Unpacked {
             self.holds.as_deref(),
         )
     }
+    /// Sends SIGKILL to one process of this run. Refuses any number below 2 or outside the run's cgroup.
+    pub fn kill_one(&self, name: &str, whom: u32) -> io::Result<()> {
+        let whom = whom.to_string();
+        does(&["kill".as_ref(), name.as_ref(), whom.as_ref()], None)
+    }
 }
 impl Drop for Unpacked {
     fn drop(&mut self) {

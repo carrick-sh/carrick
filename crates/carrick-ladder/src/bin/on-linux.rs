@@ -28,7 +28,7 @@ mod linux {
         fs::{self, File},
         io::{self, Read, Seek, Write},
         os::{
-            fd::{AsFd, AsRawFd},
+            fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
             unix::{
                 ffi::OsStrExt,
                 fs::{FileTypeExt, PermissionsExt, chroot, fchown},
@@ -61,6 +61,7 @@ mod linux {
                 run(name, Path::new(folder), ear, holds, program, rest)
             }
             [does, name, folder] if does == "end" => end(name, &ours(folder), holds).map(|()| 0),
+            [does, name, pid] if does == "kill" => kill_one(name, pid).map(|()| 0),
             [does, archive, folder, runs_it] if does == "unpack" => {
                 unpack(archive, &ours(folder), Path::new(runs_it)).map(|()| 0)
             }
@@ -174,6 +175,46 @@ mod linux {
         let mut folder = root.as_os_str().to_owned();
         folder.push(".runs");
         folder.into()
+    }
+    /// Ends one process of a run by sending it SIGKILL. Refuses any number below 2 or outside the run's cgroup.
+    fn kill_one(name: &OsStr, pid: &OsStr) -> io::Result<()> {
+        assert!(
+            !name.is_empty() && !name.as_bytes().contains(&b'/'),
+            "a name"
+        );
+        let pid: i32 = pid
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| io::Error::other("not a process number"))?;
+        // 0 would be everybody in this process group, and 1 is the machine's init.
+        if pid < 2 {
+            return Err(io::Error::other(format!("refusing to kill {pid}")));
+        }
+        // SAFETY: opens a descriptor for the process, which doesn't touch memory.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pidfd_open` returned a fresh descriptor owned by us.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+        let procs = fs::read_to_string(Group::path(name).join("cgroup.procs"))?;
+        let pid_text = pid.to_string();
+        if !procs.lines().any(|line| line == pid_text) {
+            return Err(io::Error::other(format!(
+                "{pid} is not in cgroup {}",
+                name.to_string_lossy()
+            )));
+        }
+        // SAFETY: `pidfd` is open and no siginfo is passed.
+        must(unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        })
     }
     /// Ends a run of another process of ours, and comes back once its starter has gone, and nobody of it is left.
     fn end(name: &OsStr, root: &Path, holds: Option<&Path>) -> io::Result<()> {
