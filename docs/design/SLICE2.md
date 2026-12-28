@@ -414,7 +414,7 @@ enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
 
   | The step | What others may do meanwhile | Why it's right |
   |---|---|---|
-  | A wait takes a child. Its number is free in the next hold | Look for that number, or kill the parent | The number is `Left`, so nobody finds a process by it, and nobody new gets it. A kill can't take back what a gate has granted, so the parent frees the number before it ends |
+  | A wait takes a child. Its number is free in the next hold | Look for that number, or kill the parent | The number is `Left`, so no wait finds the child and nobody new gets its number. `kill` and `getpgid` still find it until the next hold frees the number (`docs/linux.md`). A kill can't take back what a gate has granted, so the parent frees the number before it ends |
   | A fork fails, or a kill refuses its commit. The number is free in the next hold | The same | The number is `Comes`: nobody has ever found a process by it, and no parent has it as a child |
   | An exit looks whether it has a parent, closes its files, and leaves in a later hold | The parent may end | Then nobody hears of this end, and only the bell for the host was too much. Nobody who has no parent gets one later |
   | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then its children are its own for everybody. If process 1 goes, the other children belong to nobody. `leaving_is_one_step` compares all of that with a plain list in which an end is one step |
