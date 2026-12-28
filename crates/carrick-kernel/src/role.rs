@@ -89,12 +89,69 @@ pub trait Named {
     const NAME: PersonalityName;
 }
 /// A personality that a kernel file can name: [`kernel!`](crate::kernel).
-pub trait Linked<S: Sys>: Named {
-    /// Makes it, with whatever it needs, and hands it to [`Kinds::add`].
+///
+/// It only makes one of itself. [`Kinds::link`] adds that, so the kernel has just what the file names:
+///
+/// ```
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///         Ok(Mine)
+///     }
+/// }
+/// ```
+/// It can't add another one:
+/// ```compile_fail,E0596
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///         kinds.add(at, Mine)?;
+///         Ok(Mine)
+///     }
+/// }
+/// ```
+/// And it can't say that all went well without one:
+/// ```compile_fail,E0308
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///         Ok(())
+///     }
+/// }
+/// ```
+pub trait Linked<S: Sys>: Personality<S> + Named + Sized + 'static {
+    /// Makes it, with whatever it needs.
     ///
     /// # Errors
     /// If there is no memory.
-    fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>;
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory>;
 }
 
 struct Kind<S: Sys> {
@@ -130,11 +187,29 @@ impl<S: Sys> Kinds<S> {
     pub(crate) fn each(&self) -> impl Iterator<Item = &'static dyn Personality<S>> {
         self.kinds.iter().flatten().map(|kind| kind.personality)
     }
+    /// What a kernel file does with each type that it names.
+    ///
+    /// # Errors
+    /// If there is no memory.
+    pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+        let made = P::make(self, at);
+        self.keep(at, made)
+    }
     /// Keeps it for ever. Whoever launches a program finds it by its [`NAME`](Named::NAME).
     pub fn add<P: Personality<S> + Named + 'static>(
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
+    ) -> Result<(), NoMemory> {
+        self.keep(at, Ok(p))
+    }
+    /// A function of its own, and it takes the answer as it came: Linux is large, and each time that it moves, it needs room on the stack
+    /// once more.
+    #[inline(never)]
+    fn keep<P: Personality<S> + Named + 'static>(
+        &mut self,
+        at: &mut At<'_, Top>,
+        made: Result<P, NoMemory>,
     ) -> Result<(), NoMemory> {
         let first = self.kinds.first().and_then(|kind| kind.as_ref());
         let name = match first {
@@ -143,7 +218,7 @@ impl<S: Sys> Kinds<S> {
         };
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
-        let personality = S::memory().keep(at, p)?;
+        let personality = S::memory().keep(at, made?)?;
         *place = Some(Kind { name, personality });
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! What a long call does for others. The kernel is whole, with Linux, and on the fake CPU, whose host can hold a call in the
 //! middle.
 use carrick_guest_linux::Linux;
-use carrick_kernel::{Linked, run};
+use carrick_kernel::{Kinds, run};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Step},
@@ -95,7 +95,7 @@ fn leaves_room_for_the_next(test: &str, until_enomem: Step) {
     const ENOMEM: u64 = -12_i64 as u64;
     alone(test, || {
         let mut host = boot_with(1, 14 << 20, |record, cpu| {
-            run::<FakeCpu>(record, cpu, Linux::add)
+            run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
         });
         let greedy = [
             Step::Store(MEMORY, MOST_FILES),

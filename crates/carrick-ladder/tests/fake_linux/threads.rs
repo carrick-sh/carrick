@@ -1,7 +1,7 @@
 //! Several threads in one process: how they come and go, and what a wait finds at a number in their memory. `programs/two_threads.rs` asks
 //! real Linux. Here a test holds a thread wherever it wants, so each order happens each time.
 use super::*;
-use carrick_kernel::Linked;
+use carrick_kernel::Kinds;
 
 const EXIT: u64 = 60;
 const GETPGID: u64 = 121;
@@ -2744,7 +2744,7 @@ fn each_one_is_told() {
 
     alone("threads::each_one_is_told", || {
         let host = boot_with(2, 64 << 20, |record, cpu| {
-            run::<FakeCpu>(record, cpu, Linux::add)
+            run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
         });
         let mut one = OneByOne::on(host);
         let (end, gaps) = one.goes_through(&all, begins, &[]);

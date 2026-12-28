@@ -320,8 +320,8 @@ impl<S: Sys> Linked<S> for Toy<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
-        kinds.add(at, Toy::new(|| ()))
+    fn make(_: &Kinds<S>, _: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Ok(Toy::new(|| ()))
     }
 }
 impl<S: Sys> Personality<S> for Toy<S>

@@ -49,9 +49,8 @@ impl<S: Sys> Linked<S> for Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
-        let linux = Linux::new(kinds, at)?;
-        kinds.add(at, linux)
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Linux::new(kinds, at)
     }
 }
 impl<S: Sys> Linux<S> {

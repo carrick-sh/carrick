@@ -13,7 +13,7 @@ use carrick_guest_linux::{
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Linked, Named, Personality, Real, Roles,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles,
     ThreadRole, Trouble, drain_here, run,
 };
 use carrick_linux::Packer;
@@ -515,7 +515,7 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {
     boot_with(cpus, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,

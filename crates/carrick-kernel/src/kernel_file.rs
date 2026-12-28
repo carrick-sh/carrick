@@ -21,7 +21,7 @@ macro_rules! kernel {
             fn kernel_main(record: &'static $crate::file::BootRecord, cpu: $crate::file::CpuId) -> ! {
                 RECORD.is(record);
                 $crate::run::<$cpu>(record, cpu, |kinds, at| {
-                    $(<$kind<$crate::file::Real<$cpu>> as $crate::Linked<$crate::file::Real<$cpu>>>::add(kinds, at)?;)*
+                    $(kinds.link::<$kind<$crate::file::Real<$cpu>>>(at)?;)*
                     Ok(())
                 })
             }
