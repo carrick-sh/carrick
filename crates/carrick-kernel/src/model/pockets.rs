@@ -286,7 +286,7 @@ fn all_sleep<const SHIPS: bool>() {
     });
     wait_for::<SHIPS>(1);
     let filler = take_filler_after_refill::<SHIPS>();
-    set_desk(Desk {
+    set_desk(Some(Desk {
         sleeps: || _ = sleeps::<SHIPS>(ZERO),
         is_queued: || {
             queue::<SHIPS, _>(|queue, seat| {
@@ -300,7 +300,7 @@ fn all_sleep<const SHIPS: bool>() {
                 assert_eq!(queue.takes(ZERO).0, Some(seat), "it was queued")
             })
         },
-    });
+    }));
     reach::<SHIPS>(2);
     let page = take::<SHIPS>();
     assert!(page.is_some(), "no memory, and a CPU sleeps with it");
