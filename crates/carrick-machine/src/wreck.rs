@@ -179,7 +179,7 @@ pub fn piece_kinds(ram: &GuestRam, record: &BootRecord) -> std::collections::BTr
         for kind in ring.kinds.iter().filter(|kind| kind.key.load(Relaxed) != 0) {
             let name = kind.name.iter().map(|b| b.load(Relaxed)).take_while(|b| *b != 0);
             let name = String::from_utf8_lossy(&name.collect::<Vec<_>>()).into_owned();
-            let is_site = name.starts_with('L') && name.contains(".rs:");
+            let is_site = name.contains(".rs:");
             let sum = all.entry(name).or_insert((0, 0));
             sum.0 += kind.taken.load(Relaxed);
             let each = kind.each.load(Relaxed);

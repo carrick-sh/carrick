@@ -414,7 +414,7 @@ fn once_on_carrick(
     kinds.sort_by(|a, b| b.cmp(a));
     let all: u64 = kinds.iter().map(|kind| kind.0).sum();
     println!("  PIECES {}: {all} taken in {} calls", timed.name, calls.0);
-    for (taken, each, name) in kinds.iter().filter(|kind| kind.0 * 200 > all) {
+    for (taken, each, name) in kinds.iter().filter(|kind| kind.0 > 0) {
         println!("  PIECES   {taken:>8} of {each:>4} bytes  {name}");
     }
     machine.shutdown(Duration::ZERO).expect("every CPU halts");

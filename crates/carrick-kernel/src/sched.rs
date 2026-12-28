@@ -236,7 +236,7 @@ impl<A: Arch> Sys for Real<A> {
         count::<Self>(what)
     }
     fn piece(name: &'static str, bytes: usize) {
-        crate::trace::record_piece::<Self>(name, bytes)
+        crate::trace::record_piece::<Self>(doing::<A>(), name, bytes)
     }
     /// A drain point, a look at the clock, and then others have a turn.
     ///
@@ -270,6 +270,18 @@ impl<A: Arch> Sys for Real<A> {
         Some(done)
     }
     fn is_about(what: Doing) {
+        let about = match what {
+            Doing::Begins => 1000,
+            Doing::Command => 1001,
+            Doing::Fault => 1002,
+            Doing::Leaves => 1003,
+            Doing::Call(number) => number.min(999),
+        };
+        if let Some(seat) = Desk::<A>::here().seat.get() {
+            // SAFETY: it runs here, so it is there, and nobody else uses this field.
+            unsafe { seat.as_ref() }.about.set(about)
+        }
+        crate::trace::record_doing::<Self>(about);
         if cfg!(carrick_planted)
             && let Some(errand) = errand::<A>()
         {
@@ -413,7 +425,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         A::now().0
     }
     fn record_site(rank: u8, site: &'static core::panic::Location<'static>, wait: u64) {
-        crate::trace::record_site::<Self>(rank, site, wait)
+        crate::trace::record_site::<Self>(doing::<A>(), rank, site, wait)
     }
     fn record_lock(rank: u8, shared: bool, wait: u64, hold: u64) {
         crate::trace::record_lock::<Self>(rank, shared, wait, hold)
@@ -527,6 +539,8 @@ pub struct Seat {
     taken_by: Cell<Option<CpuId>>,
     /// True while this seat is hurried into the common line (killed or kernel thread, point 7).
     hurried: Cell<bool>,
+    /// Only on this measuring branch: what its thread does now. Only that thread uses it.
+    about: Cell<u32>,
     cpu: OnCpu<AtomicU32>,
     /// Where it may run. It only changes under the run queue's lock (`CpuL`).
     allowed: Cell<CpuSet>,
@@ -570,6 +584,7 @@ impl Seat {
             in_queue: Cell::new(None),
             taken_by: Cell::new(None),
             hurried: Cell::new(false),
+            about: Cell::new(1000),
             cpu: OnCpu::new(AtomicU32::new(0)),
             allowed: Cell::new(CpuSet(u64::MAX)),
         }
@@ -2481,4 +2496,11 @@ mod tests {
             "idle cpu must steal front of other pinned line"
         );
     }
+}
+
+/// Only on this measuring branch: what the thread on this CPU does now.
+fn doing<A: Arch>() -> u32 {
+    // SAFETY: it runs here, so it is there.
+    let here = Desk::<A>::here().seat.get();
+    here.map_or(1004, |seat| unsafe { seat.as_ref() }.about.get())
 }

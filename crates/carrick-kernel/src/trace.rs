@@ -51,21 +51,29 @@ pub(crate) fn record_lock<S: Sys>(rank: u8, shared: bool, wait: u64, hold: u64) 
     }
 }
 /// Only on this measuring branch.
-pub(crate) fn record_piece<S: Sys>(name: &'static str, bytes: usize) {
-    note::<S>(name.as_ptr() as u64, name.bytes(), bytes as u64, 0)
+pub(crate) fn record_piece<S: Sys>(doing: u32, name: &'static str, bytes: usize) {
+    note::<S>(doing, name.as_ptr() as u64, name.bytes(), bytes as u64, 0)
 }
-pub(crate) fn record_site<S: Sys>(rank: u8, site: &'static core::panic::Location<'static>, wait: u64) {
+pub(crate) fn record_site<S: Sys>(doing: u32, rank: u8, site: &'static core::panic::Location<'static>, wait: u64) {
     let n = |by: u32| b'0' + (u32::from(rank) / by % 10) as u8;
     let line = |by: u32| b'0' + (site.line() / by % 10) as u8;
     let name = [b'L', n(100), n(10), n(1), b' '].into_iter();
     let name = name.chain(site.file().bytes());
     let name = name.chain([b':', line(1000), line(100), line(10), line(1)]);
-    note::<S>(core::ptr::from_ref(site) as u64, name, 0, wait)
+    note::<S>(doing, core::ptr::from_ref(site) as u64, name, 0, wait)
 }
-fn note<S: Sys>(key: u64, name: impl Iterator<Item = u8>, bytes: u64, wait: u64) {
+pub(crate) fn record_doing<S: Sys>(doing: u32) {
+    note::<S>(doing, 1, *b"BEGUN.rs:", 0, 0)
+}
+fn note<S: Sys>(doing: u32, key: u64, name: impl IntoIterator<Item = u8>, bytes: u64, wait: u64) {
     use core::sync::atomic::Ordering::AcqRel;
-    let mut name = Some(name);
-    for kind in &ring(ThisCpu::<S>::mine()).kinds {
+    let digit = |by: u32| b'0' + (doing / by % 10) as u8;
+    let of = [b'N', digit(1000), digit(100), digit(10), digit(1), b' '];
+    let mut name = Some(of.into_iter().chain(name));
+    let key = key ^ u64::from(doing) << 48;
+    let kinds = &ring(ThisCpu::<S>::mine()).kinds;
+    let from = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize % kinds.len();
+    for kind in kinds.iter().skip(from).chain(kinds.iter().take(from)) {
         let old = match kind.key.compare_exchange(0, key, AcqRel, Relaxed) {
             Ok(_) => {
                 kind.each.store(bytes, Relaxed);
