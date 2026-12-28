@@ -1089,6 +1089,43 @@ fn without_a_container_a_run_that_was_ended_never_begins() {
     }
 }
 
+/// `on-linux kill` opens a pidfd first, checks membership in the run's cgroup, and signals through the pidfd.
+/// A process that has gone, or one outside the run's cgroup, is an error and nobody else is hit.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_kill_one_refuses_outside_or_gone() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly::{self, Unpacked},
+            native::Linux,
+            programs::TargetArch,
+        };
+        use std::process::Command;
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
+        let name = format!("carrick-ladder-{}-kill-one", std::process::id());
+        let mut child = Command::new("true").spawn().expect("start true");
+        let gone = child.id();
+        assert!(child.wait().expect("wait for true").success());
+        unpacked
+            .kill_one(&name, gone)
+            .expect_err("a process that has gone is an error");
+        unpacked
+            .kill_one(&name, std::process::id())
+            .expect_err("a live process outside the run's cgroup is refused");
+        unpacked
+            .kill_one(&name, 1)
+            .expect_err("number 1 is always refused");
+    }
+}
+
 /// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
 #[cfg(target_os = "linux")]
 fn busy(child: std::process::Child) -> std::time::Duration {
