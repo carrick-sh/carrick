@@ -71,7 +71,47 @@ fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
 
 /// Only on this measuring branch: a spinlock was held once, by the function that `F` is. Two entries for each, by the address of its name.
 pub(crate) fn held<S: Sys, F>(is_the_one: bool, waited: bool, waits: u64, holds: u64) {
-    let name = core::any::type_name::<F>();
+    adds::<S>(
+        core::any::type_name::<F>(),
+        is_the_one,
+        1,
+        waited,
+        waits,
+        holds,
+    )
+}
+/// How a CPU got the one lock that it had to wait for.
+pub(crate) fn waited<S: Sys>(how: carrick_sync::Waited) {
+    let all = [
+        ("line: it was open", u32::from(how.was_open)),
+        (
+            "line: it was left, and its turn",
+            u32::from(how.was_its_turn),
+        ),
+        (
+            "line: it was left, and nobody came",
+            u32::from(!how.was_open && !how.was_its_turn),
+        ),
+        ("line: it had a number", u32::from(how.in_line)),
+        ("line: somebody else was faster", how.failed),
+        ("line: writes of a number to `next`", how.said),
+        ("line: writes of 0 to `next`", u32::from(how.cleared)),
+        ("line: looks", how.looks),
+    ];
+    for (name, many) in all {
+        if many > 0 {
+            adds::<S>(name, true, many.into(), false, 0, 0)
+        }
+    }
+}
+fn adds<S: Sys>(
+    name: &'static str,
+    is_the_one: bool,
+    many: u64,
+    waited: bool,
+    waits: u64,
+    holds: u64,
+) {
     let at = name.as_ptr() as u64;
     let ring = ring(ThisCpu::<S>::mine());
     let all = ring.entries.len() / 2;
@@ -83,7 +123,7 @@ pub(crate) fn held<S: Sys, F>(is_the_one: bool, waited: bool, waits: u64, holds:
             one.a.store(at, Relaxed);
             one.thread.store(name.len() as u32, Relaxed);
             two.thread.store(u32::from(is_the_one), Relaxed);
-            one.b.fetch_add(1, Relaxed);
+            one.b.fetch_add(many, Relaxed);
             one.time.fetch_add(holds, Relaxed);
             two.a.fetch_add(u64::from(waited), Relaxed);
             two.b.fetch_add(waits, Relaxed);

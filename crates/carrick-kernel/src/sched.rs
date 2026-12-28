@@ -625,14 +625,12 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
     unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let lock = self.lock();
         if !cfg!(debug_assertions) {
-            let (from, waited, had) = (A::now().0, Cell::new(false), Cell::new(0));
+            let (from, waited, had) = (A::now().0, Cell::new(None), Cell::new(0));
             // SAFETY: the caller's.
             let r = unsafe {
-                lock.hold_with(
-                    |_| {
-                        waited.set(true);
-                        spin_loop()
-                    },
+                lock.hold_noting(
+                    |_| spin_loop(),
+                    |how| waited.set(Some(how)),
                     || {
                         had.set(A::now().0);
                         f()
@@ -640,7 +638,17 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
                 )
             };
             let (had, now) = (had.get(), A::now().0);
-            crate::trace::held::<Real<A>, F>(Self::ONE, waited.get(), had.saturating_sub(from), now.saturating_sub(had));
+            crate::trace::held::<Real<A>, F>(
+                Self::ONE,
+                waited.get().is_some(),
+                had.saturating_sub(from),
+                now.saturating_sub(had),
+            );
+            if Self::ONE
+                && let Some(how) = waited.get()
+            {
+                crate::trace::waited::<Real<A>>(how)
+            }
             return r;
         }
         let desk = Desk::<A>::here();

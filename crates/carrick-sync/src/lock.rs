@@ -728,6 +728,21 @@ pub struct SpinLock<P: Platform> {
     /// The last number that somebody took. The first one is 1.
     taken: P::U64,
 }
+/// Only on this measuring branch: how one CPU got the lock that it had to wait for.
+#[derive(Clone, Copy, Default)]
+pub struct Waited {
+    pub was_open: bool,
+    /// The lock was left, and this one had the number for it, or a lower one.
+    pub was_its_turn: bool,
+    pub in_line: bool,
+    /// It found it open or left to it, and somebody else was faster.
+    pub failed: u32,
+    /// Writes of its number to `next`.
+    pub said: u32,
+    /// It wrote 0 to `next`.
+    pub cleared: bool,
+    pub looks: u32,
+}
 impl<P: Platform> SpinLock<P> {
     /// After so many looks a CPU gets in line, and nobody waits longer than that for one who is next and doesn't
     /// come. A running CPU that is next needs one look of its own, and the cache line has to go there and back:
@@ -747,8 +762,21 @@ impl<P: Platform> SpinLock<P> {
     /// # Safety
     /// As for [`RawLock::hold`].
     pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe { self.hold_noting(relax, |_| (), f) }
+    }
+    /// Only on this measuring branch: `noted` hears how it got the lock, before `f`.
+    ///
+    /// # Safety
+    /// As for [`hold_with`](SpinLock::hold_with).
+    pub unsafe fn hold_noting<R>(
+        &self,
+        relax: impl Fn(u32),
+        noted: impl FnOnce(Waited),
+        f: impl FnOnce() -> R,
+    ) -> R {
         if self.state.cas(OPEN, HELD, Acquire, Relaxed).is_err() {
-            self.wait(relax)
+            noted(self.wait(relax))
         }
         let r = f();
         if self.next.load(Relaxed) == 0 {
@@ -768,7 +796,8 @@ impl<P: Platform> SpinLock<P> {
     }
     /// Returns with the lock held.
     #[cold]
-    fn wait(&self, relax: impl Fn(u32)) {
+    fn wait(&self, relax: impl Fn(u32)) -> Waited {
+        let mut waited = Waited::default();
         let (mut looks, mut number) = (0_u32, NO_NUMBER);
         // Only as a planted mistake.
         let mut silent = wrong!(NobodySaysANumber);
@@ -790,8 +819,11 @@ impl<P: Platform> SpinLock<P> {
             let goes = is_first || left >= Self::PATIENCE || wrong!(NobodyHoldsBack);
             let may_take = now == OPEN || now == LEFT && goes;
             if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
+                waited.was_open = now == OPEN;
+                waited.was_its_turn = now == LEFT && is_first;
                 break now == LEFT || number != NO_NUMBER || wrong!(TakesBackAnothersNumber);
             }
+            waited.failed += u32::from(may_take);
             left = if now == LEFT {
                 left + 1
             } else if wrong!(LooksFromBeforeCount) {
@@ -814,6 +846,7 @@ impl<P: Platform> SpinLock<P> {
             let is_next = number != NO_NUMBER && (next == 0 || is_lower);
             if is_next && !silent {
                 self.next.store(number, Relaxed);
+                waited.said += 1;
                 if wrong!(SaysItOnlyOnce) {
                     silent = true
                 }
@@ -822,8 +855,12 @@ impl<P: Platform> SpinLock<P> {
             looks = looks.saturating_add(1);
         };
         if takes_back && !wrong!(NobodyTakesANumberBack) {
-            self.next.store(0, Relaxed)
+            self.next.store(0, Relaxed);
+            waited.cleared = true
         }
+        waited.looks = looks;
+        waited.in_line = number != NO_NUMBER;
+        waited
     }
     /// Somebody in line has said its number. For whoever holds the lock: once that one lets go, somebody else goes
     /// first, even if it wants the lock again at once.
