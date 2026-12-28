@@ -3,11 +3,17 @@ carrick_wire::mistakes! {
     /// The page isn't a step old, and nobody asks whether somebody has heard of a later moment.
     ThePageForgetsWhatItOwes => [
         "carrick-kernel model::clock_page::one::a_sleep_ends_at_a_cpu_that_is_behind"
-            says "the page is older than the end of a sleep"];
+            says "the page is older than the end of a sleep",
+        "carrick-ladder clock::a_sleep_is_over_in_the_page"
+            says "the sleep is shorter by the page",
+        "carrick-ladder programs_read_the_time_from_their_memory"
+            says "the time was wrong for [(\"clock_sleeps\", 1)"];
     /// The CPU's counter is behind the one by which a sleep has ended, and the page gets what this one says.
     TheDoorWritesItsOwnCounter => [
         "carrick-kernel model::clock_page::one::a_sleep_ends_at_a_cpu_that_is_behind"
-            says "the page is older than the end of a sleep"];
+            says "the page is older than the end of a sleep",
+        "carrick-ladder clock::a_sleep_is_over_in_the_page"
+            says "the sleep is shorter by the page"];
     /// Somebody writes the page, with a time from before the sleep's end. The one who has slept goes on without waiting for its turn.
     WhoIsOwedDoesntWait => [
         "carrick-kernel model::clock_page::one::a_sleep_ends_beside_a_door"
@@ -23,11 +29,15 @@ carrick_wire::mistakes! {
         "carrick-kernel model::clock_page::one::a_sleep_ends_and_its_cpu_writes_first"
             says "the page is older than the end of a sleep"];
     TwoWriteThePageAtOnce => [
-        "carrick-kernel model::clock_page::one::two_doors_beside_a_reader" says "the page goes back"];
+        "carrick-kernel model::clock_page::one::two_doors_beside_a_reader" says "the page goes back",
+        "carrick-ladder clock::whoever_comes_by_a_writer_goes_on"
+            says "the page goes back"];
     /// A call answers by its CPU's counter alone.
     TheCallForgetsThePage => [
         "carrick-kernel model::clock_page::one::a_call_beside_a_door"
-            says "a call answers less than the page has shown"];
+            says "a call answers less than the page has shown",
+        "carrick-ladder clock::a_call_is_never_behind_the_page"
+            says "a call is behind the page"];
     /// The CPU takes the kernel's look at the page before the program's own.
     TheCallLooksTooEarly => [
         "carrick-kernel model::clock_page::one::a_call_beside_a_door"
@@ -39,6 +49,8 @@ carrick_wire::mistakes! {
     /// The host has set its clock, and the page isn't a step old.
     ANewSettingWaits => [
         "carrick-kernel model::clock_page::one::the_wall_is_set_between_two_doors"
+            says "the page shows the wall's time by an old setting",
+        "carrick-ladder clock::a_new_setting_is_in_the_page_at_once"
             says "the page shows the wall's time by an old setting"];
     /// The counter has only just begun, so a page that nobody has written doesn't look old.
     ANewPageIsWritten => [
@@ -56,7 +68,9 @@ carrick_wire::mistakes! {
     /// Every program that computes comes out for a page that it doesn't have.
     EveryProgramComesOutForThePage => [
         "carrick-ladder clock::only_a_reader_comes_out_for_the_page"
-            says "what a lone program pays that has no page"];
+            says "what a lone program pays that has no page",
+        "carrick-ladder a_loop_waits_for_the_time_in_its_memory"
+            says "what a program without the page pays"];
     /// The alarm writes the page itself, and sets the next one.
     AnIdleMachineWritesItsPage => [
         "carrick-ladder clock::an_idle_machine_writes_no_page" says "an idle machine writes the page"];
