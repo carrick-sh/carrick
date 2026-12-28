@@ -90,7 +90,7 @@ std::thread_local! {
 struct WakeLines {
     /// These CPUs are in [`idle_until_wake`]. Not loom's: only a mistake asks.
     #[cfg(carrick_planted)]
-    asleep: [Cell<bool>; CPUS],
+    asleep: [AtomicBool; CPUS],
     pending: [LoomBool; CPUS],
     threads: [std::sync::OnceLock<loom::thread::Thread>; CPUS],
 }
@@ -98,7 +98,7 @@ impl WakeLines {
     fn new() -> Self {
         WakeLines {
             #[cfg(carrick_planted)]
-            asleep: [const { Cell::new(false) }; CPUS],
+            asleep: [const { AtomicBool::new(false) }; CPUS],
             pending: [(); CPUS].map(|_| LoomBool::new(false)),
             threads: [(); CPUS].map(|_| std::sync::OnceLock::new()),
         }
@@ -349,7 +349,7 @@ pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
     #[cfg(carrick_planted)]
-    wakes.asleep[cpu].set(true);
+    wakes.asleep[cpu].store(true, Relaxed);
     while !wakes
         .pending
         .get(cpu)
@@ -358,7 +358,7 @@ pub fn idle_until_wake() {
         park();
     }
     #[cfg(carrick_planted)]
-    wakes.asleep[cpu].set(false);
+    wakes.asleep[cpu].store(false, Relaxed);
 }
 /// Sends a simulated `Arch::wake` to `cpu`.
 pub fn wake_cpu(cpu: usize) {
@@ -615,7 +615,7 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     #[cfg(carrick_planted)]
     fn sleeps(cpu: CpuId) -> bool {
         let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-        wakes.asleep[cpu.0 as usize].get()
+        wakes.asleep[cpu.0 as usize].load(Relaxed)
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         let cpu = HERE.with(Cell::get);
