@@ -10,6 +10,10 @@ carrick_wire::mistakes! {
             says "the sleep is shorter by the page",
         "carrick-ladder programs_read_the_time_from_their_memory"
             says "the time was wrong for [(\"clock_sleeps\", 1)"];
+    /// The whole machine has one latest moment, and each container's page follows it.
+    OneMomentForAll => [
+        "carrick-ladder clock::a_moment_in_one_container_is_none_in_another"
+            says "another container's moment"];
     /// The CPU's counter is behind the one by which a sleep has ended, and the page gets what this one says.
     TheDoorWritesItsOwnCounter => [
         "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
@@ -33,7 +37,7 @@ carrick_wire::mistakes! {
     TwoWriteThePageAtOnce => [
         "carrick-kernel model::clock_page::ships::two_doors_beside_a_reader" says "the page goes back",
         "carrick-ladder clock::whoever_comes_by_a_writer_goes_on"
-            says "the page goes back"];
+            says "two write the page at once"];
     /// A call answers by its CPU's counter alone.
     TheCallForgetsThePage => [
         "carrick-kernel model::clock_page::ships::a_call_beside_a_door"

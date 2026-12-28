@@ -48,7 +48,7 @@ pub struct Process<S: Sys> {
     role: Ref<dyn ProcessRole<S>>,
     container: Ref<Container<S>>,
     /// Which page shows its program the time, if it has one.
-    pub(crate) clock: Option<&'static ClockPage<S>>,
+    pub(crate) clock: Option<Ref<ClockPage<S>>>,
     /// How long its threads have worked.
     pub(crate) account: Account,
 }
@@ -104,6 +104,9 @@ impl<S: Sys> Process<S> {
         let mut clock = role.clock_page();
         if wrong!(ACopyHasNoPage) && load.is_some() {
             clock = None
+        }
+        if clock.is_some() {
+            container.owed().is_wanted()
         }
         Process {
             id,

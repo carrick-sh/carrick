@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, Owed, SpinLock, Word};
+use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -128,7 +128,6 @@ struct Home<S: Sys> {
     memory: Memory<S>,
     lock: SpinLock<S, Apart>,
     requests: Requests<S>,
-    owed: Owed<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
     /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
     pockets: [UnsafeCell<Pocket<S>>; CPUS],
@@ -243,7 +242,6 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
         (&raw mut (*home).lock).write(SpinLock::new());
         let requests = Requests::new(SLOTS.all(), OWNERS.at().cast().as_ref());
         (&raw mut (*home).requests).write(requests);
-        (&raw mut (*home).owed).write(Owed::new());
         for cpu in 0..CPUS {
             let empty = UnsafeCell::new(MaybeUninit::uninit());
             (&raw mut (*home).cpus[cpu]).write(empty);
@@ -261,7 +259,6 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
             memory: _,
             lock: _,
             requests: _,
-            owed: _,
             cpus: _,
             pockets: _,
             pocket_limit: _,
@@ -284,7 +281,6 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
         memory: &home.memory,
         lock: &home.lock,
         requests: &home.requests,
-        owed: &home.owed,
         rings: RINGS.at().cast(),
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");

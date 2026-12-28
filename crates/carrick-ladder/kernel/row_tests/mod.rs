@@ -22,7 +22,7 @@ use carrick_ladder::{
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Keep, Law, Level, Locked, Node, ObjectL,
-    Observer, Platform, SpinLock, State, Ticks, TimerL, Timers, Top, Until,
+    Owed, Platform, SpinLock, State, Ticks, Timed, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, Event, How, PersonalityName, StartError, TraceRing,
@@ -390,7 +390,7 @@ static IS_HELD: AtomicBool = AtomicBool::new(false);
 static RINGS_AFTER: AtomicU64 = AtomicU64::new(0);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
-    node: Node<Clock<Machine>, TimerL, Machine>,
+    node: Node<Clock, TimerL, Machine>,
     /// Where it waits, or did.
     clock: AtomicPtr<Timers<Machine>>,
     gives_turn: bool,
@@ -409,11 +409,15 @@ fn new_bell(at: &mut At<'_, Top>, pool: &'static Pool<Bell>, gives_turn: bool) -
 }
 fn ring_at(at: &mut At<'_, Top>, bell: &Ref<Bell>, clock: &'static Timers<Machine>, when: Ticks) {
     bell.clock.store(ptr::from_ref(clock).cast_mut(), Relaxed);
-    clock.enrol(at, bell, |bell: &Bell| &bell.node, when)
+    clock.enrol_timer(at, bell, |bell: &Bell| &bell.node, when)
 }
-impl Observer<Clock<Machine>> for Bell {
+impl Timed for Bell {
+    type P = Machine;
     type Ref = Ref<Bell>;
-    fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+    fn owed(&self) -> Option<&Owed<Machine>> {
+        None
+    }
+    fn time_is_over(bell: &Ref<Bell>, at: &mut At<'_, Drain>, _: Ticks) {
         RANG.store(true, Relaxed);
         if HOLDS.load(Relaxed) {
             IS_HELD.store(true, Release);

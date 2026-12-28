@@ -266,6 +266,10 @@ impl<S: Sys> Thread<S> {
         // itself.
         #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
+        let me = match &this.program {
+            Some(program) => me.owing(program.process.container().owed()),
+            None => me,
+        };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
@@ -585,9 +589,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             let now = S::A::now();
             // Last of all, because the program may read the page at once.
-            if let Some(page) = self.program.process.clock {
+            if let Some(page) = &self.program.process.clock {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-                cpu.passes_the_door(&mut at, page, now, &self.thread.kernel.times)
+                let owed = self.program.process.container().owed();
+                cpu.passes_the_door(&mut at, page, now, owed, &self.thread.kernel.times)
             } else if wrong!(EveryProgramComesOutForThePage) {
                 let hz = self.thread.kernel.times.hz.get();
                 ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))

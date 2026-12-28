@@ -15,7 +15,8 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp,
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, Words, is_apart,
+    MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
+    is_apart,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
@@ -167,7 +168,7 @@ impl<S: Sys> ThisCpu<S> {
     fn new(now: Ticks, ground: Ground<S>, brakes_after: Ticks) -> ThisCpu<S> {
         ThisCpu {
             host: HostPort::new(ground.requests, S::A::cpu().id),
-            timers: Timers::new(Clock::owing(now, ground.owed)),
+            timers: Timers::new(Clock::new(now)),
             alarm: Cell::new(None),
             timer_alarm: Cell::new(None),
             slice_end: Cell::new(None),
@@ -347,9 +348,10 @@ impl<S: Sys> ThisCpu<S> {
         at: &mut At<'_, Drain>,
         page: &ClockPage<S>,
         now: Ticks,
+        owed: &Owed<S>,
         times: &Times,
     ) {
-        if page.door(at, now, self.ground.owed, times) {
+        if page.door(at, now, owed, times) {
             S::count(Count::ClockPageWritten)
         }
         if !wrong!(NoAlarmForAReader) {

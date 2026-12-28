@@ -119,7 +119,7 @@ carrick_wire::record! {
     }
 }
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
-pub const MAX_CODE: usize = 256;
+pub const MAX_CODE: usize = 384;
 
 /// Where a toy program keeps a call's number and arguments. Each CPU's registers say.
 pub trait ToyRegs: UserRegs {
@@ -253,7 +253,7 @@ fn nanoseconds(time: Duration) -> u64 {
 
 pub struct Toy<S: Sys> {
     name: PersonalityName,
-    clock: Option<ClockMemory<S, Clock>>,
+    clocks: Option<ClockPages<S, Clock>>,
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
@@ -273,7 +273,7 @@ impl<S: Sys> Toy<S> {
     pub fn new(passed: fn()) -> Self {
         Toy {
             name: TOY,
-            clock: None,
+            clocks: None,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
@@ -285,24 +285,24 @@ impl<S: Sys> Toy<S> {
         }
     }
     /// [`TOY_WITH_A_CLOCK`].
-    pub fn with_a_clock(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        Ok(Toy {
+    pub fn with_a_clock(kinds: &Kinds<S>) -> Self {
+        Toy {
             name: TOY_WITH_A_CLOCK,
-            clock: Some(kinds.clock_page(at)?),
+            clocks: Some(kinds.clock_pages()),
             ..Toy::new(|| ())
-        })
+        }
     }
     fn roles(
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
         image: Option<ImageBytes>,
+        clock: Option<ClockMemory<S, Clock>>,
     ) -> Result<Roles<S>, NoMemory>
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
         let stdio = Locked::new(Stdio(stdio));
-        let clock = self.clock.as_ref().map(ClockMemory::page);
         let process = ToyProcess {
             stdio,
             image,
@@ -391,7 +391,11 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        Ok(self.roles(at, what.stdio.clone(), what.image)?)
+        let clock = match &self.clocks {
+            Some(clocks) => Some(clocks.new_page(at)?),
+            None => None,
+        };
+        Ok(self.roles(at, what.stdio.clone(), what.image, clock)?)
     }
     /// Nothing of its own waits.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -716,7 +720,7 @@ impl<S: Sys> ToyThread<S> {
     /// The code, and the page with the time if its programs have one.
     fn load_program(&self, cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
         load_code(cx, code)?;
-        let Some(clock) = &self.toy.clock else {
+        let Some(clock) = &self.process.clock else {
             return Ok(());
         };
         let start = UserVa::new(CLOCK).ok_or(StartError::BadProgram)?;
@@ -724,7 +728,7 @@ impl<S: Sys> ToyThread<S> {
             start,
             pages: Pages(1),
         };
-        let new = clock.mapping(&mut cx.at, carrick_mem::Mark::default())?;
+        let new = clock.mapping(carrick_mem::Mark::default());
         let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
             all.map(at, &cx.me, range, new)
         });
@@ -754,7 +758,12 @@ impl<S: Sys> ToyThread<S> {
         <S::A as Arch>::Regs: ToyRegs,
     {
         let stdio = self.process.streams(&mut cx.at);
-        let roles = self.toy.roles(&mut cx.at, stdio, self.process.image)?;
+        let roles = self.toy.roles(
+            &mut cx.at,
+            stdio,
+            self.process.image,
+            self.process.clock.clone(),
+        )?;
         let ready = cx.fork(roles, |_| Goes::Too, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
@@ -917,7 +926,7 @@ where
 struct ToyProcess<S: Sys> {
     stdio: Locked<Stdio<S>, ObjectL, S>,
     image: Option<ImageBytes>,
-    clock: Option<&'static ClockPage<S>>,
+    clock: Option<ClockMemory<S, Clock>>,
 }
 /// All that it has until it ends.
 struct Stdio<S: Sys>([Option<Ref<Stream<S>>>; 3]);
@@ -954,7 +963,7 @@ impl<S: Sys> ProcessRole<S> for ToyProcess<S> {
         // A report that is full has no room to say so.
         let _ = out.write_str("a toy process");
     }
-    fn clock_page(&self) -> Option<&'static ClockPage<S>> {
-        self.clock
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
+        self.clock.as_ref().map(ClockMemory::page)
     }
 }

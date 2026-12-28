@@ -5,10 +5,12 @@
 use crate::{AtomU64, Platform, Ticks};
 use core::sync::atomic::Ordering::Relaxed;
 
-/// The latest moment that the kernel has called over, for the whole machine. It only grows.
+/// The latest moment that the kernel has called over, for one container. It only grows.
 ///
-/// Whoever says that a moment has come says so here first. The thread that hears of it takes a lock after that, or is the same one, so it
-/// finds this moment or a later one here, on every CPU. That's why no store here needs an order of its own.
+/// Whoever hears that a moment has come says so here first, before it does anything else: a thread whose wait is over, one that asks whether a
+/// moment has come, and an object that waits for a time ([`Timed`](crate::Timed)). Anybody else hears of it only from one of these, by
+/// something that has an order of its own: a lock, or a word in a program's memory. So they find this moment or a later one here, on every CPU,
+/// and no store here needs an order for that.
 pub struct Owed<P: Platform> {
     /// [`NOBODY`](Self::NOBODY) if no page shows the time. Then nobody pays for more than a look.
     latest: P::U64,

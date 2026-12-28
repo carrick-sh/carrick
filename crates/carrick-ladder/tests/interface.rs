@@ -273,7 +273,7 @@ impl<T: ?Sized + Sync> Neither<IsSync> for T {}
 fn what_belongs_to_one_thread_stays_there() {
     <At<'_, Top> as Neither<_>>::ok();
     <Current<'_, Fake> as Neither<_>>::ok();
-    <Watch<'_, Clock<Fake>, ObjectL, Fake> as Neither<_>>::ok();
+    <Watch<'_, Clock, ObjectL, Fake> as Neither<_>>::ok();
     <ActiveSpace<Fake> as Neither<_>>::ok();
     <ThisCpu<Fake> as Neither<_>>::ok();
     <HostPort<Fake> as Neither<_>>::ok();

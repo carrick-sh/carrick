@@ -16,7 +16,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     run::{until, watched, within},
-    toy::{AGAIN, TOY},
+    toy::{AGAIN, MAX_CODE, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
@@ -309,7 +309,7 @@ fn never_run(machine: &Machine) {
         ..program("toy_hello")
     };
     let too_long = LaunchSpec {
-        payload: vec![0; 257],
+        payload: vec![0; MAX_CODE + 1],
         ..program("toy_hello")
     };
     for (spec, wanted) in [
