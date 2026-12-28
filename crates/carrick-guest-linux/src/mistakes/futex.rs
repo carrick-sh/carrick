@@ -15,6 +15,7 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::one::a_wake_never_wakes_the_same_thread_twice" says "woken"];
     /// `FUTEX_WAKE_OP` wakes at the two numbers in two separate holds, so a concurrent move between them can make both miss a sleeper.
     AWakeOpUsesTwoHolds => [
+        "carrick-ladder between::a_wake_at_two_words_beside_a_move" says "a wake at two words misses who is moved between them",
         "carrick-kernel model::futexes::many::a_wake_at_two_beside_a_move" says "it slept before both calls",
         "carrick-kernel model::futexes::one::a_wake_at_two_beside_a_move" says "it slept before both calls"];
     /// A move doesn't wait for a gate's turn, so it can steal sleepers between portions of a wake.

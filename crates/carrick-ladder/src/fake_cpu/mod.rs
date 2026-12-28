@@ -9,6 +9,7 @@
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
 //! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
 //! orders everything that goes through it. There, a wake that got lost stops the machine at once.
+mod between;
 mod book;
 mod host;
 mod memory;
@@ -16,6 +17,7 @@ mod programs;
 mod threads;
 
 pub use crate::one_each::OneEach as Fake;
+pub use between::{Between, Made, Place, Stop};
 pub use host::{Asked, Host, stops_at, total};
 pub use memory::{
     FakeFlush, FakePte, FakeRoot, at_a_roots_end, entry_becomes, frame_at, may_run,
@@ -1170,6 +1172,10 @@ unsafe impl Arch for FakeCpu {
     }
     fn has_the_lock() {
         LOCKS.fetch_add(1, Relaxed);
+        between::takes_a_lock()
+    }
+    fn a_lock_opens() {
+        between::opens_a_lock()
     }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)

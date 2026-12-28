@@ -641,7 +641,9 @@ impl<A: Arch> RawLock for KernelLock<A> {
             r
         };
         // SAFETY: the caller's.
-        unsafe { lock.hold_with(relax, f) }
+        let r = unsafe { lock.hold_with(relax, f) };
+        A::a_lock_opens();
+        r
     }
 }
 

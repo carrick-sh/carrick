@@ -8,7 +8,7 @@
 //! **A switch orders nothing by itself,** as on a real CPU. Whoever goes on sees what the CPU did that
 //! switched to it. That one must have been told where the thread was left, and by the kernel. If the kernel
 //! forgets an order there, Miri reports a race for [`HostThread::left`].
-use super::{FakeCpu, HERE, Host, Machine, Setup, here, machine, place};
+use super::{FakeCpu, HERE, Host, Machine, Setup, between, here, machine, place};
 use carrick_arch::*;
 use carrick_machine::{CpuCount, HostFacts, KernelFile, Start};
 use carrick_wire::{BootRecord, wrong};
@@ -112,6 +112,7 @@ impl HostThread {
             }
         };
         HERE.set(Some(cpu));
+        between::has_a_cpu(true);
         // SAFETY: the CPU has it, and we have the CPU.
         if let Some(Life { entry, arg }) = unsafe { *self.left.get() } {
             let used = TOP.get().abs_diff(top());
@@ -120,9 +121,14 @@ impl HostThread {
                 enough,
                 "a kernel stack had too many lives for a host thread"
             );
+            between::begins();
             entry(arg)
         }
     }
+}
+/// The stack that this host thread stands for.
+pub(super) fn my_stack() -> Option<usize> {
+    ME.get().filter(|number| *number < FakeCpu::STACKS)
 }
 /// About where the running thread's stack is now.
 fn top() -> usize {
@@ -150,6 +156,7 @@ pub(super) unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
     let next = next.expect("a CPU switches to a stack that nobody prepared");
     // SAFETY: it's ours. The rest is the caller's: whoever has the CPU next says when somebody may read it.
     unsafe { from.write(me.leave(number, None)) };
+    between::has_a_cpu(false);
     next.come(to, cpu);
     HERE.set(None);
     me.go_on();
@@ -193,6 +200,7 @@ pub(super) fn prepare_stack(
         let new = new.stack_size(ROOM).spawn(run);
         new.expect("a host thread for each stack").thread().clone()
     });
+    between::is_made(number);
     let life = Life { entry, arg };
     let old = turns != 0 && wrong!(TheOldLifeGoesOn);
     // SAFETY: nobody is on it, and `s` says that nobody else prepares it.

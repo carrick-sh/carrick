@@ -502,6 +502,8 @@ carrick_wire::mistakes! {
             says "there is a number, and nobody has it"];
     /// A thread and its number go before its children have heard of that. So whoever finds the number gone may have no signal yet.
     TheNumberGoesBeforeTheSignals => [
+        "carrick-ladder between::a_child_hears_that_its_maker_has_gone"
+            says "the thread's number has gone, and its child has no signal yet",
         "carrick-guest-linux family::tests::a_thread_goes_after_its_childrens_signals"
             says "the number has gone, and a child has no signal yet",
         "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"

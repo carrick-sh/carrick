@@ -192,6 +192,8 @@ pub unsafe trait Arch: Sized + 'static {
     /// This CPU has taken the kernel's lock. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks`.
     fn has_the_lock() {}
+    /// The same once it has opened the lock, and before it does anything else.
+    fn a_lock_opens() {}
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].
