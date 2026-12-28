@@ -2,12 +2,15 @@
 use carrick_arch::*;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step, may_run},
+    fake_cpu::{
+        Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step, at_next_fault,
+        frame_at, may_run,
+    },
     one_each::own_errands,
 };
 use carrick_mem::Sys;
 use carrick_sync::{At, Top};
-use carrick_wire::Racy;
+use carrick_wire::{HaltCode, Racy};
 use std::{
     mem,
     sync::{
@@ -602,36 +605,44 @@ fn a_new_page_is_there_once_it_is_published() {
     })
 }
 
+/// Where the program of CPU 1 in [`faults_at_an_entry_on_its_way`] is, and where it reads.
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x7000;
 /// CPU 0 has written an entry, and `then` does something else with it. CPU 1 has a program that reads there, and enters it again after each
-/// fault, as a kernel does that finds the entry. It says to `each` how many faults there were, until there are no more.
+/// fault, as a kernel does that finds the entry. It says to `each` how many faults there were so far, first 0. Once it has read, it asks
+/// `again` whether it should do so once more.
 fn faults_at_an_entry_on_its_way(
     then: impl Fn(&Space, &mut At<'_, Top>, &AtomicU64) + Sync,
-    each: impl Fn(u64) + Sync,
+    each: impl Fn(&Space, &mut At<'_, Top>, u64) + Sync,
+    again: impl Fn() -> bool + Sync,
 ) {
     static SPACE: OnceLock<Space> = OnceLock::new();
     let (both, faults) = (Barrier::new(2), AtomicU64::new(0));
-    let (code, data) = (va(0x1000), va(0x7000));
     Fake::run(setup(2), |cpu, at, _| {
         if cpu == CpuId(0) {
             let space = Space::new(at);
             let (runs, new) = (frame(at), frame(at));
-            write_steps(runs, &[Step::Load(data.get()), Step::Call([7, 0, 0])]);
+            write_steps(runs, &[Step::Load(DATA), Step::Call([7, 0, 0])]);
             FakeCpu::publish_code(runs);
-            space.show(at, code, Entry::Page(runs, RUN));
-            space.map(at, data, Entry::Page(new, READ));
+            space.show(at, va(CODE), Entry::Page(runs, RUN));
+            space.map(at, va(DATA), Entry::Page(new, READ));
             assert!(SPACE.set(space).is_ok());
             both.wait();
             return then(SPACE.get().expect("just now"), at, &faults);
         }
         both.wait();
-        SPACE.get().expect("CPU 0 made it").activate();
-        let mut regs = FakeRegs::start(code, va(0x9000));
+        let space = SPACE.get().expect("CPU 0 made it");
+        space.activate();
+        each(space, at, 0);
+        let start = || FakeRegs::start(va(CODE), va(0x9000));
+        let mut regs = start();
         loop {
             match enter(&mut regs) {
-                Trap::PageFault { va, .. } => {
-                    assert_eq!(va, data);
-                    each(faults.fetch_add(1, SeqCst) + 1)
+                Trap::PageFault { va: at_fault, .. } => {
+                    assert_eq!(at_fault, va(DATA));
+                    each(space, at, faults.fetch_add(1, SeqCst) + 1)
                 }
+                Trap::Syscall { .. } if again() => regs = start(),
                 Trap::Syscall { .. } => return,
                 other @ (Trap::Fault(_) | Trap::Pending) => {
                     panic!("neither the fault nor the call: {other:?}")
@@ -642,6 +653,17 @@ fn faults_at_an_entry_on_its_way(
 }
 /// More than any count of faults in a row that ends a test.
 const VERY_OFTEN: u64 = 1_000;
+fn wait_for(faults: &AtomicU64, many: u64) {
+    while faults.load(SeqCst) < many {
+        std::thread::yield_now()
+    }
+}
+/// This CPU has been in a program, one that only makes a call.
+fn has_been_in_a_program(space: &Space) {
+    space.activate();
+    let mut regs = FakeRegs::start(va(CODE + Step::LEN), va(0x9000));
+    while !matches!(enter(&mut regs), Trap::Syscall { .. }) {}
+}
 /// Another CPU has written the entry, and is in the kernel still. Until it has published that, a program may fault there however often: on a
 /// busy host that was more than 100 times (#5367).
 #[test]
@@ -649,16 +671,79 @@ fn a_fault_may_come_back_until_the_entry_is_published() {
     alone("a_fault_may_come_back_until_the_entry_is_published", || {
         faults_at_an_entry_on_its_way(
             |_, _, faults| {
-                while faults.load(SeqCst) < VERY_OFTEN {
-                    std::thread::yield_now()
-                }
+                wait_for(faults, VERY_OFTEN);
                 FakeCpu::publish_entries()
             },
-            |_| {},
+            |_, _, _| {},
+            || false,
         )
     })
 }
-fn notices(faults: u64) {
+/// The CPU that faults stops in the middle of its first fault, before it looks for the entry. Only then does the other one come from a
+/// program, and writes it.
+#[test]
+fn an_entry_may_come_while_a_cpu_looks_for_it() {
+    static MIDDLE: Barrier = Barrier::new(2);
+    alone("an_entry_may_come_while_a_cpu_looks_for_it", || {
+        faults_at_an_entry_on_its_way(
+            |space, at, faults| {
+                MIDDLE.wait();
+                space.map(at, va(DATA), Entry::Absent);
+                has_been_in_a_program(space);
+                let new = frame(at);
+                space.map(at, va(DATA), Entry::Page(new, READ));
+                MIDDLE.wait();
+                wait_for(faults, VERY_OFTEN);
+                FakeCpu::publish_entries()
+            },
+            |_, _, faults| {
+                if faults == 0 {
+                    at_next_fault(|| {
+                        MIDDLE.wait();
+                        MIDDLE.wait();
+                    })
+                }
+            },
+            || false,
+        )
+    })
+}
+/// It was published, and the program has read there. Then the page is taken away, and the same entry comes once more, from a CPU that has been
+/// in a program meanwhile.
+#[test]
+fn the_same_entry_may_be_on_its_way_twice() {
+    static HAS_READ: Barrier = Barrier::new(2);
+    let reads = AtomicU64::new(0);
+    alone("the_same_entry_may_be_on_its_way_twice", || {
+        faults_at_an_entry_on_its_way(
+            |space, at, faults| {
+                wait_for(faults, 1);
+                FakeCpu::publish_entries();
+                HAS_READ.wait();
+                space.activate();
+                let same = Entry::Page(frame_at(va(DATA)).expect("it's there"), READ);
+                space.map(at, va(DATA), Entry::Absent);
+                space.flush(va(DATA));
+                has_been_in_a_program(space);
+                space.map(at, va(DATA), same);
+                let before = faults.load(SeqCst);
+                HAS_READ.wait();
+                wait_for(faults, before + VERY_OFTEN);
+                FakeCpu::publish_entries()
+            },
+            |_, _, _| {},
+            || {
+                let first = reads.fetch_add(1, SeqCst) == 0;
+                if first {
+                    HAS_READ.wait();
+                    HAS_READ.wait();
+                }
+                first
+            },
+        )
+    })
+}
+fn notices(_: &Space, _: &mut At<'_, Top>, faults: u64) {
     assert!(
         faults < VERY_OFTEN,
         "nobody notices that no entry will come"
@@ -671,18 +756,13 @@ fn an_entry_that_a_program_left_behind_never_comes() {
     stops(name, "a fault that never ends", || {
         faults_at_an_entry_on_its_way(
             |space, _, faults| {
-                space.activate();
                 // The other one has met the entry by then.
-                while faults.load(SeqCst) == 0 {
-                    std::thread::yield_now()
-                }
-                let mut regs = FakeRegs::start(va(0x1000 + Step::LEN), va(0x9000));
-                while !matches!(enter(&mut regs), Trap::Syscall { .. }) {}
-                while faults.load(SeqCst) < VERY_OFTEN {
-                    std::thread::yield_now()
-                }
+                wait_for(faults, 1);
+                has_been_in_a_program(space);
+                wait_for(faults, VERY_OFTEN)
             },
             notices,
+            || false,
         )
     })
 }
@@ -691,7 +771,33 @@ fn an_entry_that_a_program_left_behind_never_comes() {
 fn an_entry_that_a_sleeper_left_behind_never_comes() {
     let name = "an_entry_that_a_sleeper_left_behind_never_comes";
     stops(name, "a fault that never ends", || {
-        faults_at_an_entry_on_its_way(|_, _, _| FakeCpu::idle(), notices)
+        faults_at_an_entry_on_its_way(|_, _, _| FakeCpu::idle(), notices, || false)
+    })
+}
+/// Or it has halted.
+#[test]
+fn an_entry_that_a_halted_cpu_left_behind_never_comes() {
+    let name = "an_entry_that_a_halted_cpu_left_behind_never_comes";
+    stops(name, "a fault that never ends", || {
+        faults_at_an_entry_on_its_way(|_, _, _| FakeCpu::halt(HaltCode::DONE), notices, || false)
+    })
+}
+/// At each fault the kernel writes another entry, and publishes none. The other CPU is in the kernel all the time, but none of them is its.
+#[test]
+fn another_entry_at_each_fault_never_comes() {
+    let name = "another_entry_at_each_fault_never_comes";
+    stops(name, "a fault that never ends", || {
+        faults_at_an_entry_on_its_way(
+            |_, _, faults| wait_for(faults, VERY_OFTEN),
+            |space, at, faults| {
+                // Both allow what the program wants.
+                let rights = if faults % 2 == 0 { READ } else { WRITE };
+                let its = frame_at(va(DATA)).expect("it's there");
+                space.map(at, va(DATA), Entry::Page(its, rights));
+                notices(space, at, faults)
+            },
+            || false,
+        )
     })
 }
 

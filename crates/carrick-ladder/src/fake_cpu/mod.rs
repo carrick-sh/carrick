@@ -21,7 +21,7 @@ pub use memory::{
     FakeFlush, FakePte, FakeRoot, at_a_roots_end, entry_becomes, frame_at, may_run,
     page_among_tables,
 };
-pub use programs::{FakeExtra, FakeRegs, Step};
+pub use programs::{FakeExtra, FakeRegs, Step, at_next_fault};
 
 use crate::{
     alone,
@@ -114,7 +114,7 @@ struct One {
     entered: AtomicUsize,
     /// How often it has come back from one.
     left: AtomicUsize,
-    /// Odd while a [`Host`] holds it.
+    /// Odd while a [`Host`] holds it, and once it has halted.
     stops: AtomicUsize,
     /// What a trap doesn't save. It is relaxed, because it's a register and no memory.
     extra: AtomicU64,

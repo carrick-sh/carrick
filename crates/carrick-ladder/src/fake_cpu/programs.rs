@@ -124,7 +124,12 @@ pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
             return Trap::Pending;
         }
         match step(regs) {
-            Ok(()) => SAME_FAULT.set((u64::MAX, 0)),
+            Ok(()) => {
+                SAME_FAULT.set((u64::MAX, 0));
+                if !wrong!(ANoteOutlivesItsFault) {
+                    ON_ITS_WAY.set(None)
+                }
+            }
             Err(why) => {
                 let (last, count) = SAME_FAULT.get();
                 let count = if last == regs.pc { count + 1 } else { 1 };
@@ -167,36 +172,54 @@ std::thread_local! {
     /// Tracks consecutive faults at the same `pc` on this guest thread (each kernel stack has its
     /// own host thread) so a skipped TLB flush stops fast.
     static SAME_FAULT: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
-    /// The entry that this thread has met before it was published, and where each CPU was then.
+    /// The entry that this thread has met before it was published, and where each CPU was just after that. Only until the program goes on.
     static ON_ITS_WAY: std::cell::RefCell<Option<(u64, Vec<Stay>)>> =
         const { std::cell::RefCell::new(None) };
+    static AT_A_FAULT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+/// Does `then` in the middle of the next fault of a program on this thread, before anybody looks whether its entry is on its way.
+pub fn at_next_fault(then: impl FnOnce() + 'static) {
+    AT_A_FAULT.set(Some(Box::new(then)))
 }
 /// Whether another CPU has written an entry that allows this, and is about to publish it. Until then a CPU may go on faulting there
 /// (`Tables::fill_one_shared`), and how often it does says nothing: only the host decides how fast the other one is.
 ///
-/// The kernel publishes an entry before it does anything else. So once every other CPU has entered a program or slept since, nobody
-/// will do so any more, and the faults count.
+/// The kernel publishes an entry before it does anything else. So once every other CPU has entered a program, slept or halted since,
+/// nobody will do so any more, and the faults count.
 fn is_on_its_way(va: UserVa, access: Access) -> bool {
     if wrong!(WhatIsOnItsWayCounts) {
         return false;
     }
-    // First, so that whatever a CPU has published before it went elsewhere is seen then.
-    let now: Vec<_> = machine().cpus.iter().map(super::One::stay).collect();
+    let places = || -> Vec<_> { machine().cpus.iter().map(super::One::stay).collect() };
+    // Before it looks for the entry, so that whatever a CPU has published before it went elsewhere is seen then.
+    let now = places();
+    if let Some(then) = AT_A_FAULT.take() {
+        then()
+    }
     let entry = unpublished(va, access);
     ON_ITS_WAY.with_borrow_mut(|met| {
         let Some(entry) = entry else {
             *met = None;
             return false;
         };
-        if !matches!(met, Some((it, _)) if *it == entry) {
-            *met = Some((entry, now.clone()))
+        if let Some((it, before)) = met
+            && *it == entry
+        {
+            let mut others = (0..)
+                .zip(before.iter().zip(&now))
+                .filter(|(cpu, _)| *cpu != here().0);
+            return others.any(|(_, (before, now))| before.is_in_the_kernel() && before == now)
+                || wrong!(ItIsOnItsWayForEver);
         }
-        let (_, before) = met.as_ref().expect("it's there by now");
-        let mut others = (0..)
-            .zip(before.iter().zip(&now))
-            .filter(|(cpu, _)| *cpu != here().0);
-        others.any(|(_, (before, now))| before.is_in_the_kernel() && before == now)
-            || wrong!(ItIsOnItsWayForEver)
+        // After it was seen: whoever wrote it may have come from a program since `now`.
+        let since = if wrong!(ThePlacesAreOld) {
+            now
+        } else {
+            places()
+        };
+        *met = Some((entry, since));
+        // This one counts. Otherwise nobody would notice a kernel that writes another entry each time.
+        wrong!(ANewEntryIsFree)
     })
 }
 /// One step. `Err` if it needs the kernel. After a fault, `pc` is still at the step.
