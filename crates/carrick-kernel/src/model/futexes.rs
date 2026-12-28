@@ -20,30 +20,30 @@ use std::{boxed::Box, sync::Arc, vec::Vec};
 use table::{Awake, Moves, RetryLook, Table, WaitEnd, WakeTwo, Want};
 
 #[path = "../../../carrick-guest-linux/src/futex/table.rs"]
-#[expect(dead_code, reason = "`with_secret` and `wake_one` are for the kernel")]
+#[expect(dead_code, reason = "`wake_one` is for the kernel")]
 mod table;
 
 scenarios! {
-    a_store_then_a_wake = a_store_then_a_wake::<ONE>, None;
-    a_store_to_a_new_page = a_store_to_a_new_page::<ONE>, None;
-    one_held_up_sees_the_change = one_held_up_sees_the_change::<ONE>, None;
-    a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<ONE>, Some(3);
-    a_wake_is_a_moment = a_wake_is_a_moment::<ONE>, None;
-    a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<ONE>, None;
-    a_move_beside_a_store = a_move_beside_a_store::<ONE>, None;
-    a_moved_one_is_woken_there = a_moved_one_is_woken_there::<ONE>, Some(3);
-    a_time_ends_beside_a_move = a_time_ends_beside_a_move::<ONE>, Some(3);
-    a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<ONE>, Some(3);
-    a_wake_all_beside_a_move = a_wake_all_beside_a_move::<ONE>, Some(2);
-    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<ONE>, Some(2);
-    two_moves_in_opposite_directions = two_moves_in_opposite_directions::<ONE>, Some(2);
-    a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<ONE>, Some(2);
-    a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<ONE>, Some(2);
-    two_turns_keep_one_order = two_turns_keep_one_order::<ONE>, Some(2);
-    a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<ONE>, Some(2);
-    a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<ONE>, Some(2);
-    a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<ONE>, Some(2);
-    two_at_a_word_that_dies = two_at_a_word_that_dies::<ONE>, Some(3);
+    a_store_then_a_wake = a_store_then_a_wake::<SHIPS>, None;
+    a_store_to_a_new_page = a_store_to_a_new_page::<SHIPS>, None;
+    one_held_up_sees_the_change = one_held_up_sees_the_change::<SHIPS>, None;
+    a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<SHIPS>, Some(3);
+    a_wake_is_a_moment = a_wake_is_a_moment::<SHIPS>, None;
+    a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<SHIPS>, None;
+    a_move_beside_a_store = a_move_beside_a_store::<SHIPS>, None;
+    a_moved_one_is_woken_there = a_moved_one_is_woken_there::<SHIPS>, Some(3);
+    a_time_ends_beside_a_move = a_time_ends_beside_a_move::<SHIPS>, Some(3);
+    a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<SHIPS>, Some(3);
+    a_wake_all_beside_a_move = a_wake_all_beside_a_move::<SHIPS>, Some(2);
+    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<SHIPS>, Some(2);
+    two_moves_in_opposite_directions = two_moves_in_opposite_directions::<SHIPS>, Some(2);
+    a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<SHIPS>, Some(2);
+    a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<SHIPS>, Some(2);
+    two_turns_keep_one_order = two_turns_keep_one_order::<SHIPS>, Some(2);
+    a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<SHIPS>, Some(2);
+    a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<SHIPS>, Some(2);
+    a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<SHIPS>, Some(2);
+    two_at_a_word_that_dies = two_at_a_word_that_dies::<SHIPS>, Some(3);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -61,14 +61,14 @@ const SOON: Until = Until {
 };
 
 /// The shipping table of futexes, and a number in a program's memory.
-struct Memory<const ONE: bool> {
-    table: Table<u32, Loom<ONE>>,
+struct Memory<const SHIPS: bool> {
+    table: Table<u32, Loom<SHIPS>>,
     /// Backing storage for `table`'s racks; dropped after `table` once all threads in the run have joined.
-    _racks: Box<[table::Rack<u32, Loom<ONE>>]>,
+    _racks: Box<[table::Rack<u32, Loom<SHIPS>>]>,
     number: AtomicU32,
     entered: AtomicU32,
-    world: Arc<World<ONE>>,
-    more: [Word<Loom<ONE>>; 2],
+    world: Arc<World<SHIPS>>,
+    more: [Word<Loom<SHIPS>>; 2],
 }
 fn bits(raw: u64) -> FutexBits {
     FutexBits::from_arg(raw).expect("some bits")
@@ -81,7 +81,7 @@ enum Slept {
     TooLong,
     Killed,
 }
-impl<const ONE: bool> Memory<ONE> {
+impl<const SHIPS: bool> Memory<SHIPS> {
     fn new() -> Arc<Self> {
         // One contiguous heap allocation so gate addresses have a deterministic order across loom runs,
         // and owned by `Memory` so each loom iteration frees it instead of leaking.
@@ -94,7 +94,7 @@ impl<const ONE: bool> Memory<ONE> {
         let mut idx = 0usize;
         let Ok(table) = Table::new([1, 2], || {
             // SAFETY: `racks` is boxed at a fixed heap address and lives in `Memory` until every thread of this run has joined.
-            let rack: &'static table::Rack<u32, Loom<ONE>> = unsafe { &*base.add(idx) };
+            let rack: &'static table::Rack<u32, Loom<SHIPS>> = unsafe { &*base.add(idx) };
             idx += 1;
             Ok::<_, Infallible>(rack)
         });
@@ -107,7 +107,7 @@ impl<const ONE: bool> Memory<ONE> {
             more: [(); 2].map(|_| Word::new(Seat::new())),
         })
     }
-    fn me(&self, who: usize) -> Current<'_, Loom<ONE>> {
+    fn me(&self, who: usize) -> Current<'_, Loom<SHIPS>> {
         if who < self.world.word.len() {
             self.world.me(who)
         } else {
@@ -224,8 +224,8 @@ impl<const ONE: bool> Memory<ONE> {
 }
 
 /// Somebody stores another number, and then wakes one. The sleeper either sees that number, or it's woken. It never sleeps on.
-fn a_store_then_a_wake<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_store_then_a_wake<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     it.stores(1);
     let woken = it.wakes(HERE, FutexBits::ANY, 1);
@@ -236,8 +236,8 @@ fn a_store_then_a_wake<const ONE: bool>() {
 /// fault), and the writer flushes the sleeper's CPU translation before calling the real futex wake.
 /// The sleeper reads through its CPU's translation and either sees `1` (`AnotherNumber`) or is
 /// woken (`Woken`).
-fn a_store_to_a_new_page<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_store_to_a_new_page<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let homes = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
     let tlb = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let (h, t) = (homes.clone(), tlb.clone());
@@ -274,8 +274,8 @@ fn a_store_to_a_new_page<const ONE: bool>() {
     assert_eq!(join(sleeper), want, "{woken} woken");
 }
 /// The same if the sleeper is held up once, as `every_wait_may_take_a_while` does it. That is no reason to sleep at the old number.
-fn one_held_up_sees_the_change<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn one_held_up_sees_the_change<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] {
         set_wait_once();
         it.sleeps(0, 0, FutexBits::ANY, FOREVER)
@@ -287,8 +287,8 @@ fn one_held_up_sees_the_change<const ONE: bool>() {
 }
 /// Two sleep, and one is woken. Meanwhile the time of the one is over, and somebody kills the other. As many are awake as the wake says, and
 /// never more than one.
-fn a_wake_a_time_and_a_kill<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_a_time_and_a_kill<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let one = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
     let other = go!([it] it.sleeps(1, 0, FutexBits::ANY, FOREVER));
     let woken = it.wakes(HERE, FutexBits::ANY, 1);
@@ -300,8 +300,8 @@ fn a_wake_a_time_and_a_kill<const ONE: bool>() {
     assert_eq!(awake, woken as usize, "{slept:?}, and {woken} were woken");
 }
 /// A wake for two finds one sleeper, or none. Whoever comes later sleeps, for all that was left of it.
-fn a_wake_is_a_moment<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_is_a_moment<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let one = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
     let first = it.wakes(HERE, FutexBits::ANY, 2);
     it.world.tick();
@@ -310,8 +310,8 @@ fn a_wake_is_a_moment<const ONE: bool>() {
     assert_eq!(awake, first, "{slept:?}, and {first} were woken");
 }
 /// A thread sleeps, and as soon as it is woken it sleeps at the same number again. A wake for two still wakes it at most once.
-fn a_wake_never_wakes_the_same_thread_twice<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_never_wakes_the_same_thread_twice<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] {
         let first = it.sleeps(0, 0, FutexBits::ANY, SOON);
         if first == Slept::Woken {
@@ -328,8 +328,8 @@ fn a_wake_never_wakes_the_same_thread_twice<const ONE: bool>() {
 }
 /// Somebody moves all who sleep, if the number is still the old one. Another one stores a new number and then sleeps, expecting that. It is
 /// never moved.
-fn a_move_beside_a_store<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_move_beside_a_store<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let later = go!([it] {
         it.stores(1);
         it.sleeps(0, 1, FutexBits::ANY, SOON)
@@ -343,8 +343,8 @@ fn a_move_beside_a_store<const ONE: bool>() {
     assert_eq!(join(later), Slept::TooLong);
 }
 /// One sleeps, and is moved. From then on it's woken there and not here, and with its own bits.
-fn a_moved_one_is_woken_there<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_moved_one_is_woken_there<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] it.sleeps(0, 0, bits(1), FOREVER));
     let moved = it.moves(0).expect("nobody changes the number");
     assert_eq!(it.wakes(THERE, bits(2), 1), 0, "it has other bits");
@@ -365,8 +365,8 @@ fn a_moved_one_is_woken_there<const ONE: bool>() {
 }
 /// One sleeps with a time, and is moved just as that ends. Nobody wakes it, so only its time can end the sleep, and nothing of it is left at
 /// either number. In the old carrick the clock looked for it at the first number, and then forgot its time (#3245).
-fn a_time_ends_beside_a_move<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_time_ends_beside_a_move<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
     let mover = go!([it] it.moves(0).expect("nobody changes the number"));
     it.world.tick();
@@ -378,8 +378,8 @@ fn a_time_ends_beside_a_move<const ONE: bool>() {
     assert_eq!(left, [0; 2], "it is awake, and still in a queue");
 }
 /// A wake-op is one step across both numbers. Beside it somebody moves the sleeper from its second number to its first.
-fn a_wake_at_two_beside_a_move<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_at_two_beside_a_move<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] it.sleeps(0, 0, FutexBits::ANY, SOON));
     // Moving from here to here changes nothing, and says whether it sleeps already.
     let how = Moves {
@@ -409,8 +409,8 @@ fn a_wake_at_two_beside_a_move<const ONE: bool>() {
 }
 /// With `AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): either both are woken or
 /// both are moved. Never a split in the middle.
-fn a_wake_all_beside_a_move<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_all_beside_a_move<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
@@ -437,8 +437,8 @@ fn a_wake_all_beside_a_move<const ONE: bool>() {
 }
 /// With `AT_ONCE = 1`, `WAKE_OP(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): both are
 /// woken or both are moved.
-fn a_wake_op_all_beside_a_move<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_wake_op_all_beside_a_move<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
@@ -465,8 +465,8 @@ fn a_wake_op_all_beside_a_move<const ONE: bool>() {
 }
 /// With `AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave both sleepers at one
 /// number.
-fn two_moves_in_opposite_directions<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn two_moves_in_opposite_directions<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps_at(0, HERE, 0, FutexBits::ANY, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, THERE));
     loom::thread::yield_now();
@@ -493,8 +493,8 @@ fn two_moves_in_opposite_directions<const ONE: bool>() {
     }
 }
 /// A caller that is killed between two portions of `WAKE(HERE, all)` still finishes both portions and passes the turn on.
-fn a_killed_waker_finishes_and_passes_the_turn<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_killed_waker_finishes_and_passes_the_turn<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
@@ -522,8 +522,8 @@ fn a_killed_waker_finishes_and_passes_the_turn<const ONE: bool>() {
 }
 /// With `AT_ONCE = 1`, `REQUEUE(HERE -> OTHER, all)` in two portions beside `WAKE(OTHER, all)`: the move holds the second gate's turn too,
 /// so the wake at `OTHER` finds either both sleepers or neither.
-fn a_move_holds_the_second_gates_turn<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn a_move_holds_the_second_gates_turn<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, HERE));
     loom::thread::yield_now();
@@ -547,8 +547,8 @@ fn a_move_holds_the_second_gates_turn<const ONE: bool>() {
 }
 /// With `AT_ONCE = 1`, a two-portion `WAKE(HERE, 2)` on one sleeper holds `HERE`'s turn while two opposite moves (`HERE -> THERE` and
 /// `THERE -> HERE`) both enter `take_two_turns`. Taking the two turns in address order never deadlocks.
-fn two_turns_keep_one_order<const ONE: bool>() {
-    let it = Memory::<ONE>::new();
+fn two_turns_keep_one_order<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, FutexBits::ANY, FOREVER));
     loom::thread::yield_now();
     if it.entered.load(Acquire) < 1 {
@@ -568,10 +568,10 @@ fn two_turns_keep_one_order<const ONE: bool>() {
 }
 /// P0: a wall-clock alert arrives before the sleeper enters the futex queue, while another thread stores a new
 /// number and wakes. The retry must read the number again (EAGAIN) instead of sleeping forever.
-fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
+fn a_wall_alert_before_queue_reads_the_number_again<const SHIPS: bool>() {
     use crate::WALL_CLOCK_ALERT;
     use core::ops::ControlFlow::{Break, Continue};
-    let it = Memory::<ONE>::new();
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] {
         let mut at = top();
         let me = it.me(0);
@@ -650,10 +650,10 @@ fn a_wall_alert_before_queue_reads_the_number_again<const ONE: bool>() {
 }
 /// P1 4: a `FUTEX_WAKE` that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
 /// must count it as woken (`woken == 1`) rather than returning `0` while the sleeper wakes.
-fn a_wake_counts_a_rearming_sleeper<const ONE: bool>() {
+fn a_wake_counts_a_rearming_sleeper<const SHIPS: bool>() {
     use crate::WALL_CLOCK_ALERT;
     use core::ops::ControlFlow::{Break, Continue};
-    let it = Memory::<ONE>::new();
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] {
         let mut at = top();
         let me = it.me(0);
@@ -734,10 +734,10 @@ fn a_wake_counts_a_rearming_sleeper<const ONE: bool>() {
 }
 /// P1 4: a `FUTEX_REQUEUE` that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
 /// must move it to `THERE` (`moved == 1`) so a subsequent wake on `THERE` wakes it (`woken == 1`).
-fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
+fn a_requeue_moves_a_rearming_sleeper<const SHIPS: bool>() {
     use crate::WALL_CLOCK_ALERT;
     use core::ops::ControlFlow::{Break, Continue};
-    let it = Memory::<ONE>::new();
+    let it = Memory::<SHIPS>::new();
     let sleeper = go!([it] {
         let mut at = top();
         let me = it.me(0);
@@ -824,9 +824,9 @@ fn a_requeue_moves_a_rearming_sleeper<const ONE: bool>() {
 /// `FUTEX_OWNER_DIED` (preserving `FUTEX_WAITERS`, matching `farewell.rs::handle_futex_death`)
 /// before waking a waiter that has just looked at the word and is about to wait. In every order
 /// the waiter either sees the death mark or sleeps and is woken.
-fn two_at_a_word_that_dies<const ONE: bool>() {
+fn two_at_a_word_that_dies<const SHIPS: bool>() {
     const OWNER: u32 = 2;
-    let it = Memory::<ONE>::new();
+    let it = Memory::<SHIPS>::new();
     let initial = OWNER | RobustList::FUTEX_WAITERS;
     it.stores(initial);
     let waiter = go!([it] it.sleeps(0, initial, FutexBits::ANY, FOREVER));
