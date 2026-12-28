@@ -124,7 +124,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(object: &Gate<Clock<Fake>, ObjectL, Fake>, pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     pages.with(at, |_, at| object.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
@@ -133,7 +133,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(object: &Gate<Clock<Fake>, ObjectL, Fake>, pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     object.with(at, |_, at| pages.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
@@ -143,7 +143,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(a: &Gate<Clock<Fake>, ObjectL, Fake>, b: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     a.with(at, |_, at| b.wait(at, me, Ticks(1), Until::default()).is_ok());
     /// }
     /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
@@ -152,7 +152,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(a: &Gate<Clock<Fake>, ObjectL, Fake>, b: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     a.with(at, |_, at| ());
     ///     b.wait(at, me, Ticks(1), Until::default()).is_ok();
     /// }
@@ -164,7 +164,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::{Thing, fake_cpu::Fake};
     /// use carrick_mem::{Pool, Ref};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
     ///     gate.with(at, |_, at| Ref::new(at, pool, Thing).is_ok());
     /// }
     /// ```
@@ -173,7 +173,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::{Thing, fake_cpu::Fake};
     /// use carrick_mem::{Pool, Ref};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, pool: &'static Pool<Thing>, at: &mut At<Top>) {
     ///     let new = Ref::new(at, pool, Thing);
     ///     gate.with(at, |_, at| new.is_ok());
     /// }
@@ -251,7 +251,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Refusal> {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Refusal> {
     ///     Ok(gate.wait(at, me, Ticks(1), Until::default())?)
     /// }
     /// ```
@@ -259,7 +259,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Ended> {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Ended> {
     ///     Ok(gate.wait(at, me, Ticks(1), Until::default())?)
     /// }
     /// ```
@@ -268,7 +268,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>) {
+    /// fn f(a: &Gate<Clock<Fake>, ObjectL, Fake>, b: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Top>) {
     ///     a.with(at, |_, at| b.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
@@ -277,7 +277,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(a: &Gate<Clock, ObjectL, Fake>, b: &Gate<Clock, ObjectL, Fake>, at: &mut At<Top>) {
+    /// fn f(a: &Gate<Clock<Fake>, ObjectL, Fake>, b: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Top>) {
     ///     a.with(at, |_, at| ());
     ///     b.with(at, |_, _| ())
     /// }
@@ -288,7 +288,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(object: &Gate<Clock<Fake>, ObjectL, Fake>, pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     pages.with(at, |_, at| object.with(&mut at.lend::<Drain>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
@@ -297,7 +297,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(object: &Gate<Clock<Fake>, ObjectL, Fake>, pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     object.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
@@ -308,7 +308,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     pages.with(&mut at.lend::<ObjectL>(), |_, _| ())
     /// }
     /// let _: fn(&_, &mut At<Top>) = f;
@@ -317,7 +317,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    /// fn f(pages: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>) {
     ///     pages.with(&mut at.lend::<Drain>(), |_, _| ())
     /// }
     /// let _: fn(&_, &mut At<Top>) = f;
@@ -327,7 +327,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<Clock<Fake>, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     layout.read(at, me, |_, at| gate.wait(at, me, Ticks(1), Until::default()).is_ok());
     /// }
     /// ```
@@ -370,7 +370,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
     ///     gate.wait(at, me, Ticks(1), Until::default()).is_ok();
     /// }
     /// ```
@@ -378,7 +378,7 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, at: &mut At<Drain>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, at: &mut At<Drain>) {
     ///     gate.try_now(at, &Ticks(1)).is_some();
     /// }
     /// let _: fn(&_, &mut At<Drain>) = f;
@@ -390,7 +390,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Cx, ThisCpu};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
     ///     gate.wait(&mut cx.at, &cx.me, Ticks(1), Until::default()).is_ok();
     ///     cpu.host.ring();
@@ -401,7 +401,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Cx, ThisCpu};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
     ///     cpu.host.ring();
     ///     gate.wait(&mut cx.at, &cx.me, Ticks(1), Until::default()).is_ok();
@@ -414,7 +414,7 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, PositionL, Fake>) {}
+    /// fn f(gate: &Gate<Clock<Fake>, PositionL, Fake>) {}
     /// ```
     /// Any other spinlock:
     /// ```compile_fail,E0277
@@ -426,13 +426,13 @@ pub mod must_not_compile {
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, Rank<61>, Fake>) {}
+    /// fn f(gate: &Gate<Clock<Fake>, Rank<61>, Fake>) {}
     /// ```
     /// Each kind of lock at a level of its own kind:
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, ObjectL, Fake>, lock: &Locked<u32, HeapL, Fake>) {}
+    /// fn f(gate: &Gate<Clock<Fake>, ObjectL, Fake>, lock: &Locked<u32, HeapL, Fake>) {}
     /// fn g(position: &Mutex<u64, PositionL, Fake>, layout: &RwMutex<u32, LayoutL, Fake>) {}
     /// ```
     pub mod a_spinlock_at_a_level_that_may_sleep {}
@@ -564,7 +564,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, HeapL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>) {
+    /// fn f(gate: &Gate<Clock<Fake>, HeapL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>) {
     ///     gate.with(at, |_, at| pages.release(at))
     /// }
     /// ```
@@ -676,7 +676,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{ForkReady, Forked};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock, SignalsL, Fake>) -> Result<Option<Forked<Fake>>, Killed> {
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock<Fake>, SignalsL, Fake>) -> Result<Option<Forked<Fake>>, Killed> {
     ///     let child = ready.commit(at)?;
     ///     Ok(news.try_now(at, &Ticks(1)).is_none().then_some(child))
     /// }
@@ -691,7 +691,7 @@ pub mod must_not_compile {
     /// impl From<Killed> for Early {
     ///     fn from(_: Killed) -> Early { Early::Dying }
     /// }
-    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock, SignalsL, Fake>) -> Result<Forked<Fake>, Early> {
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Clock<Fake>, SignalsL, Fake>) -> Result<Forked<Fake>, Early> {
     ///     ready.commit(at, |at| match news.try_now(at, &Ticks(1)) {
     ///         None => Ok(()),
     ///         Some(_) => Err(Early::Again),
