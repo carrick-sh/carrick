@@ -116,3 +116,7 @@ const STACK: usize = 8 << 20;
 fn queues() -> Ordering {
     Ordering::SeqCst
 }
+/// `carrick-sync` has a planted mistake here.
+fn lock_comes_first() -> bool {
+    true
+}

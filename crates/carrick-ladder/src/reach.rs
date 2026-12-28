@@ -1262,7 +1262,7 @@ mod tests {
     const MADE_BY_A_MACRO: [(&str, &str); 3] = [
         (
             "crates/carrick-kernel/src/model/forks.rs",
-            "carrick-kernel model::forks::one::the_first_one_leaves",
+            "carrick-kernel model::forks::ships::the_first_one_leaves",
         ),
         (
             "crates/carrick-sync/src/model/locks.rs",
