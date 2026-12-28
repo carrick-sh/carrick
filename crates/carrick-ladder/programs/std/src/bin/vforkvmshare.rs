@@ -7,7 +7,7 @@
 //! The child sleeps for a moment, stores a word and ends. The parent, which must have waited, then finds the word. The
 //! old carrick made a plain fork of this: the child wrote to a copy, and nobody waited.
 
-use conformance_probes::{Child, report};
+use conformance_probes::{report, Child};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A word in the data segment — shared with the child iff `CLONE_VM` is honoured.

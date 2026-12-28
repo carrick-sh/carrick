@@ -3,7 +3,7 @@
 //! The old carrick first made room for all that was asked for. No machine has that much, so carrick itself died. Linux
 //! has two right answers: see `read_huge_from_pipe`. A child does it, so that the parent can see how that ended.
 
-use conformance_probes::{Child, errno, must, report};
+use conformance_probes::{errno, must, report, Child};
 
 // Returns (rc, errno). Linux says EFAULT if the buffer with all of its 1<<46 bytes
 // would go past the last address that a program can have. Where a program has more

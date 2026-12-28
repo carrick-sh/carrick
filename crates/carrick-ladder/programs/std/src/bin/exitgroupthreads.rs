@@ -3,7 +3,7 @@
 //! have existed; returning from only the main vCPU leaves the host process
 //! alive as a WorkerThread.
 
-use conformance_probes::{Child, must, report};
+use conformance_probes::{must, report, Child};
 use std::{sync::mpsc, thread, time::Duration};
 
 fn child() -> ! {

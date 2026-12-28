@@ -10,7 +10,7 @@
 //! `forkserial [n] [dirty]` — `n` defaults to 8. `dirty` makes the parent write
 //! one private heap page between forks, so each fork has a page to copy again.
 
-use conformance_probes::{Child, report};
+use conformance_probes::{report, Child};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

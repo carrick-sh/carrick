@@ -26,7 +26,7 @@
 //!
 //! Deterministic: counts, errnos and booleans only.
 
-use conformance_probes::{Child, must, report};
+use conformance_probes::{must, report, Child};
 
 const PAGE: usize = 4096;
 const BEFORE_FORK: u8 = 0xa5;

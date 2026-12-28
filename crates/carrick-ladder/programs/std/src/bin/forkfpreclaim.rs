@@ -10,7 +10,7 @@
 //! registers, waits, and reads them, all in one piece of assembly, so that no other code comes between: YMM12 on x86-64
 //! (XMM12 on a CPU without AVX), and Q12 and Q28 on arm64.
 
-use conformance_probes::{Child, must};
+use conformance_probes::{must, Child};
 use std::arch::asm;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::thread;

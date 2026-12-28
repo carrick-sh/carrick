@@ -3,7 +3,7 @@
 //! reuse that allocator state after the child exits. A copied frame with stale
 //! or wrong bytes makes this tiny post-fork allocation return null or abort.
 
-use conformance_probes::{Child, report};
+use conformance_probes::{report, Child};
 
 fn main() {
     let tiny = String::from("seed");

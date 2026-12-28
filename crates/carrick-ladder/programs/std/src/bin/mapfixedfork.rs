@@ -10,7 +10,7 @@
 //! fork-snapshotted AND the stage-1 repoint being inherited via the cloned
 //! page tables. Run under `--fs host`. Bidirectional cross-fork sentinels.
 
-use conformance_probes::{Child, errno, must, report};
+use conformance_probes::{errno, must, report, Child};
 
 fn main() {
     unsafe {
