@@ -1,0 +1,36 @@
+{
+  "program": "long_calls",
+  "arch": "aarch64",
+  "program_sha256": "61ddff2fdda15b08f3f703172ae58239468dec6bece00a9e44834dc7d2ae661c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 172,
+  "stdout_sha256": "caf62f888ca81547e65232810c9d1c4c70b41da157e079ed3e984680dfa57b9b",
+  "stdout": "a fork with 300 mappings\n  its child's end 768\n`close_range` with 300 descriptors\n  the first one is closed 0\n  the call 0\n  the first one is closed 1\n  and the last one 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dcd9765e71fd218713ede5ebfef420b3034c125004f43cd3c965fdf5017d0366",
+    "noticed": [
+      25,
+      57,
+      59,
+      63,
+      64,
+      220,
+      222,
+      260,
+      261,
+      436
+    ],
+    "unnoticed": []
+  }
+}
