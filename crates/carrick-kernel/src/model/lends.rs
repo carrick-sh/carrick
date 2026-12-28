@@ -225,7 +225,7 @@ fn a_borrower_has_two<const COPY: bool, D: Does, const KILL: bool, const ONE: bo
         let child = is_waited_for::<COPY, ONE>(cx, its, |cx, its| {
             its.gets_a_sibling(cx, D::second::<ONE>);
             if KILL {
-                let parent = its.who_is(&mut cx.at, Nth::FIRST);
+                let parent = its.lives().who_is(&mut cx.at, Nth::FIRST);
                 beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
             }
             runs_beside_and::<ONE>(|| reach::<ONE>(THE_SECOND_HAS_LEFT));

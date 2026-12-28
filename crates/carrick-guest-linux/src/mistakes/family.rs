@@ -450,15 +450,15 @@ carrick_wire::mistakes! {
     AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// SIGQUIT comes to a whole group while one of them forks. The process takes it, and its new child never hears of it.
     GroupMissesTheNewChild => [
-        "carrick-kernel model::forks::many::a_signal_to_a_group" says "how each of the group has ended",
-        "carrick-kernel model::forks::one::a_signal_to_a_group" says "how each of the group has ended",
+        "carrick-kernel model::groups::many::a_signal_to_a_group" says "how each of the group has ended",
+        "carrick-kernel model::groups::one::a_signal_to_a_group" says "how each of the group has ended",
         "carrick-ladder a_signal_to_everybody_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
     /// A child is there, and its family hears of it only in the next hold of its lock.
     FamilyHearsLater => [
-        "carrick-kernel model::forks::many::a_kill_of_everybody"
+        "carrick-kernel model::groups::many::a_kill_of_everybody"
             says "1 children, and so many made a step",
-        "carrick-kernel model::forks::one::a_kill_of_everybody"
+        "carrick-kernel model::groups::one::a_kill_of_everybody"
             says "1 children, and so many made a step"];
     /// A program asks for its child's limits, or sets them, and it's its own that it reads and changes.
     EverybodyIsTheCaller => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];

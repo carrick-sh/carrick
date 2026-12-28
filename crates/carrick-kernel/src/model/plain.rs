@@ -125,6 +125,10 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
 }
 
 impl<S: Sys> Its<S> {
+    /// As `copies`, and both run.
+    pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
+        self.copies(cx, Maker::GoesOn, program)
+    }
     /// The child has a copy of the memory.
     pub fn copies<'a>(
         &self,
@@ -188,11 +192,32 @@ impl<S: Sys> Its<S> {
         let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
         assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
     }
+    pub fn lives(&self) -> Lives<S> {
+        Lives(self.plain)
+    }
+}
+/// Everybody who lives, for whoever wants one of them, or all.
+pub struct Lives<S: Sys>(&'static Plain<S>);
+impl<S: Sys> Clone for Lives<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S: Sys> Copy for Lives<S> {}
+impl<S: Sys> Lives<S> {
     /// The process with this number, which lives.
-    pub fn who_is(&self, at: &mut At<'_, Top>, nth: Nth) -> Ref<Process<S>> {
-        self.plain.lives.with(at, |lives, _| {
+    pub fn who_is(self, at: &mut At<'_, Top>, nth: Nth) -> Ref<Process<S>> {
+        self.0.lives.with(at, |lives, _| {
             let its = lives.0.iter().find(|(one, _)| *one == nth);
             its.expect("it lives").1.clone()
+        })
+    }
+    /// Kills all of them in one hold.
+    pub fn end_all(self, at: &mut At<'_, Top>) {
+        self.0.lives.with(at, |lives, at| {
+            for (_, process) in &lives.0 {
+                process.end(at, Kill::Asked)
+            }
         })
     }
 }
