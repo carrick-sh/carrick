@@ -83,8 +83,8 @@ impl Registers {
 /// Where a CPU was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// It had nothing to do, and waited for an interrupt. If the host can't tell, a backend looks whether the CPU stands at the instruction
-    /// that waits.
+    /// It had nothing to do, and waited for an interrupt. KVM knows that. A backend that can't tell says [`InTheKernel`](Seen::InTheKernel), and
+    /// whoever reads the registers sees it: on a Mac such a CPU stands right behind the kernel's `wfi`.
     Idle,
     /// In a program. Nobody looks where.
     InAProgram,

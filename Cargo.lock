@@ -262,6 +262,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-look"
+version = "0.0.0"
+dependencies = [
+ "carrick-machine",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-machine"
 version = "0.0.0"
 dependencies = [
