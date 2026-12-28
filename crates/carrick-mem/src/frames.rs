@@ -1657,7 +1657,13 @@ impl<S: Sys> Frames<S> {
     }
     /// One less has it. True if that was the last one.
     pub(crate) fn let_go(&self, frame: Frame) -> bool {
-        let_go_word(self.count_of(frame))
+        let was_last = let_go_word(self.count_of(frame));
+        // Only after this does the CPU say that a frame is on its way. Whoever has the object's lock should be quick between the two.
+        check(
+            !cfg!(debug_assertions) || !was_last || !S::has_an_object(),
+            "PAGE: its last count goes while an object is locked",
+        );
+        was_last
     }
     /// Marks a shared list frame as having left-behind pages. Returns [`Marked::Alone`] if the other owner dropped
     /// concurrently so the caller notifies [`Frames::more_unused`]; otherwise [`Word::MARKED`] is set while shared.
