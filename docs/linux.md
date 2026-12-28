@@ -865,7 +865,7 @@ Nobody has chosen these for good. Don't rely on them.
   The others of its process may still ask for it by its number, because that number stays taken. Linux goes on to show the time that it had at the end, and here it's EINVAL (#5353).
 
 - **What `sysinfo` says when several containers share a machine.**
-  It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.
+  It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Each thread counts, as on Linux. Linux also counts a process that has ended until its parent has waited for it, and nobody here does.
 
 - **`rseq`.**
   glibc asks for it at the start of each program and of each thread. Where a container has it switched off, glibc goes on without it. These differ:
@@ -959,8 +959,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 
-- **Most of what threads need.** A program can start threads and wait for them, and little more. A mutex
-  can't have an owner.
+- **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
+  there. glibc's `pthread_mutex_init` says "not supported" then.
 
 - **Go programs.** They don't run yet. Go's runtime ends itself if it can't have `epoll`, and there is none.
 
@@ -973,7 +973,7 @@ Nobody has chosen these for good. Don't rely on them.
   Its handler hears who has sent it. Handlers for faults, stopping and real-time queues are not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
-- **Time.** A program can ask what time it is and sleep, but it can't ask how long it has worked. There
-  are no timers that send a signal.
+- **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no
+  timers that send a signal.
 
 - **The network, and terminals.**
