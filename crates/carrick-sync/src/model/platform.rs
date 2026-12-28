@@ -16,6 +16,7 @@ use std::{
     alloc::{Layout, dealloc},
     boxed::Box,
     cell::{Cell, OnceCell, RefCell},
+    marker::PhantomData,
     mem::ManuallyDrop,
     ops::Deref,
     ptr::NonNull,
@@ -26,8 +27,9 @@ use std::{
     vec::Vec,
 };
 
-/// `ONE`: every spinlock is the same lock.
-pub struct Loom<const ONE: bool>;
+/// `SHIPS`: the locks are as the kernel has them. An object has one of its own, and so has a node. All other spinlocks are one
+/// lock. Otherwise each spinlock is a lock of its own, and that allows every order that the other mode allows.
+pub struct Loom<const SHIPS: bool>;
 
 // Loom runs all its threads on one, so these belong to the whole machine.
 std::thread_local! {
@@ -60,25 +62,31 @@ loom::lazy_static! {
     static ref KERNEL: Mutex<()> = Mutex::new(());
 }
 
-pub struct Lock<const ONE: bool> {
+pub struct Lock<const SHIPS: bool, L: Spin> {
     own: Mutex<()>,
     gone: Cell<bool>,
+    level: PhantomData<fn() -> L>,
 }
 // SAFETY: loom runs one thread at a time.
-unsafe impl<const ONE: bool> Sync for Lock<ONE> {}
-impl<const ONE: bool> RawLock for Lock<ONE> {
-    const ONE: bool = ONE;
+unsafe impl<const SHIPS: bool, L: Spin> Sync for Lock<SHIPS, L> {}
+impl<const SHIPS: bool, L: Spin> Lock<SHIPS, L> {
+    fn lock(&self) -> &Mutex<()> {
+        if Self::ONE { &KERNEL } else { &self.own }
+    }
+}
+impl<const SHIPS: bool, L: Spin> RawLock for Lock<SHIPS, L> {
+    const ONE: bool = SHIPS && !is_apart::<L>();
     fn new() -> Self {
         Lock {
             own: Mutex::new(()),
             gone: Cell::new(false),
+            level: PhantomData,
         }
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let alive = || assert!(!self.gone.get(), "a lock was used after it went away");
         alive();
-        let lock = if ONE { &KERNEL } else { &self.own };
-        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.lock().lock().unwrap_or_else(|e| e.into_inner());
         alive(); // it may have gone while we waited
         HELD.with(|h| h.set(h.get() + 1));
         let r = f();
@@ -86,12 +94,14 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
         drop(held);
         r
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("a lock of loom has no line")
+    }
 }
-impl<const ONE: bool> Drop for Lock<ONE> {
+impl<const SHIPS: bool, L: Spin> Drop for Lock<SHIPS, L> {
     fn drop(&mut self) {
         // Taking it shows loom that this can't change places with a `hold`.
-        let lock = if ONE { &KERNEL } else { &self.own };
-        let _held = (HELD.with(|h| h.get()) == 0).then(|| lock.lock());
+        let _held = (HELD.with(|h| h.get()) == 0).then(|| self.lock().lock());
         self.gone.set(true)
     }
 }
@@ -222,11 +232,11 @@ impl<T> Slot<T> for Mem<T> {
 }
 
 // SAFETY: loom checks it.
-unsafe impl<const ONE: bool> Platform for Loom<ONE> {
+unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     type U64 = Atom;
     type Ptr<T> = Ptr<T>;
     type Cell<T> = Mem<T>;
-    type Lock = Lock<ONE>;
+    type Lock<L: Spin> = Lock<SHIPS, L>;
     type Seat = Seat;
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
@@ -393,11 +403,11 @@ pub fn enrolled_here() -> isize {
 // ---- threads and clocks -------------------------------------------------------------------------
 
 /// Three threads that may wait, and a clock for each of two CPUs.
-pub struct World<const ONE: bool> {
-    pub word: [Word<Loom<ONE>>; 3],
-    clocks: [Timers<Loom<ONE>>; 2],
+pub struct World<const SHIPS: bool> {
+    pub word: [Word<Loom<SHIPS>>; 3],
+    clocks: [Timers<Loom<SHIPS>>; 2],
 }
-impl<const ONE: bool> World<ONE> {
+impl<const SHIPS: bool> World<SHIPS> {
     pub fn new() -> Arc<Self> {
         let w = Arc::new(World {
             word: [(); 3].map(|_| Word::new(Seat::new())),
@@ -406,7 +416,7 @@ impl<const ONE: bool> World<ONE> {
         CLOCKS.set((&raw const w.clocks).cast());
         w
     }
-    pub fn me(&self, i: usize) -> Current<'_, Loom<ONE>> {
+    pub fn me(&self, i: usize) -> Current<'_, Loom<SHIPS>> {
         // SAFETY: each scenario gives each thread its own number.
         unsafe { Current::new(&self.word[i]) }
     }
@@ -414,7 +424,7 @@ impl<const ONE: bool> World<ONE> {
     pub fn tick(&self) {
         self.clocks[0].tick(&mut top(), Ticks(5));
     }
-    pub fn clock(&self, cpu: usize) -> &Timers<Loom<ONE>> {
+    pub fn clock(&self, cpu: usize) -> &Timers<Loom<SHIPS>> {
         &self.clocks[cpu]
     }
 }
@@ -539,7 +549,7 @@ unsafe impl<T: Send + Sync> Keep<T> for Ref<T> {
     }
 }
 
-pub type G<T, const ONE: bool> = Arc<Grave<Gate<T, ObjectL, Loom<ONE>>>>;
-pub fn gate<T: State, const ONE: bool>(t: T) -> G<T, ONE> {
+pub type G<T, const SHIPS: bool> = Arc<Grave<Gate<T, ObjectL, Loom<SHIPS>>>>;
+pub fn gate<T: State, const SHIPS: bool>(t: T) -> G<T, SHIPS> {
     Arc::new(Grave::new(Gate::new(t)))
 }

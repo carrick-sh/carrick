@@ -619,6 +619,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   The oldest thread that is left gets them. If that one sleeps in a wait with `__WNOTHREAD`, and one of them has ended already, it wakes and has it. On Linux it sleeps on until something else wakes it, although the same call made anew would find that child at once (6.12, x86-64).
   *Why:* No wait here sleeps beside what it waits for. A program that relies on the longer sleep would have to know that no other child ends.
 
+- **An ended child right after a wait takes it.**
+  Between the lock hold in which `wait4` or `waitid` takes an ended child and the next hold that frees its number, no wait finds the child and nobody new gets its number. From reading the code (`crates/carrick-guest-linux/src/family.rs`), `Found::Over` is still returned by `found_one` and counts as found for `kill` (so signal 0 answers 0 instead of ESRCH), and `belongs` still returns the child's group (so `getpgid` returns it). Ours shows this moment; whether Linux has one that a program can see, nobody has asked, because no test can make it happen for certain.
+  *Why:* Freeing the number in the next hold keeps the wait's lock hold bounded, and the parent still frees it before exiting.
+
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.
   *Why:* No spinlock hold may run past 6,000 steps while other CPUs wait for the family's lock.

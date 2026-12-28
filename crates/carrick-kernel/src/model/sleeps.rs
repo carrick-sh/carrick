@@ -16,19 +16,19 @@ use carrick_sync::{Ended, wait_any};
 use carrick_wire::InARow;
 
 scenarios! {
-    a_child_ends_beside_a_sleep = a_sleep_until_a_handler::<ONE>, Some(3), Some(3);
-    a_child_ends_beside_its_wait = a_wait_with_a_handler::<ONE>, Some(3), Some(3);
+    a_child_ends_beside_a_sleep = a_sleep_until_a_handler::<SHIPS>, Some(3), Some(3);
+    a_child_ends_beside_its_wait = a_wait_with_a_handler::<SHIPS>, Some(3), Some(3);
     // One switch finds `OnlyFatalTakesCaughtSignal` in seconds. With two it's over a minute, so only `checks` runs that (#5323).
-    two_wait_only_fatal_and_one_pauses_once = two_wait_only_fatal_and_one_pauses::<ONE>, Some(1), Some(1);
-    two_wait_only_fatal_and_one_pauses = two_wait_only_fatal_and_one_pauses::<ONE>, Some(2), Some(2);
-    all_wait_only_fatal_first_out_takes_it = all_wait_only_fatal_first_out_takes_it::<ONE>, Some(2), Some(2);
+    two_wait_only_fatal_and_one_pauses_once = two_wait_only_fatal_and_one_pauses::<SHIPS>, Some(1), Some(1);
+    two_wait_only_fatal_and_one_pauses = two_wait_only_fatal_and_one_pauses::<SHIPS>, Some(2), Some(2);
+    all_wait_only_fatal_first_out_takes_it = all_wait_only_fatal_first_out_takes_it::<SHIPS>, Some(2), Some(2);
 }
 
-type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
+type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
 const CHILD: Pid = Pid::new(2).expect("a number");
 
 /// A handler without any flags, so it wants no call to be made again.
-fn has_a_handler<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+fn has_a_handler<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
     let new = SigAction {
         handler: 0x1000.into(),
         ..SigAction::NONE
@@ -36,13 +36,19 @@ fn has_a_handler<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
     (its.member().signals).wants(&mut cx.at, Signal::SIGCHLD, new);
 }
 /// What a call does that a signal has woken: `waits` in `signal.rs`.
-fn takes_its_signal<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> WaitSignal {
+fn takes_its_signal<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+) -> WaitSignal {
     cx.me.word().take_attention();
     let (process, thread) = (cx.process().clone(), cx.thread().clone());
     (its.member().signals).takes_for_wait(&mut cx.at, Nth::FIRST, &process, &thread)
 }
 /// What the thread takes on its way out has to be the handler for this child's end. It begins, and then holds its own signal back.
-fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> SignalSet {
+fn the_handler_begins<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+) -> SignalSet {
     let (process, signals) = (cx.process().clone(), &its.member().signals);
     let nth = Nth::FIRST;
     let Next::Runs(taken) = signals.takes(&mut cx.at, nth, &process) else {
@@ -61,9 +67,9 @@ fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>
     signals.apply_handler_mask(&mut cx.at, nth, taken.signal, &taken.action);
     mask
 }
-fn waits<const ONE: bool>(
-    cx: Cpu<'_, '_, ONE>,
-    its: &Its<Loom<ONE>>,
+fn waits<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
     how: WaitOptions,
 ) -> Result<Got, Ended> {
     let whom = Whom::One(CHILD);
@@ -79,13 +85,13 @@ fn waits<const ONE: bool>(
 }
 /// Process 1 holds SIGCHLD back and sleeps as `rt_sigsuspend` does, which lets it through. Its child ends before that, in the middle of it, or
 /// once it sleeps. Each time the handler runs, and the child is there for whoever asks behind it.
-fn a_sleep_until_a_handler<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_sleep_until_a_handler<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         has_a_handler(cx, its);
         holds_back(cx, its, Signal::SIGCHLD);
         its.forks(cx, |cx, _| leaves_with(cx, CHILD.get()));
-        let [child] = all_but_leave::<ONE>().try_into().ok().expect("one child");
-        let rest = leaves_beside::<ONE>(child);
+        let [child] = all_but_leave::<SHIPS>().try_into().ok().expect("one child");
+        let rest = leaves_beside::<SHIPS>(child);
         let thread = cx.thread().clone();
         let sleeps =
             (its.member().signals).suspends(&mut cx.at, Nth::FIRST, SignalSet::EMPTY, &thread);
@@ -101,25 +107,25 @@ fn a_sleep_until_a_handler<const ONE: bool>() {
         assert_eq!(mask, Signal::SIGCHLD.into(), "what it held back before");
         let got = waits(cx, its, at_once()).expect("it doesn't sleep");
         assert_eq!(got, has_ended(CHILD.get()), "behind the handler");
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         drop((rest, thread));
         leaves(cx, its)
     })
 }
 /// Process 1 sleeps in `wait4`, and its handler's flags say EINTR. But the child is there before its signal, so the call gets the child, and the
 /// handler runs behind it.
-fn a_wait_with_a_handler<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_wait_with_a_handler<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         has_a_handler(cx, its);
         its.forks(cx, |cx, _| leaves_with(cx, CHILD.get()));
-        let [child] = all_but_leave::<ONE>().try_into().ok().expect("one child");
-        let rest = leaves_beside::<ONE>(child);
+        let [child] = all_but_leave::<SHIPS>().try_into().ok().expect("one child");
+        let rest = leaves_beside::<SHIPS>(child);
         // It looks once more before it takes the signal, as `waits` in `signal.rs` does.
         let got = waits(cx, its, usual()).or_else(|_| waits(cx, its, usual()));
         let cut = got.is_err() && takes_its_signal(cx, its) != WaitSignal::Nothing;
         assert!(!cut, "a child's own signal has cut the wait for it short");
         assert_eq!(got.ok(), Some(has_ended(CHILD.get())), "whom it hears of");
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         cx.me.word().take_attention();
         assert_eq!(the_handler_begins(cx, its), SignalSet::EMPTY);
         drop(rest);
@@ -134,8 +140,8 @@ fn third() -> Nth {
 /// Threads 1 and 2 are in an uninterruptible (`OnlyFatal`) wait while thread 3 sleeps in `pause`,
 /// and a caught `SIGUSR1` arrives concurrently with thread 1 entering `OnlyFatal`.
 /// In every interleaving, thread 3 wakes and takes the signal.
-fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn two_wait_only_fatal_and_one_pauses<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         let usr1 = Signal::SIGUSR1;
         let catch = SigAction {
             handler: 0x1000.into(),
@@ -151,7 +157,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         // Thread 3 enters `syscall` first (so `attention` cannot consume SIGUSR1 before `wait_any`),
         // signals step 1 to release `sender`, and sleeps in `wait_any` until woken by SIGUSR1.
         let sleeper = its.gets_a_sibling(cx, |cx, its| {
-            reach::<ONE>(1);
+            reach::<SHIPS>(1);
             let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
             assert!(
                 matches!(slept, Err(Ended::Attention(_))),
@@ -173,7 +179,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         let nth3 = signals.adds_an_entry_on(&mut cx.at, SignalSet::EMPTY, Some(sleeper.clone()));
         assert_eq!(nth3, third());
         let sender = its.gets_a_sibling(cx, |cx, its| {
-            wait_for::<ONE>(1);
+            wait_for::<SHIPS>(1);
             let process = cx.process().clone();
             let _ = its.member().signals.gets(
                 &mut cx.at,
@@ -182,11 +188,11 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
             );
             cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
         });
-        (0..2).for_each(|_| beside::<ONE>(run_the_last::<ONE>));
-        wait_for::<ONE>(1);
+        (0..2).for_each(|_| beside::<SHIPS>(run_the_last::<SHIPS>));
+        wait_for::<SHIPS>(1);
         // Thread 1 enters OnlyFatal in one SignalsL hold (passing on SIGUSR1 if it arrived first).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         signals.thread_goes_alone(&mut cx.at.lend(), nth3, Numbered::ByItself);
         drop((sleeper, sender, process));
         leaves(cx, its)
@@ -195,8 +201,8 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
 /// All three threads are in an uninterruptible (`OnlyFatal`) wait while a caught `SIGUSR1` arrives
 /// concurrently with thread 1 entering and leaving `OnlyFatal`.
 /// In every interleaving, once thread 1 leaves `OnlyFatal` it is alerted and takes `SIGUSR1`.
-fn all_wait_only_fatal_first_out_takes_it<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn all_wait_only_fatal_first_out_takes_it<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         let usr1 = Signal::SIGUSR1;
         let catch = SigAction {
             handler: 0x1000.into(),
@@ -220,11 +226,11 @@ fn all_wait_only_fatal_first_out_takes_it<const ONE: bool>() {
             );
             cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
         });
-        beside::<ONE>(run_the_last::<ONE>);
+        beside::<SHIPS>(run_the_last::<SHIPS>);
         // Thread 1 enters OnlyFatal and then leaves it (the first thread out of the wait).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
         signals.leave_only_fatal(&mut cx.at, nth1, &thread);
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
         assert!(
             matches!(slept, Err(Ended::Attention(_))),

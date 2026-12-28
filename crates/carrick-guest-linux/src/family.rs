@@ -561,8 +561,52 @@ impl<S: Sys> Known<S> {
         }
         self.forgets(pid)
     }
+    /// Whether `mover` may move `who` to this group, or to one of its own if there is none, and where that one belongs then. If they are two,
+    /// `child` is what the mover's children say of it: see [`Member::moves`].
+    fn may_move(
+        &self,
+        mover: Pid,
+        who: Pid,
+        child: Option<Child>,
+        group: Option<Group>,
+    ) -> Result<Belongs, Stays> {
+        let mine = must(self.belongs(mover), ASKS);
+        let its = must(self.belongs(who), "a child that nobody knows");
+        let one_session = its.session == mine.session || wrong!(AChildIsFetchedFromItsSession);
+        let leads = its.session.maker() == who && !wrong!(ALeaderLeavesItsGroup);
+        let group = group.unwrap_or(Group::made_by(who));
+        let there = self.session_of(group);
+        let is_there = group.maker() == who
+            || there == Some(mine.session)
+            || there.is_some() && wrong!(AGroupOfAnySessionWillDo);
+        let is_another =
+            child.is_some_and(|child| child.is_another) && !wrong!(AnotherProgramIsMoved);
+        if is_another && wrong!(TheProgramBeforeItsSession) {
+            return Err(Stays::IsAnother);
+        }
+        if !one_session || !is_there && wrong!(TheGroupBeforeTheProgram) {
+            return Err(Stays::NotAllowed);
+        }
+        if is_another {
+            return Err(Stays::IsAnother);
+        }
+        if leads || !is_there {
+            return Err(Stays::NotAllowed);
+        }
+        Ok(Belongs { group, ..its })
+    }
     /// Its parent waits by groups, and a wait knows only what is in its own gate. So that one hears of it in this same hold.
     fn moves(&mut self, at: &mut At<'_, FamilyL>, who: Pid, parent: Option<Pid>, to: Belongs) {
+        self.is_in_another_group(who, to);
+        if let Some(parent) = parent.and_then(|parent| self.living(parent))
+            && !wrong!(AParentKnowsTheOldGroup)
+        {
+            let moves = |all: &mut Children<S>| all.moves(who, to.group);
+            (parent.children).pulse(at, moves, Children::all_is_told)
+        }
+    }
+    /// The first half of that: what the family knows.
+    fn is_in_another_group(&mut self, who: Pid, to: Belongs) {
         let person = self.people.get_mut(&who).map(|number| &mut number.person);
         let before = match person {
             Some(Person::Lives { belongs, .. } | Person::Left { belongs, .. }) => {
@@ -574,13 +618,7 @@ impl<S: Sys> Known<S> {
         };
         // In this order, or a group could be gone in between that it stays in.
         self.one_more(to);
-        self.one_less(before);
-        if let Some(parent) = parent.and_then(|parent| self.living(parent))
-            && !wrong!(AParentKnowsTheOldGroup)
-        {
-            let moves = |all: &mut Children<S>| all.moves(who, to.group);
-            (parent.children).pulse(at, moves, Children::all_is_told)
-        }
+        self.one_less(before)
     }
     /// All whose numbers are from `first` to `last`, by their numbers.
     fn between(&self, first: Pid, last: Pid) -> impl Iterator<Item = (Pid, &Person<S>)> {
@@ -1564,42 +1602,39 @@ impl<S: Sys> Member<S> {
                     found.process
                 }
             };
-            let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.is_there(who).copied();
-            let child = self.children.with(at, child);
-            let parent = if who == self.pid {
-                known.stands_with(who).map(|parent| parent.pid)
-            } else if child.is_some() || wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some()
-            {
-                Some(self.pid)
-            } else {
-                return Err(Stays::NotMine);
+            if who == self.pid {
+                // It runs, so nobody can have waited for it.
+                let to = known.may_move(self.pid, who, None, to.group)?;
+                let parent = known.stands_with(who).map(|parent| parent.pid);
+                known.moves(at, who, parent, to);
+                return Ok(());
+            }
+            #[cfg(carrick_planted)]
+            if wrong!(AMoveLooksInAHoldOfItsOwn) {
+                let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.is_there(who).copied();
+                let child = self.children.with(at, child).ok_or(Stays::NotMine)?;
+                let to = known.may_move(self.pid, who, Some(child), to.group)?;
+                known.moves(at, who, Some(self.pid), to);
+                return Ok(());
+            }
+            // A wait of another thread takes a child that has ended, and needs only this lock for that. So the look and the move are
+            // one hold of it.
+            let mut said = Ok(());
+            let looks_and_moves = |all: &mut Children<S>| {
+                let child = all.is_there(who).copied();
+                if child.is_none() && !(wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some())
+                {
+                    return said = Err(Stays::NotMine);
+                }
+                said = known.may_move(self.pid, who, child, to.group).map(|to| {
+                    known.is_in_another_group(who, to);
+                    if !wrong!(AParentKnowsTheOldGroup) {
+                        all.moves(who, to.group)
+                    }
+                })
             };
-            let mine = must(known.belongs(self.pid), ASKS);
-            let its = must(known.belongs(who), "a child that nobody knows");
-            let one_session = its.session == mine.session || wrong!(AChildIsFetchedFromItsSession);
-            let leads = its.session.maker() == who && !wrong!(ALeaderLeavesItsGroup);
-            let group = to.group.unwrap_or(Group::made_by(who));
-            let there = known.session_of(group);
-            let is_there = group.maker() == who
-                || there == Some(mine.session)
-                || there.is_some() && wrong!(AGroupOfAnySessionWillDo);
-            let is_another = who != self.pid
-                && child.is_some_and(|child| child.is_another)
-                && !wrong!(AnotherProgramIsMoved);
-            if is_another && wrong!(TheProgramBeforeItsSession) {
-                return Err(Stays::IsAnother);
-            }
-            if !one_session || !is_there && wrong!(TheGroupBeforeTheProgram) {
-                return Err(Stays::NotAllowed);
-            }
-            if is_another {
-                return Err(Stays::IsAnother);
-            }
-            if leads || !is_there {
-                return Err(Stays::NotAllowed);
-            }
-            known.moves(at, who, parent, Belongs { group, ..its });
-            Ok(())
+            (self.children).pulse(at, looks_and_moves, Children::all_is_told);
+            said
         })
     }
     /// It runs another program from now on: execve(2). So its parent can't move it to another group any more: setpgid(2). And when
@@ -1958,8 +1993,14 @@ impl<S: Sys> Member<S> {
             });
             return Ok(pid);
         }
+        #[cfg(carrick_planted)]
+        let mut its_process = None;
         let done = self.family.known.with(at, |known, at| {
             let forked = ready.commit(at, look)?;
+            #[cfg(carrick_planted)]
+            {
+                its_process = Some(forked.process.clone())
+            }
             if has_to_begin && !wrong!(TheChildWritesTooLate) {
                 forked.thread.post(at, BEGINS)
             }
@@ -1969,6 +2010,10 @@ impl<S: Sys> Member<S> {
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));
             Ok::<_, NotNow>(())
         });
+        #[cfg(carrick_planted)]
+        if let Some(process) = its_process {
+            process.is_counted_too_late(at)
+        }
         if done.is_err() && !wrong!(KilledForkKeepsTheNumber) {
             self.forgets(at, pid)
         }
@@ -2404,7 +2449,9 @@ impl<S: Sys> Member<S> {
                 Says::ItsParent(by, signal) => {
                     self.signals.wants_at_its_parents_end(at, by, signal);
                     let parent = known.stands_with(self.pid).filter(|_| signal.0.is_some());
-                    if let Some(parent) = parent {
+                    if let Some(parent) = parent
+                        && !wrong!(ItsParentIsntToldOfAWish)
+                    {
                         (parent.children).with(at, |all, _| all.one_may_want(self.pid))
                     }
                 }

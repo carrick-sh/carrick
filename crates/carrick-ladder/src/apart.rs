@@ -52,6 +52,10 @@ pub const LEFT: &[Left] = &[
         "it takes in files of Linux's for these models",
     ),
     left("crates/carrick-kernel/src/model/names.rs", LINUXS),
+    left(
+        "crates/carrick-kernel/src/model/open_files.rs",
+        "it runs the table of descriptors, which is Linux's file",
+    ),
     left("crates/carrick-kernel/src/model/sleeps.rs", LINUXS),
     left("crates/carrick-mem/src/mistakes.rs", A_LIST),
     left("crates/carrick-wire/src/mistakes.rs", A_LIST),
