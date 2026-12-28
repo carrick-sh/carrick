@@ -5,7 +5,7 @@ pub const PROGRAM: Program = Program::manual(
     &[Facts {
         due: Due::Later {
             slice: Slice(5),
-            until: Until::Slice(5),
+            until: Until::ItsCalls,
             why: "asks real Linux what the unified file layer (#5439) must do before piece 1 is built",
         },
         container: Some(Container::Otherwise(
