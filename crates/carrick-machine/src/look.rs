@@ -3,13 +3,13 @@
 //! Nobody but a CPU's own thread can read its registers, and only while the CPU is out of the guest. So a look has two halves:
 //!
 //! 1. Whoever samples [asks](LooksAtCpus::ask). That leaves a question for the CPU and makes it come out. It never waits.
-//! 2. The CPU's own thread finds the question, [answers](Lookout::answer) it, and goes back in. Nobody else on this machine is held up.
+//! 2. The CPU's own thread finds the question, [answers](LooksAtCpus::answer) it, and goes back in. Nobody else on this machine is held up.
 //!
 //! **Each question ends in exactly one [`CpuLook`]**, whatever happens: an answer, or the reason why there is none. So what is lost can be
 //! counted. A CPU has at most one question. If the next one comes and it hasn't answered yet, the old one was too late.
 //!
 //! A backend brings two things: how it makes a CPU [come out](LooksAtCpus::come_out), and in its [`Cpu::run`](crate::Cpu::run) the call of
-//! [`Lookout::answer`]. The rest is the same for all.
+//! [`LooksAtCpus::answer`]. The rest is the same for all.
 use crate::{Backend, CpuCount, CpuError, CpuId, Ticks};
 use carrick_wire::wrong;
 use std::{
@@ -104,8 +104,11 @@ pub enum Missed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuLook {
     pub cpu: CpuId,
-    /// When it was asked. All CPUs that were asked at once have the same.
+    /// When it was asked. All CPUs that one [round](LooksAtCpus::ask) asked have the same.
     pub asked: Ticks,
+    /// When it stood there. That may be much later than `asked`, because a CPU that is out of the guest for something else answers only on its way
+    /// back. So two CPUs of one round weren't there at one moment. `None` if it never answered.
+    pub answered: Option<Ticks>,
     pub saw: Result<Seen, Missed>,
 }
 /// Whoever wants to know. It is mostly called on the CPU's own thread, while that CPU stands still, so it has to be quick. And it must not ask
@@ -120,9 +123,14 @@ struct Question {
     to: Arc<dyn Sees>,
 }
 impl Question {
-    fn ends(self, cpu: CpuId, saw: Result<Seen, Missed>) {
+    fn ends(self, cpu: CpuId, answered: Option<Ticks>, saw: Result<Seen, Missed>) {
         let asked = self.asked;
-        self.to.saw(CpuLook { cpu, asked, saw })
+        self.to.saw(CpuLook {
+            cpu,
+            asked,
+            answered,
+            saw,
+        })
     }
 }
 /// The questions of one machine, one place for each CPU. A backend has one of these.
@@ -135,14 +143,22 @@ impl Lookout {
         let place = self.0.get(carrick_wire::index(cpu.into()))?;
         Some(place.lock().unwrap_or_else(PoisonError::into_inner))
     }
-    /// For a backend, on this CPU's own thread, whenever the CPU has come out and nobody knows for what. Without a question it does nothing, and
-    /// never calls `see`.
-    pub fn answer(&self, cpu: CpuId, see: impl FnOnce() -> Result<Seen, CpuError>) {
+    fn answer(
+        &self,
+        cpu: CpuId,
+        now: impl FnOnce() -> Ticks,
+        see: impl FnOnce() -> Result<Seen, CpuError>,
+    ) {
         // Whoever has taken the question answers it, so nobody else calls it late.
         let question = self.place(cpu).and_then(|mut place| place.take());
         if let Some(question) = question {
+            let now = if wrong!(AnAnswerHasNoTimeOfItsOwn) {
+                question.asked
+            } else {
+                now()
+            };
             let saw = see().map_err(|CpuError(why)| Missed::Refused(why.to_string()));
-            question.ends(cpu, saw)
+            question.ends(cpu, Some(now), saw)
         }
     }
     /// Nobody looks any more. A question that is still open was too late.
@@ -154,12 +170,12 @@ impl Lookout {
     fn gives_up(&self, cpu: CpuId, why: Missed) {
         let question = self.place(cpu).and_then(|mut place| place.take());
         if let Some(question) = question {
-            question.ends(cpu, Err(why))
+            question.ends(cpu, None, Err(why))
         }
     }
     fn put(&self, cpu: CpuId, question: Question) {
         let Some(mut place) = self.place(cpu) else {
-            return question.ends(cpu, Err(Missed::NotRunning));
+            return question.ends(cpu, None, Err(Missed::NotRunning));
         };
         let old = if wrong!(ALateAnswerCounts) {
             // It's called late, and stays there all the same.
@@ -171,7 +187,7 @@ impl Lookout {
         };
         drop(place);
         if let Some(old) = old {
-            old.ends(cpu, Err(Missed::Late))
+            old.ends(cpu, None, Err(Missed::Late))
         }
     }
 }
@@ -194,14 +210,29 @@ pub trait LooksAtCpus: Backend {
     /// `false` if no thread runs this CPU.
     fn come_out(&self, cpu: CpuId) -> bool;
 
-    /// Asks this CPU where it is, and doesn't wait for the answer. `to` hears of it exactly once.
-    fn ask(&self, cpu: CpuId, to: &Arc<dyn Sees>) {
-        let (asked, to) = (self.now(), to.clone());
-        let lookout = self.lookout();
-        lookout.put(cpu, Question { asked, to });
-        if !self.come_out(cpu) {
-            lookout.gives_up(cpu, Missed::NotRunning)
+    /// One round: asks each of these CPUs where it is, and doesn't wait for the answers. `to` hears of each exactly once.
+    ///
+    /// Only for CPUs that the machine has. And only one may ask at a time: a CPU has room for one question, so whoever comes second makes the
+    /// first one's late.
+    fn ask(&self, cpus: impl IntoIterator<Item = CpuId>, to: &Arc<dyn Sees>) {
+        let (round, lookout) = (self.now(), self.lookout());
+        for cpu in cpus {
+            let asked = if wrong!(EachCpuHasARoundOfItsOwn) {
+                self.now()
+            } else {
+                round
+            };
+            let to = to.clone();
+            lookout.put(cpu, Question { asked, to });
+            if !self.come_out(cpu) {
+                lookout.gives_up(cpu, Missed::NotRunning)
+            }
         }
+    }
+    /// For the backend itself, on this CPU's own thread, whenever the CPU has come out and nobody knows for what. Without a question it does
+    /// nothing, and never calls `see`.
+    fn answer(&self, cpu: CpuId, see: impl FnOnce() -> Result<Seen, CpuError>) {
+        self.lookout().answer(cpu, || self.now(), see)
     }
 }
 
@@ -225,30 +256,35 @@ mod tests {
         };
         (Lookout::new(CpuCount::new(2).unwrap()), heard, question)
     }
-    fn look(cpu: u32, asked: u64, saw: Result<Seen, Missed>) -> CpuLook {
+    /// Whoever answers does it at 9.
+    fn look(cpu: u32, asked: u64, answered: Option<u64>, saw: Result<Seen, Missed>) -> CpuLook {
         CpuLook {
             cpu: CpuId(cpu),
             asked: Ticks(asked),
+            answered: answered.map(Ticks),
             saw,
         }
+    }
+    fn answer(lookout: &Lookout, cpu: u32, see: impl FnOnce() -> Result<Seen, CpuError>) {
+        lookout.answer(CpuId(cpu), || Ticks(9), see)
     }
 
     /// The first question gets no answer in time. The second one does.
     #[test]
     fn each_question_ends_once() {
         let (lookout, heard, question) = two();
-        lookout.answer(CpuId(0), || unreachable!("nobody has asked"));
+        answer(&lookout, 0, || unreachable!("nobody has asked"));
         lookout.put(CpuId(0), question(1));
         lookout.put(CpuId(0), question(2));
         lookout.put(CpuId(1), question(2));
-        lookout.answer(CpuId(0), || Ok(Seen::Idle));
-        lookout.answer(CpuId(0), || unreachable!("it has answered already"));
+        answer(&lookout, 0, || Ok(Seen::Idle));
+        answer(&lookout, 0, || unreachable!("it has answered already"));
         lookout.close();
         let all = heard.0.lock().unwrap();
         let wanted = [
-            look(0, 1, Err(Missed::Late)),
-            look(0, 2, Ok(Seen::Idle)),
-            look(1, 2, Err(Missed::Late)),
+            look(0, 1, None, Err(Missed::Late)),
+            look(0, 2, Some(9), Ok(Seen::Idle)),
+            look(1, 2, None, Err(Missed::Late)),
         ];
         assert_eq!(*all, wanted, "a question has another end");
     }
@@ -260,12 +296,12 @@ mod tests {
         lookout.gives_up(CpuId(0), Missed::NotRunning);
         lookout.put(CpuId(1), question(3));
         let refused = || Err(CpuError(std::io::Error::other("no such CPU")));
-        lookout.answer(CpuId(1), refused);
+        answer(&lookout, 1, refused);
         let all = heard.0.lock().unwrap();
         let wanted = [
-            look(7, 1, Err(Missed::NotRunning)),
-            look(0, 2, Err(Missed::NotRunning)),
-            look(1, 3, Err(Missed::Refused("no such CPU".into()))),
+            look(7, 1, None, Err(Missed::NotRunning)),
+            look(0, 2, None, Err(Missed::NotRunning)),
+            look(1, 3, Some(9), Err(Missed::Refused("no such CPU".into()))),
         ];
         assert_eq!(*all, wanted);
     }

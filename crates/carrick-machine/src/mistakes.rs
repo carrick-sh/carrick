@@ -48,4 +48,8 @@ carrick_wire::mistakes! {
         says "a question has another end"];
     /// The machine ends with a question that is still open, and whoever asked never hears of it.
     AQuestionGoesWithItsMachine => ["carrick-machine a_question_at_the_end_has_an_end" says "a question got no end"];
+    /// The clock is read for each CPU. So nobody can tell which looks belong together.
+    EachCpuHasARoundOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "one round has two times"];
+    /// An answer looks as if it had come at once, however long the CPU was kept.
+    AnAnswerHasNoTimeOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "when it answered"];
 }

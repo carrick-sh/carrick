@@ -56,7 +56,7 @@ impl HvfCpu {
         let CpuId(cpu) = self.seat.id();
         let asked = self.vm.asked.get(cpu as usize);
         if asked.is_some_and(|asked| asked.load(SeqCst) && asked.swap(false, SeqCst)) {
-            self.vm.lookout.answer(CpuId(cpu), || self.sees())
+            self.vm.answer(CpuId(cpu), || self.sees())
         }
     }
     /// On its own thread, while it's out of the guest.
