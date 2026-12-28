@@ -893,7 +893,7 @@ impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
         let mut linux = Linux::with(arch, runnable(), Vec::new(), plain_files)?;
         linux.with_files = Some(Box::new(Linux::with_files(arch, Form::First)?));
-        Ok(linux.as_each_needs())
+        Ok(linux.each_as_it_needs())
     }
     /// For the cases that must pass and have an image. As a child, each program's file is another one: [`Form::Child`].
     fn with_files(arch: TargetArch, form: Form) -> io::Result<Linux> {
@@ -921,12 +921,12 @@ impl Linux {
             plain_files(root)
         })?;
         linux.with_files = Some(Box::new(Linux::with_files(arch, Form::Child)?));
-        Ok(linux.as_each_needs())
+        Ok(linux.each_as_it_needs())
     }
     /// From now on whoever needs no container has none, where that is possible.
-    fn as_each_needs(mut self) -> Linux {
+    fn each_as_it_needs(mut self) -> Linux {
         let with_files = self.with_files.take();
-        self.with_files = with_files.map(|linux| Box::new(linux.as_each_needs()));
+        self.with_files = with_files.map(|linux| Box::new(linux.each_as_it_needs()));
         self.directly = Directly::WhoeverNeedsNone(OnceLock::new());
         self
     }
@@ -946,7 +946,7 @@ impl Linux {
             }
             Image::Official(which) => Linux::beside(arch, early, Layer::official(arch, which)?),
         };
-        Ok(linux?.as_each_needs())
+        Ok(linux?.each_as_it_needs())
     }
     /// For any case whose image is the small one, with [`KILLS_ONE`], so that whoever listens can also kill. Nobody takes a record there.
     pub fn that_kills(arch: TargetArch) -> io::Result<Linux> {
@@ -1552,7 +1552,7 @@ impl Linux {
             .args(interactive)
             .args(&self.create);
         if let Some(ear) = start.ear {
-            let to = listen::IN_THE_CONTAINER;
+            let to = directly::LISTENER;
             let ear = format!("type=bind,source={},target={to}", ear.display());
             create.args(["--mount", &ear]);
         }

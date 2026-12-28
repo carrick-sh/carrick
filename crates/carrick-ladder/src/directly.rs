@@ -35,6 +35,8 @@ use std::{
 pub const FOLDER: &str = "carrick-ladder-unpacked";
 /// The starter, in a folder of its own that `lists` leaves out. No image has it.
 pub const RUNS_IT: &str = "/carrick/runs_it";
+/// Where a program finds the socket of whoever listens to it, in either way. `programs/refuses.rs` knows it too.
+pub const LISTENER: &str = "/listener";
 /// As many bytes as a container may have: `MEMORY` in `src/native.rs`.
 pub const MEMORY: &str = "1G";
 /// More than any case has at once. `thousand` has the most.

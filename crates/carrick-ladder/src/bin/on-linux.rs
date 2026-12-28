@@ -114,7 +114,7 @@ mod linux {
             &[args[0], args[1], "c".as_ref(), "1".as_ref(), "3".as_ref()],
         )?;
         // The listener's socket comes to lie over this one.
-        fs::write(inside(root, carrick_ladder::listen::IN_THE_CONTAINER), "")?;
+        fs::write(inside(root, directly::LISTENER), "")?;
         let starter = inside(root, directly::RUNS_IT);
         fs::create_dir_all(starter.parent().expect("a folder of its own"))?;
         fs::copy(runs_it, &starter)?;
@@ -219,6 +219,10 @@ mod linux {
                 io::Write::write_all(&mut &procs, b"0")?;
                 must(libc::setsid().into())?;
                 chroot(&within)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "this process is a child that becomes the program in a moment"
+                )]
                 env::set_current_dir("/")?;
                 becomes()
             });
@@ -253,7 +257,7 @@ mod linux {
         )?;
         mount(root, root, NOTHING, libc::MS_BIND)?;
         if let Some(ear) = ear {
-            let to = inside(root, carrick_ladder::listen::IN_THE_CONTAINER);
+            let to = inside(root, directly::LISTENER);
             mount(ear, &to, NOTHING, libc::MS_BIND)?
         }
         mount("proc", &root.join("proc"), "proc", libc::MS_RDONLY)?;
