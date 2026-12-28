@@ -6,7 +6,7 @@
 //! and have the parent read the bytes then EOF. A wrong fd lifetime shows up as EPIPE in
 //! the exec'd child or as no bytes/EOF in the parent.
 
-use conformance_probes::{errno, must, report, Child};
+use conformance_probes::{Child, errno, must, report};
 use std::ffi::CString;
 
 fn main() {

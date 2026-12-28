@@ -5,7 +5,7 @@
 //! descriptor, that was wrong, and the byte never woke it. Each child says when both of its threads are there. So no
 //! sleep has to be long enough.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 use std::{thread, time::Duration};
 
 const CHILDREN: usize = 8;

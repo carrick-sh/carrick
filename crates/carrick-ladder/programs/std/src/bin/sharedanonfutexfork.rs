@@ -7,7 +7,7 @@
 //! Each child waits once, and the word never changes. So the parent wakes until it has found two, however late they
 //! come, or until both have given up.
 
-use conformance_probes::{errno, must, report, Child};
+use conformance_probes::{Child, errno, must, report};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 const WAITERS: u32 = 2;

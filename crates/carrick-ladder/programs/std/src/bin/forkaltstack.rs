@@ -5,7 +5,7 @@
 //! MATCH; this probe isolates the alternate-stack half, which no probe covers —
 //! altstacktid.rs tests per-thread altstack and never forks.)
 
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 use core::mem::MaybeUninit;
 
 fn main() {

@@ -3,7 +3,7 @@
 //! A second thread changes the umask, and the main thread sees it. Then a child changes its umask, and the parent's
 //! stays as it is.
 
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 
 fn main() {
     unsafe {

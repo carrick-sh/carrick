@@ -157,11 +157,7 @@ unsafe fn hinted_high_commit_result(hint: usize) -> i32 {
         cell.write_volatile(0x5eed_1234_5eed_1234);
         let ok = cell.read_volatile() == 0x5eed_1234_5eed_1234;
         libc::munmap(aligned as *mut c_void, COMMIT);
-        if ok {
-            0
-        } else {
-            -2
-        }
+        if ok { 0 } else { -2 }
     }
 }
 
@@ -318,11 +314,7 @@ unsafe fn hinted_high_shared_fork_visibility(hint: usize) -> i32 {
         }
         let observed = cell.read_volatile();
         libc::munmap(base, COMMIT);
-        if observed == CHILD_SENTINEL {
-            0
-        } else {
-            -5
-        }
+        if observed == CHILD_SENTINEL { 0 } else { -5 }
     }
 }
 

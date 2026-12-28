@@ -48,11 +48,7 @@ fn map(len: u64, prot: i32, flags: i32) -> Result<u64, i32> {
             0i64,
         )
     };
-    if r == -1 {
-        Err(errno())
-    } else {
-        Ok(r as u64)
-    }
+    if r == -1 { Err(errno()) } else { Ok(r as u64) }
 }
 
 fn unmap(addr: u64, len: u64) {
@@ -71,11 +67,7 @@ fn remap(addr: u64, old: u64, new: u64) -> Result<u64, i32> {
             0u64,
         )
     };
-    if r == -1 {
-        Err(errno())
-    } else {
-        Ok(r as u64)
-    }
+    if r == -1 { Err(errno()) } else { Ok(r as u64) }
 }
 
 fn main() {

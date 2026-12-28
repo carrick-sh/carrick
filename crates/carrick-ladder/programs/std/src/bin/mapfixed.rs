@@ -6,7 +6,7 @@
 //! trusts the address — mem.rs:81), so a child's "private" write can corrupt
 //! the parent's shared page. Run under `--fs host`. Cross-fork sentinel.
 
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 
 fn main() {
     unsafe {

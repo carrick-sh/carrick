@@ -13,7 +13,7 @@
 //!
 //! Also: `waitid(P_ALL, WNOHANG)` without any children is ECHILD.
 
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 
 // waitid raw constants (idtype values / option bits aren't all exposed
 // portably on aarch64-musl; waitidspec.rs uses the same literals).

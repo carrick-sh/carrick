@@ -10,7 +10,7 @@
 //!
 //! Linux: all true. Deterministic booleans.
 
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 use core::arch::asm;
 
 const LOW: u64 = 0xDEAD_BEEF;

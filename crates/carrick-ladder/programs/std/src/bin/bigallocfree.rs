@@ -36,8 +36,8 @@ fn main() {
         let tag = 0x11u8.wrapping_add(i as u8);
         let mut v: Vec<u8> = Vec::with_capacity(size);
         v.resize(size, tag); // touch every page -> demand-commit
-                             // Verify a sampling across pages; the free()/alloc churn that follows is
-                             // what trips mallocng if a live page was re-zeroed.
+        // Verify a sampling across pages; the free()/alloc churn that follows is
+        // what trips mallocng if a live page was re-zeroed.
         let mut acc: u64 = 0;
         let mut off = 0;
         while off < size {

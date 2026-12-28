@@ -5,7 +5,7 @@
 //!
 //! For its record in `native/` the program is process 1 itself. That one has no
 //! parent, `getppid` says 0, and so `parent_is_init=false` is right.
-use conformance_probes::{must, report, Child};
+use conformance_probes::{Child, must, report};
 fn main() {
     unsafe {
         let ppid = libc::getppid();

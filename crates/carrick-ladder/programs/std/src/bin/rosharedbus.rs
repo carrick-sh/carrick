@@ -9,7 +9,7 @@
 //! Crash-class: the write runs in a forked child; the parent reports how it
 //! terminated. Linux child: read -> EFAULT, exits clean. carrick child: SIGBUS.
 
-use conformance_probes::{errno, must, report, Child};
+use conformance_probes::{Child, errno, must, report};
 
 unsafe fn write_through_ro_alias() -> i32 {
     let path = b"/etc/hostname\0".as_ptr() as *const libc::c_char;
@@ -39,11 +39,7 @@ unsafe fn write_through_ro_alias() -> i32 {
     // read() must write the 4 bytes into the PROT_READ mapping.
     // Linux: -1/EFAULT. carrick: host SIGBUS before returning.
     let r = libc::read(fds[0], p, 4);
-    if r < 0 {
-        errno()
-    } else {
-        0
-    }
+    if r < 0 { errno() } else { 0 }
 }
 
 fn main() {

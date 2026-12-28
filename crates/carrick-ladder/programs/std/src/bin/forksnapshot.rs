@@ -4,7 +4,7 @@
 //! fork gives the child the pre-fork value; a shared guest-RAM implementation
 //! leaks the parent's later write into the child.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 
 unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -> Option<i32> {
     let (ready_r, ready_w) = pipe2();

@@ -3,7 +3,7 @@
 //! Shells and daemons count on it (the "double fork"). Here the orphan sees both of its parents: it asks once while the
 //! first one is known to live, and once after that one has been reaped.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 
 /// Sends `value` to whoever reads `fd`.
 unsafe fn send(fd: i32, value: i32) {

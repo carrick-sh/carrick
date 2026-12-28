@@ -4,7 +4,7 @@
 //! ask for its parent. That must be 1, the init of its PID namespace. The container's process 1 is this program, so we
 //! can also reap the grandchild.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 
 /// Sends `value` to whoever reads `fd`.
 unsafe fn send(fd: i32, value: i32) {
