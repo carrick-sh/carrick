@@ -361,7 +361,7 @@ carrick_wire::mistakes! {
     /// Whichever thread waits, it looks as the oldest one does.
     EveryWaitIsTheFirstThreads => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",
-        "carrick-ladder cases_that_run_already" says "wait4_threads-whose: not as on Linux"];
+        "carrick-ladder cases_that_run_already" says "wait4_threads-order: not as on Linux"];
     /// With `__WNOTHREAD` and a number, a wait also finds another thread's child.
     ANumberFindsAnyThreads => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",

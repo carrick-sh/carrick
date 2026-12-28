@@ -208,6 +208,16 @@ pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
     let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
     some.map(|by| by.test)
 }
+/// A new program needs these, and no mistake that is `tried` on this CPU brings them. One that does runs its test with nothing planted first, with
+/// all cases of the new program. To do that twice took one part of a quick run past its limit.
+pub fn nobody_brings<'a>(tried: impl Iterator<Item = &'a Planted>, cpu: &str) -> Vec<&'static str> {
+    let tried = tried.filter(|mistake| mistake.only_on.is_none_or(|only| only == cpu));
+    let tests = tried.flat_map(|mistake| mistake.tests);
+    let brought: Vec<_> = tests.map(|by| by.test).collect();
+    who_tries_some()
+        .filter(|test| !brought.contains(test) || wrong!(ANewProgramRunsTwice))
+        .collect()
+}
 /// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
 pub fn has_time_for_all(only: Option<&str>) -> bool {
     only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
@@ -508,6 +518,29 @@ mod tests {
         assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
         let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
         assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+    }
+
+    #[test]
+    fn whoever_tries_a_new_program_does_it_once() {
+        const fn planted(tests: &'static [Witness], only_on: Option<&'static str>) -> Planted {
+            Planted {
+                name: "a::Mistake",
+                tests,
+                only_on,
+                only_waits: None,
+                list: "",
+            }
+        }
+        const STUMBLES: &[Witness] = &[by("carrick-ladder memory_may_run_out_anywhere", "x")];
+        let brings = |only_on| {
+            let brought = planted(STUMBLES, only_on);
+            !nobody_brings([&brought].into_iter(), "x86_64").contains(&STUMBLES[0].test)
+        };
+        assert!(brings(None), "a mistake brings it, and it runs twice");
+        assert!(brings(Some("x86_64")), "a mistake of this CPU brings it");
+        assert!(!brings(Some("aarch64")), "nobody tries that mistake here");
+        let all: Vec<_> = who_tries_some().collect();
+        assert_eq!(nobody_brings([].into_iter(), "x86_64"), all);
     }
 
     #[test]
