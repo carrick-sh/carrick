@@ -23,6 +23,8 @@ arm64 | aarch64) planted="$planted -C target-feature=+lse" ;;
 esac
 export RUSTFLAGS="$planted"
 export CARRICK_PLANTED=carrick_kernel::ASliceIsNothing
+# The fake CPU's clock stands still by default; turn it on for this whole run so slices end anywhere.
+export CARRICK_FAKE_CLOCK=run
 
 # The ladder's files whose tests boot a kernel on the fake CPU. `fake_memory`, `fake_programs`, `fake_cpu` and others use that CPU without a
 # kernel, so nobody has a slice there.
@@ -44,6 +46,10 @@ old_alarm=threads::an_old_alarm_before_a_sleepers_time
 # It ends a slice in the middle of a debt by itself, and that has to begin just before.
 in_a_debt=debts::a_slice_ends_in_the_middle_of_a_debt
 
+said=$(mktemp)
+clock_log=$(mktemp)
+trap 'rm -f "$said" "$clock_log"' EXIT
+export CARRICK_FAKE_CLOCK_LOG="$clock_log"
 red=0
 cargo test --locked --no-fail-fast -p carrick-guest-linux --lib || red=1
 set --
@@ -57,8 +63,10 @@ while [ "$round" -lt "$rounds" ]; do
         --skip "$old_alarm" --skip "$in_a_debt" ||
         { echo "round $round of $rounds is red" >&2; red=1; }
 done
-said=$(mktemp)
-trap 'rm -f "$said"' EXIT
+if [ ! -s "$clock_log" ]; then
+    echo "no slice ended under CARRICK_FAKE_CLOCK=run during short-slices.sh" >&2
+    red=1
+fi
 # In this file this test fails, and says this.
 fails() {
     if cargo test --locked -p carrick-ladder --test "$1" -- --exact "$2" >"$said" 2>&1; then

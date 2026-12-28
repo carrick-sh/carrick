@@ -1047,6 +1047,7 @@ fn a_program_does_its_steps() {
             assert_eq!(regs.turns, 0);
 
             // This one goes on for ever.
+            FakeCpu::let_the_clock_run();
             FakeCpu::alarm(Some(FakeCpu::now()));
             regs.call[0] = 1;
             let end = [Step::Until { back: 0, n: 0 }];

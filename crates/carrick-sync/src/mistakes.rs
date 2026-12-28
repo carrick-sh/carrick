@@ -19,6 +19,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
             says "I3: the result doesn't match the winner",
         "carrick-ladder every_wait_may_take_a_while"
+            says "I3: the result doesn't match the winner",
+        "carrick-ladder a_token_between_two_cpus"
             says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => [
@@ -54,27 +56,25 @@ carrick_wire::mistakes! {
         says "I13: the alert came without its news"];
     AttentionRelaxed => ["carrick-sync model::threads::many::attention_alone_carries"
         says "I13: the alert came without its news"];
-    /// Parking overwrites a claim that came first.
+    /// Parking overwrites a claim that came first. Then a second gate, an alert or the clock can win the same wait. So the storm sees any of
+    /// several laws broken, whichever comes first (#5342), and each model always sees the same one.
     ParkStores => [
         "carrick-sync model::threads::many::wake_one"
             says "a thread sleeps for ever",
         "carrick-sync model::threads::many::timeout"
             says "I3: the result doesn't match the winner",
         "carrick-sync model::threads::many::kill"
-            says "a thread sleeps for ever",
-        "carrick-sync many_locks"
-            says "I3: the result doesn't match the winner"];
+            says "a thread sleeps for ever"];
     /// A test wants a wait to take a while. The gate knows that it needn't, and lets the thread go at once.
     NobodyQueuesLate => ["carrick-ladder every_wait_may_take_a_while"
         says "nobody has queued for what was there"];
-    /// Two lock holds where there must be one.
+    /// Two lock holds where there must be one. On real CPUs only luck shows it: if the host stops the CPU that is next in line, the lock
+    /// is anybody's after a while (#4521), and nobody comes in between. The models always see it.
     CheckThenEnrol => [
         "carrick-sync model::threads::many::wake_one"
             says "I2: somebody waits for what is there",
         "carrick-sync model::threads::many::futex"
-            says "a thread sleeps for ever",
-        "carrick-ladder a_token_between_two_cpus"
-            says "I2: somebody waits for what is there"];
+            says "a thread sleeps for ever"];
     /// Off the clock's queue under its lock, claimed after it.
     TimerClaimsLate => ["carrick-sync model::threads::many::next_wait"
         says "I3: timed out without a deadline"];
