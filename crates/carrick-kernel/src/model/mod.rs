@@ -20,6 +20,7 @@
 //! | a sleep at a number in memory, beside a store and a wake, a time and a kill, or a move to another number (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
+//! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -93,6 +94,7 @@ mod memory;
 mod names;
 mod open_files;
 mod pipes;
+mod picks;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 #[expect(

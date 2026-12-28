@@ -663,6 +663,8 @@ pub fn missing_somewhere(tests: &[Test], all: &[Planted]) -> Vec<String> {
         let witness_applies = |only_on: Option<&str>, on: &Build| match only_on {
             None => true,
             Some("linux") => on.os == "linux",
+            // The jobs that try all of them have x86-64.
+            Some("github") => *on == Build::KVM,
             Some("x86_64") => *on == Build::KVM,
             Some("aarch64") => *on == Build::MAC,
             Some("aarch64-linux") => *on == Build::ARM_LINUX,
