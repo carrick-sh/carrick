@@ -758,6 +758,17 @@ carrick_wire::mistakes! {
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
         says "as a child it has a parent that is process 1"] only_on "x86_64";
+    /// A file of the core names a crate of Linux's as Rust writes it, and only cargo's way is looked for.
+    OneSpellingIsEnough => [
+        "carrick-ladder apart::tests::each_way_to_name_linux_is_seen" says "whom this names: use carrick_linux_abi::Pid;",
+        "carrick-ladder the_core_names_no_linux" says "names no crate of Linux's any more"];
+    /// The runner and the image store stand on Linux, and the core gets their files too.
+    WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
+    /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
+    AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
+    /// A crate of the core uses the runner in its tests, and Linux with it.
+    TheCoreMayUseTheRunner => ["carrick-ladder apart::tests::only_a_list_of_mistakes_names_the_runner"
+        says "whom crates/carrick-new/src/lib.rs names: use carrick_ladder::run;"];
     /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
     NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
         says "the program ran" only_on "github"] only_on "x86_64";

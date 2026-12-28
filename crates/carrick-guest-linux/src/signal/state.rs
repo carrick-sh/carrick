@@ -491,9 +491,20 @@ pub(crate) struct OfOne<S: Sys> {
     /// What this thread wants its process to get when that loses its parent. It's here because it goes with the thread and stays at an
     /// `execve`, whatever number the thread has then.
     at_its_parents_end: AtItsParentsEnd,
+    /// It has [handed its children over](OfProcess::hands_over), and is here only until those of them have heard of its end that want to. So it's nobody's
+    /// heir, and wants nothing more itself.
+    has_handed_over: bool,
     /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
+}
+/// What becomes of a thread's place among its process's, once it has [handed over](OfProcess::hands_over) what it had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItsPlace {
+    /// Nobody finds the thread from this hold on.
+    Goes,
+    /// It can still be found, until some have heard of its end.
+    Stays,
 }
 /// Whose number a thread has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,6 +531,7 @@ impl<S: Sys> OfOne<S> {
             runs,
             can_take: CanTake::Any,
             at_its_parents_end: AtItsParentsEnd(None),
+            has_handed_over: false,
             #[cfg(test)]
             is_told: Default::default(),
         }
@@ -920,11 +932,17 @@ impl<S: Sys> Signals<S> {
         let so_many = self.sent_to_many.0.checked_add(1);
         self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals")
     }
-    /// The oldest thread there is, but for this one.
+    /// The oldest thread there is, but for this one and for one that has [handed its children over](OfProcess::hands_over). There is only one such at a
+    /// time, so this takes three looks at most.
     fn oldest_but(&self, nth: Nth) -> Option<Nth> {
-        match self.each.starting_at(&Nth::FIRST)? {
-            (&oldest, _) if oldest != nth => Some(oldest),
-            _ => (self.each.starting_at(&nth.after()?)).map(|(&next, _)| next),
+        let mut from = Nth::FIRST;
+        loop {
+            let (&oldest, one) = self.each.starting_at(&from)?;
+            let is_heir = !one.has_handed_over || wrong!(WhoeverHasLeftIsAnHeir);
+            if oldest != nth && is_heir {
+                return Some(oldest);
+            }
+            from = oldest.after()?
         }
     }
     /// All threads that there are now.
@@ -1481,6 +1499,11 @@ impl<S: Sys> OfProcess<S> {
             all.each.get(&nth).and_then(|one| one.runs.clone())
         })
     }
+    /// Whether this is one of its threads (used by the loom model).
+    #[cfg(test)]
+    pub(crate) fn has_an_entry(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.each.get(&nth).is_some())
+    }
     /// Where the thread may run that this process counts as `nth`. `None` if it has gone, or is only about to come.
     pub(crate) fn runs_where(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<CpuSet> {
         self.all.with(at, |all, at| {
@@ -1585,19 +1608,30 @@ impl<S: Sys> OfProcess<S> {
         });
         self.walk(phase)
     }
-    /// A leaving thread's signal state goes. It [took nothing any more](Self::takes_no_more) before that.
+    /// A leaving thread is no parent any more. It [took nothing any more](Self::takes_no_more) before that.
     ///
     /// This list says which threads there are. `leaves` hears of it before anybody else can look, and which is the oldest one that is left. It may say
-    /// that the thread can't leave yet. Then nothing has happened.
-    pub(crate) fn thread_goes<E>(
+    /// that the thread can't leave yet. Then nothing has happened. Or it says whether the thread's [place here goes](Self::thread_goes) too, in the
+    /// caller's same hold of the family's lock.
+    pub(crate) fn hands_over<E>(
         &self,
-        at: &mut At<'_, Drain>,
+        at: &mut At<'_, FamilyL>,
         nth: Nth,
-        numbered: Numbered,
-        leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
-    ) -> Result<(), E> {
+        leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<ItsPlace, E>,
+    ) -> Result<ItsPlace, E> {
+        self.all.with(at, |all, at| {
+            let its_place = leaves(at, all.oldest_but(nth))?;
+            if its_place == ItsPlace::Stays {
+                let one = all.one_mut(nth);
+                one.has_handed_over = true;
+                one.at_its_parents_end = AtItsParentsEnd(None)
+            }
+            Ok(its_place)
+        })
+    }
+    /// A leaving thread's signal state goes, once it has [handed over](Self::hands_over) what it had.
+    pub(crate) fn thread_goes(&self, at: &mut At<'_, impl Level>, nth: Nth, numbered: Numbered) {
         let gone = self.all.with(at, |all, at| {
-            leaves(at, all.oldest_but(nth))?;
             let gone = all.each.remove(&nth);
             if let Some(gone) = &gone
                 && numbered == Numbered::AsItsProcess
@@ -1608,18 +1642,15 @@ impl<S: Sys> OfProcess<S> {
                     .as_ref()
                     .map(|thread| thread.allowed(&mut at.lend()))
             }
-            Ok(gone)
-        })?;
-        drop(gone);
-        Ok(())
+            gone
+        });
+        drop(gone)
     }
     /// Both, if nobody else has to hear of it (used by the loom model).
     #[cfg(test)]
     pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth, numbered: Numbered) {
         self.takes_no_more(at, nth);
-        let Ok(()) = self.thread_goes(at, nth, numbered, |_, _| {
-            Ok::<_, core::convert::Infallible>(())
-        });
+        self.thread_goes(at, nth, numbered)
     }
     /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
     fn pass_on_signals<H: Level>(
