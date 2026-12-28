@@ -340,10 +340,10 @@ fn moves_between_gates<const ONE: bool>() {
 
 /// A timer that isn't a wait. It keeps its owner until it fires, or is cancelled.
 struct Alarm<const ONE: bool> {
-    node: Node<Clock, TimerL, Loom<ONE>>,
+    node: Node<Clock<Loom<ONE>>, TimerL, Loom<ONE>>,
     log: Arc<Log>,
 }
-impl<const ONE: bool> Observer<Clock> for Alarm<ONE> {
+impl<const ONE: bool> Observer<Clock<Loom<ONE>>> for Alarm<ONE> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
         this.log.calls.fetch_add(1, SeqCst);
@@ -378,7 +378,7 @@ fn timer<const ONE: bool>() {
 
 /// As a personality would write a timer: what it is set to is under a lock of its own.
 struct Timer<const ONE: bool> {
-    node: Node<Clock, TimerL, Loom<ONE>>,
+    node: Node<Clock<Loom<ONE>>, TimerL, Loom<ONE>>,
     set: Locked<Setting, MembersL, Loom<ONE>>,
     /// The hardware's.
     now: AtomicU32,
@@ -391,7 +391,7 @@ struct Setting {
 impl Law for Setting {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<const ONE: bool> Observer<Clock> for Timer<ONE> {
+impl<const ONE: bool> Observer<Clock<Loom<ONE>>> for Timer<ONE> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
         this.set.with(at, |s, _| {
@@ -1031,11 +1031,11 @@ fn timers_in_any_order<const ONE: bool>() {
 }
 /// A timer that says which one it is when it fires.
 struct Numbered<const ONE: bool> {
-    node: Node<Clock, TimerL, Loom<ONE>>,
+    node: Node<Clock<Loom<ONE>>, TimerL, Loom<ONE>>,
     number: usize,
     fired: Arc<Mutex<Vec<usize>>>,
 }
-impl<const ONE: bool> Observer<Clock> for Numbered<ONE> {
+impl<const ONE: bool> Observer<Clock<Loom<ONE>>> for Numbered<ONE> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
         this.fired.lock().unwrap().push(this.number);

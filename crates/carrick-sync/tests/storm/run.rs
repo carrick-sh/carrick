@@ -271,7 +271,7 @@ impl<const ONE: bool> Observer<Tokens<false>> for Taker<ONE> {
 /// A timer that is set again whenever it fires. Others set it and cancel it meanwhile.
 struct Alarm<const ONE: bool> {
     world: &'static World<ONE>,
-    node: Node<Clock, TimerL, Os<ONE>>,
+    node: Node<Clock<Os<ONE>>, TimerL, Os<ONE>>,
     /// The clock that it is on, and when it should fire.
     set: Locked<Own<Setting<ONE>>, MembersL, Os<ONE>>,
 }
@@ -299,7 +299,7 @@ impl<const ONE: bool> Alarm<ONE> {
             .with(at, |Own(set), at| Self::change(this, set, at, to))
     }
 }
-impl<const ONE: bool> Observer<Clock> for Alarm<ONE> {
+impl<const ONE: bool> Observer<Clock<Os<ONE>>> for Alarm<ONE> {
     type Ref = Shared<Self>;
     fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, _: ()) {
         no_lock_is_held("O5: `granted` runs");

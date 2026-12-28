@@ -399,11 +399,8 @@ impl<const ONE: bool> World<ONE> {
     pub fn new() -> Arc<Self> {
         Self::with(|| Clock::new(Ticks(0)))
     }
-    /// Its clocks say which moments have come.
-    pub fn owing(owed: &'static Owed<Loom<ONE>>) -> Arc<Self> {
-        Self::with(|| Clock::owing(Ticks(0), owed))
-    }
-    fn with(clock: impl Fn() -> Clock<Loom<ONE>>) -> Arc<Self> {
+    /// Each of its CPUs gets such a clock.
+    pub fn with(clock: impl Fn() -> Clock<Loom<ONE>>) -> Arc<Self> {
         let w = Arc::new(World {
             word: [(); 3].map(|_| Word::new(Seat::new())),
             clocks: [(); 2].map(|_| Gate::new(clock())),
