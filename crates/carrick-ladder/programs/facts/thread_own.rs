@@ -19,5 +19,13 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("thread_own")
             })
         },
+        Facts {
+            due: Due::AlreadyIn(Slice(4)),
+            ..Facts::of(Case {
+                name: "thread_own-leaves",
+                args: &["leaves"],
+                ..Case::plain("thread_own")
+            })
+        },
     ],
 );

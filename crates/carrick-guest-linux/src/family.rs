@@ -2063,7 +2063,7 @@ impl<S: Sys> Member<S> {
         });
         before.map(drop)
     }
-    /// It's on its way out, and nobody finds it any more. Its signal state goes (passing on any process signals), so it isn't one of this
+    /// It's on its way out, and nobody finds it any more. Its signal state goes, so it isn't one of this
     /// process's threads any more. In the same hold its children become the oldest thread's that is left: see [`Children::thread_goes`].
     ///
     /// `Err` if it hasn't left, because it has children and another row is still being [sorted](Member::sorts). Then it finishes that one
@@ -2124,6 +2124,7 @@ impl<S: Sys> Member<S> {
     /// All that a thread does with its children when it leaves, and nothing in between (used by the loom model).
     #[cfg(test)]
     pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
+        self.signals.takes_no_more(at, its.nth);
         while let Err(row) = self.thread_goes(at, its, Goes::ItAlone) {
             while !self.sorts(at, row) {}
         }

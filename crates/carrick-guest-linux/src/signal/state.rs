@@ -963,6 +963,25 @@ impl<S: Sys> Signals<S> {
         }
         (now, phase)
     }
+    /// The first hold of [`Phase::PassesOn`].
+    fn passes_on(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        not: Nth,
+        signals: SignalSet,
+        budget: &mut Budget,
+    ) -> Phase {
+        if signals.is_empty() || wrong!(NobodyPassesItOn) {
+            return Phase::Over;
+        }
+        let ahead = self.everybody();
+        let phase = Phase::PassesOn {
+            ahead,
+            signals,
+            not,
+        };
+        self.goes(at, phase, budget).1
+    }
     /// Asks the next thread what it wants at its parent's end.
     fn asks_one(&self, walk: &mut Walk, ahead: Ahead) {
         let next = self.first_of(ahead).and_then(|(nth, one)| {
@@ -1375,7 +1394,33 @@ impl<S: Sys> OfProcess<S> {
             Ok(thread)
         })
     }
-    /// Removes a leaving thread's signal state and passes on any unblocked `for_process` signals to a sibling.
+    /// This thread runs no more of its program, and is still there for a while. No signal finds it from now on: neither does one for it alone do
+    /// anything, nor is it asked about one for its process *(Linux 6.12, x86-64)*.
+    ///
+    /// What waits for the process and what it could have taken goes to another one, and that begins in the same hold. If all others hold that
+    /// back, it goes on waiting for the process, until one of them lets it through *(record: `thread_own-leaves`)*.
+    pub(crate) fn takes_no_more(&self, at: &mut At<'_, Drain>, nth: Nth) {
+        let walk = self.begins_to_leave(at, nth, &mut Budget::of_one_hold());
+        self.finishes_alone(at, walk, goes_on_at_once)
+    }
+    /// The first hold of that.
+    fn begins_to_leave<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        budget: &mut Budget,
+    ) -> Walk {
+        let phase = self.all.with(at, |all, at| {
+            let Some(one) = all.each.get_mut(&nth) else {
+                return Phase::Over;
+            };
+            let before = mem::replace(&mut one.held_back, SignalSet::EVERY);
+            let orphan = all.for_process.without(before);
+            all.passes_on(at, nth, orphan, budget)
+        });
+        self.walk(phase)
+    }
+    /// A leaving thread's signal state goes. It [took nothing any more](Self::takes_no_more) before that.
     ///
     /// This list says which threads there are. `leaves` hears of it before anybody else can look, and which is the oldest one that is left. It may say
     /// that the thread can't leave yet. Then nothing has happened.
@@ -1385,31 +1430,17 @@ impl<S: Sys> OfProcess<S> {
         nth: Nth,
         leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let orphan = self.loses(at, nth, leaves)?;
-        self.pass_on_signals(at, nth, orphan, goes_on_at_once);
-        Ok(())
-    }
-    /// This thread has gone, and here is what it could have taken.
-    fn loses<E>(
-        &self,
-        at: &mut At<'_, Drain>,
-        nth: Nth,
-        leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
-    ) -> Result<SignalSet, E> {
-        let (gone, orphan) = self.all.with(at, |all, at| {
+        let gone = self.all.with(at, |all, at| {
             leaves(at, all.oldest_but(nth))?;
-            let Some(gone) = all.each.remove(&nth) else {
-                return Ok((None, SignalSet::EMPTY));
-            };
-            let orphan = all.for_process.without(gone.held_back);
-            Ok((Some(gone), orphan))
+            Ok(all.each.remove(&nth))
         })?;
         drop(gone);
-        Ok(orphan)
+        Ok(())
     }
-    /// The same if nobody else has to hear of it (used by the loom model).
+    /// Both, if nobody else has to hear of it (used by the loom model).
     #[cfg(test)]
     pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth) {
+        self.takes_no_more(at, nth);
         let Ok(()) = self.thread_goes(at, nth, |_, _| Ok::<_, core::convert::Infallible>(()));
     }
     /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
@@ -1431,18 +1462,7 @@ impl<S: Sys> OfProcess<S> {
         signals: SignalSet,
         budget: &mut Budget,
     ) -> Walk {
-        if signals.is_empty() || wrong!(NobodyPassesItOn) {
-            return self.walk(Phase::Over);
-        }
-        let phase = self.all.with(at, |all, at| {
-            let ahead = all.everybody();
-            let phase = Phase::PassesOn {
-                ahead,
-                signals,
-                not,
-            };
-            all.goes(at, phase, budget).1
-        });
+        let phase = (self.all).with(at, |all, at| all.passes_on(at, not, signals, budget));
         self.walk(phase)
     }
     /// Every signal that has a handler gets its default, at an `execve` and for a child by `CLONE_CLEAR_SIGHAND`. What is ignored stays so,

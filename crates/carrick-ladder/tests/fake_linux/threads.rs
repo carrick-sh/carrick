@@ -882,8 +882,8 @@ fn a_signal_beside_a_new_thread() {
         stop(one.host)
     })
 }
-/// Thread 2 is alerted for a process-directed signal while exiting (`CLONE_CHILD_CLEARTID` held at `NUMBER`, before
-/// `thread_goes`). Once released, `thread_goes` calls `pass_on_signals`, waking Thread 3 from `pause` to run the handler.
+/// A signal comes for the process while thread 2 is leaving (its `CLONE_CHILD_CLEARTID` is held at `NUMBER`). That one runs no handler any
+/// more, so thread 3 is told at once, and wakes from `pause` to run it.
 #[test]
 fn a_signal_beside_a_thread_that_goes() {
     let bit = |signal: Signal| 1u64 << (signal.get() - 1);
@@ -899,7 +899,7 @@ fn a_signal_beside_a_thread_that_goes() {
     all.does(let_through(leaving_takes));
     all.leaves();
 
-    // Thread 3 (TID 3): unblocks SIGUSR1, sleeps in pause. Woken by passes_on when Thread 2's thread_goes runs.
+    // Thread 3 (TID 3): unblocks SIGUSR1, sleeps in pause. The signal wakes it.
     let waiter_takes = TAKES + 32;
     let waiter = all.here();
     all.0.push(Step::Store(waiter_takes.into(), bit(usr1)));
@@ -908,7 +908,7 @@ fn a_signal_beside_a_thread_that_goes() {
     all.leaves();
 
     // Thread 1 (TID 1): blocks SIGUSR1, spawns Thread 2 (held at NUMBER on exit) and Thread 3 (sleeping in pause),
-    // waits at FIRST until Thread 2 is held at NUMBER and Thread 3 is in pause, sends SIGUSR1 (picks TID 2 < TID 3),
+    // waits at FIRST until Thread 2 is held at NUMBER and Thread 3 is in pause, sends SIGUSR1 (TID 2 comes before TID 3, and is leaving),
     // then waits at SECOND until Thread 3 finishes and exits.
     let begins = all.here();
     all.0.push(Step::Store(FAR, 0));
@@ -938,10 +938,10 @@ fn a_signal_beside_a_thread_that_goes() {
         host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         // Now Thread 2 is held at `word` (leaving), Thread 3 is sleeping in `pause`, and Thread 1 is held at `FIRST`.
-        // Let Thread 1 send SIGUSR1 (which alerts Thread 2 because TID 2 < TID 3) and stop at SECOND.
+        // Let Thread 1 send SIGUSR1 (which alerts Thread 3, as Thread 2 is leaving) and stop at SECOND.
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
-        // Release Thread 2 to finish `says_farewell` -> `thread_goes` -> `pass_on_signals` -> wakes Thread 3!
+        // Release Thread 2, which goes.
         host.let_go(word);
         slow.serve(&mut host, |_, _| ());
         // Release Thread 1 to verify HANDLED == 1 and exit.
@@ -951,7 +951,55 @@ fn a_signal_beside_a_thread_that_goes() {
         assert_eq!(
             last,
             Some(&(1, EXITED)),
-            "exiting thread passed the signal to its sibling"
+            "another thread than the leaving one took the signal"
+        );
+        stop(host)
+    })
+}
+/// A thread leaves, and is held where it clears its number. Its maker holds SIGUSR2 back, and sends it to the process, and to that thread too. The
+/// thread doesn't hold it back, but takes none any more, so nobody dies. The one for the process waits *(record: `thread_own`, whose first
+/// thread goes on as soon as the number is cleared)*.
+#[test]
+fn a_thread_that_leaves_takes_no_signal() {
+    let usr2 = Signal::SIGUSR2;
+    let bit = 1u64 << (usr2.get() - 1);
+    let mut all = Family::new();
+    let leaving = all.here();
+    all.leaves();
+
+    let begins = all.here();
+    all.adds(leaving, 2, NUMBER);
+    all.comes_to(FIRST);
+    all.puts(&[bit]);
+    all.does(hold_back(TAKES, 0));
+    all.does([KILL, 1, usr2.get().into()]);
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 2]);
+    all.comes_to(SECOND);
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds_at(GIVES.into(), bit);
+    all.ends();
+
+    alone("threads::a_thread_that_leaves_takes_no_signal", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        let word = u64::from(NUMBER);
+        for at in [word, FIRST, SECOND] {
+            host.hold(at);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // The first one there is the maker, which writes the number. The second one is the thread, which clears it.
+        slow.serve(&mut host, |_, _| ());
+        host.let_one_pass(word);
+        slow.serve(&mut host, |_, _| ());
+        // Now the thread is there, and the maker at `FIRST`. That one sends both, and then the thread goes.
+        for at in [FIRST, word, SECOND] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        let last = slow.news.last();
+        assert_eq!(
+            last,
+            Some(&(1, EXITED)),
+            "nobody takes a signal that would kill"
         );
         stop(host)
     })

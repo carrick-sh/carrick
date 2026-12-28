@@ -6,6 +6,8 @@
 //!
 //! - `thread_own` has two threads that each set such a thing, and look at what the other one has.
 //! - `thread_own family` asks whom PR_SET_PDEATHSIG means by a "parent": a thread, or its process.
+//! - `thread_own leaves` asks what becomes of a signal for the process while one of its threads leaves. signal(7) says that "the kernel
+//!   chooses an arbitrary thread" of those that don't block it, and not whether one that is leaving still counts.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -413,6 +415,83 @@ fn family() {
     others.close();
 }
 
+/// Each question is asked in several rounds. How far the thread is by then differs, and the answer never does.
+fn leaves() {
+    const ROUNDS: u32 = 10;
+    static HANDLED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn counts(_: i32) {
+        HANDLED.fetch_add(1, Ordering::SeqCst);
+    }
+    extern "C" fn at_once(_: u64) {}
+    extern "C" fn when_told(_: u64) {
+        step(1)
+    }
+    extern "C" fn stays(_: u64) {
+        step(2)
+    }
+    let send = || must(call(KILL, [must(call(GETPID, [])), SIGUSR2]));
+
+    // Nobody handles it, so whoever takes it ends the process.
+    title(b"a thread has cleared its number, and the only other one blocks the signal");
+    let mut taken = 0;
+    for _ in 0..ROUNDS {
+        block_only(NONE_AT_ALL);
+        let thread = Thread::new(at_once, 0);
+        block_only(only(SIGUSR2));
+        thread.join();
+        send();
+        let (set, now) = (only(SIGUSR2), [0u64; 2]);
+        let args = [&raw const set as u64, 0, &raw const now as u64, SET_LEN];
+        taken += u32::from(call(RT_SIGTIMEDWAIT, args) == SIGUSR2 as i64);
+    }
+    say(b"  it waits for the process, so many times ", taken.into());
+
+    let handler = counts as *const () as u64;
+    let action = Action {
+        handler,
+        flags: SA_RESTORER,
+        ..Action::heard(0)
+    };
+    action.set(SIGUSR2);
+    // Either the thread handles it, or it waits until the other one lets it through.
+    title(b"the signal comes while the thread leaves, and the only other one blocks it");
+    for _ in 0..ROUNDS {
+        block_only(NONE_AT_ALL);
+        STEP.store(0, Ordering::SeqCst);
+        let thread = Thread::new(when_told, 0);
+        block_only(only(SIGUSR2));
+        STEP.store(1, Ordering::SeqCst);
+        send();
+        thread.join();
+        block_only(NONE_AT_ALL);
+    }
+    let handled = || HANDLED.swap(0, Ordering::SeqCst).into();
+    say(b"  one of them handles it, so many times ", handled());
+
+    title(b"the same, and a third one doesn't block it");
+    STEP.store(0, Ordering::SeqCst);
+    let third = Thread::new(stays, 0);
+    for round in 0..ROUNDS {
+        block_only(NONE_AT_ALL);
+        let thread = Thread::new(in_its_round, round.into());
+        block_only(only(SIGUSR2));
+        ROUND.store(round + 1, Ordering::SeqCst);
+        send();
+        thread.join();
+        // If it was lost, this ends all the same.
+        let end = time_by(MONOTONIC) + 10_000_000_000;
+        until(|| HANDLED.load(Ordering::SeqCst) > round || time_by(MONOTONIC) > end);
+    }
+    say(b"  one of them handles it, so many times ", handled());
+    say_set(b"  the first one has ", waiting());
+    STEP.store(2, Ordering::SeqCst);
+    third.join();
+    static ROUND: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn in_its_round(round: u64) {
+        until(|| u64::from(ROUND.load(Ordering::SeqCst)) > round)
+    }
+}
+
 fn main(start: Start) {
     match start.part {
         // A child does it: process 1 may lead a session already.
@@ -423,6 +502,7 @@ fn main(start: Start) {
             ask(&TOGETHER);
         }),
         b"family" => family(),
+        b"leaves" => leaves(),
         _ => no_such_part(),
     }
 }

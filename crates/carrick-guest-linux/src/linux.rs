@@ -391,6 +391,12 @@ where
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let called = &self.family.called;
+        // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
+        if !wrong!(WhoeverLeavesStillTakesSignals) {
+            member
+                .signals
+                .takes_no_more(&mut exiting.at(), called.nth())
+        }
         // Whichever row it has to sort, it stops as soon as that one is done.
         let sorts = |exiting: &mut Exiting<'_, S>, row| {
             while !member.sorts(&mut exiting.at(), row) {
