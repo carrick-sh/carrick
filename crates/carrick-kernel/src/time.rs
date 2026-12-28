@@ -396,7 +396,7 @@ mod tests {
             fn new() -> Self {
                 Held(Cell::new(false))
             }
-            unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+            unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
                 assert!(!self.0.replace(true), "it is held already");
                 let r = f();
                 self.0.set(false);

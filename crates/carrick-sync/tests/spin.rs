@@ -21,7 +21,7 @@ impl RawLock for NoLock {
     fn new() -> Self {
         NoLock
     }
-    unsafe fn hold<R>(&self, _: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, _: F) -> R {
         unreachable!("only the lock itself is tested here")
     }
 }

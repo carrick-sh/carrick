@@ -134,7 +134,7 @@ pub trait RawLock {
     /// # Safety
     /// It has no token to check the order with. So the caller has one that allows this lock, and
     /// `f` neither sleeps nor takes an earlier lock.
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R;
 }
 
 // `inline`, or each of them would be a call from the kernel, which is another crate. The kernel's lock takes three

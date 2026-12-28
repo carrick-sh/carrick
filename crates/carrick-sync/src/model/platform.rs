@@ -74,7 +74,7 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
             gone: Cell::new(false),
         }
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let alive = || assert!(!self.gone.get(), "a lock was used after it went away");
         alive();
         let lock = if ONE { &KERNEL } else { &self.own };

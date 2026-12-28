@@ -68,7 +68,7 @@ impl RawLock for Lock {
     fn new() -> Self {
         Lock
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         static KERNEL: OnceLock<SpinLock<Os>> = OnceLock::new();
         // SAFETY: the caller's.
         unsafe {

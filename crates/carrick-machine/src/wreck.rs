@@ -104,6 +104,15 @@ pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
     }
     all
 }
+/// Only on this measuring branch: where the name is and how long, whether it's the one lock, holds, those that waited, time held, time waited.
+pub fn holds(ram: &GuestRam, record: &BootRecord) -> Vec<[u64; 7]> {
+    let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
+    all.flat_map(|(_, ring)| ring.entries.chunks(2)).filter_map(|two| {
+        let [one, two] = two else { return None };
+        let [name, many] = [&one.a, &one.b].map(|n| n.load(Relaxed));
+        (many > 0).then(|| [name, one.thread.load(Relaxed).into(), two.thread.load(Relaxed).into(), many, two.a.load(Relaxed), one.time.load(Relaxed), two.b.load(Relaxed)])
+    }).collect()
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

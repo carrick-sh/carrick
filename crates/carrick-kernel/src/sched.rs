@@ -615,12 +615,27 @@ impl<A: Arch> RawLock for KernelLock<A> {
     fn new() -> Self {
         KernelLock(PhantomData)
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let desk = Desk::<A>::here();
         let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
         if !cfg!(debug_assertions) {
+            let (from, waited, had) = (A::now().0, Cell::new(false), Cell::new(0));
             // SAFETY: the caller's.
-            return unsafe { lock.hold_with(|_| spin_loop(), f) };
+            let r = unsafe {
+                lock.hold_with(
+                    |_| {
+                        waited.set(true);
+                        spin_loop()
+                    },
+                    || {
+                        had.set(A::now().0);
+                        f()
+                    },
+                )
+            };
+            let (had, now) = (had.get(), A::now().0);
+            crate::trace::held::<Real<A>, F>(Self::ONE, waited.get(), had.saturating_sub(from), now.saturating_sub(had));
+            return r;
         }
         desk.checker.lets_go_on(desk);
         let has_noted = Cell::new(false);

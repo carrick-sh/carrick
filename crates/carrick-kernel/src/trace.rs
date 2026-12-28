@@ -16,6 +16,11 @@ pub(crate) fn trace<S: Sys>(now: Ticks, event: Event, a: u64, b: u64) {
     let cpu = ThisCpu::<S>::mine();
     let ring = ring(cpu);
     let n = ring.next.load(Relaxed);
+    if !cfg!(debug_assertions) {
+        // Only on this measuring branch: the entries are a table of the holds.
+        ring.next.store(n + 1, Release);
+        return;
+    }
     let place = ring.entries.get(index(n) % ring.entries.len());
     let entry = must(place, "the trace has no such place");
     entry.time.store(now.0, Relaxed);
@@ -62,4 +67,28 @@ fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     };
     // SAFETY: the loader made one for each CPU, one after the other, and all their uses are atomic.
     unsafe { cpu.ground.rings.add(mine).as_ref() }
+}
+
+/// Only on this measuring branch: a spinlock was held once, by the function that `F` is. Two entries for each, by the address of its name.
+pub(crate) fn held<S: Sys, F>(is_the_one: bool, waited: bool, waits: u64, holds: u64) {
+    let name = core::any::type_name::<F>();
+    let at = name.as_ptr() as u64;
+    let ring = ring(ThisCpu::<S>::mine());
+    let all = ring.entries.len() / 2;
+    let mut place = (at.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % all;
+    for _ in 0..all {
+        let (one, two) = (&ring.entries[2 * place], &ring.entries[2 * place + 1]);
+        let its = one.a.load(Relaxed);
+        if its == 0 || its == at {
+            one.a.store(at, Relaxed);
+            one.thread.store(name.len() as u32, Relaxed);
+            two.thread.store(u32::from(is_the_one), Relaxed);
+            one.b.fetch_add(1, Relaxed);
+            one.time.fetch_add(holds, Relaxed);
+            two.a.fetch_add(u64::from(waited), Relaxed);
+            two.b.fetch_add(waits, Relaxed);
+            return;
+        }
+        place = (place + 1) % all
+    }
 }
