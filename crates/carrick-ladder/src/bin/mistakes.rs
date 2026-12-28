@@ -18,8 +18,9 @@ fn main() -> ExitCode {
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_scheduled, every_mistake, forgotten, left_to_nobody, listed,
-        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch, who_is_close,
+        check_healthy, check_scheduled, every_mistake, forgotten, git_head, left_to_nobody, listed,
+        load_manifest, parts_missing, run_built, save_manifest, share, slow_no_more, test_uses_vm,
+        watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -292,26 +293,90 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "macos"))]
     let sign: Option<Signer<'_>> = None;
 
-    // A package has had this long to build and run a test since there is a runner. All of them build in one go.
-    let build_limit = LIMIT.time() * packages.len() as u32;
-    let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
-    let (binaries, prep) = match built {
-        Ok(built) => built,
-        Err(why) => {
-            eprintln!("{why}");
-            return ExitCode::FAILURE;
+    let prebuilt_write = env::var_os("CARRICK_MISTAKES_PREBUILT_WRITE");
+    let prebuilt_files = env::var_os("CARRICK_MISTAKES_PREBUILT_FILES");
+    let prebuilt_read = env::var_os("CARRICK_MISTAKES_PREBUILT_READ");
+
+    let (binaries, prep_took) = if let Some(manifest_path) = prebuilt_read {
+        let verify_started = Instant::now();
+        let manifest_path = Path::new(&manifest_path);
+        let commit = match git_head(&root) {
+            Ok(commit) => commit,
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match load_manifest(&root, &commit, manifest_path) {
+            Ok(binaries) => {
+                println!(
+                    "verified {} prebuilt test binaries for commit {commit} from {}",
+                    binaries.len(),
+                    manifest_path.display()
+                );
+                (binaries, verify_started.elapsed())
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
         }
+    } else {
+        // A package has had this long to build and run a test since there is a runner. All of them build in one go.
+        let build_limit = LIMIT.time() * packages.len() as u32;
+        let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
+        let (binaries, prep) = match built {
+            Ok(built) => built,
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "built {} test binaries ({} link a hypervisor) for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
+            prep.binaries,
+            prep.vm_binaries,
+            packages.len(),
+            prep.build.as_secs_f64(),
+            prep.sign.as_secs_f64(),
+            prep.tests,
+            prep.list.as_secs_f64(),
+        );
+        if let Some(manifest_path) = prebuilt_write {
+            let manifest_path = Path::new(&manifest_path);
+            let commit = match git_head(&root) {
+                Ok(commit) => commit,
+                Err(why) => {
+                    eprintln!("{why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target_dir = root.join("target/planted");
+            let x86_bare = target_dir.join("x86_64-unknown-none/checked/carrick-bare");
+            let arm_bare = target_dir.join("aarch64-unknown-none-softfloat/checked/carrick-bare");
+            let self_exe = target_dir.join("debug/mistakes");
+            let extras = [self_exe.as_path(), x86_bare.as_path(), arm_bare.as_path()];
+            let files_path = prebuilt_files.as_deref().map(Path::new);
+            if let Err(why) = save_manifest(
+                &root,
+                &commit,
+                &extras,
+                &binaries,
+                manifest_path,
+                files_path,
+            ) {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "saved prebuilt manifest for commit {commit} to {} ({} binaries)",
+                manifest_path.display(),
+                binaries.len()
+            );
+            return ExitCode::SUCCESS;
+        }
+        (binaries, prep.build + prep.sign + prep.list)
     };
-    println!(
-        "built {} test binaries ({} link a hypervisor) for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
-        prep.binaries,
-        prep.vm_binaries,
-        packages.len(),
-        prep.build.as_secs_f64(),
-        prep.sign.as_secs_f64(),
-        prep.tests,
-        prep.list.as_secs_f64(),
-    );
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
@@ -440,7 +505,7 @@ fn main() -> ExitCode {
     }
     println!(
         "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
-        (prep.build + prep.sign + prep.list).as_secs_f64(),
+        prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
         report.phases.non_vm_parallel.as_secs_f64(),
