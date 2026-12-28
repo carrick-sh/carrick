@@ -7,13 +7,13 @@
 //! Nothing that a slot says is believed. The host has its own list of the slots that are out, and of the
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
-    backend::Vm,
+    backend::{self, Vm},
     jobs::{Board, Sent},
     lock,
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    MapError, Next, Noted, Roster, Seat, Sees, Stop, counts, crashes, run_cpu, trace,
     wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
@@ -197,6 +197,21 @@ impl Link {
             }
         }
         true
+    }
+    /// Asks every CPU where it is. `false` if they can't be asked here, or have all left.
+    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> bool {
+        let Some(wire) = self.wire.get() else {
+            return false;
+        };
+        let mut cpus = (0..wire.record.cpus).map(CpuId);
+        let asked = wire.with_vm(|vm| cpus.all(|cpu| backend::ask(vm, cpu, to)));
+        asked == Some(true)
+    }
+    /// Whatever they haven't answered yet was too late.
+    pub fn ask_no_more(&self) {
+        if let Some(wire) = self.wire.get() {
+            wire.with_vm(backend::asks_no_more);
+        }
     }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
