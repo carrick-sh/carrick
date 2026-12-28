@@ -13,7 +13,7 @@ use carrick_ladder::{
     toy::load_code,
 };
 use carrick_mem::{
-    Bytes, Counted, NoMemory, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, Transfer,
+    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, TakeError, Transfer,
     UserRange, as_dyn,
 };
 use carrick_sync::{
@@ -132,7 +132,7 @@ fn last_words() -> String {
     }
     said
 }
-fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     kinds.add(
         at,
         Hosted {
@@ -1155,7 +1155,7 @@ impl Personality<Machine> for Probe {
             loop {
                 match frames.take(at) {
                     Ok(frame) => held.push(frame),
-                    Err(NoMemory) => return Err(StartError::NoMemory),
+                    Err(why) => return Err(why.into()),
                 }
             }
         }
@@ -1216,7 +1216,7 @@ impl ThreadRole<Machine> for ProbeRole {
                 loop {
                     match frames.take(&mut cx.at) {
                         Ok(frame) => held.push(frame),
-                        Err(NoMemory) => return Err(StartError::NoMemory),
+                        Err(why) => return Err(why.into()),
                     }
                 }
             }

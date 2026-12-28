@@ -19,7 +19,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -34,7 +34,7 @@ pub struct Linux<S: Sys> {
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
-    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux {
             futexes: Futexes::new(kinds, at)?,
             families: Families::new(),
@@ -45,7 +45,7 @@ impl<S: Sys> Linux<S> {
         })
     }
     /// For a kernel file whose Linux needs nothing of its own.
-    pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
+    pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -59,7 +59,7 @@ impl<S: Sys> Linux<S> {
         at: &mut At<'_, Top>,
         process: Ref<LinuxProcess<S>>,
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -169,7 +169,7 @@ impl<S: Sys> LinuxThread<S> {
         &self,
         at: &mut At<'_, Top>,
         family: process::OfThread<S>,
-    ) -> Result<Ref<dyn ThreadRole<S>>, NoMemory>
+    ) -> Result<Ref<dyn ThreadRole<S>>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {

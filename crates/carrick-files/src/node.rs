@@ -4,7 +4,7 @@ use crate::{
     image::{Damaged, Reader},
 };
 use carrick_mem::{
-    AccessError, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, Transfer, UserRange,
+    AccessError, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Ended, MayWaitForever, Top, Until};
 use carrick_wire::{
@@ -136,6 +136,14 @@ pub enum ReadEnd {
 impl From<Damaged> for FileEnd {
     fn from(_: Damaged) -> FileEnd {
         FileEnd::Damaged
+    }
+}
+impl From<TakeError> for FileEnd {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => FileEnd::Ended(Ended::Killed(why)),
+        }
     }
 }
 impl From<NoMemory> for FileEnd {

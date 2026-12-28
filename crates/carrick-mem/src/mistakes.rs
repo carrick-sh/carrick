@@ -70,6 +70,20 @@ carrick_wire::mistakes! {
             says "no memory, and the next in line had heard of a frame"];
     /// Whoever comes takes a free frame, though others stand in line.
     PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
+    /// A kill takes nobody out of the line. So a program with a thread there goes on only when memory comes.
+    NobodyLeavesTheLine => ["carrick-ladder in_line::a_killed_program_leaves_the_line"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"
+            says "the killed have left the line, and everybody else goes on"];
+    /// Whoever is killed in line hears that there is no memory. If a sibling's `execve` did it, the new program ends of that.
+    AKillIsNoMemory => ["carrick-ladder a_kill_holds_the_line_up_for_nobody" says "was killed in line",
+        "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_call_wants_a_page"
+            says "the killed have left the line, and everybody else goes on"];
+    /// A killed thread still has something to say to its memory, and has no page for it. It doesn't wait for one.
+    AStayingThreadGetsNoMemory => ["carrick-ladder in_line::a_last_word_waits_for_memory"
+        says "how the first program ended"];
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
     AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
         says "no memory, and some was on its way back"];

@@ -699,9 +699,9 @@ pub mod must_not_compile {
     /// From where they are kept:
     /// ```
     /// use carrick_arch::*;
-    /// use carrick_mem::{NoMemory, Sys};
+    /// use carrick_mem::{TakeError, Sys};
     /// use carrick_sync::{At, Top};
-    /// fn f<S: Sys>(at: &mut At<Top>, entry: extern "C" fn(usize) -> !) -> Result<(), NoMemory> {
+    /// fn f<S: Sys>(at: &mut At<Top>, entry: extern "C" fn(usize) -> !) -> Result<(), TakeError> {
     ///     let mut stack = S::memory().stacks.take(at)?;
     ///     S::A::prepare_stack(&mut stack, entry, 0);
     ///     Ok(())
@@ -733,9 +733,9 @@ pub mod must_not_compile {
 
     /// ```compile_fail,E0597
     /// use carrick_ladder::{Thing, fake_cpu::Fake};
-    /// use carrick_mem::{NoMemory, Pool, Ref};
+    /// use carrick_mem::{TakeError, Pool, Ref};
     /// use carrick_sync::{At, Top};
-    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, NoMemory> {
+    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, TakeError> {
     ///     let pool = Pool::new::<Fake>();
     ///     Ref::new(at, &pool, Thing)
     /// }
@@ -743,9 +743,9 @@ pub mod must_not_compile {
     /// Kept for as long as the machine runs:
     /// ```
     /// use carrick_ladder::{Thing, fake_cpu::Fake};
-    /// use carrick_mem::{NoMemory, Pool, Ref, Sys};
+    /// use carrick_mem::{TakeError, Pool, Ref, Sys};
     /// use carrick_sync::{At, Top};
-    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, NoMemory> {
+    /// fn f(at: &mut At<Top>) -> Result<Ref<Thing>, TakeError> {
     ///     let pool = Fake::memory().keep(at, Pool::new::<Fake>())?;
     ///     Ref::new(at, pool, Thing)
     /// }

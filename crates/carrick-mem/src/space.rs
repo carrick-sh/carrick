@@ -1,7 +1,7 @@
 //! Address spaces.
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    Vacant, Whose, counts,
+    TakeError, Vacant, Whose, counts,
     frames::{Marked, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
-    At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, MayAllocate, MaySleep,
+    At, ChangeL, Current, Drain, Ended, Hears, Killed, LayoutL, Level, MayAllocate, MaySleep,
     MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
@@ -527,7 +527,7 @@ struct Half<S: Sys, F> {
     block_room: Option<BlockRoom<S>>,
 }
 impl<S: Sys, F> Half<S, F> {
-    fn takes(&mut self, at: &mut At<'_, ChangeL>, lacks: Lacks) -> Result<(), NoMemory> {
+    fn takes(&mut self, at: &mut At<'_, ChangeL>, lacks: Lacks) -> Result<(), TakeError> {
         match lacks {
             Lacks::Mapping(why) => self.room = Some(Vacant::after(at, why)?),
             Lacks::List(why) => self.block_room = Some(Vacant::after(at, why)?),
@@ -1032,7 +1032,7 @@ impl<S: Sys> Rooms<S> {
         }
     }
     /// Bare: a count of places.
-    fn of_places<H: MayAllocate>(at: &mut At<'_, H>, n: usize) -> Result<Rooms<S>, NoMemory> {
+    fn of_places<H: MayAllocate>(at: &mut At<'_, H>, n: usize) -> Result<Rooms<S>, TakeError> {
         let mut rooms = Rooms::none();
         for place in rooms.places.iter_mut().take(n) {
             *place = Some(Vacant::new(at)?)
@@ -1068,7 +1068,7 @@ impl<S: Sys> Rooms<S> {
         at: &mut At<'_, ChangeL>,
         lacks: Lacks,
         to: &Becomes<'_, S>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         match lacks {
             Lacks::Mapping(why) => self.put(Vacant::after(at, why)?),
             Lacks::List(why) => match S::memory().frames.take_after(at, why) {
@@ -1077,7 +1077,7 @@ impl<S: Sys> Rooms<S> {
                         *place = Some(List::new(frame))
                     }
                 }
-                Err(NoMemory) if to.does_without_lists() => self.lacks_lists = true,
+                Err(TakeError::NoMemory) if to.does_without_lists() => self.lacks_lists = true,
                 Err(why) => return Err(why),
             },
         }
@@ -1660,6 +1660,16 @@ pub(crate) enum OnKill {
     End,
     Stay,
 }
+impl OnKill {
+    /// The same for whoever stands in line for memory. A thread that stays has been killed already, so a wait that heard that would be over
+    /// before it began, and its last word lost.
+    fn hears(self) -> Hears {
+        match self {
+            OnKill::Stay if !wrong!(AStayingThreadGetsNoMemory) => Hears::OnlyAtOnce,
+            OnKill::End | OnKill::Stay => Hears::EachKill,
+        }
+    }
+}
 
 /// Proof that the calling thread is leaving its address space (either exiting or the sole thread
 /// replacing it in `execve`), so a wait on `Space::change` stays until an in-progress change
@@ -1687,13 +1697,13 @@ struct PageWant {
 
 impl<S: Sys> Space<S> {
     /// An empty one.
-    pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
+    pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, TakeError> {
         Space::with_notes(at, None)
     }
     fn with_notes<H: MayAllocate>(
         at: &mut At<'_, H>,
         notes: Notes,
-    ) -> Result<Ref<Space<S>>, NoMemory> {
+    ) -> Result<Ref<Space<S>>, TakeError> {
         let memory = S::memory();
         let table = memory.frames.take(at)?;
         // SAFETY: it's zeroed and new, and the space keeps it for as long as the root.
@@ -1904,7 +1914,7 @@ impl<S: Sys> Space<S> {
                 Err(Stops::Ends(why)) => return Err(why),
                 Err(Stops::Lacks(lacks)) => {
                     let took = if wrong!(AChangeIsRefusedAtOnce) {
-                        Err(NoMemory)
+                        Err(TakeError::NoMemory)
                     } else {
                         rooms.takes(at, lacks, to)
                     };
@@ -2352,7 +2362,9 @@ impl<S: Sys> Space<S> {
                 }
                 Err(missing) => {
                     let mut tables = spare.take();
-                    let took = tables.as_mut().map(|tables| tables.fill(at, missing));
+                    let took = tables
+                        .as_mut()
+                        .map(|tables| tables.fill(at, missing, Hears::EachKill));
                     spare = tables.filter(|_| matches!(took, Some(Ok(()))))
                 }
             }
@@ -2790,7 +2802,7 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
     ) -> Result<Refusal, TouchError> {
-        let mut has = Supplies::none();
+        let mut has = Supplies::none(OnKill::End);
         let want = PageWant {
             va,
             access,
@@ -2861,7 +2873,7 @@ impl<S: Sys> Space<S> {
         on_kill: OnKill,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
-        let mut has = Supplies::none();
+        let mut has = Supplies::none(on_kill);
         let want = PageWant {
             va,
             access,
@@ -2957,7 +2969,7 @@ impl<S: Sys> Space<S> {
                         Err(Shared::Never(why)) => return Err(why),
                         Err(Shared::Lacks { needs, exclusive }) => {
                             let took = has.take(at, needs);
-                            took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
+                            took.inspect_err(notes_no_page::<S>)?;
                             if exclusive {
                                 break;
                             }
@@ -3005,7 +3017,7 @@ impl<S: Sys> Space<S> {
                                 return Ok(None);
                             }
                             let took = has.take(at, needs);
-                            took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?;
+                            took.inspect_err(notes_no_page::<S>)?;
                             if exclusive {
                                 break;
                             }
@@ -3045,7 +3057,7 @@ impl<S: Sys> Space<S> {
                         return Ok(None);
                     }
                     let took = has.take(at, needs);
-                    took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
+                    took.inspect_err(notes_no_page::<S>)?
                 }
             }
         }
@@ -3061,7 +3073,7 @@ impl<S: Sys> Space<S> {
         access: Access,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
-        let mut has = Supplies::none();
+        let mut has = Supplies::none(OnKill::End);
         let frame = loop {
             let found = self.layout.write(at, me, |layout, at| {
                 self.repair(at, me, layout, va, access, &mut has)
@@ -3755,6 +3767,8 @@ struct Supplies<S: Sys> {
     tables: Spare<S>,
     /// The page of an image, or of the kernel, that the touch has found below the space's own.
     from: Option<Frame>,
+    /// Whether the touch goes on after a kill. Then nothing that it still lacks may end by one either.
+    on_kill: OnKill,
     /// The entry allowed the access already, so there was nothing to repair.
     was_right: bool,
     /// Whether this touch has already waited for its object's page (3.12).
@@ -3772,7 +3786,7 @@ impl<S: Sys> Drop for Supplies<S> {
     }
 }
 impl<S: Sys> Supplies<S> {
-    const fn none() -> Supplies<S> {
+    const fn none(on_kill: OnKill) -> Supplies<S> {
         Supplies {
             pages: Singles::none(),
             room: None,
@@ -3780,6 +3794,7 @@ impl<S: Sys> Supplies<S> {
             their_block: None,
             tables: Spare::none(),
             from: None,
+            on_kill,
             was_right: false,
             #[cfg(carrick_planted)]
             object_page: false,
@@ -3825,7 +3840,8 @@ impl<S: Sys> Supplies<S> {
         let enough = enough && (self.object_page || !needs.object_page);
         enough
     }
-    fn take<H: MayAllocate>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
+    fn take<H: MayAllocate>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), TakeError> {
+        let hears = self.on_kill.hears();
         let more = [
             needs.room && self.room.is_none(),
             needs.list && self.list.is_none(),
@@ -3839,29 +3855,29 @@ impl<S: Sys> Supplies<S> {
             self.keep(at, own)
         }
         if needs.room && self.room.is_none() {
-            let room = Vacant::new(at);
+            let room = Vacant::new_as(at, hears);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&room);
             self.room = Some(room?)
         }
         if needs.list && self.list.is_none() {
-            let list = S::memory().frames.take(at);
+            let list = S::memory().frames.take_as(at, hears);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&list);
             self.list = Some(List::new(list?))
         }
         if needs.their_block && self.their_block.is_none() {
-            self.their_block = Some(NewBlock::take(at)?)
+            self.their_block = Some(NewBlock::take(at, hears)?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables.fill(at, needs.tables)?
+            self.tables.fill(at, needs.tables, hears)?
         }
         // The last, because all others are needed, and of these only one is.
         if needs.pages.0 > 0 && self.pages.left().0 == 0 {
             if wrong!(TouchTakesTwoFrames) {
                 drop(S::memory().frames.take(at)?)
             }
-            self.pages = S::memory().frames.take_singles(at, needs.pages)?
+            self.pages = S::memory().frames.take_singles(at, needs.pages, hears)?
         }
         Ok(())
     }
@@ -3890,7 +3906,7 @@ impl<S: Sys> Supplies<S> {
         if needs.object_page && !self.object_page {
             self.give_back(at);
             if !wrong!(APageWaitKeepsSupplies) {
-                *self = Supplies::none();
+                *self = Supplies::none(self.on_kill);
             }
             S::wait_until_fatal(at, me, |at, me, until| {
                 let until = if wrong!(APageWaitIsDeafToSignals) {
@@ -3984,9 +4000,32 @@ impl From<Killed> for TouchError {
         TouchError::Killed(why)
     }
 }
+/// A program lacks a page. If its thread was killed, nobody knows that, and it isn't noted.
+fn notes_no_page<S: Sys>(why: &TakeError) {
+    match why {
+        TakeError::NoMemory => S::notes(Noted::NoPage),
+        TakeError::Killed(_) => {}
+    }
+}
+impl From<TakeError> for TouchError {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => TouchError::NoMemory,
+            TakeError::Killed(why) => TouchError::Killed(why),
+        }
+    }
+}
 impl From<NoMemory> for TouchError {
     fn from(_: NoMemory) -> Self {
         TouchError::NoMemory
+    }
+}
+impl From<TakeError> for NoFork {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoFork::NoMemory,
+            TakeError::Killed(why) => NoFork::Killed(why),
+        }
     }
 }
 impl From<NoMemory> for NoFork {
@@ -3997,6 +4036,14 @@ impl From<NoMemory> for NoFork {
 impl From<Killed> for NoFork {
     fn from(why: Killed) -> Self {
         NoFork::Killed(why)
+    }
+}
+impl From<TakeError> for MapError {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => MapError::NoMemory,
+            TakeError::Killed(why) => MapError::Killed(why),
+        }
     }
 }
 impl From<NoMemory> for MapError {

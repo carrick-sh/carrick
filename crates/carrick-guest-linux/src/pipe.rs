@@ -37,7 +37,7 @@ use carrick_linux_abi::{
     PollEvent, PollEvents,
 };
 use carrick_mem::{
-    AccessError, Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+    AccessError, Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, PositionL,
@@ -71,7 +71,7 @@ impl<S: Sys> Pipes<S> {
     pub(crate) fn open(
         &'static self,
         at: &mut At<'_, Top>,
-    ) -> Result<(Reading<S>, Writing<S>), NoMemory> {
+    ) -> Result<(Reading<S>, Writing<S>), TakeError> {
         let ring = Ring::new(at, PipeSize::FIRST)?;
         let id = self.next.with(at, |next, _| {
             let id = *next;
@@ -364,7 +364,7 @@ struct Ring<S: Sys> {
     len: usize,
 }
 impl<S: Sys> Ring<S> {
-    fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, NoMemory> {
+    fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, TakeError> {
         let mut slots = Array::new();
         slots.reserve(at, size.pages())?;
         for _ in 0..size.pages() {
@@ -526,6 +526,14 @@ impl From<Ended> for PipeEnd {
 impl From<AccessError> for PipeEnd {
     fn from(why: AccessError) -> Self {
         PipeEnd::Ended(why.into())
+    }
+}
+impl From<TakeError> for PipeEnd {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => Ended::Killed(why).into(),
+        }
     }
 }
 impl From<NoMemory> for PipeEnd {

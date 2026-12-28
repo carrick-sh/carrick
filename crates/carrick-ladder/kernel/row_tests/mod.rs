@@ -19,7 +19,7 @@ use carrick_ladder::{
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
     Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Keep, Law, Level, Locked, Node, ObjectL,
     Observer, Platform, SpinLock, State, Ticks, TimerL, Timers, Top, Until,
@@ -77,7 +77,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     }
     run_with::<Cpu>(record, cpu, add, first, quiet)
 }
-fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let turn = Machine::memory().keep(at, Gate::new(Turn(0, None, None)))?;
     TURN.store(ptr::from_ref(turn).cast_mut(), Relaxed);
     let bells = Pool::listed::<Machine, _>(at)?;
@@ -798,7 +798,7 @@ impl Rows {
             marks: Pool::new::<Machine>(),
         }
     }
-    fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
+    fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, TakeError> {
         let marked = matches!(does, Does::EndInOrder);
         let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
         let rings = if let Does::SetsATime(when) | Does::SetsItsEnd(when) = does {

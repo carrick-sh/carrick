@@ -5,7 +5,7 @@
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
 use crate::{
-    Array, Counted, NoMemory, PageRef, Space, Sys, counts,
+    Array, Counted, PageRef, Space, Sys, TakeError, counts,
     frames::gives_soon,
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::{
     Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Told, UserVa, VaRange,
 };
-use carrick_sync::{At, MayAllocate, MaySleep};
+use carrick_sync::{At, Hears, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -449,11 +449,13 @@ impl<S: Sys> Spare<S> {
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
-    ) -> Result<(), NoMemory> {
-        self.0.reserve(at, n.saturating_sub(self.0.len()))?;
+        hears: Hears,
+    ) -> Result<(), TakeError> {
+        self.0
+            .reserve_as(at, n.saturating_sub(self.0.len()), hears)?;
         while self.0.len() < n {
             check(
-                self.0.push(S::memory().frames.take(at)?).is_ok(),
+                self.0.push(S::memory().frames.take_as(at, hears)?).is_ok(),
                 "there is room for all of them",
             )
         }

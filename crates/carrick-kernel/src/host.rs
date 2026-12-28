@@ -9,7 +9,7 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, CpuId};
-use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
+use carrick_mem::{Memory, Pool, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
 use carrick_wire::{
     Count, CpuRings, Event, News, Reply, Request, SLOTS, Slot, SlotId, SlotTable, Span, StreamId,
@@ -83,8 +83,11 @@ impl<S: Sys> Requests<S> {
     pub(crate) fn take_stream<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
-    ) -> Result<(StreamId, [OwnedSlot; 3]), NoMemory> {
-        let id = self.ids.with(at, |ids, _| ids.take()).ok_or(NoMemory)?;
+    ) -> Result<(StreamId, [OwnedSlot; 3]), TakeError> {
+        let id = self
+            .ids
+            .with(at, |ids, _| ids.take())
+            .ok_or(TakeError::NoMemory)?;
         Ok((StreamId(low_half(id as u64)), slots_of(id).map(OwnedSlot)))
     }
     /// The host has forgotten it, and all its slots are back.

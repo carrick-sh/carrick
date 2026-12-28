@@ -110,7 +110,9 @@ pub(crate) const fn has_no_line<T: State>() {
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
 /// A state for which somebody may wait who has what others need promptly, although a program may have to end first. That's all right only
-/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, no other wait for it builds.
+/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, whoever waits has to join that in the hold that
+/// enrols it. So only the waits that run something of the caller's in there build: this one, [`Gate::wait_unless`] and
+/// [`Gate::wait_with`].
 pub trait UnlessKilled: State {}
 
 /// The deadline is absolute, so waiting again after an interruption doesn't start it over.

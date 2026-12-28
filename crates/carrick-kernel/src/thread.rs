@@ -8,7 +8,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
+    AccessError, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TakeError, TouchError,
     Transfer, UserRange, Whose,
 };
 use carrick_sync::{
@@ -91,7 +91,7 @@ pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
 impl<S: Sys> Copied<S> {
     /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
-    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, TakeError> {
         Copied::with(at, kernel, |_| {})
     }
     /// The same, and `change` says what is different in them.
@@ -100,7 +100,7 @@ impl<S: Sys> Copied<S> {
         at: &mut At<'_, Top>,
         kernel: &Kernel<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Extra),
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         Ref::made(
             at,
             kernel.copies,

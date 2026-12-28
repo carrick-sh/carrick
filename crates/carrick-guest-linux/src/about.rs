@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
     ThreadName, Uid,
 };
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
 use core::mem;
@@ -156,7 +156,7 @@ impl<S: Sys> OfTheMemory<S> {
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         way_back: Option<UserVa>,
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         let its = ItsMemory::FIRST;
         OfTheMemory::that_says(at, all, Said { its, way_back })
     }
@@ -164,7 +164,7 @@ impl<S: Sys> OfTheMemory<S> {
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         what: Said,
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         let said = Locked::new(what);
         Ref::new(at, all, OfTheMemory { said })
     }
@@ -248,7 +248,7 @@ impl<S: Sys> About<S> {
         at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         let (mut limits, its, for_child, parent_orphans) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let for_child = its.for_a_child(at);

@@ -7,12 +7,12 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    NoMemory, Pooled, Ref, Sys,
+    NoMemory, Pooled, Ref, Sys, TakeError,
     frames::NotAtOnce,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Drain, Hears, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -56,13 +56,24 @@ impl<T, S: Sys> Array<T, S> {
         &mut self,
         at: &mut At<'_, H>,
         n: usize,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
+        self.reserve_as(at, n, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    ///
+    /// Bare: a count of values.
+    pub(crate) fn reserve_as<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+        hears: Hears,
+    ) -> Result<(), TakeError> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
-        let memory = Room::new(at, what)?;
+        let memory = Room::new_as(at, what, hears)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
@@ -147,10 +158,10 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>, hears: Hears) -> Result<Piece<S>, TakeError> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
-        memory.heap.take(at, &memory.frames, Self::SIZE)
+        memory.heap.take(at, &memory.frames, Self::SIZE, hears)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
@@ -159,7 +170,7 @@ impl<T, S: Sys> Own<T, S> {
     fn room_after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Piece<S>, NoMemory> {
+    ) -> Result<Piece<S>, TakeError> {
         let memory = S::memory();
         memory.heap.take_after(at, &memory.frames, Self::SIZE, why)
     }
@@ -360,8 +371,15 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
-        Owned::<K, V, S, A>::room(at).map(Vacant::of)
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
+        Self::new_as(at, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    pub(crate) fn new_as<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        hears: Hears,
+    ) -> Result<Self, TakeError> {
+        Owned::<K, V, S, A>::room(at, hears).map(Vacant::of)
     }
     /// If there is memory for it right now. For whoever has a space's list.
     pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {
@@ -371,7 +389,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub(crate) fn after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         Owned::<K, V, S, A>::room_after(at, why).map(Vacant::of)
     }
     fn of(memory: Piece<S>) -> Self {
@@ -661,7 +679,7 @@ impl<S: Sys> Pooled for Bytes<S> {
 }
 impl<S: Sys> Bytes<S> {
     /// Bare: bytes that mean something only to whoever wants them kept.
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and it's new.
@@ -674,7 +692,10 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// A copy of what somebody else may be changing.
-    pub fn copy<H: MayAllocate>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+    pub fn copy<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &Racy<'_>,
+    ) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and nobody has a reference to it.
@@ -683,7 +704,7 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// For more than one owner. They never change, so nobody needs a copy.
-    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, TakeError> {
         Ref::new(at, &S::memory().bytes, self)
     }
 }

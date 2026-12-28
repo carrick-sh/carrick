@@ -163,6 +163,14 @@ impl From<Refusal> for Early {
         Early::Refused(r)
     }
 }
+impl From<TakeError> for Early {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
+    }
+}
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Early::Refused(Refusal::NoMemory)
@@ -243,7 +251,7 @@ impl<S: Sys> Toy<S> {
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
         image: Option<ImageBytes>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         <S::A as Arch>::Regs: ToyRegs,
     {

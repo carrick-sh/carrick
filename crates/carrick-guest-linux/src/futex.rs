@@ -18,7 +18,7 @@ use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, Pid, TimeSpec,
 };
-use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
+use carrick_mem::{AccessError, ObjectPlace, Space, SpaceNr, Sys, TakeError, TouchError, Whose};
 use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
 use table::{Awake, Moves, Rack, RetryLook, Table, WaitEnd, WakeTwo, Want};
@@ -113,13 +113,13 @@ impl Key {
 
 /// On a stack frame of its own, which is gone again before the next one.
 #[inline(never)]
-fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, NoMemory> {
+fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, TakeError> {
     S::memory().keep(at, table::empty_rack())
 }
 /// All who sleep at a number, in every container of the machine.
 pub(crate) struct Futexes<S: Sys>(Table<Key, S>);
 impl<S: Sys> Futexes<S> {
-    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let secret = kinds.random(at);
         Table::new(secret, || rack(at)).map(Futexes)
     }

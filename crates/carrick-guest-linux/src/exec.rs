@@ -153,7 +153,7 @@ where
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }
-    Ok(memory.or(Err(Errno::ENOMEM))?)
+    Ok(memory?)
 }
 /// A program that nobody runs yet.
 struct New<S: Sys> {
@@ -276,16 +276,11 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     if wrong!(AnExecTakesASpare) {
-        drop(
-            S::memory()
-                .frames
-                .take(&mut by.cx.at)
-                .or(Err(Errno::ENOMEM))?,
-        )
+        drop(S::memory().frames.take(&mut by.cx.at)?)
     }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
-    let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
+    let space = Space::new(&mut by.cx.at)?;
     let start = chain.enter(&space, by, stack, &mut strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))
@@ -348,8 +343,7 @@ pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u
         let into = must(piece.get_mut(..left), SHORT);
         let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
         let come = come.map_err(|why| not_copied(cx, why))?;
-        path.reserve(&mut cx.at, come.len())
-            .or(Err(Errno::ENOMEM))?;
+        path.reserve(&mut cx.at, come.len())?;
         for byte in come {
             must(path.push(*byte).ok(), "there is room for all that came");
             if *byte == 0 {

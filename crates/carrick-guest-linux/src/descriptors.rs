@@ -18,10 +18,10 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
-use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Law, Level, Locked, Mutex, ObjectL, PositionL, State, Top,
-    Until,
+    At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
+    Top, Until,
 };
 use carrick_wire::{InARow, StreamId, check, must, stop};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -512,7 +512,7 @@ impl<S: Sys> Files<S> {
         file: Ref<OpenFile<S>>,
         numbers: Numbers,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         self.add(at, numbers, |_| {
             let file = file.clone();
             Ok(Entry::Open(Descriptor { file, closes }))
@@ -523,7 +523,7 @@ impl<S: Sys> Files<S> {
     /// free again, whatever the reason, so a call can't forget them. `at` finds the token in what `make` needs.
     ///
     /// Bare: a count of files.
-    pub(crate) fn open_new<'a, C, E: From<Errno>, const N: usize>(
+    pub(crate) fn open_new<'a, C, E: From<NoChange>, const N: usize>(
         &self,
         cx: &mut C,
         at: impl Fn(&mut C) -> &mut At<'a, Top>,
@@ -558,7 +558,8 @@ impl<S: Sys> Files<S> {
                         .map(|one| mem::replace(&mut one.closes, no));
                     self.fill(at(cx), numbers.clone().zip(files));
                     for (fd, closes) in numbers.zip(marks) {
-                        self.set_closes_on_exec(at(cx), fd, closes)?
+                        self.set_closes_on_exec(at(cx), fd, closes)
+                            .map_err(NoChange::from)?
                     }
                     return Ok(());
                 }
@@ -579,7 +580,7 @@ impl<S: Sys> Files<S> {
             }
         }
     }
-    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, Errno> {
+    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, NoChange> {
         self.add(at, numbers, |_| Ok(Entry::Reserved(CloseOnExec(false))))
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
@@ -605,7 +606,7 @@ impl<S: Sys> Files<S> {
         old: Fd,
         numbers: Numbers,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let closes = if wrong!(DupKeepsCloseOnExec) {
             self.closes_on_exec(at, old)?
         } else {
@@ -621,7 +622,7 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, Top>,
         numbers: Numbers,
         entry: impl Fn(&Table<S>) -> Result<Entry<S>, Errno>,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let early = if wrong!(NumberBeforeItsRoom) {
             self.table.with(at, |table, _| table.lowest_free(numbers))
         } else {
@@ -653,16 +654,16 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, Top>,
         initial: usize,
         change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
-    ) -> Result<R, Errno> {
+    ) -> Result<R, NoChange> {
         let (mut rooms, mut missing) = (Rooms::new(), initial);
         loop {
             let memory = rooms.add(at, missing);
             missing = match self.table.with(at, |table, _| change(table, &mut rooms)) {
                 Ok(done) => return Ok(done),
-                Err(Refused::Mistake(why)) => return Err(why),
+                Err(Refused::Mistake(why)) => return Err(why.into()),
                 Err(Refused::TooFewRooms(TooFewRooms { missing })) => missing,
             };
-            memory.or(Err(Errno::ENOMEM))?
+            memory?
         }
     }
     /// Gives a file this very number too, and closes what had it: dup2(2) and dup3(2). The same number twice changes
@@ -675,7 +676,7 @@ impl<S: Sys> Files<S> {
         new: Fd,
         below: Limit,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let early = if wrong!(DupOverInTwoSteps) {
             self.get(at, old).ok()
         } else {
@@ -683,7 +684,7 @@ impl<S: Sys> Files<S> {
         };
         if wrong!(NoRoomClosesTheOld) && old != new && Room::<S>::new(at).is_err() {
             let _closed = self.close(at, new);
-            return Err(Errno::ENOMEM);
+            return Err(Errno::ENOMEM.into());
         }
         let before = self.change_from(at, 0, |table, rooms| {
             let file = early.clone().map_or_else(|| table.file(old), Ok)?;
@@ -860,6 +861,36 @@ impl<S: Sys> Closing<S> {
         self.0.by_ref().take(most).map(drop).count() == most
     }
 }
+/// Why a call has changed no number.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoChange {
+    /// The program hears of it.
+    Refused(Errno),
+    /// Its thread was killed while it waited for memory. That's no lack of memory, and nobody hears of ENOMEM.
+    Killed(Killed),
+}
+impl NoChange {
+    /// For a process that has no program yet. It gives no limit and no number of its own, so all that it can be refused is memory.
+    pub(crate) fn at_the_start(self) -> TakeError {
+        match self {
+            NoChange::Refused(_) => TakeError::NoMemory,
+            NoChange::Killed(why) => why.into(),
+        }
+    }
+}
+impl From<Errno> for NoChange {
+    fn from(why: Errno) -> Self {
+        NoChange::Refused(why)
+    }
+}
+impl From<TakeError> for NoChange {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => Errno::ENOMEM.into(),
+            TakeError::Killed(why) => NoChange::Killed(why),
+        }
+    }
+}
 /// Why nothing has changed.
 enum Refused {
     /// The program's own.
@@ -901,7 +932,7 @@ impl<S: Sys> Rooms<S> {
         }
     }
     /// Bare: a count of rooms.
-    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), NoMemory> {
+    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), TakeError> {
         if n > 0 && self.one.is_none() {
             self.one = Some(Room::new(at)?);
             n = n.saturating_sub(1)
@@ -955,7 +986,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         fatal: signal::Fatal,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         Self::begin(from, at, me, fatal.until())
     }
     #[cfg(test)]
@@ -964,7 +995,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         Self::begin(from, at, me, until)
     }
     fn begin(
@@ -972,15 +1003,15 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         from.copy_slots.wait(at, me, WantCopy, until)?;
         let room = match Vacant::new(at) {
             Ok(room) => room,
-            Err(NoMemory) => {
+            Err(why) => {
                 if !wrong!(NoMemoryKeepsCopySlot) {
                     from.release_copy_slot(at);
                 }
-                return Ok(Err(NoMemory));
+                return Ok(Err(why));
             }
         };
         let rooms = Rooms::new();
@@ -997,7 +1028,7 @@ impl<'a, S: Sys> Copying<'a, S> {
     }
     /// One hold, with its memory before. `None` if there is more to copy: then go on, or [break off](Copying::breaks_off).
     /// After an error or a copy there is nothing more to do.
-    pub(crate) fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Files<S>>, NoMemory> {
+    pub(crate) fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Files<S>>, TakeError> {
         if let Err(none) = self.rooms.add(at, self.missing) {
             self.breaks_off(at);
             return Err(none);

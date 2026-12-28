@@ -42,6 +42,8 @@ mod execs;
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/in_line.rs"]
+mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]
@@ -86,6 +88,7 @@ struct Thief<S: Sys> {
 /// What the thief has taken. It stays there when the program ends, and the next one can give it back.
 type Has<S> = Arc<Mutex<Option<Hoard<S>>>>;
 struct Thread<S: Sys>(Has<S>);
+/// Its second argument is a count of bytes: no piece of the heap for so many stays. 0 is for nobody.
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
 /// Takes it, and ends.
@@ -94,6 +97,11 @@ const TAKE_AWAY: u64 = 3;
 const DROP_ONE: u64 = 4;
 const HAS_DROPPED: u64 = Host::A_TESTS_OWN;
 const RAM: u64 = 64 << 20;
+
+/// Which piece of the heap holds so many bytes, counted from those of 64.
+fn size_of_piece(len: usize) -> usize {
+    (len.next_power_of_two().max(64) / 64).ilog2() as usize
+}
 
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -133,10 +141,11 @@ where
         };
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
-            [call @ (TAKE | TAKE_AWAY), frames, ..] => {
+            [call @ (TAKE | TAKE_AWAY), frames, none_of] => {
                 let mut all = Hoard::new(&mut cx.at, RAM);
                 // Side by side, because a launch wants several at once.
-                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
+                let short = (none_of > 0).then(|| (size_of_piece(none_of as usize), 0));
+                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, short);
                 *hoard = Some(all);
                 if call == TAKE_AWAY {
                     end(cx)

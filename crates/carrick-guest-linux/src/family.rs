@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, Tid,
     ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
     State, Top, Until,
@@ -45,7 +45,7 @@ impl<S: Sys> Families<S> {
     }
     /// A family of its own, for the first process of a container. Nobody finds that in there before it
     /// [begins](Member::begins), and if it never does, all of this just goes.
-    pub(crate) fn first(&'static self, at: &mut At<'_, Top>) -> Result<Ref<Member<S>>, NoMemory> {
+    pub(crate) fn first(&'static self, at: &mut At<'_, Top>) -> Result<Ref<Member<S>>, TakeError> {
         let place = Vacant::new(at)?;
         let mut people = Map::new();
         people.insert(place, Pid::FIRST, Number::new());
@@ -68,7 +68,7 @@ impl<S: Sys> Families<S> {
         pid: Pid,
         signals: signal::OfProcess<S>,
         about: Ref<About<S>>,
-    ) -> Result<Ref<Member<S>>, NoMemory> {
+    ) -> Result<Ref<Member<S>>, TakeError> {
         let member = Member {
             all: self,
             family,
@@ -1323,10 +1323,20 @@ impl From<Killed> for NotNow {
 /// Why there can be no child.
 pub(crate) enum NoChild {
     NoMemory,
+    /// The thread that wanted one was killed while it waited for memory.
+    Killed(Killed),
     /// Every number is taken.
     NoNumber,
     /// This process has a signal to take first.
     Signal,
+}
+impl From<TakeError> for NoChild {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => NoChild::Killed(why),
+        }
+    }
 }
 impl From<NoMemory> for NoChild {
     fn from(_: NoMemory) -> Self {
@@ -1360,7 +1370,7 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         way_back: Option<UserVa>,
-    ) -> Result<Ref<OfTheMemory<S>>, NoMemory> {
+    ) -> Result<Ref<OfTheMemory<S>>, TakeError> {
         OfTheMemory::new(at, &self.all.memories, way_back)
     }
     /// `None` if that is outside the container, or has gone with it.
@@ -2852,7 +2862,7 @@ struct Place<S: Sys> {
     stands: [Vacant<Stand, Pid, S>; 2],
 }
 impl<S: Sys> Place<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Place {
             number: Vacant::new(at)?,
             stands: [Vacant::new(at)?, Vacant::new(at)?],

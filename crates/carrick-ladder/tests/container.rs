@@ -9,7 +9,7 @@ use carrick_ladder::{
     },
     toy::load_code,
 };
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
@@ -102,7 +102,7 @@ impl<S: Sys> Crowded<S> {
         at: &mut At<'_, Top>,
         does: Does,
         output: Option<Ref<Stream<S>>>,
-    ) -> Result<Roles<S>, NoMemory> {
+    ) -> Result<Roles<S>, TakeError> {
         let process = Ref::new(
             at,
             &self.processes,
@@ -122,7 +122,7 @@ impl<S: Sys> Crowded<S> {
         cx: &mut Cx<'_, S>,
         does: Does,
         output: Option<Ref<Stream<S>>>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let child = self.roles(&mut cx.at, does, output)?;
         let child = cx
             .fork(child, |_| Goes::Too, |_| ())
@@ -133,7 +133,7 @@ impl<S: Sys> Crowded<S> {
         drop(child.expect("nobody kills it yet"));
         Ok(())
     }
-    fn hands_over(&'static self, cx: &mut Cx<'_, S>) -> Result<(), NoMemory> {
+    fn hands_over(&'static self, cx: &mut Cx<'_, S>) -> Result<(), TakeError> {
         let output = self.output.with(&mut cx.at, |output, _| output.0.take());
         self.has_a_child(cx, Does::Leaves, output)?;
         self.sleeps(cx);

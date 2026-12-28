@@ -2,7 +2,7 @@
 //! run side by side, and there is no "which kind" to ask.
 use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
 use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
 
@@ -116,7 +116,7 @@ impl<S: Sys> Kinds<S> {
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
         *place = Some(S::memory().keep(at, p)?);
