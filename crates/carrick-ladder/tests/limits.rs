@@ -454,6 +454,20 @@ fn two_halves_are_one_part() {
     assert_eq!(whole, Ok(vec![part("-p b"), part("-p a")]));
     let lost = join(&["-p a -- --skip ::one::"]);
     assert!(lost.is_err(), "the tests with a word are lost");
+    // A half may be in halves itself, whichever of the three comes first.
+    let mut three = [
+        "-p a -- --skip ::one:: --skip ::two::",
+        "-p a -- --skip ::one:: ::two::",
+        "-p a -- ::one::",
+    ];
+    for _ in 0..3 {
+        assert_eq!(join(&three), Ok(vec![part("-p a")]), "{three:?}");
+        three.rotate_left(1)
+    }
+    for gone in three {
+        let two: Vec<_> = three.into_iter().filter(|one| *one != gone).collect();
+        assert!(join(&two).is_err(), "nobody has {gone}")
+    }
     assert!(
         join(&["-p a ::one::"]).is_err(),
         "a bare word before -- must be refused"
@@ -469,6 +483,13 @@ fn two_halves_are_one_part() {
             "-p a -- ::one::",
         ],
         &["-p a -- --skip ::one:: --skip ::two::", "-p a -- ::one::"],
+        // Cargo runs whatever has one of several words.
+        &[
+            "-p a -- ::one:: ::two::",
+            "-p a -- --skip ::one:: --skip ::two::",
+        ],
+        &["-p a -- --skip"],
+        &["-p a --"],
         &["-p a -- --ignored"],
         &["-p a --all-targets sched"],
         &["-p a --all-targets --no-run"],
@@ -592,16 +613,17 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
     assert!(!out.status.success() && out.stdout.is_empty(), "{said}");
     assert!(said.contains("\"native\""), "{said}")
 }
-/// If no test has the word that splits the kernel's tests, `scripts/checks.sh` says so and exits non-zero.
+/// If a word that splits the kernel's tests leaves a part without any, `scripts/checks.sh` says so and exits non-zero.
 ///
 /// No mistake: the check is in the script, and nothing can be planted there.
 #[test]
 fn a_split_word_that_no_test_has_is_red() {
     for (env_var, want) in [
-        ("NO_MODEL_TEST", "no test has that word"),
-        ("NO_NON_MODEL_TEST", "every test has that word"),
+        ("NO_ONE", "no test has the first word"),
+        ("NO_TURNS", "no other test has the second word"),
+        ("NO_OTHER", "every test has one of them"),
     ] {
-        for part in ["kernel", "models"] {
+        for part in ["kernel", "turns", "models"] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");

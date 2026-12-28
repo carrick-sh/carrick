@@ -116,6 +116,12 @@ pub struct Facts {
     pub cpus: Cpus,
     /// Why it says something else in a child of process 1, which then has a record of its own.
     pub otherwise_in_a_child: Option<&'static str>,
+    /// Why real Linux runs it in Docker everywhere: [`needs_a_container`](crate::directly::needs_a_container). Most cases need none. Those
+    /// that are [otherwise in a child](Facts::otherwise_in_a_child) are asked there as process 1 without a word here.
+    pub container: Option<Container>,
+    /// What it asks about itself at its start: its arguments, open files, signals, limits, or what else a process begins with. An `execve`
+    /// changes some of that. So real Linux is asked about it as a child without one too, and that needs a container.
+    pub asks_at_its_start: Option<&'static str>,
     /// Why real Linux says something else to it on arm64 than on x86-64.
     pub otherwise_on_arm64: Option<&'static str>,
     /// Older Linux releases whose answer differs from the main record. Each listed release may
@@ -149,6 +155,8 @@ impl Facts {
             does_without: None,
             cpus: Cpus::Any,
             otherwise_in_a_child: None,
+            container: None,
+            asks_at_its_start: None,
             otherwise_on_arm64: None,
             otherwise_on_linux: &[],
             too_slow_on_soft_arm64: None,
@@ -194,6 +202,27 @@ impl Due {
         match self {
             Due::Now => None,
             Due::With(slice) | Due::AlreadyIn(slice) | Due::Later { slice, .. } => Some(slice),
+        }
+    }
+}
+/// Why a case can't be a program of the machine itself, on real Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    /// **It could do something to the machine that it runs on, and it would be root there.** So nobody ever tries it without a container: a
+    /// signal to everybody or to number 1, which is the machine's own init, a program that only the end of process 1 ends, or new
+    /// namespaces.
+    Never(&'static str),
+    /// It says something else without one. A test tries that, and refuses the word if it isn't so:
+    /// `Linux::is_where_it_belongs`.
+    Otherwise(&'static str),
+    /// It isn't ours, and brings its own image. No facts say this: the image does. For now all of these stay in Docker (#5143).
+    Official,
+}
+impl Container {
+    pub const fn why(self) -> &'static str {
+        match self {
+            Container::Never(why) | Container::Otherwise(why) => why,
+            Container::Official => "it is somebody else's program, in an image of theirs",
         }
     }
 }
@@ -537,6 +566,10 @@ pub mod check {
             None => None,
             Some(Missing { why, .. }) => Some(why),
         };
+        let container = match facts.container {
+            None => None,
+            Some(container) => Some(container.why()),
+        };
         let without = match facts.does_without {
             None => None,
             Some(Without { why, .. }) => Some(why),
@@ -581,6 +614,8 @@ pub mod check {
             after,
             unheard,
             facts.otherwise_in_a_child,
+            container,
+            facts.asks_at_its_start,
             facts.otherwise_on_arm64,
             facts.too_slow_on_soft_arm64,
             facts.may_never_end,

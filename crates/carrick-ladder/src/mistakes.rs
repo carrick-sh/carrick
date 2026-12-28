@@ -77,8 +77,8 @@ carrick_wire::mistakes! {
     AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
     /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
     AProgramLosesItsMark => [
-        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
-        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "execve_threads-fails-in-turns doesn't go to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "execve_threads-fails-in-turns doesn't go to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -310,6 +310,8 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
+    EachPartTriesAllNewCases => ["carrick-ladder named::tests::all_parts_together_try_each_new_case_once" says "each new case runs once in"];
     /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
     ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
     /// A run has tried a quarter of a case's places, and its last words don't say so.
@@ -741,4 +743,13 @@ carrick_wire::mistakes! {
         says "agrees must use the 6.12 record"];
     /// A test has a limit of its own and says that it came close. The runner keeps what a test says, so nobody hears of it.
     NobodyHearsTheTest => ["carrick-ladder whoever_comes_close_to_a_limit_says_so" says "what a test says itself"];
+    /// A case that says something else as process 1 is asked as a child, and compared with what process 1 has said.
+    ProcessOneIsNothingSpecial => ["carrick-ladder directly::tests::a_case_has_a_container_if_its_answer_depends_on_one"
+        says "it asks about process 1"];
+    /// A case that asks what it finds at its start is never asked without an `execve` before it.
+    NobodyAsksWithoutAnExecve => ["carrick-ladder directly::tests::who_asks_about_its_start_is_asked_without_an_execve_too"
+        says "nobody asks about its start"];
+    /// A program with a new record says something else as a child without an `execve`, and nobody minds.
+    AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
+        says "as a child it has a parent that is process 1"] only_on "x86_64";
 }

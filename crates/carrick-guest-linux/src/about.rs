@@ -8,7 +8,7 @@
 use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
-    Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Resource, Rlimit,
+    Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
     ThreadName, Uid,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
@@ -19,14 +19,107 @@ use core::mem;
 pub(crate) struct About<S: Sys> {
     all: Locked<All<S>, SignalsL, S>,
 }
+/// Process-wide settings shared across all threads of one process.
 struct All<S: Sys> {
     limits: Limits,
     memory: Whose<S>,
-    /// What its thread is called. So far only that itself can ask: `/proc` comes later.
+    /// Whether orphans from below come to this process: `PR_SET_CHILD_SUBREAPER`.
+    orphans: Orphans,
+}
+/// Per-thread settings owned by one thread (`PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`,
+/// `PR_SET_TIMERSLACK`, `PR_MCE_KILL`).
+pub(crate) struct OfThread<S: Sys> {
+    own: Locked<ThreadOwn, ObjectL, S>,
+}
+struct ThreadOwn {
+    /// What this thread is called. So far only the thread itself can ask: `/proc` comes later.
     name: ThreadName,
-    /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
+    /// Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
     itself: Itself,
+}
+impl Law for ThreadOwn {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> OfThread<S> {
+    fn new(name: ThreadName, more_rights: MoreRights, itself: Itself) -> Self {
+        OfThread {
+            own: Locked::new(ThreadOwn {
+                name,
+                more_rights,
+                itself,
+            }),
+        }
+    }
+    /// For the first thread of a container. It gets its name with its program.
+    pub(crate) fn first() -> Self {
+        let more_rights = if wrong!(NobodyEverGetsNewRights) {
+            MoreRights::Never
+        } else {
+            MoreRights::Allowed
+        };
+        OfThread::new(ThreadName::new(&[]), more_rights, Itself::FIRST)
+    }
+    /// For the first thread of a child process.
+    pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
+        let (mut name, mut more_rights, itself) = self
+            .own
+            .with(at, |own, _| (own.name, own.more_rights, own.itself));
+        if wrong!(AChildHasNoName) {
+            name = ThreadName::new(&[])
+        }
+        if wrong!(AChildMayGetNewRights) {
+            more_rights = MoreRights::Allowed
+        }
+        OfThread::new(name, more_rights, itself.for_a_child())
+    }
+    /// For a new sibling thread (`CLONE_THREAD`). Inherits the creator thread's values.
+    pub(crate) fn for_a_thread(&self, at: &mut At<'_, Top>) -> Self {
+        let (mut name, mut more_rights, mut itself) = self
+            .own
+            .with(at, |own, _| (own.name, own.more_rights, own.itself));
+        if wrong!(AThreadHasNoName) {
+            name = ThreadName::new(&[])
+        }
+        if wrong!(AThreadMayGetNewRights) {
+            more_rights = MoreRights::Allowed
+        }
+        itself = itself.for_a_thread();
+        OfThread::new(name, more_rights, itself)
+    }
+    pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
+        self.own.with(at, |own, _| own.more_rights)
+    }
+    pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
+        self.own.with(at, |own, _| own.more_rights = to)
+    }
+    pub(crate) fn itself<R>(
+        &self,
+        at: &mut At<'_, impl Level>,
+        says: impl FnOnce(&mut Itself) -> R,
+    ) -> R {
+        self.own.with(at, |own, _| says(&mut own.itself))
+    }
+    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.own.with(at, |own, _| own.name = name)
+    }
+    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
+        self.own.with(at, |own, _| own.name)
+    }
+    /// For the next program (`execve`). Sets the calling thread's name, keeps `more_rights`, and
+    /// applies [`Itself::for_another_program`].
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.own.with(at, |own, _| {
+            own.itself = own.itself.for_another_program();
+            if !wrong!(ANewProgramKeepsTheOldName) {
+                own.name = name
+            }
+            if wrong!(ANewProgramMayGetNewRights) {
+                own.more_rights = MoreRights::Allowed
+            }
+        })
+    }
 }
 /// What memory a child has.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,60 +226,34 @@ pub(crate) enum Stays {
     Unwritten,
 }
 impl<S: Sys> About<S> {
-    fn new(
-        limits: Limits,
-        memory: Ref<OfTheMemory<S>>,
-        name: ThreadName,
-        more_rights: MoreRights,
-        itself: Itself,
-    ) -> Self {
+    fn new(limits: Limits, memory: Ref<OfTheMemory<S>>, orphans: Orphans) -> Self {
         let all = All {
             limits,
             memory: Whose::ItsMemorys(memory),
-            name,
-            more_rights,
-            itself,
+            orphans,
         };
         About {
             all: Locked::new(all),
         }
     }
-    /// For the first process of a container. It gets its name with its program.
+    /// For the first process of a container.
     pub(crate) fn first(memory: Ref<OfTheMemory<S>>) -> Self {
         let limits = Limits::new(first_limit);
-        let more_rights = if wrong!(NobodyEverGetsNewRights) {
-            MoreRights::Never
-        } else {
-            MoreRights::Allowed
-        };
-        About::new(
-            limits,
-            memory,
-            ThreadName::new(&[]),
-            more_rights,
-            Itself::FIRST,
-        )
+        About::new(limits, memory, Orphans::GoOn)
     }
-    /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
-    /// real Linux that has its parent's too. So it has the name of whoever has forked.
+    /// For a child with such a memory: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on
+    /// real Linux that has its parent's too. `PR_SET_CHILD_SUBREAPER` is reset unless planted.
     pub(crate) fn for_a_child(
         &self,
         at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, for_child) = self.all.with(at, |all, at| {
+        let (mut limits, its, for_child, parent_orphans) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let for_child = its.for_a_child(at);
-            (all.limits, its, for_child)
+            (all.limits, its, for_child, all.orphans)
         });
-        let (mut name, mut more_rights) = (self.name(at), self.more_rights(at));
-        if wrong!(AChildHasNoName) {
-            name = ThreadName::new(&[])
-        }
-        if wrong!(AChildMayGetNewRights) {
-            more_rights = MoreRights::Allowed
-        }
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
         }
@@ -199,8 +266,12 @@ impl<S: Sys> About<S> {
         } else {
             OfTheMemory::that_says(at, all, for_child)?
         };
-        let itself = self.itself(at, |itself| *itself).for_a_child();
-        Ok(About::new(limits, its, name, more_rights, itself))
+        let orphans = if wrong!(AChildGetsOrphansToo) {
+            parent_orphans
+        } else {
+            Orphans::GoOn
+        };
+        Ok(About::new(limits, its, orphans))
     }
     /// Copies the memory-tied state (`OfTheMemory`: `PR_SET_MDWE`, `way_back`, `dumpable`,
     /// `huge_pages`) for a child into `child`'s already-allocated `OfTheMemory`. Runs inside
@@ -290,20 +361,13 @@ impl<S: Sys> About<S> {
                 .with(at, |said, _| said.way_back = said.way_back.and_then(moves))
         })
     }
-    /// Whether another program may give the process more rights than it has.
-    pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
-        self.all.with(at, |all, _| all.more_rights)
+    /// Whether orphans from below come to this process (`PR_SET_CHILD_SUBREAPER`).
+    pub(crate) fn orphans(&self, at: &mut At<'_, impl Level>) -> Orphans {
+        self.all.with(at, |all, _| all.orphans)
     }
-    pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
-        self.all.with(at, |all, _| all.more_rights = to)
-    }
-    /// What else the process says about itself, or has said.
-    pub(crate) fn itself<R>(
-        &self,
-        at: &mut At<'_, impl Level>,
-        says: impl FnOnce(&mut Itself) -> R,
-    ) -> R {
-        self.all.with(at, |all, _| says(&mut all.itself))
+    pub(crate) fn sets_orphans(&self, at: &mut At<'_, impl Level>, to: Orphans) -> Orphans {
+        self.all
+            .with(at, |all, _| mem::replace(&mut all.orphans, to))
     }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core<H: Level>(&self, at: &mut At<'_, H>) -> bool {
@@ -339,15 +403,9 @@ impl<S: Sys> About<S> {
             all.memory.now(at).dumpable == Dumpable::Yes || wrong!(EverybodyMayLook)
         })
     }
-    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
-        self.all.with(at, |all, _| all.name = name)
-    }
-    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
-        self.all.with(at, |all, _| all.name)
-    }
-    /// For the next program, which has this name and a new `memory`. `before` was read from the old memory once before checking
+    /// For the next program, which has a new `memory`. `before` was read from the old memory once before checking
     /// whether the new program may run, so a concurrent `PR_SET_MDWE` can't slip between the check and the commit. The limits
-    /// stay, getrlimit(2), and so does what the process says about new rights. What else stays is up to [`Itself`] and [`ItsMemory`].
+    /// and `orphans` stay (`getrlimit(2)`, `PR_SET_CHILD_SUBREAPER`).
     ///
     /// Whoever else is in the old memory keeps what that says.
     pub(crate) fn begin_again(
@@ -355,7 +413,6 @@ impl<S: Sys> About<S> {
         at: &mut At<'_, Top>,
         memory: Ref<OfTheMemory<S>>,
         before: ItsMemory,
-        name: ThreadName,
     ) {
         let old = self.all.with(at, |all, at| {
             let old = if wrong!(TheRuleIsReadTwice) {
@@ -368,13 +425,6 @@ impl<S: Sys> About<S> {
                 next.dumpable = old.dumpable
             }
             memory.says(at, |its| *its = next);
-            all.itself = all.itself.for_another_program();
-            if !wrong!(ANewProgramKeepsTheOldName) {
-                all.name = name
-            }
-            if wrong!(ANewProgramMayGetNewRights) {
-                all.more_rights = MoreRights::Allowed
-            }
             if wrong!(AnExecveSpeaksForTheOldMemory) {
                 all.memory
                     .memory()

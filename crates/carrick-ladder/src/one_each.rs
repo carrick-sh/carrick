@@ -247,10 +247,15 @@ impl OneEach {
     ///
     /// Bare: a count of steps.
     pub fn steps_of<R>(body: impl FnOnce() -> R) -> (R, u64) {
-        let steps = || here().steps.load(Relaxed);
-        let before = steps();
+        let before = Self::steps();
         let done = body();
-        (done, steps() - before)
+        (done, Self::steps() - before)
+    }
+    /// How many of them this CPU has taken so far, for whoever counts only some of those in a hold.
+    ///
+    /// Bare: a count of steps.
+    pub fn steps() -> u64 {
+        here().steps.load(Relaxed)
     }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
     /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.

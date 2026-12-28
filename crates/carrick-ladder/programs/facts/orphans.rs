@@ -22,6 +22,9 @@ pub const PROGRAM: Program = Program::ours(
             may_never_end: Some(
                 "it waits for a word from each child, and has the pipe's other end itself",
             ),
+            container: Some(Container::Never(
+                "its children fork for ever, and only the end of process 1 ends them",
+            )),
             ..Facts::of(Case {
                 name: "orphans-crowd",
                 args: &["crowd"],

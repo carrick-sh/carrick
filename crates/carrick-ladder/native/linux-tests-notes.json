@@ -202,6 +202,10 @@
     "slice": "7",
     "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6, and opens /proc/self/fd/<n> (slice 7)."
   },
+  "forkcowwaitoutput": {
+    "slice": "5",
+    "note": "Asks `wait4` for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27."
+  },
   "forkfpregs": {
     "slice": "2",
     "needs": [

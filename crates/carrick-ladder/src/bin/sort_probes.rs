@@ -2579,7 +2579,7 @@ mod linux {
              | Machine | `{}`, Linux `{}`, paging {} |\n\
              | Built as | `{}`, static. Those that look for a vDSO were also built as `{}` |\n\
              | Runs | {}: {half} one after the other, then {} at once. An answer counts as the same only if all of them agree |\n\
-             | In each run | The program is process 1 of a container of its own (Docker), and is root there with Docker's usual capabilities. No seccomp or AppArmor filter |\n\
+             | In each run | The program is process 1 of a container of its own (Docker), and is root there with Docker's usual capabilities. No seccomp or AppArmor filter. Records are asked for in another way since 2026-12-28: only a program whose answer depends on the container has one (`crates/carrick-ladder/src/directly.rs`) |\n\
              | Input | `/dev/null` |\n\
              | Limits | {} |\n\
              | Files | A read-only root folder that root owns, with the programs, `/bin/sh`, `/bin/true`, `/bin/sleep` and a few files in `/etc`. `/tmp`, `/work` and `/dev/shm` are empty and writable, and `/work` is the working folder |\n\

@@ -12,7 +12,9 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, who_tries_some};
+    use carrick_ladder::named::{
+        LEFT_OUT, NewCase, case_of, check_new_cases, never_run, new_cases,
+    };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
@@ -112,18 +114,10 @@ fn main() -> ExitCode {
         Some(change) if !try_all => change.programs(),
         _ => Vec::new(),
     };
-    let mut alone = match &reached {
+    let alone = match &reached {
         Some(reached) if !try_all => left_alone(&all, reached, &tests),
         _ => Vec::new(),
     };
-    if near && !new.is_empty() {
-        // No mistake that is left may name these, and a new program needs them.
-        alone.extend(
-            who_tries_some()
-                .filter(|test| !alone.contains(test))
-                .collect::<Vec<_>>(),
-        )
-    }
     // Without a commit it's empty, and then each of them is tried.
     let reached = reached.into_iter().flatten();
     let reached: BTreeMap<&str, Option<Why>> = all
@@ -131,6 +125,7 @@ fn main() -> ExitCode {
         .map(|mistake| mistake.name)
         .zip(reached)
         .collect();
+    let arch = TargetArch::host().expect("our programs run on this CPU");
     let is_left_out = |name: &str| reached.get(name).is_some_and(Option::is_none);
     let lane = LANES
         .iter()
@@ -149,6 +144,9 @@ fn main() -> ExitCode {
                 }
             }
             alone.iter().for_each(|test| println!("healthy {test}"));
+            for NewCase { test, case } in new_cases(&new, arch, Part::All) {
+                println!("new     {test}, {case}")
+            }
             return ExitCode::from(u8::from(!wrong.is_empty()));
         }
         Some("list") => {
@@ -233,11 +231,18 @@ fn main() -> ExitCode {
     let all = share(all, ours, SLOW);
     // The parts share these too.
     let alone = ours.of(alone);
+    let mut new_ones = new_cases(&new, arch, ours);
+    // Whoever tries only some mistakes tries only what these ask for.
+    let is_named = |test| {
+        all.iter()
+            .any(|mistake| mistake.tests.iter().any(|by| by.test == test))
+    };
+    new_ones.retain(|new| (lane.is_none() && !on_arm_linux) || is_named(new.test));
     if all.is_empty() && since.is_none() {
         eprintln!("There is no mistake to try in {asked:?}");
         return ExitCode::FAILURE;
     }
-    if all.is_empty() && alone.is_empty() {
+    if all.is_empty() && alone.is_empty() && new_ones.is_empty() {
         println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
         return ExitCode::from(u8::from(!wrong.is_empty()));
     }
@@ -260,6 +265,7 @@ fn main() -> ExitCode {
         .flat_map(|m| m.tests)
         .map(|w| w.test)
         .chain(alone.iter().copied())
+        .chain(new_ones.iter().map(|new| new.test))
         .map(|test| test.split_once(' ').expect("`package test::path`").0)
         .collect();
 
@@ -313,25 +319,26 @@ fn main() -> ExitCode {
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
-    let arch = TargetArch::host().expect("our programs run on this CPU");
     let run = |test: &str, plant: Option<&str>| -> Ran {
-        if plant.is_none() {
-            return healthy(&alone_too(test, &new, arch), |case| {
-                // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
-                let limit = if case.is_some() {
-                    LIMIT.time() * 4
-                } else {
-                    LIMIT.time()
-                };
-                run_built(&binaries, test, None, case, &cargo, &[], limit)
-            });
-        }
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);
         run_built(&binaries, test, plant, case, &cargo, &[], LIMIT.time())
     };
-    let broken = check_healthy(&alone, &run);
+    // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
+    let its_limit = LIMIT.time() * 4;
+    let mut broken = check_new_cases(&new_ones, |new| {
+        run_built(
+            &binaries,
+            new.test,
+            None,
+            Some(new.case),
+            &cargo,
+            &[],
+            its_limit,
+        )
+    });
+    broken.extend(check_healthy(&alone, &run));
     let mut report = if !broken.is_empty() || all.is_empty() {
         Report {
             not_tried: all.len(),

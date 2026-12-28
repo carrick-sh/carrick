@@ -12,6 +12,7 @@ pub const PROGRAM: Program = Program::ours(
             "process 1 waits until a group has forked so many times, and then for each process that its signal has to end",
         ),
         may_miss: &[PRCTL],
+        container: Some(Container::Never("it sends signals to everybody")),
         ..Facts::of(Case::plain("packs"))
     }],
 );

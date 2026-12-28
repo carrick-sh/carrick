@@ -1,0 +1,44 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "f2f75448d6f80fefce6fcf242c80291855b8e3e63801b44f5ba8016ca8a57ff0",
+  "args": [
+    "whose"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1040,
+  "stdout_sha256": "ec42536d303f67d3108baa69207f177303361285ac8c00be129091e250879781",
+  "stdout": "five threads, and who sees a child with __WNOTHREAD\n  the fourth thread's child\n    the first thread -10\n    the third -10\n    the fourth 0\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\n  and the fifth one's child\n    the first thread -10\n    the third -10\n    the fifth 0\n    the second, which asks -10\n  the first one has gone too, and this was its own\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  this it had from the fourth one\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  the fourth thread's child has left an orphan\n    the first thread 0\n    the third -10\n    the fourth -10\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\neach of the others has a child, and the second one, which has none, runs another program\n  the new program has with __WNOTHREAD 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ebfbfecb1ef785d47cb5f8c6991e44a0635d3dab31128301c60a819b4cbceba2",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      59,
+      61,
+      157,
+      202,
+      228,
+      234,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

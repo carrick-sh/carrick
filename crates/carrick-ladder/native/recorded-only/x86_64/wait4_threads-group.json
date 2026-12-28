@@ -1,0 +1,42 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "f2f75448d6f80fefce6fcf242c80291855b8e3e63801b44f5ba8016ca8a57ff0",
+  "args": [
+    "group"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 213,
+  "stdout_sha256": "42f0d8198ed6db2b159a7a014ccd5c476575c018c8879172e0eaec1ecfe0659e",
+  "stdout": "five threads, and one sleeps with __WNOTHREAD for a group\n  the third one sleeps, and its child goes to another group. Another thread's child of the old group ends\n    it has heard of that 0\n    it gets its own 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3b2c0ecae597ee9b7335fd14a7bcd2d3b447f984d1e6b5629015092c924f6951",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      39,
+      56,
+      61,
+      62,
+      109,
+      202,
+      228,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}
