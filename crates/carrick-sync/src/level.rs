@@ -204,5 +204,11 @@ pub(crate) const fn spins<L: Level>() -> bool {
 ///
 /// The kernel's order asks this, and so do its locks, and the mode of the models that ships. So they can't differ.
 pub const fn is_apart<L: Level>() -> bool {
-    L::RANK == ObjectL::RANK || L::RANK == NodeL::RANK
+    has_locks_apart(L::RANK)
+}
+/// [`is_apart`], for whoever has only a [`Level::RANK`], such as a tool that finds it in a kernel's names.
+///
+/// Bare: a rank, as in [`Rank`].
+pub const fn has_locks_apart(rank: u8) -> bool {
+    rank == ObjectL::RANK || rank == NodeL::RANK
 }

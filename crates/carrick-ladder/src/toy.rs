@@ -217,7 +217,7 @@ pub struct Toy<S: Sys> {
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
-    /// A child is committed under this. No toy ever asks for its children, so there is nothing in it.
+    /// A child is committed under this. No toy ever asks for its children, so there is nothing in it. Its lock is the kernel's one lock.
     family: Locked<Family, FamilyL, S>,
     passed: fn(),
     /// How many are in `MEET` and haven't had the token's lock yet.
@@ -623,19 +623,19 @@ impl<S: Sys> ToyThread<S> {
                 cx.breathe()?;
                 spin_loop()
             }
-            return Ok(wants_the_lock(&self.toy.token, cx));
+            return Ok(wants_the_lock(&self.toy.family, cx));
         }
         while jam.load(Relaxed) < 2 {
             cx.breathe()?;
             spin_loop()
         }
-        Ok(self.toy.token.with(&mut cx.at, |token, _| {
+        self.toy.family.with(&mut cx.at, |_, _| {
             is_jammed.store(true, Relaxed);
             while is_jammed.load(Relaxed) {
                 spin_loop()
             }
-            token.threads
-        }))
+        });
+        Ok(0)
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
@@ -697,10 +697,10 @@ impl<S: Sys> ToyThread<S> {
 }
 /// [`JAM`]: whoever looks at the kernel's lock from outside has to find this name.
 #[inline(never)]
-fn wants_the_lock<S: Sys>(token: &Gate<Token, ObjectL, S>, cx: &mut Cx<'_, S>) -> u64 {
-    let threads = token.with(&mut cx.at, |token, _| token.threads);
+fn wants_the_lock<S: Sys>(family: &Locked<Family, FamilyL, S>, cx: &mut Cx<'_, S>) -> u64 {
+    family.with(&mut cx.at, |_, _| ());
     // Something is left to do here. Otherwise the compiler may leave this function before it goes there, and nothing on the stack knows of it.
-    black_box(threads)
+    black_box(0)
 }
 /// [`GO_DOWN`], until so many bytes are full. Each frame has a few words, and is still in use while the next one is made.
 ///

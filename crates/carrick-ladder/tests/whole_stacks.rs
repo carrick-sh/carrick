@@ -14,11 +14,13 @@ use carrick_ladder::{
     run::{until, watched, within},
     toy::TOY,
 };
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use carrick_look::{Lock, LockLevel, Looks, waiters};
 use carrick_look::{Look, Looker, Running, State};
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-use carrick_look::{Looks, waiters};
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 use carrick_machine::Sees;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use carrick_sync::{FamilyL, Level, is_apart};
 use std::sync::{Arc, LazyLock};
 
 /// Far longer than any test takes.
@@ -181,8 +183,16 @@ fn whoever_waits_for_the_lock_has_a_name() {
                 let looks = all.at_cpus();
                 let found = waiters(&looks, &all.names, 2);
                 assert_eq!((found.looks, found.waited), (2, 1), "{found:?}");
-                let by: Vec<_> = found.by.keys().map(|by| short(by)).collect();
+                let by: Vec<_> = found.by.keys().map(|by| short(&by.callers)).collect();
                 assert_eq!(by, [["wants_the_lock", "jam"]], "who waits for it");
+                let locks: Vec<_> = found.by.keys().map(|by| by.lock.clone()).collect();
+                let one = Lock {
+                    level: LockLevel(FamilyL::RANK),
+                    of: "Family".into(),
+                };
+                assert_eq!(locks, [Some(one)], "which lock it is");
+                assert!(!is_apart::<FamilyL>(), "the kernel's one lock");
+                assert!(found.cut.is_empty(), "each stack is whole: {found:?}");
             }
             drop(programs);
         })

@@ -1,0 +1,259 @@
+//! Who waits for a lock of the kernel while a program runs, by whoever wanted it (#5401, #5429). The host asks the machine's CPUs where they are.
+//!
+//! ```sh
+//! cargo run --locked --release -p carrick-ladder --bin kernel-with-names -- FILE
+//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- FILE shells-8 --cpus=8 --runs=5 --a-second=99 --callers=4
+//! ```
+//!
+//! Each run has a new machine. With `--a-second=0` nobody asks, and it only says how long each run took. So two kernels can be compared.
+//!
+//! **It says for how long, and never how often.** All CPUs are asked at once and each answers a little later than the
+//! next, so nobody can say here who had the lock while another one waited. And one that stands for a look with the lock in its hands keeps the
+//! others waiting for as long.
+//!
+//! A look that failed and a stack that ends too early are counted, and shown first: whoever waits there is in none of the lines below.
+use carrick::{Inside, LaunchSpec, Machine, Running, Stdio, System};
+use carrick_inspect::{KernelImage, Named, Names};
+use carrick_ladder::{
+    native::RecordStatus,
+    programs::{MEASURED, TIMED, Timed},
+    run::{launch_timed, status},
+    times::MEMORY,
+};
+use carrick_look::{LockLevel, Looker, State, Waiters, Wanted, Why, waiters};
+use carrick_machine::Sees;
+use carrick_sync::has_locks_apart;
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    env,
+    error::Error,
+    fs,
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+type Fails<T> = Result<T, Box<dyn Error>>;
+/// Whoever hasn't come up by then hangs.
+const LIMIT: Duration = Duration::from_secs(60);
+
+struct Asked {
+    kernel: Vec<u8>,
+    timed: Timed,
+    cpus: u32,
+    runs: u32,
+    /// `None` if nobody asks.
+    a_second: Option<NonZeroU32>,
+    callers: usize,
+}
+impl Asked {
+    fn new() -> Fails<Asked> {
+        let (mut cpus, mut runs, mut callers) = (8, 5, 4);
+        let mut a_second = NonZeroU32::new(99);
+        let mut words = Vec::new();
+        for word in env::args().skip(1) {
+            match word.split_once('=') {
+                Some(("--cpus", number)) => cpus = number.parse()?,
+                Some(("--runs", number)) => runs = number.parse()?,
+                Some(("--a-second", number)) => a_second = NonZeroU32::new(number.parse()?),
+                Some(("--callers", number)) => callers = number.parse()?,
+                _ => words.push(word),
+            }
+        }
+        let [kernel, name] = &words[..] else {
+            return Err("this takes a kernel's file with its names, and a program".into());
+        };
+        let mut all = TIMED.iter().chain(MEASURED);
+        let timed = all.find(|timed| timed.name == name);
+        Ok(Asked {
+            kernel: fs::read(kernel)?,
+            timed: *timed.ok_or_else(|| format!("{name} is none of the timed programs"))?,
+            cpus,
+            runs,
+            a_second,
+            callers,
+        })
+    }
+}
+fn main() -> Fails<()> {
+    let asked = Asked::new()?;
+    let image = KernelImage::parse(&asked.kernel)?;
+    let names = Names::of(&image)?;
+    println!("kernel {}", image.id());
+    let mut sums = Sums::default();
+    for _ in 0..asked.runs {
+        sums.adds(once(&asked, &image, &names)?)
+    }
+    if asked.a_second.is_some() {
+        sums.shows()
+    }
+    Ok(())
+}
+/// What one run gave, or all of them.
+#[derive(Default)]
+struct Sums {
+    found: Waiters,
+    states: BTreeMap<State, usize>,
+    /// How many CPUs should have answered and didn't, by the reason.
+    lost: BTreeMap<String, usize>,
+    /// How many rounds came too late to be asked at all.
+    left_out: usize,
+}
+impl Sums {
+    fn adds(&mut self, other: Sums) {
+        fn add<K: Ord>(to: &mut BTreeMap<K, usize>, from: BTreeMap<K, usize>) {
+            for (what, count) in from {
+                *to.entry(what).or_default() += count
+            }
+        }
+        let Waiters {
+            looks,
+            in_the_kernel,
+            cut,
+            waited,
+            by,
+        } = other.found;
+        self.found.looks += looks;
+        self.found.in_the_kernel += in_the_kernel;
+        self.found.waited += waited;
+        add(&mut self.found.cut, cut);
+        add(&mut self.found.by, by);
+        add(&mut self.states, other.states);
+        add(&mut self.lost, other.lost);
+        self.left_out += other.left_out
+    }
+    fn shows(&self) {
+        let Waiters {
+            looks,
+            in_the_kernel,
+            waited,
+            ..
+        } = self.found;
+        let share = |part: usize, of: usize| part as f64 * 100.0 / of.max(1) as f64;
+        println!("\n{looks} looks at a CPU");
+        for (state, count) in &self.states {
+            println!("{count:8} {:5.1} %  {state:?}", share(*count, looks))
+        }
+        let lost: usize = self.lost.values().sum();
+        println!("{lost} answers missing, {} rounds left out", self.left_out);
+        for (why, count) in &self.lost {
+            println!("{count:8}  {why}")
+        }
+        let cut: usize = self.found.cut.values().sum();
+        let of = share(cut, in_the_kernel);
+        println!("{cut} of {in_the_kernel} stacks in the kernel end too early, {of:.2} %");
+        for (why, count) in &self.found.cut {
+            println!("{count:8}  {why:?}")
+        }
+        let of = share(waited, in_the_kernel);
+        println!("{waited} wait for a lock, {of:.1} % of those in the kernel");
+        let which = |wanted: &Wanted| match &wanted.lock {
+            None => "a lock that no name says",
+            Some(lock) if has_locks_apart(lock.level.0) => "an object's own lock",
+            Some(_) => "the kernel's one lock",
+        };
+        let mut locks = BTreeMap::<&str, usize>::new();
+        for (wanted, count) in &self.found.by {
+            *locks.entry(which(wanted)).or_default() += count
+        }
+        for (lock, count) in locks {
+            println!("{count:8} {:5.1} %  {lock}", share(count, waited))
+        }
+        println!("by who wanted it:");
+        let mut by: Vec<_> = self.found.by.iter().collect();
+        by.sort_by_key(|(_, count)| Reverse(**count));
+        for (wanted, count) in by {
+            let callers: Vec<_> = wanted.callers.iter().map(Named::to_string).collect();
+            let of = wanted.lock.as_ref().map_or_else(String::new, |lock| {
+                let LockLevel(level) = lock.level;
+                format!(", {} at level {level}", lock.of)
+            });
+            let (which, callers) = (which(wanted), callers.join(" < "));
+            println!(
+                "{count:8} {:5.1} %  {which}{of}: {callers}",
+                share(*count, waited)
+            )
+        }
+    }
+}
+fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
+    let machine = Machine::builder(System::from_kernel_file(asked.kernel.clone()));
+    let machine = machine.cpus(asked.cpus).memory(MEMORY).start(LIMIT)?;
+    let inside = machine
+        .inside()
+        .ok_or("it has started, and has no inside")?;
+    let looker = Looker::new(image, inside.ram().clone(), *inside.record())?;
+    let looker = Arc::new(looker);
+    let launch = LaunchSpec {
+        stdout: Stdio::Piped,
+        ..launch_timed(&asked.timed)?
+    };
+    let (over, is_over) = channel::<()>();
+    let asks = asked.a_second.map(|a_second| {
+        let to = looker.clone();
+        thread::spawn(move || asks(&inside, to, a_second, &is_over))
+    });
+    let start = Instant::now();
+    let output = machine.run(launch).and_then(Running::wait_with_output)?;
+    let took = start.elapsed();
+    drop(over);
+    let left_out = match asks.map(thread::JoinHandle::join) {
+        Some(asked) => asked.map_err(|_| "whoever asks has panicked")??,
+        None => 0,
+    };
+    // Only then has every CPU answered that was in the middle of it.
+    machine.shutdown(Duration::ZERO)?;
+    let end = status(output.end);
+    if end != RecordStatus::Exited(0) {
+        return Err(format!("the program ended with {end:?}").into());
+    }
+    let looks = looker.taken();
+    println!("{} took {:.3} s", asked.timed.name, took.as_secs_f64());
+    let mut sums = Sums {
+        found: waiters(&looks, names, asked.callers),
+        left_out,
+        ..Sums::default()
+    };
+    for look in &looks.seen {
+        *sums.states.entry(look.state).or_default() += 1
+    }
+    for lost in &looks.lost {
+        let why = match &lost.why {
+            Why::Cpu(_, missed) => format!("{missed:?}"),
+            other => format!("{other:?}"),
+        };
+        *sums.lost.entry(why).or_default() += 1
+    }
+    Ok(sums)
+}
+/// Asks every CPU so many times a second, until `is_over`. How many rounds it was too late for.
+fn asks(
+    inside: &Inside,
+    to: Arc<dyn Sees>,
+    a_second: NonZeroU32,
+    is_over: &Receiver<()>,
+) -> Result<usize, String> {
+    let every = Duration::from_secs(1) / a_second.get();
+    let (mut left_out, mut next) = (0, Instant::now());
+    loop {
+        next += every;
+        let now = Instant::now();
+        if next < now {
+            left_out += 1;
+            next = now
+        }
+        if is_over.recv_timeout(next - now) != Err(RecvTimeoutError::Timeout) {
+            break;
+        }
+        if !inside.ask_cpus(&to) {
+            return Err("this host's CPUs can't say where they are, or they are gone".into());
+        }
+    }
+    inside.close();
+    Ok(left_out)
+}

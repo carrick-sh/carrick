@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     /// the two never met.
     EveryLookIsOneMoment => ["carrick-look looks::tests::only_cpus_that_stood_together_are_one_moment"
         says "what is shown as one moment"];
+    /// Nobody says that a stack ended too early, so whoever waits there seems not to.
+    ACutStackIsWhole => ["carrick-look callers::tests::whoever_counts_says_how_many_stacks_were_cut" says "stacks that were cut"];
     /// Whoever waits for a lock is left out, and the one above seems to want it.
     TheCallersCallerIsNamed => ["carrick-ladder whoever_waits_for_the_lock_has_a_name" says "who waits for it"];
 }
