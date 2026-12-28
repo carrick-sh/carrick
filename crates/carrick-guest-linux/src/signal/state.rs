@@ -1210,6 +1210,20 @@ impl<S: Sys> Signals<S> {
         }
         action
     }
+    /// This thread holds these back from now on. Is there one that it has to look at? And which ones wait for the process, and may have been this
+    /// thread's to take until now? Somebody else has to hear of those.
+    fn holds_back(&mut self, nth: Nth, these: SignalSet) -> (bool, SignalSet) {
+        let for_process = self.for_process;
+        let one = self.one_mut(nth);
+        let before = mem::replace(&mut one.held_back, these);
+        let looks = one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook);
+        let orphan = if wrong!(NobodyAnswersAfterABlock) {
+            SignalSet::EMPTY
+        } else {
+            for_process.and(these.without(before))
+        };
+        (looks, orphan)
+    }
     /// The next signal that does something for this thread. Whatever would come before it and does nothing is gone.
     fn takes(&mut self, nth: Nth) -> Next {
         let key = self.key_of(nth);
@@ -1602,7 +1616,10 @@ impl<S: Sys> OfProcess<S> {
             let Some(one) = all.each.get_mut(&nth) else {
                 return Phase::Over;
             };
-            let before = mem::replace(&mut one.held_back, SignalSet::EVERY);
+            let before = one.held_back;
+            if !wrong!(TheDeadStillAnswer) {
+                one.held_back = SignalSet::EVERY
+            }
             let orphan = all.for_process.without(before);
             all.passes_on(at, nth, orphan, budget)
         });
@@ -2225,17 +2242,14 @@ impl<S: Sys> OfProcess<S> {
         thread: &Thread<S>,
     ) -> SignalSet {
         let (old, orphan) = self.all.with(at, |all, at| {
-            let for_process = all.for_process;
-            let one = all.one_mut(nth);
-            let old = one.held_back;
+            let old = all.one_mut(nth).held_back;
             let mut orphan = SignalSet::EMPTY;
             if let Some((how, these)) = change {
-                let next = how.of(old, these);
-                one.held_back = next;
-                if one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook) {
+                let looks;
+                (looks, orphan) = all.holds_back(nth, how.of(old, these));
+                if looks {
                     thread.post(at, SIGNAL)
                 }
-                orphan = for_process.and(next.without(old));
             }
             (old, orphan)
         });
