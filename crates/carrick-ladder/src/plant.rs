@@ -643,6 +643,32 @@ pub struct Report {
     pub took: Vec<Took>,
     /// Wall time for each execution phase.
     pub phases: PhaseTiming,
+    /// How many cases of new programs ran alone here, and in all parts of the run together.
+    pub new_cases: (usize, usize),
+}
+impl Report {
+    /// The last line of a run that has tried only so many of them. Whoever looks for a whole run mustn't take it for one.
+    pub fn of_a_part(&self, only: &str, tried: usize, whole: usize) -> String {
+        let (ours, of_all) = self.new_cases;
+        let new = match of_all {
+            0 => String::new(),
+            _ if wrong!(NobodyCountsTheNewCases) => String::new(),
+            _ if ours == of_all => {
+                format!(" It has also tried all {of_all} cases of new programs alone.")
+            }
+            _ => format!(
+                " It has also tried {ours} of {of_all} cases of new programs alone, and the other parts have the rest."
+            ),
+        };
+        format!(
+            "NOT A WHOLE RUN, only the {only}: {tried} of {whole} mistakes. {} noticed, {} left out for another CPU, {} wrong. The other {} belong to \
+             others, and a landing tries them.{new}",
+            self.noticed.len(),
+            self.left_out.len(),
+            self.errors.len(),
+            whole - tried,
+        )
+    }
 }
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
