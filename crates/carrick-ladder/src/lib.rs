@@ -121,8 +121,8 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     pages.with(at, |_, at| object.with(at, |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(at, |_, at| members.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
@@ -130,12 +130,50 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     members.with(at, |_, at| pages.with(at, |_, _| ()))
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod lock_out_of_order {}
+
+    /// The pages come after an object in the order. But they're under the kernel's one lock, and an object is to have its own.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
     /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
     ///     object.with(at, |_, at| pages.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
-    pub mod lock_out_of_order {}
+    /// One after the other:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     object.with(at, |_, _| ());
+    ///     pages.with(at, |_, _| ())
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod the_kernels_lock_after_an_objects {}
+
+    /// ```compile_fail,E0080
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<ObjectL>) {
+    ///     let _: At<PagesL> = at.lend();
+    /// }
+    /// let _: fn(&mut At<ObjectL>) = f;
+    /// ```
+    /// From another level of the kernel's lock:
+    /// ```
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<MembersL>) {
+    ///     let _: At<PagesL> = at.lend();
+    /// }
+    /// let _: fn(&mut At<MembersL>) = f;
+    /// ```
+    pub mod an_objects_token_for_the_kernels_lock {}
 
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;

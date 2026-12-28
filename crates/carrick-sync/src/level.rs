@@ -120,17 +120,28 @@ impl At<'static, Top> {
 impl<L: Level> At<'_, L> {
     /// Pretends to be later in the order, for code that asks for less. Never earlier, and never
     /// from "no spinlock" to a spinlock's level: under one kernel lock, that level says it's held.
+    /// And never from an [object's](is_apart) level to one of the kernel's lock, for the same reason.
     pub fn lend<To: Level>(&mut self) -> At<'_, To> {
         const {
             check(L::RANK <= To::RANK, "a token lent as an earlier level");
             check(!spins::<To>() || spins::<L>(), "no spinlock is held here");
+            check(
+                !is_apart::<L>() || is_apart::<To>(),
+                "an object's lock doesn't say that the kernel's is held",
+            );
         }
         At(PhantomData)
     }
 
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
-        const { check(L::RANK < To::RANK, "lock taken out of order") };
+        const {
+            check(L::RANK < To::RANK, "lock taken out of order");
+            check(
+                !is_apart::<L>() || is_apart::<To>(),
+                "the kernel's lock comes before an object's",
+            );
+        };
         At(PhantomData)
     }
 
@@ -143,4 +154,11 @@ impl<L: Level> At<'_, L> {
 /// Does `At<L>` say that a spinlock is held?
 pub(crate) const fn spins<L: Level>() -> bool {
     L::RANK > Drain::RANK
+}
+/// Each object is to have a lock of its own, and so is each node. All other spinlocks are the kernel's one lock (`SLICE4.md`,
+/// 4.14). So the kernel's comes first, then an object's, then a node's, and whoever has a later one never waits for an earlier.
+///
+/// The kernel's order asks this, and so does the mode of the models that has the locks apart. So they can't differ.
+pub const fn is_apart<L: Level>() -> bool {
+    L::RANK == ObjectL::RANK || L::RANK == NodeL::RANK
 }
