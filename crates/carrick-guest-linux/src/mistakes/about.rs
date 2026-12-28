@@ -57,4 +57,13 @@ carrick_wire::mistakes! {
     /// `OfTheMemory::for_a_child` copies `Said` verbatim instead of applying `ItsMemory::copied()`, so `PR_MDWE_NO_INHERIT` leaks into the child.
     CopyMemoryIgnoresNoInherit => ["carrick-ladder shared::mdwe_no_inherit_is_cleared_on_fork"
         says "PR_MDWE_NO_INHERIT leaked across fork"];
+    /// Whoever wants orphans has a child, and that wants them too.
+    AChildGetsOrphansToo => [
+        "carrick-ladder programs_from_the_manuals" says "more have stopped wanting orphans"];
+    /// A new thread has no name until it gives itself one.
+    AThreadHasNoName => ["carrick-ladder threads::thread_own_settings_are_per_thread"
+        says "every per-thread prctl setting stayed per-thread"];
+    /// A thread says that no program gives it new rights, and a thread it spawns may get some.
+    AThreadMayGetNewRights => ["carrick-ladder threads::thread_own_settings_are_per_thread"
+        says "every per-thread prctl setting stayed per-thread"];
 }

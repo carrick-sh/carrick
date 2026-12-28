@@ -468,4 +468,39 @@ carrick_wire::mistakes! {
             says "a signal reached a thread after it had left",
         "carrick-guest-linux family::tests::tkill_finds_a_thread_in_one_hold"
             says "one hold of the family's lock"];
+    /// A child gets a signal at its parent's end that only its parent has asked for.
+    AChildGetsItsParentsSignal => [
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
+    /// A new thread asks for the signal at its parent's end that its creator has asked for.
+    AThreadGetsItsCreatorsSignal => [
+        "carrick-ladder threads::thread_own_settings_are_per_thread"
+            says "every per-thread prctl setting stayed per-thread"];
+    /// A thread leaves, and no child hears of that. Each still hears of the process's end.
+    AThreadsExitSendsNoSignal => [
+        "carrick-guest-linux family::tests::whoever_leaves_tells_the_children_that_it_has"
+            says "the second thread leaves",
+        "carrick-ladder threads::pdeathsig_fires_when_creator_thread_ends"
+            says "child2 must hear SIGUSR1 on creator thread exit while child1 does not"];
+    /// The oldest thread leaves, and only those hear of it that it has made itself. Those that it has from others don't.
+    OnlyItsOwnHear => [
+        "carrick-guest-linux family::tests::whoever_leaves_tells_the_children_that_it_has"
+            says "the oldest one leaves",
+        "carrick-ladder cases_that_run_already" says "parent_leaves: not as on Linux"];
+    /// The same, and they hear of it by their sort: first all that send SIGCHLD, and then the others. One that calls execve in the middle goes
+    /// from these to those, and nobody comes back for it.
+    FirstOneSortAndThenTheOther => [
+        "carrick-guest-linux family::tests::a_child_changes_while_its_parents_thread_leaves"
+            says "whether number 17 hears of it after that"];
+    /// The same, and a child hears of it that came after the thread had left.
+    WhoeverComesLaterHearsToo => [
+        "carrick-guest-linux family::tests::a_child_changes_while_its_parents_thread_leaves"
+            says "one that came later has another parent"];
+    /// A process ends, and its children hear of each of its threads that leaves, and then of the process.
+    AProcessEndsTwiceForItsChildren => [
+        "carrick-guest-linux family::tests::whoever_leaves_tells_the_children_that_it_has"
+            says "the last one leaves, and the process hasn't yet"];
+    /// A child has several threads, and only what the first one wants at its parent's end counts.
+    OnlyItsFirstThreadIsAsked => [
+        "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
+            says "what a child gets"];
 }

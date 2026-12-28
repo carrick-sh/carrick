@@ -1146,6 +1146,130 @@ fn a_program_hears_what_its_machine_has() {
         stop(host)
     })
 }
+/// sysinfo(2) `procs` counts live user threads across the machine (not only processes, row N19).
+#[test]
+fn sysinfo_counts_threads_not_processes() {
+    const WORDS: usize = 14;
+    const LEN: u32 = 8 * WORDS as u32;
+    const STACK_A: u32 = (FAR as u32) + 0x400;
+    const STACK_B: u32 = (FAR as u32) + 0x800;
+    const THIRD: u64 = threads::THIRD;
+    const TID_A: u32 = (OWN + 0x300) as u32;
+    const TID_B: u32 = (OWN + 0x308) as u32;
+    const HOLD_THREE: u64 = THIRD + 0x10;
+    const HOLD_TWO: u64 = THIRD + 0x20;
+    const HOLD_ONE: u64 = THIRD + 0x30;
+    const HOLD_TWO_PROCS: u64 = THIRD + 0x40;
+    const HOLD_ONE_AGAIN: u64 = THIRD + 0x50;
+
+    let asks = |all: &mut Family| {
+        all.empties(WORDS);
+        all.does([SYSINFO, GIVES.into(), 0]);
+        all.moves(
+            WRITE,
+            [1, LEN],
+            GIVES.into(),
+            ByteCount::capped(LEN as usize).into(),
+        )
+    };
+    let mut all = Family::new();
+    let worker_a = all.here();
+    all.comes_to(FIRST);
+    all.leaves();
+    let worker_b = all.here();
+    all.comes_to(SECOND);
+    all.leaves();
+    let child = all.here();
+    all.comes_to(THIRD);
+    all.ends();
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    // 1: only main thread
+    asks(&mut all);
+    // Spawn two sibling threads (held at FIRST and SECOND).
+    all.adds_on_stack(worker_a, 2, TID_A, STACK_A);
+    all.adds_on_stack(worker_b, 3, TID_B, STACK_B);
+    // 2: main + worker_a + worker_b = 3 threads
+    all.comes_to(HOLD_THREE);
+    asks(&mut all);
+    all.joins(2, TID_A);
+    // Wait until worker_a's Ref<Thread> has dropped on its CPU before reading sysinfo.
+    all.comes_to(HOLD_TWO);
+    // 3: main + worker_b = 2 threads
+    asks(&mut all);
+    all.joins(3, TID_B);
+    // Wait until worker_b's Ref<Thread> has dropped.
+    all.comes_to(HOLD_ONE);
+    // 4: main = 1 thread
+    asks(&mut all);
+    // 5: main + child process = 2 threads
+    all.forks(child, 4);
+    all.comes_to(HOLD_TWO_PROCS);
+    asks(&mut all);
+    all.waits_for_a_good_one(4);
+    // Wait until child's Ref<Thread> has dropped.
+    all.comes_to(HOLD_ONE_AGAIN);
+    // 6: main = 1 thread
+    asks(&mut all);
+    all.ends();
+
+    alone("sysinfo_counts_threads_not_processes", || {
+        let (mut host, mut slow) = (linux_with(4), Slow::new(PAGE));
+        let all_holds = [
+            FIRST,
+            SECOND,
+            THIRD,
+            HOLD_THREE,
+            HOLD_TWO,
+            HOLD_ONE,
+            HOLD_TWO_PROCS,
+            HOLD_ONE_AGAIN,
+        ];
+        for place in all_holds {
+            host.hold(place);
+        }
+        let sorted = |h: &Host| {
+            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
+            v.sort();
+            v
+        };
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [FIRST, SECOND, HOLD_THREE]);
+        host.let_go(HOLD_THREE);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [SECOND, HOLD_TWO]);
+        host.let_go(HOLD_TWO);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [HOLD_ONE]);
+        host.let_go(HOLD_ONE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [THIRD, HOLD_TWO_PROCS]);
+        host.let_go(HOLD_TWO_PROCS);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(sorted(&host), [HOLD_ONE_AGAIN]);
+        host.let_go(HOLD_ONE_AGAIN);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        let said = slow.closed.concat();
+        let mut said = Cursor::new(&said);
+        let heard: [[u64; WORDS]; 6] = std::array::from_fn(|_| said.take().expect("six times"));
+        let counts: Vec<u64> = heard.into_iter().map(|row| row[10]).collect();
+        assert_eq!(
+            counts,
+            [1, 3, 2, 1, 2, 1],
+            "sysinfo.procs must count live user threads, not only processes"
+        );
+        stop(host)
+    })
+}
 /// PR_SET_NO_NEW_PRIVS(2const): a container's first program may get new rights until it says otherwise. So it is under Docker unless
 /// somebody asks for `no-new-privileges`. `no_new_privs.rs` can't ask that, because whoever starts it may have said so before.
 #[test]

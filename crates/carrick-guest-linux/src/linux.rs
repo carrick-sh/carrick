@@ -1,10 +1,10 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     LinuxRegs,
-    about::{About, OfTheMemory},
+    about::{self, About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
-    family::{BEGINS, Families, Member},
+    family::{BEGINS, Families, Goes, Member},
     farewell::{self, Leaves},
     files,
     futex::Futexes,
@@ -75,6 +75,11 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn about(&self) -> &About<S> {
         &self.process.family.member.about
     }
+    /// Per-thread `prctl(2)` settings owned by this thread (`PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`,
+    /// `PR_SET_KEEPCAPS`, `PR_SET_TIMERSLACK`, `PR_MCE_KILL`).
+    pub(crate) fn about_thread(&self) -> &about::OfThread<S> {
+        &self.about
+    }
     pub(crate) fn futexes(&self) -> &'static Futexes<S> {
         &self.process.linux.futexes
     }
@@ -138,6 +143,7 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             self.signal.copy(at)
         };
+        let about = self.about.for_a_child(at);
         // A child in the same memory would write its CPU into the record of its parent.
         let rseq = if as_a.is_in_its_memory() && !wrong!(AVforkKeepsTheRecord) {
             rseq::OfThread::none()
@@ -151,6 +157,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
             signal,
+            about,
             rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
@@ -173,6 +180,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe,
             memory,
             signal,
+            about,
             rseq: _,
         } = self;
         let thread = LinuxThread {
@@ -182,6 +190,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.beside(at),
+            about: about.for_a_thread(at),
             rseq: rseq::OfThread::none(),
         };
         let thread = Ref::new(at, &process.linux.threads, thread)?;
@@ -203,6 +212,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: _,
             memory: _,
             signal: its_signals,
+            about,
             rseq,
         } = self;
         let LinuxProcess {
@@ -224,7 +234,8 @@ impl<S: Sys> LinuxThread<S> {
         member.signals.begin_again(at, family.called.nth());
         its_signals.begin_again(at);
         rseq.begin_again();
-        member.about.begin_again(at, memory, before, name)
+        about.begin_again(at, name);
+        member.about.begin_again(at, memory, before)
     }
 }
 impl<S: Sys> Linux<S>
@@ -266,6 +277,7 @@ where
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
+            about: about::OfThread::first(),
             rseq: rseq::OfThread::none(),
         };
         let process = Ref::new(at, &self.processes, process)?;
@@ -331,6 +343,7 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
+    pub(crate) about: about::OfThread<S>,
     pub(crate) rseq: rseq::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
@@ -387,7 +400,13 @@ where
             }
         };
         let leaves_its_children = |exiting: &mut Exiting<'_, S>| {
-            while let Err(before) = member.thread_goes(&mut exiting.at(), called) {
+            let ends = exiting.its_process_ends() && !wrong!(AProcessEndsTwiceForItsChildren);
+            let who = if ends {
+                Goes::ItsProcess
+            } else {
+                Goes::ItAlone
+            };
+            while let Err(before) = member.thread_goes(&mut exiting.at(), called, who) {
                 sorts(exiting, before)
             }
             sorts(exiting, called.row())

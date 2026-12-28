@@ -6,8 +6,8 @@
 use super::{Remains, fewer_in_the_model, tests_beside, wrong};
 use carrick_kernel::{Kill, Process, Thread};
 use carrick_linux_abi::{
-    ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal,
-    SignalSet, Status, Uid, Word,
+    AtItsParentsEnd, ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo,
+    Signal, SignalSet, Status, Uid, Word,
 };
 use carrick_mem::{Array, Map, NoMemory, Ref, Sys, Vacant};
 use carrick_sync::{Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
@@ -96,10 +96,14 @@ impl InARow for Nth {
 pub(crate) struct Walk {
     owner: Owner,
     phase: Phase,
+    /// These haven't been asked yet what they want at their parent's end.
+    asks: Option<Ahead>,
+    /// The others have asked for these. Each is sent once the one before it is over.
+    then: SignalSet,
 }
 impl Walk {
     pub(crate) fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Over)
+        matches!(self.phase, Phase::Over) && self.asks.is_none() && self.then.is_empty()
     }
 }
 /// The threads that a [`Walk`] still has before it: from `next` to `last`, as far as they are there.
@@ -391,6 +395,9 @@ pub(crate) struct OfOne<S: Sys> {
     runs: Option<Ref<Thread<S>>>,
     /// Whether this thread can currently run a signal handler, or is sleeping in an uninterruptible wait.
     can_take: CanTake,
+    /// What this thread wants its process to get when that loses its parent. It's here because it goes with the thread and stays at an
+    /// `execve`, whatever number the thread has then.
+    at_its_parents_end: AtItsParentsEnd,
     /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
@@ -404,6 +411,7 @@ impl<S: Sys> OfOne<S> {
             before: None,
             runs,
             can_take: CanTake::Any,
+            at_its_parents_end: AtItsParentsEnd(None),
             #[cfg(test)]
             is_told: Default::default(),
         }
@@ -950,6 +958,40 @@ impl<S: Sys> Signals<S> {
         }
         (now, phase)
     }
+    /// Asks the next thread what it wants at its parent's end.
+    fn asks_one(&self, walk: &mut Walk) {
+        let one = walk.asks.and_then(|ahead| self.first_of(ahead));
+        walk.asks = one.and_then(|(nth, one)| {
+            let AtItsParentsEnd(wants) = one.at_its_parents_end;
+            walk.then = walk
+                .then
+                .with(wants.map(Into::into).unwrap_or(SignalSet::EMPTY));
+            let ahead = walk.asks.and_then(|ahead| ahead.behind(nth));
+            ahead.filter(|_| !wrong!(OnlyItsFirstThreadIsAsked))
+        })
+    }
+    /// First all threads are asked. Then their signals are sent, one after the other. Nothing of that is over before the walk's own phase is.
+    fn tells_of_its_parent(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        process: Option<&Process<S>>,
+        mut walk: Walk,
+        budget: &mut Budget,
+    ) -> Walk {
+        while walk.asks.is_some() && budget.spends_one() {
+            self.asks_one(&mut walk)
+        }
+        while walk.asks.is_none() && matches!(walk.phase, Phase::Over) {
+            let Some(signal) = walk.then.lowest().filter(|_| !budget.is_empty()) else {
+                break;
+            };
+            walk.then = walk.then.without(signal.into());
+            let (now, phase) = self.is_told(at, signal, To::Process, budget);
+            OfProcess::happens_in_the_family(now, at, process);
+            walk.phase = phase
+        }
+        walk
+    }
     /// The signal is sent, and goes as far as this hold lets it.
     fn is_told(
         &mut self,
@@ -1118,6 +1160,8 @@ impl<S: Sys> Rest<S> {
     pub(crate) fn of(process: Option<&Ref<Process<S>>>, walk: Walk) -> Option<Self> {
         let over = Walk {
             phase: Phase::Over,
+            asks: None,
+            then: SignalSet::EMPTY,
             ..walk
         };
         Rest::of_both(process, over, walk)
@@ -1150,7 +1194,12 @@ impl<S: Sys> OfProcess<S> {
     }
     fn walk(&self, phase: Phase) -> Walk {
         let owner = self.owner();
-        Walk { owner, phase }
+        Walk {
+            owner,
+            phase,
+            asks: None,
+            then: SignalSet::EMPTY,
+        }
     }
     /// The signal is sent to one thread or to the whole process, in this hold of the caller's, or in one of its own.
     pub(crate) fn is_told<H: Level>(
@@ -1180,8 +1229,13 @@ impl<S: Sys> OfProcess<S> {
         );
         self.all.with(at, |all, at| {
             let (now, phase) = all.goes(at, walk.phase, budget);
-            now.happens_to(at, process)?;
-            Ok(self.walk(phase))
+            let walk = Walk { phase, ..walk };
+            if walk.then.is_empty() {
+                now.happens_to(at, process)?
+            } else {
+                Self::happens_in_the_family(now, at, process)
+            }
+            Ok(all.tells_of_its_parent(at, process, walk, budget))
         })
     }
     /// All that is left of a walk, with something `between` two holds.
@@ -1304,10 +1358,12 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<Ref<Thread<S>>, E> {
         self.all.with(at, |all, at| {
             let thread = commit(at)?;
-            let held_back = all.one(maker).held_back;
-            let prev = all
-                .each
-                .insert(place, nth, OfOne::empty(held_back, Some(thread.clone())));
+            let its = all.one(maker);
+            let mut new = OfOne::empty(its.held_back, Some(thread.clone()));
+            if wrong!(AThreadGetsItsCreatorsSignal) {
+                new.at_its_parents_end = its.at_its_parents_end
+            }
+            let prev = all.each.insert(place, nth, new);
             check(prev.is_none(), "a new thread has no signal state yet");
             Ok(thread)
         })
@@ -1533,18 +1589,39 @@ impl<S: Sys> OfProcess<S> {
             S::count(Count::UnknownCall)
         }
     }
-    /// Its parent has ended, and it wants this signal then.
+    /// This thread wants its process to get this when that loses its parent: PR_SET_PDEATHSIG(2const).
+    pub(crate) fn wants_at_its_parents_end<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        signal: AtItsParentsEnd,
+    ) {
+        self.all
+            .with(at, |all, _| all.one_mut(nth).at_its_parents_end = signal)
+    }
+    /// And what that is now.
+    pub(crate) fn at_its_parents_end<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+    ) -> AtItsParentsEnd {
+        self.all.with(at, |all, _| all.one(nth).at_its_parents_end)
+    }
+    /// It has lost its parent. Each of its threads may have asked for a signal then, and all of these come, each for the whole process
+    /// (Linux 6.12, x86-64). The budget pays for each thread that is asked, but for the first one, and for each signal.
     pub(crate) fn hears_of_its_parent(
         &self,
         at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
-        signal: Signal,
         budget: &mut Budget,
     ) -> Option<Rest<S>> {
         self.all.with(at, |all, at| {
-            let (now, phase) = all.is_told(at, signal, To::Process, budget);
-            Self::happens_in_the_family(now, at, process.map(|process| &**process));
-            Rest::of(process, self.walk(phase))
+            let mut walk = self.walk(Phase::Over);
+            walk.asks = Some(all.everybody());
+            all.asks_one(&mut walk);
+            let its = process.map(|process| &**process);
+            let walk = all.tells_of_its_parent(at, its, walk, budget);
+            Rest::of(process, walk)
         })
     }
     /// Its process has ended. A signal can still find it until it has left its family, and no handler would run for that one.

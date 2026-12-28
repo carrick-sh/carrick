@@ -169,7 +169,8 @@ carrick_wire::mistakes! {
         "carrick-guest-linux signal::state::tests::what_crosses_is_as_on_linux" says "what waits in the end"];
     /// A process ends, and each of its children has as many looks in that hold as if it were alone there.
     EachHasItsOwnBudget => [
-        "carrick-guest-linux family::tests::a_parents_end_is_short" says "steps in one hold"];
+        "carrick-guest-linux family::tests::a_parents_end_is_short" says "steps in one hold",
+        "carrick-guest-linux family::tests::a_threads_end_is_told_in_short_holds" says "steps in one hold"];
     /// `kill` goes through thousands of threads, and nobody else has its CPU meanwhile.
     AKillKeepsItsCpu => [
         "carrick-guest-linux family::tests::a_long_kill_gives_its_cpu_away" says "how often it gives its CPU away"];

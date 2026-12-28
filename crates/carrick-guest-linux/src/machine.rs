@@ -36,7 +36,7 @@ pub(crate) fn sysinfo<S: Sys>(
         processes: if wrong!(OnlyWhoeverAsksCounts) {
             1
         } else {
-            kernel.processes_now()
+            kernel.threads_now()
         },
     };
     Ok(args.to.read().put(cx, machine.into())?)
