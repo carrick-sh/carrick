@@ -110,8 +110,9 @@ fn threads() {
     say_where(b"  they sleep ", &two);
     say(b"  wake the bit 4 there ", wake_bits(&SECOND, 4));
     say(b"  the bit 1 where they were ", wake_bits(&FIRST, 1));
-    let woken = until_woken(1, || wake_bits(&SECOND, 1));
-    say(b"  the bit 1 there ", woken);
+    two.wakes(b"  the bit 1 there ", everywhere(), || {
+        wake_bits(&SECOND, 1)
+    });
     say_where(b"  they sleep ", &two);
     two.end(&everywhere());
 
