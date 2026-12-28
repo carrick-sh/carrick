@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-//! Program that sleeps 250 times for 5 ms with `SLEEP`, and reads the page before and after each. It `EXIT`s with 1 if a sleep was ever
-//! shorter than that by the page, and with 0 otherwise.
+//! Program that sleeps 250 times for 0.5 ms with `SLEEP`, and reads the page before and after each. It `EXIT`s with 1 if a sleep was ever
+//! shorter than that by the page, and with 0 otherwise. A page may be 1 ms old, so only the end of a sleep has it written in time.
 //!
 //! Flat position-independent code of at most 256 bytes, for the toy that has a page with the time (`src/toy.rs`). How long the machine has
 //! run lies there at 0x12008, in nanoseconds: 64 bits, and the high 32 of them once more behind them. The calls are as in `toy_token.rs`,
@@ -24,11 +24,11 @@ core::arch::global_asm!(
     "2:",
     "mov r13, [r12]",
     "mov eax, 21",
-    "mov edi, 5000000",
+    "mov edi, 500000",
     "syscall",
     "mov rax, [r12]",
     "sub rax, r13",
-    "cmp rax, 5000000",
+    "cmp rax, 500000",
     "jb 9f",
     "dec ebx",
     "jnz 2b",
@@ -49,8 +49,8 @@ core::arch::global_asm!(
     "mov x20, #0x2008",
     "movk x20, #0x1, lsl #16",
     "mov x19, #250",
-    "mov x22, #0x4b40",
-    "movk x22, #0x4c, lsl #16",
+    "mov x22, #0xa120",
+    "movk x22, #0x7, lsl #16",
     "2:",
     "ldr x21, [x20]",
     "mov x8, #21",
