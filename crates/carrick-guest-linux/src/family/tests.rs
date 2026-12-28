@@ -1472,7 +1472,7 @@ impl Known<Fake> {
 fn hears(got: Got) -> Hears {
     match got {
         Got::Child(pid, how) => {
-            assert_eq!(how, end_of(pid));
+            assert_eq!(how, end_of(pid), "whose end it is");
             Hears::Child(pid.get())
         }
         Got::NotYet => Hears::NotYet,
@@ -3110,6 +3110,38 @@ fn all_go(at: &mut At<'_, Top>, who: &Member<Fake>) {
         [Half::Over, Half::Living].iter().find_map(|half| all.loses_first(*half))
     };
     while who.children.with(at, one).is_some() {}
+}
+/// Two children end, one after the other, and a wait asks for just one of them. If it sleeps already, it hears only of the one that has
+/// just ended, so it can't get the wrong one. If it begins once both have ended, it could.
+#[test]
+fn a_wait_for_one_of_two_that_have_ended() {
+    alone("family::tests::a_wait_for_one_of_two_that_have_ended", || {
+        first_process(|at, first| {
+            for which in 0..2 {
+                for begins_first in [true, false] {
+                    let two = [(); 2].map(|()| has_a_child(at, first));
+                    let [asked, other] = [two[which].pid, two[1 - which].pid];
+                    let sleeper = begins_first.then(|| falls_asleep(at, first, just(asked)));
+                    for one in &two {
+                        goes(one, &mut at.lend(), end_of(one.pid));
+                        own_errands(&mut at.lend())
+                    }
+                    let got = match &sleeper {
+                        Some(sleeper) => sleeper.got.lock().expect("one CPU").take(),
+                        None => asks(at, first, &just(asked)),
+                    };
+                    let rest = asks(at, first, &anybody());
+                    for one in &two {
+                        first.forgets(at, one.pid)
+                    }
+                    let what = ["a new wait", "a sleeper"][usize::from(begins_first)];
+                    let its = |one| Some(Got::Child(one, end_of(one)));
+                    assert_eq!(got, its(asked), "{what} gets the one that it asks for");
+                    assert_eq!(rest, its(other), "and the other one stays")
+                }
+            }
+        })
+    })
 }
 /// Two threads sleep in a wait for anybody. The only child ends, and leaves an orphan that has ended before. Both get one, and only then is
 /// nobody left. A third sleeper hears that.

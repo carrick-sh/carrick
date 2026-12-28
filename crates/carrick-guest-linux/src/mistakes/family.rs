@@ -4,13 +4,21 @@ carrick_wire::mistakes! {
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
         only_waits 0;
     /// A parent waits for a child that still runs, and hears that it has none.
-    LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
+    LivingIsNobody => [
+        "carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears",
+        "carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
     /// A parent waits for one child, and gets the end of another one that ended first.
-    AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
+    AnyChildWillDo => [
+        "carrick-guest-linux family::tests::a_wait_for_one_of_two_that_have_ended" says "a new wait gets the one that it asks for",
+        "carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
     /// Two children have ended, and the first wait gets one of them with the other one's end.
-    TwoSwapTheirEnds => ["carrick-ladder a_storm_on_one_cpu_and_on_many" says "not how this one ended"];
+    TwoSwapTheirEnds => [
+        "carrick-guest-linux family::tests::what_each_wait_hears" says "whose end it is",
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "not how this one ended"];
     /// A child ends, and its parent doesn't wake. Once another one ends it does, and then it sees both.
-    AnEndIsntSeen => ["carrick-ladder a_storm_on_one_cpu_and_on_many" says "somebody waits for what is there"];
+    AnEndIsntSeen => [
+        "carrick-guest-linux family::tests::what_a_sleeper_hears" says "I2: somebody waits for what is there",
+        "carrick-ladder a_storm_on_one_cpu_and_on_many" says "somebody waits for what is there"];
     /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
     /// to this parent first.
     WhoeverEndsFirstIsFirst => [
