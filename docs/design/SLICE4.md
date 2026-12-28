@@ -1137,15 +1137,32 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 
 **What is decided** (director, 2026-12-27):
 
-1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU would keep a few free pages (#5295, paused and not on `main`). When it lands, the rows of `touches` are measured again, and this slice doesn't wait for that.
+1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU would keep a few free pages (#5295, paused and not on `main`). When it lands, the rows of `touches` are measured again, and this slice doesn't wait for that. It stays paused for now: what shells and readers of small files wait for is mostly the kernel's heap for small pieces, which has the same level (`reads-8`: 53% of the CPU time against 14% for free frames, measured with counters). That gets a trace first.
 2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
 3. **The design's second rule says split:** eight processes with a pipe each get under 3 times the rate of one. The first can't be asked yet, because it's about the stress, and that comes with slice 5. But most rows with 8 CPUs wait over 10%.
 
 **This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). The owner decided that with 9.6 in view, and confirmed it on the same day with 24. A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 24 times as long. It's an exception for this one test, and the limit itself stays.
 
-**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds: first fewer holds for each byte, then a lock of its own for `ObjectL`. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
+**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
 
-**What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
+**The order of that work** (director, 2026-12-28, #5146):
+
+1. **First the split:** each lock of `ObjectL` and of `NodeL` becomes a lock of its own, and all others stay one. It lands only with its loom models, and with a list of every `Relaxed` outside `carrick-sync` that says what makes each one safe without the one lock. A pass on an M4 replaces neither.
+2. **Then one kept page in each pipe,** for its next write. An empty pipe may keep it, also when memory is short. But it counts as in use for whoever the pipe belongs to, so that a limit on memory sees it, and a pipe that nobody has written to has none.
+3. **Nothing else until a number asks for it.** That goes for a pipe's turn as one atomic step, for fewer words to a pipe's two sides, and for free pages at each CPU.
+
+Trials on branches that never land say why. Each number is the median of one turn of ten runs, on KVM on x86-64, without counters:
+
+| `bytes-8-alone` | seconds | times Docker's median | rate against one |
+|---|---|---|---|
+| `main` | 7.98, 8.93, 8.98 | 12.7, 20.0, 25.0 | 0.3 |
+| the kept page without the split | 6.04, 6.21 | 16.6, 16.3 | 0.3 |
+| the split | 2.41, 2.43, 2.36 | 6.3, 5.4, 6.6 | 0.8 to 1.0 |
+| **the split and the kept page** | **0.20, 0.22** | **0.72, 0.65** | **7.3 to 7.5** |
+
+Others had some of our CPUs in the first two turns of `main` and in the second one of the split. No loom ran on these branches, so they say what the steps bring, and not that they are right.
+
+**What the numbers of 2026-12-27 don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
 
 **What wasn't measured, and when it is:** `storm` belongs to the stress of slice 5. A Mac's row of `bytes-8-alone` comes with slice 5's work on it. Neither has to be there before this slice closes. Bare KVM isn't needed: carrick and Docker are compared in the same virtual machine (owner, 2026-12-26).
 
