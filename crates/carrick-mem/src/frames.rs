@@ -498,7 +498,7 @@ pub struct Frames<S: Sys> {
     stash: Stash,
 }
 /// `t` fetches some pages in one hold. `f` keeps those that come back as well.
-const TRIAL: u8 = b'f';
+const TRIAL: u8 = b't';
 const MOST: usize = 32;
 struct Few {
     pages: FreeList,
