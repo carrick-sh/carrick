@@ -1262,7 +1262,7 @@ carrick_wire::mistakes! {
         "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
             says "how often `open` takes the kernel's lock"];
     /// Whoever finds no memory needs 4 KiB of the stack to empty the pocket, and the call may have used more than half of it already.
-    APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "bytes of its stack, and nobody should use more"];
+    APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];
     /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of
     /// nothing.
     EachLookBeginsAPocket => ["carrick-ladder a_long_wish_asks_each_busy_cpu_once" says "questions, and the CPU was busy"];
