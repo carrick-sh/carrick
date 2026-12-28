@@ -69,14 +69,13 @@ pub(crate) fn clock_gettime<S: Sys>(
     };
     Ok(to.put(cx, time)?)
 }
-/// What the clock of a process or a thread shows. EINVAL if nobody is called so, or if it's a thread of another process. That of a process
-/// that has ended comes with the times of children, in slice 5.
+/// What the clock of a process or a thread shows. EINVAL if nobody is called so, or if it's a thread of another process.
 fn has_worked<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     CpuClock { whose, counts }: CpuClock,
     asks: Asks,
-) -> Result<Duration, Early> {
+) -> Result<Duration, Errno> {
     let (member, caller) = (&me.process.family.member, me.family.called.tid());
     let is_my_own = match whose {
         Worker::Thread(who) => who.is_none_or(|who| who == caller) || wrong!(AnyThreadsClockIsMine),
@@ -90,7 +89,7 @@ fn has_worked<S: Sys>(
         match who.ok_or(Errno::EINVAL)? {
             Works::Process(process) => cx.kernel().used(&process, &mut cx.at.lend()).time,
             Works::Thread(thread) => thread.used(&mut cx.at).time,
-            Works::HasEnded => return Err(Early::Unwritten),
+            Works::Over(worked) => worked,
         }
     };
     if wrong!(AnyTimeIsCpuTime) {

@@ -26,7 +26,7 @@ That means: programs with threads run, whether they use glibc or musl. Threads w
 
 - Go programs. Their runtime ends itself if it can't have `epoll` *(asked)*, and that is slice 5's. So is `pthread_cancel`, which needs a signal's handler.
 - Mutexes that lend their owner a priority (`PTHREAD_PRIO_INHERIT`). glibc's `pthread_mutex_init` says "not supported" then, and goes on *(asked)*.
-- Choosing the CPUs of another thread or process, and how long ended children have worked. Both are slice 5's (owner, 2026-12-27).
+- Choosing the CPUs of another thread or process. That is slice 5's (owner, 2026-12-27). How long ended children have worked was, too, and came early (#5146).
 - `sort` with too small a buffer for its input. It writes temporary files, and nothing can be written before slice 6 (1.1, item 7).
 
 ### 1.1 What I found, and what it changes
@@ -846,11 +846,11 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be. Only for the caller itself: another thread or process is slice 5's (owner, 2026-12-27) |
 | `sched_getaffinity` | the thread's own set, in place of slice 3's "all". A new thread and a child get their maker's |
 | `getcpu` | the CPU, and node 0. Either place may be null |
-| `getrusage` | for the process and the thread: both times, the most memory, faults, and how often it slept or gave way. All of these are counted in the holds that count the time (`worked.rs`), and a process has the most memory of all that it ever was. `sched_yield` gives way (`ru_nivcsw`), if there is somebody else, and a wait that doesn't come to a sleep is nothing *(both asked)*. A forked child has had as much memory as its parent has at that moment *(asked)*. A thread that has gone still counts for its process *(asked)*. The other fields are 0 |
-| the times in `wait4` and `waitid`, `RUSAGE_CHILDREN`, and the clock of a process that has ended | slice 5: the time of children that have ended has moved there (owner, 2026-12-27) |
-| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. By its number a program sees the clock of any living process in its container, and of each thread of its own process *(asked)* |
+| `getrusage` | for the process, the thread, and the children that somebody has waited for: both times, the most memory, faults, and how often it slept or gave way. All of these are counted in the holds that count the time (`worked.rs`), and a process has the most memory of all that it ever was. `sched_yield` gives way (`ru_nivcsw`), if there is somebody else, and a wait that doesn't come to a sleep is nothing *(both asked)*. A forked child has had as much memory as its parent has at that moment *(asked)*. A thread that has gone still counts for its process *(asked)*. The other fields are 0 |
+| the times in `wait4` and `waitid` | the same |
+| `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. By its number a program sees the clock of any process in its container, without its children's time, until somebody has waited for it, and of each thread of its own process *(asked)* |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` are slice 5's now (owner, 2026-12-27). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` are slice 5's now (owner, 2026-12-27), and the last two pass already. On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 
@@ -1324,7 +1324,7 @@ cargo run --locked --release -p carrick-ladder --bin against-docker -- --cpus=4 
 
 - Line 494: a thread clears its word *if somebody else has the memory*, and there is no reserve.
 - Line 723 (M2): one look at the word under the bucket's lock. If the page isn't readable there, bring it, and look again.
-- Line 758: also `sched_setaffinity` and `getcpu`, `sched_yield` if slice 2 leaves it (it's unwritten on `main`, `process.rs:238`), the processor time in `clock_gettime` (in `wait4` and `waitid` it is slice 5's). `clocknanosleepcpu` has one part that waits for slice 5.
+- Line 758: also `sched_setaffinity` and `getcpu`, `sched_yield` if slice 2 leaves it (it's unwritten on `main`, `process.rs:238`), the processor time in `clock_gettime` (and in `wait4` and `waitid`). `clocknanosleepcpu` has one part that waits for slice 5.
 - Line 838: `sort --parallel=4 -S 600M`, and Go's allocator goes to slice 5 (question 1). In its place `trees`.
 - Lines 879 to 885: no "stealing", and `kill` has long had more than SIGKILL.
 - Line 1040: `RLIMIT_NPROC` holds nobody before slice 7, and a container's own limit comes now (question 2).
@@ -1423,7 +1423,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 It closes when
 
 - the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
-- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Four of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`. Those that choose the CPUs of another thread run already,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Four of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`. The four run already, and so do those of ours that choose the CPUs of another thread,
 - the exact counts of 4.16 hold,
 - the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,

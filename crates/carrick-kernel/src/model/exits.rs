@@ -7,7 +7,10 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, waits_as, waits_by, who_is},
+    family::{
+        Its, Leaves, Program, add, launch, leaves_with, put_off, used_by, waits_as, waits_by,
+        who_is,
+    },
     linux_family::{Called, Got, Member, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
@@ -16,7 +19,7 @@ use super::{
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::Cx;
+use crate::{Cx, Spent};
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
     Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
@@ -28,6 +31,7 @@ scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, ONE>, Some(2), Some(2);
     a_wait_for_a_parent_and_then_its_child = a_parent_and_its_child::<ByNumber, ONE>, Some(2), Some(2);
     a_wait_beside_two_parents = two_parents::<ONE>, Some(2), Some(1);
+    two_wait_for_one = two_wait_for_one::<ONE>, Some(2), Some(2);
     a_fork_beside_orphans = a_fork_beside_orphans::<ONE>, Some(2), Some(2);
     what_one_has_seen_is_so_for_all = what_one_has_seen::<ONE>, Some(2), Some(2);
     an_exec_beside_the_parents_end = an_exec_beside_the_parents_end::<ONE>, None, None;
@@ -59,7 +63,7 @@ fn pid(number: u32) -> Pid {
 /// Each ends with its own number.
 pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
-    Got::Child(pid(number), Status::Exited(code))
+    Got::Child(pid(number), Status::Exited(code), used_by(pid(number)))
 }
 /// As `wait4` waits without any options.
 pub fn usual() -> WaitOptions {
@@ -82,10 +86,15 @@ pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, s
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
     let got = its.waits(cx, Whom::Everybody, usual());
-    let Got::Child(who, _) = got else {
+    let Got::Child(who, how, spent) = got else {
         panic!("a child is there, and its parent hears of nobody")
     };
-    assert_eq!(got, has_ended(who.get()), "how it has ended");
+    let code = ExitCode::new(who.get()).expect("a code");
+    assert_eq!(how, Status::Exited(code), "how it has ended");
+    // It may have waited for children of its own, and those are in there too.
+    let has = |spent: Spent| spent.usage.faults.0;
+    let its_own = has(used_by(who));
+    assert_eq!(has(spent) & its_own, its_own, "what it has used");
     who.get()
 }
 fn everybody_was_heard_of<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
@@ -161,6 +170,51 @@ fn a_parent_and_its_child<W: Asks, const ONE: bool>() {
         W::hears_of_both(cx, its);
         everybody_was_heard_of(cx, its);
         drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// Two threads of process 1 wait for its child 2 at the same moment. One of them gets it, and what it has used counts once. A process has
+/// only one thread in this model, so the second one is child 3's, and waits for its parent. How it ends says what it got.
+fn two_wait_for_one<const ONE: bool>() {
+    const HAS_IT: u32 = 1;
+    const HAS_NOBODY: u32 = 0;
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        beside::<ONE>(run_all::<ONE>);
+        join_all::<ONE>();
+        its.forks(cx, |cx, its| {
+            let parent = who_is(its.member(), pid(1));
+            let got = waits_as(&parent, cx, Whom::One(pid(2)), at_once());
+            leaves_with(
+                cx,
+                if got == has_ended(2) {
+                    HAS_IT
+                } else {
+                    HAS_NOBODY
+                },
+            )
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        join_all::<ONE>();
+        let counts = its.member().waited_for(&mut cx.at);
+        assert_eq!(
+            counts,
+            used_by(pid(2)),
+            "what one child has used counts once"
+        );
+        let theirs = if got == has_ended(2) {
+            HAS_NOBODY
+        } else {
+            HAS_IT
+        };
+        let code = ExitCode::new(theirs).expect("a code");
+        assert_eq!(
+            its.waits(cx, Whom::Everybody, usual()),
+            Got::Child(pid(3), Status::Exited(code), used_by(pid(3))),
+            "one of the two gets it"
+        );
+        everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
 }
@@ -455,7 +509,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
         join_all::<ONE>();
         drop(rest);
         let mut all = vec![];
-        while let Got::Child(who, _) = its.waits(cx, Whom::Everybody, at_once()) {
+        while let Got::Child(who, ..) = its.waits(cx, Whom::Everybody, at_once()) {
             all.push(who.get())
         }
         let last = if KILLS { 4 } else { 3 };

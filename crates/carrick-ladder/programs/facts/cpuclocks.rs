@@ -7,9 +7,12 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case::plain("cpuclocks"))
         },
-        // What a child that has ended has used comes in slice 5, with all the times of children (owner, 2026-12-27).
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what its child has used, also if that has come to nothing, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "cpuclocks-ended",
                 args: &["ended"],

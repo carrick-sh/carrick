@@ -14,6 +14,7 @@
               thread has two partners: that thread, and whoever has the lock"
 )]
 use crate::CpuSet;
+use carrick_arch::Pages;
 use carrick_sync::AtomU64;
 use carrick_wire::{CpuId, Ticks, check, must, wrong};
 use core::{
@@ -129,6 +130,42 @@ impl Usage {
         switches: Switches::NONE,
     };
 }
+/// All that a process has used, or several of them together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spent {
+    pub usage: Usage,
+    /// The most memory that one of them had at one time.
+    pub most: Pages,
+}
+impl Spent {
+    pub const NOTHING: Spent = Spent {
+        usage: Usage::NOTHING,
+        most: Pages(0),
+    };
+    /// What both have used. They may have had their memory one after the other, so that isn't added up.
+    pub fn and(self, other: Spent) -> Spent {
+        let (one, two) = (self.usage, other.usage);
+        let (Pages(its), Pages(others)) = (self.most, other.most);
+        Spent {
+            usage: Usage {
+                time: Used {
+                    program: more(one.time.program, two.time.program),
+                    kernel: more(one.time.kernel, two.time.kernel),
+                },
+                faults: one.faults.and(two.faults),
+                switches: Switches {
+                    slept: one.switches.slept.and(two.switches.slept),
+                    gave_way: one.switches.gave_way.and(two.switches.gave_way),
+                },
+            },
+            most: if wrong!(PeaksAreAddedUp) {
+                Pages(its.saturating_add(others))
+            } else {
+                Pages(its.max(others))
+            },
+        }
+    }
+}
 fn more(sum: Ticks, by: Ticks) -> Ticks {
     Ticks(sum.0.saturating_add(by.0))
 }
@@ -228,6 +265,9 @@ pub(crate) struct Account {
     /// What was last said. The program's share is read beside the thread that changes it, so it may be off by a moment. And the CPU
     /// that asked last may be ahead of the one that asks now. This keeps either half from going back.
     shown: Cell<Usage>,
+    /// Its last thread has said what the process has used, and nothing counts after that. So its clock stands still from there on, and never
+    /// shows more than its parent hears.
+    closed: Cell<Option<Usage>>,
     /// Where its threads run just now.
     on: Cell<CpuSet>,
 }
@@ -241,6 +281,7 @@ impl Account {
             faults: Cell::new(HowOften::NEVER),
             switches: Cell::new(Switches::NONE),
             shown: Cell::new(Usage::NOTHING),
+            closed: Cell::new(None),
             on: Cell::new(CpuSet::EMPTY),
         }
     }
@@ -253,6 +294,9 @@ impl Account {
         runs: impl Iterator<Item = &'s Worked>,
         clock: impl Fn() -> Ticks,
     ) -> Usage {
+        if let Some(last) = self.closed.get() {
+            return last;
+        }
         let (mut all, mut program) = (self.all.get(), self.program.get());
         let mut faults = self.faults.get();
         for worked in runs {
@@ -275,6 +319,12 @@ impl Account {
         };
         self.shown.set(usage);
         usage
+    }
+    /// It has used so much, and no more from now on.
+    pub(crate) fn closes(&self, last: Usage) {
+        if !wrong!(AClockGoesOnAfterTheLastCount) {
+            self.closed.set(Some(last))
+        }
     }
     /// One of its threads has left a CPU, and this is what it did there.
     fn hears(&self, part: Usage, leaves: Leaves) {
@@ -715,6 +765,18 @@ mod tests {
         world.has_worked(130, 50, "the one that is behind asks after it");
         world.leaves(0, 200);
         world.has_worked(140, 100, "in the end only its own CPU counts");
+    }
+    /// Its last thread says what the process has used, and then still runs for a while.
+    #[test]
+    fn nothing_counts_after_the_last_count() {
+        let mut world = World::new(1);
+        world.is_ready(0, 0);
+        world.is_taken(0, 100);
+        let last = world.queue.closes(world.account, || Ticks(150));
+        assert_eq!(last.time.all(), Ticks(50), "the last count");
+        world.has_worked(180, 50, "while its last thread still runs");
+        world.leaves(0, 200);
+        world.has_worked(300, 50, "once that has gone");
     }
     /// Another thread of its process asks from a CPU that is ahead, and then it asks itself.
     #[test]
