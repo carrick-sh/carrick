@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     /// A cancelled run was for a look, so nobody can have kicked the CPU.
     ALookTakesTheKick => ["carrick-hvf adapter::look::a_look_takes_no_kick"
         says "a look took a kick"] only_on "aarch64";
+    /// Only a cancelled run has a look at who asks. An exit that comes just as the CPU rings may be used up by the ring.
+    OnlyACancelledRunAnswers => ["carrick-hvf adapter::look::a_question_waits_for_no_exit"
+        says "the CPU went back in first"] only_on "aarch64";
     /// The stack pointer is the one for level 0, whichever the CPU uses.
     ALookTakesTheProgramsStack => ["carrick-hvf adapter::look::a_look_says_where_each_cpu_is"
         says "register 31"] only_on "aarch64";

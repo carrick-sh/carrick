@@ -175,6 +175,17 @@ impl Cpu for HvfCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         loop {
+            // Both are asked for before every entry, whatever ended the last run: its reason may be a ring, although an exit was sent for a look
+            // or a kick at the same moment. The answer comes first and leaves `wanted` alone, so a kick is found right after it. The other way
+            // round, a kick would leave with the look unanswered.
+            if !wrong!(OnlyACancelledRunAnswers)
+                || self.exit_reason() == hv_exit_reason_t::CANCELED as u32
+            {
+                self.vm.lookout.answer(self.seat.id(), || self.sees());
+            }
+            if wrong!(ALookTakesTheKick) {
+                self.vm.kick_of(self.seat.id()).wanted();
+            }
             if self.vm.kick_of(self.seat.id()).wanted() {
                 return Stop::Kicked;
             }
@@ -184,13 +195,7 @@ impl Cpu for HvfCpu {
             }
             self.vm.exits.fetch_add(1, Relaxed);
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
-                // A look, a kick, both at once, or the rest of one that was taken before it got here. The answer comes first and leaves `wanted`
-                // alone, so a kick is found right after it. The other way round, a kick would take the look's only way out.
-                self.vm.lookout.answer(self.seat.id(), || self.sees());
-                if wrong!(ALookTakesTheKick) {
-                    self.vm.kick_of(self.seat.id()).wanted();
-                }
-                continue;
+                continue; // a look, a kick, or the rest of one that was taken before it got here
             }
             match self.left() {
                 // Straight back in, after the instruction.

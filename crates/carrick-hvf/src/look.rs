@@ -1,11 +1,13 @@
 //! Where a CPU is just now, for whoever samples the kernel (#5429).
 //!
-//! `hv_vcpus_exit` brings the CPU out, and its own thread reads the registers: Apple allows that nowhere else. While nobody asks, nothing of
-//! this runs, because only a cancelled run looks for a question.
+//! `hv_vcpus_exit` brings the CPU out, and its own thread reads the registers: Apple allows that nowhere else. While nobody asks, a look costs
+//! each entry one lock that nobody else wants.
 //!
-//! **A look takes nobody's kick and nobody's wake.** `wanted` alone says that somebody has kicked the CPU. A look neither sets it nor takes it, and
-//! each cancelled run goes back to where `run` asks for it before the guest goes on. An interrupt never passes through this process: it
-//! waits in the hypervisor's controller, and ends the next WFI at once.
+//! **A look takes nobody's kick and nobody's wake.** `wanted` alone says that somebody has kicked the CPU. A look neither sets it nor takes it. An
+//! interrupt never passes through this process: it waits in the hypervisor's controller, and ends the next WFI at once.
+//!
+//! **An exit only makes the CPU come out, and says nothing.** The CPU looks for a question and for a kick before every entry, whatever the last
+//! run ended for. So it doesn't matter if one exit serves both, or if a run that ends for a ring uses it up.
 //!
 //! **It ends the sleep of an idle CPU,** which then stands right behind its WFI (measured 2,000 times out of 2,000 on an M4). Arm lets a WFI
 //! end for any reason, so whoever sleeps looks again whether there is work, and our kernel does. The hypervisor doesn't say that a CPU slept.
