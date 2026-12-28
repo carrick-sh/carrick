@@ -1,7 +1,7 @@
 {
   "program": "faults",
   "arch": "aarch64",
-  "program_sha256": "889d7c593f31a477fff10b5847a80f152c648a346269660838f99a70b82282f9",
+  "program_sha256": "a015aa20d398ce8f0ca7437a2882333528aba737e5e17f618e451440db5130cf",
   "args": [
     "instructions"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "923418a1e51b9b548794315be8f28974a973e31b46a88dd023e5b24a70258628",
+    "by_sha256": "c3dc08c1f633c994f1d2d8c3661fa86cefd97848b8ba8d97ffd89b2446813291",
     "noticed": [
       64,
       134,

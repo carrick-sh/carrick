@@ -1,11 +1,11 @@
 {
   "program": "faults",
   "arch": "x86_64",
-  "program_sha256": "5da9721edd7b8ec826d5d8878e78e4efa38a1dd439431f60949a335065e35df7",
+  "program_sha256": "2757b1af5f24b8502212d8ec1dc34cea4d55e071e53fb622228f170ce738128f",
   "args": [
     "instructions"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2dbc4c074ab248c5f80763f30c77d04a8936ca32fe56e3c32849e0f971e308e2",
+    "by_sha256": "1cbfd846ff38aeabbfb76bb6b69564334664e2e344b6cbcdbb997313153539e4",
     "noticed": [
       1,
       9,
