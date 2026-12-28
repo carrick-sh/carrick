@@ -5,8 +5,8 @@
 //! here would show anything.
 use super::{
     machine::{
-        beside, catches_up, idle_until_wake, reach, register_wake, runs, sets_pockets, start_with,
-        wait_for, wake_cpu,
+        beside, catches_up, idle_until_wake, join_the_last, reach, register_wake, runs,
+        sets_pockets, start_with, wait_for, wake_cpu,
     },
     memory::{Frame, pocket_over, take},
     platform::{Loom, World, top, whole},
@@ -168,7 +168,7 @@ fn without_a_bit<const SHIPS: bool>() {
     pocket_over(all)
 }
 /// CPUs 0 and 2 want two neighbours each, and there are none. But 12 pages are free, so there is enough for a pocket. CPU 1 has a page on its list,
-/// and gets no bit as that comes back: whoever is second in line would wait for its pocket, and nobody would ask for that.
+/// and gets no bit if that comes back while they stand in line: whoever is second would wait for its pocket, and nobody would ask for that.
 fn beside_a_line<const SHIPS: bool>() {
     let Start {
         world,
@@ -189,12 +189,14 @@ fn beside_a_line<const SHIPS: bool>() {
         let two = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(2));
         assert!(two.is_err(), "no two of them are neighbours");
     };
+    let over = Arc::new(AtomicBool::new(false));
+    let its = Arc::clone(&over);
     beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
         drop(last);
         reach::<SHIPS>(1);
-        drains::<SHIPS>();
+        answers_until::<SHIPS>(&its)
     });
     beside::<SHIPS>(move || {
         runs(world.me(2));
@@ -202,6 +204,9 @@ fn beside_a_line<const SHIPS: bool>() {
     });
     wait_for::<SHIPS>(1);
     wants_two();
+    join_the_last::<SHIPS>();
+    over.store(true, SeqCst);
+    wake_cpu(1);
     drop((rest, halves));
     pocket_over(all)
 }
