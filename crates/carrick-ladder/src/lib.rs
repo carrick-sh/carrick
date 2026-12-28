@@ -323,8 +323,8 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     pages.with(at, |_, at| object.with(&mut at.lend::<Drain>(), |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(at, |_, at| members.with(&mut at.lend::<Drain>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
@@ -332,8 +332,8 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     object.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     members.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
