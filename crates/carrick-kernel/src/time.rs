@@ -3,11 +3,15 @@
 use crate::Kernel;
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
-use carrick_sync::{At, Gate, ObjectL, State, Top};
-use carrick_wire::{
-    BootRecord, Setting, WallClock, WallDeadline, WallTime, WallVersion, must, wrong,
+use carrick_sync::{
+    At, Clock, Current, Drain, Ended, Gate, Keep, Law, Level, Locked, MayWaitForever, Node, ObjectL,
+    Observer, Others, Platform, Spin, State, TimerL, Timers, Top, Until, Watch, WatchL, Won,
+    wait_any_of,
 };
-use core::{num::NonZeroU64, time::Duration};
+use carrick_wire::{
+    BootRecord, Setting, WallClock, WallDeadline, WallTime, must, wrong,
+};
+use core::{num::NonZeroU64, pin::pin, time::Duration};
 
 /// Registers a thread as a wall-clock sleeper in [`WallClock`] for the duration of its wait.
 /// Dropping this guard decrements the waiter count.
@@ -18,161 +22,140 @@ impl Drop for WallWaitGuard<'_> {
     }
 }
 
-/// Waiters sleeping until a wall-clock time. Each waiter notes under [`ObjectL`] which
-/// [`WallVersion`] its deadline was computed with; the single waker (`control`) advances `latest`
-/// and wakes older waiters in chunks of 32 per lock hold so many sleepers never cause
-/// one long hold of [`ObjectL`].
-pub struct WallWaiters {
-    latest: WallVersion,
-    /// `None` at rest (no walk in progress). `Some(left)` during a `wake_older` walk, where `left`
-    /// is how many more sleepers may be woken in this hold (`0` means this chunk's budget is spent).
-    ///
-    /// Bare: a count of waiters to wake in one hold.
-    walking: Option<u32>,
-    /// Number of `State::ready` checks made by `settle`/`enrol` (excludes debug-only `audit`).
-    #[cfg(test)]
-    looks: core::sync::atomic::AtomicUsize,
+/// The wall clock as a gate: whoever waits for a time on it waits here, in the order of their times. If somebody sets the clock, nobody
+/// here wakes for that. Only [`WallTimes`]' one alarm moves.
+pub struct Wall {
+    /// What the clock showed when somebody looked last. It may go back.
+    now: WallTime,
+    /// Bare: how many may still go in this hold.
+    left: u32,
 }
-impl WallWaiters {
-    pub(crate) const CHUNK: u32 = 32;
-    pub(crate) fn new() -> Self {
-        WallWaiters {
-            latest: WallVersion(0),
-            walking: None,
-            #[cfg(test)]
-            looks: core::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn take_looks(&self) -> usize {
-        self.looks.swap(0, core::sync::atomic::Ordering::Relaxed)
-    }
-    fn is_ready(&self, want: &WallVersion) -> bool {
-        if wrong!(WallNumberIgnored) {
-            return false;
-        }
-        want.is_older_than(self.latest) && self.walking.is_none_or(|left| left > 0)
-    }
-    /// `true` if `version` is already older than this gate's `latest` setting, meaning a late
-    /// waiter must re-read the setting instead of inserting into the sorted queue.
-    pub fn is_older_than_latest(&self, version: WallVersion) -> bool {
-        version.is_older_than(self.latest)
-    }
-    /// Enrols `owner` in `gate` only if `version` is not older than `gate`'s current `latest`.
-    /// Returns `false` if the clock setting has already advanced past `version` so the caller
-    /// re-reads the setting instead of inserting an old version into the sorted queue.
-    #[must_use]
-    pub(crate) fn enrol_if_current<
-        O: carrick_sync::Observer<WallWaiters>,
-        P: carrick_sync::Platform,
-        H: carrick_sync::Level,
-    >(
-        gate: &Gate<WallWaiters, ObjectL, P>,
-        at: &mut At<'_, H>,
-        owner: &O::Ref,
-        node: fn(&O) -> &carrick_sync::Node<WallWaiters, ObjectL, P>,
-        version: WallVersion,
-    ) -> bool {
-        gate.enrol_if(at, owner, node, version, |w, want| {
-            !w.is_older_than_latest(*want)
-        })
-    }
-    /// Loops calling `read()` until `read()` returns `Err(done)` or `gate` accepts
-    /// [`Self::enrol_if_current`] (re-reading whenever the clock setting has already advanced).
-    /// Shared by `futex.rs` and the loom model so the refusal-retry rule lives in one place.
-    pub(crate) fn arm_wait<O, P, H, T>(
-        gate: &Gate<WallWaiters, ObjectL, P>,
-        at: &mut At<'_, H>,
-        owner: &O::Ref,
-        node: fn(&O) -> &carrick_sync::Node<WallWaiters, ObjectL, P>,
-        mut read: impl FnMut() -> Result<(WallVersion, T), T>,
-    ) -> T
-    where
-        O: carrick_sync::Observer<WallWaiters>,
-        P: carrick_sync::Platform,
-        H: carrick_sync::Level,
-    {
-        loop {
-            match read() {
-                Err(done) => return done,
-                Ok((version, out)) => {
-                    if Self::enrol_if_current(gate, at, owner, node, version)
-                        || wrong!(WallRefusalIgnored)
-                    {
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-    /// Wakes all waiters whose [`WallVersion`] is older than `read_latest()` in chunks of
-    /// [`Self::CHUNK`] per lock hold, calling `pause` between holds.
-    pub(crate) fn wake_older<P: carrick_sync::Platform>(
-        gate: &Gate<WallWaiters, ObjectL, P>,
-        at: &mut At<'_, Top>,
-        mut read_latest: impl FnMut() -> WallVersion,
-        mut pause: impl FnMut(&mut At<'_, Top>),
-    ) {
-        loop {
-            let latest = read_latest();
-            gate.with(at, |w, _| {
-                if w.latest.is_older_than(latest) {
-                    w.latest = latest;
-                }
-                w.walking = Some(WallWaiters::CHUNK);
-            });
-            let done = gate.with(at, |w, _| {
-                if wrong!(WallWalkStopsAtOneChunk) {
-                    w.walking = Some(0);
-                    return true;
-                }
-                let done = w.walking.is_none_or(|left| left > 0);
-                if done {
-                    w.walking = None;
-                }
-                done
-            });
-            if done {
-                return;
-            }
-            pause(at);
-        }
-    }
-}
-impl State for WallWaiters {
+impl State for Wall {
     type Shared = ();
-    type Want = WallVersion;
+    type Want = WallTime;
     type Got = ();
-    const NAME: &'static str = "wall clock";
+    const NAME: &'static str = "the wall clock";
     const SORTED: bool = true;
-    fn cmp_want(a: &WallVersion, b: &WallVersion) -> core::cmp::Ordering {
-        if a.is_older_than(*b) {
-            core::cmp::Ordering::Less
-        } else if b.is_older_than(*a) {
-            core::cmp::Ordering::Greater
-        } else {
-            core::cmp::Ordering::Equal
-        }
+    fn cmp_want(a: &WallTime, b: &WallTime) -> core::cmp::Ordering {
+        a.cmp(b)
     }
-    fn ready(&self, _: &(), want: &WallVersion) -> bool {
-        #[cfg(test)]
-        self.looks
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.is_ready(want)
+    fn ready(&self, _: &(), want: &WallTime) -> bool {
+        self.left > 0 && self.now >= *want
     }
-    fn ready_for_audit(&self, _: &(), want: &WallVersion) -> bool {
-        self.is_ready(want)
-    }
-    fn take(&mut self, _: &(), _: &WallVersion) {
-        if let Some(left) = &mut self.walking {
-            *left = left.saturating_sub(1);
-        }
+    fn take(&mut self, _: &(), _: &WallTime) {
+        self.left = self.left.saturating_sub(1)
     }
     fn is_over(&self) -> bool {
-        if wrong!(WallWaitersNeverOver) {
-            return false;
+        self.left == 0
+    }
+}
+/// How the wall clock is read, and which tick a time on it is.
+pub trait Reads: Send + Sync + 'static {
+    fn shows(&self) -> WallTime;
+    fn when(&self, wall: WallTime) -> WallDeadline;
+}
+/// Everybody who waits for a time on the wall clock, and the one alarm that rings for the first of them.
+pub struct WallTimes<C: Reads, P: Platform> {
+    pub(crate) gate: Gate<Wall, ObjectL, P>,
+    clock: C,
+    set: Locked<Set<P>, WatchL, P>,
+    pub(crate) node: Node<Clock, TimerL, P>,
+}
+/// When the alarm rings, and at which CPU's clock it waits. It may ring too early, and then it is set again.
+pub(crate) struct Set<P: Platform>(Option<(Ticks, &'static Timers<P>)>);
+impl<P: Platform> Law for Set<P> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// It's never freed.
+pub struct ForEver<T: 'static>(&'static T);
+impl<T> Clone for ForEver<T> {
+    fn clone(&self) -> Self {
+        ForEver(self.0)
+    }
+}
+impl<T> core::ops::Deref for ForEver<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+// SAFETY: it's there for ever, so there is nothing to count.
+unsafe impl<T: Sync> Keep<T> for ForEver<T> {
+    fn into_raw(self) -> core::ptr::NonNull<T> {
+        self.0.into()
+    }
+    unsafe fn from_raw(raw: core::ptr::NonNull<T>) -> Self {
+        // SAFETY: it came from a `&'static`.
+        ForEver(unsafe { raw.as_ref() })
+    }
+}
+impl<C: Reads, P: Platform> Observer<Clock> for WallTimes<C, P> {
+    type Ref = ForEver<Self>;
+    fn granted(this: &ForEver<Self>, at: &mut At<'_, Drain>, (): ()) {
+        this.0.reckons(at, true)
+    }
+}
+impl<C: Reads, P: Platform> WallTimes<C, P> {
+    /// So many go in one hold.
+    pub(crate) const CHUNK: u32 = 32;
+    pub(crate) fn new(clock: C) -> Self {
+        WallTimes {
+            gate: Gate::new(Wall {
+                now: WallTime(i64::MIN),
+                left: 0,
+            }),
+            clock,
+            set: Locked::new(Set(None)),
+            node: Node::new(),
         }
-        self.walking.is_none_or(|left| left == 0)
+    }
+    /// For the idle check.
+    pub(crate) fn rings_at<H: Level>(&self, at: &mut At<'_, H>) -> Option<&'static Timers<P>> {
+        self.set.with(at, |set, _| set.0.map(|(_, clock)| clock))
+    }
+    /// Lets go whoever's time has come, and sets the alarm for the next one. Right whoever calls it, and however often: after somebody has
+    /// joined or left, once the clock was set, and as the alarm rings.
+    pub(crate) fn reckons<H: Level>(&'static self, at: &mut At<'_, H>, has_rung: bool) {
+        self.set.with(at, |set, at| {
+            let now = self.clock.shows();
+            self.gate.with(at, |wall, _| {
+                wall.now = now;
+                wall.left = Self::CHUNK
+            });
+            let first = self.gate.first(at);
+            let rings = match first.map(|first| self.clock.when(first)) {
+                None | Some(WallDeadline::Never) => None,
+                // More than go in one hold. The others go at the next drain point.
+                Some(WallDeadline::Reached) => Some(Ticks(0)),
+                Some(WallDeadline::At(tick)) => Some(tick),
+            };
+            if !has_rung && let (Some((old, _)), Some(rings)) = (&set.0, rings) && *old <= rings {
+                return;
+            }
+            if let Some((_, clock)) = set.0.take() {
+                let _ = clock.withdraw(at, &self.node);
+            }
+            if let Some(rings) = rings {
+                let clock = P::clock();
+                clock.enrol(at, &ForEver(self), |all: &Self| &all.node, rings);
+                set.0 = Some((rings, clock))
+            }
+        })
+    }
+}
+/// The machine's own.
+pub struct TheWall<S>(Times, core::marker::PhantomData<fn() -> S>);
+impl<S: Sys> Reads for TheWall<S> {
+    fn shows(&self) -> WallTime {
+        self.0.at(S::A::now()).wall
+    }
+    fn when(&self, wall: WallTime) -> WallDeadline {
+        self.0.wall.get().when(wall, S::A::now(), self.0.hz)
+    }
+}
+impl<S> TheWall<S> {
+    pub(crate) fn new(times: Times) -> Self {
+        TheWall(times, core::marker::PhantomData)
     }
 }
 
@@ -279,89 +262,55 @@ impl<S: Sys> Kernel<S> {
         let left = then.0.checked_sub(self.now().since_zero)?;
         (!left.is_zero()).then_some(left)
     }
-    /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
-    /// worked out with, using a single reading of the counter so a slowing or stepping clock
-    /// cannot make a sleep end early.
-    pub fn wall_deadline(&self, wall: WallTime) -> (WallDeadline, WallVersion) {
-        let mut now = S::A::now();
-        if wrong!(EachCpuHasItsOwnTime) {
-            now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
-        }
-        let (setting, version) = if wrong!(WallIsForgotten) {
-            (Setting::always(WallTime(0)), WallVersion(0))
-        } else {
-            self.times.wall.get_versioned()
-        };
-        (setting.when(wall, now, self.times.hz), version)
-    }
-    /// Registers the calling thread as a wall-clock sleeper and executes the full fence pairing
-    /// with the host's [`WallClock::has_waiters`]. Must be called before [`wall_deadline`](Self::wall_deadline).
-    pub fn enter_wall_wait(&self) -> WallWaitGuard<'_> {
-        self.times.wall.enter_wait();
-        WallWaitGuard(self.times.wall)
-    }
-    /// The gate that wakes wall-clock sleepers when the host moves the wall clock ahead.
-    pub fn wall_waiters(&self) -> &Gate<WallWaiters, ObjectL, S> {
-        &self.wall_waiters
-    }
-    /// Enrols `thread` in [`Self::wall_waiters`] for `version` if `version` is not already older
-    /// than the gate's `latest`. Returns `false` if the caller must re-read the wall clock setting.
-    #[must_use]
-    pub fn enrol_wall_wait<H: carrick_sync::Level>(
+    /// Waits at `gate`, and until the wall clock shows `wall`.
+    pub fn wait_until_wall<T: State, L: Spin, H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
-        thread: &carrick_mem::Ref<crate::Thread<S>>,
-        version: WallVersion,
-    ) -> bool {
-        WallWaiters::enrol_if_current(
-            &self.wall_waiters,
-            at,
-            thread,
-            |t: &crate::Thread<S>| &t.wall_node,
-            version,
-        )
-    }
-    /// Computes the wall-clock deadline for `wall` and enrols `thread` in [`Self::wall_waiters`]
-    /// with the matching version, re-reading if the setting advanced before the lock was taken.
-    pub fn arm_wall_wait<H: carrick_sync::Level>(
-        &self,
-        at: &mut At<'_, H>,
-        thread: &carrick_mem::Ref<crate::Thread<S>>,
+        me: &Current<'_, S>,
+        gate: &Gate<T, L, S>,
+        until: Until,
         wall: WallTime,
-    ) -> WallDeadline {
-        WallWaiters::arm_wait(
-            &self.wall_waiters,
-            at,
-            thread,
-            |t: &crate::Thread<S>| &t.wall_node,
-            || {
-                let (deadline, version) = self.wall_deadline(wall);
-                if matches!(deadline, WallDeadline::Reached) {
-                    Err(deadline)
-                } else {
-                    Ok((version, deadline))
-                }
-            },
-        )
+        want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
+    ) -> Result<Result<T::Got, Ended>, E> {
+        self.times.wall.enter_wait();
+        let _guard = WallWaitGuard(self.times.wall);
+        let all = self.wall_times;
+        let watch = pin!(Watch::new(&all.gate, me, wall));
+        let others = Others {
+            set: &[watch.as_ref()],
+            joined: &|at| all.reckons(at, false),
+        };
+        let done = gate.wait_or_any(at, me, until, others, want);
+        // Else a machine that waits for nothing would have an alarm.
+        all.reckons(at, false);
+        Ok(done?.and_then(|won| match won {
+            Won::This(got) => Ok(got),
+            Won::Another(_) => Err(Ended::TimedOut),
+        }))
     }
-    /// Withdraws `thread` from [`Self::wall_waiters`] and clears any pending [`crate::WALL_CLOCK_ALERT`].
-    pub fn withdraw_wall_wait<H: carrick_sync::Level>(
+    /// Sleeps until the wall clock shows `wall`.
+    pub fn sleep_until_wall(
         &self,
-        at: &mut At<'_, H>,
-        thread: &crate::Thread<S>,
-    ) {
-        let _ = self.wall_waiters.withdraw(at, &thread.wall_node);
-        let _ = thread.word().take_alert(crate::WALL_CLOCK_ALERT);
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+        wall: WallTime,
+    ) -> Result<(), Ended> {
+        self.times.wall.enter_wait();
+        let _guard = WallWaitGuard(self.times.wall);
+        let all = self.wall_times;
+        let watch = pin!(Watch::new(&all.gate, me, wall));
+        let others = Others {
+            set: &[watch.as_ref()],
+            joined: &|at| all.reckons(at, false),
+        };
+        let done = wait_any_of(at, me, others, until);
+        all.reckons(at, false);
+        done.map(|_| ())
     }
-    /// Wakes all wall-clock sleepers in chunks of [`WallWaiters::CHUNK`] per lock hold, breathing
-    /// between chunks so many sleepers never hold [`ObjectL`] for too long.
+    /// The host has set the wall clock.
     pub(crate) fn wall_changed(&self, at: &mut At<'_, Top>) {
-        WallWaiters::wake_older(
-            &self.wall_waiters,
-            at,
-            || self.times.wall.version(),
-            |at| S::pauses(&mut at.lend()),
-        );
+        self.wall_times.reckons(at, false)
     }
     /// The tick at which it comes, for [`Until`](carrick_sync::Until). `None` if the counter never gets there.
     pub fn deadline(&self, then: Moment) -> Option<Ticks> {
@@ -369,190 +318,3 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Timers,
-    };
-    use core::{
-        cell::{Cell, UnsafeCell},
-        ops::Deref,
-        sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed},
-    };
-    use std::{sync::Arc, vec::Vec};
-
-    /// With 1,000 sleepers enrolled, an idle hold that changes nothing looks at 0 sleepers (`is_over() == true`),
-    /// and `wake_older` wakes all 1,000 in bounded portions of 32 without walking the queue on its final settle.
-    #[test]
-    fn a_thousand_sleepers_are_not_walked_at_rest() {
-        std::thread_local! {
-            static LIST: DrainList = const { DrainList::new() };
-        }
-        struct Alone;
-        struct Held(Cell<bool>);
-        impl RawLock for Held {
-            const ONE: bool = false;
-            fn new() -> Self {
-                Held(Cell::new(false))
-            }
-            unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-                assert!(!self.0.replace(true), "it is held already");
-                let r = f();
-                self.0.set(false);
-                r
-            }
-        }
-        // SAFETY: single-threaded test; nobody parks.
-        unsafe impl Platform for Alone {
-            type U64 = AtomicU64;
-            type Ptr<T> = AtomicPtr<T>;
-            type Cell<T> = UnsafeCell<T>;
-            type Lock = Held;
-            type Seat = ();
-            unsafe fn switch_away<H: MaySleep>(
-                _: &(),
-                _: &mut At<'_, H>,
-                _: impl FnOnce() -> bool,
-            ) {
-                unreachable!("somebody sleeps")
-            }
-            unsafe fn queue(_: *const (), _: &mut At<'_, Drain>) {
-                unreachable!("somebody slept")
-            }
-            fn nudge(_: &()) {}
-            unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
-                LIST.with(f)
-            }
-            fn clock() -> &'static Timers<Alone> {
-                unreachable!("somebody asks for a clock")
-            }
-            fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-            fn try_again(_: u32) -> bool {
-                false
-            }
-        }
-        struct Ref<T>(Arc<T>);
-        impl<T> Clone for Ref<T> {
-            fn clone(&self) -> Self {
-                Ref(self.0.clone())
-            }
-        }
-        impl<T> Deref for Ref<T> {
-            type Target = T;
-            fn deref(&self) -> &T {
-                &self.0
-            }
-        }
-        // SAFETY: `Arc::into_raw`/`Arc::from_raw` keep the object pinned in place.
-        unsafe impl<T: Send + Sync> Keep<T> for Ref<T> {
-            fn into_raw(self) -> core::ptr::NonNull<T> {
-                // SAFETY: `Arc::into_raw` is always non-null.
-                unsafe { core::ptr::NonNull::new_unchecked(Arc::into_raw(self.0).cast_mut()) }
-            }
-            unsafe fn from_raw(raw: core::ptr::NonNull<T>) -> Self {
-                // SAFETY: paired with `into_raw`.
-                Ref(unsafe { Arc::from_raw(raw.as_ptr()) })
-            }
-        }
-        struct Counted {
-            id: usize,
-            woken: Arc<AtomicUsize>,
-            just_woken: Arc<std::sync::Mutex<Vec<usize>>>,
-            node: Node<WallWaiters, ObjectL, Alone>,
-        }
-        impl Observer<WallWaiters> for Counted {
-            type Ref = Ref<Self>;
-            fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
-                this.woken.fetch_add(1, Relaxed);
-                this.just_woken.lock().expect("lock").push(this.id);
-            }
-        }
-        let drain = || {
-            // SAFETY: top-level drain in single-threaded test.
-            let mut at = unsafe { At::<Top>::enter() };
-            LIST.with(|list| while list.run(&mut at.lend()) {});
-        };
-        // SAFETY: single-threaded test.
-        let mut at = unsafe { At::<Top>::enter() };
-        let gate: Gate<WallWaiters, ObjectL, Alone> = Gate::new(WallWaiters::new());
-        let woken = Arc::new(AtomicUsize::new(0));
-        let just_woken = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut nodes = Vec::with_capacity(1000);
-        for id in 0..1000 {
-            let c = Ref(Arc::new(Counted {
-                id,
-                woken: woken.clone(),
-                just_woken: just_woken.clone(),
-                node: Node::new(),
-            }));
-            gate.enrol(&mut at, &c, |it: &Counted| &it.node, WallVersion(0));
-            nodes.push(c);
-        }
-        let _ = gate.with(&mut at, |w, _| w.take_looks());
-        let idle_looks = gate.with(&mut at, |w, _| w.take_looks());
-        let mut pauses = 0usize;
-        let mut max_looks = 0usize;
-        let mut checked_late = false;
-        let late_node = Ref(Arc::new(Counted {
-            id: 1000,
-            woken: woken.clone(),
-            just_woken: just_woken.clone(),
-            node: Node::new(),
-        }));
-        WallWaiters::wake_older(
-            &gate,
-            &mut at,
-            || WallVersion(1),
-            |at| {
-                let hold_looks = gate.with(at, |w, _| w.take_looks());
-                max_looks = max_looks.max(hold_looks);
-                drain();
-                let batch: Vec<usize> = core::mem::take(&mut *just_woken.lock().expect("lock"));
-                for id in batch {
-                    let c = &nodes[id];
-                    let ok = WallWaiters::enrol_if_current(
-                        &gate,
-                        at,
-                        c,
-                        |it: &Counted| &it.node,
-                        WallVersion(1),
-                    );
-                    assert!(ok, "re-enrolling with the new version must succeed");
-                }
-                if !checked_late && woken.load(Relaxed) >= 960 {
-                    checked_late = true;
-                    let stale_ok = WallWaiters::enrol_if_current(
-                        &gate,
-                        at,
-                        &late_node,
-                        |it: &Counted| &it.node,
-                        WallVersion(0),
-                    );
-                    assert!(!stale_ok, "late stale waiter must be rejected");
-                    assert_eq!(gate.withdraw(at, &late_node.node), None);
-                }
-                let _ = gate.with(at, |w, _| w.take_looks());
-                pauses += 1;
-            },
-        );
-        assert!(checked_late, "test must exercise a late stale waiter");
-        let last_looks = gate.with(&mut at, |w, _| w.take_looks());
-        max_looks = max_looks.max(last_looks);
-        drain();
-        let got_woken = woken.load(Relaxed);
-        for c in &nodes {
-            let _ = gate.withdraw(&mut at, &c.node);
-        }
-        drain();
-        // Only now, with nobody enrolled: a gate that goes away with sleepers stops the whole program, and nobody would hear why.
-        assert_eq!(idle_looks, 0, "idle hold walked the wall-clock queue");
-        assert_eq!(got_woken, 1000, "all 1,000 sleepers wake");
-        assert_eq!(pauses, 31, "1,000 sleepers take 32 chunks (31 pauses)");
-        assert!(
-            max_looks <= WallWaiters::CHUNK as usize + 1,
-            "longest hold looked at {max_looks} sleepers (limit {})",
-            WallWaiters::CHUNK + 1
-        );
-    }
-}

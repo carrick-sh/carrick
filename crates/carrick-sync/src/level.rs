@@ -62,6 +62,8 @@ pub type SignalsL = Rank<40>;
 pub type ContainerL = Rank<45>;
 /// Who is in a process.
 pub type MembersL = Rank<50>;
+/// What an object that rings later is set to.
+pub type WatchL = Rank<55>;
 /// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
 pub type ObjectL = Rank<60>;
 /// A memory object's pages.
@@ -101,7 +103,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL WatchL ObjectL PagesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.

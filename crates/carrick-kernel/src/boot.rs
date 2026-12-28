@@ -20,7 +20,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -148,7 +148,7 @@ pub struct Kernel<S: Sys> {
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
-    pub(crate) wall_waiters: Gate<crate::time::WallWaiters, ObjectL, S>,
+    pub(crate) wall_times: &'static crate::time::WallTimes<crate::time::TheWall<S>, S>,
     pub(crate) sched: &'static Scheduler<S>,
 }
 /// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
@@ -275,7 +275,7 @@ impl<S: Sys> Kernel<S> {
             }),
             random,
             times,
-            wall_waiters: Gate::new(crate::time::WallWaiters::new()),
+            wall_times: S::memory().keep(at, crate::time::WallTimes::new(crate::time::TheWall::new(times)))?,
             sched,
         })
     }

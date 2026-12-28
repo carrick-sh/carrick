@@ -49,8 +49,6 @@ pub(crate) struct Sleeps<K> {
     pub(crate) key: K,
     pub(crate) bits: FutexBits,
     born: Epoch,
-    #[cfg(carrick_planted)]
-    rearmable: bool,
 }
 /// Who waits in a gate's queue: a sleeping program thread, or a caller waiting for the gate's turn.
 #[derive(Clone, Copy, Debug)]
@@ -138,16 +136,10 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
                 self.turn_held = true;
                 self.turn_waiters = self.turn_waiters.saturating_sub(1);
             }
-            Waiter::Sleeps(sleeps) => {
+            Waiter::Sleeps(_) => {
                 if let Some(wake) = &mut self.wake {
                     wake.left = wake.left.saturating_sub(1);
-                    #[cfg(carrick_planted)]
-                    let skip_count = sleeps.rearmable && wrong!(WakeDoesntCountRearmable);
-                    #[cfg(not(carrick_planted))]
-                    let (skip_count, _) = (false, sleeps);
-                    if !skip_count {
-                        wake.woken = wake.woken.saturating_add(1)
-                    }
+                    wake.woken = wake.woken.saturating_add(1)
                 }
             }
         }
@@ -290,8 +282,6 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     key: whom.key,
                     bits: whom.bits,
                     born: bucket.epoch,
-                    #[cfg(carrick_planted)]
-                    rearmable: false,
                 }))
             });
         }
@@ -301,51 +291,29 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                 key: whom.key,
                 bits: whom.bits,
                 born: bucket.epoch,
-                #[cfg(carrick_planted)]
-                rearmable: false,
             }))
         })
     }
-    /// As [`Self::sleep`], but lets `rearm` update the deadline on clock or alert wakeups while
-    /// keeping the waiter linked in its current futex bucket (including after `FUTEX_REQUEUE`).
-    #[expect(clippy::too_many_arguments, reason = "futex wait with re-arm callback")]
-    pub(crate) fn sleep_rearm<H: MayWaitForever>(
+    /// As [`Self::sleep`], and `waits` says for what else it waits.
+    pub(crate) fn sleep_by<R>(
         &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
         whom: Want<K>,
-        until: Until,
         expected: FutexNumber,
-        prev_look: RetryLook,
         look: impl FnOnce() -> Result<FutexNumber, Refused>,
-        rearm: impl FnMut(
-            &mut At<'_, H>,
-            Ended,
-        ) -> core::ops::ControlFlow<Ended, Option<carrick_wire::Ticks>>,
-    ) -> Result<WaitEnd, Awake> {
-        let futex = self.of(&whom.key);
-        let looks = || match look()? {
-            now if now == expected => Ok(()),
-            _ => Err(Awake::AnotherNumber),
-        };
-        futex
-            .wait_with_rearm(
-                at,
-                me,
-                until,
-                |bucket, _| {
-                    looks()?;
-                    Ok(Waiter::Sleeps(Sleeps {
-                        key: whom.key,
-                        bits: whom.bits,
-                        born: bucket.epoch,
-                        #[cfg(carrick_planted)]
-                        rearmable: true,
-                    }))
-                },
-                rearm,
-            )
-            .map(|res| finish_rearm(res, prev_look))
+        waits: impl FnOnce(&Futex<K, P>, &mut dyn FnMut(&mut Bucket<K>) -> Result<Waiter<K>, Awake>) -> R,
+    ) -> R {
+        let mut look = Some(look);
+        waits(self.of(&whom.key), &mut |bucket| {
+            let look = must(look.take(), "it looks once");
+            if look()? != expected {
+                return Err(Awake::AnotherNumber);
+            }
+            Ok(Waiter::Sleeps(Sleeps {
+                key: whom.key,
+                bits: whom.bits,
+                born: bucket.epoch,
+            }))
+        })
     }
     /// Wakes at most one sleeper, usable at any lock level (for a thread's farewell).
     ///
@@ -503,8 +471,6 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     key: how.to,
                     bits,
                     born: dest.epoch,
-                    #[cfg(carrick_planted)]
-                    rearmable: it.rearmable,
                 }))
             }
         };
@@ -795,35 +761,11 @@ pub(crate) enum WaitEnd {
     TimedOut,
     Ended { why: Ended, retry: RetryLook },
 }
-/// Converts a plain (non-rearmable) futex wait result into [`WaitEnd`].
-/// Every non-woken end is mapped to `AfterQueue`, including a pre-queue alert: that is safe for
-/// plain waits because a signal's alert remains set and is handled on the next try (unlike a
-/// wall-clock alert, which `rearm` consumes and clears).
 pub(crate) fn finish_plain(res: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
-    finish_rearm(res.map_err(carrick_sync::RearmEnd::AfterQueue), prev_look)
-}
-fn finish_rearm(res: Result<(), carrick_sync::RearmEnd>, prev_look: RetryLook) -> WaitEnd {
     match res {
         Ok(()) => WaitEnd::Woken,
-        Err(
-            carrick_sync::RearmEnd::BeforeQueue(Ended::TimedOut)
-            | carrick_sync::RearmEnd::AfterQueue(Ended::TimedOut),
-        ) => WaitEnd::TimedOut,
-        Err(carrick_sync::RearmEnd::BeforeQueue(why)) => {
-            // A before-queue alert (such as a wall-clock alert arriving between enrolling on
-            // `WallWaiters` and entering the futex bucket) never queued this thread, so the
-            // retry must re-read the futex word rather than assuming it is unchanged.
-            let retry = if wrong!(WallAlertBeforeQueueSkipsLook)
-                && prev_look == RetryLook::Read
-                && matches!(why, Ended::Attention(_))
-            {
-                RetryLook::Skip
-            } else {
-                RetryLook::Read
-            };
-            WaitEnd::Ended { why, retry }
-        }
-        Err(carrick_sync::RearmEnd::AfterQueue(why)) => {
+        Err(Ended::TimedOut) => WaitEnd::TimedOut,
+        Err(why) => {
             let retry = if prev_look == RetryLook::Read && matches!(why, Ended::Attention(_)) {
                 RetryLook::Skip
             } else {

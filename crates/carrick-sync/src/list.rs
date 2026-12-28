@@ -36,8 +36,6 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     prev: *const Place<T, L, P>,
     next: *const Place<T, L, P>,
     pub(crate) linked: bool,
-    /// Set by `wait_with_rearm` so a concurrent wake or requeue still counts/moves this waiter while it re-arms.
-    pub(crate) rearmable: bool,
     /// Set before it is linked.
     pub waiter: Option<(Who<T, L, P>, T::Want)>,
     /// For a thread, which takes it as it leaves. An object's result is in its node.
@@ -48,24 +46,12 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     gone: bool,
 }
 
-enum Rearm {
-    No,
-    Yes,
-}
-
 impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     pub fn new() -> Self {
-        Self::make(Rearm::No)
-    }
-    pub fn new_rearmable() -> Self {
-        Self::make(Rearm::Yes)
-    }
-    fn make(rearm: Rearm) -> Self {
         let inner = Inner {
             prev: ptr::null(),
             next: ptr::null(),
             linked: false,
-            rearmable: matches!(rearm, Rearm::Yes),
             waiter: None,
             got: None,
             also: None,
@@ -77,12 +63,6 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             inner: Slot::new(inner),
             _pin: PhantomPinned,
         }
-    }
-    /// # Safety
-    /// As for `inner`.
-    pub unsafe fn is_rearmable(&self) -> bool {
-        // SAFETY: the caller's.
-        unsafe { self.inner(|i| i.rearmable) }
     }
     /// # Safety
     /// The caller holds the lock of the gate that has this place in its queue. If none has, the
