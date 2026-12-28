@@ -51,9 +51,9 @@ fn main() {
                 took[which].push(start.elapsed().as_secs_f64());
                 assert_eq!(status(output.end), RecordStatus::Exited(0), "{name}");
                 if env::var_os("COUNTS").is_some() {
-                    let [first, second, switches, pieces, frames] =
-                        [Count::LostTooMuch, Count::StaleRefusal, Count::Switch, Count::PieceOut, Count::FrameOut].map(|what| machine.count_so_far(what));
-                    println!("  {}: LostTooMuch {first}, StaleRefusal {second}, switches {switches}, pieces out {pieces}, frames out {frames}", files[which].0);
+                    let all = [Count::Call, Count::KernelHold, Count::HPieceTake, Count::HPieceGive, Count::HPageTake, Count::HTakeRun, Count::HPageGive, Count::HListGive, Count::HAllBack, Count::PieceOut, Count::FrameOut, Count::Switch, Count::Slept];
+                    let all: Vec<_> = all.iter().map(|what| format!("{what:?} {}", machine.count_so_far(*what))).collect();
+                    println!("  {}: {}", files[which].0, all.join(", "));
                 }
                 machine.shutdown(Duration::ZERO).expect("every CPU halts");
             }

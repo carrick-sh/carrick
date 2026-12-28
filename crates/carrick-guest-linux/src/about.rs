@@ -302,6 +302,9 @@ impl<S: Sys> About<S> {
     }
     /// How many descriptors the process may have. One that it has already stays, whatever its number is.
     pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
+        if carrick_wire::trial(b'o') {
+            return first_limit(Resource::OpenFiles);
+        }
         if wrong!(DescriptorsKeepTheFirstLimit) {
             return first_limit(Resource::OpenFiles);
         }

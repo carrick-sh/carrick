@@ -223,6 +223,8 @@ impl<S: Sys> Heap<S> {
             && let Some(few) = self.stash.mine::<S>(size)
         {
             if few.many == 0 {
+if carrick_wire::trial(b'h') { S::count(Count::HPieceTake) }
+
                 if carrick_wire::trial(b'c') {
                     S::count(Count::StaleRefusal)
                 }
@@ -244,6 +246,7 @@ impl<S: Sys> Heap<S> {
             few.many -= 1;
             return Some(piece);
         }
+        if carrick_wire::trial(b'h') { S::count(Count::HPieceTake) }
         self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
@@ -316,6 +319,7 @@ impl<S: Sys> Heap<S> {
     /// So many of a stash, in one hold.
     fn returns(&self, at: &mut At<'_, Drain>, few: &mut Few, size: Size, most: usize) {
         let frames = &S::memory().frames;
+        if carrick_wire::trial(b'h') { S::count(Count::HPieceGive) }
         let mut empty: [Option<NonNull<u8>>; MOST] = [None; MOST];
         if carrick_wire::trial(b'c') {
             S::count(Count::LostTooMuch)
@@ -353,6 +357,7 @@ impl<S: Sys> Heap<S> {
         let frames = &S::memory().frames;
         let page = frames.frame_at(piece);
         let start = S::A::window(page);
+        if carrick_wire::trial(b'h') { S::count(Count::HPieceGive) }
         let goes = self.spare(size).with(at, |spare, _| {
             // SAFETY: the caller's.
             unsafe { spare.pieces.push(piece) }

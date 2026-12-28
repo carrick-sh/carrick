@@ -117,9 +117,20 @@ pub enum Count {
     /// A program's CPU refused something that the page's entry allows by the time the kernel looks. It went by an old entry, or another
     /// CPU has repaired the page meanwhile. It's in `Fault` too.
     StaleRefusal,
+    KernelHold,
+    HPieceTake,
+    HPieceGive,
+    HAllBack,
+    HAllBackPieces,
+    HPageTake,
+    HPageGive,
+    HListGive,
+    HLastPage,
+    DPieces,
+    HTakeRun,
 }
 impl Count {
-    pub const ALL: usize = Count::StaleRefusal as usize + 1;
+    pub const ALL: usize = Count::HTakeRun as usize + 1;
 }
 
 crate::record! {
@@ -172,7 +183,7 @@ pub struct TraceRing {
     /// How often this CPU did each [`Count`].
     pub counts: [AtomicU64; Count::ALL],
     /// For more of them, so that the entries stay where they are.
-    _room: [AtomicU64; 31 - Count::ALL],
+    _room: [AtomicU64; 47 - Count::ALL],
     pub entries: [Entry; 2048],
 }
 
@@ -233,10 +244,10 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 30);
-    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
+    laid_out(Count::ALL == 41);
+    laid_out(size_of::<TraceRing>() == 384 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
-    laid_out(offset_of!(TraceRing, entries) == 256);
+    laid_out(offset_of!(TraceRing, entries) == 384);
     laid_out(size_of::<CrashRecord>() == 512);
     laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
     laid_out(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);

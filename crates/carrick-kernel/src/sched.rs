@@ -625,6 +625,9 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let lock = self.lock();
         if !cfg!(debug_assertions) {
+            if Self::ONE && carrick_wire::trial(b'h') {
+                count::<Real<A>>(Count::KernelHold)
+            }
             // SAFETY: the caller's.
             return unsafe { lock.hold_with(|_| spin_loop(), f) };
         }

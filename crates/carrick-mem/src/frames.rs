@@ -1010,6 +1010,7 @@ impl<S: Sys> Frames<S> {
         }
         let few = self.stash.mine::<S>()?;
         if few.many == 0 {
+            if carrick_wire::trial(b'h') { S::count(Count::HPageTake) }
             let fresh = self.free.with(at, |free, _| {
                 while few.many < MOST / 2 {
                     let (run, used) = free.there_now(Lengths([0, 0]), Owners::One)?;
@@ -1332,6 +1333,7 @@ impl<S: Sys> Frames<S> {
         let is_looking = Cell::new(false);
         let has_pockets = Cell::new(false);
         let tries = |at: &mut At<'_, H>| {
+            if carrick_wire::trial(b'h') { S::count(if lengths.0[1] == 0 { Count::HPageTake } else { Count::HTakeRun }) }
             self.free.with(at, |free, _| {
                 if !may_allocate {
                     return None;
@@ -1970,6 +1972,7 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
             unsafe { few.pages.push(S::A::window(first)) }
             few.many += 1;
             if few.many > MOST {
+                if carrick_wire::trial(b'h') { S::count(Count::HPageGive) }
                 frames.free.with(at, |free, _| {
                     while few.many > MOST / 2
                         && let Some(page) = few.pages.pop()
@@ -1982,6 +1985,7 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
             }
             return;
         }
+        if carrick_wire::trial(b'h') { S::count(Count::HPageGive) }
         frames.free.with(at, |free, _| {
             frames.give(free, first, n);
             free.came_back(1 << n, 1);
@@ -2025,6 +2029,9 @@ pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
 /// This CPU is about to take frames from their owner, and they come on its list later: after a flush, for one. Whoever finds no memory
 /// before the list is empty waits for that: [`Line`]. The caller neither sleeps nor drains until they are on the list.
 pub(crate) fn gives_soon<S: Sys>() {
+    if carrick_wire::trial(b'a') {
+        return;
+    }
     // SAFETY: nothing here sleeps.
     let first = unsafe { S::drain_list(|list| list.at_the_end(all_is_back::<S>)) };
     if first {
@@ -2033,6 +2040,7 @@ pub(crate) fn gives_soon<S: Sys>() {
 }
 /// This CPU's list is empty.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
+    if carrick_wire::trial(b'h') { S::count(Count::HAllBack) }
     S::memory().frames.free.with(at, |free, _| gave_all(free))
 }
 fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
@@ -2218,6 +2226,7 @@ pub(crate) unsafe fn bury_list<S: Sys>(list: Frame, pages: impl Iterator<Item = 
             AT_ONCE
         };
         for some in all.chunks(in_one_hold) {
+            if carrick_wire::trial(b'h') { S::count(Count::HListGive) }
             frames.free.with(at, |free, _| {
                 some.iter().for_each(|all| frames.give_all(free, *all))
             })
