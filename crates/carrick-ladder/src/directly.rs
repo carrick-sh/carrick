@@ -78,6 +78,13 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         }
         Files::NotAsked | Files::Of(Image::Small | Image::Yardstick) => {}
     }
+    if case.form == Form::Child
+        && its.container.is_none()
+        && !wrong!(NobodyAsksWithoutAnExecve)
+        && let Some(what) = its.asks_at_its_start
+    {
+        return Some(Container::Otherwise(what));
+    }
     // What such a case says as a child has a record of its own.
     let as_process_1 = (its.otherwise_in_a_child)
         .filter(|_| case.form == Form::First && !wrong!(ProcessOneIsNothingSpecial));
@@ -104,10 +111,11 @@ pub fn shows_whether_it_needs_one(case: &Case) -> bool {
 /// A program that only checks the runner. Its test says itself how it runs.
 const NO_FACTS: &str = "it has no facts, so nobody has looked at what it does";
 /// This would ask the same question once more. A case that runs directly is a child, and has become its program by an `execve`, in whatever
-/// form it is asked for.
+/// form it is asked for. Only those that [ask what they find at their start](Facts::asks_at_its_start) are also asked without one.
 pub fn is_asked_already(case: &Case) -> bool {
     let first = case.as_a(Form::First);
-    is_possible() && case.form != Form::First && needs_a_container(&first).is_none()
+    let has_none = |case| needs_a_container(case).is_none();
+    is_possible() && case.form != Form::First && has_none(&first) && has_none(case)
 }
 
 /// Each limit, soft and hard, from the strings that Docker gets.
@@ -192,6 +200,8 @@ impl Unpacked {
         Ok(unpacked)
     }
     /// What starts this program there. It ends as the program does, and nobody is left then.
+    ///
+    /// [`Unpacked::end`] ends it.
     pub fn starts(&self, name: &str, ear: Option<&Path>, words: &[String]) -> io::Result<Command> {
         let ear = ear.map_or(OsStr::new("-"), Path::as_os_str);
         let first = ["run", name].map(OsStr::new);
@@ -205,6 +215,13 @@ impl Unpacked {
         )
     }
 }
+impl Unpacked {
+    /// Ends this run, with everybody in it, and comes back once nobody is left. If it hasn't begun yet, it never does. It's no mistake if
+    /// it has ended by itself.
+    pub fn end(&self, name: &str) -> io::Result<()> {
+        does(&["end".as_ref(), name.as_ref(), self.0.as_ref()])
+    }
+}
 impl Drop for Unpacked {
     fn drop(&mut self) {
         let gone = does(&["remove".as_ref(), self.0.as_ref()]);
@@ -212,10 +229,6 @@ impl Drop for Unpacked {
             panic!("{} stays behind: {gone:?}", self.0.display())
         }
     }
-}
-/// Ends this run, with everybody in it. It's no mistake if it has ended by itself.
-pub fn end(name: &str) -> io::Result<()> {
-    does(&["end", name].map(OsStr::new))
 }
 
 #[cfg(test)]
@@ -250,6 +263,14 @@ mod tests {
             needs_a_container(&Case::plain("surroundings")).is_some(),
             "it has no facts"
         );
+    }
+    /// `descriptors` asks which files it has. Whether an `execve` came before is a question of its own there.
+    #[test]
+    fn who_asks_about_its_start_is_asked_without_an_execve_too() {
+        assert_eq!(needs("descriptors", Form::First), None);
+        assert_eq!(needs("descriptors", Form::Execed), None);
+        let as_a_child = needs("descriptors", Form::Child);
+        assert!(as_a_child.is_some(), "nobody asks about its start");
     }
     /// Whoever has a signal for process 1 may never be root beside the machine's own programs, in whatever form.
     #[test]

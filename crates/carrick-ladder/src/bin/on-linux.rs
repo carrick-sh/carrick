@@ -23,8 +23,8 @@ mod linux {
     use std::{
         env,
         ffi::{CString, OsStr, OsString},
-        fs::{self, File, TryLockError},
-        io::{self, Read, Seek},
+        fs::{self, File},
+        io::{self, Read, Seek, Write},
         os::{
             fd::{AsFd, AsRawFd},
             unix::{
@@ -53,11 +53,11 @@ mod linux {
                 let ear = (ear != "-").then(|| Path::new(ear));
                 run(name, Path::new(folder), ear, program, rest)
             }
-            [does, name] if does == "end" => end(name).map(|()| 0),
+            [does, name, folder] if does == "end" => end(name, &ours(folder)).map(|()| 0),
             [does, archive, folder, runs_it] if does == "unpack" => {
                 unpack(archive, &ours(folder), Path::new(runs_it)).map(|()| 0)
             }
-            [does, folder] if does == "remove" => fs::remove_dir_all(ours(folder)).map(|()| 0),
+            [does, folder] if does == "remove" => remove(&ours(folder)).map(|()| 0),
             _ => panic!("what is {args:?}?"),
         };
         match done {
@@ -85,6 +85,14 @@ mod linux {
             return Err(io::Error::other(format!("{program} {args:?}: {done}")));
         }
         Ok(())
+    }
+    fn remove(root: &Path) -> io::Result<()> {
+        match fs::remove_dir_all(papers(root)) {
+            // Nobody has run there.
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+            gone => gone?,
+        }
+        fs::remove_dir_all(root)
     }
     fn unpack(archive: &OsStr, root: &Path, runs_it: &Path) -> io::Result<()> {
         fs::create_dir(root)?;
@@ -134,13 +142,34 @@ mod linux {
         root.join(path.trim_start_matches('/'))
     }
 
-    /// A cgroup for one run: cgroups(7). **Whoever has its lock removes it.** That is its starter, from before the program begins until nobody
-    /// is left, so whoever else ends the run waits for that lock: [`end`]. All limits are written before it is taken.
-    struct Group(PathBuf, File);
-    /// Ends a run of another process of ours, and comes back once nobody of it is left.
-    fn end(name: &OsStr) -> io::Result<()> {
-        // Its starter may end it at any moment, and removes it then. ENODEV is what an open file of it says after that.
-        let or_gone = |done: io::Result<()>| match done {
+    /// The file that stands for one run, beside the image. Its starter has the lock on it from the first moment to the last.
+    ///
+    /// Whoever ends the run writes into it **before** looking for the cgroup, and the starter reads it **after** the cgroup is there with
+    /// its limits. So one of the two always sees the other, and a run that has been ended never begins.
+    fn paper(name: &OsStr, root: &Path) -> io::Result<File> {
+        assert!(
+            !name.is_empty() && !name.as_bytes().contains(&b'/'),
+            "a name"
+        );
+        let runs = papers(root);
+        fs::create_dir_all(&runs)?;
+        let mut paper = File::options();
+        paper.read(true).append(true).create(true);
+        paper.open(runs.join(name))
+    }
+    fn papers(root: &Path) -> PathBuf {
+        let mut folder = root.as_os_str().to_owned();
+        folder.push(".runs");
+        folder.into()
+    }
+    /// Ends a run of another process of ours, and comes back once its starter has gone, and nobody of it is left.
+    fn end(name: &OsStr, root: &Path) -> io::Result<()> {
+        let mut paper = paper(name, root)?;
+        paper.write_all(b"ended")?;
+        // The starter removes the cgroup once nobody is left, and maybe it hasn't made one yet. ENODEV is what an open file of it says when
+        // it has gone.
+        let if_there = |file: &str, what: &str| match fs::write(Group::path(name).join(file), what)
+        {
             Err(why)
                 if why.kind() == io::ErrorKind::NotFound
                     || why.raw_os_error() == Some(libc::ENODEV) =>
@@ -149,30 +178,24 @@ mod linux {
             }
             done => done,
         };
-        let its = Group::path(name);
-        let folder = match File::open(&its) {
-            Ok(folder) => folder,
-            Err(why) => return or_gone(Err(why)),
-        };
-        match folder.try_lock() {
-            // Nobody has begun, and now nobody can: a cgroup that isn't there takes nobody.
-            Ok(()) => or_gone(fs::remove_dir(its)),
-            Err(TryLockError::WouldBlock) => {
-                // Maybe the program comes into it only after this. Then it can't fork, and `runs_it` ends.
-                or_gone(fs::write(its.join("pids.max"), "0"))?;
-                or_gone(fs::write(its.join("cgroup.kill"), "1"))?;
-                folder.lock()
-            }
-            Err(TryLockError::Error(why)) => Err(why),
+        // Maybe the program comes into it only after this. Then it can't fork, and `runs_it` ends.
+        if_there("pids.max", "0")?;
+        if_there("cgroup.kill", "1")?;
+        // Now its starter has gone. It has cleared up, unless something went wrong with it.
+        paper.lock()?;
+        let group = Group(Group::path(name));
+        if group.0.exists() {
+            group.ends()
+        } else {
+            Ok(())
         }
     }
+
+    /// A cgroup for one run: cgroups(7). Its starter alone makes and removes it.
+    struct Group(PathBuf);
     impl Group {
         const ALL: &str = "/sys/fs/cgroup/carrick-ladder";
         fn path(name: &OsStr) -> PathBuf {
-            assert!(
-                !name.is_empty() && !name.as_bytes().contains(&b'/'),
-                "a name"
-            );
             Path::new(Group::ALL).join(name)
         }
         fn new(name: &OsStr) -> io::Result<Group> {
@@ -192,11 +215,7 @@ mod linux {
             ] {
                 fs::write(path.join(limit), value)?
             }
-            let folder = File::open(&path)?;
-            folder.try_lock().map_err(|why| {
-                io::Error::other(format!("somebody ends it before it has begun: {why}"))
-            })?;
-            Ok(Group(path, folder))
+            Ok(Group(path))
         }
         fn ran_out(&self) -> io::Result<bool> {
             let events = fs::read_to_string(self.0.join("memory.events"))?;
@@ -230,8 +249,7 @@ mod linux {
                     _ => return Err(io::Error::last_os_error()),
                 }
             }
-            fs::remove_dir(&self.0)?;
-            self.1.unlock()
+            fs::remove_dir(&self.0)
         }
     }
 
@@ -243,8 +261,19 @@ mod linux {
         args: &[&OsStr],
     ) -> io::Result<u8> {
         pipes_are_roots()?;
+        stands_alone()?;
         mounts(root, ear)?;
+        let ended = || io::Error::other("somebody has ended it before it began");
+        let mut paper = paper(name, root)?;
+        paper.try_lock().map_err(|_| ended())?;
         let group = Group::new(name)?;
+        // Whoever has ended it by now has seen no cgroup, and this sees that. Whoever ends it later finds the cgroup.
+        let mut words = String::new();
+        paper.read_to_string(&mut words)?;
+        if !words.is_empty() {
+            group.ends()?;
+            return Err(ended());
+        }
         let procs = File::options()
             .write(true)
             .open(group.0.join("cgroup.procs"))?;
@@ -254,7 +283,7 @@ mod linux {
         // SAFETY: nobody else is in this process, so whatever its `fork` leaves behind is as it was.
         unsafe {
             command.pre_exec(move || {
-                io::Write::write_all(&mut &procs, b"0")?;
+                (&procs).write_all(b"0")?;
                 must(libc::setsid().into())?;
                 chroot(&within)?;
                 #[expect(
@@ -291,6 +320,29 @@ mod linux {
             }
         }
         Ok(())
+    }
+    /// It has a network of its own with nobody in it, as with Docker's `--network=none`, and also its own name for the machine and its own
+    /// System V IPC. So two runs never meet, and none of them meets the machine's own programs. Only the numbers of processes are shared.
+    fn stands_alone() -> io::Result<()> {
+        let all = libc::CLONE_NEWNET | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+        // SAFETY: it's about this process alone.
+        must(unsafe { libc::unshare(all) }.into())?;
+        let name = carrick_ladder::early::HOSTNAME;
+        // SAFETY: the name is there, and so long.
+        must(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) }.into())?;
+        // Docker switches on the one device of such a network: netdevice(7).
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        // SAFETY: all of it may be 0.
+        let mut its: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (to, from) in its.ifr_name.iter_mut().zip(b"lo") {
+            *to = *from as libc::c_char
+        }
+        its.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        // SAFETY: the kernel reads one `ifreq`, and it outlives the call.
+        must(
+            unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as _, &raw const its) }
+                .into(),
+        )
     }
     /// What the program finds as its files. This process has mounts of its own for that, and they go with it: mount_namespaces(7).
     ///
@@ -405,8 +457,11 @@ mod linux {
         }
         Ok(())
     }
-    /// From here on nobody can send a signal to everybody, or to number 1. In a container that is the program itself, and here it is the
-    /// machine's own init. The call answers [`REFUSED`], which Linux never does.
+    /// From here on these calls send no signal to everybody or to number 1. In a container that is the program itself, and here it is the
+    /// machine's own init. They answer [`REFUSED`], which Linux never does.
+    ///
+    /// **These are the calls that our programs know, and not every way to reach number 1.** A descriptor could have a signal sent for it
+    /// (`F_SETOWN` in fcntl(2)), for one. So this tells whoever writes a program that it needs a container, and is no wall.
     fn refuse_some_signals() -> io::Result<()> {
         // seccomp(2) has these: first the kind of CPU, then the number of the call, and its arguments from 16 on, 8 bytes each.
         const NUMBER: u32 = 0;

@@ -1323,8 +1323,8 @@ impl Linux {
     /// without a container, and each question costs one run.
     ///
     /// - If it needs a container because it says something else without one, it has to do that. Else it's on the list for nothing.
-    /// - If it needs none and its record is `new`, it has to say the same in one. Everywhere but on GitHub's machines it has one, and
-    ///   the record is for both.
+    /// - If it needs none and its record is `new`, it has to say the same in one, as process 1 and [as a child without an
+    ///   `execve`](Linux::says_the_same_as_a_child). Everywhere but on GitHub's machines it has one, and the record is for all of these.
     pub fn is_where_it_belongs(
         &self,
         case: &Case,
@@ -1342,7 +1342,7 @@ impl Linux {
             None => {
                 let there = self.run_in_a_container(case)?;
                 if there == *run {
-                    return Ok(());
+                    return self.says_the_same_as_a_child(case, run);
                 }
                 wrong(format!(
                     "in a container it says something else, so its facts have to say `container`, and why. If a call answered -{} \
@@ -1359,12 +1359,65 @@ impl Linux {
                         "it says the same without a container, so its facts don't have to say {why:?}"
                     )),
                     Ok(_) => Ok(()),
-                    // It waits for what only a container has.
-                    Err(why) if why.kind() == io::ErrorKind::TimedOut => Ok(()),
+                    // Also if it never ends. Then `Container::Never` is the word for it.
                     Err(why) => Err(why.into()),
                 }
             }
         }
+    }
+    /// An error if this case says something else than `run` as a child that is the program from its start: [`Form::Child`]. A direct run has
+    /// always had an `execve`, and carrick is compared with the same record in this form too.
+    pub fn says_the_same_as_a_child(
+        &self,
+        case: &Case,
+        run: &RunDigest,
+    ) -> Result<(), RecordError> {
+        // Whoever comes from somebody else has no such file.
+        if !case.is_ours || case.form != Form::First {
+            return Ok(());
+        }
+        let child = case.in_a_child();
+        let there = self.with_the_file_of(&child)?.run_in_a_container(&child)?;
+        if there == *run || wrong!(AChildMaySayAnything) {
+            return Ok(());
+        }
+        Err(RecordError::OutputMismatch {
+            detail: format!(
+                "as a child of process 1 it says something else, so its facts have to say `otherwise_in_a_child`, and why: \
+                 {run:?} vs {there:?}"
+            ),
+        })
+    }
+    /// The same image, and in place of its program the file of this case in its form.
+    fn with_the_file_of(&self, case: &Case) -> io::Result<Linux> {
+        let linux = self.with_its_files(case);
+        let arch = TargetArch::host()
+            .ok_or_else(|| io::Error::other("no program of ours is for this CPU"))?;
+        let folder = Folder::new("one-file")?;
+        write(&folder, "file", true, &case.file(arch)?)?;
+        let mut create = Command::new("docker");
+        // Nobody ever starts this one.
+        let container = docker(create.args(["create", &linux.image, "/nothing"]))?;
+        let to = format!("{container}:{}{}", linux.ours, case.program);
+        let copied = docker(
+            Command::new("docker")
+                .arg("cp")
+                .arg(folder.join("file"))
+                .arg(to),
+        );
+        // The same file in the same image, twice at once, would be one image for Docker, and whoever is first takes it away (#5324).
+        let label = format!("LABEL carrick.image={container}");
+        let mut commit = Command::new("docker");
+        commit.args(["commit", "--change", &label, &container]);
+        let image = copied.and_then(|_| docker(&mut commit));
+        docker(Command::new("docker").args(["rm", &container]))?;
+        Ok(Linux {
+            image: image?,
+            ours: linux.ours,
+            create: linux.create.clone(),
+            with_files: None,
+            directly: Directly::Nobody,
+        })
     }
     fn run_as(&self, way: Way, case: &Case, most: Duration) -> io::Result<RunDigest> {
         // `start` puts the null device where the input is. Without it Docker adds strings of its own to the environment, so no
@@ -1397,7 +1450,7 @@ impl Linux {
         let directly = self.goes_directly(Way::AsItNeeds, case)?;
         let end = |whom| {
             if directly && whom == Whom::All {
-                return directly::end(&name);
+                return self.with_its_files(case).unpacked()?.end(&name);
             }
             let mut command = Command::new("docker");
             match whom {
@@ -1460,31 +1513,36 @@ impl Linux {
         input: Input,
         most: Duration,
     ) -> io::Result<RunDigest> {
-        if let (Files::Of(_), Some(linux)) = (case.files, &self.with_files) {
-            return linux.run_in(start, case, input, most);
-        }
+        let linux = self.with_its_files(case);
         let mut words = Vec::new();
         if input == Input::Letters {
-            words.push(format!("{}{}", self.ours, KEEPS_INPUT.name))
+            words.push(format!("{}{}", linux.ours, KEEPS_INPUT.name))
         }
         words.extend(
             start
                 .first
                 .first()
-                .map(|front| format!("{}{front}", self.ours)),
+                .map(|front| format!("{}{front}", linux.ours)),
         );
         words.extend(start.first.iter().skip(1).map(|&word| word.to_owned()));
         words.extend(case.env.iter().map(|&one| one.to_owned()));
-        words.extend(case.started_in(self.ours));
+        words.extend(case.started_in(linux.ours));
         let run = if self.goes_directly(start.way, case)? {
-            self.run_directly(&start, &words, case, input, most)?
+            linux.run_directly(&start, &words, case, input, most)?
         } else {
-            self.run_docker(&start, &words, case, input, most)?
+            linux.run_docker(&start, &words, case, input, most)?
         };
         let said = run.stderr.as_deref().unwrap_or_default();
         let status = status(run.status, case.is_ours)
             .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
         Ok(RunDigest { status, ..run })
+    }
+    /// The one whose image this case runs in.
+    fn with_its_files(&self, case: &Case) -> &Linux {
+        match &self.with_files {
+            Some(linux) if matches!(case.files, Files::Of(_)) => linux,
+            Some(_) | None => self,
+        }
     }
     /// Whether this one has no container. It's an error if somebody wants that, and nobody may.
     fn goes_directly(&self, way: Way, case: &Case) -> io::Result<bool> {
@@ -1509,14 +1567,8 @@ impl Linux {
             ),
         }
     }
-    fn run_directly(
-        &self,
-        start: &Start<'_>,
-        words: &[String],
-        case: &Case,
-        input: Input,
-        most: Duration,
-    ) -> io::Result<RunDigest> {
+    /// The files of this image, unpacked for the first who asks.
+    fn unpacked(&self) -> io::Result<&Unpacked> {
         let Directly::WhoeverNeedsNone(unpacked) = &self.directly else {
             return Err(io::Error::other("nobody has unpacked this image"));
         };
@@ -1525,15 +1577,22 @@ impl Linux {
         let unpacked = unpacked.get_or_init(|| {
             Unpacked::new(arch, |to| self.export(to)).map_err(|why| why.to_string())
         });
-        let unpacked = unpacked
+        unpacked
             .as_ref()
-            .map_err(|why| io::Error::other(why.clone()))?;
-        let run = watch(unpacked.starts(start.name, start.ear, words)?, input, most);
-        if run.is_err() {
-            // It still runs, or nobody knows. Nothing of it stays.
-            directly::end(start.name)?
-        }
-        let run = run?;
+            .map_err(|why| io::Error::other(why.clone()))
+    }
+    fn run_directly(
+        &self,
+        start: &Start<'_>,
+        words: &[String],
+        case: &Case,
+        input: Input,
+        most: Duration,
+    ) -> io::Result<RunDigest> {
+        let unpacked = self.unpacked()?;
+        let ends = || unpacked.end(start.name);
+        let starts = unpacked.starts(start.name, start.ear, words)?;
+        let run = watch_and_end(starts, input, most, Some(&ends))?;
         if run.status == RecordStatus::Exited(directly::NO_MEMORY) {
             return Err(killed(case));
         }
@@ -1676,7 +1735,9 @@ fn container(case: &Case) -> String {
 }
 impl Drop for Linux {
     fn drop(&mut self) {
-        if let Err(why) = docker(Command::new("docker").args(["rmi", &self.image])) {
+        // An image can stand on another one of ours, which stays until its own owner goes.
+        let mut removes = Command::new("docker");
+        if let Err(why) = docker(removes.args(["rmi", "--no-prune", &self.image])) {
             eprintln!("the image stays behind: {why}")
         }
     }
@@ -1914,7 +1975,18 @@ fn through_a_pipe(input: Vec<u8>) -> io::Result<OwnedFd> {
 /// Runs a command, gives it this input through a pipe, or the null device, and reads both of its outputs. It is an error if that
 /// isn't over after `most`.
 #[cfg(unix)]
-fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDigest> {
+fn watch(command: Command, input: Input, most: Duration) -> io::Result<RunDigest> {
+    watch_and_end(command, input, most, None)
+}
+/// How somebody ends what `watch_and_end` runs. After that it has to go by itself.
+type Ends<'a> = &'a dyn Fn() -> io::Result<()>;
+/// If it takes too long and there is somebody who ends it, this comes back only after its process has gone.
+fn watch_and_end(
+    mut command: Command,
+    input: Input,
+    most: Duration,
+    ends: Option<Ends<'_>>,
+) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = command
@@ -1980,7 +2052,7 @@ fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDi
                 if err.is_none() {
                     waiting.push("stderr");
                 }
-                return Err(io::Error::new(
+                let why = io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "after {} ms there is no {} yet: {command:?}: {}",
@@ -1988,7 +2060,17 @@ fn watch(mut command: Command, input: Input, most: Duration) -> io::Result<RunDi
                         waiting.join(", "),
                         how_busy()
                     ),
-                ));
+                );
+                if let Some(ends) = ends {
+                    ends()?;
+                    while exit.is_none() {
+                        let gone = |_| io::Error::other("nobody waits for its process");
+                        if let Done::Exit(end) = rx.recv().map_err(gone)? {
+                            exit = Some(end?)
+                        }
+                    }
+                }
+                return Err(why);
             }
         };
         match msg {

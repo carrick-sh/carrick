@@ -523,7 +523,9 @@ fn native_linux_agrees_with_the_record() {
         agrees(&linux, &questions, &cases)
     }
 }
-/// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only
+/// The same for each case of slice 2 in a child of process 1. On GitHub's machines most run directly, and are such a child already after an
+/// `execve`. There only those are asked without one that need a container, or ask what they find at their start. And whoever takes a new
+/// record asks all: `Linux::is_where_it_belongs`. Most say what they say in process 1, and for those there is only
 /// that record. If one that has its own says the same, it needs none.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
@@ -834,6 +836,27 @@ fn who_needs_a_container_and_why() {
         "one of them is in no part:\n{words}"
     );
 }
+/// Whoever takes a new record asks the program as a child without an `execve` too, because carrick is held to the record in that form.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_new_record_is_for_a_child_too() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{native::Linux, programs::TargetArch};
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let ask = |name| {
+            let case = recorded(arch)
+                .find(|case| case.name == name)
+                .expect("one of ours");
+            let run = linux.run_in_a_container(&case).expect("it runs");
+            linux.says_the_same_as_a_child(&case, &run)
+        };
+        ask("hello").expect("it says the same");
+        let why = ask("pidnsroot").expect_err("as a child it has a parent that is process 1");
+        assert!(why.in_words().contains("`otherwise_in_a_child`"), "{why:?}");
+    }
+}
 /// The way without a container is checked like the other one, before any record rests on it.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
@@ -942,13 +965,13 @@ fn without_a_container_a_run_stays_by_itself() {
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("our programs");
-        let asks = |name, args, seconds| {
+        let asks = |name, args, most| {
             let case = Case {
                 name,
                 args,
                 ..Case::plain("asks")
             };
-            linux.run_without_a_container(&case, Duration::from_secs(seconds))
+            linux.run_without_a_container(&case, Duration::from_millis(most))
         };
         // kill(2) with the signal 0 sends nothing, also if nobody refuses it: to number 1, and to everybody.
         let run = asks(
@@ -957,21 +980,22 @@ fn without_a_container_a_run_stays_by_itself() {
                 TargetArch::X86_64 => &["call:3e,1,0", "call:3e,ffffffffffffffff,0"],
                 TargetArch::Aarch64 => &["call:81,1,0", "call:81,ffffffffffffffff,0"],
             },
-            60,
+            60_000,
         );
         let refused = format!("-{}\n", directly::REFUSED);
         assert_eq!(run.expect("it runs").stderr, Some(refused.repeat(2)));
 
         // A child of it sleeps for ever: ppoll without descriptors and without a limit. Whoever ends the run waits for its starter, which
-        // clears up. More than once, because the two did that at the same time before.
-        for _ in 0..4 {
+        // clears up. With no time at all it is ended before it has begun, and then it never begins. And more than once, because the two
+        // cleared up at the same time before.
+        for most in [0, 0, 30, 2000, 2000] {
             let hangs = asks(
                 "hangs directly",
                 match arch {
                     TargetArch::X86_64 => &["child:1", "call:10f"],
                     TargetArch::Aarch64 => &["child:1", "call:49"],
                 },
-                2,
+                most,
             );
             let why = hangs.expect_err("it never ends");
             assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
@@ -991,7 +1015,7 @@ fn without_a_container_a_run_stays_by_itself() {
                 TargetArch::X86_64 => &["call:9,0,80000000,3,8022,ffffffffffffffff,0"],
                 TargetArch::Aarch64 => &["call:de,0,80000000,3,8022,ffffffffffffffff,0"],
             },
-            60,
+            60_000,
         );
         let why = takes.expect_err("it has 1 GB").to_string();
         assert!(why.starts_with("takes much was killed: "), "{why}");

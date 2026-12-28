@@ -64,6 +64,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
     1, a mount, a clock, a limit of the whole machine. Nobody ever tries it without one.
   - `Container::Otherwise` if it says something else without one. Linux is asked, and
     refuses the word if that isn't so.
+  - `asks_at_its_start` if it asks what a process begins with, such as its arguments, open
+    files, signals or limits. Then it is asked as a child without an `execve` too, in Docker.
 
   All of them, with their reasons: `cargo test -p carrick-ladder --test native
   who_needs_a_container -- --nocapture`.
