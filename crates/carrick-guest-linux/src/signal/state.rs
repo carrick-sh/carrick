@@ -1218,11 +1218,17 @@ impl<S: Sys> Signals<S> {
             let Some(next) = mistakes.lowest().or_else(|| all.lowest()) else {
                 return Next::Nothing;
             };
-            let of_the_process = from_process || wrong!(AThreadsOwnHasTheProcessesSender);
-            let sender = if of_the_process {
+            let sender = if from_process {
                 *self.senders.of(next)
             } else {
                 *self.one_mut(key).senders.of(next)
+            };
+            // The process may never have had this signal. Then nobody else's name is there to take.
+            #[cfg(carrick_planted)]
+            let sender = if wrong!(AThreadsOwnHasTheProcessesSender) {
+                self.senders.of(next).or(sender)
+            } else {
+                sender
             };
             if from_process {
                 self.for_process = self.for_process.without(next.into());
