@@ -277,6 +277,8 @@ pub(super) fn halt(code: HaltCode) -> ! {
     let machine = machine();
     // Nobody is left who could hear it, so the machine doesn't wait for it.
     FakeCpu::alarm(None);
+    // It does nothing more, as if a test held it for ever.
+    machine.cpu(here()).stops.fetch_add(1, Relaxed);
     let mut power = machine.power();
     power.halted.push((here(), code));
     // Under Miri, whoever waits for the end looks by itself.

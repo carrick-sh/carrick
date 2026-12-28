@@ -605,6 +605,24 @@ pub(super) fn publish_entries() {
     spaces().publish();
     barrier()
 }
+/// The entry for `at`, if it's new, allows this access, and nobody has published it yet.
+///
+/// The lock comes first. Whoever has published it had that too, and does nothing else before.
+pub(super) fn unpublished(at: UserVa, access: Access) -> Option<u64> {
+    let (first, _) = lock(machine().cpu(here())).active?;
+    let _spaces = spaces();
+    let says = |side| entry(first, Page::of(at.get()), side).map_or(0, |it| it.load(Acquire));
+    let now = says(in_ram);
+    let Entry::Page(_, rights) = FakePte::decode(now) else {
+        return None;
+    };
+    let may = match access {
+        Access::Read => true,
+        Access::Write => rights.write,
+        Access::Execute => rights.execute,
+    };
+    (may && says(as_found) == 0).then_some(now)
+}
 /// Which frame the program that runs here has at `at`, by its page tables and not by what this CPU remembers. For a test that
 /// counts on one.
 pub fn frame_at(at: UserVa) -> Option<Frame> {
