@@ -41,14 +41,11 @@ pub use stumble::*;
 pub use ticks::*;
 pub use wall::*;
 
-/// Only on this measuring branch. Whether this build has one of the trials: `CARRICK_TRIAL` has their letters.
+/// Only on this measuring branch. Whether this build has one of the trials: [`TRIALS`] has their letters.
 ///
 /// Bare: a letter.
 pub const fn trial(letter: u8) -> bool {
-    let Some(all) = option_env!("CARRICK_TRIAL") else {
-        return false;
-    };
-    let (all, mut i) = (all.as_bytes(), 0);
+    let (all, mut i) = (TRIALS.as_bytes(), 0);
     while i < all.len() {
         if all[i] == letter {
             return true;
@@ -57,3 +54,4 @@ pub const fn trial(letter: u8) -> bool {
     }
     false
 }
+const TRIALS: &str = "";
