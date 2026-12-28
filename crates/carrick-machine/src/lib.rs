@@ -8,6 +8,7 @@
 mod counter;
 mod kick;
 mod loader;
+mod look;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod ram;
@@ -18,6 +19,7 @@ mod wreck;
 pub use counter::{Counter, HostTicks};
 pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
+pub use look::*;
 pub use ram::*;
 pub use roster::*;
 pub use wreck::*;

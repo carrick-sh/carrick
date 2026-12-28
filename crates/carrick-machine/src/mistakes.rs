@@ -43,4 +43,7 @@ carrick_wire::mistakes! {
     AnImageTakesWrites => ["carrick-machine an_image_takes_no_write" says "somebody wrote into it"];
     /// A soft CPU finds only what lies in the first image.
     OnlyTheFirstImage => ["carrick-machine a_soft_cpu_looks_into_the_images" says "in the second image"];
+    /// A CPU is asked again before it has answered. The first question is called late, and is answered all the same.
+    ALateAnswerCounts => ["carrick-machine look::tests::each_question_ends_once"
+        says "a question has another end"];
 }
