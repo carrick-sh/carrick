@@ -6,7 +6,7 @@
 //! come in one step, as all CPUs promise it at a multiple of 8.
 use super::platform::{Atom, Loom, Seat, World, cpu, go, join, top, whole};
 use crate::{
-    ClockFace, ClockPage,
+    ClockPage,
     clock_page::in_order,
     time::{Now, Times, WallWaiters},
 };
@@ -77,7 +77,7 @@ struct Face {
     since_zero: AtomicU64,
     wall: AtomicU64,
 }
-impl ClockFace for Face {
+impl Face {
     fn show(&self, now: Now) {
         let nanos = u64::try_from(now.since_zero.as_nanos()).expect("the counter is small");
         self.since_zero.store(nanos, Ordering::Relaxed);
@@ -88,7 +88,7 @@ impl ClockFace for Face {
 struct Machine<const SHIPS: bool> {
     face: &'static Face,
     owed: &'static Owed<Loom<SHIPS>>,
-    page: ClockPage<Loom<SHIPS>, Face>,
+    page: ClockPage<Loom<SHIPS>, Box<dyn Fn(Now) + Send + Sync>>,
     times: Times<Number, Long>,
 }
 impl<const SHIPS: bool> Machine<SHIPS> {
@@ -103,7 +103,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         let new = Arc::new(Machine {
             face,
             owed,
-            page: ClockPage::new(face, HZ),
+            page: ClockPage::new(Box::new(|now| face.show(now)), HZ),
             times: Times {
                 hz: HZ,
                 wall: Box::leak(Box::new(WallClock::new(

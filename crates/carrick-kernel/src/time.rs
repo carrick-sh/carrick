@@ -4,7 +4,7 @@
     clippy::disallowed_types,
     reason = "these are the wall clock's: its partner is the host, and `WallClock` has the order"
 )]
-use crate::{ClockFace, ClockPage, Cx, Kernel, Thread};
+use crate::{ClockPage, Cx, Kernel, Thread};
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
 use carrick_sync::{At, Gate, ObjectL, Platform, State, Top};
@@ -272,7 +272,7 @@ impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
     }
     /// So much later than now, for a program that may have a page with the time. If it has, it never begins before what the program has read
     /// there, or it would be over too early by the page.
-    pub(crate) fn moment_after<P: Platform, F: ClockFace + ?Sized>(
+    pub(crate) fn moment_after<P: Platform, F: Fn(Now) + ?Sized>(
         &self,
         page: Option<&ClockPage<P, F>>,
         now: Ticks,
