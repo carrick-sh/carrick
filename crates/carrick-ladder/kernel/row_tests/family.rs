@@ -2,6 +2,7 @@
 //! thread runs each.
 use super::*;
 use carrick_kernel::ForkReady;
+use carrick_kernel::Named;
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
