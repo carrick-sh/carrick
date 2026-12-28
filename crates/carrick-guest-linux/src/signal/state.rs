@@ -1365,6 +1365,11 @@ impl<S: Sys> OfProcess<S> {
             all.each.get(&nth).and_then(|one| one.runs.clone())
         })
     }
+    /// Whether this is one of its threads (used by the loom model).
+    #[cfg(test)]
+    pub(crate) fn has_an_entry(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.each.get(&nth).is_some())
+    }
     /// Where the thread may run that this process counts as `nth`. `None` if it has gone, or is only about to come.
     pub(crate) fn runs_where(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<CpuSet> {
         self.all.with(at, |all, at| {
@@ -1474,7 +1479,7 @@ impl<S: Sys> OfProcess<S> {
     /// that the thread can't leave yet. Then nothing has happened.
     pub(crate) fn thread_goes<E>(
         &self,
-        at: &mut At<'_, Drain>,
+        at: &mut At<'_, impl Level>,
         nth: Nth,
         numbered: Numbered,
         leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
