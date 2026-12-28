@@ -118,6 +118,17 @@ impl Machine {
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         self.0.link.trace()
     }
+    /// Asks every CPU where it is just now, and doesn't wait: `to` hears it from each of them, on that CPU's own thread. `false` if this host's
+    /// CPUs can't be asked, or the machine is over. For us alone as yet: nothing about it is promised (#5429).
+    #[doc(hidden)]
+    pub fn ask_cpus(&self, to: &Arc<dyn carrick_machine::Sees>) -> bool {
+        self.0.link.ask_cpus(to)
+    }
+    /// Nobody asks any more. A CPU that hasn't answered yet was too late, and `to` hears that.
+    #[doc(hidden)]
+    pub fn ask_no_more(&self) {
+        self.0.link.ask_no_more()
+    }
     /// A copy of the guest's memory, for a test that looks for what shouldn't be there.
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {
