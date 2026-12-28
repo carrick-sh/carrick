@@ -50,6 +50,10 @@ Slice 4 has 29, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.
 - **`schedaffinitythreads` lost two lines** with numbers that depend on the machine.
 - **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
 
+Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrink`, and arm64-only `nativebrk`, for piece 5.2) live in `../std-slice5-faults.x86_64.tar.xz` and `../std-slice5-faults.aarch64.tar.xz`. What we changed:
+
+- **`mprotectexec` and `mremapshrink` use `Child::of(must(libc::fork())).ended()`** so a missing `fork` or `wait4` ends them instead of looping or reading status 0.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
