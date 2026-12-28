@@ -2820,7 +2820,12 @@ impl<S: Sys> State for Children<S> {
         };
         let Over { spent, .. } = over;
         let takes = !wants.how.only_looks();
-        if takes && !wrong!(TwoWaitsGetOneChild) || wrong!(ALookTakes) {
+        let stays = if takes {
+            wrong!(TwoWaitsGetOneChild)
+        } else {
+            !wrong!(ALookTakes)
+        };
+        if !stays {
             drop(self.loses(pid))
         }
         if takes || wrong!(ALookAddsToo) {
