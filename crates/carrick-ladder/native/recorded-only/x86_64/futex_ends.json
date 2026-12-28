@@ -1,0 +1,38 @@
+{
+  "program": "futex_ends",
+  "arch": "x86_64",
+  "program_sha256": "583d14a1effca8518257ad7fd72c2045a2d3017ff15d884f4b734cee51190ff5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 561,
+  "stdout_sha256": "07ea41c94c3a8a9d562fa98d6862544f0c3a13d15038342ffe74c6eaaa23c828",
+  "stdout": "two children sleep, and the first one is killed\n  its end 9\n  so many sleep there 1\n  a wake for one reaches 1\n    a sleeper's answer 0\ntwo children are moved to another number, and the first one is killed\n  moved 2\n  its end 9\n  so many sleep there 1\n  a wake for one reaches 1\n    a sleeper's answer 0\na child with three threads that sleep ends with `exit_group`\n  its threads sleep 3\n  its end 768\n  so many sleep there 0\n  a wake reaches 0\nit runs another program, which waits\n  its threads sleep 3\n  so many sleep there 0\n  a wake reaches 0\n  its end 1024\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5ca3b28afaa21fc19f5c62172f74b7ce29c817e9b2efb1123061fbcd4ae39b4b",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      56,
+      59,
+      61,
+      62,
+      202,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}
