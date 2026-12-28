@@ -52,7 +52,8 @@ Slice 4 has 29, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.
 
 Slice 5's programs live in `../std-slice5.x86_64.tar.xz` and `../std-slice5.aarch64.tar.xz`, using `src/slice5/` so changes don't disturb earlier archives. What we changed:
 
-- **No sleep has to be long enough.** `xthreadsig`, `procsignalmask` and `sigsuspendxthread` wait until `/proc/<pid>/task/<tid>/stat` says the other thread is sleeping (`until_it_sleeps`), instead of hoping a pause was long enough. `sigsuspendxthread` checks `tgkill(0)` first and `xthreadsig` checks `futex` first so neither hangs if that call is absent.
+- **No sleep has to be long enough.** `xthreadsig`, `procsignalmask`, `sigsuspendxthread`, `procsignalmulti` and `mtsigrelease` wait until `/proc/<pid>/task/<tid>/stat` says the other thread is sleeping (`until_it_sleeps`), instead of hoping a pause was long enough. `sigsuspendxthread` checks `tgkill(0)` first and `xthreadsig` checks `futex` first so neither hangs if that call is absent. `mtsigrelease` exits its child if `pause` fails with anything other than `EINTR` and checks `waitpid(WNOHANG)` while waiting for children to park, so a missing `pause` or `clone` ends it instead of hanging.
+- **`mtforkcorrupt` waits for its sibling to make another pipe before each fork,** so the sibling is always churning descriptors beside the forks.
 
 ## Three of our own
 

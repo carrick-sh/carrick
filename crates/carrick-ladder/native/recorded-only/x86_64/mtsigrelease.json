@@ -1,0 +1,52 @@
+{
+  "program": "mtsigrelease",
+  "arch": "x86_64",
+  "program_sha256": "6ea8c8834beeab5406858c20d45ca87b029a66886f71478da30672b1404cfeea",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "6b30c2c5849e71353faabb5133bbd1a01a8937fffba5cfd3bb67c43316f012db",
+  "stdout": "ladder_forked_all=true\nladder_children_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "99b9505f60a5a37866505d3eed27853897a6825c0bb135e420f83ac266f764e3",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      14,
+      34,
+      35,
+      39,
+      56,
+      57,
+      61,
+      62,
+      128,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131,
+      218
+    ],
+    "sometimes": [
+      24
+    ]
+  }
+}
