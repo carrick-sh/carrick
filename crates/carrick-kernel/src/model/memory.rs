@@ -68,12 +68,12 @@ scenarios! {
     a_long_run_asks_pockets = pocket_long_run::<SHIPS>, Some(2), Some(2);
     a_program_ends_with_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
 }
-type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
-fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
+pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
+pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
     Loom::<SHIPS>::memory().frames.take(&mut top()).ok()
 }
 /// So many CPUs with a thread each. `n` frames are free, and somebody has all others. This CPU is the first.
-fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
+pub(super) fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
     start_with::<SHIPS>(FEW, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
     let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
@@ -84,7 +84,7 @@ fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<S
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     (world, all)
 }
-fn over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
+pub(super) fn over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     join_all::<SHIPS>();
     drop(all);

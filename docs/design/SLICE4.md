@@ -1,6 +1,6 @@
 # Building slice 4: threads
 
-**The plan for slice 4. Two questions are open for the owner** (end of section 4). The rules for every piece are in `SLICES.md`. "D4.5" is section 4.5 of `DESIGN.md`. Where section 4 says "my recommendation", that is what we build, until a piece shows that it is wrong.
+**Slice 4 was closed on 28 December 2026.** Section 7 says what showed it, what it left for slice 5, and what nobody has run. The rest is the plan that it was built by. The rules for every piece are in `SLICES.md`. "D4.5" is section 4.5 of `DESIGN.md`. Where section 4 says "my recommendation", that is what we build, until a piece shows that it is wrong.
 
 **What I looked at.** `main` at `66969899c3`, and these drafts: `execve` (F5, #4743) at `d8fa19b61a`; families (2.6, #4775) at `83d2cff475`; signals that end processes (2.7, #4756) at `b0b7ece80c`; the memory calls (2.2, #4710) at `e1b4bd264b`; places that stumble (2.8, #4759) at `9b1606ea2b`; this slice's Linux programs (#4735) at `96794e0984`; and the draft of slice 3's plan. A line number without a branch's name is `main`'s at that commit. The drafts will move some of them.
 
@@ -24,9 +24,8 @@ That means: programs with threads run, whether they use glibc or musl. Threads w
 
 **What won't work yet,** and `docs/linux.md` says so:
 
-- Go programs. Their runtime ends itself if it can't have `epoll` *(asked)*, and that is slice 5's. So is `pthread_cancel`, which needs a signal's handler.
+- Go programs. Their runtime ends itself if it can't have `epoll` *(asked)*, and that is slice 5's. `pthread_cancel` needs the handler of a signal, and nobody has tried it here.
 - Mutexes that lend their owner a priority (`PTHREAD_PRIO_INHERIT`). glibc's `pthread_mutex_init` says "not supported" then, and goes on *(asked)*.
-- Choosing the CPUs of another thread or process. That is slice 5's (owner, 2026-12-27). How long ended children have worked was, too, and came early (#5146).
 - `sort` with too small a buffer for its input. It writes temporary files, and nothing can be written before slice 6 (1.1, item 7).
 
 ### 1.1 What I found, and what it changes
@@ -184,7 +183,7 @@ I read all of `carrick-kernel`, `carrick-mem`, `carrick-files`, `carrick-sync`, 
 | **L7** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::ending`; `carrick-guest-linux/src/farewell.rs`: `says_farewell` | No | right as it is | It clears the word and wakes one who waits there, and gives its number back last. `threads::a_threads_number_goes_last`; planted: `TheNumberGoesFirst` | 4.6 (done) |
 | **L8** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` | No | right as it is | Only the last thread out calls it (K5), so nobody else still runs in the process | 4.3 (done) |
 | **L9** | No longer stands | `carrick-guest-linux/src/start.rs`: `set_tid_address`; `carrick-guest-linux/src/process.rs`: `OfThread::will_clear` | No | right as it is | It keeps the address for the thread's end. The program `set_tid_address` | 4.6 (done) |
-| **L10** | Partial | `carrick-guest-linux/src/family.rs`: `Person::{Lives, Thread}`, `Member::{sets_robust_list, robust_list, take_robust_list}`; `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/farewell.rs`: `says_farewell`, `walk_robust_list`; `carrick-kernel/src/model/futexes.rs`: `two_at_a_word_that_dies` | Per-thread head, exit/`execve` walk, `robust_ends`, `robust_ends-lists`, `robust_next`, `futex-robust` (`Due::AlreadyIn(Slice(4))`), `robust::the_mark_comes_before_the_wake`, and model `two_at_a_word_that_dies` (`Some(3)`, `MarkAfterWake`) are here; `robust_killed` (1,000 killed threads) is `Due::AlreadyIn(Slice(4))` and recorded on Linux 7.0 (run 52161337432) | right as it is | Each thread has its own robust list head in `Known::people`; exiting and `execve` walk it (up to 2,048 entries + `pending`), mark owned locks `FUTEX_OWNER_DIED` (even when `entry.next` is unreadable, then stop without `pending`), and wake non-private sleepers. At an `execve` by another thread than the first the list goes with the thread to its new number | 4.6 (open) |
+| **L10** | No longer stands | `carrick-guest-linux/src/family.rs`: `Person::{Lives, Thread}`, `Member::{sets_robust_list, robust_list, take_robust_list}`; `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/farewell.rs`: `says_farewell`, `walk_robust_list`; `carrick-kernel/src/model/futexes.rs`: `two_at_a_word_that_dies` | Per-thread head, exit/`execve` walk, `robust_ends`, `robust_ends-lists`, `robust_next`, `futex-robust` (`Due::AlreadyIn(Slice(4))`), `robust::the_mark_comes_before_the_wake`, and model `two_at_a_word_that_dies` (`Some(3)`, `MarkAfterWake`) are here; `robust_killed` kills 1,000 threads that each hold a mutex, and another process finds every one of them marked and takes it | right as it is | Each thread has its own robust list head in `Known::people`; exiting and `execve` walk it (up to 2,048 entries + `pending`), mark owned locks `FUTEX_OWNER_DIED` (even when `entry.next` is unreadable, then stop without `pending`), and wake non-private sleepers. At an `execve` by another thread than the first the list goes with the thread to its new number | 4.6 (done) |
 | **L11** | No longer stands | `carrick-guest-linux/src/signal/state.rs`: `OfOne`, `Signals::each` | No | right as it is | Each thread has an `OfOne` with its mask and with what waits for it alone. `threads::a_glibc_thread_exit_does_not_block_siblings`; planted: `OneMaskForAll` | 4.8 (done) |
 | **L12** | No longer stands | `carrick-guest-linux/src/signal/state.rs`: `Signals::looks_at_one`, `To`; `carrick-guest-linux/src/family.rs`: `Member::reaches` | No | right as it is | A signal for the process goes to a thread that lets it through, and `tkill` and `tgkill` find any thread. `threads::a_signal_goes_to_its_thread`, `threads::unblocking_finds_process_signals` | 4.8 (done) |
 | **L13** | No longer stands | `carrick-guest-linux/src/signal.rs`: `OfThread::beside` | No | right as it is | A new thread begins without another stack. `threads::a_new_thread_has_no_other_stack`; planted: `ANewThreadHasItsMakersStack` | 4.8 (done) |
@@ -225,10 +224,10 @@ Everything missing from the original table, mostly added by step 3. The worst ca
 | **N14** | `carrick-guest-linux/src/process.rs`: `OfThread`, `begins`, `tells`; `carrick-guest-linux/src/family.rs`: `Begins` | right as it is | Each new thread has its own number and its own `Begins`. `threads::a_thread_has_what_its_maker_gives_it` | 4.4 (done) |
 | **N15** | `carrick-guest-linux/src/family.rs`: `Children::ready` | different on purpose (2026-12-27) | A sleeper in a wait for a group wakes when `setpgid` moves a child there that has ended already. Real Linux 6.12 and 7.0 sleep on until another one of the group ends (`moved_late`). No wait here sleeps beside what it waits for: docs/linux.md, "Different on purpose". `threads::a_child_that_has_ended_comes_into_a_group` holds it | 4.8 (done) |
 | **N16** | `carrick-guest-linux/src/descriptors.rs`: `Files::set_closes_on_exec_of_file`, `Files::mark_closes_on_exec` | right as it is | The look and the mark are one hold. `files::tests::one_lookup::ioctl_cloexec_does_not_mark_replaced_opath`; planted: `IoctlLooksUpTwice`, `FcntlSetFdLooksUpTwice` | 4.11 (done) |
-| **N17** | `carrick-guest-linux/src/clock.rs`: `clock_gettime`, `clock_getres`; `carrick-guest-linux/src/about.rs`: `NEVER_USED`, `nobody_holds_it` | a wrong answer | `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`, and `ClockId::CpuTimeOfOne` return `ENOSYS` (`Early::Unwritten`), and `RLIMIT_CPU` below `NEVER_USED` (`2^32` s, assuming one thread cannot reach it) returns `ENOSYS` | 4.12 |
+| **N17** | `carrick-guest-linux/src/clock.rs`: `clock_gettime`, `clock_getres`; `carrick-guest-linux/src/about.rs`: `NEVER_USED`, `nobody_holds_it`; `carrick-guest-linux/src/sleep.rs` | right as it is, but for two calls that aren't written | `clock_gettime` and `clock_getres` answer for `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID` and a clock that names one process or thread: `clocks-cpu-time`, `cpuclocks`. **Two things wait for slice 5,** because nothing rings yet when a process has worked for so long: a limit of `RLIMIT_CPU` below `NEVER_USED` (`2^32` s), and a sleep by the clock of a process's work. Both are ENOSYS, and counted | 4.7 (done), slice 5 |
 | **N18** | `carrick-guest-linux/src/regs.rs`: `LinuxRegs::thread_pointer`; `carrick-guest-linux/src/process.rs`: `new_thread` | right as it is | `thread_pointer` sets it in the new thread's own state, on both CPUs. Planted: `ASiblingHasItsMakersThreadPointer` | 4.4 (done) |
 | **N19** | `carrick-guest-linux/src/machine.rs`: `sysinfo`; `carrick-kernel/src/boot.rs`: `Kernel::threads_now` | right as it is | `sysinfo.procs` returns `self.threads.live().saturating_sub(1)` (live user threads, excluding the kernel's control thread), matching real Linux (`sysinfo_counts_threads_not_processes` on the fake CPU) | 4.8 (done) |
-| **N20** | `carrick-guest-linux/src/turns.rs`: `sched_getaffinity`, `sched_setaffinity` | right as it is | `sched_getaffinity` says the set of the thread that is asked about. `threads::a_childs_affinity_is_read_by_its_parent`; planted: `GetAffinityIgnoresTarget`. `threads::a_siblings_affinity_is_read_by_the_first_thread` asks about a thread. A thread can choose its own CPUs. **To choose another thread's or process's moves to slice 5** (owner, 2026-12-27), and is ENOSYS until then | 4.7 (done), slice 5 |
+| **N20** | `carrick-guest-linux/src/turns.rs`: `sched_getaffinity`, `sched_setaffinity` | right as it is | `sched_getaffinity` says the set of the thread that is asked about. `threads::a_childs_affinity_is_read_by_its_parent`; planted: `GetAffinityIgnoresTarget`. `threads::a_siblings_affinity_is_read_by_the_first_thread` asks about a thread. A thread can choose its own CPUs, and those of another thread or process, and the call returns once that one has left a CPU that it may no longer have. This had moved to slice 5 (owner, 2026-12-27), and came early (#5363). Model `visits.rs`, and `threads::whoever_moves_another_one_waits_until_it_has_gone`; planted: `NobodyWaitsForTheMove`, `AnyCpuTakesAVisitor` | 4.7 (done) |
 | **N21** | `carrick-kernel/src/sched.rs`: `SLICE`, `give_way`; `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` | right as it is | An end pauses after each stretch, and gives way if its slice is over. `threads::an_ending_process_gives_way_to_a_waiter` | 4.7 (done) |
 
 #### Five worst missing places, and proofs
@@ -845,14 +844,14 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: Leaves<'_, '_, S>)
 | Call | What we say |
 |---|---|
 | `sched_yield` | `give_way`: behind everybody who is ready (sched_yield(2)) |
-| `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be. Only for the caller itself: another thread or process is slice 5's (owner, 2026-12-27) |
+| `sched_setaffinity` | CPUs that don't exist are ignored. None left is EINVAL. A short mask is fine *(asked)*. When it returns, the thread is where it may be. It also works for another thread or process (#5363) |
 | `sched_getaffinity` | the thread's own set, in place of slice 3's "all". A new thread and a child get their maker's |
 | `getcpu` | the CPU, and node 0. Either place may be null |
 | `getrusage` | for the process, the thread, and the children that somebody has waited for: both times, the most memory, faults, and how often it slept or gave way. All of these are counted in the holds that count the time (`worked.rs`), and a process has the most memory of all that it ever was. `sched_yield` gives way (`ru_nivcsw`), if there is somebody else, and a wait that doesn't come to a sleep is nothing *(both asked)*. A forked child has had as much memory as its parent has at that moment *(asked)*. A thread that has gone still counts for its process *(asked)*. The other fields are 0 |
 | the times in `wait4` and `waitid` | the same |
 | `clock_gettime` with 2 and 3 | the same sums. Slice 3 has left them to this one. By its number a program sees the clock of any process in its container, without its children's time, until somebody has waited for it, and of each thread of its own process *(asked)* |
 
-*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` are slice 5's now (owner, 2026-12-27), and the last two pass already. On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`; `moved_while_it_waits` and `moved_while_it_runs` come with slice 5. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
+*Tests:* `spins` with 5 threads on 2 CPUs; `mtidlesleep`; `usages`, `clocks-cpu-time`, `cpuclocks`. `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` had moved to slice 5 (owner, 2026-12-27), and came early (#5363, #5366). On the fake CPU: `alone_means_no_alarm`, `one_interrupt_for_each_slice`, `the_only_allowed_cpu_sleeps`, `whoever_moves_another_one_waits_until_it_has_gone`. The model `visits.rs`. *Planted:* `ASliceNeverEnds`, `AnAlarmForNobody`, `EachArrivalInterrupts`, `OnlyOneCpuTakesTurns`, `TakesWhomItMayNot`, `ALonelyCpuSleepsOn`, `ASliceForgetsTheTimers`, `TimeInTheQueueCounts`.
 
 *Leaves out:* priorities, `sched_setscheduler`, several queues.
 
@@ -941,7 +940,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 *Leaves out:* the Linux calls that lend memory (4.10).
 
-*Done when* `execve_threads` and `execve_shared` agree with their records, and `execve` beside 100 threads that begin, end and compute has run 100,000 times on both hosts.
+*Done when* `execve_threads` and `execve_shared` agree with their records, and `execve` beside 100 threads that begin, end and compute has run 100,000 times on both hosts: `a_hundred_thousand_execs_beside_a_crowd` in `tests/children.rs`. It has on KVM and on an M4.
 
 ---
 
@@ -1030,7 +1029,7 @@ struct OfOne<S: Sys> { held_back: SignalSet, for_thread: SignalSet, taken: Optio
 
 **So: none in this slice.** The count of `clock_gettime` in each timed program goes into its report, and slice 5 looks again, because servers and Go ask more often.
 
-*Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Five programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. `forkcowwaitoutput` sleeps too, and asks `wait4` for the usage, which is slice 5's (owner, 2026-12-27). On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
+*Tests:* `sleeps`, `clocknanosleepcpu`'s part that doesn't sleep, `clockgetres`, `mtidlesleep`, `futexdeadline`. **Five programs are in this slice only because they sleep,** and otherwise ask what slice 2 answers: `execpipe`, `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed` (it has threads too), `reparenttoinit`. `forkcowwaitoutput` sleeps too, and asks `wait4` for the usage (#5366). On the fake CPU, whose time the test sets: `ten_thousand_sleepers` in falling order counts looks; `an_earlier_time_beside_the_alarm`; `a_sleeper_moves_to_another_cpu_and_is_killed`. *Planted:* `ASleepEndsEarly`, `AnAbsoluteTimeCountsFromNow`, `ABadTimeSleeps`, `TheWallIsReadInHalves`, `ACoarseClockIsAhead`, `WhatIsLeftIsWhatWasAsked`.
 
 *Done when* `sleeps` agrees with its record but for what it names, and no sleep ends before its time in a million: `a_million_sleeps_and_none_ends_early` in `tests/often.rs`.
 
@@ -1143,7 +1142,7 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
 3. **The design's second rule says split:** eight processes with a pipe each get under 3 times the rate of one. The first can't be asked yet, because it's about the stress, and that comes with slice 5. But most rows with 8 CPUs wait over 10%.
 
-**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). The owner decided that with 9.6 in view, and confirmed it on the same day with 24. A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 24 times as long. It's an exception for this one test, and the limit itself stays.
+**This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). The owner decided that with 9.6 in view, and confirmed it on the same day with 24. A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 24 times as long. It's an exception for this one test, and the limit itself stays. On 28 December the owner allowed two more, `shells-8` and `reads-8`, which wait for the same lock (section 7).
 
 **The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
 
@@ -1245,7 +1244,7 @@ Two of these were predicted lower for two CPUs. A number is new before anybody i
 
 **Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: two sorts in each turn, each on a machine of its own. So each of carrick's sorts pays for the first read of the file, as somebody who starts a machine does. Docker's sorts don't, but for the first one: they share one host, and it keeps the file in its memory. That counts against us, and we leave it so. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too. A process with threads has children too: `forks-beside-maps`, `forks-beside-writes`, `vforks-beside-maps` and `vforks-beside-writes` count the time of the children, one after the other, while another thread maps memory or writes. They don't say how much that thread gets done meanwhile. `writes-beside-forks` does (#5243): its thread writes a fixed number of times, and a child comes each time that it has written so many times more. So both sides do the same work, and a kernel whose forks are slow doesn't look better.
 
-**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
+**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE; at the end of the slice the program was well under twice Docker's time, section 7):
 
 | CPUs | Times Docker's median | The same with the image in large pages, an experiment |
 |---|---|---|
@@ -1439,21 +1438,49 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 
 ## 7. The end of the slice
 
-It closes when
+**Closed on 28 December 2026.** What showed it:
+
+- **The demonstration ran 1,000 times on each host,** at `754a02d933`: on KVM on x86-64, and on an M4 with macOS 27. Each time the output was right, and nothing was left behind. Half of the sorts had 2 CPUs and half had 4, half read a file and half their input, and half ran beside busy threads (#5146).
+- **`debian-sort`, `contended`, `contended-long` and `trees` take less than twice as long as in Docker,** on both hosts, with 2 and with 4 CPUs. The highest median is 1.63, for `trees` on the Mac with 2 CPUs.
+- **The limit is four times, and there are three exceptions,** which the owner allowed. All three run eight programs at once on 8 CPUs, and wait most of the time for the kernel's one lock (4.14):
+
+  | x86-64, 8 CPUs | Times Docker's median | With the lock split, not on `main` yet | Allowed |
+  |---|---|---|---|
+  | `bytes-8-alone`: single bytes, each program through a pipe of its own | 24 | 5.4 to 8.8 | 2026-12-27 |
+  | `shells-8`: shells that start programs | 4.95 and 4.90 | 3.56 and 4.00 | 2026-12-28 |
+  | `reads-8`: opens and reads small files | 4.82 and 4.94 | 3.54 and 3.52 | 2026-12-28 |
+
+  The last two were measured in two rounds of 10 turns each. The tool gave no verdict on one of these four rounds with `main`'s kernel and on three of the four with the split, because others used the machine. **Slice 5 can't close before all three are under four times.** That is its first speed work.
+- **10,000 threads of each kind of end left nothing behind** on both hosts.
+
+**What a piece asked for, and nobody has run:**
+
+| Piece | What | What has run |
+|---|---|---|
+| 4.3 | the toy personality with 1,000 threads that end in each way. There is no such test | Linux programs do it, with 10,000 threads |
+| 4.13 | `restarts` a thousand times on the soft Arm CPU | 50 rounds there, with 2 and with 4 CPUs. A thousand passed on KVM and on a Mac |
+| 4, question 6 | what a fork costs the other threads of a large program. Its program isn't written | `touches_beside`, which asks something else |
+| 4.14 | `storm`, and `bytes-8-alone` on a Mac | both moved to slice 5 (4.14) |
+
+**Run on the last day, on the M4, at `63ce51eab3`:** 100,000 times `execve` beside a crowd (4.9), 10,000 threads that end while they use `rseq` (4.16), and all programs of this slice beside a container that ends (4.16). All passed.
+
+**What moved to slice 5** stands at the end of this section. **Two things had moved there and came early:** choosing the CPUs of another thread or process (#5363), and how long ended children have worked (#5366).
+
+This is what it had to show. It closes when
 
 - the demonstration has run 1,000 times on both hosts, with 2 and with 4 CPUs,
-- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Four of the 36 have moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` (owner, 2026-12-27). So have the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`. The four run already, and so do those of ours that choose the CPUs of another thread,
+- all 36 programs and ours say what their records say, with an `UnknownCall` count of 0. Four of the 36 had moved to slice 5: `schedaffinitysibling`, `schedaffinitythreads`, `waitidcputime` and `forkcowwaitoutput` (owner, 2026-12-27). So had the cases of our own programs that need the same two features, such as `sched_setaffinity-others` and `rseq-moved`. All of these run already,
 - the exact counts of 4.16 hold,
 - the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
-- no row of 3.4 is open,
-- 4.14's table is filled in, and the lock is split or the numbers say why not. **Met by an exception** (owner, 2026-12-27): the numbers say split, `bytes-8-alone` takes more than four times as long as in Docker, and this slice may close all the same. Of the runs that 4.14 asks for, `storm` and the Mac's row of `bytes-8-alone` come in slice 5, and bare KVM isn't needed,
-- and `docs/linux.md` says what isn't written: `epoll` and so Go, handlers and so `pthread_cancel`, mutexes with priorities, a wall clock that is set during a sleep, equal shares for everybody.
+- no row of 3.4 is open, but for N1, which moved to slice 5 (#4980),
+- 4.14's table is filled in, and the lock is split or the numbers say why not. **Met by an exception** (owner, 2026-12-27): the numbers say split, `bytes-8-alone` takes more than four times as long as in Docker, and this slice may close all the same. Of the runs that 4.14 asks for, `storm` and the Mac's row of `bytes-8-alone` come in slice 5, and bare KVM isn't needed. `shells-8` and `reads-8` are allowed too (owner, 2026-12-28),
+- and `docs/linux.md` says what isn't written: `epoll` and so Go, what is missing of handlers and so `pthread_cancel`, mutexes with priorities, a wall clock that is set during a sleep, equal shares for everybody.
 
 **Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.
 
-**What it leaves for the next ones.** Slice 5 gets `bytes-8-alone` as its first speed work (4.14), `epoll`, handlers and so EINTR for each wait of this slice, the choice of the thread that takes a signal, timers for processor time, the processor time of ended children (owner, 2026-12-27), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
+**What it leaves for the next ones.** Slice 5 gets `bytes-8-alone` as its first speed work (4.14), `epoll`, the rest of handlers, timers for processor time and with them `RLIMIT_CPU` and a sleep by that clock (N17), who ends when memory runs out (N1, #4980), the flags of `clone` for a process that are still missing (#5247), Go's allocator as a timed program, and another look at the vDSO. Slice 6 gets `sort` with files of its own. Slice 7 puts users into each thread, and makes `RLIMIT_NPROC` count.
 
 ## Handed over from slice 3
 

@@ -1,7 +1,7 @@
 {
   "program": "futex_requeue",
   "arch": "aarch64",
-  "program_sha256": "5b46ba6151df784bb26e8030cdc7b9c966eb1367cda8962fe81e1143a33f8d0f",
+  "program_sha256": "0b9b43aa24f05498c3ad63bf8378966beca7647b4eeee70cba7efb4467c5176f",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9232ff5542fc376b8d180d8feac2b5ba11c94b376d92c27ba1a51af1ba6ddb03",
+    "by_sha256": "2a86156fea4abe98a58e9a0bf20ec34de28856e5c373d8010f9b140d0d01867f",
     "noticed": [
       64,
       98,
