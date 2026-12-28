@@ -1101,7 +1101,10 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
             native::Linux,
             programs::TargetArch,
         };
-        use std::process::Command;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
         if !directly::is_possible() {
             return eprintln!(
                 "NOT CHECKED: only GitHub's machines run a program without a container"
@@ -1111,18 +1114,47 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
         let linux = Linux::new(arch).expect("our programs");
         let unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
         let name = format!("carrick-ladder-{}-kill-one", std::process::id());
-        let mut child = Command::new("true").spawn().expect("start true");
-        let gone = child.id();
-        assert!(child.wait().expect("wait for true").success());
-        unpacked
-            .kill_one(&name, gone)
-            .expect_err("a process that has gone is an error");
-        unpacked
-            .kill_one(&name, std::process::id())
-            .expect_err("a live process outside the run's cgroup is refused");
-        unpacked
-            .kill_one(&name, 1)
-            .expect_err("number 1 is always refused");
+        // Keep a run alive in its cgroup while we ask. `hears_letters` prints before waiting on stdin.
+        let mut live = unpacked
+            .starts(&name, None, &["/hears_letters".to_owned()])
+            .expect("a command")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start hears_letters");
+        let mut line = String::new();
+        let mut stdout = BufReader::new(live.stdout.take().expect("piped stdout"));
+        let read = stdout.read_line(&mut line).expect("read first line");
+        assert!(read > 0, "hears_letters ended before printing: {line}");
+        // A separate child so that a mistake skipping the cgroup check never kills the test itself.
+        let mut outsider = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("start sleep");
+        let mut gone_child = Command::new("true").spawn().expect("start true");
+        let gone = gone_child.id();
+        assert!(gone_child.wait().expect("wait for true").success());
+        let gone_res = unpacked.kill_one(&name, gone);
+        let outside_res = unpacked.kill_one(&name, outsider.id());
+        let outsider_alive = outsider.try_wait().expect("check outsider").is_none();
+        let init_res = unpacked.kill_one(&name, 1);
+        let _ = outsider.kill();
+        let _ = outsider.wait();
+        let _ = unpacked.end(&name);
+        drop(live.stdin.take());
+        let _ = live.wait();
+        gone_res.expect_err("a process that has gone is an error");
+        let outside = outside_res.expect_err("a live process outside the run's cgroup is refused");
+        assert!(
+            outside.to_string().contains("is not in cgroup"),
+            "unexpected error for outsider: {outside}"
+        );
+        assert!(
+            outsider_alive,
+            "outsider was killed despite not being in the cgroup"
+        );
+        init_res.expect_err("number 1 is always refused");
     }
 }
 
@@ -1981,6 +2013,23 @@ fn who_listens_can_take_something_away() {
         let time = whole.of_others + 1000;
         let (run, heard) = runs(Does::Kills { time });
         assert_eq!((run, heard.hit), (plain, None));
+        // Also try one case that stays in a container on GitHub, so `docker exec /kills_one` stays exercised.
+        let container_case = Case::plain("subshell");
+        assert!(
+            carrick_ladder::directly::needs_a_container(&container_case).is_some(),
+            "subshell must stay in a container to exercise docker exec /kills_one"
+        );
+        let (_, heard) = linux
+            .run_but(
+                &container_case,
+                Does::Kills { time: 1 },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("it ends");
+        assert!(
+            heard.hit.is_some(),
+            "child in container was killed: {heard:?}"
+        );
     }
 }
 

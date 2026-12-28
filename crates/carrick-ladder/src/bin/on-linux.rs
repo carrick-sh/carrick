@@ -7,6 +7,7 @@
 //! - `on-linux run NAME FOLDER EAR PROGRAM [ARGUMENT]...` runs a program of that folder. It ends as the program did. `EAR` is a socket that
 //!   the program finds as `/listener`, or `-`.
 //! - `on-linux end NAME` ends such a run, with everybody in it.
+//! - `on-linux kill NAME PID` ends one process of such a run, if it is in the run's cgroup and not below 2.
 //! - `on-linux unpack ARCHIVE FOLDER RUNS_IT` makes a folder out of an image, and `on-linux remove FOLDER` removes it.
 //!
 //! `on-linux holds FOLDER run …` and `on-linux holds FOLDER end …` stop at two places until a test lets them go on: `waits_at`.
@@ -179,7 +180,7 @@ mod linux {
     /// Ends one process of a run by sending it SIGKILL. Refuses any number below 2 or outside the run's cgroup.
     fn kill_one(name: &OsStr, pid: &OsStr) -> io::Result<()> {
         assert!(
-            !name.is_empty() && !name.as_bytes().contains(&b'/'),
+            !name.is_empty() && !name.as_bytes().contains(&b'/') && name != "." && name != "..",
             "a name"
         );
         let pid: i32 = pid
@@ -198,8 +199,7 @@ mod linux {
         // SAFETY: `pidfd_open` returned a fresh descriptor owned by us.
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
         let procs = fs::read_to_string(Group::path(name).join("cgroup.procs"))?;
-        let pid_text = pid.to_string();
-        if !procs.lines().any(|line| line == pid_text) {
+        if !directly::is_in_group(&procs, pid) {
             return Err(io::Error::other(format!(
                 "{pid} is not in cgroup {}",
                 name.to_string_lossy()

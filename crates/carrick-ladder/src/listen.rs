@@ -48,7 +48,7 @@ pub struct Ear {
 pub struct Heard {
     /// Each one's number, and how often it came.
     pub calls: BTreeMap<u32, u32>,
-    /// How many came from another process than process 1. Only [`Does::Kills`] counts them.
+    /// How many came from another process than the first. Only [`Does::Kills`] counts them.
     pub of_others: u32,
     /// It still made calls when the time was over.
     pub late: bool,
@@ -66,7 +66,7 @@ pub enum Does {
         call: u32,
         time: u32,
     },
-    /// Whoever isn't process 1 and makes this one of all their calls is killed before it, with all its threads. The first is 1. With 0
+    /// Whoever isn't the first process and makes this one of all their calls is killed before it, with all its threads. The first is 1. With 0
     /// nobody is, and their calls are only counted.
     Kills {
         time: u32,

@@ -148,7 +148,17 @@ pub fn added() -> [(&'static str, String); 3] {
 pub fn is_ended(paper: &File) -> io::Result<bool> {
     Ok(paper.metadata()?.len() != 0 && !wrong!(NobodyLooksAfterTheMove))
 }
+/// Is `pid` listed in this run's `cgroup.procs`?
+pub fn is_in_group(procs: &str, pid: i32) -> bool {
+    let pid_text = pid.to_string();
+    wrong!(KillOutsideCgroup) || procs.lines().any(|line| line == pid_text)
+}
 fn as_root(args: &[&OsStr], holds: Option<&Path>) -> io::Result<Command> {
+    if !is_possible() {
+        return Err(io::Error::other(
+            "this runs programs as root, without a container. So it does that only on a machine of GitHub's",
+        ));
+    }
     // `cargo test` puts the tests into a folder below our programs.
     let here = env::current_exe()?;
     let on_linux = (here.ancestors().skip(1).take(2))

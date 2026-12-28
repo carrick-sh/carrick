@@ -876,7 +876,7 @@ pub struct Linux {
 }
 /// Whether a case may run without a container: [`directly`].
 enum Directly {
-    /// None. This image is there to find out what Docker does, or somebody ends single processes with `docker exec`.
+    /// None. This image is there to find out what Docker does.
     Nobody,
     /// Those that need none, where that is possible. The files are unpacked for the first of them.
     WhoeverNeedsNone(OnceLock<Result<Unpacked, String>>),
