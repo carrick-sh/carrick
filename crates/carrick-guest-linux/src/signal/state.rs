@@ -1404,12 +1404,7 @@ impl<S: Sys> OfProcess<S> {
         self.finishes_alone(at, walk, goes_on_at_once)
     }
     /// The first hold of that.
-    fn begins_to_leave<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        nth: Nth,
-        budget: &mut Budget,
-    ) -> Walk {
+    fn begins_to_leave<H: Level>(&self, at: &mut At<'_, H>, nth: Nth, budget: &mut Budget) -> Walk {
         let phase = self.all.with(at, |all, at| {
             let Some(one) = all.each.get_mut(&nth) else {
                 return Phase::Over;
@@ -1623,8 +1618,11 @@ impl<S: Sys> OfProcess<S> {
         nth: Nth,
         signal: AtItsParentsEnd,
     ) {
-        self.all
-            .with(at, |all, _| all.one_mut(nth).at_its_parents_end = signal)
+        self.all.with(at, |all, _| {
+            if signal.0.is_some() || !wrong!(AWishIsForGood) {
+                all.one_mut(nth).at_its_parents_end = signal
+            }
+        })
     }
     /// And what that is now.
     pub(crate) fn at_its_parents_end<H: Level>(

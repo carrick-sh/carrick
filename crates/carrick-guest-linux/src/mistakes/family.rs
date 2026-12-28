@@ -98,9 +98,11 @@ carrick_wire::mistakes! {
     /// A child says that it wants no signal at its parent's end, while that one is just leaving. Others have theirs already, and it gets
     /// none.
     WantsASignalHalfway => [
-        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "the signal of child 16",
-        "carrick-kernel model::exits::many::a_child_that_wants_no_signal_any_more" says "it has its signal, and its parent is there",
-        "carrick-kernel model::exits::one::a_child_that_wants_no_signal_any_more" says "it has its signal, and its parent is there"];
+        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "the signal of child 16"];
+    /// A child wants no signal at its parent's end any more, and gets it all the same.
+    AWishIsForGood => [
+        "carrick-kernel model::exits::many::a_child_that_wants_no_signal_any_more" says "a signal comes that nobody wants",
+        "carrick-kernel model::exits::one::a_child_that_wants_no_signal_any_more" says "a signal comes that nobody wants"];
     /// A child has died of the signal at its parent's end. Whoever knows that waits for the parent, which hasn't ended, or for the child, and
     /// that isn't there.
     AWaitSeesHalfAnEnd => [
