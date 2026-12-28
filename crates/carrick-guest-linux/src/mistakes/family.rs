@@ -488,6 +488,31 @@ carrick_wire::mistakes! {
             says "a number is still taken, and the whole family has gone",
         "carrick-ladder threads_leave_nothing::two_thousand_return"
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (return)"];
+    /// The first thread leaves, and takes the process's own number with it.
+    TheProcessesNumberGoesToo => ["carrick-guest-linux family::tests::a_thread_takes_its_number_along"
+        says "the process keeps its number"];
+    /// A thread goes in one hold of the family's lock, and its number in a later one, once its children are sorted. In between, a signal finds
+    /// it, and nobody who asks where it may run does.
+    ANumberOutlivesItsThread => [
+        "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"
+            says "who finds the thread's number",
+        "carrick-kernel model::names::many::a_number_goes_with_its_thread"
+            says "there is a number, and nobody has it",
+        "carrick-kernel model::names::one::a_number_goes_with_its_thread"
+            says "there is a number, and nobody has it"];
+    /// A thread and its number go before its children have heard of that. So whoever finds the number gone may have no signal yet.
+    TheNumberGoesBeforeTheSignals => [
+        "carrick-guest-linux family::tests::a_thread_goes_after_its_childrens_signals"
+            says "the number has gone, and a child has no signal yet",
+        "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"
+            says "who finds the thread's number",
+        "carrick-kernel model::names::many::a_number_goes_after_the_signals"
+            says "the number has gone, and its child has no signal yet",
+        "carrick-kernel model::names::one::a_number_goes_after_the_signals"
+            says "the number has gone, and its child has no signal yet"];
+    /// A thread that has given its children away, and is here only until they have heard of it, gets those of the next one that leaves.
+    WhoeverHasLeftIsAnHeir => ["carrick-guest-linux family::tests::a_thread_goes_after_its_childrens_signals"
+        says "whose they are now"];
     /// `setpgid` accepts a second thread's number as if it named its process, instead of saying EINVAL.
     AThreadsNumberIsAProcess => [
         "carrick-guest-linux family::tests::known_find_and_setpgid_for_a_thread"
