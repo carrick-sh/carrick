@@ -95,16 +95,21 @@ impl InARow for Nth {
 #[must_use = "until it's over, somebody may not have heard of a signal"]
 pub(crate) struct Walk {
     owner: Owner,
-    phase: Phase,
-    /// These haven't been asked yet what they want at their parent's end.
-    asks: Option<Ahead>,
-    /// The others have asked for these. Each is sent once the one before it is over.
+    stage: Stage,
+    /// The threads that have been asked want these at their parent's end. Each is sent once the one before it is over.
     then: SignalSet,
 }
 impl Walk {
     pub(crate) fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Over) && self.asks.is_none() && self.then.is_empty()
+        matches!(self.stage, Stage::Goes(Phase::Over)) && self.then.is_empty()
     }
+}
+/// Its process may have lost its parent, and then each thread is asked first. There is only one of the two at a time, so a walk stays small.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    /// These haven't been asked yet what they want at their parent's end.
+    Asks(Ahead),
+    Goes(Phase),
 }
 /// The threads that a [`Walk`] still has before it: from `next` to `last`, as far as they are there.
 #[derive(Clone, Copy, Debug)]
@@ -959,16 +964,15 @@ impl<S: Sys> Signals<S> {
         (now, phase)
     }
     /// Asks the next thread what it wants at its parent's end.
-    fn asks_one(&self, walk: &mut Walk) {
-        let one = walk.asks.and_then(|ahead| self.first_of(ahead));
-        walk.asks = one.and_then(|(nth, one)| {
+    fn asks_one(&self, walk: &mut Walk, ahead: Ahead) {
+        let next = self.first_of(ahead).and_then(|(nth, one)| {
             let AtItsParentsEnd(wants) = one.at_its_parents_end;
-            walk.then = walk
-                .then
-                .with(wants.map(Into::into).unwrap_or(SignalSet::EMPTY));
-            let ahead = walk.asks.and_then(|ahead| ahead.behind(nth));
+            let wants = wants.map(Into::into).unwrap_or(SignalSet::EMPTY);
+            walk.then = walk.then.with(wants);
+            let ahead = ahead.behind(nth);
             ahead.filter(|_| !wrong!(OnlyItsFirstThreadIsAsked))
-        })
+        });
+        walk.stage = next.map_or(Stage::Goes(Phase::Over), Stage::Asks)
     }
     /// First all threads are asked. Then their signals are sent, one after the other. Nothing of that is over before the walk's own phase is.
     fn tells_of_its_parent(
@@ -978,17 +982,19 @@ impl<S: Sys> Signals<S> {
         mut walk: Walk,
         budget: &mut Budget,
     ) -> Walk {
-        while walk.asks.is_some() && budget.spends_one() {
-            self.asks_one(&mut walk)
+        while let Stage::Asks(ahead) = walk.stage
+            && budget.spends_one()
+        {
+            self.asks_one(&mut walk, ahead)
         }
-        while walk.asks.is_none() && matches!(walk.phase, Phase::Over) {
+        while matches!(walk.stage, Stage::Goes(Phase::Over)) {
             let Some(signal) = walk.then.lowest().filter(|_| !budget.is_empty()) else {
                 break;
             };
             walk.then = walk.then.without(signal.into());
             let (now, phase) = self.is_told(at, signal, To::Process, budget);
             OfProcess::happens_in_the_family(now, at, process);
-            walk.phase = phase
+            walk.stage = Stage::Goes(phase)
         }
         walk
     }
@@ -1159,8 +1165,7 @@ impl<S: Sys> Rest<S> {
     /// `None` if nothing is left.
     pub(crate) fn of(process: Option<&Ref<Process<S>>>, walk: Walk) -> Option<Self> {
         let over = Walk {
-            phase: Phase::Over,
-            asks: None,
+            stage: Stage::Goes(Phase::Over),
             then: SignalSet::EMPTY,
             ..walk
         };
@@ -1196,8 +1201,7 @@ impl<S: Sys> OfProcess<S> {
         let owner = self.owner();
         Walk {
             owner,
-            phase,
-            asks: None,
+            stage: Stage::Goes(phase),
             then: SignalSet::EMPTY,
         }
     }
@@ -1228,12 +1232,15 @@ impl<S: Sys> OfProcess<S> {
             "a walk goes on in another process",
         );
         self.all.with(at, |all, at| {
-            let (now, phase) = all.goes(at, walk.phase, budget);
-            let walk = Walk { phase, ..walk };
-            if walk.then.is_empty() {
-                now.happens_to(at, process)?
-            } else {
-                Self::happens_in_the_family(now, at, process)
+            let mut walk = walk;
+            if let Stage::Goes(phase) = walk.stage {
+                let (now, phase) = all.goes(at, phase, budget);
+                walk.stage = Stage::Goes(phase);
+                if walk.then.is_empty() {
+                    now.happens_to(at, process)?
+                } else {
+                    Self::happens_in_the_family(now, at, process)
+                }
             }
             Ok(all.tells_of_its_parent(at, process, walk, budget))
         })
@@ -1571,7 +1578,7 @@ impl<S: Sys> OfProcess<S> {
                 };
                 let mut other = happens(at, other);
                 if wrong!(SecondChildSignalIsDropped) {
-                    other.phase = Phase::Over
+                    other.stage = Stage::Goes(Phase::Over)
                 }
                 Rest::of_both(process, sigchld, other)
             };
@@ -1617,8 +1624,7 @@ impl<S: Sys> OfProcess<S> {
     ) -> Option<Rest<S>> {
         self.all.with(at, |all, at| {
             let mut walk = self.walk(Phase::Over);
-            walk.asks = Some(all.everybody());
-            all.asks_one(&mut walk);
+            all.asks_one(&mut walk, all.everybody());
             let its = process.map(|process| &**process);
             let walk = all.tells_of_its_parent(at, its, walk, budget);
             Rest::of(process, walk)

@@ -825,13 +825,21 @@ impl<S: Sys> AHold<S> {
             parent,
         } = &mut self.unfinished;
         for told in [child, heir, parent] {
-            if let Some((member, rest)) = told.take()
-                && rest.finishes(at, &member.signals, between).is_err()
-            {
-                // It should have stopped, and nobody has sent that with a call.
-                S::count(Count::UnknownCall)
-            }
+            finishes(at, told.take(), between)
         }
+    }
+}
+/// Somebody hears of the rest of a signal that the end of another process or thread has sent.
+fn finishes<S: Sys, H: Level>(
+    at: &mut At<'_, H>,
+    told: Option<(Ref<Member<S>>, signal::Rest<S>)>,
+    between: fn(&mut At<'_, H>),
+) {
+    if let Some((member, rest)) = told
+        && rest.finishes(at, &member.signals, between).is_err()
+    {
+        // It should have stopped, and nobody has sent that with a call.
+        S::count(Count::UnknownCall)
     }
 }
 impl<S: Sys> Known<S> {
@@ -2091,35 +2099,27 @@ impl<S: Sys> Member<S> {
         if let Some(is_done) = self.children.with(at, quietly) {
             return is_done;
         }
-        let mut hold = (self.family.known).with(at, |known, at| {
-            let mut hold = AHold {
-                is_done: false,
-                ..AHold::BEGINS
-            };
+        let (is_done, unfinished) = (self.family.known).with(at, |known, at| {
             let mut budget = signal::Budget::of_one_hold();
             for _ in 0..AT_ONCE {
                 match self.children.with(at, |all, _| all.sorts_one(row)) {
-                    Sorted::All => {
-                        hold.is_done = true;
-                        break;
-                    }
+                    Sorted::All => return (true, None),
                     Sorted::One(None) => {}
                     Sorted::One(Some(child)) => {
                         if wrong!(EachHasItsOwnBudget) {
                             budget = signal::Budget::of_one_hold()
                         }
                         let told = known.hears_of_its_parents_end(at, child, &mut budget);
-                        hold.unfinished.child = told;
-                        if hold.unfinished.child.is_some() {
-                            break;
+                        if told.is_some() {
+                            return (false, told);
                         }
                     }
                 }
             }
-            hold
+            (false, None)
         });
-        hold.finish(at, signal::goes_on_at_once);
-        hold.is_done
+        finishes(at, unfinished, signal::goes_on_at_once);
+        is_done
     }
     /// All that a thread does with its children when it leaves, and nothing in between (used by the loom model).
     #[cfg(test)]
@@ -2865,18 +2865,19 @@ impl<S: Sys> Children<S> {
             None if !wrong!(AProcessEndsTwiceForItsChildren) => Goes::ItsProcess,
             _ => who,
         };
-        let had = (self.oldest == nth && self.may_want != 0 && who == Goes::ItAlone)
-            .then(|| Had {
-                // Whatever this thread has made itself comes before that.
-                next: Turn {
-                    within: i64::MIN,
-                    ..self.front
-                },
-                end: self.next,
-                #[cfg(carrick_planted)]
-                sort: Sort::Ordinary,
-            })
-            .filter(|had| self.next_of(had).is_some() && !wrong!(OnlyItsOwnHear));
+        let all_it_had = Had {
+            // Whatever this thread has made itself comes before that.
+            next: Turn {
+                within: i64::MIN,
+                ..self.front
+            },
+            end: self.next,
+            #[cfg(carrick_planted)]
+            sort: Sort::Ordinary,
+        };
+        let tells = self.oldest == nth && self.may_want != 0 && who == Goes::ItAlone;
+        let had = Some(all_it_had)
+            .filter(|had| tells && self.next_of(had).is_some() && !wrong!(OnlyItsOwnHear));
         if self.first_in(its).is_some() || had.is_some() {
             if let Some(before) = self.left
                 && !wrong!(ARowIsntDoneFirst)
