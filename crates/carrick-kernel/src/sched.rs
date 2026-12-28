@@ -8,7 +8,7 @@ use crate::{
     drain::catch_up,
     drain_here, last_words,
     trace::{count, noted, out, trace},
-    worked::{Account, Used, Worked},
+    worked::{Account, Leaves, Usage, Worked},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
@@ -433,6 +433,10 @@ impl<A: Arch> Sys for Real<A> {
     fn after_clear_tid() {
         A::after_clear_tid()
     }
+    #[inline]
+    fn after_the_last_count() {
+        A::after_the_last_count()
+    }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
     }
@@ -575,6 +579,9 @@ unsafe impl<A: Arch> Platform for Real<A> {
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
         Self::notes(Noted::Queued);
+        if wrong!(AWaitLetsNobodyElseRun) {
+            return;
+        }
         let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
         // SAFETY: it's the running thread's, which may sleep now.
         unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }
@@ -637,6 +644,7 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
             if has_a_note {
                 desk.checker.takes_it(desk)
             }
+            A::has_the_lock();
             // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
             let outer = desk.steps.replace(0);
             let objects = desk.objects.get();
@@ -1392,7 +1400,7 @@ impl RunQueue {
     ) -> PutAction {
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
-        self.lets_go(this, clock);
+        self.lets_go(this, Leaves::ForAnother, clock);
         let was = this.state.replace(SeatState::Queued);
         check(
             was != SeatState::Queued,
@@ -1617,7 +1625,13 @@ impl RunQueue {
         }
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
-        self.lets_go(this, clock);
+        // It gives its CPU up to wait for `of`. getrusage(2) counts that as a switch that a thread asks for.
+        let leaves = if wrong!(AVisitIsNoWait) {
+            Leaves::ForAnother
+        } else {
+            Leaves::ToSleep
+        };
+        self.lets_go(this, leaves, clock);
         check(
             this.state.replace(SeatState::Queued) == SeatState::Saved,
             "a thread goes on a visit before it was saved",
@@ -1752,16 +1766,21 @@ impl RunQueue {
     /// it, and its process hears how long it had one. Whoever is woken had none, and that is fine too.
     ///
     /// The clock is read in here: `worked.rs`.
-    pub(crate) fn lets_go(&mut self, seat: &Seat, clock: impl Fn() -> Ticks) {
+    pub(crate) fn lets_go(&mut self, seat: &Seat, leaves: Leaves, clock: impl Fn() -> Ticks) {
         if let Some(on) = seat.worked.on() {
             *self.runs(on) = None
         }
-        seat.worked.ends(clock)
+        seat.worked.ends(leaves, clock)
     }
     /// `cpu` has the thread from now on. It may have looked at the clock before it had this lock.
     pub(crate) fn has_a_cpu(&mut self, seat: &Seat, cpu: CpuId, now: Ticks) {
         *self.runs(cpu) = Some(seat.into());
         seat.worked.begins(cpu, now)
+    }
+    /// `cpu` has let the thread go to sleep, and that didn't come to it.
+    pub(crate) fn goes_on(&mut self, seat: &Seat, cpu: CpuId, now: Ticks) {
+        seat.worked.didnt_sleep();
+        self.has_a_cpu(seat, cpu, now)
     }
     fn runs(&mut self, cpu: CpuId) -> &mut Option<NonNull<Seat>> {
         must(
@@ -1770,7 +1789,7 @@ impl RunQueue {
         )
     }
     /// What a process has used until now. It looks only at the CPUs that run a thread of it, so at one for most.
-    pub(crate) fn used(&self, account: &Account, clock: impl Fn() -> Ticks) -> Used {
+    pub(crate) fn usage(&self, account: &Account, clock: impl Fn() -> Ticks) -> Usage {
         if wrong!(EachCpuIsAsked) {
             for _ in self.each.runs.iter() {
                 let _: Ticks = clock();
@@ -1782,7 +1801,13 @@ impl RunQueue {
             // SAFETY: a thread keeps its seat until it has left its last CPU, and that takes this lock.
             unsafe { &seat.as_ref().worked }
         });
-        account.used(runs, clock)
+        account.usage(runs, clock)
+    }
+    /// What it has used in the end. Whatever its last thread still does counts for nobody.
+    pub(crate) fn closes(&self, account: &Account, clock: impl Fn() -> Ticks) -> Usage {
+        let last = self.usage(account, clock);
+        account.closes(last);
+        last
     }
     pub(crate) fn may_run_on(&self, seat: &Seat, cpu: CpuId) -> bool {
         (seat.allowed.get().0 & self.all) & bit(cpu) != 0
@@ -2234,14 +2259,22 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) -> CpuSet
         .with(at, |queue, _| queue.allowed(seat))
 }
 /// What a process has used.
-pub(crate) fn used<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Used {
-    (Desk::<A>::here().queue).with(at, |queue, _| queue.used(account, A::now))
+pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
+    (Desk::<A>::here().queue).with(at, |queue, _| queue.usage(account, A::now))
 }
-/// What the thread that runs here has used.
-pub(crate) fn used_here<A: Arch>() -> Used {
+/// See [`LastOut::spent`](crate::LastOut::spent).
+pub(crate) fn last_usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
+    (Desk::<A>::here().queue).with(at, |queue, _| queue.closes(account, A::now))
+}
+/// See [`Thread::used`](crate::Thread::used).
+pub(crate) fn usage_of<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> Usage {
+    (Desk::<A>::here().queue).with(at, |_, _| seat.worked.usage(A::now))
+}
+/// What the thread that runs here has used. It has no token, so it can't take a lock.
+pub(crate) fn usage_here<A: Arch>() -> Usage {
     let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
     // SAFETY: it's ours, and we run.
-    unsafe { seat.as_ref() }.worked.used(A::now)
+    unsafe { seat.as_ref() }.worked.usage(A::now)
 }
 /// See [`Thread::restrict`](crate::Thread::restrict).
 pub(crate) fn restrict<A: Arch, H: Level>(
@@ -2692,7 +2725,7 @@ impl<A: Arch> Desk<A> {
                         // SAFETY: `seat` is still ours until `park` returns true.
                         let this = unsafe { seat.as_ref() };
                         self.sleeps(this, queue);
-                        queue.lets_go(this, A::now)
+                        queue.lets_go(this, Leaves::ToSleep, A::now)
                     });
                     // If that says yes, the thread may be gone.
                     // SAFETY: `switch_away` left it there, and nobody has called it.
@@ -2706,7 +2739,7 @@ impl<A: Arch> Desk<A> {
                         let allowed = self.queue.with(&mut at, |queue, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
                             let this = unsafe { seat.as_ref() };
-                            queue.has_a_cpu(this, me, A::now());
+                            queue.goes_on(this, me, A::now());
                             queue.may_run_on(this, me)
                         });
                         if !allowed {
@@ -2751,7 +2784,8 @@ impl<A: Arch> Desk<A> {
                             let this = seat.as_ref();
                             this.state.set(SeatState::Saved);
                             // In here, because whoever ends its process looks here after that. So one of the two sees the other.
-                            let is_killed = this.thread::<A>().as_ref().is_prompt_common();
+                            let is_killed = this.thread::<A>().as_ref().is_prompt_common()
+                                && !wrong!(AKilledVisitorWaits);
                             let waits = !is_killed && queue.visits(seat, of.as_ref(), on, A::now);
                             if waits && self.cpu.woke.get() == Woke::AndGoesOn {
                                 this.shown.set(Shown::Nothing)
@@ -2770,7 +2804,7 @@ impl<A: Arch> Desk<A> {
                     }
                     self.queue.with(&mut at, |queue, _| {
                         // SAFETY: `seat` is still ours until `bury`.
-                        queue.lets_go(unsafe { seat.as_ref() }, A::now)
+                        queue.lets_go(unsafe { seat.as_ref() }, Leaves::ForGood, A::now)
                     });
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
@@ -3028,6 +3062,7 @@ impl<A: Arch> Desk<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HowOften;
 
     const LAST_ON_1: CpuId = CpuId(1);
     /// No alarm is set.
@@ -3436,11 +3471,24 @@ mod tests {
         );
     }
     #[test]
+    fn a_visit_is_a_wait() {
+        let mut queue = RunQueue::new(2);
+        let all = four();
+        a_visit(&mut queue, &all);
+        assert!(visits(&mut queue, &all));
+        let switches = all[1].worked().usage(|| Ticks(0)).switches;
+        assert_eq!(
+            (switches.slept, switches.gave_way),
+            (HowOften(1), HowOften(0)),
+            "a visitor waits for somebody"
+        );
+    }
+    #[test]
     fn nobody_visits_a_cpu_for_one_that_has_gone() {
         let mut queue = RunQueue::new(2);
         let all = four();
         a_visit(&mut queue, &all);
-        queue.lets_go(&all[0], || Ticks(0));
+        queue.lets_go(&all[0], Leaves::ForGood, || Ticks(0));
         assert!(!visits(&mut queue, &all), "it waits behind strangers");
         assert_eq!(all[1].worked().on(), Some(CpuId(1)), "it has kept its CPU");
     }

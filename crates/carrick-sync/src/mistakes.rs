@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::a_wake_that_is_over"
             says "I9: the wake counts don't add up"];
     /// Claimed under the lock, and handed its result after it.
+    ///
+    /// The token test needs no luck for this: whoever takes the token lets the other one go in its own wait, and there nobody hands over the
+    /// result. Only a later change of the state does.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
             says "I3: the result doesn't match the winner",
@@ -399,6 +402,9 @@ carrick_wire::mistakes! {
     LocksTheOneLockTwice => [
         "carrick-sync model::locks::ships::a_level_inside_another"
             says "a thread sleeps for ever"];
+    /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
+    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::ships::written_before_the_first_hold"
+        says "it didn't stop"];
     // Objects.
     SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
         says "I2: somebody waits for what is there"];

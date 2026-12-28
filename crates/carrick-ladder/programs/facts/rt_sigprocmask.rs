@@ -3,7 +3,10 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "rt_sigprocmask",
     &[
-        Facts::of(Case::plain("rt_sigprocmask")),
+        Facts {
+            asks_at_its_start: Some("which signals are held back"),
+            ..Facts::of(Case::plain("rt_sigprocmask"))
+        },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {

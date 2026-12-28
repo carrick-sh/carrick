@@ -253,6 +253,9 @@ carrick_wire::mistakes! {
     /// Its visit is over, and it may still run only there.
     AVisitorStays => ["carrick-kernel sched::tests::a_visitor_goes_back_to_where_it_may_run"
         says "the visitor doesn't have its own CPUs back"];
+    /// A thread is killed on its way to another one's CPU, and waits there all the same, as long as that one's call takes.
+    AKilledVisitorWaits => ["carrick-ladder threads::whoever_is_killed_waits_for_no_other_thread"
+        says "it has ended, and the other one is still there"];
     /// Somebody says where the visitor may run, and that ends its visit.
     AVisitorGoesElsewhere => ["carrick-kernel model::visits::whoever_waits_is_moved_too"
         says "a call has returned, and the program goes on where it may not"];
@@ -286,6 +289,9 @@ carrick_wire::mistakes! {
     /// The one that is owed is killed and goes first. The CPU that comes takes it, and nobody comes for the one that this CPU was woken for.
     AKillLeavesTheDebt => ["carrick-kernel sched::tests::a_kill_pays_for_the_owed_one"
         says "a CPU comes for the other one, and this one needs its own"];
+    /// A wait that takes a while in a test keeps the CPU all the same. So nobody else gets to do anything in the meantime.
+    AWaitLetsNobodyElseRun => ["carrick-ladder another_thread_ends_an_exec_at_its_waits"
+        says "the first wait that is too late"];
     /// A CPU finds nobody, and before it sleeps another one keeps a thread, and then has nobody to wake for it.
     AKeptOneIsOverlooked => ["carrick-kernel sched::tests::a_cpu_stays_awake_for_one_that_another_has_kept"
         says "a CPU sleeps, and another one has kept a thread for which it has no time"];

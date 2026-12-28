@@ -1,0 +1,40 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "f2f75448d6f80fefce6fcf242c80291855b8e3e63801b44f5ba8016ca8a57ff0",
+  "args": [
+    "sibling"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 210,
+  "stdout_sha256": "d91f84f8c8d14fa68d6afa25839fa742d44a6171f0d712bcc02e6efaff588437",
+  "stdout": "five threads, and who sees a sibling with __WNOTHREAD\n  the fourth thread's child has made a sibling\n    the first thread -10\n    the third -10\n    the fourth 0\n    the fifth -10\n    the second, which asks -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "465c609618999f460ae7c431cc492b8ec3f15c523439a773bef54b248af43a50",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      61,
+      202,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

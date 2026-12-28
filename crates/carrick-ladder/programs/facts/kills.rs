@@ -11,6 +11,7 @@ pub const PROGRAM: Program = Program::ours(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
             ),
+            container: Some(Container::Never("it sends signals to number 1")),
             ..Facts::of(Case::plain("kills"))
         },
         Facts {

@@ -8,6 +8,7 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says what each call has answered, and goes on",
             ),
+            asks_at_its_start: Some("which folder it is in"),
             ..Facts::of(Case::plain("working_folder"))
         },
         Facts {

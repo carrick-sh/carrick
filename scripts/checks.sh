@@ -5,7 +5,9 @@
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `models` has
-# the kernel's models with the locks as the kernel has them, by their names, and `kernel` leaves out exactly these.
+# the kernel's models with the locks as the kernel has them, by their names, and `turns` those of the scheduler that aren't there.
+# `kernel` leaves out exactly these two. How long the models take differs a lot from one of GitHub's machines to the next: `turns` and
+# `kernel` as one part took 11 minutes, and on another machine over 15 with the same code.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -13,12 +15,13 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel models guests others"
+parts="memory native programs ladder kernel turns models guests others"
 memory="fake_linux fake_memory"
 native="linux native stumble"
 programs="children embedder forms jobs ladder line slice3 streams"
 kernel="carrick-kernel"
 models="::ships::"
+turns="::turns::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}
 
@@ -41,18 +44,20 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
-# Checks that both halves of the kernel's split have at least one test.
-check_models() {
-    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$models") || { red=1; return; }
+# Checks that each part of the kernel's tests has at least one: those with the first word, and of the rest those with the second one.
+has_tests() {
+    what=$1
+    shift
+    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$@") || { red=1; return; }
     echo "$listed" | grep -q ': test$' || {
-        echo "checks.sh splits $kernel by \"$models\", and no test has that word" >&2
+        echo "checks.sh splits $kernel by \"$models\" and \"$turns\", and $what" >&2
         exit 1
     }
-    listed=$(cargo test --locked -p "$kernel" --all-targets -- --list --skip "$models") || { red=1; return; }
-    echo "$listed" | grep -q ': test$' || {
-        echo "checks.sh splits $kernel by \"$models\", and every test has that word" >&2
-        exit 1
-    }
+}
+check_kernel() {
+    has_tests "no test has the first word" "$models"
+    has_tests "no other test has the second word" --skip "$models" "$turns"
+    has_tests "every test has one of them" --skip "$models" --skip "$turns"
 }
 case $part in
 parts)
@@ -72,11 +77,15 @@ memory | native | programs | ladder)
     tests "$@"
     ;;
 kernel)
-    check_models
-    tests -p "$kernel" --all-targets -- --skip "$models"
+    check_kernel
+    tests -p "$kernel" --all-targets -- --skip "$models" --skip "$turns"
+    ;;
+turns)
+    check_kernel
+    tests -p "$kernel" --all-targets -- --skip "$models" "$turns"
     ;;
 models)
-    check_models
+    check_kernel
     tests -p "$kernel" --all-targets -- "$models"
     ;;
 guests)

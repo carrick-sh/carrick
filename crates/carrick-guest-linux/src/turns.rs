@@ -54,6 +54,9 @@ pub(crate) fn sched_setaffinity<S: Sys>(
     if let Sent::Moved(thread, moved) = sent {
         thread.leaves(&mut cx.at, moved)
     }
+    if wrong!(WhoeverMovesOneGoesToo) {
+        cx.may_run_on(set);
+    }
     Ok(())
 }
 

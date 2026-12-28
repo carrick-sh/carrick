@@ -507,6 +507,7 @@ fn native_linux_agrees_with_the_record() {
     {
         use carrick_ladder::{
             ask::Questions,
+            directly,
             native::Linux,
             programs::{TargetArch, asked_of_linux},
         };
@@ -517,10 +518,14 @@ fn native_linux_agrees_with_the_record() {
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
-        agrees(&linux, &questions, &questions.of(asked_of_linux(arch)))
+        let mut cases = questions.of(asked_of_linux(arch));
+        cases.retain(|case| !directly::is_asked_already(case));
+        agrees(&linux, &questions, &cases)
     }
 }
-/// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only
+/// The same for each case of slice 2 in a child of process 1. On GitHub's machines most run directly, and are such a child already after an
+/// `execve`. There only those are asked without one that need a container, or ask what they find at their start. And whoever takes a new
+/// record asks all: `Linux::is_where_it_belongs`. Most say what they say in process 1, and for those there is only
 /// that record. If one that has its own says the same, it needs none.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
@@ -529,6 +534,7 @@ fn a_child_does_what_process_1_does() {
     {
         use carrick_ladder::{
             ask::{Questions, in_a_child},
+            directly,
             native::{Linux, record_of},
             part::Part,
             programs::{Case, TargetArch, otherwise_in_a_child, slice_2},
@@ -541,7 +547,8 @@ fn a_child_does_what_process_1_does() {
         };
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::with_children(arch).expect("a container with our programs");
-        let cases = questions.of(in_a_child(arch));
+        let mut cases = questions.of(in_a_child(arch));
+        cases.retain(|case| !directly::is_asked_already(case));
         agrees(&linux, &questions, &cases);
         if matches!(questions, Questions::About(_)) {
             // The rest is about records that are committed.
@@ -586,7 +593,7 @@ fn agrees(
 ) {
     use carrick_ladder::{
         ask::{Answer, Answers},
-        native::{self, NewRecords, RecordError, ask_case, record_path_for_linux},
+        native::{self, NewRecords, RecordError, RunDigest, ask_case, record_path_for_linux},
         programs::{Case, Form, TargetArch},
         take,
     };
@@ -596,7 +603,8 @@ fn agrees(
     eprintln!("native linux kernel={kernel} arch={}", arch.name());
     let time = NewRecords::begin();
     // Refuses it each of its calls too, and prints what the record has to be.
-    let new_record = |case: &Case, observed: NativeRecord, why: RecordError| {
+    let new_record = |case: &Case, run: &RunDigest, observed: NativeRecord, why: RecordError| {
+        linux.is_where_it_belongs(case, run, true)?;
         let path = record_path_for_linux(case, arch, &observed.kernel);
         let mut is_here = true;
         if case.form != Form::First {
@@ -632,7 +640,10 @@ fn agrees(
             as_its_cpu_says(&run, &kernel);
             return Ok(Answer::Same);
         }
-        ask_case(case, arch, &kernel, &run, new_record)
+        linux.is_where_it_belongs(case, &run, false)?;
+        ask_case(case, arch, &kernel, &run, |case, observed, why| {
+            new_record(case, &run, observed, why)
+        })
     };
     let answers = Answers::default();
     // Each has a container of its own.
@@ -787,6 +798,294 @@ fn a_program_finds_what_carrick_would_give_it() {
             .replace("environment 0\n", "environment 1\n");
         let found = run.stdout.expect("text");
         assert!(found == want, "{}", first_diff_line(&found, &want));
+    }
+}
+
+/// All that need a container and why, for whoever reads the log or runs this with `--nocapture`. Each stands once, and says why.
+#[test]
+fn who_needs_a_container_and_why() {
+    use carrick_ladder::{directly, facts::Container};
+    let list: Vec<_> = directly::who_needs_a_container().collect();
+    let mut words = String::new();
+    for (title, is_so) in [
+        (
+            "never without a container, because it could touch its machine",
+            (|why| matches!(why, Container::Never(_))) as fn(Container) -> bool,
+        ),
+        ("says something else without one", |why| {
+            matches!(why, Container::Otherwise(_))
+        }),
+        ("somebody else's program, in an image of theirs", |why| {
+            matches!(why, Container::Official)
+        }),
+    ] {
+        let its: Vec<_> = list.iter().filter(|(_, why)| is_so(*why)).collect();
+        assert!(!its.is_empty(), "nobody: {title}");
+        words += &format!("{title}: {}\n", its.len());
+        for (name, why) in its {
+            assert!(!why.why().is_empty(), "{name} has no reason");
+            words += &format!("  {name}: {}\n", why.why())
+        }
+    }
+    println!("{words}");
+    let names: BTreeSet<_> = list.iter().map(|(name, _)| name).collect();
+    assert_eq!(names.len(), list.len(), "one of them is there twice");
+    assert_eq!(
+        words.lines().count(),
+        list.len() + 3,
+        "one of them is in no part:\n{words}"
+    );
+}
+/// Whoever takes a new record asks the program as a child without an `execve` too, because carrick is held to the record in that form.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_new_record_is_for_a_child_too() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{native::Linux, programs::TargetArch};
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let ask = |name| {
+            let case = recorded(arch)
+                .find(|case| case.name == name)
+                .expect("one of ours");
+            let run = linux.run_in_a_container(&case).expect("it runs");
+            linux.says_the_same_as_a_child(&case, &run)
+        };
+        ask("hello").expect("it says the same");
+        let why = ask("pidnsroot").expect_err("as a child it has a parent that is process 1");
+        assert!(why.in_words().contains("`otherwise_in_a_child`"), "{why:?}");
+    }
+}
+/// The way without a container is checked like the other one, before any record rests on it.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_a_program_finds_the_same() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly,
+            native::{Linux, RunDigest},
+            programs::{Case, TargetArch},
+        };
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        const MOST: std::time::Duration = std::time::Duration::from_secs(60);
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let surroundings = Case::plain("surroundings");
+        let run = linux
+            .run_without_a_container(&surroundings, MOST)
+            .expect("it runs");
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        let found = run.stdout.expect("text");
+        // It isn't process 1, and it is in the session of whoever has started it. A filter refuses it some signals.
+        let is_a_number = |line: &str| {
+            let others = ["pid ", "parent ", "group ", "session "];
+            others.iter().any(|name| {
+                line.strip_prefix(name)
+                    .is_some_and(|number| number.parse::<u32>().is_ok())
+            })
+        };
+        let without = |text: &str| {
+            let lines = text.lines().filter(|line| !is_a_number(line));
+            lines.map(|line| format!("{line}\n")).collect::<String>()
+        };
+        let want = without(SURROUNDINGS).replace("filtered calls 0\n", "filtered calls 2\n");
+        let its = without(&found);
+        assert!(its == want, "{}", first_diff_line(&its, &want));
+        let number = |name: &str| {
+            found
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .expect("a line of it")
+                .to_owned()
+        };
+        assert_ne!(number("pid "), "1");
+        // Whoever has started it leads the session, and does nothing else.
+        assert_eq!(number("parent "), number("session "));
+        assert_eq!(number("parent "), number("group "));
+
+        // Whoever could end the machine is refused, and the check of the list notices a wrong place on it.
+        let named = |name| {
+            *carrick_ladder::facts::cases()
+                .map(|its| &its.case)
+                .find(|case| case.name == name)
+                .expect("one of ours")
+        };
+        let never = linux
+            .run_without_a_container(&named("kills"), MOST)
+            .expect_err("it signals process 1");
+        assert!(
+            never.to_string().contains("never runs without a container"),
+            "{never}"
+        );
+        let hello = named("hello");
+        let run = linux.run(&hello, MOST).expect("it runs");
+        linux
+            .is_where_it_belongs(&hello, &run, true)
+            .expect("it says the same in both");
+        let other = RunDigest {
+            status: RecordStatus::Exited(9),
+            ..run
+        };
+        let why = linux
+            .is_where_it_belongs(&hello, &other, true)
+            .expect_err("a container gives another answer");
+        assert!(why.in_words().contains("`Container::Never`"), "{why:?}");
+        // As if a container had said what it says without one. As a child it asks whether its parent is process 1.
+        let asks = named("pidnsroot").in_a_child();
+        let run = linux.run_without_a_container(&asks, MOST).expect("it ends");
+        let why = linux
+            .is_where_it_belongs(&asks, &run, false)
+            .expect_err("it is on the list for nothing");
+        assert!(why.in_words().contains("without a container"), "{why:?}");
+    }
+}
+
+/// Whoever runs without a container can't end anybody else, and ends itself with all that it has begun.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_a_run_stays_by_itself() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly,
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        use std::{io::ErrorKind, time::Duration};
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let asks = |name, args, most| {
+            let case = Case {
+                name,
+                args,
+                ..Case::plain("asks")
+            };
+            linux.run_without_a_container(&case, Duration::from_millis(most))
+        };
+        // kill(2) with the signal 0 sends nothing, also if nobody refuses it: to number 1, and to everybody.
+        let run = asks(
+            "signals nobody",
+            match arch {
+                TargetArch::X86_64 => &["call:3e,1,0", "call:3e,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:81,1,0", "call:81,ffffffffffffffff,0"],
+            },
+            60_000,
+        );
+        let refused = format!("-{}\n", directly::REFUSED);
+        assert_eq!(run.expect("it runs").stderr, Some(refused.repeat(2)));
+
+        // A child of it sleeps for ever: ppoll without descriptors and without a limit. Whoever ends the run waits for its starter, which
+        // clears up. With no time at all it is ended before it has begun, and then it never begins. And more than once, because the two
+        // cleared up at the same time before.
+        for most in [0, 0, 30, 2000, 2000] {
+            let hangs = asks(
+                "hangs directly",
+                match arch {
+                    TargetArch::X86_64 => &["child:1", "call:10f"],
+                    TargetArch::Aarch64 => &["child:1", "call:49"],
+                },
+                most,
+            );
+            let why = hangs.expect_err("it never ends");
+            assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
+        }
+        // Linux removes no cgroup that has somebody in it: cgroups(7).
+        let groups = std::fs::read_dir("/sys/fs/cgroup/carrick-ladder").expect("of all runs");
+        let left: Vec<_> = groups
+            .map(|group| group.expect("one of them").file_name())
+            .filter(|name| name.to_string_lossy().ends_with("hangs directly"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        // 2 GB, and all of its pages at once.
+        let takes = asks(
+            "takes much",
+            match arch {
+                TargetArch::X86_64 => &["call:9,0,80000000,3,8022,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:de,0,80000000,3,8022,ffffffffffffffff,0"],
+            },
+            60_000,
+        );
+        let why = takes.expect_err("it has 1 GB").to_string();
+        assert!(why.starts_with("takes much was killed: "), "{why}");
+    }
+}
+
+/// The end of a run comes after its starter has made the cgroup, and before the program is in it. The kill finds nobody then. A move by
+/// `cgroup.procs` is no fork, so neither the kill nor `pids.max` keeps the program out: cgroups(7). It still may not run.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_a_run_that_was_ended_never_begins() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly::{self, ENDER, STARTER, Unpacked},
+            folder::Folder,
+            native::Linux,
+            programs::TargetArch,
+        };
+        use std::{
+            os::unix::net::{UnixListener, UnixStream},
+            process::Stdio,
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let mut unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
+        let holds = Folder::new("holds").expect("a folder");
+        unpacked.holds(&holds);
+        // Somebody who never gets there makes this red, and doesn't make it wait for ever.
+        let place = |name: &str| {
+            let listener = UnixListener::bind(holds.join(name)).expect("a socket");
+            let (says, there) = mpsc::channel::<UnixStream>();
+            thread::spawn(move || says.send(listener.accept().expect("it connects").0));
+            move || {
+                let there = there.recv_timeout(Duration::from_secs(60));
+                there.expect("it gets there")
+            }
+        };
+        let (starter, ender) = (place(STARTER), place(ENDER));
+
+        let name = format!("carrick-ladder-{}-ended", std::process::id());
+        let words = ["/hello".to_owned()];
+        let mut starts = unpacked.starts(&name, None, &words).expect("a command");
+        starts.stdin(Stdio::null());
+        starts.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let run = starts.spawn().expect("it starts");
+        let starter = starter();
+        let run = thread::scope(|both| {
+            let end = both.spawn(|| unpacked.end(&name));
+            // It has killed whoever was in the cgroup, and that was nobody.
+            drop(ender());
+            drop(starter);
+            let run = run.wait_with_output().expect("it ends");
+            end.join().expect("no panic").expect("nobody is left");
+            run
+        });
+        let why = String::from_utf8_lossy(&run.stderr);
+        assert!(run.stdout.is_empty(), "the program ran: {run:?}");
+        assert_eq!(run.status.code(), Some(directly::FAILED.into()), "{why}");
+        assert!(why.contains("ended it before it began"), "{why}");
+        let group = std::path::Path::new("/sys/fs/cgroup/carrick-ladder").join(&name);
+        assert!(!group.exists(), "its cgroup is still there");
     }
 }
 

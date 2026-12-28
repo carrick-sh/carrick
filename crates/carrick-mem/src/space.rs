@@ -1736,6 +1736,10 @@ impl<S: Sys> Space<S> {
     pub fn most_pages(&self) -> Pages {
         self.layout.counts.most()
     }
+    /// As for [`most_pages`](Self::most_pages), but only those that are here now.
+    pub fn pages_now(&self) -> Pages {
+        self.layout.counts.now()
+    }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {

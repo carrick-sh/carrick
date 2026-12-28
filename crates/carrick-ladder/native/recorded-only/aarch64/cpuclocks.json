@@ -1,0 +1,37 @@
+{
+  "program": "cpuclocks",
+  "arch": "aarch64",
+  "program_sha256": "c59cbca972c9913b70ab1ece2fb1b0f1fa2d6cf4adfc90055754319dd228ba64",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1265,
+  "stdout_sha256": "d2d729e814be58757527d7f6cad18613b2d25a1e2438011e3388efadcbe121d6",
+  "stdout": "each kind of clock, for this process, and then for this thread\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 0\n  -22\n    how fine it is -22\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 1\n  0\n    how fine it is 0\n    a millisecond or more 0\n  -22\n    how fine it is -22\n  the program's part isn't more than all 1\na thread that isn't its process's first asks for a clock by\n  its own number, as a process 0\n    how fine it is -22\n  its own number, as a thread 0\n    how fine it is 0\n  the first one's number, as a thread 0\n    how fine it is 0\n  0, as a process 0\n    how fine it is 0\n  0, as a thread 0\n    how fine it is 0\nthe first thread asks for a clock by\n  the other one's number, as a process -22\n    how fine it is -22\n  the other one's number, as a thread 0\n    how fine it is 0\na child asks for a clock by\n  its parent's number 0\n    how fine it is 0\n  its parent's number, as a thread -22\n    how fine it is -22\n  its parent's other thread's -22\n    how fine it is -22\n  the same, as a thread -22\n    how fine it is -22\nthe other thread has gone\n  its clock -22\n    how fine it is -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f099290fba29ba8dfb7b8b58cd3e73d957abcd9710688176dd681351769da830",
+    "noticed": [
+      64,
+      98,
+      113,
+      114,
+      124,
+      131,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

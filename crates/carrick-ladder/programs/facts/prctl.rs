@@ -19,6 +19,7 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says what `mmap` has answered, so ENOMEM shows there, and goes on. Without a child it gives up",
             ),
+            asks_at_its_start: Some("what it may do with its memory"),
             ..Facts::of(Case {
                 name: "prctl-memory",
                 args: &["memory"],

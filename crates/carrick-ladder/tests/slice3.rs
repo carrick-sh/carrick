@@ -1,6 +1,6 @@
 //! The programs of slices that aren't done, on carrick, each in the image that its record was taken in: `src/early.rs`.
 //!
-//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so, without a call that carrick doesn't know. Of slice 3,
+//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so, without a call that carrick doesn't know. Of slices 3 and 4,
 //! everything else runs here too, and has to differ, and only because carrick was asked for
 //! something that nobody has written yet. So whoever writes that moves the case, and a case that differs for another reason is a
 //! mistake of ours.

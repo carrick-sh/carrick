@@ -943,6 +943,8 @@ impl FakeCpu {
     }
 }
 /// The frames of the stack at each place, until a flush after its end is over.
+/// How often a CPU has taken the kernel's lock.
+static LOCKS: AtomicU64 = AtomicU64::new(0);
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
@@ -1175,6 +1177,9 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
+    fn has_the_lock() {
+        LOCKS.fetch_add(1, Relaxed);
+    }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)
     }
@@ -1186,6 +1191,9 @@ unsafe impl Arch for FakeCpu {
     }
     fn after_clear_tid() {
         machine().stop_if_held(Host::AFTER_CLEAR_TID, 1)
+    }
+    fn after_the_last_count() {
+        machine().stop_if_held(Host::AFTER_THE_LAST_COUNT, 1)
     }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)

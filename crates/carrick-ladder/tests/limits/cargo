@@ -1,19 +1,30 @@
 #!/bin/sh
 # Instead of cargo, for a test that asks what a script wants of it: `cargo`, the variable that counts, and each word on a line of its
-# own. With CARGO_IS_RED it fails, as it does after a red test. For `--list` it prints a test unless NO_MODEL_TEST (or
-# NO_NON_MODEL_TEST with `--skip`) is set.
+# own. With CARGO_IS_RED it fails, as it does after a red test. For `--list` it prints a test, unless the variable for the tests that it's
+# asked for is set: NO_ONE has those with a word and no `--skip`, NO_TURNS those with both, and NO_OTHER those without any word.
 list=
 skip=
+only=
+before=
 for word in "$@"; do
-    [ "$word" = "--list" ] && list=1
-    [ "$word" = "--skip" ] && skip=1
+    case $before$word in
+    --list) list=1 ;;
+    --skip) skip=1 ;;
+    --skip*) ;;
+    -*) ;;
+    *) only=1 ;;
+    esac
+    before=
+    [ "$word" = "--skip" ] && before=--skip
+    [ "$word" = "--" ] && only=
 done
 if [ -n "$list" ]; then
-    if [ -n "$skip" ]; then
-        [ -z "${NO_NON_MODEL_TEST-}" ] && echo "model::other::test: test"
-    else
-        [ -z "${NO_MODEL_TEST-}" ] && echo "model::one::test: test"
-    fi
+    case $only$skip in
+    11) none=${NO_TURNS-} ;;
+    1) if [ -n "$only" ]; then none=${NO_ONE-}; else none=${NO_OTHER-}; fi ;;
+    *) none= ;;
+    esac
+    [ -z "$none" ] && echo "model::some::test: test"
     exit 0
 fi
 printf '%s\n' cargo "RUSTC_BOOTSTRAP=${RUSTC_BOOTSTRAP-}" "$@"
