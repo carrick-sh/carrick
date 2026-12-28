@@ -93,6 +93,7 @@ pub fn run_with<A: Arch>(
     let desk = unsafe { Home::sit_down(home, record, cpu) };
     // From here on, this CPU can allocate.
     // SAFETY: this stack holds no lock, and has no other token.
+    #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
         #[cfg(carrick_planted)]
@@ -250,7 +251,8 @@ impl<S: Sys> Kernel<S> {
         let kernel = Self::parts(at, kinds, sched, random, times)?;
         S::memory().keep(at, kernel)
     }
-    /// A function of its own, because both need much of the stack.
+    /// A function of its own, because both need much of the stack. Left to itself, the compiler makes one of them.
+    #[inline(never)]
     fn parts(
         at: &mut At<'_, Top>,
         kinds: Add<S>,

@@ -27,7 +27,7 @@ use core::{
 /// It's the same on every CPU, and stays for as long as the machine runs.
 pub struct Ground<S: Sys> {
     pub memory: &'static Memory<S>,
-    /// The one lock under every spinlock.
+    /// The one lock under every spinlock that isn't [apart](carrick_sync::is_apart).
     pub lock: &'static SpinLock<S>,
     pub requests: &'static Requests<S>,
     /// The first CPU's. The others' follow it, one for each CPU.

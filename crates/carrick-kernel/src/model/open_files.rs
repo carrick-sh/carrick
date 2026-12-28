@@ -1,0 +1,206 @@
+//! One table of descriptors, and several threads of its process (`SLICE4.md` 4.14).
+//!
+//! **It runs Linux's own table,** `descriptors.rs`, compiled in here by its path. A fork copies one number in each hold, so that others come
+//! in between. The files are the model's: such a file only notes that it's closed.
+use super::{
+    fewer_in_the_model,
+    machine::{beside, join_all, nothing_is_left, start},
+    platform::{Loom, Seat, top, whole},
+    tests_beside, wrong,
+};
+use crate::drain_here;
+use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
+use carrick_mem::{Pool, Ref};
+use carrick_sync::{Current, Until, Word};
+use descriptors::{Copying, Files, Numbers, OpenFile, What};
+use std::{boxed::Box, cell::Cell};
+
+#[path = "../../../carrick-guest-linux/src/descriptors.rs"]
+#[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
+mod descriptors;
+use around::{linux, node, pipe, signal};
+#[cfg(carrick_planted)]
+use node::Attr;
+
+/// What `descriptors.rs` takes from its own crate, as far as it's named there.
+mod around {
+    pub(super) mod linux {
+        pub(in super::super) enum Early {
+            Unwritten,
+        }
+    }
+    pub(super) mod node {
+        use carrick_mem::Sys;
+        use std::marker::PhantomData;
+        /// Nobody opens one here.
+        pub(in super::super) struct Node<S: Sys>(PhantomData<fn() -> S>);
+        #[cfg(carrick_planted)]
+        #[derive(Clone, Copy)]
+        pub(in super::super) struct Attr;
+    }
+    pub(super) mod signal {
+        pub(in super::super) use super::super::super::signal::until_a_signal;
+        use super::linux::Early;
+        use carrick_sync::{Ended, Until};
+        pub(in super::super) enum NotYet {
+            Ended(#[expect(dead_code, reason = "nobody polls")] Ended),
+            Early(Early),
+        }
+        impl From<Ended> for NotYet {
+            fn from(why: Ended) -> Self {
+                NotYet::Ended(why)
+            }
+        }
+        impl From<Early> for NotYet {
+            fn from(why: Early) -> Self {
+                NotYet::Early(why)
+            }
+        }
+        /// Nobody makes one here.
+        pub(in super::super) struct Fatal(Until);
+        impl Fatal {
+            pub(in super::super) fn until(self) -> Until {
+                self.0
+            }
+        }
+    }
+    pub(super) mod pipe {
+        use super::super::IS_CLOSED;
+        use carrick_linux_abi::{PollEvent, PollEvents};
+        use carrick_mem::Sys;
+        use carrick_sync::{At, Current, Drain, Ended, Level, Top, Until};
+        use std::marker::PhantomData;
+
+        pub(in super::super) struct PipeId(pub(in super::super) u64);
+        /// The files of the scenarios. Each knows which one it is.
+        pub(in super::super) struct Reading<S: Sys>(
+            pub(in super::super) usize,
+            pub(in super::super) PhantomData<fn() -> S>,
+        );
+        /// Nobody opens one here.
+        pub(in super::super) struct Writing<S: Sys>(Reading<S>);
+        impl<S: Sys> Reading<S> {
+            pub(in super::super) fn id(&self) -> PipeId {
+                PipeId(self.0 as u64)
+            }
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvent::IN.into()
+            }
+            pub(in super::super) fn polls(
+                &self,
+                at: &mut At<'_, Top>,
+                _: &Current<'_, S>,
+                _: PollEvents,
+                _: Until,
+            ) -> Result<PollEvents, Ended> {
+                Ok(self.look(at))
+            }
+            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {
+                let mut closed = IS_CLOSED.get();
+                assert!(!closed[self.0], "a file is closed twice");
+                closed[self.0] = true;
+                IS_CLOSED.set(closed)
+            }
+        }
+        impl<S: Sys> std::ops::Deref for Writing<S> {
+            type Target = Reading<S>;
+            fn deref(&self) -> &Reading<S> {
+                &self.0
+            }
+        }
+    }
+}
+
+scenarios! {
+    a_close_beside_a_read_and_a_fork = a_close_beside_a_read_and_a_fork::<SHIPS>, Some(2);
+}
+
+const FILES: usize = 2;
+std::thread_local! {
+    /// Which of the files have been closed in this order.
+    static IS_CLOSED: Cell<[bool; FILES]> = const { Cell::new([false; FILES]) };
+}
+fn fd(n: usize) -> Fd {
+    Fd::new(n as u64).expect("a small one")
+}
+/// Which files a table has. Whoever looks one up has it until the look is over, and it's open that long.
+fn who_is_there<const SHIPS: bool>(files: &Files<Loom<SHIPS>>) -> [bool; FILES] {
+    let there = [0, 1].map(|n| match files.get(&mut top(), fd(n)) {
+        Ok(file) => {
+            let What::Reading(end) = file.what() else {
+                unreachable!("only such files")
+            };
+            assert_eq!(end.0, n, "a number stands for another file");
+            loom::thread::yield_now();
+            assert!(
+                !IS_CLOSED.get()[n],
+                "a file is closed, and somebody reads it"
+            );
+            true
+        }
+        Err(why) => {
+            assert_eq!(why, Errno::EBADF);
+            false
+        }
+    });
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    there
+}
+/// Threads of one process: one closes both of its files, the lowest number first, and one reads them. Meanwhile it forks, and the child's
+/// table is as the parent's was at one moment. A file is closed once, by whoever has it last.
+fn a_close_beside_a_read_and_a_fork<const SHIPS: bool>() {
+    IS_CLOSED.set([false; FILES]);
+    start::<SHIPS>(|_, _| Ok(()));
+    let at = &mut top();
+    // They stay until the next order has begun, as the machine does.
+    let pool: &'static Pool<OpenFile<Loom<SHIPS>>> =
+        Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+    let files: &'static Files<Loom<SHIPS>> = Box::leak(Box::new(Files::new()));
+    let numbers = Numbers {
+        from: Fd::STDIN,
+        below: Limit(16),
+    };
+    for n in 0..FILES {
+        let what = What::Reading(pipe::Reading(n, std::marker::PhantomData));
+        let file = Ref::new(at, pool, OpenFile::new(what, Access::Read)).expect("there is memory");
+        assert_eq!(files.open(at, file, numbers, CloseOnExec(false)), Ok(fd(n)))
+    }
+    beside::<SHIPS>(|| {
+        for n in 0..FILES {
+            files
+                .close(&mut top(), fd(n))
+                .expect("nobody else closes it")
+        }
+        drain_here::<Loom<SHIPS>>(&mut top().lend())
+    });
+    beside::<SHIPS>(|| _ = who_is_there(files));
+
+    let word = Word::<Loom<SHIPS>>::new(Seat::new());
+    // SAFETY: `word` is this thread's, for as long as it waits.
+    let me = unsafe { Current::new(&word) };
+    let copying = Copying::new_with_until(files, at, &me, Until::default());
+    let mut copying = copying.expect("nobody ends it").expect("there is memory");
+    let its = loop {
+        if let Some(its) = copying.goes_on(at).expect("there is memory") {
+            break its;
+        }
+    };
+    drop(copying);
+    let there = who_is_there(&its);
+    assert_ne!(
+        there,
+        [true, false],
+        "the child has what was closed first, and not what was closed after it"
+    );
+    its.close_all(at).goes_on();
+    drain_here::<Loom<SHIPS>>(&mut at.lend());
+    join_all::<SHIPS>();
+    // The process ends. Its table has kept a place for each number that was closed.
+    files.close_all(at).goes_on();
+    assert_eq!(
+        IS_CLOSED.get(),
+        [true; FILES],
+        "a file that nobody has is open"
+    );
+    nothing_is_left::<SHIPS>()
+}

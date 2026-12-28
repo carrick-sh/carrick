@@ -1,5 +1,5 @@
 //! What the wait code needs from the machine under it.
-use crate::{At, Drain, DrainList, MaySleep, Timers};
+use crate::{At, Drain, DrainList, MaySleep, Spin, Timers};
 use carrick_wire::Stumble;
 use core::{
     cell::UnsafeCell,
@@ -19,7 +19,8 @@ pub unsafe trait Platform: Sized + 'static {
     type U64: AtomU64;
     type Ptr<T>: AtomPtr<T>;
     type Cell<T>: Slot<T>;
-    type Lock: RawLock;
+    /// The lock of a [`Locked`](crate::Locked) at this level.
+    type Lock<L: Spin>: RawLock;
     /// What a CPU needs to run a thread again: its saved stack, and its place in a run queue. And whatever
     /// `nudge` needs, which is atomic.
     type Seat: Send + Sync;
@@ -126,7 +127,10 @@ pub trait Slot<T> {
     fn read<R>(&self, f: impl FnOnce(*const T) -> R) -> R;
 }
 pub trait RawLock {
-    /// Every lock of this type is the same lock, so whoever holds one spinlock holds them all.
+    /// This isn't a lock of its own: all that say so are one lock. So whoever holds one of them holds them all.
+    ///
+    /// Which levels may have a lock of their own beside it, [`is_apart`](crate::is_apart) says. No other may, or two CPUs could take
+    /// the two in different orders.
     const ONE: bool;
     fn new() -> Self;
     /// Keeps everybody else out while `f` runs. Whatever the last one did inside is visible to `f`.
@@ -135,6 +139,8 @@ pub trait RawLock {
     /// It has no token to check the order with. So the caller has one that allows this lock, and
     /// `f` neither sleeps nor takes an earlier lock.
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
+    /// Another CPU stands in line here. For whoever holds it: once that one lets go, the other goes first.
+    fn has_a_line(&self) -> bool;
 }
 
 // `inline`, or each of them would be a call from the kernel, which is another crate. The kernel's lock takes three
