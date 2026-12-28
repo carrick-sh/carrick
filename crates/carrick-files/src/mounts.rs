@@ -61,7 +61,9 @@ impl<S: Sys> Place<S> {
     }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {
-        self.mount == other.mount && self.node.id() == other.node.id()
+        let a = self.node.id();
+        let b = other.node.id();
+        a.nr == b.nr && self.mount == other.mount && a.tree == b.tree
     }
 }
 

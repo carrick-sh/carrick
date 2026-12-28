@@ -989,7 +989,7 @@ fn a_fatal_signal_ends_a_page_wait() {
 #[test]
 #[ignore = "it only measures"]
 fn how_long_a_ten_name_walk_takes() {
-    const OFTEN: usize = 20_000;
+    const OFTEN: usize = 50_000;
     let mut tree = Tree::new();
     let mut prefix = String::new();
     for i in 1..=9 {
