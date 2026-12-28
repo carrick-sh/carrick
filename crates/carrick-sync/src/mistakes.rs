@@ -1,5 +1,5 @@
 //! What can go wrong in this crate, and who notices. A test with `many` in its path has a lock for each
-//! gate, and one with `ships` has the locks as the kernel is to have them.
+//! gate, and one with `ships` has the locks as the kernel has them.
 carrick_wire::mistakes! {
     // Threads.
     /// The state is changed for a waiter that something else has already claimed.

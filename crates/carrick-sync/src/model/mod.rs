@@ -1,5 +1,5 @@
 //! The real wait code under loom. Each scenario runs in two modes. In `many`, each lock is a lock of its own. In `ships`,
-//! the locks are as the kernel is to have them: an object has its own, and so has a node, and all others are one lock.
+//! the locks are as the kernel has them: an object has its own, and so has a node, and all others are one lock.
 //! In `ships`, a hold orders at least as much as in `many`, and keeps at least as many out. So `many` has every order that
 //! `ships` has, but for what comes from two levels being one lock.
 //! `carrick-model` says what a limit is, and `src/mistakes.rs` which mistakes each must notice.

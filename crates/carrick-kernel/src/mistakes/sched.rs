@@ -183,6 +183,21 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
+    AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
+        says "a CPU has left, and another one looks at everything, and changes an object"];
+    /// Nobody hears of it if a CPU does too much while it has an object's lock.
+    AnObjectsHoldCountsNoSteps => ["carrick-ladder an_objects_hold_counts_its_steps"
+        says "nobody has counted them"];
+    /// A CPU that has the kernel's lock is through with an object, and its steps begin at 0 again.
+    AHoldForgetsTheOuterSteps => ["carrick-ladder a_hold_counts_what_is_done_with_an_object"
+        says "nobody has counted them"];
+    /// There is one note of who has the kernel's lock. Whoever takes an object's writes there too, and then nobody seems to have either.
+    AnObjectsHoldClearsTheNote => ["carrick-ladder an_objects_lock_isnt_the_kernels"
+        says "how often it has noted who has the lock"];
+    /// Somebody asks whether another CPU waits for an object, and hears about the kernel's lock.
+    AnObjectAsksAboutTheKernelsLock => ["carrick-ladder an_objects_lock_isnt_the_kernels"
+        says "a CPU waits for another lock, and not here"];
     /// Whoever computes loses its CPU at once if somebody else wants it.
     ///
     /// No other test may count on a whole slice. So with this planted all others still pass: `scripts/short-slices.sh`.

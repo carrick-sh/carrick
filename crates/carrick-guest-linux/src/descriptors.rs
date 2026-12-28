@@ -411,8 +411,8 @@ struct Half<S: Sys> {
     /// It has every number below this one that its parent has.
     done_below: Fd,
 }
-/// So many numbers are copied in one hold of the lock. There is one lock under all of the kernel's, so meanwhile the other CPUs
-/// wait.
+/// So many numbers are copied in one hold of the lock. Meanwhile the process's other threads can't look up a
+/// file.
 const AT_ONCE: usize = fewer_in_the_model!(64);
 impl<S: Sys> Law for Table<S> {
     /// Any files may be open, with any numbers.

@@ -31,7 +31,7 @@ fn no_lock_is_held(what: &str) {
     assert_eq!(HELD.get(), 0, "{what} with a lock held")
 }
 
-/// `SHIPS`: the locks are as the kernel is to have them. An object has one of its own, and all but these are one lock.
+/// `SHIPS`: the locks are as the kernel has them. An object has one of its own, and all but these are one lock.
 pub struct Lock<const SHIPS: bool, L: Spin>(
     SpinLock<Os<SHIPS>>,
     std::marker::PhantomData<fn() -> L>,

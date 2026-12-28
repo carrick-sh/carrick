@@ -890,6 +890,15 @@ impl FakeCpu {
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
     }
+    /// This host thread is CPU `cpu` while `f` runs. That one has to be asleep. It's as if it had gone on, though nothing has woken it, for
+    /// a test of what stops a CPU that does.
+    pub fn as_if_on<R>(cpu: CpuId, f: impl FnOnce() -> R) -> R {
+        assert!(Self::sleeps(cpu), "{cpu:?} does something itself");
+        let me = HERE.replace(Some(cpu));
+        let done = f();
+        HERE.set(me);
+        done
+    }
     /// Another host thread has this CPU while `f` runs, and this one waits. Whatever belongs to the CPU is
     /// there too.
     pub fn on_another_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {

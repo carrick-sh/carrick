@@ -27,7 +27,7 @@ use std::{
     vec::Vec,
 };
 
-/// `SHIPS`: the locks are as the kernel is to have them. An object has one of its own, and so has a node. All other spinlocks are one
+/// `SHIPS`: the locks are as the kernel has them. An object has one of its own, and so has a node. All other spinlocks are one
 /// lock. Otherwise each spinlock is a lock of its own, and that allows every order that the other mode allows.
 pub struct Loom<const SHIPS: bool>;
 

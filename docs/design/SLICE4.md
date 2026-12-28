@@ -269,7 +269,7 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 
 ### 3.5 The kernel lock
 
-**What is there.** All spinlocks are one lock (`KernelLock`, `sched.rs:241–257`). Above it are locks that a thread sleeps for. The numbers are the order in which they are taken, and the compiler checks it.
+**What is there.** Each object has a lock of its own, and so has each node that waits. All other spinlocks are one lock (`KernelLock` in `sched.rs`). Above it are locks that a thread sleeps for. The numbers are the order in which they are taken, and the compiler checks it.
 
 | Level | Guards | Kind |
 |---|---|---|
@@ -277,10 +277,11 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 | `LayoutL` 20 | a space's list of mappings and its pages | sleeps. Its holder may wait only for a flush |
 | `FamilyL` 30, `SignalsL` 40 | Linux's numbers and relatives; a process's signals | the one lock |
 | `ContainerL` 45, `MembersL` 50 | who is in a container; the threads of a process, and its phase | the one lock |
-| `ObjectL` 60 | gates of all kinds, descriptors, *and this slice's futex buckets* | the one lock |
+| `ObjectL` 60 | gates of all kinds, descriptors, *and this slice's futex buckets* | a lock for each object |
 | `PagesL` 75, `TablesL` 80 | an object's pages; page-table entries | the one lock |
 | `TimerL` 85, `CpuL` 90 | a CPU's times; the run queue | the one lock |
-| `HeapL` 95, `NodeL` 100 | free memory; the result of a waiting object | the one lock |
+| `HeapL` 95 | free memory | the one lock |
+| `NodeL` 100 | the result of a waiting object | a lock for each node |
 
 **This slice adds no level and changes no order.** 5.1 has the new pairs.
 
@@ -306,20 +307,20 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 4. **A futex's bucket.** glibc's and musl's locks touch the kernel only if two threads want one at the same moment.
 5. **`HeapL`:** all CPUs take frames from one place.
 
-**What has to be split now: nothing. But the one lock won't live long** (owner and director, 26 Dec). Two rules follow.
+**`ObjectL` and `NodeL` have been split off** (4.14), and more may follow (owner and director, 26 Dec). Two rules follow.
 
 **1. Nothing new may rest on "there is only one lock".** Two places do today. A piece that needs another one asks first.
 
 | Place | What it takes for granted | What it needs with several locks |
 |---|---|---|
-| Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. No other CPU does anything without that same lock, so what they have counted stands still | A CPU that has woken goes on only after it has asked the run queue. It does ask today (`wake_up`), so this needs a proof, and maybe no change |
+| Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. A CPU counts as asleep only once its list of things to do is empty, and it says so in a hold of that lock. After that it touches only what is its own until it has had the same lock again (`wake_up`). So whatever it has counted, in objects too, was done before, and we see it | Nothing for an object's lock: the proof on the left doesn't ask which locks a CPU takes while it's awake. If the run queue is split, the locks of all queues, in order |
 | The idle check: `sleep`, `Checker` (`sched.rs`), and `Timers::has_a_waiter` with `look_beside` (`carrick-sync`) | The last CPU that goes to sleep looks at every other CPU's clock, and begins its check, in one hold. Nobody can change any of it meanwhile | The locks of all run queues, in order. And each clock says for itself whether anybody waits there. The compiler refuses `look_beside` as soon as that lock is another one |
 
 A third one asks the right lock already: tests bring two CPUs together with `Gate::others_want_it`, which looks for a line at that gate's own lock, whichever it is.
 
 A comment, a count or a test that says "the kernel's one lock" doesn't rest on it, as long as it stays true with several. "How many spinlocks does this take" does. "How often does it take *the* lock" doesn't.
 
-What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with the locks as the kernel is to have them and with one for each gate *(code)*.
+What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with the locks as the kernel has them and with one for each gate *(code)*.
 
 **2. When it is split, and what goes first.** The design's rule stands (`DESIGN.md`, 6.2): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. So this is the order of steps:
 
@@ -335,7 +336,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 |---|---|---|---|
 | 2.87 µs | 1.54 µs | 1.23 µs | 0.66 µs |
 
-One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And none of the three places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this was measured. **After step 1 it no longer holds:** a new page takes fewer holds of other levels now, so for processes nearly all that is left are holds of `HeapL`, and they wait for each other.
+One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And neither of the two places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this was measured. **After step 1 it no longer holds:** a new page takes fewer holds of other levels now, so for processes nearly all that is left are holds of `HeapL`, and they wait for each other.
 
 ---
 
@@ -1104,7 +1105,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 **What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
 
-**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md`, the "Stop if" of slice 4). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md`, the "Stop if" of slice 4). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
 
 *Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
 

@@ -56,7 +56,7 @@ mod instead {
 }
 use instead::{fewer_in_the_model, tests_beside, wrong};
 
-/// Runs each in both modes: `many`, with a lock for each gate, and `ships`, with the locks as the kernel is to have them ([`Loom`](platform::Loom)).
+/// Runs each in both modes: `many`, with a lock for each gate, and `ships`, with the locks as the kernel has them ([`Loom`](platform::Loom)).
 /// One limit is for both, or each has its own. That of `ships` is never the lower one.
 macro_rules! scenarios {
     ($($name:ident = $order:expr, $limit:expr;)*) => {
