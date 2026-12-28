@@ -178,7 +178,7 @@ pub const LOCK_NAMES: [&str; LOCK_KINDS] = [
     "TimerL",
     "CpuL",
     "HeapL",
-    "NodeL",
+    "PieceL",
 ];
 
 /// Maps a lock's rank (and whether it is a shared read hold) to its slot in [`LockStats::locks`].

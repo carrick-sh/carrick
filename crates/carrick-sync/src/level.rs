@@ -72,6 +72,8 @@ pub type TimerL = Rank<85>;
 pub type CpuL = Rank<90>;
 /// The frame allocator.
 pub type HeapL = Rank<95>;
+/// Only on this measuring branch: the pieces of the heap, so that they are counted apart from the frames.
+pub type PieceL = Rank<96>;
 /// A waiting object's own result. The last of all: whoever holds it calls nothing, and takes nothing
 /// else.
 pub(crate) type NodeL = Rank<100>;
@@ -101,7 +103,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TimerL CpuL HeapL PieceL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.

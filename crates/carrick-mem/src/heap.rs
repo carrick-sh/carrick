@@ -6,7 +6,7 @@ use crate::{
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
-use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
+use carrick_sync::{At, Drain, Errand, PieceL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
@@ -22,7 +22,7 @@ const STAY: usize = 4;
 /// Pages, each cut into pieces of one size. In the frame table, a page is shared by the heap and by each piece that is out.
 /// So the heap sees when it's the only one left, and gives the page back.
 pub(crate) struct Heap<S: Sys> {
-    spare: [Locked<Spare, HeapL, S>; SIZES],
+    spare: [Locked<Spare, PieceL, S>; SIZES],
 }
 struct Spare {
     pieces: FreeList,
@@ -271,7 +271,7 @@ impl<S: Sys> Heap<S> {
             drop(unsafe { Run::<S>::from_first(page) })
         }
     }
-    fn spare(&self, size: Size) -> &Locked<Spare, HeapL, S> {
+    fn spare(&self, size: Size) -> &Locked<Spare, PieceL, S> {
         must(self.spare.get(usize::from(size.0)), "no such size")
     }
 }
