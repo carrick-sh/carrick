@@ -13,6 +13,7 @@ use loom::sync::{
 scenarios! {
     a_setting_beside_going_to_sleep = setting_beside_sleep::<ONE>, Some(3), Some(3);
     an_earlier_one_comes_as_the_alarm_rings = earlier_beside_ring::<ONE>, Some(2), Some(2);
+    a_time_comes_and_nobody_sets_the_clock = time_comes::<ONE>, Some(3), Some(3);
     a_kill_beside_a_setting = kill_beside_setting::<ONE>, Some(3), Some(3);
 }
 const FOREVER: Until = Until {
@@ -100,6 +101,18 @@ fn earlier_beside_ring<const ONE: bool>() {
     let late = go!([it] it.sleeps(0, 20));
     let early = go!([it] it.sleeps(1, 10));
     it.is_set(20);
+    assert!(join(late).is_ok());
+    assert!(join(early).is_ok());
+    it.ends();
+}
+/// Only the alarm says so. It's set for the later one as the earlier one comes.
+fn time_comes<const ONE: bool>() {
+    let it = Machine::<ONE>::new();
+    let late = go!([it] it.sleeps(0, 20));
+    let early = go!([it] it.sleeps(1, 10));
+    it.shows.store(20, SeqCst);
+    it.world.tick();
+    drain();
     assert!(join(late).is_ok());
     assert!(join(early).is_ok());
     it.ends();
