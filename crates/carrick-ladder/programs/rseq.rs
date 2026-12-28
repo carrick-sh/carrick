@@ -857,8 +857,12 @@ extern "C" fn keeps(signal: i32, info: *const Info, _: u64) {
 /// Where that is depends on the CPU. With a fifth level of page tables on x86-64, and with addresses of 52 bits on arm64, a program can have
 /// more than usual if it asks for a place up there. Then the address behind the usual last page is one like any other. On carrick it's the
 /// same place on every CPU: docs/linux.md.
+///
+/// The program's own stack can end there, as on carrick. It must stay, or the child would end for lack of a stack, and not for its sequence.
+/// Nobody needs the last bytes of a stack any more: they are behind the name of the program.
 fn behind_the_last_page() -> u64 {
-    const PRIVATE_ANONYMOUS_HERE: u64 = 0x32;
+    const PRIVATE_ANONYMOUS_HERE_IF_NOTHING_IS: u64 = 0x10_0022;
+    const EEXIST: i64 = -17;
     const ENDS: &[u64] = if cfg!(target_arch = "x86_64") {
         &[(1 << 56) - 0x1000, (1 << 47) - 0x1000]
     } else {
@@ -870,7 +874,7 @@ fn behind_the_last_page() -> u64 {
             end - page,
             page,
             READ_WRITE,
-            PRIVATE_ANONYMOUS_HERE,
+            PRIVATE_ANONYMOUS_HERE_IF_NOTHING_IS,
             u64::MAX,
             0,
         ];
@@ -878,12 +882,13 @@ fn behind_the_last_page() -> u64 {
     };
     let end = ENDS.iter().find(|end| match has(**end) {
         ENOMEM => false,
+        EEXIST => true,
         other => must(other) != 0,
     });
     let Some(&end) = end else {
         stop(b"  nobody knows where its memory ends ", ENOMEM)
     };
-    // SAFETY: the page is new.
+    // SAFETY: the page is new, or the top of the stack, where nobody looks any more.
     unsafe { ((end - 4) as *mut u32).write_volatile(SIGNATURE) };
     end
 }
