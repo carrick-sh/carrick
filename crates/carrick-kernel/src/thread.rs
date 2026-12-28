@@ -21,7 +21,10 @@ use core::{
     mem::ManuallyDrop,
     ops::Deref,
     ptr::null_mut,
-    sync::atomic::Ordering::{Relaxed, SeqCst},
+    sync::atomic::{
+        AtomicU32,
+        Ordering::{Relaxed, SeqCst},
+    },
 };
 
 /// The core's own number for a thread. A program never sees it. The first is 1.
@@ -869,21 +872,42 @@ impl<'a, S: Sys> Exiting<'a, S> {
     }
 }
 
-/// Tries the CPU's own access first. If that fails and the thread's program was already refused
-/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
+/// Tries the CPU's own access first. If that fails, the page may be there all the same, and only this space's entry for it is missing, as in
+/// a child that hasn't touched it since the fork. Then `through_its_frame` does it, which takes no memory. If the page isn't there and the
+/// thread's program was already refused memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
 /// before entering any wait on `Space::change`); otherwise runs `repair`.
 fn user_access<S: Sys, T>(
+    at: &mut At<'_, Top>,
     note: &Note<S>,
     try_cpu: impl FnOnce() -> Option<T>,
-    repair: impl FnOnce() -> Result<T, AccessError>,
+    through_its_frame: impl FnOnce(&mut At<'_, Top>) -> Option<T>,
+    repair: impl FnOnce(&mut At<'_, Top>) -> Result<T, AccessError>,
 ) -> Result<T, AccessError> {
     if let Some(done) = try_cpu() {
+        return Ok(done);
+    }
+    if let Some(done) = through_its_frame(at) {
         return Ok(done);
     }
     if note.is_here() {
         return Err(AccessError::NoMemory);
     }
-    repair()
+    repair(at)
+}
+/// What [`Arch::user_u32`] does, to a number of a program that this CPU has no address for.
+#[expect(
+    clippy::disallowed_types,
+    reason = "its partners are the programs that have the page"
+)]
+fn does(op: UserOp, number: &AtomicU32) -> u32 {
+    match op {
+        UserOp::Load => number.load(SeqCst),
+        UserOp::CompareAndSwap { .. } if wrong!(AMarkThroughTheFrameIsLost) => number.load(SeqCst),
+        UserOp::CompareAndSwap { old, new } => {
+            let (Ok(was) | Err(was)) = number.compare_exchange(old, new, SeqCst, SeqCst);
+            was
+        }
+    }
 }
 
 /// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
@@ -905,9 +929,15 @@ fn user_u32_in<S: Sys>(
     // Each round but the first comes after a repair that has worked. Only another thread can undo that.
     loop {
         if let Some(before) = user_access(
+            at,
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
-            || {
+            |at| {
+                let place = (addr, size_of::<u32>());
+                let does = |bytes: &Racy<'_>| Some(does(op, bytes.view(0)?));
+                space.with_what_is_there(at, me, place, access, does)
+            },
+            |at| {
                 let done = space.resolve_staying(at, me, staying, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
@@ -939,6 +969,7 @@ fn read_user_in<S: Sys>(
         return Ok(());
     }
     user_access(
+        at,
         note,
         || {
             // SAFETY: `range` is a `UserRange` with `to.len() <= range.len()`, so all bytes are
@@ -951,6 +982,13 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get_staying(at, me, staying, to),
+        |at| {
+            let copy = |bytes: &Racy<'_>| {
+                count::<S>(Count::Copy);
+                bytes.move_to(to)
+            };
+            space.with_what_is_there(at, me, (start, to.len()), Access::Read, copy)
+        },
+        |at| Transfer::new(space, range).get_staying(at, me, staying, to),
     )
 }

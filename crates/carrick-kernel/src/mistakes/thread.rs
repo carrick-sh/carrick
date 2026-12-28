@@ -127,4 +127,6 @@ carrick_wire::mistakes! {
     /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
         says "the waiter ran before the end was over"];
+    /// A lock is marked through its page's frame, and nothing is written there.
+    AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
 }
