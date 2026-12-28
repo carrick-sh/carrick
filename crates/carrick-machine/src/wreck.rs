@@ -1,5 +1,5 @@
 //! What a machine leaves behind: how its kernel died, and what it had counted.
-use crate::{CpuId, Gpa, GuestRam};
+use crate::{CpuId, Gpa, GuestRam, Stand};
 use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Event, TraceRing, index, wrong};
 use std::{
     fmt,
@@ -49,8 +49,8 @@ pub struct Wreck {
     pub crashes: Vec<Crash>,
     /// Those of the CPUs that somebody asked in time.
     pub registers: Vec<(CpuId, RegisterFile)>,
-    /// If somebody gave up on it: what everybody waited for at that moment, a line for each thing. Empty otherwise.
-    pub stood: Vec<String>,
+    /// If somebody gave up on it: what everybody waited for at that moment.
+    pub stood: Option<Stand>,
 }
 impl fmt::Display for Wreck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,8 +58,8 @@ impl fmt::Display for Wreck {
         for crash in &self.crashes {
             write!(f, "\n{crash}")?;
         }
-        for line in &self.stood {
-            write!(f, "\n{line}")?;
+        if let Some(stood) = &self.stood {
+            write!(f, "\n{stood}")?;
         }
         if self.registers.is_empty() {
             f.write_str("\nnobody read the registers")?;

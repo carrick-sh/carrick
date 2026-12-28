@@ -1,6 +1,8 @@
 //! What a machine leaves behind. Its CPUs are host code that does what a dying kernel does.
 use carrick_machine::*;
-use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Cursor, Event, TraceRing};
+use carrick_wire::{
+    Atomics, BootRecord, Count, CrashRecord, Cursor, EndOfSleep, Event, SlotId, TraceRing,
+};
 use std::{
     fmt::Write,
     sync::{
@@ -156,7 +158,7 @@ fn a_crash_is_read_after_the_halt() {
         why: "halt 1".to_owned(),
         crashes: crashes(&ram, &record()),
         registers: registers.into_inner().unwrap(),
-        stood: Vec::new(),
+        stood: None,
     };
     let [crash] = &wreck.crashes[..] else {
         panic!("one CPU died: {wreck}");
@@ -176,7 +178,7 @@ fn a_wreck_says_that_it_has_no_registers() {
         why: "nobody answers".to_owned(),
         crashes: Vec::new(),
         registers: Vec::new(),
-        stood: Vec::new(),
+        stood: None,
     };
     let want = "nobody answers\nnobody read the registers";
     assert_eq!(wreck.to_string(), want);
@@ -287,6 +289,119 @@ fn the_latest_notes_are_there_in_their_order() {
         .event
         .store(0xbad, Relaxed);
     assert_eq!(numbers(), (3_081..4_999).collect::<Vec<_>>());
+}
+/// A counter that goes up once in each microsecond, so that a time is its own age.
+fn stood(rang: u64, heard: u64, notes: Vec<Noted>) -> Stand {
+    let notes = [notes, Vec::new()];
+    let cpus = (0..).map(CpuId).zip(notes).map(|(cpu, notes)| CpuStood {
+        cpu,
+        requests: 1 - cpu.0,
+        answers: 0,
+        notes,
+    });
+    Stand {
+        programs: vec!["program 1: Loaded".into()],
+        kernel: Some(KernelStood {
+            rang,
+            heard,
+            owed: vec![Owed {
+                slot: SlotId(3),
+                asked: None,
+            }],
+            now: Ticks(10_000),
+            counter_hz: 1_000_000.try_into().expect("it isn't 0"),
+            cpus: cpus.collect(),
+        }),
+    }
+}
+fn noted(number: u64, time: u64, event: Event, and: u64) -> Noted {
+    Noted {
+        number,
+        time,
+        event,
+        thread: 7,
+        about: 0x10,
+        and,
+    }
+}
+fn has_line(all: &str, line: &str) {
+    assert!(
+        all.lines().any(|one| one == line),
+        "no line {line:?}: {all}"
+    )
+}
+/// As in #5335: a CPU's old alarm ends its sleep, and it takes a thread that nobody has woken it for.
+#[test]
+fn it_says_that_an_old_alarm_ended_a_sleep() {
+    let alarm = EndOfSleep::ALARM.0.into();
+    let notes = vec![
+        noted(0, 1_000, Event::Idle, 0),
+        noted(1, 4_000, Event::Switch, alarm),
+        noted(2, 4_010, Event::EnterUser, 0),
+    ];
+    let all = stood(4, 4, notes).to_string();
+    has_line(&all, "the kernel rang 4 times, and we heard 4");
+    has_line(
+        &all,
+        "cpu 0 is in a program, by its last note, 5990us old. Its last sleep was ended by its own alarm, 6000us ago",
+    );
+    has_line(&all, "cpu 1 hasn't noted anything");
+    has_line(
+        &all,
+        "cpu 0, its last notes, and how old they are: 9000us Idle(thread 7, 0x10) 6000us Switch(thread 7, 0x10, its sleep ended by its own alarm) 5990us EnterUser(thread 7, 0x10)",
+    );
+}
+/// As in #5233: the kernel has rung, everybody sleeps, and the host has heard nothing.
+#[test]
+fn it_says_that_nobody_heard_the_bell() {
+    let stood = stood(1, 0, vec![noted(0, 1_000, Event::Idle, 0)]);
+    let all = stood.to_string();
+    assert_eq!(
+        all,
+        format!("{stood:?}"),
+        "whoever unwraps it reads the same"
+    );
+    has_line(
+        &all,
+        "the kernel rang 1 time, and we heard 0: a bell is lost, or just on its way",
+    );
+    has_line(
+        &all,
+        "cpu 0: 1 requests that we haven't taken, 0 answers that it hasn't taken",
+    );
+    has_line(&all, "cpu 0 sleeps, by its last note, 9000us old");
+}
+/// Whoever reads it counts on each name. If one changes or goes, `form` goes up.
+#[test]
+fn the_json_has_one_form() {
+    let both = u64::from(EndOfSleep::WAKE.0 | EndOfSleep::HOST.0);
+    let mut wreck = Wreck {
+        why: "a \"quote\"\n\u{202e}".into(),
+        crashes: vec![Crash {
+            cpu: CpuId(1),
+            thread: 0xfeed,
+            why: "it broke".into(),
+            site: [1, 2, 3, 4, u64::MAX],
+        }],
+        registers: vec![(CpuId(0), RegisterFile(vec![PC, ("SP", 0)]))],
+        stood: Some(stood(2, 1, vec![noted(5, 9_000, Event::Idle, both)])),
+    };
+    let want = concat!(
+        r#"{"form":1,"why":"a \u0022quote\u0022\u000a\u202e","#,
+        r#""crashes":[{"cpu":1,"thread":"0xfeed","why":"it broke","site":["0x1","0x2","0x3","0x4","0xffffffffffffffff"]}],"#,
+        r#""registers":[{"cpu":0,"all":{"PC":"0xffff800000001234","SP":"0x0"}}],"#,
+        r#""programs":["program 1: Loaded"],"#,
+        r#""requests":{"rang":2,"heard":1,"owed":[{"slot":3,"asked":null}],"#,
+        r#""cpus":[{"cpu":0,"requests":1,"answers":0},{"cpu":1,"requests":0,"answers":0}]},"#,
+        r#""cpus":[{"cpu":0,"does":"sleeps","last_note_us":1000,"sleep_ended_by":["wake","host"],"sleep_ended_us":1000},"#,
+        r#"{"cpu":1,"does":null,"last_note_us":null,"sleep_ended_by":null,"sleep_ended_us":null}],"#,
+        r#""flight":[{"cpu":0,"notes":[{"number":5,"us":1000,"event":"Idle","thread":"0x7","about":"0x10","and":"0x6","sleep_ended_by":["wake","host"]}]},"#,
+        r#"{"cpu":1,"notes":[]}]}"#
+    );
+    assert_eq!(wreck.json(), want);
+    wreck.stood = None;
+    let ends = r#""programs":[],"requests":null,"cpus":null,"flight":null}"#;
+    assert!(wreck.json().ends_with(ends), "{}", wreck.json());
 }
 /// A CPU writes on and on, and we look until it has written over what we were reading a thousand times.
 #[test]

@@ -103,6 +103,8 @@ carrick_wire::mistakes! {
         says "copies for a pipe that is full"];
     /// Somebody gives up on a machine, and nobody knows what everybody waited for.
     NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
+    /// The kernel rings, and nothing of it gets to us. The hypervisor of a Mac did that once (#5233).
+    ABellIsLost => ["carrick-ladder the_first_line" says "the kernel rang 1 time, and we heard 0"] only_waits 0;
     /// Whoever gives up hears how much older each note is than the last one. If all CPUs have slept for half a minute, that looks
     /// like a machine that was busy just now.
     AgesCountFromTheLastNote => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "the last note is as old as that"];

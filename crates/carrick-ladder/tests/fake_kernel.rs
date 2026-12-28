@@ -21,8 +21,8 @@ use carrick_sync::{
     Until,
 };
 use carrick_wire::{
-    Atomics, BootRecord, Count, CrashRecord, End, Entry, Event, HostError, How, JobId, News, Offer,
-    PersonalityName, Request, StartError, TraceRing,
+    Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
+    News, Offer, PersonalityName, Request, StartError, TraceRing,
 };
 use std::{
     hint::spin_loop,
@@ -33,6 +33,7 @@ use std::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
+            fence,
         },
     },
     thread,
@@ -236,6 +237,71 @@ impl ProcessRole<Machine> for Role {
         Ok(())
     }
     fn describe(&self, _: &mut StallReport) {}
+}
+
+/// The next note of a CPU says what ended its sleep: its own alarm, or somebody who wakes it for nothing.
+#[test]
+fn a_note_says_what_ended_a_sleep() {
+    const AN_HOUR: u64 = 3_600 * FakeCpu::HZ;
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    fn ends(from: &[u64], what: EndOfSleep) -> bool {
+        let rings = each_cpus::<TraceRing>(|record| record.trace);
+        rings.zip(from).any(|(ring, from)| {
+            (*from..ring.next.load(Acquire)).any(|nth| {
+                let entry = &ring.entries[nth as usize % ring.entries.len()];
+                let event = entry.event.load(Relaxed);
+                let has_it = event == Event::Switch as u32 || event == Event::Idle as u32;
+                has_it && entry.b.load(Relaxed) == u64::from(what.0)
+            })
+        })
+    }
+    fn so_far() -> Vec<u64> {
+        let rings = each_cpus::<TraceRing>(|record| record.trace);
+        rings.map(|ring| ring.next.load(Acquire)).collect()
+    }
+    /// Waits until the other CPU sleeps, and has noted that. When it begins, it sleeps for a moment without a note.
+    fn other_sleeps() -> CpuId {
+        let other = CpuId(1 - FakeCpu::cpu().id.0);
+        while so_far()[other.0 as usize] == 0 || !FakeCpu::sleeps(other) {
+            thread::yield_now()
+        }
+        fence(Acquire);
+        other
+    }
+    let it = Test {
+        first: |row| {
+            other_sleeps();
+            let before = so_far();
+            let wakes = FakeCpu::now().0 + AN_HOUR;
+            WAKES.store(wakes, Release);
+            sleep_until(row.at, row.me, wakes);
+            // The alarm's CPU may have given us to this one. Then its next note is that it sleeps again.
+            let other = other_sleeps();
+            assert!(
+                ends(&before, EndOfSleep::ALARM),
+                "nobody says that its alarm ended the sleep"
+            );
+            let before = so_far();
+            FakeCpu::wake(other);
+            while so_far()[other.0 as usize] == before[other.0 as usize] {
+                thread::yield_now()
+            }
+            assert!(
+                ends(&before, EndOfSleep::WAKE),
+                "nobody says that another CPU ended the sleep"
+            )
+        },
+        // Every CPU has gone to sleep, so the alarm surely ends a sleep, and none that is over before it begins.
+        audit: || {
+            let wakes = WAKES.swap(0, Acquire);
+            if wakes != 0 {
+                FakeCpu::skip_to(Ticks(wakes))
+            }
+        },
+        runs_clock: true,
+        ..PLAIN
+    };
+    runs("a_note_says_what_ended_a_sleep", it)
 }
 
 struct Never;
