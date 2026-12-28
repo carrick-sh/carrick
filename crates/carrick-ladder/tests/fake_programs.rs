@@ -712,14 +712,15 @@ fn an_entry_may_come_while_a_cpu_looks_for_it() {
 /// in a program meanwhile.
 #[test]
 fn the_same_entry_may_be_on_its_way_twice() {
-    static HAS_READ: Barrier = Barrier::new(2);
+    static EACH_STEP: Barrier = Barrier::new(2);
     let reads = AtomicU64::new(0);
     alone("the_same_entry_may_be_on_its_way_twice", || {
         faults_at_an_entry_on_its_way(
             |space, at, faults| {
                 wait_for(faults, 1);
                 FakeCpu::publish_entries();
-                HAS_READ.wait();
+                EACH_STEP.wait();
+                EACH_STEP.wait();
                 space.activate();
                 let same = Entry::Page(frame_at(va(DATA)).expect("it's there"), READ);
                 space.map(at, va(DATA), Entry::Absent);
@@ -727,16 +728,21 @@ fn the_same_entry_may_be_on_its_way_twice() {
                 has_been_in_a_program(space);
                 space.map(at, va(DATA), same);
                 let before = faults.load(SeqCst);
-                HAS_READ.wait();
+                EACH_STEP.wait();
                 wait_for(faults, before + VERY_OFTEN);
                 FakeCpu::publish_entries()
             },
-            |_, _, _| {},
+            |_, _, faults| {
+                // It has met the entry. If it looked again after the publishing, and before it can read, it would forget that by itself.
+                if faults == 1 {
+                    EACH_STEP.wait();
+                }
+            },
             || {
                 let first = reads.fetch_add(1, SeqCst) == 0;
                 if first {
-                    HAS_READ.wait();
-                    HAS_READ.wait();
+                    EACH_STEP.wait();
+                    EACH_STEP.wait();
                 }
                 first
             },

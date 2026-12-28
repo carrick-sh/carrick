@@ -124,18 +124,13 @@ pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
             return Trap::Pending;
         }
         match step(regs) {
-            Ok(()) => {
-                SAME_FAULT.set((u64::MAX, 0));
-                if !wrong!(ANoteOutlivesItsFault) {
-                    ON_ITS_WAY.set(None)
-                }
-            }
+            Ok(()) => it_goes_on(),
             Err(why) => {
                 let (last, count) = SAME_FAULT.get();
                 let count = if last == regs.pc { count + 1 } else { 1 };
                 match why {
                     Trap::Syscall { imm } => {
-                        SAME_FAULT.set((u64::MAX, 0));
+                        it_goes_on();
                         return Trap::Syscall { imm };
                     }
                     Trap::PageFault { va, access } if is_on_its_way(va, access) => {
@@ -176,6 +171,13 @@ std::thread_local! {
     static ON_ITS_WAY: std::cell::RefCell<Option<(u64, Vec<Stay>)>> =
         const { std::cell::RefCell::new(None) };
     static AT_A_FAULT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+/// The program has done a step or made a call. So its next fault is a new one.
+fn it_goes_on() {
+    SAME_FAULT.set((u64::MAX, 0));
+    if !wrong!(ANoteOutlivesItsFault) {
+        ON_ITS_WAY.set(None)
+    }
 }
 /// Does `then` in the middle of the next fault of a program on this thread, before anybody looks whether its entry is on its way.
 pub fn at_next_fault(then: impl FnOnce() + 'static) {
