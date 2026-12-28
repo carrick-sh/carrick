@@ -654,6 +654,9 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// As [`wait_with`](Self::wait_with), and for each of `set` too. `want` looks first, in the hold that queues here. If it refuses,
     /// nobody has joined anything.
+    ///
+    /// If several are ready at once, this gate wins, and then the first of the set. What a watch still has from an earlier wait is
+    /// forgotten before anybody looks, as in [`wait_any`].
     #[expect(
         clippy::todo,
         reason = "SLICE5.md, 5.W: every wait goes through its body"
@@ -1499,6 +1502,9 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
 /// each, and needs no second one that only points at them.
 pub trait WatchSet<P: Platform> {
     /// `None` behind the last one, and only there.
+    ///
+    /// **It must give the same watch for the same place, from the beginning of a wait to its end.** The wait asks once to join the
+    /// watch's queue, and once more to leave it. With another watch the second time, the first one would stay in its queue.
     ///
     /// Bare: a place in the set, which only its owner knows how to read.
     fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>>;

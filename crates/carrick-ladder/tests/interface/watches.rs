@@ -7,15 +7,24 @@ use std::pin::Pin;
 struct Shows {
     ready: bool,
 }
+/// Until when somebody waits for it.
+#[derive(Clone, Copy, Debug)]
+enum Till {
+    Ready,
+    NotAnyMore,
+}
 impl State for Shows {
     type Shared = ();
-    type Want = ();
+    type Want = Till;
     type Got = ();
     const NAME: &'static str = "something that shows whether it's ready";
-    fn ready(&self, _: &(), _: &()) -> bool {
-        self.ready
+    fn ready(&self, _: &(), till: &Till) -> bool {
+        match till {
+            Till::Ready => self.ready,
+            Till::NotAnyMore => !self.ready,
+        }
     }
-    fn take(&mut self, _: &(), _: &()) {}
+    fn take(&mut self, _: &(), _: &Till) {}
 }
 
 /// One line of `poll`'s list: the watch, and which descriptor it's for. So many lines are one array.
@@ -41,7 +50,7 @@ fn sleeps_at_both<S: Sys>(
         if shows.ready {
             Err("the word has changed")
         } else {
-            Ok(())
+            Ok(Till::Ready)
         }
     });
     match won {
@@ -69,11 +78,17 @@ impl<S: Sys> Pooled for Set<S> {
 }
 impl<S: Sys> Observer<Shows> for Set<S> {
     type Ref = Ref<Self>;
-    /// The grant is a hint, so it looks again.
+    /// The gate has only looked, so this looks again. Then it waits for the opposite of what it has found: if it asked again for what is
+    /// true already, it would be granted at once, and the drain would never end.
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
-        this.list.with(at, |list, at| {
-            list.is_ready = this.thing.with(at, |shows, _| shows.ready)
+        let next = this.list.with(at, |list, at| {
+            list.is_ready = this.thing.with(at, |shows, _| shows.ready);
+            if list.is_ready {
+                Till::NotAnyMore
+            } else {
+                Till::Ready
+            }
         });
-        this.thing.enrol(at, this, |set: &Self| &set.node, ())
+        this.thing.enrol(at, this, |set: &Self| &set.node, next)
     }
 }

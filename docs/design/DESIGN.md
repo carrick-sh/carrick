@@ -374,7 +374,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 | Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
 
-**A grant is a hint.** `granted` holds no lock, so what it was given may be over by then. Whoever goes by it takes its own lock first, and looks again.
+**What a grant says may be over.** `granted` holds no lock. If the gate's `take` only looked, whoever goes by the answer takes its own lock first, and looks again. If `take` handed something over, such as a slot of a channel, that belongs to the object and needs no second look.
 
 **`withdraw` can meet a node that is already on another CPU's drain list,** which it can't touch. It takes the result and leaves the entry linked. The entry keeps its own count on the owner until it runs and finds nothing. A new grant before then must not link it twice.
 
@@ -931,13 +931,13 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
-**Slice 5. Signals.** This is the next one.
-- *Built:* the rest of handlers and restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
+**Slice 5. Signals.** In work. `SLICE5.md` is its plan, and section 3.1 there says what `main` has of each piece.
+- *Built:* the rest of handlers and restart, handlers for a program's own mistakes, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
 - *Left over from slice 4* (#5247): `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. `clone parent` and `clone shares` ask for them.
 - *Faked:* `/proc` has only what row 22 reads. No terminal, no sockets.
 - *Must pass:* rows 14 to 17, 21, 22; `killpgz`; S3, S9, S10; N1, N2, N9; a fork storm under a 1 ms profiling timer. Then row 24 without sockets, 30 minutes, twice as many threads as CPUs.
-- *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.
+- *Parallel:* what several pieces share came first, in one change (5.F). Then side by side: a program's own mistakes, then signals and threads, then job control (5.2, 5.3, 5.5); `poll` and then `epoll` (5.6, 5.7); the wall clock's gate and then timers (5.W, 5.8); the files under `/proc` (5.10); who ends when memory runs out (5.11). The stress comes last (5.12).
 - *Stop if* any stress failure has no explanation.
 
 **Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.

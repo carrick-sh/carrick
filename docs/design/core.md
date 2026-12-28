@@ -314,7 +314,7 @@ let (index, got) = cx.wait_any(&mut set, until)?;
 `wait_any` arms the word once, then visits the gates in order. Under each lock it either claims its own word because that gate is ready, or enrols. Afterwards it leaves every queue. One word, one winner.
 
 - **`poll` and `select`** use this with a heap-allocated set.
-- **`epoll`** uses a node whose target is an *observer*, not a thread. The gate's law marks the item ready in the epoll's gate, which has a later lock level. An epoll inside an epoll needs a level per depth, checked at run time. The types don't cover it, and I'd leave it out of the first proof.
+- **`epoll`** uses a node whose target is an *observer*, not a thread. A grant puts the item's object on the drain list. There, with no gate's lock held, it takes the lock of the set's list (`WatchL`), looks at the thing again under that, and puts the item on the list of the ready ones or takes it off. An epoll inside an epoll needs a level per depth, checked at run time. The types don't cover it, and I'd leave it out of the first proof.
 - **A timer that isn't a wait** (POSIX timers) is an observer that runs after the CPU's lock is released.
 - **Wait for all** (NT) waits until any missing one is ready, locks all the gates in address order, and takes all or none.
 
