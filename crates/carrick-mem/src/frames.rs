@@ -1102,6 +1102,17 @@ impl<S: Sys> Frames<S> {
         self.gives_the_bit_back(at);
         true
     }
+    /// For a machine that is there to run out of memory: `tests/stumble.rs`. Whoever finds none empties the pocket, and that runs this CPU's
+    /// list in the middle of a call, where the stack may be deep already. Here every wish does that, and the test measures the stacks.
+    pub(crate) fn empties_as_without_memory<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+        if carrick_wire::memory_may_run_out() {
+            self.empty_pocket(&mut at.lend());
+            #[cfg(carrick_planted)]
+            if wrong!(APocketNeedsMuchStack) {
+                needs_much_stack()
+            }
+        }
+    }
     fn gives_the_bit_back(&self, at: &mut At<'_, Drain>) {
         let cpu = S::A::cpu().id;
         self.free.with(at, |free, _| {
@@ -1373,6 +1384,7 @@ impl<S: Sys> Frames<S> {
             Some(MayAllocateNow::No) => false,
             None => S::may_allocate(),
         };
+        self.empties_as_without_memory(at);
         let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
         let is_looking = Cell::new(false);
         let has_pockets = Cell::new(false);
@@ -2113,6 +2125,12 @@ unsafe fn leave_errand<S: Sys, T>(frame: Frame, dead: T) {
         place.write(dead);
         on_its_way::<S>(place.cast())
     }
+}
+/// Apart, or its caller would need as much with nothing planted.
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn needs_much_stack() {
+    core::hint::black_box([0_u64; 512]);
 }
 /// All memory that comes back goes on this CPU's drain list here: a run, a piece of the heap, or an object, with all that ends
 /// with it. A space has nearly all that its program had.
