@@ -23,7 +23,7 @@ mod linux {
     use std::{
         env,
         ffi::{CString, OsStr, OsString},
-        fs::{self, File},
+        fs::{self, File, TryLockError},
         io::{self, Read, Seek},
         os::{
             fd::{AsFd, AsRawFd},
@@ -53,7 +53,7 @@ mod linux {
                 let ear = (ear != "-").then(|| Path::new(ear));
                 run(name, Path::new(folder), ear, program, rest)
             }
-            [does, name] if does == "end" => Group::of(name).ends().map(|()| 0),
+            [does, name] if does == "end" => end(name).map(|()| 0),
             [does, archive, folder, runs_it] if does == "unpack" => {
                 unpack(archive, &ours(folder), Path::new(runs_it)).map(|()| 0)
             }
@@ -134,19 +134,49 @@ mod linux {
         root.join(path.trim_start_matches('/'))
     }
 
-    /// A cgroup for one run: cgroups(7).
-    struct Group(PathBuf);
+    /// A cgroup for one run: cgroups(7). **Whoever has its lock removes it.** That is its starter, from before the program begins until nobody
+    /// is left, so whoever else ends the run waits for that lock: [`end`]. All limits are written before it is taken.
+    struct Group(PathBuf, File);
+    /// Ends a run of another process of ours, and comes back once nobody of it is left.
+    fn end(name: &OsStr) -> io::Result<()> {
+        // Its starter may end it at any moment, and removes it then. ENODEV is what an open file of it says after that.
+        let or_gone = |done: io::Result<()>| match done {
+            Err(why)
+                if why.kind() == io::ErrorKind::NotFound
+                    || why.raw_os_error() == Some(libc::ENODEV) =>
+            {
+                Ok(())
+            }
+            done => done,
+        };
+        let its = Group::path(name);
+        let folder = match File::open(&its) {
+            Ok(folder) => folder,
+            Err(why) => return or_gone(Err(why)),
+        };
+        match folder.try_lock() {
+            // Nobody has begun, and now nobody can: a cgroup that isn't there takes nobody.
+            Ok(()) => or_gone(fs::remove_dir(its)),
+            Err(TryLockError::WouldBlock) => {
+                // Maybe the program comes into it only after this. Then it can't fork, and `runs_it` ends.
+                or_gone(fs::write(its.join("pids.max"), "0"))?;
+                or_gone(fs::write(its.join("cgroup.kill"), "1"))?;
+                folder.lock()
+            }
+            Err(TryLockError::Error(why)) => Err(why),
+        }
+    }
     impl Group {
         const ALL: &str = "/sys/fs/cgroup/carrick-ladder";
-        fn of(name: &OsStr) -> Group {
+        fn path(name: &OsStr) -> PathBuf {
             assert!(
                 !name.is_empty() && !name.as_bytes().contains(&b'/'),
                 "a name"
             );
-            Group(Path::new(Group::ALL).join(name))
+            Path::new(Group::ALL).join(name)
         }
         fn new(name: &OsStr) -> io::Result<Group> {
-            let group = Group::of(name);
+            let path = Group::path(name);
             fs::create_dir_all(Group::ALL)?;
             for above in ["/sys/fs/cgroup", Group::ALL] {
                 fs::write(
@@ -154,11 +184,19 @@ mod linux {
                     "+memory +pids",
                 )?
             }
-            fs::create_dir(&group.0)?;
-            fs::write(group.0.join("memory.max"), directly::MEMORY)?;
-            fs::write(group.0.join("memory.swap.max"), "0")?;
-            fs::write(group.0.join("pids.max"), directly::PROCESSES)?;
-            Ok(group)
+            fs::create_dir(&path)?;
+            for (limit, value) in [
+                ("memory.max", directly::MEMORY),
+                ("memory.swap.max", "0"),
+                ("pids.max", directly::PROCESSES),
+            ] {
+                fs::write(path.join(limit), value)?
+            }
+            let folder = File::open(&path)?;
+            folder.try_lock().map_err(|why| {
+                io::Error::other(format!("somebody ends it before it has begun: {why}"))
+            })?;
+            Ok(Group(path, folder))
         }
         fn ran_out(&self) -> io::Result<bool> {
             let events = fs::read_to_string(self.0.join("memory.events"))?;
@@ -169,12 +207,7 @@ mod linux {
         }
         /// Kills everybody in it, also whoever forks just then, and comes back once nobody is left. If that takes too long it's an error.
         fn ends(&self) -> io::Result<()> {
-            let mut events = match File::open(self.0.join("cgroup.events")) {
-                Ok(events) => events,
-                // Whoever has begun it has ended it too.
-                Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(why) => return Err(why),
-            };
+            let mut events = File::open(self.0.join("cgroup.events"))?;
             fs::write(self.0.join("cgroup.kill"), "1")?;
             loop {
                 let mut text = String::new();
@@ -197,10 +230,8 @@ mod linux {
                     _ => return Err(io::Error::last_os_error()),
                 }
             }
-            match fs::remove_dir(&self.0) {
-                Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(()),
-                gone => gone,
-            }
+            fs::remove_dir(&self.0)?;
+            self.1.unlock()
         }
     }
 

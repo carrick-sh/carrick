@@ -962,17 +962,20 @@ fn without_a_container_a_run_stays_by_itself() {
         let refused = format!("-{}\n", directly::REFUSED);
         assert_eq!(run.expect("it runs").stderr, Some(refused.repeat(2)));
 
-        // A child of it sleeps for ever: ppoll without descriptors and without a limit.
-        let hangs = asks(
-            "hangs directly",
-            match arch {
-                TargetArch::X86_64 => &["child:1", "call:10f"],
-                TargetArch::Aarch64 => &["child:1", "call:49"],
-            },
-            2,
-        );
-        let why = hangs.expect_err("it never ends");
-        assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
+        // A child of it sleeps for ever: ppoll without descriptors and without a limit. Whoever ends the run waits for its starter, which
+        // clears up. More than once, because the two did that at the same time before.
+        for _ in 0..4 {
+            let hangs = asks(
+                "hangs directly",
+                match arch {
+                    TargetArch::X86_64 => &["child:1", "call:10f"],
+                    TargetArch::Aarch64 => &["child:1", "call:49"],
+                },
+                2,
+            );
+            let why = hangs.expect_err("it never ends");
+            assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
+        }
         // Linux removes no cgroup that has somebody in it: cgroups(7).
         let groups = std::fs::read_dir("/sys/fs/cgroup/carrick-ladder").expect("of all runs");
         let left: Vec<_> = groups
