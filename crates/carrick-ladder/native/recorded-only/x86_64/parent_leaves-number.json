@@ -1,0 +1,44 @@
+{
+  "program": "parent_leaves",
+  "arch": "x86_64",
+  "program_sha256": "f772b637ce141a0819af00fd6b0f4a127fbf64fc9d7354260970b9a13c3c2af8",
+  "args": [
+    "number"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 125,
+  "stdout_sha256": "efa3a63229b36c75abfe07b1fa27f1d8bea88a6fe9842e787a704a0a915dc905",
+  "stdout": "a thread leaves, and its child looks for it until nobody finds it\n  so often the number had gone, and no signal was there: 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1f657f54dc625174e05c730d414fe37208eec916c71e0a8d3af66d47febd38b7",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      14,
+      24,
+      39,
+      56,
+      61,
+      127,
+      157,
+      186,
+      202,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}

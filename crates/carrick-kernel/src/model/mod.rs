@@ -2,8 +2,11 @@
 //! scenario takes all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
-//! `carrick-mem`'s own memory, and with Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Only the
-//! CPU, the scheduler and what is around those two are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
+//! `carrick-mem`'s own memory. The CPU and the scheduler are the model's: `machine.rs`. Each loom thread is a CPU.
+//!
+//! **There are two personalities.** `plain.rs` is neutral and has only what the core's own rules need. `family.rs` is for the scenarios
+//! about rules of Linux's: it runs Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Those scenarios are on
+//! their way out of this crate, and nothing new belongs there (#5337).
 //!
 //! **What it can't see:** memory's atomics, which aren't loom's but for the bits that say who gives, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
@@ -12,7 +15,8 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to a group beside a fork | `forks.rs` |
+//! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
+//! | 20, a signal to a group beside a fork, and 9 with a kill of a whole group | `groups.rs` |
 //! | 14, an exit beside a fork, an exec, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
 //! | an exit beside its parent's sleep, if that one has a handler for SIGCHLD (#4825) | `sleeps.rs` |
@@ -81,6 +85,7 @@ mod exits;
 mod family;
 mod forks;
 mod futexes;
+mod groups;
 mod heap;
 mod launches;
 mod lends;
@@ -91,6 +96,7 @@ mod machine;
 mod memory;
 mod names;
 mod picks;
+mod plain;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 mod platform;
