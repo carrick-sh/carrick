@@ -54,6 +54,8 @@ Slice 5's programs live in `../std-slice5.x86_64.tar.xz` and `../std-slice5.aarc
 
 - **No sleep has to be long enough.** `xthreadsig`, `procsignalmask`, `sigsuspendxthread`, `procsignalmulti` and `mtsigrelease` wait until `/proc/<pid>/task/<tid>/stat` says the other thread is sleeping (`until_it_sleeps`), instead of hoping a pause was long enough. `sigsuspendxthread` checks `tgkill(0)` first and `xthreadsig` checks `futex` first so neither hangs if that call is absent. `mtsigrelease` exits its child if `pause` fails with anything other than `EINTR` and checks `waitpid(WNOHANG)` while waiting for children to park, so a missing `pause` or `clone` ends it instead of hanging.
 - **`mtforkcorrupt` waits for its sibling to make another pipe before each fork,** so the sibling is always churning descriptors beside the forks.
+- **`sigstopjobcontrol` checks `waitpid(WNOHANG)` while waiting for its child's counter to advance,** so a child killed before running or resuming ends the program instead of hanging.
+- **`stopmatrix` is ours, written from signal(7) and restart_syscall(2),** asking 21 waits what a stop, a continue and a handler do to each wait (`waits`), its remaining time (`clocks`), and edge cases (`edges`).
 
 ## Three of our own
 
