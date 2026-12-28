@@ -48,7 +48,7 @@ fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>
     let Next::Runs(taken) = signals.takes(&mut cx.at, nth, &process) else {
         panic!("a handler was to run, and its signal is gone")
     };
-    let Got::Child(_, how) = has_ended(CHILD.get()) else {
+    let Got::Child(_, how, _) = has_ended(CHILD.get()) else {
         unreachable!()
     };
     let news = TakenInfo::Child(ChildNews::new(CHILD, Uid(0), how));

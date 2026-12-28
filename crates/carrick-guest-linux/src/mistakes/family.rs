@@ -1,5 +1,9 @@
 //! What can go wrong in `family.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A child has ended, and its parent looks at its clock. That shows the time of the child's children, too.
+    AClockHasTheChildrenToo => [
+        "carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "its clock is only its own",
+        "carrick-ladder cases_that_run_already" says "cpuclocks-ended: not as on Linux"];
     /// A program looks at the clock of a thread that belongs to another process.
     AnybodysThreadHasAClock => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
     /// The number of a process's second thread stands for the process, whoever asks for its clock.
@@ -8,6 +12,14 @@ carrick_wire::mistakes! {
     NobodysNumberIsMine => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
     /// A second thread asks by its own number how fine its process's clock is. It gets an answer, and Linux knows no such process.
     ItsOwnNumberIsAlwaysItsProcess => ["carrick-ladder cases_that_run_already" says "cpuclocks: not as on Linux"];
+    /// A child has waited for its own children. Its parent hears only what the child has used itself.
+    GrandchildrenAreForgotten => ["carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "a child and its own"];
+    /// A parent looks at a child that has ended, and leaves it there. What the child has used counts for the parent already.
+    ALookAddsToo => ["carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "a look adds nothing"];
+    /// A parent ignores its children, so it never waits for one. What they have used counts all the same.
+    AnIgnoredChildCounts => ["carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "nobody has waited for this one"];
+    /// A process ends beside one that is still leaving, and helps that one. Then its parent hears what the helper has used.
+    AHelperTellsItsOwnUse => ["carrick-guest-linux family::tests::whoever_ends_while_its_parent_leaves_comes_after_it" says "has used itself"];
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
         only_waits 0;
@@ -376,6 +388,10 @@ carrick_wire::mistakes! {
     ADeadOrphanComesUnheard => ["carrick-guest-linux family::tests::what_a_sleeper_hears" says "it sleeps on"];
     /// After a wait with `WNOWAIT` nobody can wait for that child any more.
     ALookTakes => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
+    /// A wait gets a child and leaves it there. So a second wait gets it too, and what it has used counts twice.
+    TwoWaitsGetOneChild => [
+        "carrick-kernel model::exits::many::two_wait_for_one" says "nobody is called so, and somebody is forgotten",
+        "carrick-kernel model::exits::one::two_wait_for_one" says "nobody is called so, and somebody is forgotten"];
     /// Whichever thread makes a child, it's the oldest one's. So that one finds it with `__WNOTHREAD`, and the other one doesn't.
     EveryChildIsTheFirstThreads => [
         "carrick-guest-linux family::tests::each_thread_has_its_own_children" says "whom",

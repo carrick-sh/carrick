@@ -3,9 +3,12 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::old(
     "std-slice4",
     "waitidcputime",
-    // What children have used comes in slice 5 (owner, 2026-12-27).
     &[Facts {
-        due: Due::With(Slice(5)),
+        due: Due::AlreadyIn(Slice(5)),
+        after: After::ends(
+            &[exits(0), exits(101), ABORTS],
+            "without a child it panics, and else it says whether each has ended well",
+        ),
         ..Facts::of(Case::plain("waitidcputime"))
     }],
 );

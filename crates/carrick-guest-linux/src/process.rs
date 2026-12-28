@@ -11,13 +11,14 @@ use crate::{
     linux::{Early, LinuxThread},
     memory, rseq,
     signal::{self, Cut, waits},
+    usage::as_rusage,
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, ForkReady, Maker};
+use carrick_kernel::{Cx, ForkReady, Maker, Spent};
 use carrick_linux_abi::{
     Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
-    ParentTid, Pid, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus,
-    WaitidOptions, WaitsFor, Whom, Word,
+    ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions,
+    WaitStatus, WaitidOptions, WaitsFor, Whom,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
@@ -611,7 +612,7 @@ arguments! {
         whom: Whom | ESRCH,
         status: PlaceOrNull<WaitStatus>,
         options: WaitOptions | EINVAL,
-        usage: Word,
+        usage: PlaceOrNull<Rusage>,
     }
 }
 /// wait4(2). `None` if children are there, and none has ended yet.
@@ -620,7 +621,7 @@ arguments! {
 /// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
 /// that place is bad, the status is there.
 ///
-/// How much CPU time a child has used comes in slice 5. Until then it's an unwritten case to ask for that.
+/// The usage is the child's own, and that of all whom it has waited for itself: getrusage(2), RUSAGE_CHILDREN.
 pub(crate) fn wait4<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -628,9 +629,6 @@ pub(crate) fn wait4<S: Sys>(
 ) -> Result<Option<Pid>, Early> {
     let how = args.options.read()?;
     let whom = args.whom.read()?;
-    if args.usage.read() != Word::ZERO {
-        return Err(Early::Unwritten);
-    }
     match wait(
         cx,
         me,
@@ -640,12 +638,17 @@ pub(crate) fn wait4<S: Sys>(
             by: me.family.called.nth(),
         },
     )? {
-        Got::Child(child, how) => {
+        Got::Child(child, how, spent) => {
             if let Some(status) = args.status.read() {
                 let put = status.put(cx, how.into());
                 if !wrong!(ABadPlaceIsForgotten) {
                     put?
                 }
+            }
+            if let Some(usage) = args.usage.read()
+                && !wrong!(NobodyHearsWhatItUsed)
+            {
+                usage.put(cx, as_rusage(cx.kernel(), spent))?
             }
             let child = if wrong!(EveryWaitSays1) {
                 Pid::FIRST
@@ -676,7 +679,7 @@ arguments! {
         whom(kind, id): WaitsFor,
         news: PlaceOrNull<SigInfo>,
         options: WaitidOptions | EINVAL,
-        usage: Word,
+        usage: PlaceOrNull<Rusage>,
     }
 }
 /// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". Its answer is 0 also without
@@ -686,8 +689,8 @@ arguments! {
 /// whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom (EINVAL), a descriptor
 /// that is of no process (EBADF), and then no children (ECHILD).
 ///
-/// The usage would come before the news, and only if there is a child: with a bad place for it nobody writes them, and the child
-/// is gone all the same. As with [`wait4`], it's an unwritten case.
+/// The usage comes before the news, and only if there is a child: with a bad place for it nobody writes them, and the child is gone all
+/// the same.
 pub(crate) fn waitid<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -697,11 +700,16 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let (whom, options) = (args.whom.read(), args.options.read());
-    if args.usage.read() != Word::ZERO {
-        return Err(Early::Unwritten);
-    }
     let (news, answer) = match end_of_one(cx, me, whom, options) {
-        Ok(news) => (news, Ok(())),
+        Ok(None) => (None, Ok(())),
+        Ok(Some((news, spent))) => {
+            if let Some(usage) = args.usage.read()
+                && !wrong!(NobodyHearsWhatItUsed)
+            {
+                usage.put(cx, as_rusage(cx.kernel(), spent))?
+            }
+            (Some(news), Ok(()))
+        }
         Err(Early::Refused(why)) => (None, Err(why)),
         Err(why) => return Err(why),
     };
@@ -718,7 +726,7 @@ fn end_of_one<S: Sys>(
     me: &LinuxThread<S>,
     whom: Result<WaitsFor, Errno>,
     options: Result<WaitidOptions, Errno>,
-) -> Result<Option<ChildNews>, Early> {
+) -> Result<Option<(ChildNews, Spent)>, Early> {
     let WaitidOptions(how) = options?;
     let whom = match whom? {
         WaitsFor::Children(whom) => whom,
@@ -734,7 +742,7 @@ fn end_of_one<S: Sys>(
             by: me.family.called.nth(),
         },
     )? {
-        Got::Child(child, how) => Ok(Some(ChildNews::new(child, EVERYBODY, how))),
+        Got::Child(child, how, spent) => Ok(Some((ChildNews::new(child, EVERYBODY, how), spent))),
         Got::NotYet => Ok(None),
         Got::Nobody => Err(Errno::ECHILD.into()),
     }

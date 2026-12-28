@@ -33,10 +33,20 @@ carrick_wire::mistakes! {
     AFaultIsLost => ["carrick-kernel worked::tests::a_fault_counts_before_its_thread_leaves_and_after" says "while it sleeps"];
     /// The kernel brings a page, and the thread doesn't hear of it.
     AFaultIsntCounted => ["carrick-ladder threads::a_touch_of_a_new_page_is_counted" says "how the parent ended"];
+    /// A CPU refuses a write by an entry that isn't so any more, and the thread doesn't hear of that fault.
+    AnOldEntryIsNoFault => ["carrick-ladder threads::a_fault_by_an_old_entry_is_counted" says "how the parent ended"];
     /// Somebody hears of a sleep that a thread is about to begin. That one goes on instead, and the next answer has one sleep less.
     TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
+    /// Two processes have had their memory one after the other. Together they have had as much as both.
+    PeaksAreAddedUp => [
+        "carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "a child and its own",
+        "carrick-ladder cases_that_run_already" says "getrusage-children: not as on Linux"];
     /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
     AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
+    /// A process has said what it has used, and its last thread still runs. Its clock goes on, and goes back once that thread has left.
+    AClockGoesOnAfterTheLastCount => [
+        "carrick-kernel worked::tests::nothing_counts_after_the_last_count" says "while its last thread still runs",
+        "carrick-ladder a_clock_never_goes_back_at_the_end" says "where the two are"];
     /// Two CPUs say at one moment how long a thread has worked. The one that is behind has the last word, and the next answer is less.
     TheLastAnswerCounts => ["carrick-kernel model::worked::two_answers_at_one_moment" says "the sum went back"];
     /// A program goes on, and its thread doesn't say so. All its time seems to be the kernel's.

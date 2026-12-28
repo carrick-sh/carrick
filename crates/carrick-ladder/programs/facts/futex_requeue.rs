@@ -15,5 +15,14 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("futex_requeue")
             })
         },
+        Facts {
+            // A stop and what comes after it belong to that slice.
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "futex_requeue-stopped",
+                args: &["stopped"],
+                ..Case::plain("futex_requeue")
+            })
+        },
     ],
 );

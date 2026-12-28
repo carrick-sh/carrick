@@ -11,12 +11,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
 mod shared_futex;
+mod shared_moved;
 mod shared_signals;
 use shared::*;
 use shared_futex::*;
+use shared_moved::*;
 use shared_signals::*;
 
-const REQUEUE: u64 = 3;
 /// Two numbers that this process has together with its children.
 #[track_caller]
 fn numbers() -> [u64; 2] {
@@ -37,25 +38,25 @@ fn say_there(at: u64) {
     say(b"  so many sleep there ", sleep_at(at, 0))
 }
 
+/// The first one of two is killed. The other one sleeps there, and one wake for one has to reach it.
+#[track_caller]
+fn one_is_killed(mut two: Movable<2>, there: u64) {
+    say(b"  its end ", two.kills(0).into());
+    let [sleep] = two.places([there]);
+    say(b"  so many sleep there ", sleep);
+    let woken = until_woken(1, || wake(there, 0, 1));
+    say(b"  a wake for one reaches ", woken);
+    two.answers()
+}
 fn killed() {
     title(b"two children sleep, and the first one is killed");
     let [at, other] = numbers();
-    let (first, second) = (sleeper(at), sleeper(at));
-    must(call(KILL, [first.child(), SIGKILL]));
-    say(b"  its end ", end_of(first.child()).into());
-    say_there(at);
-    say(b"  a wake for one reaches ", wake(at, 0, 1));
-    say(b"    the other one's call says ", second.answer());
+    one_is_killed(Movable::children(at), at);
 
-    title(b"a child is moved to another number, and killed");
-    let (first, second) = (sleeper(at), sleeper(at));
-    let moved = call(FUTEX, [at, REQUEUE, 0, ALL, other]);
-    say(b"  moved ", moved);
-    must(call(KILL, [first.child(), SIGKILL]));
-    say(b"  its end ", end_of(first.child()).into());
-    say_there(other);
-    say(b"  a wake for one reaches ", wake(other, 0, 1));
-    say(b"    the other one's call says ", second.answer());
+    title(b"two children are moved to another number, and the first one is killed");
+    let two = Movable::children(at);
+    say(b"  moved ", two.moves(at, other, ALL));
+    one_is_killed(two, other)
 }
 
 /// A child with three threads that sleep there. Then its first thread does this.
