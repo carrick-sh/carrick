@@ -97,6 +97,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
         // SAFETY: this thread's own, which nobody else has. It uses neither the token nor the word that it
         // was given.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (at, me) = unsafe { (At::enter(), Current::new(word)) };
         let mut cx = Cx::new(at, me, cpu, cpus, &SHARED, free.clone());
         cx.meet();
@@ -3386,6 +3387,7 @@ fn a_kill_in_a_pause_ends_a_long_change() {
                     pauses += 1;
                     if pauses == 2 {
                         // SAFETY: it's as if another thread had this CPU meanwhile, and that has a token of its own.
+                        #[expect(clippy::disallowed_methods, reason = "as if on another stack")]
                         word.kill(&mut unsafe { At::enter() })
                     }
                 };
@@ -3437,6 +3439,7 @@ fn a_kill_in_a_pause_doesnt_halve_a_move() {
                 pauses += 1;
                 if pauses == last {
                     // SAFETY: it's as if another thread had this CPU meanwhile, and that has a token of its own.
+                    #[expect(clippy::disallowed_methods, reason = "as if on another stack")]
                     word.kill(&mut unsafe { At::enter() })
                 }
             };

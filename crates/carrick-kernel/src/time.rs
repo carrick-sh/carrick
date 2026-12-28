@@ -473,10 +473,12 @@ mod tests {
         }
         let drain = || {
             // SAFETY: top-level drain in single-threaded test.
+            #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
             let mut at = unsafe { At::<Top>::enter() };
             LIST.with(|list| while list.run(&mut at.lend()) {});
         };
         // SAFETY: single-threaded test.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::<Top>::enter() };
         let gate: Gate<WallWaiters, ObjectL, Alone> = Gate::new(WallWaiters::new());
         let woken = Arc::new(AtomicUsize::new(0));

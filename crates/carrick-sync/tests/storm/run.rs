@@ -458,6 +458,7 @@ impl<const SHIPS: bool> World<SHIPS> {
     fn on_a_cpu<R>(&'static self, cpu: usize, f: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
         CLOCKS.set(((&raw const self.clocks).cast(), cpu));
         // SAFETY: this OS thread runs nothing else.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::enter() };
         let r = f(&mut at);
         drain(&mut at);

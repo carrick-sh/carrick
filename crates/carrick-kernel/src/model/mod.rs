@@ -94,6 +94,10 @@ mod names;
 mod open_files;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each step of a scenario begins a stack"
+)]
 mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]

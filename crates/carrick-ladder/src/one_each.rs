@@ -148,6 +148,7 @@ impl OneEach {
         drain: Errands,
     ) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         unsafe {
             (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
             if cpu == CpuId(0) {

@@ -38,6 +38,8 @@ disallowed-methods = [
     { path = "carrick_mem::UserRange::new", reason = "say in the call's `arguments!` what the program passes: `args.rs` makes the range", allow-invalid = true },
     # An image's bytes lie in the kernel's own memory, and may be damaged.
     { path = "carrick_mem::ImageBytes::piece", reason = "only `carrick-files` looks into an image: ask a `Node`", allow-invalid = true },
+    # No type sees who else has a token. An object's lock inside such a one could wait for the kernel's lock the wrong way round.
+    { path = "carrick_sync::At::enter", reason = "only where a stack begins: whoever is called takes the `At` of its caller", allow-invalid = true },
     { path = "std::thread::sleep", reason = "a pause isn't an order of events: wait for the event itself" },
     { path = "std::env::set_current_dir", reason = "it belongs to the embedder's whole process" },
     { path = "std::env::set_var", reason = "it belongs to the embedder's whole process" },

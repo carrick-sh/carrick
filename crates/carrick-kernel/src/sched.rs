@@ -2516,6 +2516,7 @@ impl<A: Arch> Desk<A> {
     /// owes nobody anything.
     pub(crate) fn turn(&self, kernel: &'static Kernel<Real<A>>, quiet: Quiet<Real<A>>) -> ! {
         // SAFETY: this stack holds no lock, and gives nobody else a token.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::enter() };
         let mut again = None;
         loop {

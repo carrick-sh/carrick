@@ -594,6 +594,7 @@ fn whoever_takes_an_objects_lock_asks_for_a_check() {
             }
             FakeCpu::as_if_on(other, || {
                 // SAFETY: that CPU sleeps, so nothing is held there.
+                #[expect(clippy::disallowed_methods, reason = "as if on that one's stack")]
                 let at = &mut unsafe { At::enter() };
                 OBJECT.with(at, |_, _| panic!("{STAYS}, and changes an object"))
             })

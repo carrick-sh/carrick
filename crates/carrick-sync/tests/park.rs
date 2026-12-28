@@ -187,6 +187,7 @@ fn a_thread_may_be_gone_before_park_and_queue_return() {
                 number: 7,
             }));
             // SAFETY: this thread's own word, and its first token.
+            #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
             let (me, mut at) = unsafe { (Current::new(&word), At::enter()) };
             gate.wait(&mut at, &me, (), Until::default()).unwrap();
             // It ends, and its word goes with it.
@@ -195,6 +196,7 @@ fn a_thread_may_be_gone_before_park_and_queue_return() {
         });
         wait_for(&PARKED);
         // SAFETY: this thread's first token.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         gate.with(&mut unsafe { At::enter() }, |event, _| event.0 = true);
         assert!(next.join().unwrap(), "it was parked before anybody woke it");
     });

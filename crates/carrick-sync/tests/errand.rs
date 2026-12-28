@@ -109,6 +109,7 @@ unsafe impl Platform for Os {
         unreachable!("nobody wants a sleeping lock")
     }
 }
+#[expect(clippy::disallowed_methods, reason = "each call is a CPU of its own")]
 fn top() -> At<'static, Top> {
     // SAFETY: no thread here holds a lock between two calls.
     unsafe { At::enter() }

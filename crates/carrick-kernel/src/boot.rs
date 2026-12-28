@@ -92,6 +92,7 @@ pub fn run_with<A: Arch>(
     let desk = unsafe { Home::sit_down(home, record, cpu) };
     // From here on, this CPU can allocate.
     // SAFETY: this stack holds no lock, and has no other token.
+    #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
         #[cfg(carrick_planted)]
