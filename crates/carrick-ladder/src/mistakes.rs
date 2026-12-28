@@ -312,6 +312,12 @@ carrick_wire::mistakes! {
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
     EachPartTriesAllNewCases => ["carrick-ladder named::tests::all_parts_together_try_each_new_case_once" says "each new case runs once in"];
+    /// A case of a new program fails alone, and nobody hears why until all others have run. If the job is ended before that, nobody ever does.
+    ItsWordsComeAtTheEnd => ["carrick-ladder named::tests::the_last_run_alone_can_be_the_bad_one" says "only the end says why it failed"];
+    /// The last line of a part says how many mistakes it has tried, and nothing about the cases of new programs.
+    NobodyCountsTheNewCases => ["carrick-ladder the_last_line_of_a_part_counts_all_that_it_tried" says "how many new cases"];
+    /// A workflow calls `mistakes.sh` with something that it doesn't know. Nobody hears of it before somebody starts that workflow.
+    AWorkflowMayAskAnything => ["carrick-ladder every_call_of_a_workflow_is_understood" says "it knows no such part"];
     /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
     ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
     /// A run has tried a quarter of a case's places, and its last words don't say so.
