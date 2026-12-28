@@ -861,8 +861,12 @@ extern "C" fn asks_a_sleeper(_: u64) {
 }
 extern "C" fn asks_a_sleeper_for_a_group(_: u64) {
     numbers();
-    let (hears, _says) = Pipe::ends();
+    let (hears, says) = Pipe::ends();
     GO.store(hears.0, Ordering::SeqCst);
+    // The two children read until somebody kills them. If `read` is refused, each ends as soon as it runs. One that does so while it's in
+    // the other group wakes nobody, and it wakes nobody either when it comes back: `moved_late`. So this would never end on Linux.
+    says.give(1);
+    hears.take();
     title(b"  the third one sleeps, and its child goes to another group. Another thread's child of the old group ends");
     let leads = ask(3, Does::LongChild);
     must(call(SETPGID, [leads, leads]));
