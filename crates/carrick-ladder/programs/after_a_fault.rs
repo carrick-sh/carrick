@@ -16,6 +16,7 @@ use shared::*;
 use shared_signals::*;
 
 const SIGILL: u64 = 4;
+const SIGTRAP: u64 = 5;
 const BOTH: u64 = 3;
 const PRIVATE_ANONYMOUS: u64 = 0x22;
 const NO_DESCRIPTOR: u64 = 999;
@@ -50,9 +51,17 @@ extern "C" fn mends(_: i32, _: &Info, _: *mut u64) {
 /// The program goes on behind the instruction, which is this long.
 extern "C" fn skips(_: i32, _: &Info, context: *mut u64) {
     const LEN: u64 = number(2, 4);
+    goes_on_behind(LEN, context)
+}
+/// The same for a breakpoint. x86-64 is behind it already.
+extern "C" fn skips_a_breakpoint(_: i32, _: &Info, context: *mut u64) {
+    const LEFT: u64 = number(0, 4);
+    goes_on_behind(LEFT, context)
+}
+fn goes_on_behind(len: u64, context: *mut u64) {
     MENDED.fetch_add(1, SeqCst);
     // SAFETY: the kernel has put a whole context there, and nobody else uses it now.
-    unsafe { *context.add(PROGRAM_COUNTER) += LEN }
+    unsafe { *context.add(PROGRAM_COUNTER) += len }
 }
 fn say_address(words: &[u8], at: u64) {
     title(words);
@@ -93,7 +102,12 @@ extern "C" fn tells(signal: i32, _: &Info, context: *mut u64) {
                     b"      a syndrome. Its class ",
                     (syndrome >> 26 & 0x3f) as i64,
                 );
-                return say(b"        a write ", (syndrome >> 6 & 1) as i64);
+                say(b"        a write ", (syndrome >> 6 & 1) as i64);
+                // For a page of its own that depends on what is beside it.
+                if word(ADDRESS) >> 47 != 0 {
+                    say(b"        its kind ", (syndrome & 0x3f) as i64)
+                }
+                return;
             }
             (0, _) | (_, 0) => return title(b"      no syndrome"),
             _ => at += len as usize / 8,
@@ -134,6 +148,26 @@ fn no_such_instruction() {
         core::arch::asm!("udf #0");
     }
 }
+fn a_breakpoint() {
+    // SAFETY: a handler goes on behind it.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("int3");
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("brk #0");
+    }
+}
+/// It reads at an address that no program can have. The instruction is as long as `skips` wants it.
+fn reads_outside(at: u64) {
+    hears(SIGSEGV, skips);
+    // SAFETY: nothing is read, and a handler goes on behind it.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov al, [rax]", inout("rax") at => _);
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("ldrb w8, [x8]", inout("x8") at => _);
+    }
+}
 /// A child makes a mistake, then does this, and then sends itself a signal.
 fn after(words: &[u8], does: impl FnOnce()) {
     title(words);
@@ -162,6 +196,7 @@ fn main(start: Start) {
     }
     hears(SIGSEGV, mends);
     hears(SIGILL, skips);
+    hears(SIGTRAP, skips_a_breakpoint);
     hears(SIGUSR1, tells);
     after(b"nothing else happens", || {});
     after(b"a call can't read what it should", || {
@@ -187,6 +222,17 @@ fn main(start: Start) {
         no_such_instruction();
         a_mistake()
     });
+    after(b"it comes to a breakpoint", a_breakpoint);
+    for (words, at) in [
+        (
+            &b"it reads at an address that no program can have"[..],
+            0xffff_8000_0000_1000,
+        ),
+        (b"and at the last page of all", !0xfff),
+        (b"and between the two halves", 1 << 53),
+    ] {
+        after(words, || reads_outside(at))
+    }
     after(b"a new thread sends itself the signal first", || {
         Thread::new(sends_itself_one, 0).join()
     });
