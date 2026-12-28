@@ -14,8 +14,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
@@ -179,11 +179,6 @@ impl<S: Sys> ThisCpu<S> {
     /// it can't sleep.
     pub fn here<'x, H: Level>(at: &'x mut At<'_, H>) -> (&'x ThisCpu<S>, At<'x, Drain>) {
         (Self::mine(), at.lend())
-    }
-    /// Another CPU stands in line at the one lock under every spinlock. Once the caller lets go of it, that CPU goes
-    /// first. So a test can bring two CPUs together there.
-    pub fn others_want_the_lock<L: Spin>(_: &At<'_, L>) -> bool {
-        Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
     ///
@@ -452,6 +447,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn has_an_object() -> bool {
+        Desk::<A>::here().objects.get() != 0
+    }
     fn in_fork() {
         A::in_fork()
     }
@@ -542,7 +540,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = KernelLock<A>;
+    type Lock<L: Spin> = KernelLock<A, L>;
     type Seat = Seat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
@@ -637,22 +635,34 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
 }
 
-/// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
-pub struct KernelLock<A: Arch>(PhantomData<fn() -> A>);
-impl<A: Arch> RawLock for KernelLock<A> {
-    const ONE: bool = true;
+/// A spinlock at level `L`. An object has a lock of its own, and so has a node ([`is_apart`]). All others are one lock: [`Ground::lock`],
+/// found through this CPU.
+pub struct KernelLock<A: Arch, L: Spin>(L::Keeps<SpinLock<Real<A>>>);
+impl<A: Arch, L: Spin> KernelLock<A, L> {
+    #[inline]
+    fn lock(&self) -> &SpinLock<Real<A>> {
+        self.0
+            .own()
+            .unwrap_or_else(|| Desk::<A>::here().cpu.ground.lock)
+    }
+}
+impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
+    const ONE: bool = !is_apart::<L>();
     fn new() -> Self {
-        KernelLock(PhantomData)
+        KernelLock(Keeps::new(SpinLock::new))
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let desk = Desk::<A>::here();
-        let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
+        let lock = self.lock();
         if !cfg!(debug_assertions) {
             // SAFETY: the caller's.
             return unsafe { lock.hold_with(|_| spin_loop(), f) };
         }
-        desk.checker.lets_go_on(desk);
-        let has_noted = Cell::new(false);
+        let desk = Desk::<A>::here();
+        if Self::ONE || !wrong!(AnObjectsLockSkipsTheChecker) {
+            desk.checker.lets_go_on(desk)
+        }
+        let has_a_note = Self::ONE || wrong!(AnObjectsHoldClearsTheNote);
+        let has_noted = Cell::new(!Self::ONE);
         let relax = |_| {
             if !has_noted.get() {
                 has_noted.set(desk.checker.notes_who_has_it(desk))
@@ -660,17 +670,38 @@ impl<A: Arch> RawLock for KernelLock<A> {
             spin_loop()
         };
         let f = || {
-            desk.checker.takes_it(desk);
+            if has_a_note {
+                desk.checker.takes_it(desk)
+            }
             A::has_the_lock();
-            desk.steps.set(0);
+            // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
+            let outer = desk.steps.replace(0);
+            let objects = desk.objects.get();
+            if !Self::ONE && !wrong!(NobodyKnowsOfAnObjectsLock) {
+                desk.objects.set(objects.saturating_add(1))
+            }
             let r = f();
-            let few = desk.steps.get() <= STEPS_IN_ONE_HOLD;
+            desk.objects.set(objects);
+            let steps = desk.steps.get();
+            let counts = Self::ONE || !wrong!(AnObjectsHoldCountsNoSteps);
+            let few = steps <= STEPS_IN_ONE_HOLD || !counts;
             check(few, "LOCK: too many steps in one hold");
-            desk.checker.lets_go_of_it();
+            if !wrong!(AHoldForgetsTheOuterSteps) {
+                desk.steps.set(outer.saturating_add(steps))
+            }
+            if has_a_note {
+                desk.checker.lets_go_of_it()
+            }
             r
         };
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
+    }
+    fn has_a_line(&self) -> bool {
+        if wrong!(AnObjectAsksAboutTheKernelsLock) {
+            return Desk::<A>::here().cpu.ground.lock.has_a_line();
+        }
+        self.lock().has_a_line()
     }
 }
 
@@ -2059,10 +2090,10 @@ impl RunQueue {
 /// had an interrupt, and that sets a bit in its own [`CpuHead::pending`]. So nothing has changed that the check
 /// looks at: the threads' words, the gates with their queues and nodes, what the personalities keep, and the
 /// CPUs' counts of waiting objects. All of that is changed by a CPU that runs kernel code, and each such change
-/// takes the kernel's lock (or calls [`Platform::fast_path_check`] on lock-free `RwMutex` fast paths). So both
+/// takes a spinlock, whichever that is (or calls [`Platform::fast_path_check`] on lock-free `RwMutex` fast paths). So both
 /// are where a checked build notices a CPU that went on.
 ///
-/// It also knows who has the lock: [`Event::WaitsForLock`].
+/// It also knows who has the kernel's lock: [`Event::WaitsForLock`]. There is one word for that, so it says nothing of an object's lock.
 pub(crate) struct Checker {
     looks: AtomicU32,
     has_lock: AtomicU64,
@@ -2104,7 +2135,7 @@ impl Checker {
     fn at_work(&self) -> bool {
         self.looks.load(Acquire) != 0
     }
-    /// For a CPU that is about to take the kernel's lock.
+    /// For a CPU that is about to take a spinlock.
     fn lets_go_on<A: Arch>(&self, desk: &Desk<A>) {
         let by = self.looks.load(Relaxed);
         check(
@@ -2323,8 +2354,9 @@ pub(crate) fn leaves<A: Arch>(seat: &Seat, moved: Moved, at: &mut At<'_, Top>) {
 }
 /// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
 ///
-/// A CPU goes to sleep only once its drain list is empty, and it needs this lock before it does anything again. So while
-/// we have that, what the others have counted stays as it is.
+/// A CPU goes to sleep only once its drain list is empty, and says so in a hold of the run queue's lock. It needs that lock before it does
+/// anything again. So while we have it, what the others have counted stays as it is, and we see all of it. It doesn't matter which other
+/// locks they took before, so this holds although objects have their own.
 pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
     drain_here::<Real<A>>(&mut at.lend());
     let desk = Desk::<A>::here();
@@ -2558,6 +2590,10 @@ pub(crate) struct Desk<A: Arch> {
     ///
     /// Bare: a count of steps.
     steps: Cell<u32>,
+    /// The locks that this CPU has which aren't the kernel's one. Only a checked kernel counts them.
+    ///
+    /// Bare: a count of locks.
+    objects: Cell<u32>,
     /// Length of one 3 ms time slice in counter ticks.
     slice_ticks: Ticks,
 }
@@ -2583,6 +2619,7 @@ impl<A: Arch> Desk<A> {
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
             steps: Cell::new(0),
+            objects: Cell::new(0),
             slice_ticks: lengths.slice,
         };
         // SAFETY: the caller's.
@@ -2694,6 +2731,7 @@ impl<A: Arch> Desk<A> {
     /// owes nobody anything.
     pub(crate) fn turn(&self, kernel: &'static Kernel<Real<A>>, quiet: Quiet<Real<A>>) -> ! {
         // SAFETY: this stack holds no lock, and gives nobody else a token.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::enter() };
         let mut again = None;
         loop {

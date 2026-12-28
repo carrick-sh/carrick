@@ -19,14 +19,14 @@ use loom::sync::{
 use std::{num::NonZeroU64, time::Duration};
 
 scenarios! {
-    a_sleep_ends_at_a_cpu_that_is_behind = sleep_ends_elsewhere::<ONE>, None, None;
-    a_sleep_is_over_before_it_begins = sleep_is_over::<ONE>, None, None;
-    a_sleep_ends_beside_a_door = sleep_ends_beside_a_door::<ONE>, Some(2), Some(2);
-    a_sleep_ends_and_its_cpu_writes_first = its_cpu_writes_first::<ONE>, Some(3), Some(3);
-    two_doors_beside_a_reader = two_doors::<ONE>, Some(3), Some(3);
-    a_call_beside_a_door = call_beside_a_door::<ONE>, None, None;
-    the_wall_is_set_between_two_doors = wall_between_doors::<ONE>, None, None;
-    three_halves_beside_a_reader = three_halves::<ONE>, None, None;
+    a_sleep_ends_at_a_cpu_that_is_behind = sleep_ends_elsewhere::<SHIPS>, None, None;
+    a_sleep_is_over_before_it_begins = sleep_is_over::<SHIPS>, None, None;
+    a_sleep_ends_beside_a_door = sleep_ends_beside_a_door::<SHIPS>, Some(2), Some(2);
+    a_sleep_ends_and_its_cpu_writes_first = its_cpu_writes_first::<SHIPS>, Some(3), Some(3);
+    two_doors_beside_a_reader = two_doors::<SHIPS>, Some(3), Some(3);
+    a_call_beside_a_door = call_beside_a_door::<SHIPS>, None, None;
+    the_wall_is_set_between_two_doors = wall_between_doors::<SHIPS>, None, None;
+    three_halves_beside_a_reader = three_halves::<SHIPS>, None, None;
 }
 
 /// A counter with a tick for each nanosecond.
@@ -85,13 +85,13 @@ impl ClockFace for Face {
             .store(now.wall.0.cast_unsigned(), Ordering::Relaxed)
     }
 }
-struct Machine<const ONE: bool> {
+struct Machine<const SHIPS: bool> {
     face: &'static Face,
-    owed: &'static Owed<Loom<ONE>>,
-    page: ClockPage<Loom<ONE>, Face>,
+    owed: &'static Owed<Loom<SHIPS>>,
+    page: ClockPage<Loom<SHIPS>, Face>,
     times: Times<Number, Long>,
 }
-impl<const ONE: bool> Machine<ONE> {
+impl<const SHIPS: bool> Machine<SHIPS> {
     /// A program has read the page already.
     fn new() -> Arc<Self> {
         let face: &Face = Box::leak(Box::new(Face {
@@ -132,8 +132,8 @@ impl<const ONE: bool> Machine<ONE> {
     }
 }
 /// The first thread of `world` sleeps until then, by the clock of the first CPU, and goes on at that one.
-fn sleeps<const ONE: bool>(world: &World<ONE>, until: u64, goes_on_at: usize) {
-    let never = Gate::<WallWaiters, ObjectL, Loom<ONE>>::new(WallWaiters::new());
+fn sleeps<const SHIPS: bool>(world: &World<SHIPS>, until: u64, goes_on_at: usize) {
+    let never = Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(WallWaiters::new());
     seat(world).moves_to.set(goes_on_at);
     let until = Until {
         deadline: Some(Ticks(until)),
@@ -142,14 +142,14 @@ fn sleeps<const ONE: bool>(world: &World<ONE>, until: u64, goes_on_at: usize) {
     let ended = never.wait(&mut top(), &world.me(0), WallVersion(0), until);
     assert!(matches!(ended, Err(Ended::TimedOut)), "{ended:?}")
 }
-fn seat<const ONE: bool>(world: &World<ONE>) -> &Seat {
+fn seat<const SHIPS: bool>(world: &World<SHIPS>) -> &Seat {
     world.word[0].seat()
 }
 const EARLY: &str = "the page is older than the end of a sleep";
 
 /// A thread sleeps, and goes on at a CPU whose counter isn't there yet.
-fn sleep_ends_elsewhere<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn sleep_ends_elsewhere<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let first = go!([world] {
@@ -161,8 +161,8 @@ fn sleep_ends_elsewhere<const ONE: bool>() {
     join(first)
 }
 /// The CPU's clock is past its end already when it joins that. So no timer ever fires.
-fn sleep_is_over<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn sleep_is_over<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
@@ -173,8 +173,8 @@ fn sleep_is_over<const ONE: bool>() {
 }
 /// The same as the first, and the page is a step old by then. So another CPU writes it for a program of its own, at a time before the
 /// sleep's end.
-fn sleep_ends_beside_a_door<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn sleep_ends_beside_a_door<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = OLD + 100;
     let other = go!([machine] machine.door(end - 50));
@@ -188,8 +188,8 @@ fn sleep_ends_beside_a_door<const ONE: bool>() {
     join(other)
 }
 /// The CPU whose timer fires goes on with a program too, and writes the page. The one that has slept may find it written.
-fn its_cpu_writes_first<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn its_cpu_writes_first<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let first = go!([world, machine] {
@@ -201,8 +201,8 @@ fn its_cpu_writes_first<const ONE: bool>() {
     assert!(machine.shows() >= end, "{EARLY}");
     join(first)
 }
-fn two_doors<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn two_doors<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let first = go!([machine] machine.door(OLD + 20));
     let second = go!([machine] machine.door(OLD + 10));
     let [before, after] = [(); 2].map(|()| machine.shows());
@@ -212,8 +212,8 @@ fn two_doors<const ONE: bool>() {
     assert!(machine.shows() >= OLD, "nobody has written an old page")
 }
 /// A program reads the page and calls the kernel, on a CPU whose counter is behind. What it sleeps for begins then.
-fn call_beside_a_door<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn call_beside_a_door<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let other = go!([machine] machine.door(OLD + 50));
     let read = machine.shows();
     let answer = machine.answers(FIRST + 1);
@@ -231,8 +231,8 @@ fn call_beside_a_door<const ONE: bool>() {
     join(other)
 }
 /// The host sets its clock while a CPU writes the page. The next one that comes past the door sees to it.
-fn wall_between_doors<const ONE: bool>() {
-    let machine = Machine::<ONE>::new();
+fn wall_between_doors<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
     let zero = WallTime(1_000_000_000);
     let other = go!([machine] machine.door(OLD));
     machine.times.wall.set(Setting::always(zero));
@@ -246,7 +246,7 @@ fn wall_between_doors<const ONE: bool>() {
 }
 /// A program that can only read 32 bits at a time: the high half, the low one, and the high one again. If both high ones are the same, it
 /// takes the number for one that somebody has written.
-fn three_halves<const ONE: bool>() {
+fn three_halves<const SHIPS: bool>() {
     /// Each half is another one in both.
     const NEW: u64 = 1 << 32 | 1;
     let (both, again) = (

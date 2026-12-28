@@ -24,6 +24,9 @@ impl RawLock for NoLock {
     unsafe fn hold<R>(&self, _: impl FnOnce() -> R) -> R {
         unreachable!("only the lock itself is tested here")
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("only the lock itself is tested here")
+    }
 }
 struct Os<U = AtomicU64>(PhantomData<U>);
 // SAFETY: nobody asks it for anything but atomics.
@@ -31,7 +34,7 @@ unsafe impl<U: AtomU64 + 'static> Platform for Os<U> {
     type U64 = U;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = NoLock;
+    type Lock<L: Spin> = NoLock;
     type Seat = ();
     unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
         unreachable!("nobody sleeps")

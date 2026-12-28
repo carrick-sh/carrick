@@ -19,8 +19,8 @@ use std::{
 
 // ---- the machine --------------------------------------------------------------------------------
 
-/// `ONE`: every spinlock is the same lock.
-pub struct Os<const ONE: bool>;
+/// `SHIPS`: every spinlock is the same lock.
+pub struct Os<const SHIPS: bool>;
 thread_local! {
     static LIST: DrainList = const { DrainList::new() };
     static HELD: Cell<u32> = const { Cell::new(0) };
@@ -31,11 +31,15 @@ fn no_lock_is_held(what: &str) {
     assert_eq!(HELD.get(), 0, "{what} with a lock held")
 }
 
-pub struct Lock<const ONE: bool>(SpinLock<Os<ONE>>);
-impl<const ONE: bool> RawLock for Lock<ONE> {
-    const ONE: bool = ONE;
+/// `SHIPS`: the locks are as the kernel has them. An object has one of its own, and all but these are one lock.
+pub struct Lock<const SHIPS: bool, L: Spin>(
+    SpinLock<Os<SHIPS>>,
+    std::marker::PhantomData<fn() -> L>,
+);
+impl<const SHIPS: bool, L: Spin> RawLock for Lock<SHIPS, L> {
+    const ONE: bool = SHIPS && !is_apart::<L>();
     fn new() -> Self {
-        Lock(SpinLock::new())
+        Lock(SpinLock::new(), std::marker::PhantomData)
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         static KERNEL: LazyLock<SpinLock<Os<true>>> = LazyLock::new(SpinLock::new);
@@ -52,12 +56,15 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
         };
         // SAFETY: the caller's.
         unsafe {
-            if ONE {
+            if Self::ONE {
                 KERNEL.hold_with(relax, f)
             } else {
                 self.0.hold_with(relax, f)
             }
         }
+    }
+    fn has_a_line(&self) -> bool {
+        unreachable!("nobody asks")
     }
 }
 
@@ -78,11 +85,11 @@ impl Seat {
 }
 
 // SAFETY: a lock is a real lock, a list belongs to one thread, and the clocks outlive the storm.
-unsafe impl<const ONE: bool> Platform for Os<ONE> {
+unsafe impl<const SHIPS: bool> Platform for Os<SHIPS> {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = Lock<ONE>;
+    type Lock<L: Spin> = Lock<SHIPS, L>;
     type Seat = Seat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
@@ -225,13 +232,13 @@ impl<T> Law for Own<T> {
 }
 
 /// Takes tokens for as long as it is on. Others turn it on and off meanwhile.
-struct Taker<const ONE: bool> {
-    world: &'static World<ONE>,
-    node: Node<Tokens<false>, ObjectL, Os<ONE>>,
+struct Taker<const SHIPS: bool> {
+    world: &'static World<SHIPS>,
+    node: Node<Tokens<false>, ObjectL, Os<SHIPS>>,
     /// Which wait it is in, and whether it is on.
-    round: Locked<Own<(u32, bool)>, MembersL, Os<ONE>>,
+    round: Locked<Own<(u32, bool)>, MembersL, Os<SHIPS>>,
 }
-impl<const ONE: bool> Taker<ONE> {
+impl<const SHIPS: bool> Taker<SHIPS> {
     fn wait<H: Level>(this: &Shared<Self>, round: &mut u32, at: &mut At<'_, H>) {
         *round += 1;
         this.world
@@ -254,7 +261,7 @@ impl<const ONE: bool> Taker<ONE> {
         })
     }
 }
-impl<const ONE: bool> Observer<Tokens<false>> for Taker<ONE> {
+impl<const SHIPS: bool> Observer<Tokens<false>> for Taker<SHIPS> {
     type Ref = Shared<Self>;
     fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, (n, which): Some_) {
         no_lock_is_held("O5: `granted` runs");
@@ -269,17 +276,17 @@ impl<const ONE: bool> Observer<Tokens<false>> for Taker<ONE> {
     }
 }
 /// A timer that is set again whenever it fires. Others set it and cancel it meanwhile.
-struct Alarm<const ONE: bool> {
-    world: &'static World<ONE>,
-    node: Node<Clock<Os<ONE>>, TimerL, Os<ONE>>,
+struct Alarm<const SHIPS: bool> {
+    world: &'static World<SHIPS>,
+    node: Node<Clock<Os<SHIPS>>, TimerL, Os<SHIPS>>,
     /// The clock that it is on, and when it should fire.
-    set: Locked<Own<Setting<ONE>>, MembersL, Os<ONE>>,
+    set: Locked<Own<Setting<SHIPS>>, MembersL, Os<SHIPS>>,
 }
-type Setting<const ONE: bool> = Option<(&'static Timers<Os<ONE>>, u64)>;
-impl<const ONE: bool> Alarm<ONE> {
+type Setting<const SHIPS: bool> = Option<(&'static Timers<Os<SHIPS>>, u64)>;
+impl<const SHIPS: bool> Alarm<SHIPS> {
     fn change<H: Level>(
         this: &Shared<Self>,
-        set: &mut Setting<ONE>,
+        set: &mut Setting<SHIPS>,
         at: &mut At<'_, H>,
         to: Option<u64>,
     ) {
@@ -289,7 +296,7 @@ impl<const ONE: bool> Alarm<ONE> {
             add(&this.world.n.cancelled_late, 1)
         }
         if let Some(when) = to {
-            let clock = Os::<ONE>::clock();
+            let clock = Os::<SHIPS>::clock();
             *set = Some((clock, when));
             clock.enrol(at, this, |a: &Self| &a.node, Ticks(when))
         }
@@ -299,7 +306,7 @@ impl<const ONE: bool> Alarm<ONE> {
             .with(at, |Own(set), at| Self::change(this, set, at, to))
     }
 }
-impl<const ONE: bool> Observer<Clock<Os<ONE>>> for Alarm<ONE> {
+impl<const SHIPS: bool> Observer<Clock<Os<SHIPS>>> for Alarm<SHIPS> {
     type Ref = Shared<Self>;
     fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, _: ()) {
         no_lock_is_held("O5: `granted` runs");
@@ -315,21 +322,21 @@ impl<const ONE: bool> Observer<Clock<Os<ONE>>> for Alarm<ONE> {
 }
 
 /// Waits for one letter. Its gate goes away as soon as nobody needs it, and so does the reader.
-struct Reader<const ONE: bool> {
-    world: &'static World<ONE>,
-    node: Node<Event, ObjectL, Os<ONE>>,
+struct Reader<const SHIPS: bool> {
+    world: &'static World<SHIPS>,
+    node: Node<Event, ObjectL, Os<SHIPS>>,
     read: AtomicBool,
     changed_its_mind: AtomicBool,
 }
-type Letter<const ONE: bool> = Arc<Gate<Event, ObjectL, Os<ONE>>>;
-impl<const ONE: bool> Reader<ONE> {
+type Letter<const SHIPS: bool> = Arc<Gate<Event, ObjectL, Os<SHIPS>>>;
+impl<const SHIPS: bool> Reader<SHIPS> {
     fn read(&self) {
         let was = self.read.swap(true, SeqCst);
         assert!(!was, "O1: a letter was read twice")
     }
     /// Waits for a new letter, then sometimes changes its mind.
-    fn wait(world: &'static World<ONE>, at: &mut At<'_, Top>, rng: &mut Rng) {
-        let letter: Letter<ONE> = Arc::new(Gate::new(Event(false)));
+    fn wait(world: &'static World<SHIPS>, at: &mut At<'_, Top>, rng: &mut Rng) {
+        let letter: Letter<SHIPS> = Arc::new(Gate::new(Event(false)));
         let reader = Shared(Arc::new(Reader {
             world,
             node: Node::new(),
@@ -350,14 +357,14 @@ impl<const ONE: bool> Reader<ONE> {
         }
     }
 }
-impl<const ONE: bool> Drop for Reader<ONE> {
+impl<const SHIPS: bool> Drop for Reader<SHIPS> {
     fn drop(&mut self) {
         let (read, changed) = (self.read.get_mut(), self.changed_its_mind.get_mut());
         assert!(*read || *changed, "O3: a letter was never read");
         add(&self.world.n.readers_gone, 1)
     }
 }
-impl<const ONE: bool> Observer<Event> for Reader<ONE> {
+impl<const SHIPS: bool> Observer<Event> for Reader<SHIPS> {
     type Ref = Shared<Self>;
     fn granted(this: &Shared<Self>, _: &mut At<'_, Drain>, _: ()) {
         no_lock_is_held("O5: `granted` runs");
@@ -413,23 +420,23 @@ const SLEEPERS: usize = 6;
 const MOVERS: usize = 3;
 const SIGNAL: Alert = Alert::new(1);
 
-struct World<const ONE: bool> {
+struct World<const SHIPS: bool> {
     n: Counts,
-    words: [Word<Os<ONE>>; SLEEPERS],
+    words: [Word<Os<SHIPS>>; SLEEPERS],
     time: AtomicU64,
-    clocks: [Timers<Os<ONE>>; 2],
-    tokens: Gate<Tokens<false>, ObjectL, Os<ONE>>,
-    in_line: Gate<Tokens<true>, ObjectL, Os<ONE>>,
-    futex: [Gate<Bucket, ObjectL, Os<ONE>>; 2],
-    outer: Locked<Own<()>, FamilyL, Os<ONE>>,
-    mutex: Mutex<u64, NameL, Os<ONE>>,
-    pair: RwMutex<[u64; 2], LayoutL, Os<ONE>>,
-    post: std::sync::Mutex<Vec<Letter<ONE>>>,
+    clocks: [Timers<Os<SHIPS>>; 2],
+    tokens: Gate<Tokens<false>, ObjectL, Os<SHIPS>>,
+    in_line: Gate<Tokens<true>, ObjectL, Os<SHIPS>>,
+    futex: [Gate<Bucket, ObjectL, Os<SHIPS>>; 2],
+    outer: Locked<Own<()>, FamilyL, Os<SHIPS>>,
+    mutex: Mutex<u64, NameL, Os<SHIPS>>,
+    pair: RwMutex<[u64; 2], LayoutL, Os<SHIPS>>,
+    post: std::sync::Mutex<Vec<Letter<SHIPS>>>,
     /// What each CPU had enrolled when it stopped.
     enrolled: std::sync::Mutex<isize>,
     done: AtomicU64,
 }
-impl<const ONE: bool> World<ONE> {
+impl<const SHIPS: bool> World<SHIPS> {
     fn new() -> Self {
         World {
             n: Counts::default(),
@@ -451,6 +458,7 @@ impl<const ONE: bool> World<ONE> {
     fn on_a_cpu<R>(&'static self, cpu: usize, f: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
         CLOCKS.set(((&raw const self.clocks).cast(), cpu));
         // SAFETY: this OS thread runs nothing else.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::enter() };
         let r = f(&mut at);
         drain(&mut at);
@@ -468,7 +476,7 @@ impl<const ONE: bool> World<ONE> {
     }
 
     /// Waits for one thing after another, until it is killed.
-    fn sleeper(&self, me: &Word<Os<ONE>>, rng: &mut Rng, at: &mut At<'_, Top>) {
+    fn sleeper(&self, me: &Word<Os<SHIPS>>, rng: &mut Rng, at: &mut At<'_, Top>) {
         let n = &self.n;
         // SAFETY: only this thread uses this word.
         let cx = unsafe { Current::new(me) };
@@ -550,7 +558,7 @@ impl<const ONE: bool> World<ONE> {
         }
         self.done.fetch_add(1, SeqCst);
     }
-    fn locks(&self, rng: &mut Rng, cx: &Current<'_, Os<ONE>>, at: &mut At<'_, Top>) {
+    fn locks(&self, rng: &mut Rng, cx: &Current<'_, Os<SHIPS>>, at: &mut At<'_, Top>) {
         if rng.below(3) == 0 {
             self.pair.write(at, cx, |v, _| {
                 v[0] += 1;
@@ -580,7 +588,7 @@ impl<const ONE: bool> World<ONE> {
     /// Does one thing to the others.
     fn mover(
         &'static self,
-        (takers, alarms): (&[Shared<Taker<ONE>>], &[Shared<Alarm<ONE>>]),
+        (takers, alarms): (&[Shared<Taker<SHIPS>>], &[Shared<Alarm<SHIPS>>]),
         rng: &mut Rng,
         at: &mut At<'_, Top>,
     ) {
@@ -666,13 +674,13 @@ impl<const ONE: bool> World<ONE> {
 }
 
 /// Runs it for this long. Returns what happened, or what went wrong.
-pub fn storm<const ONE: bool>(
+pub fn storm<const SHIPS: bool>(
     time: Duration,
     seed: u64,
 ) -> Result<Vec<(&'static str, u64)>, String> {
     let own = Box::into_raw(Box::new(World::new()));
     // SAFETY: it lives until the last line.
-    let world: &'static World<ONE> = unsafe { &*own };
+    let world: &'static World<SHIPS> = unsafe { &*own };
     let end = HostTime::now() + time;
     let takers: Vec<_> = (0..3)
         .map(|_| {

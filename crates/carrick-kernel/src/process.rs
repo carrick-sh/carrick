@@ -150,18 +150,17 @@ impl<S: Sys> Process<S> {
         place: Vacant<ThreadId, Ref<Thread<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
-        self.space.with(at, |now, at| {
-            let space = must(now.space.as_ref(), HAS_A_SPACE);
-            space.is_for_one_more(at);
-            // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
-            let isnt_counted = [
-                wrong!(ABorrowerIsntCounted),
-                wrong!(ABorrowerCountsTooEarly),
-            ];
-            if isnt_counted.contains(&true) && space.others_have_it(at) {
-                space.lets_go(at, None)
-            }
-        });
+        // Nobody takes the space away in between: only a thread of the process does that, and it has none yet.
+        let space = must(self.space.with(at, |now, _| now.space.clone()), HAS_A_SPACE);
+        space.is_for_one_more(at);
+        // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
+        let isnt_counted = [
+            wrong!(ABorrowerIsntCounted),
+            wrong!(ABorrowerCountsTooEarly),
+        ];
+        if isnt_counted.contains(&true) && space.others_have_it(at) {
+            space.lets_go(at, None)
+        }
         self.members.with(at, |members, _| {
             check(
                 members.phase == Phase::Open,
@@ -291,7 +290,7 @@ impl<S: Sys> Process<S> {
         self.members
             .with(at, |members, _| members.all.get(&thread).is_some())
     }
-    pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
+    pub(crate) fn current_space<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Space<S>> {
         let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }

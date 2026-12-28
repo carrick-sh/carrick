@@ -27,7 +27,7 @@ static NEXT_LOCK_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// A spinlock and what it guards.
 pub struct Locked<T, L: Spin, P: Platform> {
-    raw: P::Lock,
+    raw: P::Lock<L>,
     value: P::Cell<T>,
     level: PhantomData<fn() -> L>,
     #[cfg(test)]
@@ -83,7 +83,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, L, P, R>(raw, || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -117,8 +117,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, L, P, R>(&first.raw, || {
+            shut::<L, L, P, R>(&second.raw, || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -142,7 +142,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
             ptr::from_ref(self) < ptr::from_ref(other)
         }
     }
-    /// For whoever holds a later lock than this one, where all spinlocks are one. So nobody can change the value just now, and
+    /// For whoever holds a later lock than this one, where both are the one lock. So nobody can change the value just now, and
     /// the order of the locks doesn't matter: nothing is taken.
     ///
     /// # Safety
@@ -154,12 +154,16 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ) -> R {
         const {
             check(
-                P::Lock::ONE,
+                P::Lock::<L>::ONE && P::Lock::<H>::ONE,
                 "whoever holds another lock doesn't hold this one",
             )
         };
         // SAFETY: we hold the one lock, and the rest is the caller's.
         self.value.read(|v| f(unsafe { &*v }))
+    }
+    /// Another CPU stands in line at this very lock, whichever that is. For whoever holds it.
+    pub(crate) fn others_want_it(&self, _: &At<'_, L>) -> bool {
+        self.raw.has_a_line()
     }
     /// For a destructor, which has the value to itself.
     pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
@@ -167,10 +171,11 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         self.value.with(|v| f(unsafe { &mut *v }))
     }
 }
-/// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
-/// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
-    if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
+/// Runs `f` with the lock held. If it's the one lock, and `H` says that we hold a spinlock, then we hold
+/// this one already: [`At::take`] lets nobody come here from a lock that is [apart](crate::is_apart).
+fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock<L>, f: impl FnOnce() -> R) -> R {
+    let is_held = P::Lock::<L>::ONE || wrong!(ALockHeldIsEveryLock);
+    if is_held && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
@@ -836,7 +841,7 @@ impl<P: Platform> SpinLock<P> {
     /// Somebody in line has said its number. For whoever holds the lock: once that one lets go, somebody else goes
     /// first, even if it wants the lock again at once.
     pub fn has_a_line(&self) -> bool {
-        self.next.load(Relaxed) != 0
+        self.next.load(Relaxed) != 0 || wrong!(AHolderIsALine)
     }
     /// Nobody is inside, and no number is left behind.
     #[cfg(test)]

@@ -460,7 +460,7 @@ impl<S: Sys> Kernel<S> {
 mod tests {
     use super::*;
     use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Timers,
+        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Spin, Timers,
     };
     use core::{
         cell::{Cell, UnsafeCell},
@@ -489,13 +489,16 @@ mod tests {
                 self.0.set(false);
                 r
             }
+            fn has_a_line(&self) -> bool {
+                unreachable!("there is one CPU")
+            }
         }
         // SAFETY: single-threaded test; nobody parks.
         unsafe impl Platform for Alone {
             type U64 = AtomicU64;
             type Ptr<T> = AtomicPtr<T>;
             type Cell<T> = UnsafeCell<T>;
-            type Lock = Held;
+            type Lock<L: Spin> = Held;
             type Seat = ();
             unsafe fn switch_away<H: MaySleep>(
                 _: &(),
@@ -557,10 +560,12 @@ mod tests {
         }
         let drain = || {
             // SAFETY: top-level drain in single-threaded test.
+            #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
             let mut at = unsafe { At::<Top>::enter() };
             LIST.with(|list| while list.run(&mut at.lend()) {});
         };
         // SAFETY: single-threaded test.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::<Top>::enter() };
         let gate: Gate<WallWaiters, ObjectL, Alone> = Gate::new(WallWaiters::new());
         let woken = Arc::new(AtomicUsize::new(0));

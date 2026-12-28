@@ -2,7 +2,7 @@
 carrick_wire::mistakes! {
     /// The page isn't a step old, and nobody asks whether somebody has heard of a later moment.
     ThePageForgetsWhatItOwes => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_at_a_cpu_that_is_behind"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
             says "the page is older than the end of a sleep",
         "carrick-ladder clock::a_sleep_is_over_in_the_page"
             says "the sleep is shorter by the page",
@@ -12,45 +12,45 @@ carrick_wire::mistakes! {
             says "the time was wrong for [(\"clock_sleeps\", 1)"];
     /// The CPU's counter is behind the one by which a sleep has ended, and the page gets what this one says.
     TheDoorWritesItsOwnCounter => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_at_a_cpu_that_is_behind"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
             says "the page is older than the end of a sleep",
         "carrick-ladder clock::a_sleep_is_over_in_the_page"
             says "the sleep is shorter by the page"];
     /// Somebody writes the page, with a time from before the sleep's end. The one who has slept goes on without waiting for its turn.
     WhoIsOwedDoesntWait => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_beside_a_door"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_beside_a_door"
             says "the page is older than the end of a sleep"];
     /// Whoever finds the page fresh reads it before the times are there.
     DoneBeforeTheTimes => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_and_its_cpu_writes_first"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_and_its_cpu_writes_first"
             says "the page is older than the end of a sleep"];
     DoneIsSaidRelaxed => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_and_its_cpu_writes_first"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_and_its_cpu_writes_first"
             says "the page is older than the end of a sleep"];
     DoneIsReadRelaxed => [
-        "carrick-kernel model::clock_page::one::a_sleep_ends_and_its_cpu_writes_first"
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_and_its_cpu_writes_first"
             says "the page is older than the end of a sleep"];
     TwoWriteThePageAtOnce => [
-        "carrick-kernel model::clock_page::one::two_doors_beside_a_reader" says "the page goes back",
+        "carrick-kernel model::clock_page::ships::two_doors_beside_a_reader" says "the page goes back",
         "carrick-ladder clock::whoever_comes_by_a_writer_goes_on"
             says "the page goes back"];
     /// A call answers by its CPU's counter alone.
     TheCallForgetsThePage => [
-        "carrick-kernel model::clock_page::one::a_call_beside_a_door"
+        "carrick-kernel model::clock_page::ships::a_call_beside_a_door"
             says "a call answers less than the page has shown",
         "carrick-ladder clock::a_call_is_never_behind_the_page"
             says "a call is behind the page"];
     /// The CPU takes the kernel's look at the page before the program's own.
     TheCallLooksTooEarly => [
-        "carrick-kernel model::clock_page::one::a_call_beside_a_door"
+        "carrick-kernel model::clock_page::ships::a_call_beside_a_door"
             says "a call answers less than the page has shown"];
     /// Another CPU sees the new times, and then the old tick.
     TheTimesComeBeforeBegun => [
-        "carrick-kernel model::clock_page::one::a_call_beside_a_door"
+        "carrick-kernel model::clock_page::ships::a_call_beside_a_door"
             says "a call answers less than the page has shown"];
     /// The host has set its clock, and the page isn't a step old.
     ANewSettingWaits => [
-        "carrick-kernel model::clock_page::one::the_wall_is_set_between_two_doors"
+        "carrick-kernel model::clock_page::ships::the_wall_is_set_between_two_doors"
             says "the page shows the wall's time by an old setting",
         "carrick-ladder clock::a_new_setting_is_in_the_page_at_once"
             says "the page shows the wall's time by an old setting"];
@@ -60,9 +60,9 @@ carrick_wire::mistakes! {
             says "a program finds a page that nobody has written"];
     /// Whoever reads the new number's high half first may still find the old copy behind it, and then the low half is another number's.
     TheThirdHalfComesLast => [
-        "carrick-kernel model::clock_page::one::three_halves_beside_a_reader" says "halves of two numbers"];
+        "carrick-kernel model::clock_page::ships::three_halves_beside_a_reader" says "halves of two numbers"];
     TheThirdHalfComesWhenItLikes => [
-        "carrick-kernel model::clock_page::one::three_halves_beside_a_reader" says "halves of two numbers"];
+        "carrick-kernel model::clock_page::ships::three_halves_beside_a_reader" says "halves of two numbers"];
     /// The door sets no alarm. So a program that waits in a loop for a later time waits for ever.
     NoAlarmForAReader => [
         "carrick-ladder clock::time_goes_on_while_a_program_computes"
