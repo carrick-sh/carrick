@@ -174,7 +174,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 /// Runs `f` with the lock held. If it's the one lock, and `H` says that we hold a spinlock, then we hold
 /// this one already: [`At::take`] lets nobody come here from a lock that is [apart](crate::is_apart).
 fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock<L>, f: impl FnOnce() -> R) -> R {
-    if P::Lock::<L>::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
+    let is_held = P::Lock::<L>::ONE || wrong!(ALockHeldIsEveryLock);
+    if is_held && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't

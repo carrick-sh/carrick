@@ -64,6 +64,8 @@ scenarios! {
     post_and_grant_under_outer = post_and_grant_under_outer(), Some(3);
     any_requeue_kill_timer = any_requeue_kill_timer(false), Some(2);
     any_requeue_kill_timer_reversed = any_requeue_kill_timer(true), Some(2);
+    a_signal_beside_a_sleep = an_alert_beside_a_sleep(false), None;
+    a_kill_beside_a_sleep = an_alert_beside_a_sleep(true), None;
     clock_of_another_cpu = clock_of_another_cpu(), Some(5);
     thread_timer_moves_cpu = thread_timer_moves_cpu(), Some(3);
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
@@ -790,6 +792,31 @@ fn alert_carries<const SHIPS: bool>() {
     });
     news.store(1, Relaxed);
     w.signal(0);
+    join(t)
+}
+/// I13: what an alert is about is written under one of the kernel's locks, and the alert is posted there. The thread sleeps at a gate, which
+/// has a lock of its own. So nothing but the thread's word carries the news from one to the other: it may find the alert before it has taken
+/// any lock that the poster had.
+fn an_alert_beside_a_sleep<const SHIPS: bool>(kill: bool) {
+    let (w, g) = (World::<SHIPS>::new(), gate(Event(None)));
+    let sent = Arc::new(Locked::<u32, SignalsL, Loom<SHIPS>>::new(0));
+    let news = Arc::new(AtomicU32::new(0));
+    let t = go!([w, g, sent, news] {
+        let ended = g.wait(&mut top(), &w.me(0), (), LISTEN).expect_err("only the alert ends it");
+        assert_eq!(matches!(ended, Ended::Killed(_)), kill, "{ended:?}");
+        assert_eq!(news.load(Relaxed), 1, "I13: the alert came without its news");
+        // As a thread takes a signal.
+        sent.hold(&mut top(), |sent, _| assert_eq!(*sent, 1, "what the alert is about"))
+    });
+    sent.hold(&mut top(), |sent, at| {
+        *sent = 1;
+        news.store(1, Relaxed);
+        if kill {
+            w.word[0].kill(at)
+        } else {
+            w.word[0].post(at, SIG)
+        }
+    });
     join(t)
 }
 /// A thread joins one CPU's clock, and wakes on another CPU.

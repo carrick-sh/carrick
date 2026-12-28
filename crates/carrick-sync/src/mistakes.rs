@@ -1,5 +1,5 @@
 //! What can go wrong in this crate, and who notices. A test with `many` in its path has a lock for each
-//! gate, and one with `one` has a single lock under them all.
+//! gate, and one with `ships` has the locks as the kernel is to have them.
 carrick_wire::mistakes! {
     // Threads.
     /// The state is changed for a waiter that something else has already claimed.
@@ -52,8 +52,13 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::signal"
             says "Causality violation: Concurrent read and write accesses"];
     /// A post that doesn't carry what was done before it.
-    PostWithoutRelease => ["carrick-sync model::threads::many::alert_carries"
-        says "I13: the alert came without its news"];
+    PostWithoutRelease => [
+        "carrick-sync model::threads::many::alert_carries"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_signal_beside_a_sleep"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_kill_beside_a_sleep"
+            says "I13: the alert came without its news"];
     AttentionRelaxed => ["carrick-sync model::threads::many::attention_alone_carries"
         says "I13: the alert came without its news"];
     /// Parking overwrites a claim that came first. Then a second gate, an alert or the clock can win the same wait. So the storm sees any of
@@ -373,7 +378,23 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::requeues_cross"
             says "a thread sleeps for ever",
         "carrick-sync model::threads::many::requeues_cross_reversed"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::requeues_cross"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::requeues_cross_reversed"
             says "a thread sleeps for ever"];
+    /// Whoever has an object's lock waits for the kernel's, and whoever has that waits for the object's. The type refuses it.
+    TheKernelsLockAfterAnObjects => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "a thread sleeps for ever"];
+    /// Whoever has an object's lock says that it has the kernel's too, and doesn't take it. The type refuses this one as well.
+    AnObjectsTokenIsTheKernels => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "Causality violation: Concurrent write accesses"];
+    /// Whoever has the kernel's lock believes that it has every object's too, as it was while there was only one lock.
+    ALockHeldIsEveryLock => [
+        "carrick-sync model::locks::ships::an_object_inside_another_lock"
+            says "Causality violation: Concurrent write accesses",
+        "carrick-sync model::threads::ships::post_and_grant_under_outer"
+            says "Causality violation: Concurrent write accesses"];
     /// Taking a second spinlock when both are the one lock.
     LocksTheOneLockTwice => [
         "carrick-sync model::locks::ships::a_level_inside_another"

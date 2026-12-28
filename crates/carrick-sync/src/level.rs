@@ -133,6 +133,13 @@ impl<L: Level> At<'_, L> {
         At(PhantomData)
     }
 
+    /// Only for mistakes in the models: any token at all. The rules of [`lend`](At::lend) and [`take`](At::take) refuse those that the mistakes need,
+    /// so without this no model could show what the rules are for.
+    #[cfg(test)]
+    pub(crate) fn claims<To: Level>(&mut self) -> At<'_, To> {
+        At(PhantomData)
+    }
+
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
         const {

@@ -12,6 +12,7 @@ scenarios! {
     spinlock_somebody_new = spinlock_somebody_new(), Some(8);
     threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), Some(5);
     a_level_inside_another = a_level_inside_another(), None;
+    an_object_inside_another_lock = an_object_inside_another_lock(), None;
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(3);
@@ -66,6 +67,30 @@ fn a_level_inside_another<const SHIPS: bool>() {
     inner.hold(&mut top(), |n, _| *n += 1);
     join(t);
     inner.hold(&mut top(), |n, _| assert_eq!(*n, 2));
+}
+/// An object has a lock of its own. Whoever has one of the kernel's takes the object's too, beside somebody who takes only that, and one of
+/// the kernel's after it. The other way round doesn't build, and the mistakes show why.
+fn an_object_inside_another_lock<const SHIPS: bool>() {
+    let kernels = Arc::new(Locked::<u32, SignalsL, Loom<SHIPS>>::new(0));
+    let object = Arc::new(Locked::<u32, ObjectL, Loom<SHIPS>>::new(0));
+    let t = go!([kernels, object] kernels.hold(&mut top(), |n, at| {
+        *n += 1;
+        object.hold(at, |n, _| *n += 1)
+    }));
+    object.hold(&mut top(), |n, at| {
+        *n += 1;
+        if wrong!(TheKernelsLockAfterAnObjects) {
+            kernels.hold(&mut at.claims::<Drain>(), |n, _| *n += 1)
+        } else if wrong!(AnObjectsTokenIsTheKernels) {
+            kernels.hold(&mut at.claims::<FamilyL>(), |n, _| *n += 1)
+        }
+    });
+    if !wrong!(TheKernelsLockAfterAnObjects) && !wrong!(AnObjectsTokenIsTheKernels) {
+        kernels.hold(&mut top(), |n, _| *n += 1)
+    }
+    join(t);
+    let n = kernels.hold(&mut top(), |n, at| *n + object.hold(at, |n, _| *n));
+    assert_eq!(n, 4)
 }
 /// Each wants it again at once. So one comes to a lock that is left to the other, and holds back.
 fn spinlock_somebody_new<const SHIPS: bool>() {
