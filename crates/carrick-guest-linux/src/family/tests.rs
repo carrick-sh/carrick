@@ -134,9 +134,13 @@ fn asks(at: &mut At<'_, Top>, me: &Member<Fake>, wants: &Wants<Means>) -> Option
 /// `first` waits for any child, and gets them all, in this order. Each has ended.
 fn gets_all(at: &mut At<'_, Top>, first: &Member<Fake>, row: &[Pid]) {
     for (n, one) in row.iter().enumerate() {
-        let looks = |all: &mut Children<Fake>, _: &mut At<'_, _>| all.over(&just(*one));
+        let looks = |all: &mut Children<Fake>, _: &mut At<'_, _>| {
+            let pid = all.over(&just(*one))?;
+            let news = all.news_of(pid).expect("it has ended");
+            assert_eq!(news, ChildNews::new(pid, EVERYBODY, end_of(pid)));
+            Some((pid, end_of(pid)))
+        };
         let looks = first.children.with(at, looks);
-        let looks = looks.map(|(pid, over)| (pid, over.how));
         assert_eq!(looks, Some((*one, end_of(*one))), "a wait for just one");
         match asks(at, first, &anybody()) {
             Some(Got::Child(got, how, spent)) => {
@@ -3255,7 +3259,7 @@ fn a_look_beside_two_threads_that_leave() {
                         by: third,
                         ..wants(Whom::Everybody, 1 | 1 << 29)
                     };
-                    all.over(&own).map(|(pid, _)| pid)
+                    all.over(&own)
                 };
                 first.children.with(at, sees)
             };

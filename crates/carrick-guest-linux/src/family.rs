@@ -1024,11 +1024,8 @@ impl<S: Sys> Leaving<S> {
         };
         for _ in 0..at_once {
             if let Some(heir) = heir.filter(|_| !dead_stay && !wrong!(IgnoredHalfwayStays))
-                && let Some((pid, place, child)) =
-                    (heir.children).with(at, |all, _| all.gives_a_dead_one_back())
+                && self.takes_a_dead_one_back(at, heir)
             {
-                // It has begun to ignore SIGCHLD in between.
-                (self.who.children).with(at, |all, _| all.puts(place, pid, child));
                 continue;
             }
             let one = (self.who.children).with(at, |all, _| match all.loses_first(Half::Living) {
@@ -1066,6 +1063,17 @@ impl<S: Sys> Leaving<S> {
             }
         }
         None
+    }
+    /// The heir has begun to ignore SIGCHLD in between, and had one that has ended.
+    // In a function of its own, or the caller would have room for two children on its stack.
+    #[inline(never)]
+    fn takes_a_dead_one_back(&self, at: &mut At<'_, FamilyL>, heir: &Member<S>) -> bool {
+        let one = (heir.children).with(at, |all, _| all.gives_a_dead_one_back());
+        let Some((pid, place, child)) = one else {
+            return false;
+        };
+        (self.who.children).with(at, |all, _| all.puts(place, pid, child));
+        true
     }
     /// Those that have ended, and that nobody will wait for.
     fn leaves_the_rest(
@@ -3129,7 +3137,7 @@ impl<S: Sys> Children<S> {
             .filter(|child| !matches!(child.life, Life::Taken) && self.is_here(child.turn))
     }
     /// The first of those that are meant and have ended. Whoever waits only for a child that stops never finds one here.
-    fn over(&self, wants: &Wants<Means>) -> Option<(Pid, Over)> {
+    fn over(&self, wants: &Wants<Means>) -> Option<Pid> {
         if !wants.takes_ends() || self.coming.is_some() && wrong!(WaitsStandStillMeanwhile) {
             return None;
         }
@@ -3139,7 +3147,7 @@ impl<S: Sys> Children<S> {
             Means::All => self.first(None, Half::Over, wants)?,
         };
         match self.one(pid, wants)?.life {
-            Life::Over(over) => Some((pid, over)),
+            Life::Over(_) => Some(pid),
             Life::Lives | Life::Taken => None,
         }
     }
@@ -3165,8 +3173,8 @@ impl<S: Sys> Children<S> {
     ///
     /// All that a hold brings counts at once, the child that has ended and the orphans that came with it. So nobody hears "there is none"
     /// before somebody has looked for both.
-    fn hears(&self, wants: &Wants<Means>) -> Result<Option<(Pid, Over)>, CantSay> {
-        let ended = self.news.ended.filter(|ended| {
+    fn hears(&self, wants: &Wants<Means>) -> Result<Option<Pid>, CantSay> {
+        let ended = self.news.ended.as_ref().filter(|ended| {
             wants.whom.has(ended.pid, ended.child.group)
                 && (self.may_have(ended.child.of, wants) || wrong!(ASleeperHearsOfAnyThreads))
         });
@@ -3189,17 +3197,17 @@ impl<S: Sys> Children<S> {
         match (is_there, orphans) {
             // It had nothing before, and this is all that has come.
             (
-                Some(AnEnd {
+                Some(&AnEnd {
                     pid,
                     child:
                         Child {
-                            life: Life::Over(over),
+                            life: Life::Over(_),
                             ..
                         },
                     ..
                 }),
                 None,
-            ) => return Ok(Some((pid, over))),
+            ) => return Ok(Some(pid)),
             (Some(_), _) => return Ok(self.over(wants)),
             (None, Some((orphans, group))) if takes && self.has_a_dead_one(orphans, group) => {
                 if let got @ Some(_) = self.over(wants) {
@@ -3357,8 +3365,12 @@ impl<S: Sys> State for Children<S> {
         } else {
             self.hears(wants).unwrap_or(None)
         };
-        let Some((pid, over)) = got else {
+        let Some(pid) = got else {
             return Got::Nobody;
+        };
+        let life = self.all.get(&pid).map(|child| child.life);
+        let Some(Life::Over(over)) = life else {
+            stop("a wait gets a child that hasn't ended")
         };
         let Over { spent, .. } = over;
         let takes = !wants.how.only_looks();
