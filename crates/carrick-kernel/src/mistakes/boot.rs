@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
     /// The second personality of a kernel file is kept by the first one's name. So nobody finds it.
     TheSecondKindHasTheFirstName => ["carrick-ladder each_name_in_the_note_is_a_personality"
         says "the kernel file names it, and the kernel has no such personality"];
+    /// The kernel starts, and its panic handler doesn't know the boot record. So nobody reads why it has stopped.
+    NobodyKeepsTheRecord => ["carrick-kernel kernel_file::tests::a_record_is_there_once_somebody_has_said_so"
+        says "it isn't there"];
     /// `sysinfo(2)` `procs` counts only processes instead of live user threads.
     OnlyProcessesCount => ["carrick-ladder sysinfo_counts_threads_not_processes"
         says "sysinfo.procs must count live user threads"];

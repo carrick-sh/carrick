@@ -27,7 +27,7 @@ macro_rules! kernel {
             }
             #[panic_handler]
             fn panic(info: &::core::panic::PanicInfo<'_>) -> ! {
-                $crate::panicked::<$cpu>(RECORD.get(), info)
+                RECORD.panicked::<$cpu>(info)
             }
             #[used]
             #[unsafe(link_section = ".note.carrick")]
@@ -50,9 +50,13 @@ macro_rules! kernel {
 pub mod file {
     pub use super::names;
     pub use crate::Real;
+    use crate::panicked;
     pub use carrick_arch::CpuId;
+    use carrick_arch::{Arch, HaltCode};
+    use carrick_wire::wrong;
     pub use carrick_wire::{BootRecord, ElfNote};
     use core::{
+        panic::PanicInfo,
         ptr::{self, null_mut},
         sync::atomic::{AtomicPtr, Ordering::Relaxed},
     };
@@ -66,11 +70,22 @@ pub mod file {
         }
         /// Each CPU says so before anything else. They all have the same one.
         pub fn is(&self, record: &'static BootRecord) {
-            self.0.store(ptr::from_ref(record).cast_mut(), Relaxed)
+            if !wrong!(NobodyKeepsTheRecord) {
+                self.0.store(ptr::from_ref(record).cast_mut(), Relaxed)
+            }
         }
-        pub fn get(&self) -> &'static BootRecord {
-            // SAFETY: a panic comes after `is`, which has put a `&'static` there, and nobody writes to that.
-            unsafe { &*self.0.load(Relaxed) }
+        /// `None` before [`is`](Record::is).
+        pub(super) fn get(&self) -> Option<&'static BootRecord> {
+            // SAFETY: only `is` changes it, and puts a `&'static` there. Nobody writes to that.
+            unsafe { self.0.load(Relaxed).as_ref() }
+        }
+        /// For the panic handler. The CPU's own start comes before [`is`](Record::is). If something panics there, nobody knows yet
+        /// where its words go, so the machine just halts.
+        pub fn panicked<A: Arch>(&self, info: &PanicInfo<'_>) -> ! {
+            match self.get() {
+                Some(record) => panicked::<A>(record, info),
+                None => A::halt(HaltCode::FATAL),
+            }
         }
     }
 }
@@ -135,4 +150,24 @@ pub const fn names<const N: usize>(
     }
     all.split_at_mut(N).0.copy_from_slice(&names);
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file::{BootRecord, Record};
+    use carrick_wire::Cursor;
+    use std::{boxed::Box, ptr};
+
+    /// The CPU's own start can panic before `is`. Then there is nothing to read.
+    #[test]
+    fn a_record_is_there_once_somebody_has_said_so() {
+        let place = Record::new();
+        assert!(place.get().is_none(), "nobody has said so yet");
+        let bytes = [0; size_of::<BootRecord>()];
+        let record: BootRecord = Cursor::new(&bytes).take().expect("as long as one");
+        let record = Box::leak(Box::new(record));
+        place.is(record);
+        let is_it = place.get().is_some_and(|its| ptr::eq(its, record));
+        assert!(is_it, "it isn't there")
+    }
 }
