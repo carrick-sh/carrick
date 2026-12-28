@@ -45,5 +45,6 @@ carrick_wire::mistakes! {
     OnlyTheFirstImage => ["carrick-machine a_soft_cpu_looks_into_the_images" says "in the second image"];
     /// A CPU is asked again before it has answered. The first question is called late, and is answered all the same.
     ALateAnswerCounts => ["carrick-machine look::tests::each_question_ends_once"
-        says "a question has another end"];
+        says "a question has another end",
+        "carrick-hvf adapter::look::a_late_answer_is_no_answer" says "a late answer counts" only_on "aarch64"];
 }
