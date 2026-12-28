@@ -1181,6 +1181,26 @@ Others had some of our CPUs in the first two turns of `main` and in the second o
 
 The first five rows got faster in each turn. The last three differ more among their own turns than between the two sides, and in some of those turns other machines had part of our CPUs. So the split alone isn't fast enough: the design asks for 3 times the rate of one. That's what the kept page is for. No Mac has measured any of this yet.
 
+**The kept page on top of the split** (SLICE2.md, 2.5) reaches the yardstick. Measured on the same day and machine, by turns with the split alone. For single bytes and the last two rows each number is the median of one turn of ten runs, in seconds:
+
+| | the split | with the kept page | that, times Docker's median |
+|---|---|---|---|
+| **`bytes-8-alone`** | 2.30, 2.08, 1.44 | **0.24, 0.24, 0.19** | **0.66, 0.68, 0.76** |
+| the same, rate against one | 0.9, 0.9, 1.2 | 6.3, 6.6, 7.5 | |
+| `bytes-1-alone` | 1.03, 0.89, 0.86 | 0.75, 0.79, 0.69 | 0.74, 0.73, 0.76 |
+| one process that writes and reads 64 KiB at once | 0.48, 0.46, 0.44 | 0.47, 0.47, 0.44 | 0.8 |
+
+Programs that do more than that get neither faster nor slower. This machine has a fast state and a slow one for them, and changes between the two within a turn. So the two kernels took turns 12 times, with ten short runs each. These are the medians of 120 runs:
+
+| | the split | with the kept page | that, times Docker's median |
+|---|---|---|---|
+| `shells-8` | 0.76 | 0.77 | 3.9 |
+| `reads-8` | 1.17 | 1.17 | 3.4 |
+| `pipelines-8` | 0.32 | 0.31 | 1.4 |
+| **eight processes that each write and read 64 KiB at once** | 1.22 | 1.20 | **8.9** |
+
+**The last row is new, and too slow.** One such process is faster than in Docker, and eight are far slower. A write of 64 KiB takes 16 pages, and the pipe keeps one of them. *No trace has looked at it yet,* so this doesn't say what the eight wait for.
+
 **What the numbers of 2026-12-27 don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
 
 **What wasn't measured, and when it is:** `storm` belongs to the stress of slice 5. A Mac's row of `bytes-8-alone` comes with slice 5's work on it. Neither has to be there before this slice closes. Bare KVM isn't needed: carrick and Docker are compared in the same virtual machine (owner, 2026-12-26).
