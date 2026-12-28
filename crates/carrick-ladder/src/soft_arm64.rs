@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 9] = [
+pub const RUN: [Part; 10] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -40,7 +40,6 @@ pub const RUN: [Part; 9] = [
             ladder("line"),
             ladder("load"),
             ladder("often"),
-            ladder("slice3"),
             ladder("stacks"),
         ],
         long: &[
@@ -156,6 +155,12 @@ pub const RUN: [Part; 9] = [
                 "threads_leave_nothing::two_thousand_rseq",
             ),
         ],
+        libraries: &[],
+    },
+    // It took the part with `line` to its limit. Alone it takes six minutes.
+    Part {
+        files: &[ladder("slice3")],
+        long: &[],
         libraries: &[],
     },
     // They took the parts with `space` and with `linux` to their limit.
