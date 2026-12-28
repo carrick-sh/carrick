@@ -194,6 +194,7 @@ impl<S: Sys> Heap<S> {
         if !wrong!(APieceComesUnasked) {
             may_run_out::<S>()?
         }
+        from.empties_as_without_memory(at);
         self.take_asked(at, from, size)
     }
     /// The same if there is one right now, for whoever has a space's list.
