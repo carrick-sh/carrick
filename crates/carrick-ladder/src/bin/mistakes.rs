@@ -18,9 +18,9 @@ fn main() -> ExitCode {
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_scheduled, every_mistake, forgotten, git_head, left_to_nobody, listed,
-        load_manifest, parts_missing, run_built, save_manifest, share, slow_no_more, test_uses_vm,
-        watch, who_is_close,
+        check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
+        git_head, left_to_nobody, listed, load_manifest, parts_missing, run_built, save_manifest,
+        share, slow_no_more, test_uses_vm, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -293,6 +293,11 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "macos"))]
     let sign: Option<Signer<'_>> = None;
 
+    if let Err(why) = check_planted_rustflags(env::var("RUSTFLAGS").ok().as_deref()) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+
     let prebuilt_write = env::var_os("CARRICK_MISTAKES_PREBUILT_WRITE");
     let prebuilt_files = env::var_os("CARRICK_MISTAKES_PREBUILT_FILES");
     let prebuilt_read = env::var_os("CARRICK_MISTAKES_PREBUILT_READ");
@@ -357,12 +362,19 @@ fn main() -> ExitCode {
             let x86_peer = target_dir.join("x86_64-unknown-none/checked/peer");
             let arm_guest = target_dir.join("aarch64-unknown-none-softfloat/checked/guest");
             let arm_peer = target_dir.join("aarch64-unknown-none-softfloat/checked/peer");
+            let host_target = if cfg!(target_arch = "x86_64") {
+                "x86_64-unknown-none"
+            } else {
+                "aarch64-unknown-none-softfloat"
+            };
+            let kernel_test = target_dir.join(host_target).join("checked/kernel-test");
             let extras = [
                 self_exe.as_path(),
                 x86_guest.as_path(),
                 x86_peer.as_path(),
                 arm_guest.as_path(),
                 arm_peer.as_path(),
+                kernel_test.as_path(),
             ];
             let files_path = prebuilt_files.as_deref().map(Path::new);
             if let Err(why) = save_manifest(

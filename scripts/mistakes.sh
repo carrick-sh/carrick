@@ -33,6 +33,14 @@ miri | list) ;;
 build)
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+    case "$(uname -m)" in
+    arm64 | aarch64)
+        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test
+        ;;
+    *)
+        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test
+        ;;
+    esac
     RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="$CARGO_TARGET_DIR/manifest.json" \
         CARRICK_MISTAKES_PREBUILT_FILES="$CARGO_TARGET_DIR/manifest.files" \

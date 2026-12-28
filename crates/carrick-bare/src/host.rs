@@ -164,6 +164,16 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     };
     let asks = std::env::current_exe().expect("this program");
     let all = target_dir(&asks);
+    let file = all.join(target).join(profile).join(program);
+    if std::env::var_os("CARRICK_MISTAKES_PREBUILT_READ").is_some()
+        && profile == "checked"
+        && package == "carrick-ladder"
+        && program == "kernel-test"
+        && file.is_file()
+    {
+        return std::fs::read(&file)
+            .unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()));
+    }
     // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
     // meanwhile. So one at a time, from the build to the read.
     let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
@@ -180,7 +190,6 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
-    let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 

@@ -1441,6 +1441,25 @@ pub fn listed(all: &[Planted]) -> String {
     lines.concat()
 }
 
+/// Verifies that `rustflags` enables `--cfg carrick_planted`.
+/// Without it, runtime kernel builds (`build_kernel`) silently produce an unplanted kernel.
+pub fn check_planted_rustflags(rustflags: Option<&str>) -> Result<(), String> {
+    if let Some(flags) = rustflags {
+        let mut tokens = flags.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "--cfg=carrick_planted"
+                || (tok == "--cfg" && tokens.next() == Some("carrick_planted"))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "RUSTFLAGS must include `--cfg carrick_planted` when running planted mistakes (got {:?}); otherwise runtime kernel builds produce an unplanted kernel",
+        rustflags.unwrap_or("")
+    ))
+}
+
 /// An extra executable (runner or kernel) carried alongside the test binaries in a prebuilt bundle.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtraBinary {
@@ -1636,6 +1655,20 @@ pub fn load_manifest(
 mod tests {
     use super::*;
     use crate::folder::Folder;
+
+    #[test]
+    fn planted_rustflags_required() {
+        assert!(check_planted_rustflags(Some("--cfg carrick_planted")).is_ok());
+        assert!(check_planted_rustflags(Some("--cfg=carrick_planted")).is_ok());
+        assert!(
+            check_planted_rustflags(Some("-C target-feature=+lse --cfg carrick_planted")).is_ok()
+        );
+        for missing in [None, Some(""), Some("--cfg other"), Some("-C opt-level=2")] {
+            let err = check_planted_rustflags(missing)
+                .expect_err(&format!("expected refusal for {missing:?}"));
+            assert!(err.contains("--cfg carrick_planted"), "{err}");
+        }
+    }
 
     #[test]
     fn manifest_round_trip_and_verification() {
