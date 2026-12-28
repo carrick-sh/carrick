@@ -135,19 +135,19 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
 }
 
 /// Runs `first` as process 1, to its end and to everybody else's.
-pub fn runs<const ONE: bool>(first: Program<Loom<ONE>>) {
-    start::<ONE>(add);
-    let first = launch(kernel::<ONE>(), first);
-    run_the_first::<ONE>();
-    join_all::<ONE>();
-    run_all::<ONE>();
+pub fn runs<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
+    start::<SHIPS>(add);
+    let first = launch(kernel::<SHIPS>(), first);
+    run_the_first::<SHIPS>();
+    join_all::<SHIPS>();
+    run_all::<SHIPS>();
     drop(first);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 /// So this signal waits from now on, and its children's do too.
-pub fn holds_back<const ONE: bool>(
-    cx: &mut Cx<'_, Loom<ONE>>,
-    its: &Its<Loom<ONE>>,
+pub fn holds_back<const SHIPS: bool>(
+    cx: &mut Cx<'_, Loom<SHIPS>>,
+    its: &Its<Loom<SHIPS>>,
     signal: Signal,
 ) {
     let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());

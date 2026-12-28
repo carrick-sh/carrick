@@ -1933,8 +1933,14 @@ impl<S: Sys> Member<S> {
             });
             return Ok(pid);
         }
+        #[cfg(carrick_planted)]
+        let mut its_process = None;
         let done = self.family.known.with(at, |known, at| {
             let forked = ready.commit(at, look)?;
+            #[cfg(carrick_planted)]
+            {
+                its_process = Some(forked.process.clone())
+            }
             if has_to_begin && !wrong!(TheChildWritesTooLate) {
                 forked.thread.post(at, BEGINS)
             }
@@ -1944,6 +1950,10 @@ impl<S: Sys> Member<S> {
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));
             Ok::<_, NotNow>(())
         });
+        #[cfg(carrick_planted)]
+        if let Some(process) = its_process {
+            process.is_counted_too_late(at)
+        }
         if done.is_err() && !wrong!(KilledForkKeepsTheNumber) {
             self.forgets(at, pid)
         }
@@ -2330,7 +2340,9 @@ impl<S: Sys> Member<S> {
                 Says::ItsParent(by, signal) => {
                     self.signals.wants_at_its_parents_end(at, by, signal);
                     let parent = known.stands_with(self.pid).filter(|_| signal.0.is_some());
-                    if let Some(parent) = parent {
+                    if let Some(parent) = parent
+                        && !wrong!(ItsParentIsntToldOfAWish)
+                    {
                         (parent.children).with(at, |all, _| all.one_may_want(self.pid))
                     }
                 }

@@ -25,6 +25,7 @@
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
 //! | a sleep at a number in memory, beside a store and a wake, a time and a kill, or a move to another number (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
+//! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
@@ -39,20 +40,21 @@ macro_rules! note {
     };
 }
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has. One limit is for both, or each has its own.
+/// Runs each in both modes: `many`, with a lock for each gate, and `ships`, with the locks as the kernel has them ([`Loom`](platform::Loom)).
+/// One limit is for both, or each has its own. That of `ships` is never the lower one.
 #[macro_export]
 macro_rules! scenarios {
     ($($name:ident = $order:expr, $limit:expr;)*) => {
         $crate::scenarios! { $($name = $order, $limit, $limit;)* }
     };
-    ($($name:ident = $order:expr, $many:expr, $one:expr;)*) => {
+    ($($name:ident = $order:expr, $many:expr, $ships:expr;)*) => {
         /// One order of each.
-        struct Holds<const ONE: bool>;
-        impl<const ONE: bool> Holds<ONE> {
+        struct Holds<const SHIPS: bool>;
+        impl<const SHIPS: bool> Holds<SHIPS> {
             $(fn $name() { whole($order) })*
         }
         mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $many;)* } }
-        mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $one;)* } }
+        mod ships { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $ships;)* } }
     };
 }
 
@@ -91,6 +93,8 @@ pub mod machine;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
+mod open_files;
+#[cfg(test)]
 mod picks;
 #[cfg(test)]
 mod plain;
@@ -106,6 +110,10 @@ mod plain;
 #[expect(
     clippy::new_without_default,
     reason = "a seat is made on purpose, as a thread is"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "each step of a scenario begins a stack"
 )]
 pub mod platform;
 #[cfg(test)]
@@ -136,4 +144,8 @@ const STACK: usize = 8 << 20;
 /// Whoever is queued sees what was done before it.
 fn queues() -> Ordering {
     Ordering::SeqCst
+}
+/// `carrick-sync` has a planted mistake here.
+fn lock_comes_first() -> bool {
+    true
 }

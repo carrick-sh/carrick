@@ -24,9 +24,9 @@ use loom::sync::atomic::{
 use std::{cell::Cell, sync::Arc};
 
 carrick_kernel::scenarios! {
-    a_kill_of_everybody = a_kill_of_everybody::<ONE>, None;
-    a_signal_to_a_group = a_signal_to_a_group::<ONE>, Some(3);
-    a_signal_is_taken = a_signal_is_taken::<ONE>, Some(3);
+    a_kill_of_everybody = a_kill_of_everybody::<SHIPS>, None;
+    a_signal_to_a_group = a_signal_to_a_group::<SHIPS>, Some(3);
+    a_signal_is_taken = a_signal_is_taken::<SHIPS>, Some(3);
 }
 
 std::thread_local! {
@@ -34,7 +34,7 @@ std::thread_local! {
     static CHILDREN: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
 }
 /// A child's program.
-fn makes_a_step<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+fn makes_a_step<const SHIPS: bool>(cx: &mut Cx<'_, Loom<SHIPS>>, its: &Its<Loom<SHIPS>>) {
     let [there, stepped] = CHILDREN.get();
     CHILDREN.set([there, stepped + 1]);
     leaves(cx, its)
@@ -42,16 +42,16 @@ fn makes_a_step<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>
 
 /// Process 1 forks, and another CPU kills everybody in its group, in one hold of the family's lock. So the child is among them, or it
 /// never was.
-fn a_kill_of_everybody<const ONE: bool>() {
+fn a_kill_of_everybody<const SHIPS: bool>() {
     CHILDREN.take();
-    start::<ONE>(add);
-    let parent = launch(kernel::<ONE>(), |cx, its| {
-        let child = its.fork(cx, makes_a_step::<ONE>);
+    start::<SHIPS>(add);
+    let parent = launch(kernel::<SHIPS>(), |cx, its| {
+        let child = its.fork(cx, makes_a_step::<SHIPS>);
         let member = its.member().clone();
         // Whoever finds this set knows all that was done before it.
         let ended = Arc::new(AtomicBool::new(false));
         let is_over = ended.clone();
-        beside::<ONE>(move || {
+        beside::<SHIPS>(move || {
             end_all(&member, &mut top());
             is_over.store(true, Release)
         });
@@ -59,44 +59,44 @@ fn a_kill_of_everybody<const ONE: bool>() {
         if its.commit(&mut cx.at, child).is_ok() {
             assert!(!ended, "a process forks after its end");
             CHILDREN.set([1, 0]);
-            join_all::<ONE>();
-            beside::<ONE>(run_the_last::<ONE>)
+            join_all::<SHIPS>();
+            beside::<SHIPS>(run_the_last::<SHIPS>)
         } else {
             knows_of_its_end(cx)
         }
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         knows_of_its_end(cx);
         leaves(cx, its)
     });
-    run_all::<ONE>();
+    run_all::<SHIPS>();
     everybody_was_ended(parent)
 }
 /// Process 1 sends its group a signal while its child 2 forks 3. No signal from in here does anything to process 1 itself. It ends
 /// nobody as it's sent: 2 counts as alive until its own thread has taken it, so [`commit`](super::family::Its::commit) looks for it. Otherwise 3
 /// would never hear of it.
-fn a_signal_to_a_group<const ONE: bool>() {
+fn a_signal_to_a_group<const SHIPS: bool>() {
     const ALL_IS_READY: u32 = 1;
     const IT_IS_SENT: u32 = 2;
     CHILDREN.take();
-    start::<ONE>(add);
-    let first = launch(kernel::<ONE>(), |cx, its| {
+    start::<SHIPS>(add);
+    let first = launch(kernel::<SHIPS>(), |cx, its| {
         its.forks(cx, |cx, its| {
-            let child = its.fork(cx, makes_a_step::<ONE>);
-            reach::<ONE>(ALL_IS_READY);
+            let child = its.fork(cx, makes_a_step::<SHIPS>);
+            reach::<SHIPS>(ALL_IS_READY);
             match its.commit(&mut cx.at, child) {
                 Ok(_) => CHILDREN.set([1, 0]),
                 Err(NotNow::Signal) => {}
                 Err(NotNow::Killed(_)) => unreachable!("nobody ends anybody as it's sent"),
             }
-            wait_for::<ONE>(IT_IS_SENT)
+            wait_for::<SHIPS>(IT_IS_SENT)
         });
-        beside::<ONE>(run_the_last::<ONE>);
-        wait_for::<ONE>(ALL_IS_READY);
+        beside::<SHIPS>(run_the_last::<SHIPS>);
+        wait_for::<SHIPS>(ALL_IS_READY);
         quit_all(its.member(), &mut cx.at);
-        reach::<ONE>(IT_IS_SENT);
-        join_all::<ONE>();
-        beside::<ONE>(run_all::<ONE>);
-        join_all::<ONE>();
+        reach::<SHIPS>(IT_IS_SENT);
+        join_all::<SHIPS>();
+        beside::<SHIPS>(run_all::<SHIPS>);
+        join_all::<SHIPS>();
         let [there, _] = CHILDREN.get();
         for number in 2..=2 + there {
             let pid = Pid::new(number).expect("a number");
@@ -106,25 +106,25 @@ fn a_signal_to_a_group<const ONE: bool>() {
         }
         leaves(cx, its)
     });
-    run_the_first::<ONE>();
+    run_the_first::<SHIPS>();
     everybody_was_ended(first)
 }
 
 /// Process 1 sends its child a signal that the child's thread takes itself. Then it does what a second thread of the child does as it
 /// begins a fork (slice 4): it looks whether a signal waits. If none does, the process has ended, and no such fork gets to its end.
 /// So nobody finds that a signal is gone, and nothing has come of it yet.
-fn a_signal_is_taken<const ONE: bool>() {
+fn a_signal_is_taken<const SHIPS: bool>() {
     const IT_IS_SENT: u32 = 1;
-    start::<ONE>(add);
-    let first = launch(kernel::<ONE>(), |cx, its| {
-        let child = its.forks(cx, |_, _| wait_for::<ONE>(IT_IS_SENT));
+    start::<SHIPS>(add);
+    let first = launch(kernel::<SHIPS>(), |cx, its| {
+        let child = its.forks(cx, |_, _| wait_for::<SHIPS>(IT_IS_SENT));
         let (member, thread) = (
             who_is(its.member(), child),
             runs_where(its.member(), child).thread,
         );
-        beside::<ONE>(run_the_last::<ONE>);
+        beside::<SHIPS>(run_the_last::<SHIPS>);
         quit_all(its.member(), &mut cx.at);
-        reach::<ONE>(IT_IS_SENT);
+        reach::<SHIPS>(IT_IS_SENT);
         let forks = member
             .signals
             .copy(&mut cx.at, Nth::FIRST)
@@ -134,20 +134,20 @@ fn a_signal_is_taken<const ONE: bool>() {
             forks.is_none() || !goes_on,
             "a signal was taken, and its process goes on"
         );
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         drop((forks, member, thread));
         leaves(cx, its)
     });
-    run_the_first::<ONE>();
-    run_all::<ONE>();
+    run_the_first::<SHIPS>();
+    run_all::<SHIPS>();
     assert!(is_empty(&first), "somebody is still in the container");
     drop(first);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
-fn everybody_was_ended<const ONE: bool>(first: Ref<Process<Loom<ONE>>>) {
+fn everybody_was_ended<const SHIPS: bool>(first: Ref<Process<Loom<SHIPS>>>) {
     let [there, stepped] = CHILDREN.get();
     assert_eq!(stepped, 0, "{there} children, and so many made a step");
     assert!(is_empty(&first), "somebody is still in the container");
     drop(first);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
