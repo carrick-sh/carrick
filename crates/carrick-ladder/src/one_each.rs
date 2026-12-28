@@ -10,8 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Note, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
-    Timers, Top, Word,
+    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, Spin,
+    SpinLock, Timers, Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -148,6 +148,7 @@ impl OneEach {
         drain: Errands,
     ) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         unsafe {
             (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
             if cpu == CpuId(0) {
@@ -393,7 +394,7 @@ unsafe impl Platform for OneEach {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = OwnLock;
+    type Lock<L: Spin> = OwnLock;
     type Seat = OwnSeat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &OwnSeat,
@@ -495,6 +496,9 @@ impl RawLock for OwnLock {
         };
         OneEach::here_is(Place::Opens);
         done
+    }
+    fn has_a_line(&self) -> bool {
+        self.0.has_a_line()
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.

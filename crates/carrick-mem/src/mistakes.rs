@@ -161,7 +161,7 @@ carrick_wire::mistakes! {
     /// doesn't wait for it.
     TheLastKeepsTheNote => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space"
         says "no memory, and a space was on its way",
-        "carrick-kernel model::memory::one::a_cpu_still_has_the_space"
+        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space"
             says "no memory, and a space was on its way"];
     /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
     /// after that.
@@ -170,13 +170,13 @@ carrick_wire::mistakes! {
     /// note is struck out, and whoever is next in line waits for ever.
     OneNoteHidesTheOther => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
         says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::two_programs_let_go_of_a_space"
+        "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
             says "a thread sleeps for ever"];
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
         says "LEAVE: a space goes, and a program still has it",
-        "carrick-kernel model::memory::one::two_programs_let_go_of_a_space"
+        "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
             says "LEAVE: a space goes, and a program still has it"];
     /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
     WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
@@ -469,11 +469,11 @@ carrick_wire::mistakes! {
     /// A marked shared list drops from two owners to one without setting its CPU's alone bit, so an already-asleep waiter never hears of it.
     AListAloneDoesntCount => [
         "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+        "carrick-kernel model::memory::ships::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
     /// A marked shared list drops from two owners to one and sets its alone bit, but omits the wake (`gives_soon`), so an already-asleep waiter never hears of it.
     AListAloneDoesntWake => [
         "carrick-kernel model::memory::many::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
+        "carrick-kernel model::memory::ships::a_list_becomes_alone_beside_a_waiter" says "a thread sleeps for ever"];
     /// Marking a list ignores that the other owner already dropped to one, leaving a stale mark and sending no wake (#5045).
     AMarkIgnoresAlone => ["carrick-mem frames::model::holds::mark_beside_drop_to_one"
         says "either mark or drop-to-one notifies, exactly once"];
@@ -498,7 +498,7 @@ carrick_wire::mistakes! {
             says "PAGE: a frame's count is wrong",
         "carrick-kernel model::memory::many::a_child_ends_beside_a_fork"
             says "PAGE: a frame's count is wrong",
-        "carrick-kernel model::memory::one::a_child_ends_beside_a_fork"
+        "carrick-kernel model::memory::ships::a_child_ends_beside_a_fork"
             says "PAGE: a frame's count is wrong"];
     /// A fork shares an unshared block that still holds left-behind pages instead of settling them first (#5045).
     AForkSharesUnsharedLeftBehind => ["carrick-ladder unused::a_fork_settles_unshared_left_behind"
@@ -514,7 +514,7 @@ carrick_wire::mistakes! {
         "carrick-ladder unused::a_fork_leaves_no_unused_page" says "PAGE: maybe nobody has used this page, and two spaces have it",
         "carrick-ladder unused::a_fork_never_meets_its_own_half" says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// A fork settles all of its space, lets go of the list, and doesn't ask again when it shares. Pages have come along in between.
-    AForkSettlesTooEarly => ["carrick-kernel model::memory::one::a_touch_beside_a_fork"
+    AForkSettlesTooEarly => ["carrick-kernel model::memory::ships::a_touch_beside_a_fork"
         says "PAGE: maybe nobody has used this page, and two spaces have it"];
     /// They come along, and nobody notes in which part of the 2 MiB. So a fork takes that for settled.
     ABlockForgetsWhatCameAlong => ["carrick-ladder unused::a_fork_leaves_no_unused_page"
@@ -1171,25 +1171,25 @@ carrick_wire::mistakes! {
     NobodyWakesPocketHolder => [
         "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle"
             says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::a_pocket_holder_that_is_idle"
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle"
             says "a thread sleeps for ever"];
     /// A CPU goes to sleep without emptying its pocket first.
     NobodyEmptiesPocketBeforeSleep => [
         "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
             says "PAGE: a CPU sleeps with pages in its pocket",
-        "carrick-kernel model::memory::one::a_pocket_holder_empties_before_sleep"
+        "carrick-kernel model::memory::ships::a_pocket_holder_empties_before_sleep"
             says "PAGE: a CPU sleeps with pages in its pocket"];
     /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
     RefillWhileLineWaits => [
         "carrick-kernel model::memory::many::a_refill_beside_a_line"
             says "no memory, and a refill passed the line",
-        "carrick-kernel model::memory::one::a_refill_beside_a_line"
+        "carrick-kernel model::memory::ships::a_refill_beside_a_line"
             says "no memory, and a refill passed the line"];
     /// A pocket refill ignores `free.looking` and refills while another CPU looks for unused pages.
     RefillWhileLooking => [
         "carrick-kernel model::memory::many::a_refill_beside_a_look"
             says "PAGE: a pocket appeared while looking for unused pages",
-        "carrick-kernel model::memory::one::a_refill_beside_a_look"
+        "carrick-kernel model::memory::ships::a_refill_beside_a_look"
             says "PAGE: a pocket appeared while looking for unused pages"];
     /// A pocket refill that finds nothing drops its `may_allocate` answer, so the fallback asks twice.
     PocketRefillAsksMayAllocateTwice => [
@@ -1203,20 +1203,20 @@ carrick_wire::mistakes! {
     OwnPocketNotEmptiedBeforeWait => [
         "carrick-kernel model::memory::many::own_pocket_is_emptied_before_wait"
             says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::own_pocket_is_emptied_before_wait"
+        "carrick-kernel model::memory::ships::own_pocket_is_emptied_before_wait"
             says "a thread sleeps for ever"];
     /// `empty_pocket` leaves this CPU's bit set in `asks_pocket`, so a second round never wakes it.
     AsksPocketStaysSet => [
         "carrick-kernel model::memory::many::two_rounds_ask_the_same_pocket"
             says "a thread sleeps for ever",
-        "carrick-kernel model::memory::one::two_rounds_ask_the_same_pocket"
+        "carrick-kernel model::memory::ships::two_rounds_ask_the_same_pocket"
             says "a thread sleeps for ever"];
     /// `empty_pocket` leaves this CPU's bit set in `FreeFrames::pockets`, so the post-`CheckUnused`
     /// invariant check fires immediately (and without that check a second waiter would wait forever).
     PocketsBitStaysSet => [
         "carrick-kernel model::memory::many::two_in_line_for_one_page"
             says "PAGE: a pocket appeared while looking for unused pages",
-        "carrick-kernel model::memory::one::two_in_line_for_one_page"
+        "carrick-kernel model::memory::ships::two_in_line_for_one_page"
             says "PAGE: a pocket appeared while looking for unused pages"];
     /// `Pocket::fill` marks reused frames as untouched, skipping the poison check and zeroing.
     PocketForgetsUsed => [
@@ -1226,6 +1226,6 @@ carrick_wire::mistakes! {
     LooksUnusedBeforePockets => [
         "carrick-kernel model::memory::many::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames",
-        "carrick-kernel model::memory::one::unused_pages_stay_until_pockets_are_empty"
+        "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
 }

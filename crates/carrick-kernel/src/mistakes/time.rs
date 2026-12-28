@@ -16,7 +16,7 @@ carrick_wire::mistakes! {
         "carrick-ladder the_wall_clock_is_the_hosts" says "carrick's clock went on by"];
     /// Wall-clock sleepers ignore the setting number, so moving the wall clock ahead wakes nobody.
     WallNumberIgnored => [
-        "carrick-kernel model::wall::one::a_setting_beside_going_to_sleep" says "a thread sleeps for ever"];
+        "carrick-kernel model::wall::ships::a_setting_beside_going_to_sleep" says "a thread sleeps for ever"];
     /// The wall-clock walk stops after the first chunk of 32 sleepers.
     WallWalkStopsAtOneChunk => [
         "carrick-kernel model::wall::a_walk_wakes_more_than_one_chunk" says "all 40 sleepers wake"];
@@ -28,6 +28,6 @@ carrick_wire::mistakes! {
     WallRefusalIgnored => [
         "carrick-kernel model::wall::many::arming_beside_two_settings"
             says "missed a setting",
-        "carrick-kernel model::wall::one::arming_beside_two_settings"
+        "carrick-kernel model::wall::ships::arming_beside_two_settings"
             says "missed a setting"];
 }
