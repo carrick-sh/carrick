@@ -1164,6 +1164,23 @@ Trials on branches that never land say why. Each number is the median of one tur
 
 Others had some of our CPUs in the first two turns of `main` and in the second one of the split. No loom ran on these branches, so they say what the steps bring, and not that they are right.
 
+**The split as it was built** has its loom models, and brings what the trial promised. Measured on 2026-12-28 by turns with `main` at 1a45386e37, on KVM on x86-64 with 8 CPUs, without counters. Each number is the median of one turn of ten runs, in seconds:
+
+| | `main` | the split |
+|---|---|---|
+| **`bytes-8-alone`** | 6.96, 8.60, 8.34 | **2.26, 2.29, 2.20** |
+| the same, times Docker's median | 28, 27, 23 | 7.5, 6.9, 8.8 |
+| the same, rate against one | 0.2 to 0.3 | 0.8 |
+| `bytes-1-alone` | 0.97, 0.97, 1.02 | 0.86, 0.96, 0.90 |
+| `shells-8` | 3.80, 3.80, 3.81 | 2.80, 2.89, 3.04 |
+| `pipelines-8` | 1.29, 1.40, 1.31 | 0.99, 1.20, 1.12 |
+| `reads-8` | 4.76, 5.53, 5.34 | 3.34, 3.50, 3.69 |
+| `pairs-4` | 0.24, 0.39, 0.33 | 0.33, 0.30, 0.32 |
+| `contended` | 0.98, 1.42, 1.69 | 1.53, 0.91, 0.96 |
+| `forks-beside-maps` | 0.75, 0.88, 1.03 | 0.82, 0.72, 0.76 |
+
+The first five rows got faster in each turn. The last three differ more among their own turns than between the two sides, and in some of those turns other machines had part of our CPUs. So the split alone isn't fast enough: the design asks for 3 times the rate of one. That's what the kept page is for. No Mac has measured any of this yet.
+
 **What the numbers of 2026-12-27 don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
 
 **What wasn't measured, and when it is:** `storm` belongs to the stress of slice 5. A Mac's row of `bytes-8-alone` comes with slice 5's work on it. Neither has to be there before this slice closes. Bare KVM isn't needed: carrick and Docker are compared in the same virtual machine (owner, 2026-12-26).
