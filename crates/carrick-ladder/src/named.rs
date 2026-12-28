@@ -130,7 +130,10 @@ pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static C
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
         Stumbles::Nowhere(_) | Stumbles::AtNight(_) => true,
-        Stumbles::AsTimeAllows | Stumbles::Everywhere(_) | Stumbles::InParts(_) => false,
+        Stumbles::AsTimeAllows
+        | Stumbles::Everywhere(_)
+        | Stumbles::EachPlaceToo(_)
+        | Stumbles::InParts(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);

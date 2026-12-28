@@ -16,7 +16,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD};
 use carrick_sync::{Node, Observer};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     iter,
     sync::{
         LazyLock, Mutex,
@@ -1875,6 +1875,48 @@ fn what_happens_while_somebody_looks_for_an_heir() {
         })
     })
 }
+/// A child in its parent's list.
+struct Listed {
+    pid: Pid,
+    group: Group,
+    /// Or another parent is just leaving it, and nobody who waits may find it yet.
+    is_here: bool,
+}
+/// All of them. Each stands in its two places in the row, and nobody else stands there. So a wait can't find anybody who isn't in this.
+fn in_its_list(all: &Children<Fake>) -> Vec<Listed> {
+    let mut next = Some(Pid::FIRST);
+    let each = iter::from_fn(|| {
+        let (&pid, child) = all.all.starting_at(&next?)?;
+        next = Pid::new(pid.get() + 1);
+        for stand in child.stands() {
+            assert_eq!(all.row.get(&stand), Some(&pid), "who stands there");
+        }
+        Some(Listed {
+            pid,
+            group: child.group,
+            is_here: all.is_here(child.turn),
+        })
+    });
+    let has: Vec<_> = each.collect();
+    let mut next = Stand {
+        group: None,
+        half: Half::Over,
+        sort: Sort::Ordinary,
+        of: Of::Oldest,
+        turn: Turn::FIRST,
+    };
+    let row = iter::from_fn(|| {
+        let (&stand, _) = all.row.starting_at(&next)?;
+        let turn = Turn {
+            within: stand.turn.within + 1,
+            ..stand.turn
+        };
+        next = Stand { turn, ..stand };
+        Some(())
+    });
+    assert_eq!(row.count(), 2 * has.len(), "how many stand in its row");
+    has
+}
 /// While parents are leaving their children to others, whoever has some can ask for each number and each group, and each of the living for
 /// its parent. Those who want a signal at their parent's end ask that elsewhere, because it can change what everybody sees.
 fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
@@ -1894,9 +1936,21 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     };
     let first = iter::once(&all.living[0]);
     for me in first.chain(all.living[1..].iter().filter(can_ask)) {
-        let numbers = list.iter().map(|one| pid(one.pid));
-        let each = numbers.flat_map(|one| [Whom::One(one), Whom::Group(Group::made_by(one))]);
         let number = me.pid.get();
+        let has = me.children.with(at, |all, _| in_its_list(all));
+        let here = has.iter().filter(|one| one.is_here).map(|one| (one.pid, one.group));
+        let here: BTreeSet<_> = here.collect();
+        let its = list.iter().filter(|one| one.parent == number);
+        let its: BTreeSet<_> = its.map(|one| (pid(one.pid), Group::made_by(pid(one.group)))).collect();
+        assert_eq!(
+            here, its,
+            "what process {number} sees of its children: {list:?}"
+        );
+        // Nobody else is in its list, so whoever asks for somebody else hears that there's nobody. To ask that for each of a hundred
+        // others after every step took most of the test's time (#5369).
+        let groups: BTreeSet<_> = has.iter().map(|one| one.group).collect();
+        let each = has.iter().map(|one| Whom::One(one.pid));
+        let each = each.chain(groups.into_iter().map(Whom::Group));
         for whom in each.chain([Whom::OwnGroup, Whom::Everybody]) {
             let wants = Wants { whom, how, by: Nth::FIRST };
             let got = asks(at, me, &all.means(number, wants)).map(hears);
@@ -2271,6 +2325,12 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
         };
     });
     tid
+}
+impl Member<Fake> {
+    /// Which process and which thread this number names, dead or alive. `None` if nobody is called so.
+    fn find(&self, at: &mut At<'_, Top>, who: Tid) -> Option<Who> {
+        (self.family.known).with(at, |known, _| known.find(who))
+    }
 }
 /// As that thread's end. A test doesn't keep which one it is, so its number says that.
 fn a_thread_goes(at: &mut At<'_, Top>, of: &Member<Fake>, tid: Tid) {
@@ -2767,7 +2827,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             let rest = signal::Rest::of(None, walk).expect("100 threads take more than a hold");
             let mut leaves = Some(Nth::FIRST);
             while let Some(one) = leaves.filter(|one| *one < nth) {
-                child.signals.thread_goes_alone(&mut at.lend(), one);
+                child.signals.thread_goes_alone(&mut at.lend(), one, Numbered::ByItself);
                 leaves = one.after()
             }
             let its = Called::new(pid(tid.get()), nth);
@@ -3905,7 +3965,7 @@ fn each_thread_of_a_child_may_ask_for_a_signal() {
                 }
                 enters(Some(want[2]), at);
                 child.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(want[0])));
-                child.signals.thread_goes_alone(&mut at.lend(), left);
+                child.signals.thread_goes_alone(&mut at.lend(), left, Numbered::ByItself);
                 child
             });
             let its = Called::new(pid(50), other);
