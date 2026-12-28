@@ -426,6 +426,40 @@ fn a_token_beside_hello() {
         eprintln!("{hellos} programs beside the token")
     })
 }
+/// These read the time from their memory, all at once on two CPUs. Each says itself whether it was right: a sleep is never shorter by the page,
+/// whoever reads it never sees a time before the last one, and a call never answers an earlier one than the page.
+///
+/// `clock` in `tests/jobs` makes each of the situations happen that this may or may not meet. Here it is the kernel for this CPU, with clocks that
+/// run. It takes less than two seconds.
+#[test]
+fn programs_read_the_time_from_their_memory() {
+    const ALL: [(&str, usize); 3] = [("clock_sleeps", 4), ("clock_reads", 2), ("clock_asks", 2)];
+    alone(|| {
+        let machine = machine(2);
+        let all = ALL.iter().flat_map(|&(name, times)| [name].repeat(times));
+        let all: Vec<_> = all.map(|name| (name, start(&machine, name, &[]))).collect();
+        let ends = all
+            .into_iter()
+            .map(|(name, runs)| (name, ends_well(runs).end.code));
+        let wrong: Vec<_> = ends.filter(|(_, code)| *code != 0).collect();
+        assert!(wrong.is_empty(), "the time was wrong for {wrong:?}");
+        let counts = stop(machine);
+        // Each sleep ends at another moment, or at one that it shares with the other three.
+        assert!(count(&counts, Count::ClockPageWritten) >= 250, "{counts:?}");
+        assert_eq!(left(&counts), Out::NOTHING);
+    })
+}
+/// It's alone on its CPU, and makes no call until the page says that 100 ms are over. A program without the page needs no alarm there.
+#[test]
+fn a_loop_waits_for_the_time_in_its_memory() {
+    alone(|| {
+        let counts = life(1, "clock_waits", &[]);
+        assert!(count(&counts, Count::Alarm) > 0, "{counts:?}");
+        let counts = life(1, "toy_hello", &[]);
+        let paid = [Count::Alarm, Count::ClockPageWritten].map(|what| count(&counts, what));
+        assert_eq!(paid, [0; 2], "what a program without the page pays");
+    })
+}
 /// They share this process, and nothing else. A Mac lets each process have only one.
 #[test]
 #[cfg(target_os = "linux")]
