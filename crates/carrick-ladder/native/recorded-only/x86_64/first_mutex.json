@@ -1,7 +1,7 @@
 {
   "program": "first_mutex",
   "arch": "x86_64",
-  "program_sha256": "42a21041f4a8090e51cdd23d07543521377701f534570e6face06aa0d8743736",
+  "program_sha256": "32bd1c41d7d5eb4d1f280b6b86a74fa3ccdc47bfc3ace264e64156fd9c004cfe",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1e5cebfa374da9de2bf2cfe94df3044fc61683df8ab5767e0c7fee77a6e0067d",
+    "by_sha256": "c12a9b537f4cf1e1c6bb37e0f650aac2a63242ac9a172922a694be760e067d67",
     "noticed": [
       1,
       7,

@@ -4,7 +4,7 @@
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{Remains, fewer_in_the_model, tests_beside, wrong};
-use carrick_kernel::{Kill, Process, Thread};
+use carrick_kernel::{CpuSet, Kill, Moved, Process, Thread};
 use carrick_linux_abi::{
     ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo, Signal,
     SignalSet, Status, Uid, Word,
@@ -395,6 +395,20 @@ pub(crate) struct OfOne<S: Sys> {
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
 }
+/// Whose number a thread has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Numbered {
+    /// It's the first thread, and the process has the same number. So that outlives it.
+    AsItsProcess,
+    ByItself,
+}
+/// What [`OfProcess::sends`] has done.
+pub(crate) enum Sent<S: Sys> {
+    /// Once no lock is held, the caller waits until it [has left](Thread::leaves).
+    Moved(Ref<Thread<S>>, Moved),
+    /// It has gone, and never runs again.
+    IsOver,
+}
 impl<S: Sys> OfOne<S> {
     fn empty(held_back: SignalSet, runs: Option<Ref<Thread<S>>>) -> Self {
         OfOne {
@@ -454,6 +468,9 @@ struct Signals<S: Sys> {
     last: Nth,
     /// One entry for each thread that lives.
     each: Map<Nth, OfOne<S>, S>,
+    /// Where the thread with the process's number could run, from the hold in which that one has gone. Others may still live, and the
+    /// number still has a set: sched_setaffinity(2). `None` until then: the thread knows it.
+    the_first_ran_on: Option<CpuSet>,
 }
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
 /// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
@@ -611,6 +628,7 @@ impl<S: Sys> Signals<S> {
             conts: Times(0),
             last: Nth::FIRST,
             each: Map::new(),
+            the_first_ran_on: None,
         })
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
@@ -1261,10 +1279,39 @@ impl<S: Sys> OfProcess<S> {
             all.each.insert(place, Nth::FIRST, its);
         })
     }
-    /// The kernel thread that this process counts as `nth`, if it still lives.
-    pub(crate) fn thread_of(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<Ref<Thread<S>>> {
-        self.all.with(at, |all, _| {
-            all.each.get(&nth).and_then(|one| one.runs.clone())
+    /// Where the thread may run that this process counts as `nth`. `None` if it has gone, or is only about to come.
+    pub(crate) fn runs_where(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<CpuSet> {
+        self.all.with(at, |all, at| {
+            let thread = all.each.get(&nth)?.runs.as_ref()?;
+            Some(thread.allowed(&mut at.lend()))
+        })
+    }
+    /// The same for the process's own number, whose thread has gone.
+    pub(crate) fn the_first_ran_on(&self, at: &mut At<'_, FamilyL>) -> Option<CpuSet> {
+        self.all.with(at, |all, _| all.the_first_ran_on)
+    }
+    /// From now on this thread may run there. The machine has some of these CPUs. If it has gone and is numbered as its process, that number still
+    /// has a set, and nobody runs there. `None` if another one has gone, or it's only about to come.
+    pub(crate) fn sends(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        nth: Nth,
+        numbered: Numbered,
+        to: CpuSet,
+    ) -> Option<Sent<S>> {
+        self.all.with(at, |all, at| {
+            if let Some(one) = all.each.get(&nth) {
+                let thread = one.runs.as_ref()?;
+                let moved = must(
+                    thread.restrict(&mut at.lend(), to),
+                    "the machine has these CPUs",
+                );
+                return Some(Sent::Moved(thread.clone(), moved));
+            }
+            let kept = all.the_first_ran_on.as_mut();
+            let kept = kept.filter(|_| numbered == Numbered::AsItsProcess)?;
+            *kept = to;
+            Some(Sent::IsOver)
         })
     }
     /// Returns the first live thread's kernel handle, if any (used by the loom model).
@@ -1320,9 +1367,10 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Drain>,
         nth: Nth,
+        numbered: Numbered,
         leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let orphan = self.loses(at, nth, leaves)?;
+        let orphan = self.loses(at, nth, numbered, leaves)?;
         self.pass_on_signals(at, nth, orphan, goes_on_at_once);
         Ok(())
     }
@@ -1331,6 +1379,7 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Drain>,
         nth: Nth,
+        numbered: Numbered,
         leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<(), E>,
     ) -> Result<SignalSet, E> {
         let (gone, orphan) = self.all.with(at, |all, at| {
@@ -1338,6 +1387,12 @@ impl<S: Sys> OfProcess<S> {
             let Some(gone) = all.each.remove(&nth) else {
                 return Ok((None, SignalSet::EMPTY));
             };
+            if numbered == Numbered::AsItsProcess && !wrong!(TheDeadMayRunAnywhere) {
+                all.the_first_ran_on = gone
+                    .runs
+                    .as_ref()
+                    .map(|thread| thread.allowed(&mut at.lend()))
+            }
             let orphan = all.for_process.without(gone.held_back);
             Ok((Some(gone), orphan))
         })?;
@@ -1346,8 +1401,10 @@ impl<S: Sys> OfProcess<S> {
     }
     /// The same if nobody else has to hear of it (used by the loom model).
     #[cfg(test)]
-    pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth) {
-        let Ok(()) = self.thread_goes(at, nth, |_, _| Ok::<_, core::convert::Infallible>(()));
+    pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth, numbered: Numbered) {
+        let Ok(()) = self.thread_goes(at, nth, numbered, |_, _| {
+            Ok::<_, core::convert::Infallible>(())
+        });
     }
     /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
     fn pass_on_signals<H: Level>(
