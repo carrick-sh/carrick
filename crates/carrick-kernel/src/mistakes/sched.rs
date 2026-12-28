@@ -189,6 +189,9 @@ carrick_wire::mistakes! {
     /// Nobody hears of it if a CPU does too much while it has an object's lock.
     AnObjectsHoldCountsNoSteps => ["carrick-ladder an_objects_hold_counts_its_steps"
         says "nobody has counted them"];
+    /// A CPU doesn't know that it has an object's lock. So nobody hears of it if a page loses its last count meanwhile.
+    NobodyKnowsOfAnObjectsLock => ["carrick-ladder no_page_ends_while_an_object_is_locked"
+        says "the page went, and nobody has said a word"];
     /// A CPU that has the kernel's lock is through with an object, and its steps begin at 0 again.
     AHoldForgetsTheOuterSteps => ["carrick-ladder a_hold_counts_what_is_done_with_an_object"
         says "nobody has counted them"];

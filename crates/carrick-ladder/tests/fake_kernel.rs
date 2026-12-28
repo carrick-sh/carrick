@@ -647,6 +647,26 @@ fn a_hold_counts_what_is_done_with_an_object() {
     let name = "a_hold_counts_what_is_done_with_an_object";
     stops(name, TOO_LONG, || boots(it))
 }
+/// A CPU says that a page is on its way only after the last count on it has gone. Nothing may make that moment long, such as whatever
+/// somebody does with an object. Under the kernel's lock, nobody who wants memory could look anyway.
+#[test]
+fn no_page_ends_while_an_object_is_locked() {
+    let it = Test {
+        first: |row| {
+            let page = Machine::memory().frames.take(row.at).expect("room");
+            KERNELS.with(row.at, |_, _| drop(page));
+            let page = Machine::memory().frames.take(row.at).expect("room");
+            OBJECT.with(row.at, |_, _| drop(page));
+            panic!("the page went, and nobody has said a word")
+        },
+        ..PLAIN
+    };
+    stops(
+        "no_page_ends_while_an_object_is_locked",
+        "PAGE: its last count goes while an object is locked",
+        || boots(it),
+    )
+}
 /// One CPU has the kernel's lock and is through with an object, and another one waits for the kernel's lock. That one notes who has it.
 /// Nobody waits for the object.
 #[test]

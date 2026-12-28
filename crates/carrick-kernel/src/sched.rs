@@ -414,6 +414,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn has_an_object() -> bool {
+        Desk::<A>::here().objects.get() != 0
+    }
     fn in_fork() {
         A::in_fork()
     }
@@ -632,7 +635,12 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
             }
             // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
             let outer = desk.steps.replace(0);
+            let objects = desk.objects.get();
+            if !Self::ONE && !wrong!(NobodyKnowsOfAnObjectsLock) {
+                desk.objects.set(objects.saturating_add(1))
+            }
             let r = f();
+            desk.objects.set(objects);
             let steps = desk.steps.get();
             let counts = Self::ONE || !wrong!(AnObjectsHoldCountsNoSteps);
             let few = steps <= STEPS_IN_ONE_HOLD || !counts;
@@ -2367,6 +2375,10 @@ pub(crate) struct Desk<A: Arch> {
     ///
     /// Bare: a count of steps.
     steps: Cell<u32>,
+    /// The locks that this CPU has which aren't the kernel's one. Only a checked kernel counts them.
+    ///
+    /// Bare: a count of locks.
+    objects: Cell<u32>,
     /// Length of one 3 ms time slice in counter ticks.
     slice_ticks: Ticks,
 }
@@ -2392,6 +2404,7 @@ impl<A: Arch> Desk<A> {
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
             steps: Cell::new(0),
+            objects: Cell::new(0),
             slice_ticks: lengths.slice,
         };
         // SAFETY: the caller's.
