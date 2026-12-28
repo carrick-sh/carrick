@@ -3,6 +3,7 @@
 //! In `ships`, a hold orders at least as much as in `many`, and keeps at least as many out. So `many` has every order that
 //! `ships` has, but for what comes from two levels being one lock.
 //! `carrick-model` says what a limit is, and `src/mistakes.rs` which mistakes each must notice.
+mod line;
 mod locks;
 mod objects;
 mod platform;

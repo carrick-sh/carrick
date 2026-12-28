@@ -491,4 +491,45 @@ carrick_wire::mistakes! {
             says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
+
+    // A state that knows who waits for it, and the one place beside a queue.
+    /// Whoever is killed in line goes, and the state never hears of it.
+    WhoLeavesSaysNothing => [
+        "carrick-sync model::line::many::the_first_one_leaves"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::the_last_one_leaves"
+            says "I14: a state is wrong about who waits for it"];
+    /// The first in line is killed, and hasn't left yet. The picker goes for it, although it wants nothing any more.
+    AKilledFirstOneCounts => ["carrick-sync model::line::many::nobody_is_picked_for_one_who_is_killed"
+        says "it picks, and nobody wants anything"];
+    /// Everybody who goes counts as the first. So the one who is still the first notes anew what it waits for, and waits longer each time.
+    EachOneLeavesAsTheFirst => ["carrick-sync model::line::many::one_in_the_middle_leaves"
+        says "the next one goes by what another has noted"];
+    OnlyTheFirstSaysThatItLeaves => [
+        "carrick-sync model::line::many::one_in_the_middle_leaves"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::one_at_the_end_leaves"
+            says "I14: a state is wrong about who waits for it"];
+    /// It has said that it comes. Then it's killed already, so it never waits, and doesn't take that back.
+    WhoIsRefusedNeverLeaves => ["carrick-sync model::line::many::whoever_is_killed_already_doesnt_wait"
+        says "I14: a state is wrong about who waits for it"];
+    /// A frame comes for one who has just been killed. The next one gets it, and the state never hears that the first has gone.
+    ADeadOneIsSkippedInSilence => ["carrick-sync model::line::many::a_frame_beside_a_kill"
+        says "I14: a state is wrong about who waits for it"];
+    /// The last one leaves the queue, and whoever waits beside it for that sleeps on.
+    NobodyIsAskedAfterTheLast => ["carrick-sync model::line::many::the_last_one_leaves"
+        says "I2: the one beside the queue waits for what is there"];
+    WhoIsBesideIsForgotten => ["carrick-sync model::line::many::whoever_is_beside_is_asked_last"
+        says "I2: the one beside the queue waits for what is there"];
+    WhoIsBesideComesFirst => ["carrick-sync model::line::many::whoever_is_beside_is_asked_last"
+        says "whoever is beside the queue went before the first in line"];
+    /// The second one takes the place of the first, who sleeps for ever.
+    ASecondOneBesideTheQueue => ["carrick-sync model::line::stops::many::two_beside_one_queue"
+        says "a thread sleeps for ever"];
+    /// A killed thread waits for what its last word needs. Then its memory ends as a whole, and it hears only what it has heard before.
+    AtOnceIsOnlyAKill => ["carrick-sync model::line::many::even_a_last_word_ends"
+        says "a thread sleeps for ever"];
+    /// Whoever stays for its last word is sent away by the kill that brought it there.
+    WhoStaysHearsEachKill => ["carrick-sync model::line::many::a_last_word_outlives_a_kill"
+        says "a kill has ended a last word"];
 }

@@ -190,6 +190,14 @@ impl<T: State, L: Level> Gate<T, L> {
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got
         where T: Prompt;
 
+    /// For memory: whoever waits may have a space's `change`, and a program may have to end first. A kill ends it, and is no "no memory".
+    pub fn wait_unless_killed<H: MayAllocate>(&self, at: &mut At<H>, me: &Current, want: T::Want, hears: Hears,
+        first: impl FnOnce(&mut T)) -> Result<T::Got, Killed>
+        where T: UnlessKilled;
+
+    /// In the one place beside the queue, which `settle` asks last. For a thread of the kernel's own.
+    pub fn wait_beside<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got;
+
     /// For a change already sent to the host, such as a rename. Even a kill waits for the answer.
     pub fn wait_committed<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got
         where T: HostChange;
