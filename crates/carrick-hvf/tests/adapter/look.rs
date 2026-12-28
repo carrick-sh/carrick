@@ -10,6 +10,7 @@ global_asm!(
     "_looked_at:",
     ".quad Lstand - _looked_at, Lstands - _looked_at, Lsleep - _looked_at, Lprogram - _looked_at",
     ".quad Lalarm - _looked_at, Lalarm_waits - _looked_at",
+    ".quad Lthread - _looked_at, Ltraps - _looked_at, Ltrapped - _looked_at",
     // Says that it's there, and stands still with numbers that the test knows.
     "Lstand:",
     "mov x2, #0x144",
@@ -22,6 +23,33 @@ global_asm!(
     "mov x2, #1",
     "str x2, [x0, x1, lsl #3]",
     "Lstands: b Lstands",
+    // Level 1 on the stack pointer of level 0, as our kernel's threads.
+    "Lthread:",
+    "mov x2, #0x144",
+    "msr sp_el0, x2",
+    "mov x2, #0x140",
+    "mov sp, x2",
+    "msr spsel, #0",
+    "mov x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "b Lstands",
+    // A program with numbers that the test knows. It calls the kernel at once, and that stands still at its vector.
+    "Ltraps:",
+    "adr x2, Ltrap_vectors",
+    "msr vbar_el1, x2",
+    "mov x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "adr x2, Lcalls",
+    "mov x3, #0x40000000",
+    "add x2, x2, x3",
+    "msr elr_el1, x2",
+    "mov x2, #0x3c0",
+    "msr spsr_el1, x2",
+    "mov x19, #0x7113",
+    "mov x29, #0x711d",
+    "mov x30, #0x711e",
+    "eret",
+    "Lcalls: svc #0",
     // Every interrupt is masked, and none comes. So it sleeps for good.
     "Lsleep: wfi",
     "b Lsleep",
@@ -83,6 +111,10 @@ global_asm!(
     "add x3, x3, #1",
     "str x3, [x0]",
     "b 4b",
+    ".balign 2048",
+    "Ltrap_vectors:",
+    ".space 0x400", // from level 1
+    "Ltrapped: b Ltrapped",
     ".balign 4096",
 );
 unsafe extern "C" {
@@ -96,6 +128,9 @@ enum At {
     Program,
     Alarm,
     AlarmWaits,
+    Thread,
+    Traps,
+    Trapped,
 }
 /// Behind the data page.
 const LOOKED_AT: u64 = DATA + 0x1000;
@@ -240,6 +275,55 @@ fn a_look_says_where_each_cpu_is() {
     });
     let nobody = ask(&m.vm, &[0]);
     assert_eq!(nobody, [Err(Missed::NotRunning)], "all CPUs are gone");
+}
+
+/// Our kernel's threads use the stack pointer of level 0 while they are at level 1. Only a trap uses the other one.
+#[test]
+fn a_look_takes_the_stack_that_is_used() {
+    let m = with_programs(Machine::new(1));
+    m.while_each_runs(
+        |_| m.entry(At::Thread.place()),
+        |_| {
+            until("the CPU never came up", || m.get(DATA) == 1);
+            let all = ask(&m.vm, &[0]);
+            let Ok(Seen::InTheKernel(registers)) = &all[0] else {
+                panic!("the CPU that works: {all:?}")
+            };
+            let stack = registers.get(TableRegister(31));
+            assert_eq!(stack, Some(0x144), "the stack that it uses");
+        },
+    );
+}
+/// The CPU has just come into the kernel, and nobody has put the program's numbers away yet. So a look has them, and never prints them.
+#[test]
+fn right_behind_a_trap_the_numbers_are_a_programs() {
+    let m = with_programs(Machine::new(1));
+    m.while_each_runs(
+        |_| m.entry(At::Traps.place()),
+        |_| {
+            until("the CPU never came up", || m.get(DATA) == 1);
+            let mut all = Vec::new();
+            until("the program never called the kernel", || {
+                all = ask(&m.vm, &[0]);
+                let at = KernelVa(At::Trapped.place());
+                matches!(&all[0], Ok(Seen::InTheKernel(registers)) if registers.pc == at)
+            });
+            let Ok(Seen::InTheKernel(registers)) = &all[0] else {
+                unreachable!("it was there just now")
+            };
+            for (which, value) in [(19, 0x7113), (29, 0x711d), (30, 0x711e)] {
+                let said = registers.get(TableRegister(which));
+                assert_eq!(said, Some(value), "register {which} is the program's");
+                let printed = [format!("{all:?}"), format!("{all:x?}")];
+                let shown = [value.to_string(), format!("{value:x}")];
+                let is_there = |one: &String| shown.iter().any(|value| one.contains(value));
+                assert!(
+                    !printed.iter().any(is_there),
+                    "somebody could post it: {printed:?}"
+                );
+            }
+        },
+    );
 }
 
 /// A CPU is kept outside of the guest until it has been asked twice. What it says then belongs to the second question alone.

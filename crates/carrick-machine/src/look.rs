@@ -41,7 +41,11 @@ pub struct TableRegister(pub u16);
 /// What a CPU, or a thread that is on none, has in its registers. Whoever reads a stack begins with this.
 ///
 /// It has only what somebody has said. A register that nobody knows is no 0.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// **They may be a program's.** Right behind a trap, and just before the way back, the CPU runs the kernel's code and still has every number of the
+/// program, but for the program counter. So nobody shows a value from here to people: printing this says only which registers are known. And whoever
+/// follows a stack takes no caller from the kernel's entry code. Only the kernel's own file says where that is.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Registers {
     /// The next instruction.
     pub pc: KernelVa,
@@ -49,6 +53,18 @@ pub struct Registers {
 }
 /// Bare: whatever a register had.
 type RegisterWord = u64;
+impl fmt::Debug for Registers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut all = f.debug_struct("Registers");
+        all.field("pc", &self.pc);
+        if wrong!(PrintingShowsAProgramsNumbers) {
+            return all.field("known", &self.known).finish();
+        }
+        let known = (0u16..).zip(&self.known);
+        let known = known.filter_map(|(which, value)| value.map(|_| which));
+        all.field("known", &known.collect::<Vec<_>>()).finish()
+    }
+}
 impl Registers {
     /// As many numbers as any of our CPUs has.
     const ALL: usize = 32;
@@ -313,6 +329,11 @@ mod tests {
         all.set(TableRegister(32), 5);
         assert_eq!(all.get(TableRegister(7)), Some(0));
         assert_eq!(all.get(TableRegister(32)), None, "no CPU has that many");
+        let printed = format!("{all:?}");
+        assert_eq!(
+            printed, "Registers { pc: KernelVa(0x8000000000000000), known: [7] }",
+            "a program's number may be in it"
+        );
         all.forget(TableRegister(7));
         assert_eq!(all.get(TableRegister(7)), None);
     }

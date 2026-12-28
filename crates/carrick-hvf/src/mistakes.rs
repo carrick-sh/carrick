@@ -18,4 +18,7 @@ carrick_wire::mistakes! {
     /// The stack pointer is the one for level 0, whichever the CPU uses.
     ALookTakesTheProgramsStack => ["carrick-hvf adapter::look::a_look_says_where_each_cpu_is"
         says "register 31"] only_on "aarch64";
+    /// It's always the one of level 1. But our kernel's threads use the other one, and only a trap uses this.
+    ALookTakesTheTrapsStack => ["carrick-hvf adapter::look::a_look_takes_the_stack_that_is_used"
+        says "the stack that it uses"] only_on "aarch64";
 }
