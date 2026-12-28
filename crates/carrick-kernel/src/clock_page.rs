@@ -66,6 +66,8 @@ impl Halves {
     }
 }
 /// Whoever has read a new half in `both` finds the new high one behind them. So nobody takes halves of two numbers for one.
+///
+/// Bare: whatever number the page's readers want, and its high half.
 pub(crate) fn in_order<W: AtomU64, N: Shared<u32>>(
     high_again: &N,
     value: u64,
@@ -90,6 +92,7 @@ pub struct ClockMemory<S: Sys, F: ClockFace + Atomics + 'static> {
 impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
     /// So many pages does its mapping have.
     pub const PAGES: Pages = Pages(1);
+    /// Bare: so many ticks has a second.
     pub(crate) fn new(at: &mut At<'_, Top>, hz: NonZeroU64) -> Result<Self, NoMemory> {
         let memory = LivePage::<F>::new::<S, _>(at)?;
         let page = S::memory().keep(at, ClockPage::new(memory.values() as &dyn ClockFace, hz))?;
@@ -162,6 +165,7 @@ enum Due {
 }
 
 impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
+    /// Bare: so many ticks has a second.
     pub(crate) fn new(face: &'static F, hz: NonZeroU64) -> Self {
         let never = if wrong!(ANewPageIsWritten) { 0 } else { NEVER };
         let ticks = |step| Ticks::after(step, hz).unwrap_or(Ticks(1));
@@ -178,6 +182,8 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
     /// A program that has the page goes on after this. `now` is this CPU's counter, read just before. Says whether it has written the page.
     ///
     /// Nobody has a spinlock here, as the token says.
+    ///
+    /// Bare: which atomics the wall's clock has. The model has others.
     pub(crate) fn door<N: Shared<u32>, W: Shared<u64>>(
         &self,
         _: &mut At<'_, Drain>,
@@ -204,6 +210,7 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
             Due::Now | Due::Soon => unsafe { self.lock.try_hold(writes) }.unwrap_or(false),
         }
     }
+    /// Bare: as in [`door`](Self::door).
     fn due<N: Shared<u32>, W: Shared<u64>>(
         &self,
         now: Ticks,
@@ -226,6 +233,8 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
         }
     }
     /// Only for whoever has the lock.
+    ///
+    /// Bare: as in [`door`](Self::door).
     fn write<N: Shared<u32>, W: Shared<u64>>(
         &self,
         now: Ticks,

@@ -100,6 +100,7 @@ pub trait Personality<S: Sys>: Send + Sync {
 pub struct Kinds<S: Sys> {
     kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    /// Bare: so many ticks has a second.
     hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {

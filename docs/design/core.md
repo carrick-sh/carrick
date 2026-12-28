@@ -903,6 +903,13 @@ The Linux image crate doesn't depend on the NT crate, so its code isn't there. A
 | **CPU time** | One scheduler. Ordinary threads of both kinds share one band, so neither can starve the other (10.5). |
 | **Out of memory** | The core chooses, as memory is shared: the container furthest over its limit, then its biggest process by private pages, scaled by `oom_weight`. The result is `End { how: OutOfMemory }`, which Linux reports as SIGKILL. |
 
+**A page with the time.** Some programs read the time from their memory and never ask the kernel. A role that gives its process such a page (`ProcessRole::clock_page`) says where the two times lie (`ClockFace`), and the core says when they are written (`clock_page.rs`):
+- **Only a CPU on its way back into such a program writes the page,** at the last look before it enters. It does so if the page is 1 ms old, if somebody has heard that a later moment has come (`Owed`), or if the wall clock has been set since. No timer and no interrupt writes.
+- **A program that computes is brought out by an alarm** when its page is 4 ms old. The way back sets that alarm each time, and nobody remembers it. So a machine without such a program pays nothing, and an idle one writes nothing.
+- **Whoever hears that a moment has come finds it in the page,** also at a CPU whose counter is a little behind. And whoever has read the page hears no earlier time from a call. So a sleep begins no earlier than what the page shows.
+- **If the kernel ever writes "the time is up" into a program's memory, the page comes first and that word second.** Nothing does so yet. A kind asks `Kernel::left_until` whether a moment has come, and never compares `Kernel::now` itself, or nobody would note that it was told.
+- **One 64-bit store isn't one step on every CPU** if it begins 4 bytes behind a multiple of 8, and neither is a read there (`Arch::store_halves`). So a number has its high half twice, and the second one is written first. Whoever reads the high half, the low one and then the second high one never takes halves of two numbers for one.
+
 **Deliberately not possible between them:** sharing an address space or a descriptor table; moving a thread or process to the other kind; signals beyond those three; `ptrace`; futexes or named events that wake the other side; joining each other's process groups, sessions, jobs or namespaces; enforcing NT's sharing modes on Linux programs. They talk through files, streams and memory-mapped files.
 
 ### 10.4 A child of the other kind
