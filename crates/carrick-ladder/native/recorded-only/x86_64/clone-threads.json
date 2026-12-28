@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "f31356bf4ea46ae78c0c8cd8b7435ebd7540eb2fabf7170df01f6842e691e068",
+  "program_sha256": "c7dc63947ad3792b7a434ded77c57bc8d173fda399609292bd42dfb16ef084bb",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "dc7663de991e26ca4426fc786e3d95e1cf3f2ee74517dda8d3a1959951e46df0",
+    "by_sha256": "6d5163f6a2248f525c0a708bf0bb4273b96c0ef6dde9208c3611c3f01c06ca02",
     "noticed": [
       0,
       1,

@@ -2006,6 +2006,61 @@ fn an_ending_process_gives_way_to_a_waiter() {
     })
 }
 
+/// One CPU, clock stopped: a thread with 40 children goes after its slice is over, while the first thread waits for the CPU. All of them get
+/// another thread, 16 in one hold. The first thread runs before that is over, so the other one's number is still there.
+#[test]
+fn a_thread_with_many_children_gives_way() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    const CHILDREN: u32 = 40;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 6, 0], ().into());
+    all.moves(READ, [5, 1], OWN, bytes(0));
+    all.ends();
+    let second = all.here();
+    for n in 0..CHILDREN {
+        all.forks(child, 3 + n)
+    }
+    // The forks have made this page common, and the kernel clears the thread's number in it. It's its own again before the test holds the
+    // thread at `THIRD`, so that no fault gives way before the children go.
+    all.0.push(Step::Store(THIRD + 16, 0));
+    // The host answers all that it was asked while the thread stands there. This call takes that interrupt, and all children have their turn.
+    all.comes_to(FIRST);
+    all.is_told(GETTID, 2);
+    // The first thread is ready from now on.
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(THIRD);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.asks([TGKILL, with_a_third(1, 0), 2], ().into());
+    all.ends();
+    alone("threads::a_thread_with_many_children_gives_way", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(THIRD);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.time_passes(Ticks(SLICE));
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "how the other thread ended, which has the CPU before all of them are its own"
+        );
+        stop(host)
+    })
+}
+
 /// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
 /// `clone` has answered. The handler asks which thread it is on, and none of the signals has gone to whoever sent it.
 #[test]
@@ -2159,8 +2214,9 @@ fn a_child_that_has_ended_comes_into_a_group() {
     all.adds_on_stack(second, 4, NUMBER, (FAR as u32) + 0x800);
     all.moves(READ, [5, 1], OWN, bytes(1));
     all.asks([SETPGID, MOVED.into(), STAYS.into()], ().into());
-    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    // The sleeper has it now, and not only once the other child has ended too.
     all.moves(READ, [5, 1], OWN, bytes(1));
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.waits_for_a_good_one(STAYS);
     all.ends();
     alone("threads::a_child_that_has_ended_comes_into_a_group", || {

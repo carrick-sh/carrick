@@ -1,0 +1,41 @@
+{
+  "program": "wait4_threads",
+  "arch": "x86_64",
+  "program_sha256": "f2f75448d6f80fefce6fcf242c80291855b8e3e63801b44f5ba8016ca8a57ff0",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 537,
+  "stdout_sha256": "501941213c879fa3a4c57e0e725d9ff3e17918ec9dd70691e624501bbbdc2f10",
+  "stdout": "five threads, and who sleeps with __WNOTHREAD\n  the third one sleeps, and the first one takes its last child\n    have got it 1\n    heard that there is none 1\n  the third one sleeps, and another one's child ends\n    it has heard of that 0\n    it gets its own 1\n    the fifth one gets the other 1\n  the first one sleeps, and the fourth one goes, whose child has ended\n    it gets 1\n    and 2\n    and then -10\n  the first one sleeps, and the fifth one goes, whose child ends after that\n    it gets one of the two 1\n    and then the other 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "acde2af5af45b5b91484314939e367abec476d6be33dd59b87155cc3b2f60451",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      39,
+      56,
+      61,
+      202,
+      228,
+      234,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

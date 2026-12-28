@@ -67,7 +67,15 @@ fn waits<const ONE: bool>(
     how: WaitOptions,
 ) -> Result<Got, Ended> {
     let whom = Whom::One(CHILD);
-    its.member().waits(&mut cx.at, &cx.me, Wants { whom, how })
+    its.member().waits(
+        &mut cx.at,
+        &cx.me,
+        Wants {
+            whom,
+            how,
+            by: Nth::FIRST,
+        },
+    )
 }
 /// Process 1 holds SIGCHLD back and sleeps as `rt_sigsuspend` does, which lets it through. Its child ends before that, in the middle of it, or
 /// once it sleeps. Each time the handler runs, and the child is there for whoever asks behind it.
@@ -178,7 +186,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         // Thread 1 enters OnlyFatal in one SignalsL hold (passing on SIGUSR1 if it arrived first).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
         join_all::<ONE>();
-        signals.thread_goes(&mut cx.at.lend(), nth3, Numbered::ByItself);
+        signals.thread_goes_alone(&mut cx.at.lend(), nth3, Numbered::ByItself);
         drop((sleeper, sender, process));
         leaves(cx, its)
     })

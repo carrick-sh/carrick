@@ -3028,8 +3028,7 @@ fn two_children(codes: [u32; 2], second: bool) {
 fn a_wait_that_comes_first() {
     two_children([7, 9], false)
 }
-/// On one CPU the first child has ended by the time that the second one does, because each goes behind whoever waits for
-/// the CPU already.
+/// Both have ended before the parent waits for the second one, on any number of CPUs: `asks` sees to that.
 #[test]
 fn a_child_that_ends_first() {
     two_children([7, 9], true)
