@@ -7219,3 +7219,317 @@ fn records_at_the_end_write_what_fits() {
         stop(host)
     })
 }
+
+/// No mistake: regression guard for image file work counts before and after #5439.
+/// Measures `PieceOut`, `FrameOut`, `Copy`, `Request`, and `WantedSoon` for `open`, `stat`,
+/// `read`, `getdents64`, and `execve` on a packed image.
+#[test]
+fn image_operations_work_counts() {
+    use carrick_ladder::hosted::{launch_in, linux_file as elf_bytes};
+    use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+    use carrick_wire::Gpa;
+
+    const OPENAT: u64 = 257;
+    const NEWFSTATAT: u64 = 262;
+    const GETDENTS64: u64 = 217;
+    const LSEEK: u64 = 8;
+    const AT_FDCWD: u32 = -100i32 as u32;
+    const O_DIRECTORY: u32 = 0o200000;
+
+    // Strings and scratch buffers laid out in FAR (writable data page).
+    const PATH_FILE: u32 = FAR as u32; // "/dir/file\0"
+    const PATH_DIR: u32 = PATH_FILE + 16; // "/dir\0"
+    const PATH_OTHER: u32 = PATH_DIR + 16; // "/other\0"
+    const BUF: u32 = PATH_FILE + 64;
+
+    let mut data_page = vec![0u8; PAGE];
+    data_page[0..10].copy_from_slice(b"/dir/file\0");
+    data_page[16..21].copy_from_slice(b"/dir\0");
+    data_page[32..39].copy_from_slice(b"/other\0");
+
+    let build_elf = |steps: &[Step], begins: u64| {
+        let code = code(steps);
+        let parts = [
+            Part {
+                at: AT,
+                may: SegmentFlags::EXECUTE,
+                bytes: &code[..],
+                len: code.len().next_multiple_of(PAGE),
+            },
+            Part {
+                at: FAR,
+                may: SegmentFlags::WRITE,
+                bytes: &data_page[..],
+                len: PAGE,
+            },
+        ];
+        elf_bytes(&parts, AT + begins * Step::LEN)
+    };
+
+    let mut exit_prog = Family::new();
+    let exit_begins = exit_prog.here();
+    exit_prog.ends();
+    let other_elf = build_elf(&exit_prog.0, exit_begins.0);
+
+    let counts_of = |c: &[u64]| {
+        [
+            c[Count::PieceOut as usize],
+            c[Count::FrameOut as usize],
+            c[Count::Copy as usize],
+            c[Count::Request as usize],
+            c[Count::WantedSoon as usize],
+        ]
+    };
+
+    let fd3 = carrick_linux_abi::Fd::new(3).expect("fd 3");
+    let bytes64 = carrick_linux_abi::ByteCount::capped(64);
+    let pos0 = carrick_linux_abi::Position::START;
+
+    let measure_launch =
+        |host: &mut Host, slow: &mut Slow, image: &Range<Gpa>, job: u32, path: &str| {
+            let c = carrick_linux::Container::new(
+                // Container only needs the command to build the launch payload bytes.
+                Image::of(Packer::new()).expect("empty"),
+            )
+            .command([path]);
+            let spec = c.launch().expect("launch spec");
+            let before = counts_of(&host.counts());
+            launch_in(host, LINUX, Some(image), job, [0; 3], &spec.payload);
+            slow.serve(host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "job {job} exited 0");
+            let after = counts_of(&host.counts());
+            std::array::from_fn::<u64, 5, _>(|i| after[i] - before[i])
+        };
+
+    let make_rounds = |setup: &dyn Fn(&mut Family), op: &dyn Fn(&mut Family), n: usize| {
+        let mut s = Family::new();
+        let begins = s.here();
+        // Touch BUF once so demand-paging BUF doesn't vary between 1 and 2 rounds.
+        s.0.push(Step::Store(u64::from(BUF), 0));
+        setup(&mut s);
+        for _ in 0..n {
+            op(&mut s);
+        }
+        s.ends();
+        build_elf(&s.0, begins.0)
+    };
+
+    alone("image_operations_work_counts", || {
+        let mut host = linux_with(1);
+        let mut slow = Slow::new(PAGE);
+
+        // Build all tiny test binaries upfront so they all live in one packed image.
+        let open_one = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+                s.asks([CLOSE, 3, 0], ().into());
+            },
+            1,
+        );
+        let open_two = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+                s.asks([CLOSE, 3, 0], ().into());
+            },
+            2,
+        );
+        let stat_one = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [
+                        NEWFSTATAT,
+                        with_a_third(AT_FDCWD, BUF),
+                        u64::from(PATH_FILE),
+                    ],
+                    ().into(),
+                );
+            },
+            1,
+        );
+        let stat_two = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [
+                        NEWFSTATAT,
+                        with_a_third(AT_FDCWD, BUF),
+                        u64::from(PATH_FILE),
+                    ],
+                    ().into(),
+                );
+            },
+            2,
+        );
+        let read_one = make_rounds(
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([READ, with_a_third(3, 64), u64::from(BUF)], bytes64.into());
+            },
+            1,
+        );
+        let read_two = make_rounds(
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([READ, with_a_third(3, 64), u64::from(BUF)], bytes64.into());
+            },
+            2,
+        );
+        let dir_one = make_rounds(
+            &|s| {
+                s.asks(
+                    [
+                        OPENAT,
+                        with_a_third(AT_FDCWD, O_DIRECTORY),
+                        u64::from(PATH_DIR),
+                    ],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
+                s.0.push(Step::Call([
+                    GETDENTS64,
+                    with_a_third(3, 512),
+                    u64::from(BUF),
+                ]));
+            },
+            1,
+        );
+        let dir_two = make_rounds(
+            &|s| {
+                s.asks(
+                    [
+                        OPENAT,
+                        with_a_third(AT_FDCWD, O_DIRECTORY),
+                        u64::from(PATH_DIR),
+                    ],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
+                s.0.push(Step::Call([
+                    GETDENTS64,
+                    with_a_third(3, 512),
+                    u64::from(BUF),
+                ]));
+            },
+            2,
+        );
+        let mut exec_s = Family::new();
+        let exec_begins = exec_s.here();
+        exec_s.asks([EXECVE, u64::from(PATH_OTHER), 0], ().into());
+        exec_s.ends();
+        let exec_elf = build_elf(&exec_s.0, exec_begins.0);
+
+        let mut packer = Packer::new();
+        let file_about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o644),
+            modified: WallTime(0),
+        };
+        let exec_about = About {
+            mode: Mode(0o755),
+            ..file_about
+        };
+        packer
+            .folder(&TreePath::new("/dir").unwrap(), exec_about)
+            .unwrap();
+        let payload = vec![b'a'; PAGE];
+        packer
+            .file(
+                &TreePath::new("/dir/file").unwrap(),
+                file_about,
+                Contents::Here(payload.into()),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/dir/a").unwrap(),
+                file_about,
+                Contents::Here(b"hello".as_slice().into()),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/dir/b").unwrap(),
+                file_about,
+                Contents::Here(b"world".as_slice().into()),
+            )
+            .unwrap();
+        for (name, bytes) in [
+            ("/other", &other_elf),
+            ("/open1", &open_one),
+            ("/open2", &open_two),
+            ("/stat1", &stat_one),
+            ("/stat2", &stat_two),
+            ("/read1", &read_one),
+            ("/read2", &read_two),
+            ("/dir1", &dir_one),
+            ("/dir2", &dir_two),
+            ("/exec", &exec_elf),
+        ] {
+            packer
+                .file(
+                    &TreePath::new(name).unwrap(),
+                    exec_about,
+                    Contents::Here(bytes.clone().into()),
+                )
+                .unwrap();
+        }
+        let img = Image::of(packer).expect("pack image");
+        let there = host.map_image(img.file());
+
+        // Warm up once.
+        let _ = measure_launch(&mut host, &mut slow, &there, 1, "/other");
+
+        let c_open1 = measure_launch(&mut host, &mut slow, &there, 2, "/open1");
+        let c_open2 = measure_launch(&mut host, &mut slow, &there, 3, "/open2");
+        let open_delta: [u64; 5] = std::array::from_fn(|i| c_open2[i] - c_open1[i]);
+
+        let c_stat1 = measure_launch(&mut host, &mut slow, &there, 4, "/stat1");
+        let c_stat2 = measure_launch(&mut host, &mut slow, &there, 5, "/stat2");
+        let stat_delta: [u64; 5] = std::array::from_fn(|i| c_stat2[i] - c_stat1[i]);
+
+        let c_read1 = measure_launch(&mut host, &mut slow, &there, 6, "/read1");
+        let c_read2 = measure_launch(&mut host, &mut slow, &there, 7, "/read2");
+        let read_delta: [u64; 5] = std::array::from_fn(|i| c_read2[i] - c_read1[i]);
+
+        let c_dir1 = measure_launch(&mut host, &mut slow, &there, 8, "/dir1");
+        let c_dir2 = measure_launch(&mut host, &mut slow, &there, 9, "/dir2");
+        let dir_delta: [u64; 5] = std::array::from_fn(|i| c_dir2[i] - c_dir1[i]);
+
+        let c_base = measure_launch(&mut host, &mut slow, &there, 10, "/other");
+        let c_exec = measure_launch(&mut host, &mut slow, &there, 11, "/exec");
+        let exec_delta: [u64; 5] = std::array::from_fn(|i| c_exec[i] - c_base[i]);
+
+        // [PieceOut, FrameOut, Copy, Request, WantedSoon]
+        assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
+        assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
+        assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
+        assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
+        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+
+        stop(host)
+    })
+}
