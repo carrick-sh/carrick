@@ -1086,8 +1086,8 @@ fn a_signal_beside_a_new_thread() {
         stop(one.host)
     })
 }
-/// Thread 2 is alerted for a process-directed signal while exiting (`CLONE_CHILD_CLEARTID` held at `NUMBER`, before
-/// `thread_goes`). Once released, `thread_goes` calls `pass_on_signals`, waking Thread 3 from `pause` to run the handler.
+/// A signal comes for the process while thread 2 is leaving (its `CLONE_CHILD_CLEARTID` is held at `NUMBER`). That one runs no handler any
+/// more, so thread 3 is told at once, and wakes from `pause` to run it.
 #[test]
 fn a_signal_beside_a_thread_that_goes() {
     let bit = |signal: Signal| 1u64 << (signal.get() - 1);
@@ -1103,7 +1103,7 @@ fn a_signal_beside_a_thread_that_goes() {
     all.does(let_through(leaving_takes));
     all.leaves();
 
-    // Thread 3 (TID 3): unblocks SIGUSR1, sleeps in pause. Woken by passes_on when Thread 2's thread_goes runs.
+    // Thread 3 (TID 3): unblocks SIGUSR1, sleeps in pause. The signal wakes it.
     let waiter_takes = TAKES + 32;
     let waiter = all.here();
     all.0.push(Step::Store(waiter_takes.into(), bit(usr1)));
@@ -1112,7 +1112,7 @@ fn a_signal_beside_a_thread_that_goes() {
     all.leaves();
 
     // Thread 1 (TID 1): blocks SIGUSR1, spawns Thread 2 (held at NUMBER on exit) and Thread 3 (sleeping in pause),
-    // waits at FIRST until Thread 2 is held at NUMBER and Thread 3 is in pause, sends SIGUSR1 (picks TID 2 < TID 3),
+    // waits at FIRST until Thread 2 is held at NUMBER and Thread 3 is in pause, sends SIGUSR1 (TID 2 comes before TID 3, and is leaving),
     // then waits at SECOND until Thread 3 finishes and exits.
     let begins = all.here();
     all.0.push(Step::Store(FAR, 0));
@@ -1142,10 +1142,10 @@ fn a_signal_beside_a_thread_that_goes() {
         host.let_one_pass(word);
         slow.serve(&mut host, |_, _| ());
         // Now Thread 2 is held at `word` (leaving), Thread 3 is sleeping in `pause`, and Thread 1 is held at `FIRST`.
-        // Let Thread 1 send SIGUSR1 (which alerts Thread 2 because TID 2 < TID 3) and stop at SECOND.
+        // Let Thread 1 send SIGUSR1 (which alerts Thread 3, as Thread 2 is leaving) and stop at SECOND.
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
-        // Release Thread 2 to finish `says_farewell` -> `thread_goes` -> `pass_on_signals` -> wakes Thread 3!
+        // Release Thread 2, which goes.
         host.let_go(word);
         slow.serve(&mut host, |_, _| ());
         // Release Thread 1 to verify HANDLED == 1 and exit.
@@ -1155,7 +1155,55 @@ fn a_signal_beside_a_thread_that_goes() {
         assert_eq!(
             last,
             Some(&(1, EXITED)),
-            "exiting thread passed the signal to its sibling"
+            "another thread than the leaving one took the signal"
+        );
+        stop(host)
+    })
+}
+/// A thread leaves, and is held where it clears its number. Its maker holds SIGUSR2 back, and sends it to the process, and to that thread too. The
+/// thread doesn't hold it back, but takes none any more, so nobody dies. The one for the process waits *(record: `thread_own`, whose first
+/// thread goes on as soon as the number is cleared)*.
+#[test]
+fn a_thread_that_leaves_takes_no_signal() {
+    let usr2 = Signal::SIGUSR2;
+    let bit = 1u64 << (usr2.get() - 1);
+    let mut all = Family::new();
+    let leaving = all.here();
+    all.leaves();
+
+    let begins = all.here();
+    all.adds(leaving, 2, NUMBER);
+    all.comes_to(FIRST);
+    all.puts(&[bit]);
+    all.does(hold_back(TAKES, 0));
+    all.does([KILL, 1, usr2.get().into()]);
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 2]);
+    all.comes_to(SECOND);
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds_at(GIVES.into(), bit);
+    all.ends();
+
+    alone("threads::a_thread_that_leaves_takes_no_signal", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        let word = u64::from(NUMBER);
+        for at in [word, FIRST, SECOND] {
+            host.hold(at);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // The first one there is the maker, which writes the number. The second one is the thread, which clears it.
+        slow.serve(&mut host, |_, _| ());
+        host.let_one_pass(word);
+        slow.serve(&mut host, |_, _| ());
+        // Now the thread is there, and the maker at `FIRST`. That one sends both, and then the thread goes.
+        for at in [FIRST, word, SECOND] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        let last = slow.news.last();
+        assert_eq!(
+            last,
+            Some(&(1, EXITED)),
+            "nobody takes a signal that would kill"
         );
         stop(host)
     })
@@ -2700,5 +2748,237 @@ fn a_stack_goes_at_once() {
             "the leaving thread overwrote the reused stack page"
         );
         stop(one.host)
+    })
+}
+
+/// Every per-thread `prctl` setting (name, timerslack, keepcaps/securebits, MCE kill, no_new_privs,
+/// pdeathsig) belongs to the calling thread, not the process (row N10).
+#[test]
+fn thread_own_settings_are_per_thread() {
+    const SET_PDEATHSIG: u64 = 1;
+    const GET_PDEATHSIG: u64 = 2;
+    const GET_KEEPCAPS: u64 = 7;
+    const SET_KEEPCAPS: u64 = 8;
+    const SET_NAME: u64 = 15;
+    const GET_NAME: u64 = 16;
+    const GET_SECUREBITS: u64 = 27;
+    const SET_TIMERSLACK: u64 = 29;
+    const GET_TIMERSLACK: u64 = 30;
+    const SET_NO_NEW_PRIVS: u64 = 38;
+    const GET_NO_NEW_PRIVS: u64 = 39;
+    const SET_MCE_KILL: u32 = 33;
+    const GET_MCE_KILL: u64 = 34;
+    const MCE_KILL_SET: u64 = 1;
+    const MCE_EARLY: u32 = 1;
+    const MCE_LATE: u32 = 0;
+
+    use carrick_linux_abi::{BrokenMemory, KeepsRights, TimerSlack};
+    let ans_slack = |n: u64| Answer::from(TimerSlack::from_any_arg(n));
+    let ans_keep = |k: KeepsRights| Answer::from(k);
+    let ans_bits = |k: KeepsRights| {
+        let mut it = carrick_linux_abi::Itself::FIRST;
+        it.keeps_rights = k;
+        Answer::from(it.secure_bits())
+    };
+    let ans_mce = |b: BrokenMemory| Answer::from(b);
+    let ans_nnp = |m: MoreRights| Answer::from(m);
+
+    const NAME1: u32 = GIVES + 0x100;
+    const NAME2: u32 = GIVES + 0x120;
+    const GOT_NAME: u32 = GIVES + 0x140;
+    const GOT_INT: u32 = GIVES + 0x160;
+    const TID_B: u32 = NUMBER + 8;
+    const TID_C: u32 = NUMBER + 16;
+
+    let mut all = Family::new();
+
+    // Grandchild thread spawned by sibling after setting PR_SET_NO_NEW_PRIVS.
+    let grandchild = all.here();
+    all.asks([PRCTL, GET_NO_NEW_PRIVS, 0], ans_nnp(MoreRights::Never));
+    all.leaves();
+
+    // Sibling thread: checks inherited values, changes each, verifies reset-to-0 timer slack.
+    let sibling = all.here();
+    // PR_GET_NAME inherits "1".
+    all.0.push(Step::Store(GOT_NAME.into(), 0));
+    all.asks([PRCTL, GET_NAME, GOT_NAME.into()], ().into());
+    all.finds_at(GOT_NAME.into(), u64::from(b'1'));
+    // PR_SET_NAME "2".
+    all.asks([PRCTL, SET_NAME, NAME2.into()], ().into());
+    all.asks([PRCTL, GET_NAME, GOT_NAME.into()], ().into());
+    all.finds_at(GOT_NAME.into(), u64::from(b'2'));
+    // PR_GET_TIMERSLACK inherits 60_001; set 60_002; reset 0 -> 60_001 (inherited default).
+    all.asks([PRCTL, GET_TIMERSLACK, 0], ans_slack(60_001));
+    all.asks([PRCTL, SET_TIMERSLACK, 60_002], ().into());
+    all.asks([PRCTL, GET_TIMERSLACK, 0], ans_slack(60_002));
+    all.asks([PRCTL, SET_TIMERSLACK, 0], ().into());
+    all.asks([PRCTL, GET_TIMERSLACK, 0], ans_slack(60_001));
+    all.asks([PRCTL, SET_TIMERSLACK, 60_002], ().into());
+    // PR_GET_KEEPCAPS inherits 1 and SECBIT_KEEP_CAPS; clear to 0.
+    all.asks([PRCTL, GET_KEEPCAPS, 0], ans_keep(KeepsRights::Yes));
+    all.asks([PRCTL, GET_SECUREBITS, 0], ans_bits(KeepsRights::Yes));
+    all.asks([PRCTL, SET_KEEPCAPS, 0], ().into());
+    all.asks([PRCTL, GET_KEEPCAPS, 0], ans_keep(KeepsRights::No));
+    all.asks([PRCTL, GET_SECUREBITS, 0], ans_bits(KeepsRights::No));
+    // PR_MCE_KILL_GET inherits MCE_EARLY; change to MCE_LATE.
+    all.asks([PRCTL, GET_MCE_KILL, 0], ans_mce(BrokenMemory::Early));
+    all.asks(
+        [PRCTL, with_a_third(SET_MCE_KILL, MCE_EARLY), MCE_KILL_SET],
+        ().into(),
+    );
+    all.asks([PRCTL, GET_MCE_KILL, 0], ans_mce(BrokenMemory::Early));
+    all.asks(
+        [PRCTL, with_a_third(SET_MCE_KILL, MCE_LATE), MCE_KILL_SET],
+        ().into(),
+    );
+    all.asks([PRCTL, GET_MCE_KILL, 0], ans_mce(BrokenMemory::Late));
+    // PR_GET_PDEATHSIG starts at 0 (not inherited); set SIGUSR2.
+    all.0.push(Step::Store(GOT_INT.into(), 99));
+    all.asks([PRCTL, GET_PDEATHSIG, GOT_INT.into()], ().into());
+    all.finds_at(GOT_INT.into(), 0);
+    all.asks(
+        [PRCTL, SET_PDEATHSIG, Signal::SIGUSR2.get().into()],
+        ().into(),
+    );
+    all.asks([PRCTL, GET_PDEATHSIG, GOT_INT.into()], ().into());
+    all.finds_at(GOT_INT.into(), Signal::SIGUSR2.get().into());
+    // PR_SET_NO_NEW_PRIVS only affects this thread and threads it spawns.
+    all.asks([PRCTL, GET_NO_NEW_PRIVS, 0], ans_nnp(MoreRights::Allowed));
+    all.asks([PRCTL, SET_NO_NEW_PRIVS, 1], ().into());
+    all.asks([PRCTL, GET_NO_NEW_PRIVS, 0], ans_nnp(MoreRights::Never));
+    all.adds_on_stack(grandchild, 3, TID_C, (FAR as u32) + 0xc00);
+    all.joins(3, TID_C);
+    all.leaves();
+
+    // Verify PR_SET_NO_NEW_PRIVS stayed 0 on the main thread when checking.
+    let begins = all.here();
+    all.0.push(Step::Store(NAME1.into(), u64::from(b'1')));
+    all.0.push(Step::Store(NAME2.into(), u64::from(b'2')));
+    all.asks([PRCTL, SET_NAME, NAME1.into()], ().into());
+    all.asks([PRCTL, SET_TIMERSLACK, 60_001], ().into());
+    all.asks([PRCTL, SET_KEEPCAPS, 1], ().into());
+    all.asks(
+        [PRCTL, with_a_third(SET_MCE_KILL, MCE_EARLY), MCE_KILL_SET],
+        ().into(),
+    );
+    all.asks(
+        [PRCTL, SET_PDEATHSIG, Signal::SIGUSR1.get().into()],
+        ().into(),
+    );
+    all.adds_on_stack(sibling, 2, TID_B, (FAR as u32) + 0x800);
+    all.joins(2, TID_B);
+    // Main thread keeps every single one of its own settings unchanged.
+    all.asks([PRCTL, GET_NAME, GOT_NAME.into()], ().into());
+    all.finds_at(GOT_NAME.into(), u64::from(b'1'));
+    all.asks([PRCTL, GET_TIMERSLACK, 0], ans_slack(60_001));
+    all.asks([PRCTL, GET_KEEPCAPS, 0], ans_keep(KeepsRights::Yes));
+    all.asks([PRCTL, GET_SECUREBITS, 0], ans_bits(KeepsRights::Yes));
+    all.asks([PRCTL, GET_MCE_KILL, 0], ans_mce(BrokenMemory::Early));
+    all.asks([PRCTL, GET_PDEATHSIG, GOT_INT.into()], ().into());
+    all.finds_at(GOT_INT.into(), Signal::SIGUSR1.get().into());
+    all.asks([PRCTL, GET_NO_NEW_PRIVS, 0], ans_nnp(MoreRights::Allowed));
+    all.ends();
+
+    alone("threads::thread_own_settings_are_per_thread", || {
+        // One CPU: each new thread waits for the CPU until its maker sleeps in `joins`.
+        let mut one = OneByOne::on(linux_with(1));
+        // Nor does its slice end before that.
+        one.host.stop_the_clock();
+        let (end, gaps) = one.goes_through(&all, begins, &[]);
+        assert_eq!(
+            end, EXITED,
+            "every per-thread prctl setting stayed per-thread"
+        );
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+
+/// `PR_SET_PDEATHSIG` fires when the *thread* that forked the child exits, even while the parent
+/// process stays alive (`getppid()` stays the parent process). It must not fire for a sibling
+/// thread's child, and `getppid()` stays unchanged until the parent process ends.
+#[test]
+fn pdeathsig_fires_when_creator_thread_ends() {
+    const SET_PDEATHSIG: u64 = 1;
+    const SIGUSR1: u64 = Signal::SIGUSR1.get() as u64;
+    const USR1_BIT: u64 = 1u64 << (SIGUSR1 - 1);
+    const HOLD_C1: u64 = FIRST;
+    const HOLD_C2: u64 = SECOND;
+    const HOLD_SIB_EXIT: u64 = THIRD;
+    const HOLD_MAIN_JOINED: u64 = THIRD + 0x10;
+    const CHILD1_ID: u32 = 2;
+    const SIB_ID: u32 = 3;
+    const CHILD2_ID: u32 = 4;
+
+    let mut all = Family::new();
+
+    // Child 1 (created by main thread): blocks SIGUSR1, sets PDEATHSIG, waits until sibling exits,
+    // verifies no SIGUSR1 is pending and ppid is still 1.
+    let child1 = all.here();
+    all.puts(&[USR1_BIT]);
+    all.does(hold_back(TAKES, 0));
+    all.asks([PRCTL, SET_PDEATHSIG, SIGUSR1], ().into());
+    all.comes_to(HOLD_C1);
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds_at(GIVES.into(), 0);
+    all.asks([GETPPID, 0, 0], Pid::FIRST.into());
+    all.ends();
+
+    // Child 2 (created by sibling thread): blocks SIGUSR1, sets PDEATHSIG, waits until sibling
+    // exits, verifies SIGUSR1 IS pending and ppid is still 1.
+    let child2 = all.here();
+    all.puts(&[USR1_BIT]);
+    all.does(hold_back(TAKES, 0));
+    all.asks([PRCTL, SET_PDEATHSIG, SIGUSR1], ().into());
+    all.comes_to(HOLD_C2);
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds_at(GIVES.into(), USR1_BIT);
+    all.asks([GETPPID, 0, 0], Pid::FIRST.into());
+    all.ends();
+
+    // Sibling thread: forks child 2, waits at HOLD_SIB_EXIT, then exits.
+    let sibling = all.here();
+    all.forks(child2, CHILD2_ID);
+    all.comes_to(HOLD_SIB_EXIT);
+    all.leaves();
+
+    let begins = all.here();
+    all.forks(child1, CHILD1_ID);
+    all.adds_on_stack(sibling, SIB_ID, NUMBER, (FAR as u32) + 0x800);
+    all.joins(SIB_ID, NUMBER);
+    all.comes_to(HOLD_MAIN_JOINED);
+    all.waits_for_a_good_one(CHILD1_ID);
+    all.waits_for_a_good_one(CHILD2_ID);
+    all.ends();
+
+    alone("threads::pdeathsig_fires_when_creator_thread_ends", || {
+        let mut host = linux_with(4);
+        for place in [HOLD_C1, HOLD_C2, HOLD_SIB_EXIT, HOLD_MAIN_JOINED] {
+            host.hold(place);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        let mut slow = Slow::new(PAGE);
+        slow.serve(&mut host, |_, _| ());
+        // All three are paused: child1 at HOLD_C1, child2 at HOLD_C2, sibling at HOLD_SIB_EXIT.
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [HOLD_C1, HOLD_C2, HOLD_SIB_EXIT]);
+        // Let sibling exit while main thread still lives (waiting in join -> HOLD_MAIN_JOINED).
+        host.let_go(HOLD_SIB_EXIT);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [HOLD_C1, HOLD_C2, HOLD_MAIN_JOINED]);
+        // Release child1, child2, and main so both children check pending/ppid and main reaps them.
+        host.let_go(HOLD_C1);
+        host.let_go(HOLD_C2);
+        host.let_go(HOLD_MAIN_JOINED);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "child2 must hear SIGUSR1 on creator thread exit while child1 does not"
+        );
+        stop(host)
     })
 }

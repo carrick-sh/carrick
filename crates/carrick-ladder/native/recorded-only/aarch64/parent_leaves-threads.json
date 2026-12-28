@@ -1,0 +1,44 @@
+{
+  "program": "parent_leaves",
+  "arch": "aarch64",
+  "program_sha256": "f70f8dc41d284885f1f18800f47fd8f818e2bd3a2af63afe69a957d82597f708",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 173,
+  "stdout_sha256": "20fcc11b16a14d7d2b4ea2e19e7b3cf46c7f92e4d949ce410c46a402be6f0f99",
+  "stdout": "a child's first thread asks for signal 34, another one for 35, and one that has left for 36. Its parent's thread leaves\n  its first thread finds waiting 2\n      34\n      35\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4314352f20774b1afb207cb33f8953feb054084a9bbfbaec41501b3dbee7fa3c",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      113,
+      124,
+      131,
+      135,
+      136,
+      167,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

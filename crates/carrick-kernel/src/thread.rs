@@ -788,6 +788,11 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
+    /// others go.
+    pub fn its_process_ends(&mut self) -> bool {
+        self.process.is_ending(&mut self.at.lend())
+    }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.
     ///

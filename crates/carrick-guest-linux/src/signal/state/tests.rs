@@ -733,8 +733,9 @@ impl Crowd {
     fn leaves(&mut self, at: &mut At<'_, Top>, who: Nth) {
         if self.live.len() > 1 {
             self.live.retain(|one| *one != who);
-            let Ok(orphan) = (self.it).loses(&mut at.lend(), who, Numbered::ByItself, |_, _| Ok::<_, core::convert::Infallible>(()));
-            self.passes_on(at, who, orphan)
+            let walk = (self.it).begins_to_leave(at, who, &mut Budget(Self::LOOKS));
+            self.keeps(walk);
+            let Ok(()) = (self.it).thread_goes(&mut at.lend(), who, Numbered::ByItself, |_, _| Ok::<_, core::convert::Infallible>(()));
         }
     }
     fn sleeps_or_wakes(&mut self, at: &mut At<'_, Top>, who: Nth) {

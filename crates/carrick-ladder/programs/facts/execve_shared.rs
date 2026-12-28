@@ -22,11 +22,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::Slice(5),
-                why: "#5329, before slice 4 closes",
-            },
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "execve_shared-parents",
                 args: &["parents"],
