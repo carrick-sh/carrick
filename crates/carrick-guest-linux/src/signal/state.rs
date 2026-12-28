@@ -1279,6 +1279,12 @@ impl<S: Sys> OfProcess<S> {
             all.each.insert(place, Nth::FIRST, its);
         })
     }
+    /// The kernel thread that this process counts as `nth`, if it still lives.
+    pub(crate) fn thread_of(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<Ref<Thread<S>>> {
+        self.all.with(at, |all, _| {
+            all.each.get(&nth).and_then(|one| one.runs.clone())
+        })
+    }
     /// Where the thread may run that this process counts as `nth`. `None` if it has gone, or is only about to come.
     pub(crate) fn runs_where(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<CpuSet> {
         self.all.with(at, |all, at| {

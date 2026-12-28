@@ -362,4 +362,10 @@ carrick_wire::mistakes! {
     BitsDontMatter => ["carrick-linux-abi whoever_has_the_same_bit_meets" says "they have no bit together"];
     /// The two small numbers of `FUTEX_WAKE_OP` have 12 bits, and the highest one is taken for 2048.
     TwelveBitsHaveNoSign => ["carrick-linux-abi a_change_is_made_and_asks" says "-1"];
+    /// The most memory that a program had is in KiB, and it hears of bytes.
+    MemoryIsCountedInBytes => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
+    /// A program hears how often it has slept where it looks how often it gave way, and the other way round.
+    TheSwitchesAreMixedUp => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
+    /// Whoever asks for its children with the low half of -1, as a C library may, asks for nobody.
+    ChildrenAreAWholeRegister => ["carrick-linux-abi whose_usage_is_an_int" says "left == right"];
 }

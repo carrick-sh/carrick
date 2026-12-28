@@ -1,5 +1,8 @@
 //! Which numbers are a clock, and what the older calls say of the time.
-use carrick_linux_abi::{Answer, ClockId, FromAnyArg, FromArg, Seconds, SleepTime, TimeVal};
+use carrick_linux_abi::{
+    Answer, ClockId, CpuClock, CpuTime::*, FromAnyArg, FromArg, Seconds, SleepTime, Tid, TimeVal,
+    Worker,
+};
 use carrick_wire::{Cursor, WallTime, bytes_of};
 
 /// Which numbers are a clock. `clocks` in `carrick-ladder` asks real Linux for most of them, and `c_library_clocks` has how the C library
@@ -44,8 +47,12 @@ fn a_number_is_a_clock_or_isnt() {
         ((1 << 28) - 1, false),
     ] {
         for kind in 0..8 {
-            let clock = may_be && kind != 3 && kind != 7;
-            is((!one << 3 | kind).into(), clock.then_some(CpuTimeOfOne));
+            let counts = [Coarse, CoarseOfTheProgram, Fine].get(kind as usize & 3);
+            let who = Tid::new(one);
+            let whose = [Worker::Process(who), Worker::Thread(who)][kind as usize >> 2];
+            let clock = counts.filter(|_| may_be);
+            let clock = clock.map(|&counts| CpuTimeOfOne(CpuClock { whose, counts }));
+            is((!one << 3 | kind).into(), clock);
         }
     }
 }

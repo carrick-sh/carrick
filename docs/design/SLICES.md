@@ -1819,6 +1819,6 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 | A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
 | Smaller findings of the second review, such as a SIGCHLD that comes too late | #4968 | most at the beginning of slice 3 |
 
-**Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. Both come with slice 4.
+**Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. The first comes with slice 5, and the second with slice 4.
 
 **What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).

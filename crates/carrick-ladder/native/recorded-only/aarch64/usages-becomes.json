@@ -1,0 +1,38 @@
+{
+  "program": "usages",
+  "arch": "aarch64",
+  "program_sha256": "cef3cd0f1611969788ad6f243ea4b50903d858190f84f4cf224f2d311a8bc32d",
+  "args": [
+    "becomes"
+  ],
+  "brings": {
+    "usages": "cef3cd0f1611969788ad6f243ea4b50903d858190f84f4cf224f2d311a8bc32d"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 189,
+  "stdout_sha256": "6557cfcae962eaefed38b055f2f619460ae6d453e1a9a9c7932faa45d42cc4c0",
+  "stdout": "it has slept 20 times and touched memory, and becomes another program\n  the process \n    has slept 1\n    has had so much memory 1\n  the thread \n    has slept 1\n    has had so much memory 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cbc3e2c24c00a44d502db9066516ccde97999f162b1c92f047b6c39bb482ac6f",
+    "noticed": [
+      64,
+      101,
+      165,
+      215,
+      221,
+      222
+    ],
+    "unnoticed": []
+  }
+}

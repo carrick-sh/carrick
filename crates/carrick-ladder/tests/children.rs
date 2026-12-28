@@ -262,6 +262,8 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         rights_back,
         both_write,
     } = shared;
+    let mut counts = counts.clone();
+    counts.kernel = rounds::without_old_entries(&counts.kernel);
     let count = |what: Count| counts.kernel[what as usize];
     let unused = count(Count::FrameUnused);
     let [pages, lists] = copied;
@@ -286,7 +288,6 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         child_was_first <= may_be_first,
         "{child_was_first} rights came back beside {rights_back}, where a child can be first at {may_be_first} pages"
     );
-    let mut counts = counts.clone();
     counts.kernel = fair;
     counts.kernel[Count::FrameUnused as usize] = 0;
     counts.kernel[Count::PageCopied as usize] -= pages;
@@ -628,7 +629,7 @@ fn a_child_that_doesnt_send_sigchld_is_as_on_linux() {
     })
 }
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
-/// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
+/// Two of them aren't as on Linux yet: slice 5 brings how much CPU time a child has used. Until then such a wait is refused, and
 /// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
 #[test]
 fn waits_say_what_linux_says() {
