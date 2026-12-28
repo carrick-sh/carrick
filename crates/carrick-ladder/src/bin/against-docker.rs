@@ -389,6 +389,7 @@ fn once_on_carrick(
     };
     let before = machine.count_so_far(Count::Call);
     let locks_before = machine.lock_stats();
+    let kinds_before = machine.piece_kinds();
     let (start, busy) = (Instant::now(), cpu_time());
     let output = machine.run(launch).and_then(Running::wait_with_output);
     let (took, cpu) = (start.elapsed(), cpu_time() - busy);
@@ -399,6 +400,17 @@ fn once_on_carrick(
     let mut row = row_stats.lock().expect("stats lock");
     row.adds(&locks_before, &after, took, cpu);
     drop(row);
+    let kinds = machine.piece_kinds();
+    let kinds = kinds.iter().map(|(name, (taken, each))| {
+        (taken - kinds_before.get(name).map_or(0, |old| old.0), *each, name)
+    });
+    let mut kinds: Vec<_> = kinds.collect();
+    kinds.sort_by(|a, b| b.cmp(a));
+    let all: u64 = kinds.iter().map(|kind| kind.0).sum();
+    println!("  PIECES {}: {all} taken in {} calls", timed.name, calls.0);
+    for (taken, each, name) in kinds.iter().filter(|kind| kind.0 * 200 > all) {
+        println!("  PIECES   {taken:>8} of {each:>4} bytes  {name}");
+    }
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Once {
         took,

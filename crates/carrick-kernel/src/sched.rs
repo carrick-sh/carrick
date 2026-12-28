@@ -235,6 +235,9 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
+    fn piece(name: &'static str, bytes: usize) {
+        crate::trace::record_piece::<Self>(name, bytes)
+    }
     /// A drain point, a look at the clock, and then others have a turn.
     ///
     /// A long change of a space may do that although it has its `change`, and a fork does too. Only somebody else in the same space

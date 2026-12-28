@@ -172,6 +172,20 @@ pub fn lock_stats(ram: &GuestRam, record: &BootRecord) -> (u64, Vec<CpuLockStats
     }
     (record.counter_hz, per_cpu)
 }
+/// Only on this measuring branch: how often each type took a piece of the heap, over all CPUs, and the bytes that one asks for.
+pub fn piece_kinds(ram: &GuestRam, record: &BootRecord) -> std::collections::BTreeMap<String, (u64, u64)> {
+    let mut all = std::collections::BTreeMap::new();
+    for (_, ring) in one_each::<TraceRing>(ram, record.trace, record.cpus) {
+        for kind in ring.kinds.iter().filter(|kind| kind.key.load(Relaxed) != 0) {
+            let name = kind.name.iter().map(|b| b.load(Relaxed)).take_while(|b| *b != 0);
+            let name = String::from_utf8_lossy(&name.collect::<Vec<_>>()).into_owned();
+            let sum = all.entry(name).or_insert((0, 0));
+            sum.0 += kind.taken.load(Relaxed);
+            sum.1 = kind.each.load(Relaxed);
+        }
+    }
+    all
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

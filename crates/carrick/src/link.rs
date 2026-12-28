@@ -156,6 +156,12 @@ impl Link {
             carrick_machine::lock_stats(&wire.ram, &wire.record)
         })
     }
+    /// Only on this measuring branch.
+    pub fn piece_kinds(&self) -> std::collections::BTreeMap<String, (u64, u64)> {
+        let wire = self.wire.get();
+        wire.map(|wire| carrick_machine::piece_kinds(&wire.ram, &wire.record))
+            .unwrap_or_default()
+    }
     /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
     /// has none.
     pub fn stumbling(&self) -> Option<&Stumbling> {

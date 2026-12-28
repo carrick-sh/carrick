@@ -50,6 +50,27 @@ pub(crate) fn record_lock<S: Sys>(rank: u8, shared: bool, wait: u64, hold: u64) 
         }
     }
 }
+/// Only on this measuring branch.
+pub(crate) fn record_piece<S: Sys>(name: &'static str, bytes: usize) {
+    use core::sync::atomic::Ordering::AcqRel;
+    let key = name.as_ptr() as u64;
+    for kind in &ring(ThisCpu::<S>::mine()).kinds {
+        let old = match kind.key.compare_exchange(0, key, AcqRel, Relaxed) {
+            Ok(_) => {
+                kind.each.store(bytes as u64, Relaxed);
+                for (to, from) in kind.name.iter().zip(name.bytes()) {
+                    to.store(from, Relaxed)
+                }
+                key
+            }
+            Err(old) => old,
+        };
+        if old == key {
+            kind.taken.fetch_add(1, Relaxed);
+            return;
+        }
+    }
+}
 pub(crate) fn record_clear<S: Sys>(ticks: u64) {
     let stats = &ring(ThisCpu::<S>::mine()).stats;
     bump(&stats.clear_count, 1);

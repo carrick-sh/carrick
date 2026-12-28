@@ -62,6 +62,7 @@ impl<T, S: Sys> Array<T, S> {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
+        S::piece(core::any::type_name::<(Self,)>(), what.size());
         let memory = Room::new(at, what)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
@@ -150,10 +151,12 @@ impl<T, S: Sys> Own<T, S> {
     fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
+        S::piece(core::any::type_name::<T>(), Self::SIZE.bytes());
         memory.heap.take(at, &memory.frames, Self::SIZE)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
+        S::piece(core::any::type_name::<T>(), Self::SIZE.bytes());
         memory.heap.take_at_once(at, &memory.frames, Self::SIZE)
     }
     fn room_after<H: MayAllocate>(

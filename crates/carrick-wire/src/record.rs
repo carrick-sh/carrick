@@ -242,6 +242,19 @@ pub struct LockStats {
     _pad: [AtomicU64; 6],
 }
 
+/// Only on this measuring branch: how often this CPU took a piece of the heap for one type.
+#[repr(C)]
+pub struct PieceKind {
+    /// Where the name lies in the kernel. Zero if nobody has this place yet.
+    pub key: AtomicU64,
+    pub taken: AtomicU64,
+    /// Bare: a count of bytes that each asks for.
+    pub each: AtomicU64,
+    pub name: [AtomicU8; 232],
+}
+/// So many types can be told apart.
+pub const PIECE_KINDS: usize = 96;
+
 /// One CPU's latest events. Interrupt handlers don't trace, so it has one writer.
 #[repr(C, align(128))]
 pub struct TraceRing {
@@ -255,6 +268,7 @@ pub struct TraceRing {
     pub entries: [Entry; 2048],
     /// Per-CPU lock, clear, fault, flush, and shared-touch counters (measurement branch).
     pub stats: LockStats,
+    pub kinds: [PieceKind; PIECE_KINDS],
 }
 
 /// Why this CPU's kernel gave up. The CPU leaf fills it for a fault in the kernel, and the panic
@@ -317,7 +331,7 @@ const _: () = {
     laid_out(Count::ALL == 28);
     laid_out(size_of::<LockStat>() == 32);
     laid_out(size_of::<LockStats>() == 640);
-    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32 + 640);
+    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32 + 640 + PIECE_KINDS * 256);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 256);
     laid_out(offset_of!(TraceRing, stats) == 256 + 2048 * 32);

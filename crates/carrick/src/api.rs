@@ -134,6 +134,11 @@ impl Machine {
     pub fn lock_stats(&self) -> (u64, Vec<carrick_machine::CpuLockStats>) {
         self.0.link.lock_stats()
     }
+    /// Only on this measuring branch.
+    #[doc(hidden)]
+    pub fn piece_kinds(&self) -> std::collections::BTreeMap<String, (u64, u64)> {
+        self.0.link.piece_kinds()
+    }
     /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
     /// kernel tells nobody: that would never come, and nobody would wake the test.
     #[doc(hidden)]

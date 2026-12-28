@@ -71,6 +71,7 @@ impl<T: Pooled> Ref<T> {
         fill: impl FnOnce(&mut T),
     ) -> Result<Ref<T>, NoMemory> {
         let pool = &pool.common;
+        (pool.note)(core::any::type_name::<T>(), pool.size.bytes());
         let piece = match (pool.take)(&mut at.lend(), pool.size) {
             Ok(piece) => piece,
             Err(why) => {
@@ -226,12 +227,14 @@ struct Common {
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
     bury: unsafe fn(NonNull<Errand>),
     live: AtomicUsize,
+    note: fn(&'static str, usize),
 }
 impl Common {
     const fn new<S: Sys>(size: Size, list: Lists) -> Common {
         Common {
             size,
             list,
+            note: S::piece,
             take: |at, size| {
                 let memory = S::memory();
                 Ok(memory.heap.take(at, &memory.frames, size)?.into_raw())
