@@ -13,6 +13,7 @@ use carrick_ladder::plant::{
     symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
+use carrick_ladder::reach::refused_calls;
 use carrick_ladder::sources::{Build, missing_somewhere, only_with, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
@@ -2100,6 +2101,88 @@ fn the_slowest_tests_are_named() {
             ("p two", Duration::from_secs(4))
         ]
     );
+}
+
+/// Whoever reads only the end of a part's log learns what it has tried.
+#[test]
+fn the_last_line_of_a_part_counts_all_that_it_tried() {
+    let line = |new_cases| {
+        let report = Report {
+            new_cases,
+            ..Report::default()
+        };
+        report.of_a_part("part 1/6", 2, 9)
+    };
+    let mistakes = "NOT A WHOLE RUN, only the part 1/6: 2 of 9 mistakes. 0 noticed, 0 left out for another CPU, 0 wrong. The other 7 belong to others, \
+                    and a landing tries them.";
+    assert_eq!(line((0, 0)), mistakes, "there is no new one");
+    let new = " It has also tried 3 of 18 cases of new programs alone, and the other parts have the rest.";
+    assert_eq!(
+        line((3, 18)),
+        format!("{mistakes}{new}"),
+        "how many new cases"
+    );
+    let all = " It has also tried all 18 cases of new programs alone.";
+    assert_eq!(
+        line((18, 18)),
+        format!("{mistakes}{all}"),
+        "how many new cases"
+    );
+}
+/// Each call of `mistakes.sh` in each workflow has to be one that this very tree understands. Once a workflow asked for a word that came to `main` only
+/// later, and nobody noticed, because somebody has to start that workflow by hand (#5074, #5092).
+///
+/// A workflow that runs the script of another commit could be right although this script refuses its call. That is wrong here all the same: it
+/// comes together with what it calls.
+#[test]
+fn every_call_of_a_workflow_is_understood() {
+    let good = "\
+jobs:
+  whole:
+    steps:
+      - run: scripts/mistakes.sh
+  mistakes:
+    strategy:
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      # - run: scripts/mistakes.sh nonsense
+      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ github.ref == 'a' && '--all' || needs.b.outputs.c == 'false' && '--near' || '' }}
+      - run: scripts/mistakes.sh aarch64-linux
+";
+    assert_eq!(refused_calls(good), [""; 0]);
+    for (part, instead, why) in [
+        (
+            "sh ${{ matrix.part }} --",
+            "sh soft-arm64 ${{ matrix.part }} --",
+            "soft-arm64",
+        ),
+        ("sh aarch64-linux", "sh soft-arm64", "soft-arm64"),
+        ("[1/2, 2/2]", "[1/2, 3/2]", "3/2"),
+        ("'--near'", "'--close'", "--close"),
+        ("${{ matrix.part }}", "${{ matrix.piece }}", "matrix.piece"),
+        ("sh aarch64-linux", "sh ${{ matrix.part", "matrix.part"),
+    ] {
+        let bad = good.replace(part, instead);
+        assert_ne!(bad, good, "{part:?} isn't there");
+        let errors = refused_calls(&bad).concat();
+        assert!(
+            errors.contains(why),
+            "it knows no such part, and nobody says so: {instead:?}: {errors:?}"
+        );
+    }
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut calls = 0;
+    for file in fs::read_dir(here).expect("our workflows") {
+        let file = file.expect("a workflow").path();
+        let text = fs::read_to_string(&file).expect("text");
+        calls += text.matches("scripts/mistakes.sh").count();
+        assert_eq!(refused_calls(&text), [""; 0], "{file:?}")
+    }
+    assert!(
+        calls > 0,
+        "no workflow calls it, so this looks in the wrong place"
+    )
 }
 
 /// GitHub starts what the workflow lists. A part that isn't there is tried by nobody, and all the others are green.
