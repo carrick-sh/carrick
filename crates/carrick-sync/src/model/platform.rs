@@ -376,9 +376,8 @@ pub fn fast_checks() -> u32 {
     FAST_CHECKS.get()
 }
 /// From now on, in this order.
-#[allow(dead_code, reason = "only the kernel's models have a scheduler")]
-pub fn set_desk(desk: Desk) {
-    DESK.set(Some(desk))
+pub fn set_desk(desk: Option<Desk>) {
+    DESK.set(desk)
 }
 pub fn set_wait_once() {
     WAIT_ONCE.set(true)
@@ -410,7 +409,7 @@ fn begin() {
     TRIES.set(0);
     FAST_CHECKS.set(0);
     WAIT_ONCE.set(false);
-    DESK.set(None);
+    set_desk(None);
     #[cfg(carrick_planted)]
     LATE_FLAG.with(|f| *f.borrow_mut() = None);
 }
