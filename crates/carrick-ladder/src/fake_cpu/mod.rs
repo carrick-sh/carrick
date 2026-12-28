@@ -1183,6 +1183,9 @@ unsafe impl Arch for FakeCpu {
     fn after_clear_tid() {
         machine().stop_if_held(Host::AFTER_CLEAR_TID, 1)
     }
+    fn after_the_last_count() {
+        machine().stop_if_held(Host::AFTER_THE_LAST_COUNT, 1)
+    }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)
     }

@@ -404,6 +404,69 @@ fn a_touch_of_a_new_page_is_counted() {
         stop(host)
     })
 }
+/// A second thread has read a page that a fork had shared, and its CPU keeps the entry. The child has gone, and the first thread gets its
+/// right to write back. No other CPU hears of that. So the second one's CPU refuses its write by the old entry, and for the program that is
+/// a fault like any other.
+#[test]
+fn a_fault_by_an_old_entry_is_counted() {
+    // Behind what `getrusage` writes: the first thread doesn't wait there yet when the second one asks.
+    const ITS_NUMBER: u32 = GIVES + 0x100;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.0.push(Step::Load(FAR));
+    all.has_used(ITSELF, &[(FAULTS, 0)]);
+    all.comes_to(THIRD);
+    all.0.push(Step::Store(FAR, 3));
+    all.has_used(ITSELF, &[(FAULTS, 1)]);
+    all.ends();
+    let begins = all.here();
+    all.maps([FAR as u32, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(FAR, 1));
+    all.forks(child, 2);
+    all.waits(2, 2);
+    all.adds(second, 3, ITS_NUMBER);
+    all.comes_to(FIRST);
+    all.0.push(Step::Store(FAR, 2));
+    all.joins(3, ITS_NUMBER);
+    alone("threads::a_fault_by_an_old_entry_is_counted", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND, THIRD] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let count = |host: &Host, what| host.counts()[what as usize];
+        // Who is still held after this one has gone on, and how often each has happened by then.
+        let mut goes_on_from = |at, what| {
+            let before = count(&host, what);
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+            let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            held.sort();
+            (held, count(&host, what) - before)
+        };
+        assert_eq!(
+            goes_on_from(SECOND, Count::Fault),
+            (vec![FIRST, THIRD], 0),
+            "the second one reads what the fork has left"
+        );
+        assert_eq!(
+            goes_on_from(FIRST, Count::RightBack),
+            (vec![THIRD], 1),
+            "the first one gets its right back"
+        );
+        assert_eq!(
+            goes_on_from(THIRD, Count::StaleRefusal),
+            (vec![], 1),
+            "the second one's CPU goes by its old entry"
+        );
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 /// The first thread works for two seconds and sleeps, and the second one for one. Then that one looks at both clocks, by their numbers.
 #[test]
 fn whose_time_a_threads_clock_shows() {

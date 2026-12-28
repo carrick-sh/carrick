@@ -9,12 +9,13 @@ use super::{
     signal::{Nth, To},
 };
 use crate::*;
+use carrick_arch::Pages;
 use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, PersonalityName, StartError};
+use carrick_wire::{End, PersonalityName, StartError, Ticks};
 use std::{any::Any, cell::RefCell};
 
 const KIN: PersonalityName = PersonalityName::of(b"kin");
@@ -30,6 +31,24 @@ pub fn leaves_with<S: Sys>(cx: &mut Cx<'_, S>, code: u32) {
     cx.end_process(Status::Exited(ExitCode::new(code).expect("a small one")).into())
 }
 
+/// Each has used something else, so that a sum says who is in it, and how often.
+pub fn used_by(who: Pid) -> Spent {
+    let never = HowOften(0);
+    Spent {
+        usage: Usage {
+            time: Used {
+                program: Ticks(0),
+                kernel: Ticks(0),
+            },
+            faults: HowOften(1 << who.get()),
+            switches: Switches {
+                slept: never,
+                gave_way: never,
+            },
+        },
+        most: Pages(0),
+    }
+}
 /// Somebody has ended this program's process, and it's still in its call.
 pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
     let alive = cx.me.word().alive().is_ok();
@@ -362,6 +381,8 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
 impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
         let how = Status::try_from(end).expect("it ends as a Linux process does");
+        self.member
+            .has_used(&mut last.at(), used_by(self.member.pid()));
         let member = self.member.clone();
         let leaves = move |at: &mut At<'_, Drain>| while !member.leaves(at, how) {};
         let now = PUT_OFF.with_borrow_mut(|all| match all {

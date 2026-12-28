@@ -488,6 +488,9 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         member.about.has_ended(&mut last.at());
         // It may have had very many children, and they go a few at a time.
         let leaves = |last: &mut LastOut<'_, S>| {
+            let its = last.spent();
+            member.has_used(&mut last.at(), its);
+            S::after_the_last_count();
             while !member.leaves(&mut last.at(), how) {
                 if !wrong!(AParentsEndNeverPauses) {
                     last.pauses()

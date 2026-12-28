@@ -196,6 +196,9 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
+    pub(crate) fn kernel(&self) -> &'static Kernel<S> {
+        self.kernel
+    }
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
@@ -655,10 +658,14 @@ impl<'a, S: Sys> Cx<'a, S> {
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
                     Ok(refusal) => {
-                        if refusal == Refusal::OldEntry {
-                            count::<S>(Count::StaleRefusal)
-                        }
-                        if !wrong!(AFaultIsntCounted) {
+                        let is_forgotten = match refusal {
+                            Refusal::Repaired => false,
+                            Refusal::OldEntry => {
+                                count::<S>(Count::StaleRefusal);
+                                wrong!(AnOldEntryIsNoFault)
+                            }
+                        };
+                        if !is_forgotten && !wrong!(AFaultIsntCounted) {
                             self.thread.share.has_got_a_page()
                         }
                     }

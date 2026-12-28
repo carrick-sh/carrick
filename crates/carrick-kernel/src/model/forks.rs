@@ -3,7 +3,9 @@
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Its, add, end_all, knows_of_its_end, launch, leaves, quit_all, runs_where, who_is},
+    family::{
+        Its, add, end_all, knows_of_its_end, launch, leaves, quit_all, runs_where, used_by, who_is,
+    },
     linux_family::{Got, Member, NotNow},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
@@ -266,7 +268,7 @@ fn a_signal_to_a_group<const ONE: bool>() {
         for number in 2..=2 + there {
             let pid = Pid::new(number).expect("a number");
             let got = its.waits(cx, Whom::One(pid), WaitOptions::from_arg(0).expect("none"));
-            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT));
+            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT), used_by(pid));
             assert_eq!(got, of_it, "how each of the group has ended")
         }
         leaves(cx, its)
