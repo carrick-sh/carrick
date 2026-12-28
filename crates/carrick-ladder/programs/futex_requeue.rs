@@ -9,16 +9,16 @@
 //! - `futex_requeue processes` asks about sleepers of another process.
 //! - `futex_requeue stopped` stops a sleeper that was moved, and lets it go on.
 //!
-//! **A wait may begin again, whatever the program does.** Whoever stops a process for a moment from outside, as a debugger does, ends its
-//! waits. Each begins again with the address that it was called with. So a sleeper that was moved is back at its first number (#5379).
-//! `stopped` makes that happen. The others say the same with it and without:
-//!
-//! - Whoever moves sleepers says first where they belong from now on ([`moves`]), and changes the number that they leave. A wait that begins
+//! **A wait may begin again, whatever the program does.** Whoever stops a process from outside for a moment ends its waits, and each begins
+//! again with the address of its call. So a sleeper that was moved is back at its first number (#5379), and `stopped` makes that happen. The
+//! others say the same with it and without:
+//! - Whoever moves sleepers says first where they belong ([`Asleep::moves`]), and changes the number that they leave. A wait that begins
 //!   again there says EAGAIN, and the sleeper goes where it belongs by itself. Each user of a condition variable has such a loop.
-//! - Somebody on that way sleeps nowhere for a moment. So [`Asleep::places`] waits until each one is asleep or has come back, and whoever
-//!   wakes them does so until it has reached all.
+//! - Such a one sleeps nowhere for a moment. So [`Asleep::places`] waits until each is asleep or back, and a last wake is tried until all are.
 //!
-//! One thing is left: what a single call answers that finds sleepers, if one of them is on its way at that moment.
+//! **One thing is left: what a single call answers that finds sleepers,** as in `moved 2`. It finds one fewer if one is on its way just then.
+//! With one stop in each run that was 30 in 25,227 runs of the threads. On GitHub's machines something stops a program about once in 500,000
+//! runs, so that is one in a few hundred million. If a record from Linux ever has such a number, this is why. Carrick has no such stop.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -222,8 +222,8 @@ fn wake_bits(word: &AtomicU32, bits: u64) -> i64 {
     call(FUTEX, [at(word), WAKE_BITSET | PRIVATE, ALL, 0, 0, bits])
 }
 
-/// It sleeps until a moment by the clock. If its call begins again, it still ends at that moment and says the same. Moving it has to come before that. A slow machine may be later, and then the next one has four
-/// times as long.
+/// It sleeps until a moment by the clock. Moving it has to come before that. A slow machine may be later, and then the next one has four
+/// times as long. If its call begins again, it still ends at that moment and says the same.
 fn keeps_its_time() {
     title(b"it has a time limit, and is moved");
     let mut limit = 4_000_000;
