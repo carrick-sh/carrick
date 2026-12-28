@@ -6,20 +6,22 @@ use carrick_kernel::{
     drain_here, run, run_with,
 };
 use carrick_ladder::{
-    alone::alone,
+    alone::{alone, stops},
     barrier::Barrier,
     fake_cpu::{Asked, FakeCpu, Setup, Step},
     hosted::{DONE, EXITED, LEAVE, boot_with, code, kill, launch_as, refused, stop},
     toy::load_code,
 };
 use carrick_mem::{
-    Bytes, Counted, NoMemory, Pool, Pooled, Ref, Space, Sys, Transfer, UserRange, as_dyn,
+    Bytes, Counted, NoMemory, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, Transfer,
+    UserRange, as_dyn,
 };
 use carrick_sync::{
-    Alerts, At, Current, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
+    Alerts, At, ContainerL, Current, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top,
+    Until,
 };
 use carrick_wire::{
-    Atomics, BootRecord, Count, CrashRecord, End, HostError, How, JobId, News, Offer,
+    Atomics, BootRecord, Count, CrashRecord, End, Entry, Event, HostError, How, JobId, News, Offer,
     PersonalityName, Request, StartError, TraceRing,
 };
 use std::{
@@ -27,7 +29,7 @@ use std::{
     iter,
     mem::take,
     sync::{
-        Mutex, OnceLock,
+        LazyLock, Mutex, OnceLock,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -101,23 +103,25 @@ impl Row<'_, '_, '_> {
 
 /// Runs the kernel with these, until its first thread is done and nobody has anything to do.
 fn runs(name: &str, it: Test) {
-    alone(name, || {
-        let cpus = it.cpus;
-        assert!(TEST.set(it).is_ok(), "one test in a process");
-        let setup = Setup {
-            cpus,
-            ram: 16 << 20,
-            drain: |_| unreachable!("the kernel has its own"),
-        };
-        let (code, _) = FakeCpu::boot(setup, |record, cpu| {
-            if cpu == CpuId(0) && test().runs_clock {
-                FakeCpu::let_the_clock_run()
-            }
-            RECORD.get_or_init(|| record);
-            run_with::<FakeCpu>(record, cpu, add, first, quiet)
-        });
-        assert_eq!(code, HaltCode::DONE, "{}", last_words());
-    })
+    alone(name, || boots(it))
+}
+/// The same, in a process that is there for it alone.
+fn boots(it: Test) {
+    let cpus = it.cpus;
+    assert!(TEST.set(it).is_ok(), "one test in a process");
+    let setup = Setup {
+        cpus,
+        ram: 16 << 20,
+        drain: |_| unreachable!("the kernel has its own"),
+    };
+    let (code, _) = FakeCpu::boot(setup, |record, cpu| {
+        if cpu == CpuId(0) && test().runs_clock {
+            FakeCpu::let_the_clock_run()
+        }
+        RECORD.get_or_init(|| record);
+        run_with::<FakeCpu>(record, cpu, add, first, quiet)
+    });
+    assert_eq!(code, HaltCode::DONE, "{}", last_words());
 }
 /// What any CPU has left in its crash record.
 fn last_words() -> String {
@@ -547,6 +551,164 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     runs("a_cpu_that_wakes_waits_for_the_one_that_looks", it)
 }
 const STAYS: &str = "a CPU has left, and another one looks at everything";
+
+/// What these tests keep under a lock.
+struct Something;
+impl Law for Something {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl State for Something {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "something that nobody waits for";
+    fn ready(&self, _: &(), _: &()) -> bool {
+        false
+    }
+    fn take(&mut self, _: &(), _: &()) {}
+}
+/// It has a lock of its own.
+static OBJECT: LazyLock<Gate<Something, ObjectL, Machine>> = LazyLock::new(|| Gate::new(Something));
+/// Under the kernel's one lock.
+static KERNELS: LazyLock<Gate<Something, ContainerL, Machine>> =
+    LazyLock::new(|| Gate::new(Something));
+
+/// While one CPU looks at everything, no other one may change an object. An object has a lock of its own, so that lock has to ask too.
+#[test]
+fn whoever_takes_an_objects_lock_asks_for_a_check() {
+    let it = Test {
+        first: |row| sleep_until(row.at, row.me, FakeCpu::now().0 + FakeCpu::HZ / 1_000),
+        audit: || {
+            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            while !FakeCpu::sleeps(other) {
+                thread::yield_now()
+            }
+            FakeCpu::as_if_on(other, || {
+                // SAFETY: that CPU sleeps, so nothing is held there.
+                #[expect(clippy::disallowed_methods, reason = "as if on that one's stack")]
+                let at = &mut unsafe { At::enter() };
+                OBJECT.with(at, |_, _| panic!("{STAYS}, and changes an object"))
+            })
+        },
+        runs_clock: true,
+        ..PLAIN
+    };
+    stops(
+        "whoever_takes_an_objects_lock_asks_for_a_check",
+        "IDLE: a CPU goes on while another one looks at everything",
+        || boots(it),
+    )
+}
+/// Takes so many steps through some list.
+fn steps(how_many: u32) {
+    (0..how_many).for_each(|_| Machine::step())
+}
+const TOO_LONG: &str = "LOCK: too many steps in one hold";
+#[test]
+fn an_objects_hold_counts_its_steps() {
+    let it = Test {
+        first: |row| {
+            OBJECT.with(row.at, |_, _| steps(STEPS_IN_ONE_HOLD));
+            OBJECT.with(row.at, |_, _| steps(STEPS_IN_ONE_HOLD + 1));
+            panic!("nobody has counted them")
+        },
+        ..PLAIN
+    };
+    stops("an_objects_hold_counts_its_steps", TOO_LONG, || boots(it))
+}
+/// Whoever waits for the kernel's lock waits for all that its holder does meanwhile, also with an object.
+#[test]
+fn a_hold_counts_what_is_done_with_an_object() {
+    let it = Test {
+        first: |row| {
+            // Each hold begins at 0.
+            for _ in 0..2 {
+                KERNELS.with(row.at, |_, at| {
+                    steps(STEPS_IN_ONE_HOLD / 2);
+                    OBJECT.with(at, |_, _| steps(STEPS_IN_ONE_HOLD / 2))
+                })
+            }
+            KERNELS.with(row.at, |_, at| {
+                steps(STEPS_IN_ONE_HOLD / 2);
+                OBJECT.with(at, |_, _| steps(STEPS_IN_ONE_HOLD / 2 + 1))
+            });
+            panic!("nobody has counted them")
+        },
+        ..PLAIN
+    };
+    let name = "a_hold_counts_what_is_done_with_an_object";
+    stops(name, TOO_LONG, || boots(it))
+}
+/// A CPU says that a page is on its way only after the last count on it has gone. Nothing may make that moment long, such as whatever
+/// somebody does with an object. Under the kernel's lock, nobody who wants memory could look anyway.
+#[test]
+fn no_page_ends_while_an_object_is_locked() {
+    let it = Test {
+        first: |row| {
+            let page = Machine::memory().frames.take(row.at).expect("room");
+            KERNELS.with(row.at, |_, _| drop(page));
+            let page = Machine::memory().frames.take(row.at).expect("room");
+            OBJECT.with(row.at, |_, _| drop(page));
+            panic!("the page went, and nobody has said a word")
+        },
+        ..PLAIN
+    };
+    stops(
+        "no_page_ends_while_an_object_is_locked",
+        "PAGE: its last count goes while an object is locked",
+        || boots(it),
+    )
+}
+/// One CPU has the kernel's lock and is through with an object, and another one waits for the kernel's lock. That one notes who has it.
+/// Nobody waits for the object.
+#[test]
+fn an_objects_lock_isnt_the_kernels() {
+    static WANTS_IT: AtomicBool = AtomicBool::new(false);
+    static IS_HELD: AtomicBool = AtomicBool::new(false);
+    fn waits(on: &TraceRing) -> usize {
+        let entries = on.entries.iter();
+        let is_one = |entry: &&Entry| entry.event.load(Acquire) == Event::WaitsForLock as u32;
+        entries.filter(is_one).count()
+    }
+    let it = Test {
+        first: |row| {
+            let other = row.launch(0);
+            while !WANTS_IT.load(Acquire) {
+                thread::yield_now()
+            }
+            let its_ring = usize::try_from(1 - FakeCpu::cpu().id.0).expect("0 or 1");
+            let its_ring = each_cpus::<TraceRing>(|record| record.trace).nth(its_ring);
+            let its_ring = its_ring.expect("there are two");
+            let before = waits(its_ring);
+            KERNELS.with(row.at, |_, at| {
+                OBJECT.with(at, |_, _| ());
+                IS_HELD.store(true, Release);
+                while !KERNELS.others_want_it(at) {
+                    spin_loop()
+                }
+                // It has looked many times before it stands in line, and it notes that only once.
+                let noted = waits(its_ring) - before;
+                assert_eq!(noted, 1, "how often it has noted who has the lock");
+                OBJECT.with(at, |_, at| {
+                    let wanted = OBJECT.others_want_it(at);
+                    assert!(!wanted, "a CPU waits for another lock, and not here")
+                })
+            });
+            row.end_of(&other);
+        },
+        program: |cx, _| {
+            // The other thread doesn't give up its CPU, and neither does this one. So each has one of the two.
+            WANTS_IT.store(true, Release);
+            while !IS_HELD.load(Acquire) {
+                thread::yield_now()
+            }
+            KERNELS.with(&mut cx.at, |_, _| ());
+            Err(StartError::BadProgram)
+        },
+        ..PLAIN
+    };
+    runs("an_objects_lock_isnt_the_kernels", it)
+}
 
 /// First, one CPU sleeps on an alarm an hour ahead while the other sleeps with none, so the last CPU to sleep has to
 /// check the other's clock (`OnlyItsOwnClockCounts`), and `audit` skips the clock to wake it. Then, one CPU's alarm

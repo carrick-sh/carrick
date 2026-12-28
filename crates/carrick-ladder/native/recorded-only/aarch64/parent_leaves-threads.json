@@ -1,7 +1,7 @@
 {
   "program": "parent_leaves",
   "arch": "aarch64",
-  "program_sha256": "f70f8dc41d284885f1f18800f47fd8f818e2bd3a2af63afe69a957d82597f708",
+  "program_sha256": "8b8a365294f04e35c4cf8fd0e986df553498f45ae9b4a16e2ce9ef940c3d4564",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4314352f20774b1afb207cb33f8953feb054084a9bbfbaec41501b3dbee7fa3c",
+    "by_sha256": "f6f07b5b57355b565b7863772ba7c454afca517bf34e5aced28882f987bee48d",
     "noticed": [
       57,
       59,

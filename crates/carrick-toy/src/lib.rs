@@ -589,11 +589,12 @@ impl<S: Sys> ToyThread<S> {
             }
             coming.fetch_add(1, Relaxed);
         }
+        let gate = token;
         let look = |token: &mut Token, at: &mut At<'_, ObjectL>| {
             let others = coming.fetch_sub(1, Relaxed) > 1;
             if others && !token.ready(&(), &self.number) {
                 refuses.store(true, Relaxed);
-                while !ThisCpu::<S>::others_want_the_lock(at) {
+                while !gate.others_want_it(at) {
                     spin_loop()
                 }
                 refuses.store(false, Relaxed);

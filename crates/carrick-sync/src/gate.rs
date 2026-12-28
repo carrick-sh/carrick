@@ -560,6 +560,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         })
     }
 
+    /// Another CPU stands in line at the lock of this gate, and goes first once the caller lets go of it. For whoever holds it, so
+    /// that a test can bring two CPUs together here.
+    pub fn others_want_it(&self, at: &At<'_, L>) -> bool {
+        self.inner.others_want_it(at)
+    }
     /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
     pub fn with<H: Level, R>(
         &self,

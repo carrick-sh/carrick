@@ -180,7 +180,7 @@ I read all of `carrick-kernel`, `carrick-mem`, `carrick-files`, `carrick-sync`, 
 | **L4** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::beside` | No | right as it is | `beside` makes a thread of the same `LinuxProcess`, and names each part, so a new part can't be forgotten | 4.4 (done) |
 | **L5** | No longer stands | `carrick-guest-linux/src/family.rs`: `Person::Thread`, `Member::expects_a_thread` | No | right as it is | Threads and processes take their numbers from the same row. `threads::a_threads_number_names_its_process` | 4.4 (done) |
 | **L6** | No longer stands | `carrick-guest-linux/src/family.rs`: `Known::takes_a_number`, `Known::people` | **Yes** (`Map<Pid, Number<S>, S, Row<Pid>>` with `lowest_free`) | right as it is | Free-number lookup is now O(log N) down the tree (`lowest_free`) rather than a linear scan | – |
-| **L7** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::ending`; `carrick-guest-linux/src/farewell.rs`: `says_farewell` | No | right as it is | It clears the word and wakes one who waits there, and gives its number back last. `threads::a_threads_number_goes_last`; planted: `TheNumberGoesFirst` | 4.6 (done) |
+| **L7** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxThread::ending`; `carrick-guest-linux/src/farewell.rs`: `says_farewell` | No | right as it is | It clears the word and wakes one who waits there, and gives its number back after that, in the hold in which the thread itself goes. If a child wants a signal then, that is after the last one has it. `threads::a_threads_number_goes_last`, `threads::a_leaving_threads_number_goes_for_all_at_once`, the model `a_number_goes_with_its_thread`; planted: `TheNumberGoesFirst`, `ANumberOutlivesItsThread` | 4.6 (done) |
 | **L8** | No longer stands | `carrick-guest-linux/src/linux.rs`: `LinuxProcess::ending` | No | right as it is | Only the last thread out calls it (K5), so nobody else still runs in the process | 4.3 (done) |
 | **L9** | No longer stands | `carrick-guest-linux/src/start.rs`: `set_tid_address`; `carrick-guest-linux/src/process.rs`: `OfThread::will_clear` | No | right as it is | It keeps the address for the thread's end. The program `set_tid_address` | 4.6 (done) |
 | **L10** | No longer stands | `carrick-guest-linux/src/family.rs`: `Person::{Lives, Thread}`, `Member::{sets_robust_list, robust_list, take_robust_list}`; `carrick-guest-linux/src/start.rs`: `set_robust_list`, `get_robust_list`; `carrick-guest-linux/src/farewell.rs`: `says_farewell`, `walk_robust_list`; `carrick-kernel/src/model/futexes.rs`: `two_at_a_word_that_dies` | Per-thread head, exit/`execve` walk, `robust_ends`, `robust_ends-lists`, `robust_next`, `futex-robust` (`Due::AlreadyIn(Slice(4))`), `robust::the_mark_comes_before_the_wake`, and model `two_at_a_word_that_dies` (`Some(3)`, `MarkAfterWake`) are here; `robust_killed` kills 1,000 threads that each hold a mutex, and another process finds every one of them marked and takes it | right as it is | Each thread has its own robust list head in `Known::people`; exiting and `execve` walk it (up to 2,048 entries + `pending`), mark owned locks `FUTEX_OWNER_DIED` (even when `entry.next` is unreadable, then stop without `pending`), and wake non-private sleepers. At an `execve` by another thread than the first the list goes with the thread to its new number | 4.6 (done) |
@@ -268,7 +268,7 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 
 ### 3.5 The kernel lock
 
-**What is there.** All spinlocks are one lock (`KernelLock`, `sched.rs:241–257`). Above it are locks that a thread sleeps for. The numbers are the order in which they are taken, and the compiler checks it.
+**What is there.** Each object has a lock of its own, and so has each node that waits. All other spinlocks are one lock (`KernelLock` in `sched.rs`). Above it are locks that a thread sleeps for. The numbers are the order in which they are taken, and the compiler checks it.
 
 | Level | Guards | Kind |
 |---|---|---|
@@ -276,10 +276,11 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 | `LayoutL` 20 | a space's list of mappings and its pages | sleeps. Its holder may wait only for a flush |
 | `FamilyL` 30, `SignalsL` 40 | Linux's numbers and relatives; a process's signals | the one lock |
 | `ContainerL` 45, `MembersL` 50 | who is in a container; the threads of a process, and its phase | the one lock |
-| `ObjectL` 60 | gates of all kinds, descriptors, *and this slice's futex buckets* | the one lock |
+| `ObjectL` 60 | gates of all kinds, descriptors, *and this slice's futex buckets* | a lock for each object |
 | `PagesL` 75, `TablesL` 80 | an object's pages; page-table entries | the one lock |
 | `TimerL` 85, `CpuL` 90 | a CPU's times; the run queue | the one lock |
-| `HeapL` 95, `NodeL` 100 | free memory; the result of a waiting object | the one lock |
+| `HeapL` 95 | free memory | the one lock |
+| `NodeL` 100 | the result of a waiting object | a lock for each node |
 
 **This slice adds no level and changes no order.** 5.1 has the new pairs.
 
@@ -305,19 +306,20 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 4. **A futex's bucket.** glibc's and musl's locks touch the kernel only if two threads want one at the same moment.
 5. **`HeapL`:** all CPUs take frames from one place.
 
-**What has to be split now: nothing. But the one lock won't live long** (owner and director, 26 Dec). Two rules follow.
+**`ObjectL` and `NodeL` have been split off** (4.14), and more may follow (owner and director, 26 Dec). Two rules follow.
 
-**1. Nothing new may rest on "there is only one lock".** Three places do today. A piece that needs a fourth asks first.
+**1. Nothing new may rest on "there is only one lock".** Two places do today. A piece that needs another one asks first.
 
 | Place | What it takes for granted | What it needs with several locks |
 |---|---|---|
-| Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. No other CPU does anything without that same lock, so what they have counted stands still | A CPU that has woken goes on only after it has asked the run queue. It does ask today (`wake_up`), so this needs a proof, and maybe no change |
+| Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. A CPU counts as asleep only once its list of things to do is empty, and it says so in a hold of that lock. After that it touches only what is its own until it has had the same lock again (`wake_up`). So whatever it has counted, in objects too, was done before, and we see it | Nothing for an object's lock: the proof on the left doesn't ask which locks a CPU takes while it's awake. If the run queue is split, the locks of all queues, in order |
 | The idle check: `sleep`, `Checker` (`sched.rs`), and `Timers::has_a_waiter` with `look_beside` (`carrick-sync`) | The last CPU that goes to sleep looks at every other CPU's clock, and begins its check, in one hold. Nobody can change any of it meanwhile | The locks of all run queues, in order. And each clock says for itself whether anybody waits there. The compiler refuses `look_beside` as soon as that lock is another one |
-| How tests bring two CPUs together: `others_want_the_lock` (`sched.rs`) | Whoever stands in line stands at this lock | The name of a lock |
+
+A third one asks the right lock already: tests bring two CPUs together with `Gate::others_want_it`, which looks for a line at that gate's own lock, whichever it is.
 
 A comment, a count or a test that says "the kernel's one lock" doesn't rest on it, as long as it stays true with several. "How many spinlocks does this take" does. "How often does it take *the* lock" doesn't.
 
-What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with one lock and with one for each gate *(code)*.
+What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with the locks as the kernel has them and with one for each gate *(code)*.
 
 **2. When it is split, and what goes first.** The design's rule stands (`DESIGN.md`, 6.2): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. So this is the order of steps:
 
@@ -333,7 +335,7 @@ What already holds with many locks: the gates, a requeue between two of them, a 
 |---|---|---|---|
 | 2.87 µs | 1.54 µs | 1.23 µs | 0.66 µs |
 
-One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And none of the three places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this was measured. **After step 1 it no longer holds:** a new page takes fewer holds of other levels now, so for processes nearly all that is left are holds of `HeapL`, and they wait for each other.
+One lock more took away four fifths of what all of them together do. It is the last but one in the order, so of all spinlocks only `NodeL` may be taken under it. And neither of the two places above is about it: a CPU that has counted a frame stands still because of the run queue. The design had the run queues first and memory last. That was a guess, and this was measured. **After step 1 it no longer holds:** a new page takes fewer holds of other levels now, so for processes nearly all that is left are holds of `HeapL`, and they wait for each other.
 
 ---
 
@@ -1102,7 +1104,7 @@ fn comes_back(&self, cx: &mut Cx<'_, S>, moved: bool);
 
 **What is decided:** the design's two rules (3.5), and one that I add: *if `sort` with four threads takes more than half as long as with one, and the lock is the reason, that's a reason too.* On real Linux, on a busy machine, it took 1.10 to 1.65 s against 1.66 to 2.70 s *(asked)*.
 
-**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the three places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md`, the "Stop if" of slice 4). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
+**If a rule says "split",** it's one pull request for each level, and the counts name which (3.5). It takes care of the places in 3.5 before it lands. *Stop if* it changes any caller outside `carrick-sync` (`DESIGN.md`, the "Stop if" of slice 4). The scheduler doesn't count as one, because the lock itself is in `sched.rs`. If no rule says it, the numbers are written down here, and slice 5 measures again. The design's alarm stays: "Slice 5 closes with it still over the 10% mark".
 
 *Tests:* a lock that is held on purpose is counted with its level and time. *Planted:* `NobodyCountsAWait`, `AFreeLockIsCounted`.
 
@@ -1160,6 +1162,23 @@ Trials on branches that never land say why. Each number is the median of one tur
 | **the split and the kept page** | **0.20, 0.22** | **0.72, 0.65** | **7.3 to 7.5** |
 
 Others had some of our CPUs in the first two turns of `main` and in the second one of the split. No loom ran on these branches, so they say what the steps bring, and not that they are right.
+
+**The split as it was built** has its loom models, and brings what the trial promised. Measured on 2026-12-28 by turns with `main` at 1a45386e37, on KVM on x86-64 with 8 CPUs, without counters. Each number is the median of one turn of ten runs, in seconds:
+
+| | `main` | the split |
+|---|---|---|
+| **`bytes-8-alone`** | 6.96, 8.60, 8.34 | **2.26, 2.29, 2.20** |
+| the same, times Docker's median | 28, 27, 23 | 7.5, 6.9, 8.8 |
+| the same, rate against one | 0.2 to 0.3 | 0.8 |
+| `bytes-1-alone` | 0.97, 0.97, 1.02 | 0.86, 0.96, 0.90 |
+| `shells-8` | 3.80, 3.80, 3.81 | 2.80, 2.89, 3.04 |
+| `pipelines-8` | 1.29, 1.40, 1.31 | 0.99, 1.20, 1.12 |
+| `reads-8` | 4.76, 5.53, 5.34 | 3.34, 3.50, 3.69 |
+| `pairs-4` | 0.24, 0.39, 0.33 | 0.33, 0.30, 0.32 |
+| `contended` | 0.98, 1.42, 1.69 | 1.53, 0.91, 0.96 |
+| `forks-beside-maps` | 0.75, 0.88, 1.03 | 0.82, 0.72, 0.76 |
+
+The first five rows got faster in each turn. The last three differ more among their own turns than between the two sides, and in some of those turns other machines had part of our CPUs. So the split alone isn't fast enough: the design asks for 3 times the rate of one. That's what the kept page is for. No Mac has measured any of this yet.
 
 **What the numbers of 2026-12-27 don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
 

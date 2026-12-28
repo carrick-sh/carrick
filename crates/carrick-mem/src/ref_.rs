@@ -241,6 +241,7 @@ impl Common {
                 unsafe { S::memory().heap.give(at, piece, size) }
             },
             bury: |errand| {
+                #[expect(clippy::disallowed_methods, reason = "the mistake is just that")]
                 if wrong!(ADropEndsItAtOnce) {
                     // SAFETY: none. That's the mistake.
                     unsafe {

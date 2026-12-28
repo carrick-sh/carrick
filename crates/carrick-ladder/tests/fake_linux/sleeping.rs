@@ -434,7 +434,7 @@ fn notify_wall_clock(host: &mut Host) {
 /// wakes it at once (0 more ticks), while a monotonic sleeper beside it stays asleep.
 ///
 /// No mistake: end-to-end witness for `WallNumberIgnored` (which is already checked by
-/// `carrick-kernel model::wall::one::a_setting_beside_going_to_sleep`).
+/// `carrick-kernel model::wall::ships::a_setting_beside_going_to_sleep`).
 #[test]
 fn a_wall_sleep_wakes_at_once_on_a_jump_ahead() {
     alone(

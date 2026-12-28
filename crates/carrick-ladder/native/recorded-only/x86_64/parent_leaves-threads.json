@@ -1,7 +1,7 @@
 {
   "program": "parent_leaves",
   "arch": "x86_64",
-  "program_sha256": "1c1e92e04ac270631d9544d07ec8e4a42c0d31559ce66e6baf2390751fca469a",
+  "program_sha256": "f772b637ce141a0819af00fd6b0f4a127fbf64fc9d7354260970b9a13c3c2af8",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a2c2adc29e065826394197e9afcfdb62223c2dfd908e90fb84bd11f328792f7c",
+    "by_sha256": "06b6443a317f081f9ea16829cb46b50dfbfc9981530ec67dfb3a201a7e1437ab",
     "noticed": [
       0,
       1,
