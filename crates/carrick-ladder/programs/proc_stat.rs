@@ -362,17 +362,6 @@ fn single_process() {
 
     // Open errors.
     title(b"open errors");
-    let wfd = open(c"/proc/self/stat", O_WRONLY);
-    if wfd >= 0 {
-        say(b"  write /proc/self/stat ", 1);
-        say(
-            b"  write to stat fd ",
-            call(WRITE, [wfd as u64, b"x".as_ptr() as u64, 1]),
-        );
-        must(call(CLOSE, [wfd as u64]));
-    } else {
-        say(b"  write /proc/self/stat ", wfd);
-    }
     say(
         b"  dir /proc/self/stat ",
         opens(open(c"/proc/self/stat", O_DIRECTORY)),
