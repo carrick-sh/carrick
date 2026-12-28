@@ -370,6 +370,9 @@ pub fn whole(scenario: impl FnOnce()) {
     finish()
 }
 fn begin() {
+    // Loom shows whoever uses a lazy static all that its maker had done by then. So if the first CPU that wants the lock made it, the
+    // others would see what that CPU had done without any lock, and the models would miss it (`ALockHeldIsEveryLock`).
+    let _: &Mutex<()> = &KERNEL;
     for (at, layout) in GRAVES.take() {
         // SAFETY: a box's memory, whose value is gone.
         unsafe { dealloc(at, layout) }
