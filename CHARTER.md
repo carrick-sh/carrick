@@ -155,6 +155,8 @@ straight after the proof.
   it gives way (owner, 2026-12-27). The trial and the real work both stand on
   Windows libraries that we write ourselves (owner, 2026-12-24).
 - A C interface.
+- A small init process that whoever starts a container can ask for, like
+  `docker run --init`. It comes after slice 5 (owner, 2026-12-28, #5376).
 
 ## Guarding against the second-system trap
 
