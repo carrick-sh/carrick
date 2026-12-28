@@ -1257,6 +1257,13 @@ carrick_wire::mistakes! {
             says "no memory, and a CPU kept both halves of a page",
         "carrick-kernel model::pieces::ships::a_cpu_without_a_bit_keeps_no_piece"
             says "no memory, and a CPU kept both halves of a page"];
+    /// No CPU ever keeps a piece. So each one takes the kernel's lock twice.
+    EachPieceGoesToAll => [
+        "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
+            says "how often `open` takes the kernel's lock"];
+    /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of
+    /// nothing.
+    EachLookBeginsAPocket => ["carrick-ladder a_long_wish_asks_each_busy_cpu_once" says "questions, and the CPU was busy"];
     /// A CPU says that its pocket is empty, and gives the pieces back only then. A page may come of them that nobody waits for.
     PagesGoBeforePieces => [
         "carrick-kernel model::pieces::many::two_pockets_have_pieces_of_one_page"

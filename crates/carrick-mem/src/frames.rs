@@ -1212,11 +1212,13 @@ impl<S: Sys> Frames<S> {
         self.asks_pocket.load(Relaxed) != 0
     }
     /// The same if another CPU has asked for it. That's for `catch_up`, which comes here after each look at what others want.
-    pub fn empty_pocket_if_asked(&self, at: &mut At<'_, Drain>) {
-        let cpu_bit = PocketCpus::of(S::A::cpu().id).0;
-        if self.asks_pocket.load(Relaxed) & cpu_bit != 0 {
-            self.empty_pocket(at);
+    /// True if somebody has.
+    pub fn empty_pocket_if_asked(&self, at: &mut At<'_, Drain>) -> bool {
+        if wrong!(EachLookBeginsAPocket) {
+            self.free.with(at, |free, _| self.begins_a_pocket(free))
         }
+        let cpu_bit = PocketCpus::of(S::A::cpu().id).0;
+        self.asks_pocket.load(Relaxed) & cpu_bit != 0 && self.empty_pocket(at)
     }
     /// Whether at least one thread stands in `free.line`.
     #[cfg(not(target_os = "none"))]

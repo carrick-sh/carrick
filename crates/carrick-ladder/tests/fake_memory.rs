@@ -37,8 +37,8 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, PocketCpus, Pool,
-    Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
+    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pieces, PocketCpus,
+    PocketSize, Pool, Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -53,6 +53,7 @@ use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
+    hint::spin_loop,
     iter, mem,
     ops::{ControlFlow, Range},
     ptr::null_mut,
@@ -60,7 +61,7 @@ use std::{
     sync::{
         Condvar, LazyLock, Mutex,
         atomic::{
-            AtomicPtr, AtomicU32,
+            AtomicBool, AtomicPtr, AtomicU32, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
             fence,
         },
@@ -6139,6 +6140,148 @@ fn a_page_begins_no_pocket_while_memory_is_short() {
         })
     })
 }
+
+/// Each piece in a pocket may be the only one of its page that isn't free. Even then all pockets together keep less than a quarter of the memory. A
+/// machine without a quarter of a mebibyte for each CPU has none.
+#[test]
+fn a_pocket_is_a_small_part_of_the_memory() {
+    /// 64 to 4,096 bytes.
+    const SIZES: usize = 7;
+    for cpus in 1..=64 {
+        for share in 0..100 {
+            // It isn't always a whole number of pages for each CPU.
+            let all = Pages(16 * cpus * share + 15);
+            let size = PocketSize::of(all, cpus as u32);
+            let most = cpus * (size.pages.0 + SIZES * size.pieces.0);
+            assert!(
+                most * 4 < all.0,
+                "a machine with {cpus} CPUs and {all:?} has {most} pages in pockets"
+            );
+            assert_eq!(
+                size == PocketSize::NONE,
+                share < 8,
+                "a machine with {cpus} CPUs and {all:?} has pockets"
+            );
+        }
+    }
+    assert_eq!(PocketSize::of(Pages(1 << 20), 8).pieces, Pieces(16));
+}
+
+/// Two halves of a page are in CPU 1's pocket, and the heap needs no more pages of that size. Whoever counts what is free waits until that page is
+/// back too. Otherwise two counts would differ though nobody has more than before.
+#[test]
+fn what_is_in_a_pocket_counts_as_free() {
+    alone("what_is_in_a_pocket_counts_as_free", || {
+        on(2, 8 << 20, 1, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let half = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 2048]).expect("room");
+            if is_first {
+                // The heap keeps four such pages whatever happens.
+                let keeps: Vec<_> = (0..8).map(|_| half(cx)).collect();
+                drop(keeps);
+                cx.drain();
+                BEFORE.store(frames.free(&mut cx.at.lend()).0, Relaxed);
+                OneEach::keeps(Pieces(4))
+            }
+            cx.meet();
+            if !is_first {
+                // The first drain begins the pocket.
+                let all: Vec<_> = (0..10).map(|_| half(cx)).collect();
+                drop(frames.take(&mut cx.at).expect("room"));
+                cx.drain();
+                drop(all);
+                cx.drain()
+            }
+            cx.meet();
+            if is_first {
+                assert!(frames.pocket_mask(&mut cx.at).has(CpuId(1)), "it has none");
+                let free = loop {
+                    if let Some(free) = frames.free_without_pockets(&mut cx.at.lend()) {
+                        break free;
+                    }
+                    spin_loop()
+                };
+                let before = Pages(BEFORE.load(Relaxed));
+                assert_eq!(free, before, "a page in a pocket isn't counted");
+                IS_OVER.store(true, Release)
+            } else {
+                while !IS_OVER.load(Acquire) {
+                    let _ = frames.empty_pocket_if_asked(&mut cx.at.lend());
+                    spin_loop()
+                }
+            }
+            cx.meet();
+            if is_first {
+                OneEach::keeps(Pieces(0))
+            }
+            cx.round_done()
+        })
+    })
+}
+static BEFORE: AtomicUsize = AtomicUsize::new(0);
+static IS_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Half of the memory is free, and no two pages of that are neighbours. So whoever wants two of them finds none, and asks each CPU that has let go of
+/// something since the last time. That's one question for each such wish, and none if the CPU has slept meanwhile.
+#[test]
+fn a_long_wish_asks_each_busy_cpu_once() {
+    const WISHES: usize = 20;
+    alone("a_long_wish_asks_each_busy_cpu_once", || {
+        on(2, 8 << 20, 1, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let mut others = Vec::new();
+            if is_first {
+                let mut all = Vec::new();
+                while let Ok(frame) = frames.take(&mut cx.at) {
+                    all.push(frame)
+                }
+                others = all
+                    .extract_if(.., |frame| frame.frame().0.is_multiple_of(2))
+                    .collect();
+                drop(all);
+                cx.drain();
+                OneEach::keeps(Pieces(4))
+            }
+            for (is_busy, want) in [(true, WISHES), (false, 0)] {
+                let mut questions = 0;
+                for wish in 1..=WISHES {
+                    cx.meet();
+                    if !is_first && is_busy {
+                        drop(frames.take(&mut cx.at).expect("half of them are free"));
+                        cx.drain()
+                    }
+                    cx.meet();
+                    if is_first {
+                        let two = Buffer::<Fake>::new_exact(&mut cx.at, Pages(2));
+                        assert!(two.is_err(), "no two of them are neighbours");
+                        WISH.store(wish, Release)
+                    } else {
+                        while WISH.load(Acquire) != wish {
+                            let was_asked = frames.empty_pocket_if_asked(&mut cx.at.lend());
+                            questions += usize::from(was_asked);
+                            spin_loop()
+                        }
+                    }
+                }
+                if !is_first {
+                    assert_eq!(
+                        questions, want,
+                        "questions, and the CPU was busy: {is_busy}"
+                    )
+                }
+                cx.meet()
+            }
+            if is_first {
+                OneEach::keeps(Pieces(0))
+            }
+            drop(others);
+            cx.round_done()
+        })
+    })
+}
+static WISH: AtomicUsize = AtomicUsize::new(0);
 
 /// CPU 1 has an entry for a page. CPU 0 unmaps it, and its next page is the very same one, straight from its pocket. By then no CPU may
 /// remember where the page was, although nobody has taken a lock since.
