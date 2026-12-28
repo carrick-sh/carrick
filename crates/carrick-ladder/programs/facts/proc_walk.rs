@@ -3,13 +3,10 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "proc_walk",
     &[Facts {
-        due: Due::Later {
-            slice: Slice(5),
-            until: Until::ItsCalls,
-            why: "asks real Linux what the unified file layer (#5439) must do before piece 1 is built",
-        },
+        // Waits for /proc (piece 5.10, #5439); carrick already has all of its syscalls.
+        due: Due::With(Slice(5)),
         container: Some(Container::Otherwise(
-            "opening /proc/self/stat with O_WRONLY returns EROFS in a read-only container, and succeeds with write returning EINVAL outside one",
+            "it opens /proc/self/stat for writing. Docker's /proc allows that (write returns EINVAL), and the one that `on-linux` mounts is for reading only: EROFS",
         )),
         may_miss: &[SCHED_YIELD],
         ..Facts::of(Case::plain("proc_walk"))

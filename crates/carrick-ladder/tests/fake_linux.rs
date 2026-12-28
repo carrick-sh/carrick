@@ -7405,12 +7405,13 @@ fn image_operations_work_counts() {
                 );
             },
             &|s| {
+                // 5 entries in /dir (".", "..", "a", "b", "file"): 5 * 24 = 120 bytes.
+                let dents_len = carrick_linux_abi::ByteCount::capped(120);
                 s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
-                s.0.push(Step::Call([
-                    GETDENTS64,
-                    with_a_third(3, 512),
-                    u64::from(BUF),
-                ]));
+                s.asks(
+                    [GETDENTS64, with_a_third(3, 512), u64::from(BUF)],
+                    dents_len.into(),
+                );
             },
             1,
         );
@@ -7426,12 +7427,13 @@ fn image_operations_work_counts() {
                 );
             },
             &|s| {
+                // 5 entries in /dir (".", "..", "a", "b", "file"): 5 * 24 = 120 bytes.
+                let dents_len = carrick_linux_abi::ByteCount::capped(120);
                 s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
-                s.0.push(Step::Call([
-                    GETDENTS64,
-                    with_a_third(3, 512),
-                    u64::from(BUF),
-                ]));
+                s.asks(
+                    [GETDENTS64, with_a_third(3, 512), u64::from(BUF)],
+                    dents_len.into(),
+                );
             },
             2,
         );
@@ -7524,6 +7526,8 @@ fn image_operations_work_counts() {
         let exec_delta: [u64; 5] = std::array::from_fn(|i| c_exec[i] - c_base[i]);
 
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
+        // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
+        // execve compares /exec against /other, so it includes loading the second program and its page faults.
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
