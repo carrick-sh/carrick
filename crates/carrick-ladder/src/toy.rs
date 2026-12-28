@@ -14,14 +14,13 @@ use carrick_sync::{
     Top, Until,
 };
 use carrick_wire::{
-    Atomics, End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, index, sent,
+    End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, atomics, index, sent,
     stop, wrong,
 };
 use core::{
     convert::Infallible,
     fmt::Write,
     hint::{black_box, spin_loop},
-    marker::PhantomData,
     mem::{offset_of, replace},
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -34,9 +33,9 @@ pub const TOY_WITH_A_CLOCK: PersonalityName = PersonalityName::of(b"toy+clock");
 /// Behind a program's code and its stack.
 pub const CLOCK: u64 = UserVa::LOWEST.get() + 2 * PAGE as u64;
 /// How long the counter has run, in nanoseconds: 64 bits, and the high 32 of them once more.
-pub const SINCE: u64 = CLOCK + offset_of!(Clock<()>, since) as u64;
+pub const SINCE: u64 = CLOCK + offset_of!(Clock, since) as u64;
 /// What the wall clock shows, in the same way. It doesn't begin at a multiple of 8.
-pub const WALL: u64 = CLOCK + offset_of!(Clock<()>, wall) as u64;
+pub const WALL: u64 = CLOCK + offset_of!(Clock, wall) as u64;
 
 /// Answers with how many bytes went out. If some did and the rest can't, only the next call hears why.
 pub const WRITE_LINE: u64 = 1;
@@ -232,19 +231,17 @@ impl From<StreamEnd> for Early {
     }
 }
 
-/// The page with the time, as a program sees it.
-#[repr(C)]
-pub struct Clock<A> {
-    /// Zeros.
-    nothing: [AtomicU32; 2],
-    since: Halves,
-    wall: Halves,
-    cpu: PhantomData<fn() -> A>,
+atomics! {
+    /// The page with the time, as a program sees it.
+    pub struct Clock {
+        /// Zeros.
+        nothing: [AtomicU32; 2],
+        since: Halves,
+        wall: Halves,
+    }
 }
-// SAFETY: 32 bytes of atomics, one behind the other. The rest takes no room.
-unsafe impl<A> Atomics for Clock<A> {}
-impl<A: Arch> ClockFace for Clock<A> {
-    fn show(&self, now: Now) {
+impl ClockFace for Clock {
+    fn show<A: Arch>(&self, now: Now) {
         self.since.show::<A>(nanoseconds(now.since_zero));
         self.wall.show::<A>(now.wall.0.cast_unsigned())
     }
@@ -256,7 +253,7 @@ fn nanoseconds(time: Duration) -> u64 {
 
 pub struct Toy<S: Sys> {
     name: PersonalityName,
-    clock: Option<ClockMemory<S, Clock<S::A>>>,
+    clock: Option<ClockMemory<S, Clock>>,
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,

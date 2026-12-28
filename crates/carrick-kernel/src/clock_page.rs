@@ -22,7 +22,7 @@ use crate::{
 use carrick_arch::{Arch, Pages, Rights, Ticks};
 use carrick_mem::{LivePage, Mapped, Mark, MemObject, NewMapping, NoMemory, PageNr, Source, Sys};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate, Owed, Platform, SpinLock, Top};
-use carrick_wire::{Atomics, Shared, low_half, order, wrong};
+use carrick_wire::{Atomics, Shared, atomics, low_half, order, wrong};
 use core::{
     num::NonZeroU64,
     sync::atomic::{
@@ -41,24 +41,26 @@ const STEP_OF_A_PROGRAM: Duration = Duration::from_millis(4);
 /// Where the times stand in a page, and how they are written there.
 pub trait ClockFace: Send + Sync {
     /// Writes both times. Nobody else writes meanwhile, but programs read all the while. It only stores: it takes no lock, and never waits.
-    fn show(&self, now: Now);
+    /// `A` is the CPU that it runs on, for [`Halves::show`].
+    fn show<A: Arch>(&self, now: Now);
 }
+/// What a [`ClockPage`] calls to write its times: [`ClockFace::show`], for the CPU of this machine.
+type Shows = dyn Fn(Now) + Send + Sync;
 
-/// A number of 64 bits, for two kinds of readers. One reads the first 8 bytes at once. The other can only read halves: it reads the high one,
-/// the low one and then the high one again behind them, and begins anew if the two high ones differ.
-///
-/// It takes 12 bytes, and may begin at any multiple of 4. What that means for the first kind of reader is in [`Arch::store_halves`].
-///
-/// The second kind never takes halves of two numbers for one if the CPU stores the first 8 bytes in one step, or shows the low half first. A
-/// CPU that makes two steps of it and shows the high half first isn't covered: the reader can find the new high half twice, and the old low
-/// one between them. That number is up to 2³² too large. `core.md`, 10.3, says which CPUs promise one step.
-#[repr(C)]
-pub struct Halves {
-    both: [AtomicU32; 2],
-    high_again: AtomicU32,
+atomics! {
+    /// A number of 64 bits, for two kinds of readers. One reads the first 8 bytes at once. The other can only read halves: it reads the high one,
+    /// the low one and then the high one again behind them, and begins anew if the two high ones differ.
+    ///
+    /// It takes 12 bytes, and may begin at any multiple of 4. What that means for the first kind of reader is in [`Arch::store_halves`].
+    ///
+    /// The second kind never takes halves of two numbers for one if the CPU stores the first 8 bytes in one step, or shows the low half first. A
+    /// CPU that makes two steps of it and shows the high half first isn't covered: the reader can find the new high half twice, and the old low
+    /// one between them. That number is up to 2³² too large. `core.md`, 10.3, says which CPUs promise one step.
+    pub struct Halves {
+        both: [AtomicU32; 2],
+        high_again: AtomicU32,
+    }
 }
-// SAFETY: three atomics of 4 bytes, so there is nothing in between.
-unsafe impl Atomics for Halves {}
 impl Halves {
     /// Only one at a time may do this.
     ///
@@ -100,7 +102,8 @@ impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
     /// Bare: so many ticks has a second.
     pub(crate) fn new(at: &mut At<'_, Top>, hz: NonZeroU64) -> Result<Self, NoMemory> {
         let memory = LivePage::<F>::new::<S, _>(at)?;
-        let page = S::memory().keep(at, ClockPage::new(memory.values() as &dyn ClockFace, hz))?;
+        let face = memory.values();
+        let page = S::memory().keep(at, ClockPage::new(|now| face.show::<S::A>(now), hz))?;
         ThisCpu::<S>::here(at).0.ground.owed.is_wanted();
         Ok(ClockMemory { page, memory })
     }
@@ -142,7 +145,7 @@ impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
 }
 
 /// The page of one personality. It lives as long as the machine.
-pub struct ClockPage<P: Platform, F: ClockFace + ?Sized + 'static = dyn ClockFace> {
+pub struct ClockPage<P: Platform, F: ?Sized = Shows> {
     /// Its own, so that the hold is short whatever else goes on. Nothing is taken inside it, and no interrupt takes it.
     lock: SpinLock<P>,
     /// The tick whose times are being written, or were last. It is there before any of them. So whoever has seen one of them finds
@@ -154,7 +157,8 @@ pub struct ClockPage<P: Platform, F: ClockFace + ?Sized + 'static = dyn ClockFac
     version: P::U64,
     step: Ticks,
     longest: Ticks,
-    face: &'static F,
+    /// The last one, so that a page of any personality is a page.
+    shows: F,
 }
 /// Nobody has written the page. The counter doesn't get there.
 const NEVER: u64 = u64::MAX;
@@ -169,9 +173,11 @@ enum Due {
     Now,
 }
 
-impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
+impl<P: Platform, F: Fn(Now)> ClockPage<P, F> {
+    /// `shows` writes both times.
+    ///
     /// Bare: so many ticks has a second.
-    pub(crate) fn new(face: &'static F, hz: NonZeroU64) -> Self {
+    pub(crate) fn new(shows: F, hz: NonZeroU64) -> Self {
         let never = if wrong!(ANewPageIsWritten) { 0 } else { NEVER };
         let ticks = |step| Ticks::after(step, hz).unwrap_or(Ticks(1));
         ClockPage {
@@ -181,9 +187,11 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
             version: P::U64::new(0),
             step: ticks(STEP_AT_THE_DOOR),
             longest: ticks(STEP_OF_A_PROGRAM),
-            face,
+            shows,
         }
     }
+}
+impl<P: Platform, F: Fn(Now) + ?Sized> ClockPage<P, F> {
     /// A program that has the page goes on after this. `now` is this CPU's counter, read just before. Says whether it has written the page.
     ///
     /// Nobody has a spinlock here, as the token says.
@@ -266,9 +274,9 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
         };
         if wrong!(DoneBeforeTheTimes) {
             done();
-            return self.face.show(shows);
+            return (self.shows)(shows);
         }
-        self.face.show(shows);
+        (self.shows)(shows);
         done()
     }
     /// When a program that goes on now has to come past the door again.
@@ -302,12 +310,6 @@ mod tests {
     use carrick_wire::{WallClock, WallTime};
     use core::sync::atomic::AtomicU64;
 
-    struct Face(AtomicU64);
-    impl ClockFace for Face {
-        fn show(&self, now: Now) {
-            self.0.store(now.wall.0.cast_unsigned(), Relaxed)
-        }
-    }
     /// The counter has only just begun, as it has when a machine starts. So nothing is a step old yet.
     #[test]
     fn the_first_program_finds_the_time() {
@@ -316,11 +318,12 @@ mod tests {
                 std::sync::LazyLock::new(|| WallClock::new(|_| 0.into(), |_| 0.into()));
             let hz = NonZeroU64::new(1_000_000_000).expect("a second has some");
             let times = Times { hz, wall: &WALL };
-            let face: &Face = std::boxed::Box::leak(std::boxed::Box::new(Face(AtomicU64::new(0))));
-            let page = ClockPage::<Loom<true>, _>::new(face, hz);
+            let wall = AtomicU64::new(0);
+            let shows = |now: Now| wall.store(now.wall.0.cast_unsigned(), Relaxed);
+            let page = ClockPage::<Loom<true>, _>::new(shows, hz);
             let writes = page.door(&mut top().lend(), Ticks(3), &Owed::new(), &times);
             assert!(writes, "a program finds a page that nobody has written");
-            assert_eq!(face.0.load(Relaxed), 3);
+            assert_eq!(wall.load(Relaxed), 3);
             assert_eq!(times.at(Ticks(3)).wall, WallTime(3));
         })
     }
