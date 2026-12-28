@@ -13,6 +13,9 @@
 //! it is done or finds nothing more. It never sleeps for the other side meanwhile. So a turn is over soon, and
 //! everybody waits for it, also with `O_NONBLOCK`. Nobody else ever sees a page that is half done.
 //!
+//! **A pipe keeps one page that was read empty,** for its next write: [`Kept`]. Programs that send each other short messages would
+//! give a page back for each of them, and ask for it again.
+//!
 //! **Whoever has found nothing sleeps without the turn,** and in a line: one line for readers, and one for writers.
 //! Only the first in line is woken, and it owns nothing by that. It takes a turn and looks, like anybody else, and
 //! somebody may have been faster. Whoever comes to the front looks before it sleeps. So nobody has to pass a wake on,
@@ -45,6 +48,9 @@ use carrick_sync::{
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::ops::Range;
+use kept::Kept;
+
+mod kept;
 
 /// No other pipe of this kernel ever had this number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +325,7 @@ impl<S: Sys> Pipe<S> {
     }
 }
 
-/// One page of a pipe. It has bytes, or it isn't there.
+/// One page of a pipe that has bytes.
 struct Page<S: Sys> {
     frame: Counted<S>,
     bytes: InPage,
@@ -362,6 +368,8 @@ struct Ring<S: Sys> {
     first: usize,
     /// Bare: a count of pages.
     len: usize,
+    /// It is in none of the slots, so no program sees more room or less.
+    kept: Kept<S>,
 }
 impl<S: Sys> Ring<S> {
     fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, NoMemory> {
@@ -375,6 +383,7 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             len: 0,
+            kept: Kept::none(),
         })
     }
     fn has_room(&self) -> bool {
@@ -453,8 +462,10 @@ impl<S: Sys> Ring<S> {
             if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
                 page.bytes.0.start = some.0.end
             }
-            if page.bytes.len() == 0 {
-                drop(self.pop())
+            if page.bytes.len() == 0
+                && let Some(page) = self.pop()
+            {
+                self.kept.keeps(page.frame)
             }
             copied?;
             *done = done.saturating_add(some.len())
@@ -491,12 +502,17 @@ impl<S: Sys> Ring<S> {
             *done = to.len()
         }
         while from.left() > 0 && self.has_room() {
-            let frame = S::memory().frames.take(at)?;
-            let bytes = InPage(0..from.left().min(PAGE));
+            let frame = self.kept.page(at)?;
+            let mut bytes = InPage(0..from.left().min(PAGE));
             let len = bytes.len();
             let copied = from.get(at, me, &bytes.of(&frame));
+            if wrong!(OldBytesShow) {
+                bytes.0.end = PAGE
+            }
             if copied.is_ok() || wrong!(AFailedWriteLeavesAPage) {
                 self.push(Page { frame, bytes })
+            } else if !wrong!(AFailedWriteTakesThePage) {
+                self.kept.keeps(frame)
             }
             copied?;
             *done = done.saturating_add(len)

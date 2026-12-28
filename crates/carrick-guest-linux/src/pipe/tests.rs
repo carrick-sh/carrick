@@ -461,52 +461,75 @@ fn frames() -> u64 {
     let counts = Fake::counts();
     counts[Count::FrameOut as usize] - counts[Count::FrameBack as usize]
 }
+/// The last page that was read empty stays for the next write, and no other one. A pipe that nobody has written to has none.
 #[test]
-fn an_empty_pipe_keeps_no_frames() {
-    alone("pipe::tests::an_empty_pipe_keeps_no_frames", || {
+fn an_empty_pipe_keeps_one_page() {
+    alone("pipe::tests::an_empty_pipe_keeps_one_page", || {
         on(1, |program| {
             // The program has touched its pages, and so has the kernel's heap.
-            let [reading, writing] = program.pipe();
-            program.write(&writing, &[b'a'; FULL], WAITS);
-            program.drain_pipe(&reading);
+            let ends = program.pipe();
+            program.write(&ends[1], &[b'a'; FULL], WAITS);
+            program.drain_pipe(&ends[0]);
+            drop(ends);
             program.drain();
             let before = frames();
+            let ends = program.pipe();
+            let [reading, writing] = &ends;
+            assert_eq!(frames(), before, "a pipe that nobody has written to");
             for len in [1, PAGE, FULL] {
-                program.write(&writing, &vec![b'a'; len], WAITS);
-                assert_eq!(
-                    frames() - before,
-                    len.div_ceil(PAGE) as u64,
-                    "for {len} bytes"
-                );
-                program.drain_pipe(&reading);
+                program.write(writing, &vec![b'a'; len], WAITS);
+                let pages = len.div_ceil(PAGE) as u64;
+                assert_eq!(frames() - before, pages, "for {len} bytes");
+                program.drain_pipe(reading);
                 program.drain();
-                assert_eq!(frames(), before, "an empty pipe after {len} bytes");
+                assert_eq!(frames() - before, 1, "an empty pipe after {len} bytes");
             }
-            // Nor does one that has gone.
-            program.write(&writing, &[b'a'; FULL], WAITS);
-            drop((reading, writing));
+            // It's there for the next write also if the program had nothing to write.
+            let end = program.write_into_a_hole(writing, b'b', 0, 1);
+            assert_eq!(end, No(Errno::EFAULT));
+            program.drain();
+            assert_eq!(
+                frames() - before,
+                1,
+                "an empty pipe after a write that failed"
+            );
+            // It has its old bytes, and nobody sees them.
+            program.write(writing, b"b", WAITS);
+            assert_eq!(
+                program.read(reading, FULL, WAITS).unwrap(),
+                b"b",
+                "all that was written"
+            );
+            drop(ends);
             program.drain();
             assert_eq!(frames(), before, "without its ends");
         })
     })
 }
+/// Whoever has a page kept needs memory only for the rest, and hears how much of its bytes went in without it.
 #[test]
 fn no_memory_for_a_page() {
     alone("pipe::tests::no_memory_for_a_page", || {
         on(1, |program| {
-            let [reading, writing] = &program.pipe();
             // So that its own pages are there.
-            program.write(writing, &[b'a'; FULL], WAITS);
-            program.drain_pipe(reading);
+            let ends = program.pipe();
+            program.write(&ends[1], &[b'a'; FULL], WAITS);
+            program.drain_pipe(&ends[0]);
             let range = program.range(0, 3 * PAGE);
+            let [reading, writing] = &program.pipe();
             let (none, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
-            assert_eq!(none, No(Errno::ENOMEM));
+            assert_eq!(none, No(Errno::ENOMEM), "a new pipe has no page");
             let (some, _) = Refuse::From(2).during(|| program.write_from(writing, range, WAITS));
             assert_eq!(
                 some,
                 Bytes(2 * PAGE),
                 "whoever asks for the rest hears of it"
             );
+            program.read(reading, FULL, WAITS).unwrap();
+            let (one, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
+            assert_eq!(one, Bytes(PAGE), "the page that it has kept");
+            let (none, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
+            assert_eq!(none, No(Errno::ENOMEM), "it had only one");
             // Into a page that is there it needs none.
             program.read(reading, FULL, WAITS).unwrap();
             assert_eq!(program.write(writing, b"b", WAITS), Bytes(1));

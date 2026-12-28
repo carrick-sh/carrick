@@ -760,12 +760,13 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 - **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. So `pipe2` reserves both numbers first (`Files::open_new`, #4653). They are free again whenever it fails, also if its thread is killed.
 - **`F_GETPIPE_SZ` and `F_SETPIPE_SZ`** *(record: `pages`)*. A size is rounded up to a page, or two, or four, and so on. EBADF comes first, for what is no pipe, then EINVAL above 2^31, then EPERM above 1 MiB, and then EBUSY if the pages in the pipe don't fit. A page that has one byte left counts whole. A new size is one turn like any other: its memory is there before, the pages move, and both sides see what is there then. So a writer that sleeps goes on if the pipe grows, as on Linux (200 of 200, by hand). An output of the container is a pipe to a program, but its size is an unwritten case.
+- **An empty pipe keeps one page** (director, 2026-12-28, #5146). The last page that was read empty stays for the next write (`pipe/kept.rs`), and goes with the pipe or when the pipe gets another size. A new pipe has none. Without it, eight programs that each pass bytes through a pipe of their own stood in line for the free frames. *What it costs the others:* a program can be refused memory while empty pipes keep a page each. That's as if each had one byte in it, so the number of pipes bounds it. Nobody takes the page back when memory is short, and whoever waits for memory doesn't wait for it. It counts as a frame in use, for a limit on memory to see. A write that gets no memory for a second page fills the kept one and says how much went in. *Planted:* `AKeptPageIsPromised`, `AWriteForgetsTheKeptPage`, `TheSecondPageIsLost`, `AKeptPageStaysBehind`, `AFailedWriteTakesThePage`, `OldBytesShow`.
 - **`O_NONBLOCK` that comes while somebody sleeps** *(asked by hand on 7.0.14, x86-64, 60 times each)*. The flag wakes nobody. A writer asks for it again whenever some of its bytes have gone in and there's no more room, and then answers how much went in. So it takes a reader that frees a page. A reader never asks again, also if somebody else has taken the bytes. Here it's the same.
 - **A long write breathes** (`Cx::breathe`) once 1 MiB has gone in, as much as the largest pipe holds. It has neither the turn nor its place in the line then, and afterwards it stands behind the others in line. If it looked first, like a new write, a short sleeper could miss its page and never wake. The model has found that.
 - `O_DIRECT` is an unwritten case, and counted as such.
 - **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
-*Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
+*Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_one_page`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
 
 - *Beside a sleeper:* `a_short_write_goes_past_a_sleeper`, `a_newcomer_may_be_faster_than_a_sleeper`, `whoever_comes_to_the_front_looks`, `a_killed_sleeper_lets_the_next_one_go`, `a_sleeper_killed_as_it_wakes_lets_the_next_one_go`, and `the_only_reader_…` in four ways.
 - *In the middle of a turn:* `two_short_writes_share_the_last_page`, `a_reader_beside_a_copy_into_the_last_page`, `two_readers_at_the_end`, `a_reader_killed_in_the_middle`, `a_kill_ends_the_wait_for_the_turn`, `a_fault_in_the_middle_wakes_the_reader`.
@@ -977,19 +978,19 @@ On eight CPUs, one storm begins after the other until all 12 pairs of `exit`, `f
 
 | | Calls | Faults | Flushes | Pages copied | Lists copied | Frames | Copies to or from a program |
 |---|---|---|---|---|---|---|---|
-| **A fork with its child's whole life** | 5 | 3 | 2 | 1 | 1 | 10 | 3 |
+| **A fork with its child's whole life** | 5 | 3 | 2 | 1 | 1 | 9 | 3 |
 | and for each page that the parent writes to while the child lives | | 1 | 1 | 1 | | 1 | |
 | that the child writes to, and 1 flush more if it has read that page, or another one of the same mapping in those 2 MiB | | 1 | 0 | 1 | | 1 | |
 | that the child only reads | | 0 | 0 | 0 | | 0 | |
 | that the parent writes to after the child has gone | | 1 | 0, and 1 on arm64 | 0 | | 0 | |
 | and once for each 2 MiB in which one of them writes while both live | | | | | 1 | 1 | |
 | and once for each 2 MiB in which the child reads a page without an entry, for each mapping there | | 1 | 0 | 0 | | 0 | |
-| **A byte through a pipe and back** | 4 | 0 | 0 | 0 | 0 | 2 | 4 |
+| **A byte through a pipe and back** | 4 | 0 | 0 | 0 | 0 | 0 | 4 |
 | **What a shell does for `$(program)`:** a pipe, a fork, an `execve`, a byte, and the end of both | 11 | 4 | 2 | 1 | 2 | 21 | not held |
 
-- *The 10 frames:* the child's first page table, six more tables on the way to its code and to its stack, a page for the byte in the pipe, one copy of the stack page that both write to, and one list of the stack's pages, for whoever writes there first (F2). All of them come back.
-- *A byte's 2 frames:* an empty pipe has no page, so each byte brings one, and whoever reads it gives it back.
-- *The 21 frames of `$(program)`:* the 10 of a fork, and one more list, because the child reads a page beside its code that its parent never does: the word that the new program gets. That makes 11. The new program takes 10: its first page table, six more tables, two lists, and one page of its stack, with its strings.
+- *The 9 frames:* the child's first page table, six more tables on the way to its code and to its stack, one copy of the stack page that both write to, and one list of the stack's pages, for whoever writes there first (F2). All of them come back.
+- *A byte takes no frame:* a pipe keeps one page that was read empty, for its next write (2.5). So only the first byte of a pipe brings one, and it goes with the pipe. Before that each byte brought one, and whoever read it gave it back.
+- *The 21 frames of `$(program)`:* the 9 of a fork, a page for the byte, because this pipe is new each time, and one more list, because the child reads a page beside its code that its parent never does: the word that the new program gets. That makes 11. The new program takes 10: its first page table, six more tables, two lists, and one page of its stack, with its strings.
 - *An `execve` has nothing to flush.* The new program is in a space that no CPU has run in. Both flushes are the fork's.
 - *How often an `execve` copies* depends on how many strings there are and how long they are. So the test doesn't hold that number.
 - *None of them asks the host for anything.* A fork takes one kernel stack, and gives it back.

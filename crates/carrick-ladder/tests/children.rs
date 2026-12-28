@@ -2087,9 +2087,8 @@ fn a_fork_costs_exactly_this() {
         let lists = 1 + i64::from(parent + child > 0);
         // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
         let tables = 2 * TABLES;
-        // The byte that the child waits for is in a page of the pipe.
-        let byte = 1;
-        let frames = space + lists + tables + byte + copies;
+        // The byte that the child waits for is in the page that the pipe has kept since the first round.
+        let frames = space + lists + tables + copies;
         // The parent's stack, and each page that it writes to: no entry of its own lets it write there any more.
         let parents = 1 + parent + after;
         // The child has no entry at all: its code, its stack, and each page that it writes to. The first one that it only reads
@@ -2287,9 +2286,9 @@ fn a_pipe_costs_exactly_this() {
         // Each of the two writes once and reads once.
         (Count::Call, 4),
         (Count::Copy, 4),
-        // An empty pipe has no page. So each byte brings one, and whoever reads it gives it back.
-        (Count::FrameOut, 2),
-        (Count::FrameBack, 2),
+        // Each pipe has kept a page since its first byte.
+        (Count::FrameOut, 0),
+        (Count::FrameBack, 0),
         // All else has been there since the first round.
         (Count::Fault, 0),
         (Count::Flush, 0),

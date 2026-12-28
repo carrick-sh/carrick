@@ -85,6 +85,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
+| Memory that an empty pipe keeps for its next `write`, once somebody has written to it. Other programs can't have it, and it goes with the pipe | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
 

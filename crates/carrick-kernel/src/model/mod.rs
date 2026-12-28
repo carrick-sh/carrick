@@ -33,7 +33,7 @@ macro_rules! note {
     };
 }
 
-/// What `linux_family`, `signal`, `open_files` and `kept` take from their own crate.
+/// What `linux_family`, `signal`, `open_files` and `pipes` take from their own crate.
 mod instead {
     /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
     macro_rules! wrong {
@@ -83,7 +83,6 @@ mod family;
 mod forks;
 mod futexes;
 mod heap;
-mod kept;
 mod launches;
 mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
@@ -93,6 +92,7 @@ mod machine;
 mod memory;
 mod names;
 mod open_files;
+mod pipes;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 #[expect(

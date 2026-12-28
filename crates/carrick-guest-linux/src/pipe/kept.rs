@@ -2,6 +2,7 @@
 use super::wrong;
 use carrick_mem::{Counted, NoMemory, Sys};
 use carrick_sync::{At, MayAllocate};
+use core::mem::ManuallyDrop;
 
 /// A page that was read empty, and stays for the next write. A pipe has one at most, and none before somebody has written to it.
 ///
@@ -34,7 +35,7 @@ impl<S: Sys> Kept<S> {
         if self.0.is_none() {
             self.0 = Some(page)
         } else if wrong!(TheSecondPageIsLost) {
-            core::mem::forget(page)
+            let _lost = ManuallyDrop::new(page);
         }
     }
 }
@@ -42,7 +43,7 @@ impl<S: Sys> Kept<S> {
 impl<S: Sys> Drop for Kept<S> {
     fn drop(&mut self) {
         if wrong!(AKeptPageStaysBehind) {
-            core::mem::forget(self.0.take())
+            let _lost = ManuallyDrop::new(self.0.take());
         }
     }
 }
