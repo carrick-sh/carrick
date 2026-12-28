@@ -9,11 +9,8 @@ use carrick_ladder::{
     one_each::own_errands,
     toy::map_pages,
 };
-use carrick_linux::{
-    About, Contents, Device, Gid, Image, Mode, Packer, Special, TreePath, Uid, WallTime,
-};
-use carrick_linux_abi::Owner;
 use carrick_mem::{AccessError, ImageBytes, Space, Transfer, UserRange};
+use carrick_pack::{Attributes, Contents, Packer, TreePath, WallTime};
 use carrick_sync::{At, Current, Top, Until};
 use carrick_wire::{
     Cursor, Gpa, Racy, Record, bytes_of,
@@ -101,35 +98,37 @@ impl Cx<'_, '_, '_> {
 /// The name, the number and the kind of each.
 type Listing = Vec<(Vec<u8>, u64, Kind)>;
 
-const ABOUT: About = About {
-    user: Uid(7),
-    group: Gid(8),
-    mode: Mode(0o640),
-    modified: WallTime(-3),
-};
+/// Of something that nobody runs.
+fn about() -> Attributes {
+    Attributes {
+        runnable: false,
+        modified: WallTime(-3),
+        owner: OwnerBytes::of(&[7_u64, 8, 9]),
+    }
+}
 fn at(path: &str) -> TreePath {
     TreePath::new(path).expect("a path")
 }
 fn here(text: &[u8]) -> Contents<'static> {
     Contents::Here(text.into())
 }
-fn packed(fill: impl FnOnce(&mut Packer<'_>)) -> Image {
-    let mut packer = Packer::new();
+fn packed(fill: impl FnOnce(&mut Packer<'_>)) -> File {
+    let mut packer = Packer::new(about());
     fill(&mut packer);
-    Image::of(packer).expect("room for a small file")
+    packer.into_file().expect("room for a small file")
 }
 /// Links that lead to their own names, so whoever has one knows which it is. They take no page each.
 fn folder_of_links(packer: &mut Packer<'_>, path: &str, names: &[String]) {
-    packer.folder(&at(path), ABOUT).expect("a new folder");
+    packer.folder(&at(path), about()).expect("a new folder");
     for name in names {
         let path = at(&format!("{path}/{name}"));
         packer
-            .link(&path, ABOUT, name.as_bytes())
+            .link(&path, about(), name.as_bytes())
             .expect("a new name")
     }
 }
-fn root_of(image: &Image) -> Node {
-    Node::root_of(FakeCpu::image(image.file())).expect("a good image")
+fn root_of(image: &File) -> Node {
+    Node::root_of(FakeCpu::image(image)).expect("a good image")
 }
 
 /// The bytes of a small packed file, to be damaged. What lies behind these is zero.
@@ -138,10 +137,10 @@ struct Whole {
     tables: Tables,
 }
 impl Whole {
-    fn of(image: &Image) -> Whole {
-        let len = image.file().metadata().expect("its length").len();
+    fn of(image: &File) -> Whole {
+        let len = image.metadata().expect("its length").len();
         let mut all = vec![0; len as usize];
-        image.file().read_exact_at(&mut all, 0).expect("its bytes");
+        image.read_exact_at(&mut all, 0).expect("its bytes");
         let head: PackedHead = Cursor::new(&all).take().expect("a head");
         let tables = head.tables(len).expect("a good head");
         assert_eq!(len, BLOCK, "a small one");
@@ -292,9 +291,9 @@ fn a_lookup_never_leaves_its_folder() {
 
 /// Two folders in a folder, and one of each kind.
 fn one_of_each(packer: &mut Packer<'_>) {
-    let about = |n| About {
+    let about = |n| Attributes {
         modified: WallTime(n),
-        ..ABOUT
+        ..about()
     };
     packer.folder(&at("/a"), about(1)).expect("new");
     packer.folder(&at("/a/b"), about(2)).expect("new");
@@ -303,8 +302,7 @@ fn one_of_each(packer: &mut Packer<'_>) {
         .file(&at("/a/file"), about(4), here(b"some bytes"))
         .expect("new");
     packer.link(&at("/a/link"), about(5), b"b/c").expect("new");
-    let null = Special::Characters(Device::NULL);
-    packer.device(&at("/a/null"), about(6), null).expect("new");
+    packer.special(&at("/a/null"), about(6)).expect("new");
     packer.folder(&at("/z"), about(7)).expect("new");
 }
 /// All that one can ask about a tree, from the root on. Damage is an answer like others.
@@ -703,7 +701,9 @@ fn a_read_ends_with_the_file() {
         let root = root_of(&packed(|packer| {
             for size in sizes {
                 let path = at(&format!("/{size}"));
-                packer.file(&path, ABOUT, here(&text[..size])).expect("new")
+                packer
+                    .file(&path, about(), here(&text[..size]))
+                    .expect("new")
             }
         }));
         let space = Space::<Fake>::new(cx.at).expect("room");
@@ -829,7 +829,9 @@ fn a_tree_has_its_images_number() {
     in_the_kernel("a_tree_has_its_images_number", |cx| {
         let long = vec![1; BLOCK as usize];
         let first = root_of(&packed(|packer| {
-            packer.file(&at("/long"), ABOUT, here(&long)).expect("new")
+            packer
+                .file(&at("/long"), about(), here(&long))
+                .expect("new")
         }));
         let second = root_of(&packed(one_of_each));
         let tree = |node: &Node| node.id().tree.get();
@@ -847,45 +849,40 @@ fn a_tree_has_its_images_number() {
 #[test]
 fn attr_says_what_was_packed() {
     in_the_kernel("attr_says_what_was_packed", |cx| {
-        let about = |mode, modified| About {
-            mode: Mode(mode),
+        let of = |owner: u64| OwnerBytes::of(&[owner, 0, !owner]);
+        let about = |modified, runnable| Attributes {
+            runnable,
             modified: WallTime(modified),
-            ..ABOUT
+            owner: of(modified.unsigned_abs()),
         };
         let image = packed(|packer| {
-            let null = Special::Characters(Device::NULL);
             let program = at("/folder/program");
             let all = [
-                packer.folder(&at("/folder"), about(0o751, 1)),
-                packer.folder(&at("/folder/below"), about(0o700, 2)),
-                packer.file(&program, about(0o601, 3), here(b"twelve bytes")),
+                packer.folder(&at("/folder"), about(1, false)),
+                packer.folder(&at("/folder/below"), about(2, false)),
+                packer.file(&program, about(3, true), here(b"twelve bytes")),
                 packer.same_file(&at("/again"), &program),
-                packer.file(&at("/text"), about(0o644, -4), here(b"")),
-                packer.link(&at("/link"), about(0o777, 5), b"folder/program"),
-                packer.device(&at("/null"), about(0o666, 6), null),
+                packer.file(&at("/text"), about(-4, false), here(b"")),
+                packer.link(&at("/link"), about(5, false), b"folder/program"),
+                packer.special(&at("/null"), about(6, false)),
             ];
             for one in all {
                 one.expect("a new name")
             }
         });
         let root = root_of(&image);
-        let program = (Kind::File, 12, 2, true, 3, 0o100_601);
+        let program = (Kind::File, 12, 2, true, 3);
         let all = [
-            ("folder", (Kind::Folder, 0, 3, false, 1, 0o040_751)),
-            ("folder/below", (Kind::Folder, 0, 2, false, 2, 0o040_700)),
+            ("folder", (Kind::Folder, 0, 3, false, 1)),
+            ("folder/below", (Kind::Folder, 0, 2, false, 2)),
             ("folder/program", program),
             ("again", program),
-            ("text", (Kind::File, 0, 1, false, -4, 0o100_644)),
-            ("link", (Kind::Link, 14, 1, false, 5, 0o120_777)),
-            ("null", (Kind::Special, 0, 1, false, 6, 0o020_666)),
+            ("text", (Kind::File, 0, 1, false, -4)),
+            ("link", (Kind::Link, 14, 1, false, 5)),
+            ("null", (Kind::Special, 0, 1, false, 6)),
         ];
-        for (path, (kind, size, links, runnable, modified, mode)) in all {
+        for (path, (kind, size, links, runnable, modified)) in all {
             let there = cx.go(&root, path);
-            let is = match kind {
-                Kind::Special => Device::NULL,
-                Kind::File | Kind::Folder | Kind::Link => Device::NONE,
-            };
-            let owner = Owner::new(is, ABOUT.user, ABOUT.group, Mode(mode));
             let want = Attr {
                 id: there.id(),
                 kind,
@@ -893,26 +890,24 @@ fn attr_says_what_was_packed() {
                 links,
                 modified: WallTime(modified),
                 runnable,
-                owner: OwnerBytes::of(&owner),
+                owner: of(modified.unsigned_abs()),
             };
             assert_eq!(cx.attr(&there).expect("it's whole"), want, "what {path} is");
         }
     })
 }
-/// `statfs` goes by this. A file with two names counts once, and the root counts too. Whatever is in the tree says the same. The packer adds a
-/// few files to each image, so whoever goes through all of it says how many there are.
+/// `statfs` goes by this. A file with two names counts once, and the root counts too. Whatever is in the tree says the same.
 #[test]
 fn whatever_is_in_a_tree_knows_how_much_there_is() {
     in_the_kernel("whatever_is_in_a_tree_knows_how_much_there_is", |cx| {
         let image = packed(|packer| {
-            let null = Special::Characters(Device::NULL);
             let program = at("/folder/program");
             let all = [
-                packer.folder(&at("/folder"), ABOUT),
-                packer.file(&program, ABOUT, here(b"twelve bytes")),
+                packer.folder(&at("/folder"), about()),
+                packer.file(&program, about(), here(b"twelve bytes")),
                 packer.same_file(&at("/again"), &program),
-                packer.link(&at("/link"), ABOUT, b"folder/program"),
-                packer.device(&at("/null"), ABOUT, null),
+                packer.link(&at("/link"), about(), b"folder/program"),
+                packer.special(&at("/null"), about()),
             ];
             for one in all {
                 one.expect("a new name")
@@ -931,7 +926,7 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 }
             }
         }
-        let bytes = image.file().metadata().expect("its length").len();
+        let bytes = image.metadata().expect("its length").len();
         let files = all.len() as u64;
         let want = TreeSize { bytes, files };
         for path in ["", "folder", "folder/program", "link", "null"] {
@@ -968,9 +963,9 @@ fn without_memory_nothing_is_damaged() {
     in_the_kernel("without_memory_nothing_is_damaged", |cx| {
         let (name, way) = ("n".repeat(255), "w".repeat(4095));
         let image = packed(|packer| {
-            let folder = packer.folder(&at(&format!("/{name}")), ABOUT);
+            let folder = packer.folder(&at(&format!("/{name}")), about());
             folder.expect("a new name");
-            let link = packer.link(&at("/link"), ABOUT, way.as_bytes());
+            let link = packer.link(&at("/link"), about(), way.as_bytes());
             link.expect("a new name")
         });
         let root = root_of(&image);
@@ -1021,11 +1016,13 @@ fn every_file_op_waits_and_hears_a_kill() {
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
-            packer.folder(&at("/dir"), ABOUT).expect("new");
+            packer.folder(&at("/dir"), about()).expect("new");
             packer
-                .file(&at("/dir/file"), ABOUT, here(b"hello world"))
+                .file(&at("/dir/file"), about(), here(b"hello world"))
                 .expect("new");
-            packer.link(&at("/dir/link"), ABOUT, b"file").expect("new");
+            packer
+                .link(&at("/dir/link"), about(), b"file")
+                .expect("new");
         });
         let barrier = std::sync::Barrier::new(2);
         let setup = Setup {
@@ -1090,7 +1087,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                     }
                     Op::WholeTree => {
                         let size = link.whole_tree(at, me, Until::default())?;
-                        let bytes = image.file().metadata().expect("its length").len();
+                        let bytes = image.metadata().expect("its length").len();
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }

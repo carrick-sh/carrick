@@ -2,7 +2,7 @@
 use super::{
     archive::*,
     other::{Other, say, that_folder, that_name},
-    reader::{Found, Inside, Packed},
+    reader::{Found, Inside, Packed, tree},
     registry::*,
     rules::{Rule, rules},
     tree::{SECOND, image_with, list, numbers, plain, with},
@@ -20,7 +20,7 @@ fn packed(image: &Image<'_>) -> PackedImage {
 }
 /// As [`list`] writes the names of a tree. A packed file has no extended attributes.
 pub fn list_packed(image: &PackedImage) -> Vec<String> {
-    let all = Packed::of(image.file()).tree().unwrap();
+    let all = tree(&Packed::of(image.file())).unwrap();
     let mut all: Vec<_> = all.into_iter().collect();
     // A folder comes before what is in it, and that before the next one.
     let names =
@@ -103,7 +103,7 @@ fn a_file_that_carrick_replaces_is_passed_over() {
         same("etc/other", "etc/hosts"),
     ];
     with(&image_with(&[tar(&old), tar(&new)]), |image, _| {
-        let tree = Packed::of(packed(image).file()).tree().unwrap();
+        let tree = tree(&Packed::of(packed(image).file())).unwrap();
         let has = |path: &str| {
             let what = &tree[path.as_bytes()].what;
             let Inside::File(bytes) = what else {

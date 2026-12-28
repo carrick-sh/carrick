@@ -1,24 +1,22 @@
 //! A packed image, ready for a machine.
-use crate::{About, Contents, PackError, Packer, Settings, TreePath};
+use crate::{About, Packer, Settings};
 use carrick_linux_abi::{Gid, Mode, Uid};
+use carrick_pack::{Contents, PackError, TreePath, WallTime};
 use carrick_wire::{
-    Cursor, WallTime,
+    Cursor,
     image::{BadImage, PackedHead, Piece},
     wrong,
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
-    env,
     ffi::OsString,
     fs::{self, File, Metadata},
-    hash::{BuildHasher, RandomState},
     io,
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileExt, MetadataExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt},
     },
     path::Path,
-    process,
     sync::Arc,
 };
 
@@ -88,8 +86,7 @@ impl Image {
     /// Packs a tree into a file that has no name. It takes room where the host keeps such files, as `TMPDIR` says, and is
     /// gone with the last clone and the last machine that uses it.
     pub fn of(packer: Packer<'_>) -> Result<Image, PackError> {
-        let mut file = nameless().map_err(PackError::Write)?;
-        packer.write(&mut file)?;
+        let file = packer.whole()?.into_file()?;
         Ok(Image::without_settings(file))
     }
     /// A file that was [packed](Packer::write) before. Its head is looked at here. All else in it is checked as a program
@@ -175,18 +172,4 @@ fn about(there: &Metadata) -> About {
         mode: Mode(there.mode() & kept),
         modified: WallTime(seconds.saturating_add(there.mtime_nsec())),
     }
-}
-/// It has a name for a moment, which nobody can guess, and only this user may open it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "nobody runs this file, and for that moment no other user may open it"
-)]
-pub(crate) fn nameless() -> io::Result<File> {
-    let number = RandomState::new().hash_one(process::id());
-    let path = env::temp_dir().join(format!("carrick-image-{number:016x}"));
-    let mut how = File::options();
-    let file = how.read(true).write(true).create_new(true).mode(0o600);
-    let file = file.open(&path)?;
-    fs::remove_file(&path)?;
-    Ok(file)
 }

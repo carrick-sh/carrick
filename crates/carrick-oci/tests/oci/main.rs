@@ -5,7 +5,6 @@ mod registry;
 
 /// Reads a packed file, as the tests of the packer do.
 #[path = "../../../carrick-linux/tests/reader/mod.rs"]
-#[expect(dead_code, reason = "the packer's tests use the rest of it")]
 mod reader;
 
 mod archive;

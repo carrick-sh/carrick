@@ -155,7 +155,7 @@ crate::mistakes! {
     /// A folder can be in itself, or in one that is in it. Whoever goes up from it never arrives.
     AnyFolderIsAbove => [
         "carrick-wire a_folder_is_in_one_before_it" says "is in folder",
-        "carrick-linux whatever_is_damaged_has_an_answer" says "never gets to the root"];
+        "carrick-pack whatever_is_damaged_has_an_answer" says "never gets to the root"];
     /// Whoever goes up arrives at a folder that nobody can name.
     AFolderNeedsNoName => ["carrick-wire a_folder_is_in_one_before_it" says "is called"];
     /// Every path begins at something that has no names in it.
@@ -165,7 +165,7 @@ crate::mistakes! {
     /// A program gets a name that is a path, and it may lead out of the folder.
     ANameMayHaveASlash => [
         "carrick-wire a_name_is_one_step" says "HasSlash",
-        "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
+        "carrick-pack whatever_is_damaged_has_an_answer" says "a slash in a name"];
     /// The head says how much text there is, and nobody asks whether that's right.
     AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
     /// An image is longer than all that a machine keeps for images, and nobody hears of it before it's mapped.
