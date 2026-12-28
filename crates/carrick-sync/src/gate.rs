@@ -647,6 +647,22 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> Result<Result<T::Got, Ended>, E> {
         self.wait_until_with(at, me, until, Goes::here::<P>(), want)
     }
+    /// As [`wait_with`](Self::wait_with), and for each of `set` too. `want` looks first, in the hold that queues here. If it refuses,
+    /// nobody has joined anything.
+    #[expect(
+        clippy::todo,
+        reason = "SLICE5.md, 5.W: every wait goes through its body"
+    )]
+    pub fn wait_or_any<H: MayWaitForever, E>(
+        &self,
+        _at: &mut At<'_, H>,
+        _me: &Current<'_, P>,
+        _until: Until,
+        _set: &dyn WatchSet<P>,
+        _want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
+    ) -> Result<Result<Won<T::Got>, Ended>, E> {
+        todo!("5.W")
+    }
     /// As [`Self::wait_with`], but when a wait ends by the clock or by an alert, `rearm` may
     /// supply a new deadline so the thread sleeps on **without leaving this gate's queue**.
     ///
@@ -1472,6 +1488,24 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
     fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
         self.keep(leave(self.place(), at))
     }
+}
+
+/// Several watches of one thread, all of them distinct. Whoever has many keeps them in one array with whatever else it knows of
+/// each, and needs no second one that only points at them.
+pub trait WatchSet<P: Platform> {
+    /// `None` behind the last one, and only there.
+    ///
+    /// Bare: a place in the set, which only its owner knows how to read.
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>>;
+}
+/// What has ended a [`wait_or_any`](Gate::wait_or_any).
+pub enum Won<G> {
+    /// The gate itself, with its result.
+    This(G),
+    /// One of the set, which has kept its result.
+    ///
+    /// Bare: its place, as for [`WatchSet::nth`].
+    Another(usize),
 }
 
 /// Waits for whichever comes first, and says which. It looks at every gate before it looks at the

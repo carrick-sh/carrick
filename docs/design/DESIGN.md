@@ -354,7 +354,7 @@ impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
     pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
+}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
@@ -372,6 +372,8 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 | Then runs | on its own stack | in `granted`, holding no lock. It may take any spinlock, in order. It can't sleep, wait or allocate |
 | Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
+
+**A grant is a hint.** `granted` holds no lock, so what it was given may be over by then. Whoever goes by it takes its own lock first, and looks again.
 
 **`withdraw` can meet a node that is already on another CPU's drain list,** which it can't touch. It takes the result and leaves the entry linked. The entry keeps its own count on the owner until it runs and finds nothing. A new grant before then must not link it twice.
 
@@ -796,7 +798,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` `execve` |
 | **3** | `vfork` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `fchdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
 | **4** | `futex` `rseq` `clone3` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
-| **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
+| **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal`, and for the programs of its list `rt_sigsuspend` `pause` `rt_sigtimedwait` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `getitimer` `timerfd_gettime` `select` `times` |
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |

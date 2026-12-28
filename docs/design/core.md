@@ -459,8 +459,8 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
 | 45 | `ContainerL` | spin gate | the processes of a container | per container |
 | 50 | `MembersL` | spin gate | threads of a process | per process |
+| 55 | `WatchL` | spin | who watches something: an `epoll` set's list, an open file's watchers, and what a timer is set to | per set, file or timer |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
-| 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
 | 75 | `PagesL` | spin gate | pages of a memory object | per object |
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
 | 95 | `HeapL` | spin | page allocator, behind per-CPU caches | global |
