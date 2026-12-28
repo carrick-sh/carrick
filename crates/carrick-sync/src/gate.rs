@@ -90,7 +90,8 @@ pub trait State: Send + 'static {
     /// It keeps something about those who wait here, such as how many they are. Whoever comes says so in the closure that runs in its first
     /// hold. Then each of them ends in one [`take`](State::take) or in one [`left`](State::left).
     ///
-    /// Only threads can wait for such a state, each for this alone. Nobody can be moved to another gate.
+    /// Only threads can wait for such a state, each for this alone. Nobody can be moved to another gate. And nobody overtakes the first
+    /// one ([`FIFO`](State::FIFO)), because without an order nobody is the first.
     const KNOWS_ITS_LINE: bool = false;
     /// So many are in the queue, if it [knows its line](State::KNOWS_ITS_LINE). A test build counts them at the end of each hold.
     fn in_line(&self) -> u32 {
@@ -109,7 +110,7 @@ pub(crate) const fn has_no_line<T: State>() {
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
 /// A state for which somebody may wait who has what others need promptly, although a program may have to end first. That's all right only
-/// because a kill ends the wait: [`Gate::wait_unless_killed`]. So it's never [`Prompt`].
+/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, no other wait for it builds.
 pub trait UnlessKilled: State {}
 
 /// The deadline is absolute, so waiting again after an interruption doesn't start it over.
@@ -247,7 +248,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// Somebody was about to wait, and is told something else. It has said already that it comes.
     fn refuses<G>(&mut self, shared: &T::Shared, want: &T::Want, due: Alerts) -> First<G> {
         if T::KNOWS_ITS_LINE && !wrong!(WhoIsRefusedNeverLeaves) {
-            let stood = if self.queue.is_empty() {
+            let stood = if self.queue.is_empty() || wrong!(WhoIsRefusedWasTheFirst) {
                 Stood::First
             } else {
                 Stood::Behind
@@ -383,7 +384,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         loop {
             self.settle_queue(shared, at);
             // Its `take` can let somebody else go.
-            if !self.settle_beside(shared) {
+            if !self.settle_beside(shared) || wrong!(NobodyIsAskedAfterThePlaceBeside) {
                 break;
             }
         }
@@ -443,7 +444,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 if wrong!(SettleSkipsAnObject) && matches!(who, Who::Object(_)) {
                     continue;
                 }
-                let stood = if self.queue.first().is_some_and(|f| ptr::eq(f, place)) {
+                let is_first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+                let stood = if is_first && !wrong!(WhoIsPassedOverStoodBehind) {
                     Stood::First
                 } else {
                     Stood::Behind
@@ -694,6 +696,12 @@ enum First<G> {
 
 impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn new(state: T) -> Self {
+        const {
+            check(
+                T::FIFO || !T::KNOWS_ITS_LINE,
+                "nobody is the first in a line without an order",
+            )
+        };
         Gate {
             shared: T::Shared::default(),
             inner: Locked::new(Waiting {
@@ -789,6 +797,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
+        const { has_no_line::<T>() };
         self.hold_raw(at, |w, at| {
             let got = w
                 .may_go(&self.shared, want)
@@ -806,6 +815,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, H>,
         want: &T::Want,
     ) -> Option<T::Got> {
+        const { has_no_line::<T>() };
         for tries in 0.. {
             let (got, queued) = self.hold_raw(at, |w, at| {
                 let got = w
@@ -830,6 +840,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
         until: Until,
     ) -> Result<T::Got, Ended> {
+        const { has_no_line::<T>() };
         let Ok(r) = self.wait_unless(at, me, want, until, |_, _| Ok::<_, Infallible>(()));
         r
     }
@@ -1028,6 +1039,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     where
         T: Prompt,
     {
+        // Nor would a kill end this one.
+        const { has_no_line::<T>() };
         let accept = if wrong!(PromptTakesKill) {
             Alerts::KILL
         } else {
@@ -1075,6 +1088,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// Waits in the one place beside the queue, for whoever has to do something when nobody in the queue can go. It's asked last, and is in
     /// nobody's way. A second one stops the kernel.
     ///
+    /// Only a queue with an order has such a place. In any other, somebody who leaves lets nobody go, so nobody would ask here again.
+    ///
     /// Nothing but its result ends this wait. So it's only for a thread of the kernel's own, which nobody kills.
     pub fn wait_beside<H: MayWaitForever>(
         &self,
@@ -1082,6 +1097,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         me: &Current<'_, P>,
         want: T::Want,
     ) -> T::Got {
+        const { check(T::FIFO, "a queue without an order has no place beside it") };
         let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(want);
         let goes = Goes::here::<P>();
         let Ok(r) = self.wait_for(at, me, Stand::Beside, None, Alerts::NONE, goes, veto);

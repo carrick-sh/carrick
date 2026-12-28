@@ -516,6 +516,15 @@ carrick_wire::mistakes! {
     /// A frame comes for one who has just been killed. The next one gets it, and the state never hears that the first has gone.
     ADeadOneIsSkippedInSilence => ["carrick-sync model::line::many::a_frame_beside_a_kill"
         says "I14: a state is wrong about who waits for it"];
+    /// The first one is killed, and a frame comes before it has left. The next one goes by what the dead one had noted.
+    WhoIsPassedOverStoodBehind => ["carrick-sync model::line::many::whoever_is_passed_over_was_the_first"
+        says "the next one goes by what another has noted"];
+    /// Killed threads come and are refused. Each time, the first one in line notes anew what it waits for, and waits longer.
+    WhoIsRefusedWasTheFirst => ["carrick-sync model::line::many::whoever_is_refused_stood_behind"
+        says "the first one waits longer because of another"];
+    /// Whoever is beside the queue brings a frame, and the first in line sleeps on.
+    NobodyIsAskedAfterThePlaceBeside => ["carrick-sync model::line::many::what_is_done_beside_lets_the_line_go"
+        says "I2: somebody waits for what is there"];
     /// The last one leaves the queue, and whoever waits beside it for that sleeps on.
     NobodyIsAskedAfterTheLast => ["carrick-sync model::line::many::the_last_one_leaves"
         says "I2: the one beside the queue waits for what is there"];

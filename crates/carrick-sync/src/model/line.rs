@@ -12,6 +12,9 @@ scenarios! {
     whoever_is_killed_already_doesnt_wait = whoever_is_killed_already_doesnt_wait(), None;
     a_frame_beside_a_kill = a_frame_beside_a_kill(), Some(1);
     whoever_is_beside_is_asked_last = whoever_is_beside_is_asked_last(), Some(3);
+    whoever_is_passed_over_was_the_first = whoever_is_passed_over_was_the_first(), Some(2);
+    whoever_is_refused_stood_behind = whoever_is_refused_stood_behind(), Some(2);
+    what_is_done_beside_lets_the_line_go = what_is_done_beside_lets_the_line_go(), Some(2);
     whoever_is_beside_goes_in_the_hold_that_queues = whoever_is_beside_goes_in_the_hold_that_queues(), None;
     even_a_last_word_ends = even_a_last_word_ends(), None;
     a_last_word_outlives_a_kill = a_last_word_outlives_a_kill(), None;
@@ -34,9 +37,12 @@ struct Row {
 }
 #[derive(Clone, Copy, Debug)]
 enum Want {
-    AFrame,
+    /// So many at once.
+    Frames(u32),
     /// Somebody stands here, and nothing is there for him or on its way.
     Dry,
+    /// The same, and then a frame comes.
+    Brings,
     /// Exactly so many stand here.
     Long(u32),
     /// A frame that nobody in line takes.
@@ -54,19 +60,21 @@ impl State for Row {
     }
     fn ready(&self, _: &(), want: &Want) -> bool {
         match *want {
-            Want::AFrame | Want::Spare => self.free > 0,
-            Want::Dry => self.long > 0 && self.free == 0 && !self.first_waits,
+            Want::Frames(n) => self.free >= n,
+            Want::Spare => self.free > 0,
+            Want::Dry | Want::Brings => self.long > 0 && self.free == 0 && !self.first_waits,
             Want::Long(n) => self.long == n,
         }
     }
     fn take(&mut self, _: &(), want: &Want) {
-        match want {
-            Want::AFrame => {
-                self.free -= 1;
+        match *want {
+            Want::Frames(n) => {
+                self.free -= n;
                 self.goes(Stood::First)
             }
             Want::Spare => self.free -= 1,
             Want::Dry => self.picked += 1,
+            Want::Brings => self.free += 1,
             Want::Long(_) => (),
         }
     }
@@ -97,7 +105,17 @@ fn stands<const SHIPS: bool, H: MayAllocate>(
     me: &Current<'_, Loom<SHIPS>>,
     hears: Hears,
 ) -> Result<(), Killed> {
-    row.wait_unless_killed(at, me, Want::AFrame, hears, Row::comes)
+    stands_for(row, at, me, hears, 1)
+}
+/// It wants `n` frames at once.
+fn stands_for<const SHIPS: bool, H: MayAllocate>(
+    row: &TheRow<SHIPS>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, Loom<SHIPS>>,
+    hears: Hears,
+    n: u32,
+) -> Result<(), Killed> {
+    row.wait_unless_killed(at, me, Want::Frames(n), hears, Row::comes)
 }
 fn frees<const SHIPS: bool>(row: &TheRow<SHIPS>, n: u32) {
     row.with(&mut top(), |row, _| row.free += n)
@@ -285,6 +303,58 @@ fn killed_with_a_change<const SHIPS: bool>() {
     assert!(join(forks).is_err(), "nothing came");
     join(other);
     assert_eq!(long(&row), 0, "somebody is still in line")
+}
+/// The first wants one frame, and the second two. The first is killed as one frame comes. Whoever says that it goes, the second is the first
+/// from then on, and has to go by what is on its way now.
+fn whoever_is_passed_over_was_the_first<const SHIPS: bool>() {
+    let (w, row) = (World::<SHIPS>::new(), gate(Row::default()));
+    let word = one_more::<SHIPS>();
+    let [first, second] = [0, 1].map(|i| {
+        let n = i as u32 + 1;
+        let t = go!([w, row] stands_for(&row, &mut top(), &w.me(i), Hears::EachKill, n));
+        beside(&row, &word, Want::Long(n));
+        t
+    });
+    row.with(&mut top(), |row, _| row.comes = true);
+    w.kill(0);
+    frees(&row, 1);
+    // The frame may have come before it has left, but not before its kill.
+    assert!(join(first).is_err(), "it was killed first");
+    row.with(&mut top(), |row, _| {
+        assert_eq!((row.long, row.free), (1, 1), "in line, and free");
+        assert!(
+            row.first_waits,
+            "the next one goes by what another has noted"
+        );
+        row.free = 2
+    });
+    assert!(join(second).is_ok(), "nobody has killed it")
+}
+/// One stands in line. Another one comes that has been killed already, and is refused. What the first one has noted stays.
+fn whoever_is_refused_stood_behind<const SHIPS: bool>() {
+    let (w, row) = (World::<SHIPS>::new(), gate(Row::default()));
+    let first = go!([w, row] stands(&row, &mut top(), &w.me(0), Hears::EachKill));
+    beside(&row, &one_more::<SHIPS>(), Want::Long(1));
+    row.with(&mut top(), |row, _| row.comes = true);
+    w.kill(1);
+    let refused = stands(&row, &mut top(), &w.me(1), Hears::EachKill);
+    assert!(refused.is_err(), "it was killed before it came");
+    row.with(&mut top(), |row, _| {
+        assert!(
+            !row.first_waits,
+            "the first one waits longer because of another"
+        );
+        row.free = 1
+    });
+    assert!(join(first).is_ok(), "nobody has killed it")
+}
+/// What the one beside the queue does lets the first in line go, in the same hold.
+fn what_is_done_beside_lets_the_line_go<const SHIPS: bool>() {
+    let (w, row) = (World::<SHIPS>::new(), gate(Row::default()));
+    let helps = go!([row] beside(&row, &one_more::<SHIPS>(), Want::Brings));
+    let got = stands(&row, &mut top(), &w.me(0), Hears::EachKill);
+    assert!(got.is_ok(), "nobody has killed it");
+    join(helps)
 }
 fn two_beside_one_queue<const SHIPS: bool>() {
     let row = gate::<_, SHIPS>(Row::default());
