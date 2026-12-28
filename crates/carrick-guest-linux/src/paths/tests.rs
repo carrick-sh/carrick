@@ -65,9 +65,15 @@ impl By<'_, '_, '_> {
         let path = Path::of(self.at, &[text.to_bytes()]).expect("room");
         path.expect("one that a program can give")
     }
-    fn walk(&mut self, from: &Place<Fake>, path: &str, last: Last) -> Result<Found<Fake>, WalkEnd> {
+    fn walk(
+        &mut self,
+        mounts: &Mounts<Fake>,
+        from: &Location<Fake>,
+        path: &str,
+        last: Last,
+    ) -> Result<Found<Fake>, WalkEnd> {
         let path = self.path(path);
-        let end = walk(self, from.clone(), &path, last);
+        let end = walk(self, mounts, from.clone(), &path, last);
         // Nobody else gives back what it had. If it kept something, the memory would end.
         own_errands(&mut self.at.lend());
         end
@@ -80,11 +86,11 @@ impl By<'_, '_, '_> {
         }
     }
     /// A folder below that one, by its plain names.
-    fn below(&mut self, above: &Node<Fake>, path: &str) -> Node<Fake> {
+    fn below(&mut self, mounts: &Mounts<Fake>, above: &Place<Fake>, path: &str) -> Place<Fake> {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.fold(above.clone(), |here, name| {
             let name = Name::new(name.as_bytes()).expect("a name");
-            let there = here.lookup_by(self, name);
+            let there = mounts.lookup_by(self, &here, name);
             there.expect("it isn't damaged").expect("it's there")
         })
     }
@@ -116,10 +122,11 @@ fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Packer<'static> {
     }
     packer
 }
-pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Node<Fake> {
+pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Mounts<Fake> {
     let image = Image::of(image_of(tree, mode)).expect("room for a small file");
     let image = FakeCpu::image(image.file());
-    Node::root_of(image).expect("a good image")
+    let root = crate::node::Node::root_of(image).expect("a good image");
+    Mounts::new(root, Writable::No)
 }
 
 /// The same walk, and much simpler: a link's text takes the place of its name in the path. It gives the names from the root to
@@ -274,14 +281,15 @@ fn visit_paths(own: &Tree, slice: PathSlice, mut visit: impl FnMut(&str)) {
 fn paths_in_slice(test_name: &str, slice: PathSlice) {
     let (own, whole) = path_trees();
     in_the_kernel(test_name, |by| {
-        let image = root_of(&whole, |_| 0o700);
-        let root = by.below(&image, "in");
+        let mounts = root_of(&whole, |_| 0o700);
+        let image = mounts.root();
+        let root = by.below(&mounts, &image, "in");
         let mut nodes: BTreeMap<_, _> = [(root.id().nr, String::new())].into();
         for path in own.keys() {
-            nodes.insert(by.below(&root, path).id().nr, path.clone());
+            nodes.insert(by.below(&mounts, &root, path).id().nr, path.clone());
         }
-        let folder = by.below(&root, slice.from);
-        let place = Place {
+        let folder = by.below(&mounts, &root, slice.from);
+        let place = Location {
             root: root.clone(),
             folder,
         };
@@ -292,10 +300,10 @@ fn paths_in_slice(test_name: &str, slice: PathSlice) {
                 .flat_map(|path| PATH_LASTS.map(|last| (path, last)))
             {
                 let should = by_its_text(&own, slice.from, path, last);
-                let found = by.walk(&place, path, last);
+                let found = by.walk(&mounts, &place, path, last);
                 let is = match found {
-                    Ok(Found { there, wants }) => {
-                        let there = there.map(|there| match nodes.get(&there.node.id().nr) {
+                    Ok(Found { there, wants, .. }) => {
+                        let there = there.map(|there| match nodes.get(&there.place.id().nr) {
                             Some(names) => names.clone(),
                             None => "out of the root".into(),
                         });
@@ -411,8 +419,9 @@ fn a_slash_wants_a_folder() {
     ];
     let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
     in_the_kernel("paths::tests::a_slash_wants_a_folder", |by| {
-        let root = root_of(&tree, |_| 0);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
@@ -426,7 +435,9 @@ fn a_slash_wants_a_folder() {
             ("nothing/", Last::Follow, Err(Errno::ENOENT)),
         ];
         for (path, last, should) in rows {
-            let found = by.walk(&place, path, last).expect("the way is there");
+            let found = by
+                .walk(&mounts, &place, path, last)
+                .expect("the way is there");
             let is = found.there().map(|there| there.attr.kind);
             assert_eq!(is, should, "{path}, {last:?}");
         }
@@ -441,14 +452,15 @@ fn forty_links() {
         tree.insert(n.to_string(), Is::Link(way));
     }
     in_the_kernel("paths::tests::forty_links", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
         for (inside, behind) in [(40, 0), (0, 40), (17, 23), (41, 0), (0, 41), (17, 24)] {
             let path = format!("{}{inside}", "here/".repeat(behind));
-            let found = by.walk(&place, &path, Last::Follow);
+            let found = by.walk(&mounts, &place, &path, Last::Follow);
             let ends = matches!(found, Err(WalkEnd::Refused(Errno::ELOOP)));
             let all = inside + behind;
             assert_eq!(
@@ -470,15 +482,16 @@ fn a_long_walk_breathes() {
     ]
     .into();
     in_the_kernel("paths::tests::a_long_walk_breathes", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
         let links = format!("{}.", "link/".repeat(40));
         for (path, names) in [("usr/../usr/..", 4), (long, 2048), (&links, 40 * 2048)] {
             by.steps = 0;
-            let found = by.walk(&place, path, Last::Follow);
+            let found = by.walk(&mounts, &place, path, Last::Follow);
             found.expect("a long way to the root");
             let steps = by.steps;
             assert!(steps >= names, "{names} names in {steps} steps");
@@ -528,8 +541,9 @@ fn no_memory_on_the_way() {
     ];
     let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
     in_the_kernel("paths::tests::no_memory_on_the_way", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
@@ -537,7 +551,7 @@ fn no_memory_on_the_way() {
         loop {
             let path = by.path("link/usr");
             let from = place.clone();
-            let go = || walk(by, from, &path, Last::Follow);
+            let go = || walk(by, &mounts, from, &path, Last::Follow);
             let (end, refused) = Refuse::Only(nth).during(go);
             own_errands(&mut by.at.lend());
             let is_there = end.as_ref().is_ok_and(|found| found.there.is_some());
@@ -575,9 +589,10 @@ fn root_may() {
         u32::from_str_radix(bits, 8).expect("its mode")
     };
     in_the_kernel("paths::tests::root_may", |by| {
-        let root = root_of(&tree, mode);
+        let mounts = root_of(&tree, mode);
+        let root = mounts.root();
         for (path, is) in &tree {
-            let node = by.below(&root, path);
+            let node = by.below(&mounts, &root, path);
             let attr = node.attr_by(by);
             let attr = attr.expect("it isn't damaged");
             for bits in 0..8 {
@@ -602,7 +617,8 @@ fn the_way_to_a_folder() {
         .map(|path| (path.to_string(), Is::Folder))
         .into();
     in_the_kernel("paths::tests::the_way_to_a_folder", |by| {
-        let image = root_of(&tree, |_| 0o700);
+        let mounts = root_of(&tree, |_| 0o700);
+        let image = mounts.root();
         let rows = [
             ("", "", "/"),
             ("", "a", "/a"),
@@ -611,9 +627,9 @@ fn the_way_to_a_folder() {
             ("a", "bc/d", "/bc/d"),
         ];
         for (root, path, should) in rows {
-            let root = by.below(&image, root);
-            let folder = by.below(&root, path);
-            let way = way_to(by, Place { root, folder }).expect("there is a way");
+            let root = by.below(&mounts, &image, root);
+            let folder = by.below(&mounts, &root, path);
+            let way = way_to(by, &mounts, Location { root, folder }).expect("there is a way");
             assert_eq!(way.escape_ascii().to_string(), format!("{should}\\x00"));
         }
     })
@@ -626,17 +642,18 @@ fn getcwd_stops_climbing() {
     let path = |depth: usize| format!("dd{}", "/d".repeat(depth - 1));
     let tree: Tree = (1..=DEEP).map(|depth| (path(depth), Is::Folder)).collect();
     in_the_kernel("paths::tests::getcwd_stops_climbing", |by| {
-        let root = root_of(&tree, |_| 0o700);
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
         let mut here = root.clone();
         for depth in 1..=DEEP {
             let name = if depth == 1 { "dd" } else { "d" };
-            here = by.below(&here, name);
+            here = by.below(&mounts, &here, name);
             if ![1, 2046, 2047, 2048, DEEP].contains(&depth) {
                 continue;
             }
             by.steps = 0;
             let (root, folder) = (root.clone(), here.clone());
-            let way = way_to(by, Place { root, folder });
+            let way = way_to(by, &mounts, Location { root, folder });
             let long = 2 * depth + 2;
             match way {
                 Ok(way) => assert_eq!((way.len(), long <= 4096), (long, true), "{depth} folders"),

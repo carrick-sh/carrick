@@ -1,0 +1,275 @@
+//! Places and mount points: crossing between trees in both directions.
+//!
+//! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
+//! ensuring every place carries the mount it was reached through. Mounts are matched by parent
+//! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
+use crate::{Called, FileEnd, FileId, Name, Node};
+use carrick_mem::{Array, Bytes, NoMemory, Pooled, Sys};
+use carrick_sync::{At, Current, Drain, MayAllocate, MayWaitForever, Until};
+use carrick_wire::{must, wrong};
+
+/// Unique sequence number of a mount in a [`Mounts`] table, never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountNr(
+    /// Bare: mount sequence number.
+    u64,
+);
+impl MountNr {
+    /// The root mount's number.
+    pub const ROOT: MountNr = MountNr(1);
+    /// Bare: mount sequence number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether a mount permits writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writable {
+    No,
+    Yes,
+}
+
+/// A node together with the mount it was reached through.
+///
+/// Only [`Mounts`] constructs a `Place`. Two mounts of the same tree share [`FileId`]s but have
+/// distinct [`MountNr`]s so `..` and `getcwd` return to each mount's own parent.
+pub struct Place<S: Sys> {
+    mount: MountNr,
+    node: Node<S>,
+}
+impl<S: Sys> Clone for Place<S> {
+    fn clone(&self) -> Self {
+        Place {
+            mount: self.mount,
+            node: self.node.clone(),
+        }
+    }
+}
+impl<S: Sys> Place<S> {
+    pub fn mount(&self) -> MountNr {
+        self.mount
+    }
+    pub fn node(&self) -> &Node<S> {
+        &self.node
+    }
+    pub fn into_node(self) -> Node<S> {
+        self.node
+    }
+    pub fn id(&self) -> FileId {
+        self.node.id()
+    }
+    /// Whether two places refer to the same node in the same mount.
+    pub fn same(&self, other: &Place<S>) -> bool {
+        self.mount == other.mount && self.node.id() == other.node.id()
+    }
+}
+
+/// A folder's parent place and its own name there (crossing mount boundaries upward).
+pub struct PlaceCalled<S: Sys> {
+    pub above: Place<S>,
+    pub name: Bytes<S>,
+}
+
+struct MountPoint<S: Sys> {
+    parent: Place<S>,
+    name: Bytes<S>,
+}
+
+struct Mount<S: Sys> {
+    nr: MountNr,
+    on: Option<MountPoint<S>>,
+    root: Node<S>,
+    writable: Writable,
+}
+
+/// A container's mount table. Immutable once set up, so it needs no lock.
+///
+/// The root mount is stored inline so a container with only `/` allocates no extra array.
+pub struct Mounts<S: Sys> {
+    root: Mount<S>,
+    others: Array<Mount<S>, S>,
+    /// Bare: next mount sequence number (starts at 2).
+    next: u64,
+}
+impl<S: Sys> Pooled for Mounts<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+
+impl<S: Sys> Mounts<S> {
+    /// Creates a mount table with only `/` mounted. Performs no heap allocation.
+    pub fn new(root: Node<S>, writable: Writable) -> Self {
+        Mounts {
+            root: Mount {
+                nr: MountNr::ROOT,
+                on: None,
+                root,
+                writable,
+            },
+            others: Array::new(),
+            next: 2,
+        }
+    }
+
+    /// Returns the root [`Place`] (`/`).
+    pub fn root(&self) -> Place<S> {
+        Place {
+            mount: self.root.nr,
+            node: self.root.root.clone(),
+        }
+    }
+
+    /// Number of mounts in the table (including `/`).
+    ///
+    /// Bare: count of mounts.
+    pub fn len(&self) -> usize {
+        1usize.saturating_add(self.others.len())
+    }
+
+    /// Always false (the root mount is always present).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Mounts `root` on entry `name` inside folder `parent`.
+    ///
+    /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
+    /// and is returned by [`lookup`](Self::lookup).
+    pub fn mount<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        parent: Place<S>,
+        name: Name<'_>,
+        root: Node<S>,
+        writable: Writable,
+    ) -> Result<MountNr, NoMemory> {
+        let name = Bytes::new(at, name.bytes())?;
+        self.others.reserve(at, 1)?;
+        let nr = MountNr(self.next);
+        self.next = self.next.saturating_add(1);
+        must(
+            self.others
+                .push(Mount {
+                    nr,
+                    on: Some(MountPoint { parent, name }),
+                    root,
+                    writable,
+                })
+                .ok(),
+            "reserved room for mount",
+        );
+        Ok(nr)
+    }
+
+    /// Whether the mount of `place` permits writes.
+    pub fn writable(&self, place: &Place<S>) -> Writable {
+        self.find_mount(place.mount)
+            .map_or(Writable::No, |m| m.writable)
+    }
+
+    /// Looks up `name` inside `folder`, crossing downward into any mount attached to
+    /// `(folder, name)`. When mounts are stacked on the same `(folder, name)`, the topmost
+    /// (most recently mounted) wins.
+    pub fn lookup<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        folder: &Place<S>,
+        name: Name<'_>,
+        until: Until,
+    ) -> Result<Option<Place<S>>, FileEnd> {
+        if !self.others.is_empty()
+            && let Some(mounted) = self.mounted_on(folder, name)
+        {
+            return Ok(Some(Place {
+                mount: mounted.nr,
+                node: mounted.root.clone(),
+            }));
+        }
+        let Some(node) = folder.node.lookup(at, me, name, until)? else {
+            return Ok(None);
+        };
+        Ok(Some(Place {
+            mount: folder.mount,
+            node,
+        }))
+    }
+
+    /// Returns the parent of `folder`, crossing upward out of a mount root to the folder it is
+    /// mounted on. At `/`, returns `/` itself.
+    pub fn parent<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        folder: &Place<S>,
+        until: Until,
+    ) -> Result<Place<S>, FileEnd> {
+        if let Some(m) = self.find_mount(folder.mount)
+            && folder.node.id() == m.root.id()
+        {
+            if let Some(on) = &m.on
+                && !wrong!(DotsStayInTheMount)
+            {
+                return Ok(on.parent.clone());
+            }
+            return Ok(folder.clone());
+        }
+        let node = folder.node.parent(at, me, until)?;
+        Ok(Place {
+            mount: folder.mount,
+            node,
+        })
+    }
+
+    /// Returns the parent place and entry name of `folder`, crossing upward out of a mount root.
+    /// Returns `Ok(None)` at `/`.
+    pub fn called<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        folder: &Place<S>,
+        until: Until,
+    ) -> Result<Option<PlaceCalled<S>>, FileEnd> {
+        if let Some(m) = self.find_mount(folder.mount)
+            && folder.node.id() == m.root.id()
+        {
+            if let Some(on) = &m.on
+                && !wrong!(DotsStayInTheMount)
+            {
+                let name = Bytes::new(at, &on.name)?;
+                return Ok(Some(PlaceCalled {
+                    above: on.parent.clone(),
+                    name,
+                }));
+            }
+            return Ok(None);
+        }
+        let Some(Called { above, name }) = folder.node.called(at, me, until)? else {
+            return Ok(None);
+        };
+        Ok(Some(PlaceCalled {
+            above: Place {
+                mount: folder.mount,
+                node: above,
+            },
+            name,
+        }))
+    }
+
+    fn find_mount(&self, nr: MountNr) -> Option<&Mount<S>> {
+        if nr == self.root.nr {
+            return Some(&self.root);
+        }
+        self.others.iter().find(|m| m.nr == nr)
+    }
+
+    fn mounted_on(&self, folder: &Place<S>, name: Name<'_>) -> Option<&Mount<S>> {
+        let want = name.bytes();
+        self.others.iter().rev().find(|m| {
+            let Some(on) = &m.on else {
+                return false;
+            };
+            on.parent.same(folder) && &*on.name == want
+        })
+    }
+}

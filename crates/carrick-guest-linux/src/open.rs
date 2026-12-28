@@ -9,14 +9,14 @@ use crate::{
     files,
     linux::{Early, LinuxThread},
     load::Steps,
-    node::Node,
+    node::Place,
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, find, may, node_of, path_of, walk_end,
+        Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, place_of, walk_end,
         way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::Kind;
+use carrick_files::{Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
@@ -136,13 +136,13 @@ fn opened<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
     let kind = found.there.as_ref().map(|there| there.attr.kind);
-    let kind = at_the_end(how, flags, kind, found.wants)?;
+    let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
     let there = found.there()?;
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
     let begin = Next(Position::START);
     let (what, access) = match how {
-        How::Place { .. } => (What::Place(there.node), Access::Neither),
+        How::Place { .. } => (What::Place(there.place), Access::Neither),
         How::File { access, .. } => {
             // With access 3 it wants both, and gets neither: open(2), "Notes".
             let want = Wanted {
@@ -152,8 +152,8 @@ fn opened<S: Sys, C: Cpu>(
             };
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
-                Kind::File => What::File(there.node, Locked::new(begin)),
-                Kind::Folder => What::Folder(there.node, Mutex::new(begin)),
+                Kind::File => What::File(there.place, Locked::new(begin)),
+                Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
                 Kind::Special => special(there, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
@@ -174,6 +174,7 @@ fn at_the_end<C: Cpu>(
     flags: OpenFlags<C>,
     there: Option<Kind>,
     wants: Wants,
+    writable: Writable,
 ) -> Result<Kind, Errno> {
     let or_a_folder = |folder| if folder { Wants::AFolder } else { wants };
     let (access, make, truncate, folder) = match how {
@@ -187,7 +188,9 @@ fn at_the_end<C: Cpu>(
         } => (access, make, truncate, folder),
         How::Nameless { .. } => (Access::Read, None, false, true),
     };
+    let read_only = writable == Writable::No;
     match (make, there) {
+        (Some(_), None) if read_only => return Err(Errno::EROFS),
         (Some(_), None) => return Err(Errno::EROFS),
         (Some(Make::New), Some(_)) => return Err(Errno::EEXIST),
         (Some(Make::IfMissing), Some(_)) | (None, _) => {}
@@ -204,7 +207,7 @@ fn at_the_end<C: Cpu>(
             Err(Errno::EISDIR)
         }
         Kind::Folder if flags.has(OpenFlag::DIRECT) => Err(Errno::EINVAL),
-        Kind::File if writes => Err(Errno::EROFS),
+        Kind::File if writes && read_only => Err(Errno::EROFS),
         // What is behind a device or a pipe isn't on the root.
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
@@ -212,7 +215,7 @@ fn at_the_end<C: Cpu>(
 /// `/dev/null` in an image is the same as everybody's. Nobody has written another device yet, or a named pipe. "No such
 /// device" (ENXIO) is what open(2) has for that, but Docker has the usual ones, so it's counted.
 fn special<S: Sys, C: Cpu>(
-    There { node, attr }: There<S>,
+    There { place, attr }: There<S>,
     flags: OpenFlags<C>,
 ) -> Result<What<S>, Early> {
     let owner = attr.owner.read::<Owner>();
@@ -225,7 +228,7 @@ fn special<S: Sys, C: Cpu>(
     if flags.has(OpenFlag::DIRECT) {
         return Err(Errno::EINVAL.into());
     }
-    Ok(What::Null(Some(node)))
+    Ok(What::Null(Some(place)))
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -283,11 +286,11 @@ pub(crate) fn fchdir<S: Sys>(
     if matches!(file.what(), What::Place(_)) && wrong!(APlaceIsNoFolderToGoTo) {
         return Err(Errno::EBADF.into());
     }
-    let node = node_of(&file).ok_or(Errno::ENOTDIR)?;
-    let attr = node
+    let place = place_of(&file).ok_or(Errno::ENOTDIR)?;
+    let attr = place
         .attr(cx, me)
         .map_err(|why| why.into_early(Errno::ENOTDIR))?;
-    goes_into(cx, me, There { node, attr })
+    goes_into(cx, me, There { place, attr })
 }
 /// The process is there from now on, if that is a folder that it may go through.
 fn goes_into<S: Sys>(
@@ -299,7 +302,7 @@ fn goes_into<S: Sys>(
         return Err(Errno::ENOTDIR.into());
     }
     may(Who::Root, &there.attr, Wanted::RUN)?;
-    me.process.paths.goes_to(&mut cx.at, there.node);
+    me.process.paths.goes_to(&mut cx.at, there.place);
     Ok(())
 }
 arguments! {
@@ -313,8 +316,10 @@ pub(crate) fn getcwd<S: Sys>(
     me: &LinuxThread<S>,
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
-    let place = me.process.paths.now(&mut cx.at);
-    let way = way_to(&mut Steps::new(cx, me), place).map_err(|why| walk_end(cx, me, why))?;
+    let location = me.process.paths.now(&mut cx.at);
+    let mounts = me.process.paths.mounts();
+    let way =
+        way_to(&mut Steps::new(cx, me), mounts, location).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -367,19 +372,19 @@ fn link_at<S: Sys>(
     me: &LinuxThread<S>,
     folder: RelativeTo,
     path: Path<S>,
-) -> Result<Node<S>, Early> {
+) -> Result<Place<S>, Early> {
     let there = find(cx, me, folder, &path, Last::Itself)?.there()?;
     if there.attr.kind != Kind::Link {
         return Err(Errno::EINVAL.into());
     }
-    Ok(there.node)
+    Ok(there.place)
 }
 /// An empty path is the descriptor itself, if that is a link's place: readlink(2). Whatever else it is, that is ENOENT.
 fn itself<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
-) -> Result<Node<S>, Errno> {
+) -> Result<Place<S>, Errno> {
     let fd = match folder {
         RelativeTo::WorkingFolder => return Err(Errno::ENOENT),
         RelativeTo::Nothing => return Err(Errno::EBADF),
@@ -387,7 +392,7 @@ fn itself<S: Sys>(
     };
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.what() {
-        What::Place(node) => Ok(node.clone()),
+        What::Place(place) => Ok(place.clone()),
         What::Null(_)
         | What::Input(_)
         | What::Output(_)
