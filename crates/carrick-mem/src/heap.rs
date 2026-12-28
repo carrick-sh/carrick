@@ -293,17 +293,29 @@ impl<S: Sys> Heap<S> {
             if few.many <= MOST {
                 return;
             }
-            return self.returns(at, few, size);
+            return self.returns(at, few, size, MOST / 2);
         }
         // SAFETY: the caller's.
         unsafe { self.give_one(at, piece, size) }
     }
-    /// Half of a full stash, in one hold.
-    fn returns(&self, at: &mut At<'_, Drain>, few: &mut Few, size: Size) {
+    /// Only on this measuring branch: one hold for each size of which there are some.
+    pub(crate) fn empties_stash(&self, at: &mut At<'_, Drain>) -> bool {
+        let mut any = false;
+        for size in 0..SIZES {
+            let size = Size(size as u8);
+            if let Some(few) = self.stash.mine::<S>(size).filter(|few| few.many > 0) {
+                self.returns(at, few, size, MOST);
+                any = true;
+            }
+        }
+        any
+    }
+    /// So many of a stash, in one hold.
+    fn returns(&self, at: &mut At<'_, Drain>, few: &mut Few, size: Size, most: usize) {
         let frames = &S::memory().frames;
         let mut empty: [Option<NonNull<u8>>; MOST] = [None; MOST];
         self.spare(size).with(at, |spare, _| {
-            for gone in empty.iter_mut().take(MOST / 2) {
+            for gone in empty.iter_mut().take(most) {
                 let Some(piece) = few.pieces.pop() else { break };
                 few.many -= 1;
                 let page = frames.frame_at(piece);

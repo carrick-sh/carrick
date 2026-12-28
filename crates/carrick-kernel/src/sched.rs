@@ -2886,6 +2886,12 @@ impl<A: Arch> Desk<A> {
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
+            if carrick_wire::trial(b'e') && self.cpu.ground.memory.empties_stashes(at) {
+                if carrick_wire::trial(b'c') {
+                    count::<Real<A>>(Count::StaleRefusal)
+                }
+                continue;
+            }
             // An alarm that is still set for nobody stays. It rings at most once for nothing, and until then the next slice or
             // time here needs no other. Taking it back is a trip out of the guest, and so is setting the next one (#5236).
             #[cfg(carrick_planted)]
@@ -2933,6 +2939,9 @@ impl<A: Arch> Desk<A> {
                     return Err(waiting);
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
+            }
+            if carrick_wire::trial(b'c') {
+                count::<Real<A>>(Count::LostTooMuch)
             }
             trace::<Real<A>>(A::now(), Event::Idle, 0, 0);
             A::idle();

@@ -150,6 +150,11 @@ impl<S: Sys> Memory<S> {
         }
     }
     /// Somebody will soon use this place, which may be an image's.
+    /// Only on this measuring branch: this CPU goes to sleep and keeps nothing.
+    pub fn empties_stashes(&self, at: &mut At<'_, Drain>) -> bool {
+        let pieces = self.heap.empties_stash(at);
+        self.frames.empties_stash(at) || pieces
+    }
     pub(crate) fn wanted_soon(&self, at: &mut At<'_, Top>, place: Gpa) {
         self.wanted.soon(at, &self.images, place)
     }
@@ -498,7 +503,6 @@ pub struct Frames<S: Sys> {
     stash: Stash,
 }
 /// `t` fetches some pages in one hold. `f` keeps those that come back as well.
-const TRIAL: u8 = b'f';
 const MOST: usize = 32;
 struct Few {
     pages: FreeList,
@@ -983,8 +987,25 @@ impl<S: Sys> Frames<S> {
         };
         Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may)?))
     }
+    /// Only on this measuring branch: all that this CPU keeps goes back, in one hold. True if there was any.
+    pub(crate) fn empties_stash(&self, at: &mut At<'_, Drain>) -> bool {
+        let Some(few) = self.stash.mine::<S>().filter(|few| few.many > 0) else {
+            return false;
+        };
+        self.free.with(at, |free, _| {
+            while let Some(page) = few.pages.pop() {
+                few.many -= 1;
+                self.give(free, self.frame_at(page), 0);
+                free.came_back(1, 1);
+            }
+        });
+        true
+    }
     fn from_stash<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Option<Run<S>> {
         if !S::may_allocate() {
+            return None;
+        }
+        if !carrick_wire::trial(b'f') {
             return None;
         }
         let few = self.stash.mine::<S>()?;
@@ -1941,7 +1962,7 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         // SAFETY: nobody uses the run.
         unsafe { poison(dead.cast(), PAGE << n) };
         let frames = &S::memory().frames;
-        if TRIAL == b'f'
+        if carrick_wire::trial(b'f')
             && n == 0
             && let Some(few) = frames.stash.mine::<S>()
         {
