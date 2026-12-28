@@ -3,12 +3,16 @@
 //!
 //! ```text
 //! Question --kill--> Killing --the next question--> Ended: this program
+//!     |-----ask---> Heard ---the next question--> the program knows, and decides
 //!     \-----stop--------------------------------> Ended: all that still run
 //!              every CPU has left --------------> Ended: all
 //! ```
 //! **Nobody lets go of a program's pipes without an [`Ended`].** Otherwise the program might hear that nobody
 //! reads any more before the kernel ends it, and go by itself.
-use crate::link::{GuestBuf, ReplyTo};
+use crate::{
+    Ask,
+    link::{GuestBuf, ReplyTo},
+};
 use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, Verb, bytes_of, wrong};
 
 pub(crate) struct Question {
@@ -40,9 +44,23 @@ impl Question {
         }
     }
     pub fn kill(self, job: JobId) -> Killing {
+        Killing {
+            job,
+            heard: self.tells(Verb::Kill, job),
+        }
+    }
+    /// The program may do what it likes with that, so nothing is over yet.
+    pub fn ask(self, job: JobId, what: Ask) -> Heard {
+        let verb = match what {
+            Ask::Interrupt => Verb::Interrupt,
+            Ask::Finish => Verb::Finish,
+        };
+        self.tells(verb, job)
+    }
+    fn tells(self, verb: Verb, job: JobId) -> Heard {
         let question = self.number;
-        self.about(Verb::Kill, job);
-        Killing { job, question }
+        self.about(verb, job);
+        Heard { question }
     }
     /// The last that the kernel hears. It says nothing any more when it has ended a program, so whoever wants to
     /// know has killed that one before.
@@ -68,14 +86,24 @@ impl Question {
     }
 }
 /// The kernel has heard it. It asks for the next command once it has done it.
+pub(crate) struct Heard {
+    question: u64,
+}
+impl Heard {
+    /// `asked`: how many questions there have been by now.
+    pub fn done(&self, asked: u64) -> Option<()> {
+        (asked != self.question).then_some(())
+    }
+}
+/// The same for a kill.
 pub(crate) struct Killing {
     job: JobId,
-    question: u64,
+    heard: Heard,
 }
 impl Killing {
     /// `asked`: how many questions there have been by now.
     pub fn done(&self, asked: u64) -> Option<Ended> {
-        let done = asked != self.question || wrong!(KillReturnsTooEarly);
+        let done = self.heard.done(asked).is_some() || wrong!(KillReturnsTooEarly);
         done.then_some(Ended(Some(self.job)))
     }
 }

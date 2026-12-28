@@ -61,6 +61,7 @@ pub const RUN: [Part; 10] = [
     },
     Part {
         files: &[
+            ladder("asked"),
             ladder("killed_calls"),
             ladder("random_calls"),
             ladder("shared"),

@@ -425,6 +425,14 @@ impl LaunchSpec {
         }
     }
 }
+/// What an embedder would like of a program: [`Running::ask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// To stop what it's doing, as with Ctrl-C. For Linux it's SIGINT.
+    Interrupt,
+    /// To end. For Linux it's SIGTERM.
+    Finish,
+}
 /// Where a program's input comes from. What the program has started reads from the same one, and each byte goes to whoever is
 /// first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -554,6 +562,15 @@ impl Running {
     /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
+    }
+    /// Asks the program to stop what it's doing, or to end. The program decides what comes of it. If it's over already, nothing
+    /// happens.
+    ///
+    /// Returns once the kernel has told it, and not when it has done anything. A Linux program that hasn't said what it does then goes
+    /// on, because it's process 1 of its container, as in Docker. So whoever wants it to end asks, waits for as long as they like, and
+    /// then [kills](Running::kill) it.
+    pub fn ask(&self, what: Ask) -> Result<(), Error> {
+        self.board.ask(self.job, what)
     }
     /// Nobody writes any more what the program reads, unless somebody has taken that.
     fn end_input(&self) {

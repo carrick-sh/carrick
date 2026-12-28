@@ -1733,9 +1733,30 @@ impl<S: Sys> Member<S> {
         signal: Option<Signal>,
         to: signal::To,
     ) -> Result<bool, signal::Unwritten> {
+        self.sends_from(at, Sender::Process(self.pid), whom, signal, to)
+    }
+    /// Somebody outside of the container sends this process a signal.
+    pub(crate) fn is_asked(&self, at: &mut At<'_, Top>, signal: Signal) {
+        let from = if wrong!(ItHasAskedItself) {
+            Sender::Process(self.pid)
+        } else {
+            Sender::Outside
+        };
+        let (whom, to) = (Whom::One(self.pid), signal::To::Process);
+        let sent = self.sends_from(at, from, whom, Some(signal), to);
+        // It may have ended, and wait for its parent. That is as good.
+        must(sent.ok(), "neither SIGINT nor SIGTERM stops anybody");
+    }
+    fn sends_from(
+        &self,
+        at: &mut At<'_, Top>,
+        from: Sender,
+        whom: Whom,
+        signal: Option<Signal>,
+        to: signal::To,
+    ) -> Result<bool, signal::Unwritten> {
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let (mut anybody, mut sent) = (false, Ok(()));
-        let from = Sender::Process(self.pid);
         let mut means = None;
         loop {
             let hold = self.family.known.with(at, |known, at| {

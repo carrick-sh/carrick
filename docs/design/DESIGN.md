@@ -662,6 +662,8 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
+`ask` tells a program to stop what it is doing or to end, and the program decides (#4825). For Linux that is SIGINT and SIGTERM to process 1 of its container. Without a handler for it that one goes on, as in Docker, so whoever wants an end asks, waits for a time of their own, and then kills. `ask` returns once the kernel has told the program.
+
 ### 4.10 Live folders (slice 9)
 
 Every `read`, `stat` and `open` asks the host (charter decision 11). **One rule covers all of it: a host's answer may be used only by an operation that began before the question was sent.** Each folder has a counter. An operation notes its value when it begins. A question takes the value as it leaves, and adds one. So a question that left earlier always has a smaller number.

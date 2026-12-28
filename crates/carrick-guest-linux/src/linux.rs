@@ -517,9 +517,19 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
     }
-    #[expect(clippy::todo, reason = "slice 5: signals")]
-    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
-        todo!("slice 5: SIGINT and SIGTERM")
+    /// As if somebody outside of its container had called `kill`. The program is process 1 there, so without a handler nothing happens:
+    /// pid_namespaces(7).
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask) {
+        if wrong!(NobodyHearsWhoAsks) {
+            return;
+        }
+        self.family.member.is_asked(
+            at,
+            match what {
+                Ask::Interrupt => Signal::SIGINT,
+                Ask::Finish => Signal::SIGTERM,
+            },
+        )
     }
     fn oom_weight(&self) -> u8 {
         1

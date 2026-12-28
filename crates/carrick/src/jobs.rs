@@ -3,7 +3,7 @@
 //! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it, so what a
 //! program writes has a lock of its own.
 use crate::{
-    Error, Kept, LaunchSpec, Lent, Stdin, Stdio,
+    Ask, Error, Kept, LaunchSpec, Lent, Stdin, Stdio,
     images::Place,
     input::Source,
     link::{Bad, Batch, GuestBuf, OnlyOne, ReplyTo, Room},
@@ -467,17 +467,7 @@ impl Board {
     /// Has the kernel end this program, unless it's over. As for a launch, it waits for the kernel to ask. And
     /// then until it asks again, because by then it has done it.
     pub fn kill(&self, job: JobId) -> Result<(), Error> {
-        let question = self.wait(|now| {
-            if now.stopping && wrong!(NoKillInTheGrace) {
-                return Some(Err(Error::Stopped));
-            }
-            // First of all: there may be no kernel any more that could ask.
-            if now.is_over(job) && !wrong!(KillsWhatIsOver) {
-                return Some(Ok(None));
-            }
-            Some(Ok(Some(now.asking.take()?)))
-        })??;
-        let Some(question) = question else {
+        let Some(question) = self.question_about(job)? else {
             return Ok(());
         };
         let killing = question.kill(job);
@@ -495,6 +485,30 @@ impl Board {
             self.cut_lent()
         }
         Ok(())
+    }
+    /// Has the kernel ask this program, unless it's over. It waits as a kill does, and the program may go on all the same.
+    pub fn ask(&self, job: JobId, what: Ask) -> Result<(), Error> {
+        let Some(question) = self.question_about(job)? else {
+            return Ok(());
+        };
+        let heard = question.ask(job, what);
+        self.wait(|now| {
+            let done = heard.done(now.asked);
+            done.or(wrong!(AnAskReturnsTooEarly).then_some(()))
+        })
+    }
+    /// The kernel's next question, for a command about this program. `None` if that is over.
+    fn question_about(&self, job: JobId) -> Result<Option<Question>, Error> {
+        self.wait(|now| {
+            if now.stopping && wrong!(NoKillInTheGrace) {
+                return Some(Err(Error::Stopped));
+            }
+            // First of all: there may be no kernel any more that could ask.
+            if now.is_over(job) && !wrong!(KillsWhatIsOver) {
+                return Some(Ok(None));
+            }
+            Some(Ok(Some(now.asking.take()?)))
+        })?
     }
     /// For whoever reads the program's pipes, and so can't wait here. It is woken when the program is over, or the
     /// machine. All that the program wrote is in its pipes by then.
@@ -1383,6 +1397,14 @@ mod tests {
     /// The kernel has carried out a kill once it asks for the next command.
     #[test]
     fn a_kill_returns_once_it_is_done() {
+        returns_once_it_is_done(|board| board.kill(JOB))
+    }
+    /// The same for what the embedder asks a program. So whatever it does next, the program has heard of that before.
+    #[test]
+    fn an_ask_returns_once_it_is_done() {
+        returns_once_it_is_done(|board| board.ask(JOB, Ask::Finish))
+    }
+    fn returns_once_it_is_done(tells: fn(&Board) -> Result<(), Error>) {
         for round in 0..ROUNDS {
             let (board, kernel) = (board(), Kernel::new());
             let asks = || {
@@ -1393,7 +1415,7 @@ mod tests {
             let done = Arc::new(AtomicBool::new(false));
             let its = done.clone();
             let kills = Waits::new(&board, move |board| {
-                board.kill(JOB).unwrap();
+                tells(board).unwrap();
                 its.load(Relaxed)
             });
             kernel.hears();

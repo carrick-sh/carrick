@@ -525,7 +525,7 @@ mod tests {
                 },
                 stack: SigStack::NONE,
                 mask: SignalSet::from(Signal::SIGUSR2),
-                info: &SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0)),
+                info: &SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), Uid(0)),
                 vectors: &array::from_fn(|n| (n as u128 + 1) << 64 | 0x77),
                 fpcr,
                 fpsr,

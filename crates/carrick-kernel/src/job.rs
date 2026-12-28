@@ -11,8 +11,8 @@
 //! but every stream has to be opened, closed and freed before the host hears `NotStarted`.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot, OwnedSlot,
-    Process, Requests, Stream, ThisCpu,
+    AllIdle, Ask, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot,
+    OwnedSlot, Process, Requests, Stream, ThisCpu,
     drain::drain_quietly,
     host::Reports,
     process::{Got, Members, Want},
@@ -118,21 +118,35 @@ impl<S: Sys> Job<S> {
     /// Ends the program of this job, and everybody that came from a fork in it. If there is no such job, it is over,
     /// and the host didn't know that yet.
     pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
+        if let Some(process) = Job::program_of(at, kernel, id, wrong!(AKillTakesTheFirst)) {
+            process.container().end(at, Kill::Asked)
+        }
+    }
+    /// Asks the program of this job, which decides what comes of it. If there is no such job, it's as for a kill.
+    pub(crate) fn ask(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId, what: Ask) {
+        if let Some(process) = Job::program_of(at, kernel, id, wrong!(TheFirstIsAsked)) {
+            process.role().ask(at, what)
+        }
+    }
+    /// `None` if it never started, or is over.
+    fn program_of(
+        at: &mut At<'_, Top>,
+        kernel: &'static Kernel<S>,
+        id: JobId,
+        takes_the_first: bool,
+    ) -> Option<Ref<Process<S>>> {
         let mut last = None;
         while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
-            if job.id == id || wrong!(AKillTakesTheFirst) {
-                let process = job.now.with(at, |now, _| now.process.clone());
-                if let Some(process) = process {
-                    process.container().end(at, Kill::Asked)
-                }
-                return;
+            if job.id == id || takes_the_first {
+                return job.now.with(at, |now, _| now.process.clone());
             }
             last = Some(job)
         }
         check(
             !wrong!(FinishedJobIsAMistake),
             "a kill for a job that isn't there",
-        )
+        );
+        None
     }
     /// For the idle check: each gate where it may wait.
     pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {

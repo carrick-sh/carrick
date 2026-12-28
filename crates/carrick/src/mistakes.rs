@@ -69,6 +69,9 @@ carrick_wire::mistakes! {
     /// The kernel has got the kill, and may not have carried it out yet.
     KillReturnsTooEarly => ["carrick jobs::tests::a_kill_returns_once_it_is_done"
         says "the kernel hasn't carried it out yet"];
+    /// The kernel has got it, and may not have told the program yet.
+    AnAskReturnsTooEarly => ["carrick jobs::tests::an_ask_returns_once_it_is_done"
+        says "the kernel hasn't carried it out yet"];
     /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between

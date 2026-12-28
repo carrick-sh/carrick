@@ -1306,8 +1306,13 @@ impl SigInfo {
         },
         _rest: [0; 100],
     };
-    /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`).
-    pub const fn sent(signal: Signal, code: SigCode, pid: Pid, user: Uid) -> SigInfo {
+    /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`). Without a number the sender is outside of
+    /// the container, and that is process 0.
+    pub const fn sent(signal: Signal, code: SigCode, pid: Option<Pid>, user: Uid) -> SigInfo {
+        let pid = match pid {
+            Some(pid) => pid.get(),
+            None => 0,
+        };
         SigInfo {
             what: SigWhat {
                 signal: signal.get() as u32,
@@ -1316,7 +1321,7 @@ impl SigInfo {
             },
             _gap: 0,
             child: SigChild {
-                pid: pid.get(),
+                pid,
                 user,
                 status: 0,
             },

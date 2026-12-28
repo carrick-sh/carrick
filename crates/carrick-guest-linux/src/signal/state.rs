@@ -370,7 +370,7 @@ pub(super) fn misses_a_handler<S: Sys>() {
 pub(crate) enum TakenInfo {
     Sent {
         code: SigCode,
-        pid: Pid,
+        pid: Option<Pid>,
         user: Uid,
     },
     /// Which child has ended. That is SIGCHLD, or what its `clone` has asked for.
@@ -390,6 +390,8 @@ pub(crate) enum Sender {
     Process(Pid),
     /// `tkill` or `tgkill`.
     ToOneThread(Pid),
+    /// Whoever has started the container. No process in it has that number, so it's 0: `programs/asked.rs`.
+    Outside,
     /// This child's end, and how it has ended.
     AnEnd { child: Pid, how: Status },
 }
@@ -401,10 +403,11 @@ impl From<Sender> for TakenInfo {
             user: Uid(0),
         };
         match sender {
-            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Pid::FIRST),
-            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, pid),
-            Sender::Process(pid) => sent(SigCode::USER, pid),
-            Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
+            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Some(Pid::FIRST)),
+            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, Some(pid)),
+            Sender::Process(pid) => sent(SigCode::USER, Some(pid)),
+            Sender::ToOneThread(pid) => sent(SigCode::TKILL, Some(pid)),
+            Sender::Outside => sent(SigCode::USER, None),
             Sender::AnEnd { child, how } => TakenInfo::Child(ChildNews::new(child, Uid(0), how)),
         }
     }
