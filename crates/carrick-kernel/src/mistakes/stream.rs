@@ -48,7 +48,9 @@ carrick_wire::mistakes! {
     WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
         says "the host takes no more, and gets more"];
     /// Two writers copy into the same room.
-    NoTurnForWriters => ["carrick-ladder the_count_never_goes_back" says "the lines are wrong"];
+    NoTurnForWriters => [
+        "carrick-ladder the_count_never_goes_back" says "the lines are wrong",
+        "carrick-ladder only_one_copies_at_a_time" says "other bytes came out"];
     /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
     AByteIsRoomEnough => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
     /// It writes only up to the end of the ring, and gives its turn back there.
@@ -129,7 +131,7 @@ carrick_wire::mistakes! {
     /// It is killed while it copies, and nobody else ever reads.
     AKilledCopyKeepsTheTurn => ["carrick-ladder only_one_copies_at_a_time" says "the second one never got its turn"];
     /// Two readers copy the same bytes.
-    NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "more was read than there is"];
+    NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "both copy out of the ring at once"];
     /// A program's buffer is bad, and the bytes are gone.
     AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:",
         "carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
@@ -153,6 +155,9 @@ carrick_wire::mistakes! {
         says "dead reader's page came twice"];
     /// A read has copied three good bytes and then none, and says three. On Linux it has read nothing.
     AFaultCountsEachByte => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
+    /// A read counts as many bytes as it asked for, and fewer were there.
+    AReaderTakesWhatItAskedFor => ["carrick-ladder nobody_asks_before_somebody_reads"
+        says "more was read than there is"];
     /// A read that mustn't wait stands behind one that waits for the host.
     WaitsForAnotherReader => ["carrick-ladder a_read_that_mustnt_wait_beside_one_that_waits"
         says "one CPU should be at"];

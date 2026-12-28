@@ -4,6 +4,8 @@
 //!
 //! Its process has the mutex until all four have found it taken. After that each keeps it over a `sched_yield` now and then. So
 //! somebody has to wait for it on every machine, however many CPUs that has.
+//!
+//! `first_mutex briefly` adds only 1,001 times in each thread. So a test can run it again and again, and it waits at the same places.
 
 use conformance_probes::{must, report};
 use std::{
@@ -13,7 +15,8 @@ use std::{
 };
 
 const THREADS: usize = 4;
-const TIMES: usize = 100_000;
+/// How often each thread adds.
+static TIMES: AtomicUsize = AtomicUsize::new(100_000);
 
 static mut MUTEX: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
 /// Only whoever has the mutex uses it, and nobody adds in one step. So it shows if two have it at once.
@@ -31,7 +34,7 @@ extern "C" fn adds(_: *mut c_void) -> *mut c_void {
         let taken = libc::pthread_mutex_trylock(mutex);
         assert_eq!(taken, libc::EBUSY, "the process has the mutex");
         FOUND_IT_TAKEN.fetch_add(1, Ordering::SeqCst);
-        for round in 0..TIMES {
+        for round in 0..TIMES.load(Ordering::SeqCst) {
             right(libc::pthread_mutex_lock(mutex), "lock");
             let before = (&raw const SUM).read_volatile();
             if round % 1000 == 0 {
@@ -45,6 +48,9 @@ extern "C" fn adds(_: *mut c_void) -> *mut c_void {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("briefly") {
+        TIMES.store(1_001, Ordering::SeqCst)
+    }
     let mutex = &raw mut MUTEX;
     // SAFETY: as above, and `threads` has what `pthread_create` puts there.
     unsafe {

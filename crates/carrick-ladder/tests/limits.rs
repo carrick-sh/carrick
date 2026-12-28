@@ -65,22 +65,19 @@ fn a_job_close_to_its_limit_is_named() {
     let below = "18.0 of 30 minutes, 60%: miri\n";
     assert_eq!(to("1080 miri\n"), (below.to_owned(), true));
     let above = "18.0 of 30 minutes, 60%";
-    let warning = "::warning title=Split this job::";
+    let warning = "::warning title=Close to their limits::Split these jobs: ";
     assert_eq!(
         to("1081 miri\n"),
-        (
-            format!("{above}: miri\n{warning}miri has used {above}\n"),
-            true
-        )
+        (format!("{above}: miri\n{warning}miri ({above})\n"), true)
     );
-    // In a matrix each has the whole limit for itself.
+    // In a matrix each has the whole limit for itself. And one line names them all, because GitHub shows only a few warnings.
     let (one, other) = ("10.0 of 10 minutes, 100%", "1.0 of 10 minutes, 10%");
     assert_eq!(
-        to("600 miri-jobs (a_test another)\n60 miri-jobs (a_third)\n"),
+        to("600 miri-jobs (a_test another)\n60 miri-jobs (a_third)\n1081 miri\n"),
         (
             format!(
-                "{one}: miri-jobs (a_test another)\n{warning}miri-jobs (a_test another) has used {one}\n\
-                 {other}: miri-jobs (a_third)\n"
+                "{one}: miri-jobs (a_test another)\n{other}: miri-jobs (a_third)\n{above}: miri\n\
+                 {warning}miri-jobs (a_test another) ({one}); miri ({above})\n"
             ),
             true
         )

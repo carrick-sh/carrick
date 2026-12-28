@@ -279,6 +279,17 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: scripts/short-slices.sh
+      # The fake CPU's clock stands still in all other jobs. Here it runs, with slices as long as the ones that ship.
+      # Left out: two tests that start a real machine, and the one about a clock that stands still.
+      - name: The fake CPU with a running clock
+        env:
+          CARRICK_FAKE_CLOCK: run
+        run: |
+          cargo test --locked --no-fail-fast -p carrick-guest-linux --lib
+          cargo test --locked --no-fail-fast -p carrick-ladder --test container --test copies --test fake_cpu --test fake_kernel \
+            --test fake_linux --test fake_programs --test fake_threads --test features --test images --test inputs --test jobs \
+            --test long_calls --test streams -- --exact --skip on_carrick::a_write_copies_each_piece_once \
+            --skip closing::two_programs_with_other_code_take_turns --skip an_alarm_on_a_standing_clock_is_a_stop
 
   # All other tests boot a kernel that checks itself, and stops where the one that ships goes on. This runs them with the
   # kernel that ships (#5110).

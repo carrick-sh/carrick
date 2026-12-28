@@ -6,7 +6,7 @@ use super::{
     linux_family::{Got, Wants},
     machine::{beside, join_all, reach, run_the_last, wait_for},
     platform::{Loom, whole},
-    signal::{Next, Nth, TakenInfo, Then, To, WaitSignal, until_a_signal},
+    signal::{Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal},
 };
 use crate::Cx;
 use carrick_linux_abi::{
@@ -18,6 +18,8 @@ use carrick_wire::InARow;
 scenarios! {
     a_child_ends_beside_a_sleep = a_sleep_until_a_handler::<ONE>, Some(3), Some(3);
     a_child_ends_beside_its_wait = a_wait_with_a_handler::<ONE>, Some(3), Some(3);
+    // One switch finds `OnlyFatalTakesCaughtSignal` in seconds. With two it's over a minute, so only `checks` runs that (#5323).
+    two_wait_only_fatal_and_one_pauses_once = two_wait_only_fatal_and_one_pauses::<ONE>, Some(1), Some(1);
     two_wait_only_fatal_and_one_pauses = two_wait_only_fatal_and_one_pauses::<ONE>, Some(2), Some(2);
     all_wait_only_fatal_first_out_takes_it = all_wait_only_fatal_first_out_takes_it::<ONE>, Some(2), Some(2);
 }
@@ -176,7 +178,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         // Thread 1 enters OnlyFatal in one SignalsL hold (passing on SIGUSR1 if it arrived first).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
         join_all::<ONE>();
-        signals.thread_goes(&mut cx.at.lend(), nth3);
+        signals.thread_goes(&mut cx.at.lend(), nth3, Numbered::ByItself);
         drop((sleeper, sender, process));
         leaves(cx, its)
     })

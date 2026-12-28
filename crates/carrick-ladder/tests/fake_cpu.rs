@@ -105,6 +105,7 @@ fn no_wake_falls_between_the_last_look_and_the_sleep() {
     alone("no_wake_falls_between_the_last_look_and_the_sleep", || {
         static TURN: AtomicU32 = AtomicU32::new(0);
         Fake::run(setup(2), |cpu, _, _| {
+            FakeCpu::let_the_clock_run();
             for turn in (0..TURNS).filter(|turn| turn % 2 == cpu.0) {
                 if turn % 64 < 2 {
                     FakeCpu::alarm(Some(after(Duration::from_secs(10))))
@@ -134,6 +135,7 @@ fn an_alarm_and_a_wake_are_both_there() {
                 return Fake::nudge(&OwnSeat::default());
             }
             let pending = &FakeCpu::cpu().pending;
+            FakeCpu::let_the_clock_run();
             FakeCpu::alarm(Some(FakeCpu::now()));
             while pending.load(SeqCst) == 0 {
                 thread::yield_now()
@@ -241,6 +243,7 @@ fn the_last_errand_counts() {
         "the last errand went wrong",
         || {
             Fake::run(Setup { drain, ..setup(2) }, |cpu, _, _| {
+                FakeCpu::let_the_clock_run();
                 if cpu == CpuId(1) {
                     wait_for(&DONE);
                     LAST.store(true, Release);
@@ -264,6 +267,7 @@ fn an_alarm_that_is_due_counts() {
     let why = "the last errand went wrong";
     stops("an_alarm_that_is_due_counts", why, || {
         Fake::run(Setup { drain, ..setup(1) }, |_, _, _| {
+            FakeCpu::let_the_clock_run();
             FakeCpu::alarm(Some(FakeCpu::now()))
         });
     })
@@ -304,6 +308,7 @@ fn a_clock_that_stops_never_goes_back() {
     alone("a_clock_that_stops_never_goes_back", || {
         let ram = 16 << 20;
         let mut host = Host::boot(Setup { ram, ..setup(1) }, looks);
+        host.let_the_clock_run();
         in_time("no CPU has looked at the clock", || LAST.load(Relaxed) != 0);
         let Ticks(stands) = host.stop_the_clock();
         STANDS.store(stands, Relaxed);
@@ -430,6 +435,7 @@ fn a_seat_may_go_before_queue_returns() {
 fn an_alarm_comes_in_time_and_once() {
     alone("an_alarm_comes_in_time_and_once", || {
         Fake::run(setup(1), |_, _, _| {
+            FakeCpu::let_the_clock_run();
             let pending = &FakeCpu::cpu().pending;
             let soon = || after(Duration::from_millis(1));
             let nothing_comes = |within: Duration, what: &str| {
@@ -485,6 +491,7 @@ fn an_alarm_that_rings_takes_the_next_one_along() {
     let why = "every CPU is idle, and nothing will wake one";
     stops("an_alarm_that_rings_takes_the_next_one_along", why, || {
         Fake::run(setup(1), |_, _, _| {
+            FakeCpu::let_the_clock_run();
             let pending = &FakeCpu::cpu().pending;
             FakeCpu::alarm(Some(FakeCpu::now()));
             FakeCpu::alarm(Some(after(Duration::from_millis(1))));
@@ -502,6 +509,7 @@ fn each_cpu_has_an_alarm_of_its_own() {
     const ANOTHERS: &str = "it has another's alarm";
     alone("each_cpu_has_an_alarm_of_its_own", || {
         Fake::run(setup(2), |cpu, _, _| {
+            FakeCpu::let_the_clock_run();
             let sleep = || {
                 FakeCpu::idle();
                 FakeCpu::cpu().pending.swap(0, SeqCst)
@@ -662,6 +670,38 @@ fn everybody_asleep_for_ever_is_a_stop() {
             });
         },
     )
+}
+
+/// An alarm on the default standing clock never rings, so sleeping with one stops at once.
+#[test]
+fn an_alarm_on_a_standing_clock_is_a_stop() {
+    stops(
+        "an_alarm_on_a_standing_clock_is_a_stop",
+        "every CPU is idle, and nothing will wake one",
+        || {
+            Fake::run(setup(1), |_, _, _| {
+                FakeCpu::alarm(Some(FakeCpu::now()));
+                FakeCpu::idle()
+            });
+        },
+    )
+}
+
+/// Two CPUs starting the clock at the exact same moment both find a running clock and neither panics.
+#[test]
+fn two_cpus_start_the_clock_together() {
+    alone("two_cpus_start_the_clock_together", || {
+        let meet = std::sync::Barrier::new(2);
+        Fake::run(setup(2), |_, _, _| {
+            meet.wait();
+            FakeCpu::let_the_clock_run();
+            FakeCpu::alarm(Some(FakeCpu::now()));
+            let pending = &FakeCpu::cpu().pending;
+            while pending.load(SeqCst) == 0 {
+                thread::yield_now()
+            }
+        });
+    })
 }
 
 // ---- the process for each test ------------------------------------------------------------------

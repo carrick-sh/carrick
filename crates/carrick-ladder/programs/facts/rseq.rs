@@ -29,11 +29,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it chooses the CPUs of another thread, which slice 5 brings",
-            },
+            due: Due::AlreadyIn(Slice(5)),
             cpus: Cpus::Two("somebody moves it from one to the other"),
             ..Facts::of(Case {
                 name: "rseq-moved",

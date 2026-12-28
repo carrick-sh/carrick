@@ -6,6 +6,9 @@ carrick_wire::mistakes! {
     TheFirstCpuIsForgotten => [
         "carrick-ladder a_program_hears_of_each_cpu" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
+    /// A process has ended, or its first thread has, and its number has every CPU again.
+    TheDeadMayRunAnywhere => ["carrick-ladder threads::whoever_has_ended_keeps_its_cpus"
+        says "it has other CPUs than before"];
     /// `sched_getaffinity` for another thread ignores its affinity and answers with all CPUs.
     GetAffinityIgnoresTarget => ["carrick-ladder threads::a_childs_affinity_is_read_by_its_parent"
         says "how the parent ended"];

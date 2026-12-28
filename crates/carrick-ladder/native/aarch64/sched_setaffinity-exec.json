@@ -1,15 +1,11 @@
 {
   "program": "sched_setaffinity",
   "arch": "aarch64",
-  "program_sha256": "db2f122416ca90f3b9d257a198110459edcb9299b8888dc1b8ea44531e644eb1",
+  "program_sha256": "27e1489ff0968a2c1777856afad42bc2a85233dbe0c9511819ad48ae1173a93f",
   "args": [
     "exec"
   ],
   "kernel": "7.0.0-1020-azure",
-  "taken": {
-    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
@@ -21,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f8600f66cb7d5646ac3fc6fc1d936cd147fe9549e7dcad160f44c1d772260628",
+    "by_sha256": "c5203f1421d705f24e4e357cfecfcb321783faf6e3e64050401d3c0c585bbce0",
     "noticed": [
       64,
       122,

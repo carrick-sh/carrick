@@ -11,6 +11,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::File,
+    io::{self, Write},
     ops::Mul,
     panic::resume_unwind,
     path::{Path, PathBuf},
@@ -62,6 +63,17 @@ fn slower(our_own_arm64: bool) -> u32 {
     } else {
         1
     }
+}
+
+/// How a line begins that GitHub shows as a warning. This one makes nothing red.
+pub const CLOSE: &str = "::warning title=Close to its limit::";
+/// The warning about a run that has used more than 60% of its limit. On a slower machine it would soon be over that, and then somebody
+/// else's change is red (owner, 2026-12-27).
+pub fn close_to_its_limit(name: &str, took: Duration, limit: Duration) -> Option<String> {
+    (took * 10 > limit * 6 && !wrong!(NobodyIsClose)).then(|| {
+        let (took, limit) = (took.as_secs_f64(), limit.as_secs_f64());
+        format!("{CLOSE}{name} took {took:.1} s, and its limit is {limit} s")
+    })
 }
 
 /// How long a CPU may take for one round. Far longer than it needs, however busy the host is. A whole test
@@ -253,8 +265,16 @@ impl Turns {
         if let Err(panic) = test.join() {
             resume_unwind(panic)
         }
+        let took = begin.elapsed();
         passed.tests += 1;
-        passed.longest = passed.longest.max(begin.elapsed());
+        passed.longest = passed.longest.max(took);
+        // If the tests run one by one, all of them are on the main thread. Then the test's name stands on the line above.
+        let thread = thread::current();
+        let name = thread.name().filter(|name| *name != "main");
+        if let Some(line) = close_to_its_limit(name.unwrap_or("a test"), took, limit) {
+            // Straight to this process's own output, because nobody sees what a test prints if it passes.
+            writeln!(io::stdout(), "\n{line}").expect("our own output")
+        }
     }
     fn if_it_hangs(&self, asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
         *self.whom_to_ask() = Some(Box::new(asks))
@@ -1325,6 +1345,27 @@ mod tests {
         drop(go);
         let said = panic_message(said.expect_err("it never ends"));
         assert!(said.starts_with("after 0ns it is still waiting"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "a stand-in, for the test below"]
+    fn takes_all_of_its_time() {
+        static HERE: Turns = Turns::new();
+        let ends = |news: &Receiver<()>| news.recv().map_err(|_| RecvTimeoutError::Disconnected);
+        HERE.run(Duration::ZERO, ends, || {})
+    }
+    /// It passes, whatever machine this is, and still somebody hears of it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri can't start a process")]
+    fn whoever_comes_close_to_its_limit_says_so() {
+        let mut test = Command::new(std::env::current_exe().expect("this program"));
+        let name = "host::tests::takes_all_of_its_time";
+        let out = test.args(["--include-ignored", "--exact", name]).output();
+        let out = out.expect("it runs");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        let warns = said.lines().any(|line| line.starts_with(CLOSE));
+        assert!(warns, "nobody hears who is close: {said:?}");
     }
 
     /// The first test has no machine. The second one does, and it hears nothing of the first.
