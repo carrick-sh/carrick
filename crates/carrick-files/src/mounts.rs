@@ -146,7 +146,7 @@ impl<S: Sys> Mounts<S> {
     /// Number of mounts in the table (including `/`).
     ///
     /// Bare: count of mounts.
-    pub fn len(&self) -> usize {
+    pub fn count(&self) -> usize {
         1usize.saturating_add(self.others.len())
     }
 
@@ -163,7 +163,7 @@ impl<S: Sys> Mounts<S> {
         root: Node<S>,
         writable: Writable,
     ) -> Result<MountNr, MountError> {
-        if self.len() >= Self::MAX_MOUNTS {
+        if self.count() >= Self::MAX_MOUNTS {
             return Err(MountError::TooMany);
         }
         let name = Bytes::new(at, name.bytes())?;

@@ -1219,7 +1219,7 @@ fn a_mount_crosses_both_ways() {
                 Writable::Yes,
             )
             .expect("mount");
-        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts.count(), 2);
         assert_eq!(mounts.writable(&top), Writable::No);
 
         // Downward crossing: lookup("sub") enters inner image's root.
@@ -1442,7 +1442,7 @@ fn mounts_enforce_max_limit() {
                 .mount(cx.at, top.clone(), name, root.clone(), Writable::No)
                 .expect("under MAX_MOUNTS");
         }
-        assert_eq!(mounts.len(), Mounts::<Fake>::MAX_MOUNTS);
+        assert_eq!(mounts.count(), Mounts::<Fake>::MAX_MOUNTS);
         assert_eq!(
             mounts.mount(cx.at, top, name, root, Writable::No),
             Err(MountError::TooMany),
