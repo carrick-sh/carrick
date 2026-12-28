@@ -15,13 +15,11 @@
 //! `clone-vfork`). The other one still has the memory by then. Only the parent's end ends it here, so if nobody gives the loan back before
 //! the last thread goes, everybody sleeps for ever.
 //!
-//! That takes four CPUs with a kill, and each lock of its own is one more place to stop at. So there the limits are lower, and those with
-//! many locks and with one differ: a scenario with 0 still tries each order in which the CPUs can take turns wherever one of them sleeps,
-//! waits for a lock or is through, and so it's over in seconds. With 1, `a_borrowers_first_thread_leaves_beside_a_kill` with many locks
-//! has 68,071 orders and takes about two minutes, and `a_borrowers_second_one_becomes_another_beside_a_kill` with one lock has 110,682
-//! and takes more than three. Both held when that was tried by hand. The latter with many locks wasn't through after ten minutes.
-//! `a_borrowers_second_one_becomes_another_beside_a_loan` has no kill, but one process more. With 1 it wasn't through after ten minutes
-//! either, with one lock or with many, and nothing had gone wrong by then.
+//! That takes four CPUs with a kill, and each lock of its own is one more place to stop at. So there the limits are lower: a scenario with 0
+//! still tries each order in which the CPUs can take turns wherever one of them sleeps, waits for a lock or is through, and so it's over in
+//! seconds. By hand, two were tried with 1 and the locks that ship. `a_borrowers_second_one_becomes_another_beside_a_kill` has 250,470
+//! orders, takes 72 seconds, and held in all of them. `a_borrowers_second_one_becomes_another_beside_a_loan` has no kill, but one process
+//! more. It wasn't through after 25 minutes, and nothing had gone wrong by then. So it stays at 0: it isn't known how long it takes.
 //!
 //! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these. `ALoanGoesBeforeTheMemory` needs only one
 //! switch, so the scenario beside a kill finds it in seconds. With three switches that came close to the runner's limit (#5323).

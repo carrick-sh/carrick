@@ -26,6 +26,8 @@ mod beside {
     }
     pub(crate) use {fewer_in_the_model, tests_beside};
 }
+#[cfg(carrick_planted)]
+use carrick_files::Attr;
 use {
     beside::{fewer_in_the_model, tests_beside},
     carrick_wire::wrong,

@@ -2,11 +2,16 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::{
+//!
+//! `carrick-kernel`'s loom model compiles this file too, by its path (`model/open_files.rs`). So whatever is from its own crate comes
+//! through the first `use`, and the model has something there that goes by the same name.
+use super::{
+    fewer_in_the_model,
     linux::Early,
     node::Node,
     pipe::{PipeId, Reading, Writing},
     signal::{self, NotYet},
+    tests_beside, wrong,
 };
 use carrick_kernel::{Cx, Found, Look, Stream};
 use carrick_linux_abi::{
@@ -18,8 +23,11 @@ use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, Mutex, ObjectL, PositionL, State, Top,
     Until,
 };
-use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
+use carrick_wire::{InARow, StreamId, check, must, stop};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
+
+#[cfg(carrick_planted)]
+use super::Attr;
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -32,7 +40,7 @@ pub(crate) struct OpenFile<S: Sys> {
     kept: Kept,
     /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
     #[cfg(carrick_planted)]
-    kept_attr: Option<carrick_files::Attr>,
+    kept_attr: Option<Attr>,
 }
 pub(crate) enum What<S: Sys> {
     /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
@@ -117,12 +125,12 @@ impl<S: Sys> OpenFile<S> {
         }
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn with_kept_attr(mut self, attr: carrick_files::Attr) -> Self {
+    pub(crate) fn with_kept_attr(mut self, attr: Attr) -> Self {
         self.kept_attr = Some(attr);
         self
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn kept_attr(&self) -> Option<carrick_files::Attr> {
+    pub(crate) fn kept_attr(&self) -> Option<Attr> {
         self.kept_attr
     }
     pub(crate) fn what(&self) -> &What<S> {
@@ -405,7 +413,7 @@ struct Half<S: Sys> {
 }
 /// So many numbers are copied in one hold of the lock. There is one lock under all of the kernel's, so meanwhile the other CPUs
 /// wait.
-const AT_ONCE: usize = 64;
+const AT_ONCE: usize = fewer_in_the_model!(64);
 impl<S: Sys> Law for Table<S> {
     /// Any files may be open, with any numbers.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -1360,5 +1368,4 @@ impl<S: Sys> Table<S> {
     }
 }
 
-#[cfg(test)]
-mod tests;
+tests_beside!();
