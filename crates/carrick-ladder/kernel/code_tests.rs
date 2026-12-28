@@ -430,7 +430,7 @@ fn a_big_space_is_written_again(cx: &mut Cx) {
                 *byte = 1;
                 let (from, mut faults) = (Cpu::now(), 0);
                 loop {
-                    match Cpu::enter_user(&mut regs) {
+                    match Cpu::enter_user(&mut regs).trap {
                         Trap::PageFault { va, access } => {
                             faults += 1;
                             space
@@ -588,7 +588,7 @@ fn reads_when_told(
     *byte_of(&mut regs) = u64::from(word);
     let mut faults = 0;
     loop {
-        match Cpu::enter_user(&mut regs) {
+        match Cpu::enter_user(&mut regs).trap {
             Trap::PageFault { va, access } => {
                 assert_eq!((va, access), (at, Access::Read), "another fault");
                 faults += 1;

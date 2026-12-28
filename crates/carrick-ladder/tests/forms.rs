@@ -116,9 +116,9 @@ fn does(case: &Case) -> Result<Did, String> {
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
 }
-/// Calls that aren't written, and handlers that should have run.
+/// Calls that aren't written.
 fn gaps(count: impl Fn(Count) -> u64) -> u64 {
-    count(Count::UnknownCall) + count(Count::HandlerMissed)
+    count(Count::UnknownCall)
 }
 fn says(why: impl Debug) -> String {
     format!("{why:?}")

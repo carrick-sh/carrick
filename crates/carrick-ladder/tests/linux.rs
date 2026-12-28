@@ -2445,32 +2445,6 @@ mod on_carrick {
             }
         })
     }
-    /// Slice 5 runs handlers. Until then the program ends as if it had none, and somebody has to hear of that.
-    #[test]
-    fn a_handler_that_doesnt_run_is_counted() {
-        alone(|| {
-            let counted = |cases: &[Case]| {
-                let machine = machine();
-                cases.iter().for_each(|case| runs(&machine, case));
-                let counts = stop(machine).kernel;
-                [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
-            };
-            let with = [(Signal::SIGSEGV, "read:0"), (Signal::SIGILL, "undefined")]
-                .map(|(signal, word)| fault_with(signal, HANDLER, 0, word, signal));
-            // Its child has the same handler, and the parent goes on.
-            let mut child = Steps::default();
-            child.words.push("read:0".to_owned());
-            let mut parent = Steps::default();
-            parent.said_before(Signal::SIGSEGV, HANDLER, 0);
-            parent.child(child, Signal::SIGSEGV.get().into());
-            let got = [
-                counted(&with),
-                counted(&faults_without_a_handler()),
-                counted(&[parent.case()]),
-            ];
-            assert_eq!(got, [[0, 2], [0, 0], [0, 1]], "handlers were counted");
-        })
-    }
     /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see
     /// `surroundings` in `tests/native.rs`.
     #[test]

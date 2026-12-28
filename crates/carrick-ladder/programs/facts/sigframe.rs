@@ -15,7 +15,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("sigframe"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "sigframe-faults",
                 args: &["faults"],

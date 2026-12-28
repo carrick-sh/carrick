@@ -73,12 +73,22 @@ carrick_wire::mistakes! {
     NobodyHearsOfABrokenPipe => [
         "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
         "carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
-    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
-    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
-        says "handlers were counted"];
-    /// A handler that should have run counts as a call that nobody has written.
-    AMissedHandlerIsACall => [
-        "carrick-ladder a_childs_handler_that_doesnt_run_is_counted" says "handlers were counted"];
+    /// A program holds SIGSEGV back and makes a mistake. Its handler runs all the same, where Linux ends the process.
+    AFaultRunsAHeldBackHandler => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
+    /// The handler hears in which page the mistake is, and not where.
+    TheAddressIsThePages => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A handler has mended a page, and the program goes on behind the instruction that needed it.
+    TheHandlerSkipsTheInstruction => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A vector mistake that the program has masked, and that was noted before, is taken for the one that has just happened.
+    MaskedMistakesCount => ["carrick-guest-linux an_older_mistake_that_is_masked_doesnt_count" says "which mistake"];
+    /// On x86-64 a program runs data that nobody has touched yet, and the error code says that no page is there.
+    DataIsNeverThere => ["carrick-guest-linux each_mistake_has_its_signal_on_x86" says "only data"];
+    /// A signal comes later, and its frame doesn't say what the CPU said about the thread's last mistake.
+    NobodyKnowsTheLastFault => ["carrick-ladder cases_that_run_already" says "after_a_fault: not as on Linux"];
+    /// On x86-64 the error code of a mistake in the kernel's half says whether our kernel has something there.
+    TheKernelsHalfIsEmpty => ["carrick-guest-linux each_mistake_has_its_signal_on_x86" says "the kernel's half"];
+    /// On arm64 a frame has a syndrome for an instruction that doesn't exist.
+    EachMistakeHasASyndrome => ["carrick-guest-linux each_mistake_has_its_signal_on_arm64" says "what the frame shows"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
     AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
     /// A process has held SIGTSTP back and lets it through. It goes on, and nobody hears that it should have stopped.

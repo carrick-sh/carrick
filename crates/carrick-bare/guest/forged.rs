@@ -101,7 +101,7 @@ pub fn cannot_raise_privilege(cx: &mut Cx) {
     A::wake(cx.cpu);
     let mut regs = Regs::start(user(priv_pc), user(SP));
     assert_eq!(
-        A::enter_user(&mut regs),
+        A::enter_user(&mut regs).trap,
         Trap::Pending,
         "enter_user missed a pending wake"
     );

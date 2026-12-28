@@ -65,7 +65,6 @@ fn stop(machine: Machine) -> Counts {
         0,
         "calls that nobody has written"
     );
-    assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
     assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
     counts
 }

@@ -295,7 +295,7 @@ pub fn user(at: u64) -> UserVa {
 /// Runs user code until a non-`Pending` trap arrives (boot leaves `CpuHead::HOST` set on x86-64).
 pub fn enter_user(regs: &mut Regs) -> Trap {
     loop {
-        let trap = A::enter_user(regs);
+        let trap = A::enter_user(regs).trap;
         if trap != Trap::Pending {
             return trap;
         }

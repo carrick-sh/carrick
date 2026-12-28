@@ -1,5 +1,5 @@
 //! Why user mode stopped, in the CPU's words and in ours.
-use carrick_arch::{Access, Trap, UserFault, UserVa};
+use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
 
 /// The CPU numbers its exceptions from 0 to 31, and interrupts follow up to 255. This one is ours.
 pub(crate) const SYSCALL: u64 = 256;
@@ -10,6 +10,18 @@ pub(crate) const PAGE_FAULT: u64 = 14;
 pub(crate) fn is_interrupt(cause: u64) -> bool {
     (32..SYSCALL).contains(&cause)
 }
+
+/// The same in the CPU's own words.
+pub(crate) const fn in_its_words(cause: u64, error: u64) -> Cause {
+    if cause == SYSCALL {
+        return Cause::NONE;
+    }
+    Cause(cause << 32 | error & 0xffff_ffff)
+}
+/// A program that goes on in the kernel's half: from user mode (bit 2), to run something there (bit 4), and the kernel's half always
+/// counts as there (bit 0).
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub(crate) const RUNS_IN_THE_KERNELS_HALF: Cause = in_its_words(PAGE_FAULT, 0b1_0101);
 
 /// What a program did. `None` is something that no program can cause, so the machine is broken.
 ///
@@ -27,8 +39,10 @@ pub(crate) fn from_user(cause: u64, error: u64, address: u64) -> Option<Trap> {
         // Any other, and everything else that has no fault of its own.
         13 => UserFault::GeneralProtection,
         16 | 19 => UserFault::Float,
-        // The rest need something that programs don't get: a task, a debug register, an alignment
-        // check, a protection key.
+        // A program that has set the AC flag. The CPU doesn't say which address.
+        17 => UserFault::Unaligned { va: 0 },
+        // The rest need something that programs don't get: a task, a debug register, a protection
+        // key.
         _ => return None,
     };
     Some(Trap::Fault(fault))
@@ -86,6 +100,13 @@ mod tests {
     }
 
     #[test]
+    fn a_mistake_has_the_cpus_words() {
+        assert_eq!(in_its_words(PAGE_FAULT, 7), Cause(14 << 32 | 7));
+        assert_eq!(in_its_words(17, 0), Cause(17 << 32));
+        assert_eq!(in_its_words(SYSCALL, 0), Cause::NONE, "a call is none");
+    }
+
+    #[test]
     fn a_broken_table_is_nobodys_fault() {
         assert_eq!(from_user(PAGE_FAULT, 0b1101, 0x1234), None);
     }
@@ -100,6 +121,7 @@ mod tests {
             (12, UserFault::Stack),
             (13, UserFault::GeneralProtection),
             (16, UserFault::Float),
+            (17, UserFault::Unaligned { va: 0 }),
             (19, UserFault::Float),
         ];
         for cause in (0..SYSCALL).filter(|&cause| cause != PAGE_FAULT) {

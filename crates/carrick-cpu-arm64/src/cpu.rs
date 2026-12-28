@@ -443,25 +443,32 @@ unsafe impl Arch for Arm64 {
         start.fuller(trap)
     }
 
-    fn enter_user(regs: &mut Regs) -> Trap {
+    fn enter_user(regs: &mut Regs) -> Left {
         arm::mask();
         if here().head.pending.load(SeqCst) != 0 {
             arm::unmask();
-            return Trap::Pending;
+            return Left::without_a_fault(Trap::Pending);
         }
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
         if cause == INTERRUPTED.cast_unsigned() {
-            return Trap::Pending;
+            return Left::without_a_fault(Trap::Pending);
         }
         if wrong!(TrapLeavesInterruptsOff) {
             arm::mask()
         }
-        trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
+        let trap = trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
             let site = [regs.pc, regs.sp, regs.general[29], cause, address];
             crash::write(here().head.id, site, "a program broke the machine");
             Self::halt(HaltCode::FATAL)
-        })
+        });
+        match trap {
+            Trap::PageFault { .. } | Trap::Fault(_) => Left {
+                trap,
+                cause: Cause(cause),
+            },
+            Trap::Syscall { .. } | Trap::Pending => Left::without_a_fault(trap),
+        }
     }
     fn save_extra(out: &mut Extra) {
         // SAFETY: writes the 512 bytes of `vectors`. The kernel's own code never uses these.

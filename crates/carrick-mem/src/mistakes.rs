@@ -1,5 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
+    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A page is there, and it may not be used like that. The program hears that nothing is there.
+    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
     /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.
