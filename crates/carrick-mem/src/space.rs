@@ -1736,6 +1736,10 @@ impl<S: Sys> Space<S> {
     pub fn most_pages(&self) -> Pages {
         self.layout.counts.most()
     }
+    /// As for [`most_pages`](Self::most_pages), but only those that are here now.
+    pub fn pages_now(&self) -> Pages {
+        self.layout.counts.now()
+    }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
@@ -2777,13 +2781,15 @@ impl<S: Sys> Space<S> {
     ///
     /// If it brought a page of an image, the host hears that more of them will be wanted soon. By then this has let go of
     /// everything.
+    ///
+    /// Whoever counts the refusal as a fault counts a [`Refusal::OldEntry`] too, and nobody else does.
     pub fn resolve(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
-    ) -> Result<(), TouchError> {
+    ) -> Result<Refusal, TouchError> {
         let mut has = Supplies::none();
         let want = PageWant {
             va,
@@ -2792,11 +2798,17 @@ impl<S: Sys> Space<S> {
         };
         let done = self.with_page_and(at, me, want, |_| {}, &mut has);
         let from = has.from.take();
+        let was_right = has.was_right && !wrong!(AStaleRefusalIsNew);
+        let refusal = if was_right || wrong!(EachRefusalIsStale) {
+            Refusal::OldEntry
+        } else {
+            Refusal::Repaired
+        };
         has.give_back(at);
         if let Some(from) = from {
             S::memory().wanted_soon(at, from.start())
         }
-        done
+        done.map(|()| refusal)
     }
     /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
     /// thread is killed. Requires a [`Staying`] proof from the kernel's leaving/`Sole` helpers.
@@ -3117,6 +3129,7 @@ impl<S: Sys> Space<S> {
             if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
                 return Err(Shared::AChangeIsOver);
             }
+            has.was_right = true;
             return Ok(layout.front.frame(page));
         }
         if layout.is_forking {
@@ -3344,6 +3357,7 @@ impl<S: Sys> Space<S> {
             if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
                 return Err(NotYet::AChangeIsOver);
             }
+            has.was_right = true;
             return Ok(layout.front.frame(page));
         }
         if layout.is_forking && !wrong!(ATouchGoesOnBesideAFork) {
@@ -3588,6 +3602,12 @@ impl<S: Sys> Space<S> {
             && let Some(rights) = to
             && !wrong!(ANewRightFlushes)
         {
+            #[cfg(carrick_planted)]
+            if wrong!(ANewRightTakesTwoFaults)
+                && EVERY_OTHER_TIME.fetch_not(atomic::Ordering::Relaxed)
+            {
+                return;
+            }
             let turn = layout.front.turn(one_page(va));
             if layout.tables.adds_write(self.root(), turn, rights).is_ok() {
                 return;
@@ -3619,6 +3639,14 @@ impl<S: Sys> Space<S> {
         layout.tables.publish()
     }
 }
+
+/// For `ANewRightTakesTwoFaults`.
+#[cfg(carrick_planted)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "nobody waits for it, and it guards nothing"
+)]
+static EVERY_OTHER_TIME: atomic::AtomicBool = atomic::AtomicBool::new(true);
 
 /// A step of a move needs a list, for a block that isn't there yet or that another space has too.
 struct LacksBlock {
@@ -3727,6 +3755,8 @@ struct Supplies<S: Sys> {
     tables: Spare<S>,
     /// The page of an image, or of the kernel, that the touch has found below the space's own.
     from: Option<Frame>,
+    /// The entry allowed the access already, so there was nothing to repair.
+    was_right: bool,
     /// Whether this touch has already waited for its object's page (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
@@ -3750,6 +3780,7 @@ impl<S: Sys> Supplies<S> {
             their_block: None,
             tables: Spare::none(),
             from: None,
+            was_right: false,
             #[cfg(carrick_planted)]
             object_page: false,
             #[cfg(carrick_planted)]
@@ -3890,6 +3921,15 @@ enum NotYet {
     Never(TouchError),
 }
 
+/// Why a CPU has refused an access that is possible now: [`Space::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The page's entry didn't allow it, and now it does.
+    Repaired,
+    /// The entry allowed it already. The CPU went by an old one, or another CPU has repaired the page meanwhile:
+    /// [`Count::StaleRefusal`].
+    OldEntry,
+}
 /// Why a page can't be used at all.
 #[derive(Debug)]
 pub enum TouchError {

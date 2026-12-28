@@ -871,7 +871,9 @@ fn each_round(image: &Image, does_it: &'static str) -> TwoRuns {
         let output = does(&machine, shell);
         let end = status(output.end);
         assert_eq!(end, RecordStatus::Exited(0), "{line}: {output:?}");
-        stop(machine)
+        let mut counts = stop(machine);
+        counts.kernel = rounds::without_old_entries(&counts.kernel);
+        counts
     });
     TwoRuns {
         does_it,

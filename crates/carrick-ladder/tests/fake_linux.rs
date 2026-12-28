@@ -2403,31 +2403,10 @@ fn a_bad_place_for_the_zone_keeps_the_time() {
         )
     })
 }
-/// Nobody says yet how long another process has worked. So a program that asks for that hears that nobody has written it, and we do
-/// too: here for process 1 by its number.
-#[test]
-fn a_clock_that_nobody_counts_is_unwritten() {
-    const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
-    let clocks = [OF_PROCESS_1];
-    let mut all = Family::new();
-    let begins = all.here();
-    for clock in clocks {
-        for call in [CLOCK_GETTIME, CLOCK_GETRES] {
-            all.asks([call, clock, GIVES.into()], Errno::ENOSYS.into())
-        }
-    }
-    all.ends();
-    alone("a_clock_that_nobody_counts_is_unwritten", || {
-        let each = 2 * clocks.len() as u64;
-        assert_eq!(
-            gaps_then(&all, begins),
-            Gaps::unwritten(each),
-            "calls that nobody has written"
-        )
-    })
-}
 /// How long the process has had a CPU, and how long the thread.
 pub(crate) const CPU_TIMES: [u64; 2] = [2, 3];
+/// The clock of process 1, as `clocks` in this crate works it out.
+const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
 impl Family {
     /// It has worked for so many seconds, and so has its only thread.
     fn has_worked(&mut self, seconds: u64) {
@@ -2437,7 +2416,8 @@ impl Family {
     }
 }
 /// There is one CPU. A parent has it for a second, and its child waits for it. Then its slice is over. The child has the CPU for another
-/// second, and now the parent waits. The clock moves only then, so each of them has worked for exactly one. `worked` asks real Linux, where
+/// second, and now the parent waits. The clock moves only then, so each of them has worked for exactly one, and the
+/// child sees that on its parent's clock too. `worked` asks real Linux, where
 /// nobody can hold them like this.
 #[test]
 fn only_a_cpu_makes_time() {
@@ -2446,6 +2426,7 @@ fn only_a_cpu_makes_time() {
     all.has_worked(0);
     all.comes_to(SECOND);
     all.has_worked(1);
+    all.sees(OF_PROCESS_1, [1, 0]);
     all.ends();
     let begins = all.here();
     all.has_worked(0);

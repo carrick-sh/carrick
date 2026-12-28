@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -414,6 +414,12 @@ impl Host {
     pub fn told_in_holds(&self) -> Vec<usize> {
         self.machine.power().told_in_holds.clone()
     }
+    /// How often the CPUs have taken the kernel's lock. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of locks.
+    pub fn locks(&self) -> u64 {
+        super::LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
@@ -499,9 +505,11 @@ impl Machine {
         };
         power.held[me] = Some(hold);
         self.over.notify_one();
+        one.stops.fetch_add(1, Relaxed);
         let held = |power: &mut Power| power.held[me].is_some();
         let power = one.woken.wait_while(power, held);
-        drop(power.expect("a panic ends the process"))
+        drop(power.expect("a panic ends the process"));
+        one.stops.fetch_add(1, Relaxed);
     }
     fn record(&self) -> &'static BootRecord {
         self.hosted.get().expect("this kernel has no host")

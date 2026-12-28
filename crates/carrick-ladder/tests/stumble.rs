@@ -1356,13 +1356,21 @@ fn everywhere(what: Stumble) {
 fn at_each_place_of_threads(what: Stumble) {
     each_stumbles(what, Goes::ToEachPlace, || {
         let its = cases(|name| {
-            let has_lost_it = name == "first_thread" && wrong!(AProgramLosesItsMark);
+            let has_lost_it =
+                name == "execve_threads-fails-in-turns" && wrong!(AProgramLosesItsMark);
             OF_THREADS.contains(&name) && !NOT_YET.contains(&name) && !has_lost_it
         });
-        // One case at least, or chance decides about all of its places, and nobody would notice.
-        for program in ["first_thread", "first_mutex", "lent", "execve_threads"] {
-            let has_one = its.iter().any(|case| case.program == program);
-            assert!(has_one, "no case of {program} goes to each place")
+        // Or chance decides about all of its places, and nobody would notice. The last two stand for the cases without `turns`, which
+        // compute for too long.
+        for name in [
+            "first_thread",
+            "first_mutex-briefly",
+            "lent",
+            "execve_threads-takes-turns",
+            "execve_threads-fails-in-turns",
+        ] {
+            let is_there = its.iter().any(|case| case.name == name);
+            assert!(is_there, "{name} doesn't go to each place")
         }
         its.into_iter().map(Who::Ours).collect()
     })
@@ -2125,7 +2133,7 @@ fn another_thread_ends_an_exec_at_its_waits() {
                 after.map(|it| it.errand).collect::<BTreeSet<_>>().len()
             };
             assert!(new_ones(list) > 1, "{name}: there is no new program");
-            let (mut cut, mut late) = (0, 0);
+            let mut late = Vec::new();
             for &place in list
                 .iter()
                 .filter(|place| (place.who, place.errand) == (WHO, exec))
@@ -2135,20 +2143,17 @@ fn another_thread_ends_an_exec_at_its_waits() {
                 let came = came.unwrap_or_else(|why| panic!("{name}, {place}: {why}"));
                 assert_ne!(came, Came::Missed, "{name}, {place}");
                 let went = test.went.as_ref().expect("it has few places");
-                if new_ones(went) > 1 {
-                    late += 1
-                } else {
-                    cut += 1
-                }
+                late.push(new_ones(went) > 1)
             }
-            println!(
-                "{name}: {cut} times in the middle of its `execve`, and {late} times too late"
+            println!("{name}: {} waits of its `execve`", late.len());
+            // At the last one the new program is complete. At each other one the old program ends in the middle.
+            let first_late = late.iter().position(|is_late| *is_late);
+            assert_eq!(
+                first_late.map(|n| n + 1),
+                Some(late.len()),
+                "{name}: the first wait that is too late, and how many there are"
             );
-            // Only the last of these waits can come too late.
-            assert!(
-                cut > 1 && late <= 1,
-                "{name}: hardly anybody ends an `execve` that has begun"
-            )
+            assert!(late.len() > 1, "{name}: an `execve` waits more than once")
         }
     })
 }

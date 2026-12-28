@@ -115,7 +115,8 @@ fn a_call_that_works_is_no_gap() {
                 .iter()
                 .find(|(_, one)| one == call)
                 .expect("x86-64 has all of them");
-            let first = if *call == Call::Exit {
+            // -1 for `getrusage` are the children, and nobody has written those.
+            let first = if [Call::Exit, Call::Getrusage].contains(call) {
                 0
             } else if *call == Call::Clone {
                 SIGCHLD

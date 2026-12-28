@@ -32,6 +32,7 @@ mod sleep;
 mod sockets;
 mod start;
 mod turns;
+mod usage;
 mod users;
 mod write;
 carrick_wire::mistakes_of!(
@@ -68,6 +69,7 @@ carrick_wire::mistakes_of!(
     sockets,
     start,
     turns,
+    usage,
     users,
     write
 );

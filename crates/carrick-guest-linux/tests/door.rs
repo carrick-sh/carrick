@@ -128,8 +128,8 @@ const SLICE: [&str; 15] = [
     "statfs fstatfs getgroups socket getpeername mincore",
     // Slice 4: sleeping (#5146).
     "nanosleep clock_nanosleep restart_syscall",
-    // Slice 4: turns and affinity (#5146, 4.7).
-    "sched_setaffinity getcpu",
+    // Slice 4: turns, affinity and what somebody has used (#5146, 4.7).
+    "sched_setaffinity getcpu getrusage",
     // Slice 4: glibc makes its threads with this one, and starts its programs (#5146, 4.10).
     "clone3",
 ];
