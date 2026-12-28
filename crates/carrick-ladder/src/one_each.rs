@@ -491,6 +491,9 @@ impl RawLock for OwnLock {
         OneEach::here_is(Place::Opens);
         done
     }
+    fn has_a_line(&self) -> bool {
+        self.0.has_a_line()
+    }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.
 #[derive(Default)]

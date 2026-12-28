@@ -308,13 +308,14 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 
 **What has to be split now: nothing. But the one lock won't live long** (owner and director, 26 Dec). Two rules follow.
 
-**1. Nothing new may rest on "there is only one lock".** Three places do today. A piece that needs a fourth asks first.
+**1. Nothing new may rest on "there is only one lock".** Two places do today. A piece that needs a fourth asks first.
 
 | Place | What it takes for granted | What it needs with several locks |
 |---|---|---|
 | Counting what is out while nobody else works: `out_if_alone` (`sched.rs`), which the ladder's toy programs ask | It holds the run queue's lock. No other CPU does anything without that same lock, so what they have counted stands still | A CPU that has woken goes on only after it has asked the run queue. It does ask today (`wake_up`), so this needs a proof, and maybe no change |
 | The idle check: `sleep`, `Checker` (`sched.rs`), and `Timers::has_a_waiter` with `look_beside` (`carrick-sync`) | The last CPU that goes to sleep looks at every other CPU's clock, and begins its check, in one hold. Nobody can change any of it meanwhile | The locks of all run queues, in order. And each clock says for itself whether anybody waits there. The compiler refuses `look_beside` as soon as that lock is another one |
-| How tests bring two CPUs together: `others_want_the_lock` (`sched.rs`) | Whoever stands in line stands at this lock | The name of a lock |
+
+A third one asks the right lock already: tests bring two CPUs together with `Gate::others_want_it`, which looks for a line at that gate's own lock, whichever it is.
 
 A comment, a count or a test that says "the kernel's one lock" doesn't rest on it, as long as it stays true with several. "How many spinlocks does this take" does. "How often does it take *the* lock" doesn't.
 

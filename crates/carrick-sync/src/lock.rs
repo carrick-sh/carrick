@@ -161,6 +161,10 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         // SAFETY: we hold the one lock, and the rest is the caller's.
         self.value.read(|v| f(unsafe { &*v }))
     }
+    /// Another CPU stands in line at this very lock, whichever that is. For whoever holds it.
+    pub(crate) fn others_want_it(&self, _: &At<'_, L>) -> bool {
+        self.raw.has_a_line()
+    }
     /// For a destructor, which has the value to itself.
     pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: we have the only reference.

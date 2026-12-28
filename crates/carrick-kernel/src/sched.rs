@@ -14,7 +14,7 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
@@ -176,11 +176,6 @@ impl<S: Sys> ThisCpu<S> {
     /// it can't sleep.
     pub fn here<'x, H: Level>(at: &'x mut At<'_, H>) -> (&'x ThisCpu<S>, At<'x, Drain>) {
         (Self::mine(), at.lend())
-    }
-    /// Another CPU stands in line at the one lock under every spinlock. Once the caller lets go of it, that CPU goes
-    /// first. So a test can bring two CPUs together there.
-    pub fn others_want_the_lock<L: Spin>(_: &At<'_, L>) -> bool {
-        Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
     ///
@@ -630,6 +625,10 @@ impl<A: Arch> RawLock for KernelLock<A> {
         };
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
+    }
+    fn has_a_line(&self) -> bool {
+        let lock: &SpinLock<Real<A>> = Desk::<A>::here().cpu.ground.lock;
+        lock.has_a_line()
     }
 }
 

@@ -135,6 +135,8 @@ pub trait RawLock {
     /// It has no token to check the order with. So the caller has one that allows this lock, and
     /// `f` neither sleeps nor takes an earlier lock.
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
+    /// Another CPU stands in line here. For whoever holds it: once that one lets go, the other goes first.
+    fn has_a_line(&self) -> bool;
 }
 
 // `inline`, or each of them would be a call from the kernel, which is another crate. The kernel's lock takes three

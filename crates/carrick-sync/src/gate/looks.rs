@@ -54,6 +54,9 @@ impl RawLock for Held {
         self.0.set(false);
         r
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("there is one CPU")
+    }
 }
 // SAFETY: there's one CPU, and nobody parks.
 unsafe impl Platform for Alone {

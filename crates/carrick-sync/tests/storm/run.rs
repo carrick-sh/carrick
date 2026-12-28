@@ -59,6 +59,9 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
             }
         }
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("nobody asks")
+    }
 }
 
 /// `saved` stands for the registers. Whoever queues the thread reads them.

@@ -86,6 +86,9 @@ impl<const ONE: bool> RawLock for Lock<ONE> {
         drop(held);
         r
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("a lock of loom has no line")
+    }
 }
 impl<const ONE: bool> Drop for Lock<ONE> {
     fn drop(&mut self) {

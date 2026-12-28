@@ -24,6 +24,9 @@ impl RawLock for NoLock {
     unsafe fn hold<R>(&self, _: impl FnOnce() -> R) -> R {
         unreachable!("only the lock itself is tested here")
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("only the lock itself is tested here")
+    }
 }
 struct Os<U = AtomicU64>(PhantomData<U>);
 // SAFETY: nobody asks it for anything but atomics.

@@ -77,6 +77,9 @@ impl RawLock for Lock {
                 .hold_with(|_| thread::yield_now(), f)
         }
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("nobody asks")
+    }
 }
 
 /// What a thread leaves to whoever runs next on its CPU: how to park it.

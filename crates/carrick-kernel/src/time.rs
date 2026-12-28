@@ -402,6 +402,9 @@ mod tests {
                 self.0.set(false);
                 r
             }
+            fn has_a_line(&self) -> bool {
+                unreachable!("there is one CPU")
+            }
         }
         // SAFETY: single-threaded test; nobody parks.
         unsafe impl Platform for Alone {
