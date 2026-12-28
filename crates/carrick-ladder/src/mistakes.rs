@@ -763,7 +763,7 @@ carrick_wire::mistakes! {
         says "the program ran" only_on "github"] only_on "x86_64";
     /// `on-linux kill` skips checking whether the process is in the run's cgroup, so a process outside it is killed.
     KillOutsideCgroup => ["carrick-ladder without_a_container_kill_one_refuses_outside_or_gone"
-        says "is not in cgroup" only_on "github"] only_on "x86_64";
+        says "a live process outside the run's cgroup is refused" only_on "github"] only_on "x86_64";
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];
