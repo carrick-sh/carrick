@@ -1,5 +1,6 @@
-//! Typed AST, source positions, parser limits, and parse errors for carrick's D subset.
+//! Typed AST, units, parser limits, and parse/check errors for carrick's D subset.
 use std::fmt;
+use std::num::NonZeroU64;
 
 /// A 1-based line number in a D script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -11,15 +12,125 @@ impl fmt::Display for Line {
     }
 }
 
-/// Hard limits enforced by the parser so no input can panic or run forever.
+/// Sampling rate in hertz (always positive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RateHz(pub NonZeroU64);
+
+impl RateHz {
+    /// Creates a positive sampling rate, returning `None` for zero.
+    pub const fn new(hz: u64) -> Option<Self> {
+        match NonZeroU64::new(hz) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// The underlying hertz count.
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for RateHz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}Hz", self.0)
+    }
+}
+
+/// A duration in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DurationNs(pub u64);
+
+impl DurationNs {
+    /// Duration from whole seconds (saturating on overflow).
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(1_000_000_000))
+    }
+
+    /// Duration from whole milliseconds (saturating on overflow).
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms.saturating_mul(1_000_000))
+    }
+
+    /// Duration from whole microseconds (saturating on overflow).
+    pub const fn from_micros(us: u64) -> Self {
+        Self(us.saturating_mul(1_000))
+    }
+
+    /// Underlying nanoseconds.
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for DurationNs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secs = self.0.checked_div(1_000_000_000).unwrap_or(0);
+        let ms = self
+            .0
+            .checked_rem(1_000_000_000)
+            .unwrap_or(0)
+            .checked_div(1_000_000)
+            .unwrap_or(0);
+        write!(f, "{secs}.{ms:03}s")
+    }
+}
+
+/// Limit on bytes (e.g. script length or total `printf` output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ByteLimit(pub usize);
+
+/// Limit on distinct rows in one aggregation table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowLimit(pub usize);
+
+/// Minimum allowed `tick-*` interval (200 microseconds, matching the DTrace guide).
+pub const MIN_TICK_INTERVAL: DurationNs = DurationNs::from_micros(200);
+
+/// Maximum allowed field width in a `printf` specifier.
+pub const MAX_PRINTF_WIDTH: usize = 1024;
+
+/// Static D type of an expression or variable, checked before anything runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    /// Signed 64-bit integer (`int64_t` / `int`).
+    Int64,
+    /// Unsigned 64-bit integer (`uint64_t` / `uintptr_t`, e.g. `caller`, `arg0`, `timestamp`).
+    Uint64,
+    /// D string (`string`).
+    Str,
+    /// Resolved kernel stack (`stack()`).
+    Stack,
+}
+
+impl DType {
+    /// Short D type label for help text and error messages.
+    pub const fn label(self) -> &'static str {
+        match self {
+            DType::Int64 => "int64_t",
+            DType::Uint64 => "uintptr_t",
+            DType::Str => "string",
+            DType::Stack => "stack",
+        }
+    }
+
+    /// True for signed or unsigned integer types.
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, DType::Int64 | DType::Uint64)
+    }
+}
+
+/// Hard limits enforced by the parser so no input can panic, overflow the stack, or run forever.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Maximum script size in bytes.
     pub max_bytes: usize,
     /// Maximum number of lexer tokens.
     pub max_tokens: usize,
-    /// Maximum expression/parenthesis nesting depth.
+    /// Maximum expression/parenthesis/unary nesting depth.
     pub max_depth: usize,
+    /// Maximum total expression AST nodes across one expression (bounds long flat sums `1+1+...`).
+    pub max_expr_nodes: usize,
     /// Maximum number of probe clauses in one script.
     pub max_clauses: usize,
     /// Maximum number of statements across a script.
@@ -34,6 +145,7 @@ impl Default for Limits {
             max_bytes: 64 * 1024,
             max_tokens: 8192,
             max_depth: 32,
+            max_expr_nodes: 256,
             max_clauses: 128,
             max_stmts: 256,
             max_keys: 16,
@@ -41,7 +153,7 @@ impl Default for Limits {
     }
 }
 
-/// A parsed, validated D script ready to execute over [`carrick_look::Looks`].
+/// A parsed, type-checked D script ready to execute over [`carrick_look::Looks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     /// Clauses in the order they appear in the script.
@@ -61,7 +173,7 @@ pub struct Clause {
     pub line: Line,
 }
 
-/// A probe specification supported on [`carrick_look::Looks`] in C1.
+/// A probe specification resolved from [`crate::Catalog`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProbeSpec {
     /// `BEGIN` — fires once before any sample.
@@ -71,22 +183,24 @@ pub enum ProbeSpec {
     /// `profile:::profile-99` (or `profile-N` / `profile:::profile-*` / `profile:::*`).
     Profile {
         /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate_hz: Option<u64>,
+        rate: Option<RateHz>,
     },
-    /// `tick-Ns` / `profile:::tick-Ns` (also `ms`, `us`, `ns`, `hz`).
+    /// `tick-Ns` / `tick-1sec` / `tick-1m` / `profile:::tick-*`.
     Tick {
-        /// Interval in nanoseconds (always > 0).
-        interval_ns: u64,
+        /// Interval (always >= `MIN_TICK_INTERVAL`).
+        interval: DurationNs,
+        /// Exact probe name written in the script (e.g. `"tick-1sec"`, `"tick-100ms"`).
+        probename: String,
     },
     /// `threads:::waits-99` (or `threads:::waits-*`).
     ThreadsWaits {
         /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate_hz: Option<u64>,
+        rate: Option<RateHz>,
     },
     /// `threads:::ready-99` (or `threads:::ready-*`).
     ThreadsReady {
         /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate_hz: Option<u64>,
+        rate: Option<RateHz>,
     },
     /// `threads:::*` — matches both `waits-*` and `ready-*`.
     ThreadsAll,
@@ -143,32 +257,30 @@ pub enum Stmt {
     },
 }
 
-/// A built-in read-only variable supported in C1.
+/// A built-in read-only variable declared in [`crate::Catalog`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Var {
-    /// `cpu` — CPU index, or `-1` when a thread is not on a CPU.
+    /// `cpu` — CPU index (`int64_t`), or `-1` when a thread is not on a CPU.
     Cpu,
-    /// `pid` — process id (`0` for an idle CPU; `0` until labels land in piece 3).
-    Pid,
-    /// `tid` — kernel thread id (`0` when no thread is present).
+    /// `tid` — kernel thread id (`uintptr_t`, `0` when no thread is present).
     Tid,
-    /// `execname` — program name (`""` until labels land in piece 3).
-    Execname,
-    /// `probefunc` — innermost resolved kernel function name (or `""`).
+    /// `probefunc` — probe function name (`""` on `dtrace:::`, `profile:::`, `threads:::`).
     Probefunc,
-    /// `probeprov` — provider name (`"dtrace"`, `"profile"`, `"threads"`).
+    /// `probeprov` — provider name (`"dtrace"`, `"profile"`, `"threads"`, ...).
     Probeprov,
-    /// `probemod` — module name (`""` for C1 probes).
+    /// `probemod` — module name (`""` on `dtrace:::`, `profile:::`, `threads:::`).
     Probemod,
-    /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"waits-99"`, ...).
+    /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"tick-1sec"`, ...).
     Probename,
-    /// `arg0` — kernel PC for `profile-99` in kernel, or innermost call VA; `0` otherwise.
+    /// `arg0` — kernel PC (`uintptr_t`) for `profile-*` in kernel or `threads:::*`; `0` otherwise.
     Arg0,
-    /// `arg1` — `1` for `profile-99` in a program, `0` otherwise.
+    /// `arg1` — `1` (`uintptr_t`) for `profile-*` in a program, `0` otherwise.
     Arg1,
-    /// `caller` — kernel PC of the caller of the current function (`0` if none).
+    /// `idle` — carrick's own `profile:::` field: `1` if the CPU is idle, `0` otherwise.
+    Idle,
+    /// `caller` — kernel PC (`uintptr_t`) of the caller of the current function (`0` if whole stack has < 2 frames; error if stack was cut).
     Caller,
-    /// `timestamp` — nanoseconds derived from `Look::asked` and `Looks::counter_hz`.
+    /// `timestamp` — monotonic nanoseconds (`uintptr_t`) from `Looks::counter_hz`.
     Timestamp,
 }
 
@@ -217,8 +329,10 @@ pub enum BinOp {
 /// An expression in a predicate, aggregation key, `printf` argument, or `exit` argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
-    /// 64-bit signed integer literal.
+    /// Signed 64-bit integer literal.
     Int(i64),
+    /// Unsigned 64-bit integer literal (values `> i64::MAX`, e.g. kernel addresses `0xffff800000001000`).
+    Uint(u64),
     /// String literal.
     Str(String),
     /// Built-in variable.
@@ -235,7 +349,8 @@ pub enum Expr {
     Binary(BinOp, Box<Expr>, Box<Expr>),
 }
 
-/// An error produced before anything runs: syntax error, limit exceeded, or unsupported DTrace construct.
+/// An error produced before anything runs: syntax error, type/check error, limit exceeded,
+/// unavailable value, or unsupported DTrace construct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     /// 1-based line where the problem was found.
@@ -255,7 +370,15 @@ impl ParseError {
         }
     }
 
-    /// Refusal for a syntax error, unknown word, or parser limit.
+    /// Refusal for a value carrick cannot know yet (e.g. `pid`, `execname`, or an unsampled rate).
+    pub(crate) fn unavailable(line: Line, what: &str, reason: &str) -> Self {
+        Self {
+            line,
+            message: format!("line {line}: {what} is not available ({reason}). Nothing was run."),
+        }
+    }
+
+    /// Refusal for a syntax error, type mismatch, unknown word, or parser limit.
     pub(crate) fn syntax(line: Line, detail: impl fmt::Display) -> Self {
         Self {
             line,
