@@ -44,21 +44,20 @@ fn say_who(child: u64) {
         say(b"      user ", info.uid.into())
     })
 }
-/// The child sends the second one only when this has heard the first.
+/// Each child has gone before this looks. So its signal is there, and without some call, such as `kill`, this ends and doesn't wait for ever.
 fn from_a_child() {
     hears_both();
     let me = must(call(GETPID, []));
-    let (child, talk) = Talk::with(|parent| {
-        must(call(KILL, [me, SIGINT]));
-        parent.hear();
-        must(call(KILL, [me, SIGTERM]));
-        exit(0)
-    });
-    title(b"from a child");
-    hears_one(child);
-    talk.say();
-    hears_one(child);
-    ended(child, 0)
+    for signal in [SIGINT, SIGTERM] {
+        title(b"from a child");
+        let child = fork();
+        if child == 0 {
+            must(call(KILL, [me, signal]));
+            exit(0)
+        }
+        ended(child, 0);
+        hears_one(child)
+    }
 }
 /// Whoever sends them waits for each of these lines. The first one is there already when this looks, so without it this says so at once.
 fn from_outside() {
