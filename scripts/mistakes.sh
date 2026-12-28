@@ -41,6 +41,10 @@ build)
 aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
 *)
     if [ -n "${CARRICK_MISTAKES_PREBUILT_READ-}" ]; then
+        case "$(uname -m)" in
+        arm64 | aarch64) planted="$arm" ;;
+        esac
+        export RUSTFLAGS="$planted"
         exec "$CARGO_TARGET_DIR/debug/mistakes" "$@"
     fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
