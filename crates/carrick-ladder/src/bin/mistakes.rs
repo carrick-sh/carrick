@@ -358,6 +358,8 @@ fn main() -> ExitCode {
             };
             let target_dir = root.join("target/planted");
             let self_exe = target_dir.join("debug/mistakes");
+            let large_frames = target_dir.join("debug/large-frames");
+            let on_linux = target_dir.join("debug/on-linux");
             let x86_guest = target_dir.join("x86_64-unknown-none/checked/guest");
             let x86_peer = target_dir.join("x86_64-unknown-none/checked/peer");
             let arm_guest = target_dir.join("aarch64-unknown-none-softfloat/checked/guest");
@@ -370,6 +372,8 @@ fn main() -> ExitCode {
             let kernel_test = target_dir.join(host_target).join("checked/kernel-test");
             let extras = [
                 self_exe.as_path(),
+                large_frames.as_path(),
+                on_linux.as_path(),
                 x86_guest.as_path(),
                 x86_peer.as_path(),
                 arm_guest.as_path(),

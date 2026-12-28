@@ -761,6 +761,18 @@ carrick_wire::mistakes! {
     /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
     NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
         says "the program ran" only_on "github"] only_on "x86_64";
+    /// The planted runner ignores a missing `--cfg carrick_planted` flag in `RUSTFLAGS`, so runtime kernel builds run unplanted.
+    MissingPlantedFlagIgnored => ["carrick-ladder plant::tests::planted_rustflags_required"
+        says "missing carrick_planted flag must be refused"];
+    /// Prebuilt manifest loading ignores a commit SHA mismatch.
+    WrongCommitIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "wrong commit must be refused"];
+    /// Prebuilt manifest loading ignores a binary digest mismatch.
+    WrongDigestIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "digest mismatch must be refused"];
+    /// Prebuilt manifest loading skips verifying extra binaries (runner, kernels, large-frames, on-linux).
+    MissingExtraIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "missing extra must be refused"];
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];

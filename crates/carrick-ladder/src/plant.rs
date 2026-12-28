@@ -1444,6 +1444,9 @@ pub fn listed(all: &[Planted]) -> String {
 /// Verifies that `rustflags` enables `--cfg carrick_planted`.
 /// Without it, runtime kernel builds (`build_kernel`) silently produce an unplanted kernel.
 pub fn check_planted_rustflags(rustflags: Option<&str>) -> Result<(), String> {
+    if wrong!(MissingPlantedFlagIgnored) {
+        return Ok(());
+    }
     if let Some(flags) = rustflags {
         let mut tokens = flags.split_whitespace();
         while let Some(tok) = tokens.next() {
@@ -1612,27 +1615,29 @@ pub fn load_manifest(
         .map_err(|why| format!("read {}: {why}", manifest_path.display()))?;
     let manifest: PrebuiltManifest =
         serde_json::from_str(&text).map_err(|why| format!("parse manifest: {why}"))?;
-    if manifest.commit != expected_commit {
+    if manifest.commit != expected_commit && !wrong!(WrongCommitIgnored) {
         return Err(format!(
             "prebuilt binaries are for commit {}, not {expected_commit}",
             manifest.commit
         ));
     }
-    for extra in &manifest.extras {
-        let full = root.join(&extra.path);
-        let got = sha256_file(&full)?;
-        if got != extra.sha256 {
-            return Err(format!(
-                "prebuilt extra {} digest mismatch: want {}, got {got}",
-                extra.path, extra.sha256
-            ));
+    if !wrong!(MissingExtraIgnored) {
+        for extra in &manifest.extras {
+            let full = root.join(&extra.path);
+            let got = sha256_file(&full)?;
+            if got != extra.sha256 && !wrong!(WrongDigestIgnored) {
+                return Err(format!(
+                    "prebuilt extra {} digest mismatch: want {}, got {got}",
+                    extra.path, extra.sha256
+                ));
+            }
         }
     }
     let mut binaries = Vec::with_capacity(manifest.binaries.len());
     for entry in manifest.binaries {
         let exe = root.join(&entry.exe);
         let got = sha256_file(&exe)?;
-        if got != entry.sha256 {
+        if got != entry.sha256 && !wrong!(WrongDigestIgnored) {
             return Err(format!(
                 "prebuilt binary {} digest mismatch: want {}, got {got}",
                 entry.exe, entry.sha256
@@ -1664,8 +1669,9 @@ mod tests {
             check_planted_rustflags(Some("-C target-feature=+lse --cfg carrick_planted")).is_ok()
         );
         for missing in [None, Some(""), Some("--cfg other"), Some("-C opt-level=2")] {
-            let err = check_planted_rustflags(missing)
-                .expect_err(&format!("expected refusal for {missing:?}"));
+            let err = check_planted_rustflags(missing).expect_err(&format!(
+                "missing carrick_planted flag must be refused for {missing:?}"
+            ));
             assert!(err.contains("--cfg carrick_planted"), "{err}");
         }
     }
@@ -1717,13 +1723,18 @@ mod tests {
 
         std::fs::write(&exe, b"tampered-exe").expect("tamper exe");
         let tampered_bin = load_manifest(&root, commit, &manifest_path)
-            .expect_err("tampered test binary must be refused");
+            .expect_err("digest mismatch must be refused");
         assert!(tampered_bin.contains("digest mismatch"), "{tampered_bin}");
 
         std::fs::write(&exe, b"test-exe").expect("restore exe");
+        std::fs::remove_file(&extra).expect("remove extra");
+        let missing_extra = load_manifest(&root, commit, &manifest_path)
+            .expect_err("missing extra must be refused");
+        assert!(missing_extra.contains("extra-bin"), "{missing_extra}");
+
         std::fs::write(&extra, b"tampered-runner").expect("tamper extra");
         let tampered_extra = load_manifest(&root, commit, &manifest_path)
-            .expect_err("tampered extra binary must be refused");
+            .expect_err("digest mismatch must be refused");
         assert!(
             tampered_extra.contains("digest mismatch"),
             "{tampered_extra}"

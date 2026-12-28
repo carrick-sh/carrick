@@ -28,9 +28,18 @@ planted="--cfg carrick_planted"
 arm="$planted -C target-feature=+lse"
 # Both, so that a hook with a wrong name doesn't build on any machine. Miri runs no kernel, the
 # soft arm64 CPU only its own, and a list needs none.
+# When invoking prebuilt binaries directly (without `cargo run`), preserve the pinned toolchain from rust-toolchain.toml.
+toolchain() {
+    sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml
+}
+if [ -n "${CARRICK_MISTAKES_PREBUILT_WRITE-}" ] && [ "${1-}" = "" ]; then
+    set -- build
+fi
 case "${1-}" in
 miri | list) ;;
 build)
+    RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
+    export RUSTUP_TOOLCHAIN
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
     case "$(uname -m)" in
@@ -41,9 +50,10 @@ build)
         RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test
         ;;
     esac
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes
-    exec env CARRICK_MISTAKES_PREBUILT_WRITE="$CARGO_TARGET_DIR/manifest.json" \
-        CARRICK_MISTAKES_PREBUILT_FILES="$CARGO_TARGET_DIR/manifest.files" \
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin large-frames --bin on-linux
+    exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
+        CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
+        RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
         RUSTFLAGS="$planted" "$CARGO_TARGET_DIR/debug/mistakes"
     ;;
 aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
@@ -52,7 +62,8 @@ aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target 
         case "$(uname -m)" in
         arm64 | aarch64) planted="$arm" ;;
         esac
-        export RUSTFLAGS="$planted"
+        RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
+        export RUSTUP_TOOLCHAIN RUSTFLAGS="$planted"
         exec "$CARGO_TARGET_DIR/debug/mistakes" "$@"
     fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
