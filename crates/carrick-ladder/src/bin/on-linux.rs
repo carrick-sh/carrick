@@ -297,7 +297,7 @@ mod linux {
                 (&procs).write_all(b"0")?;
                 // Only now, because a move is no fork, and nothing refuses it. A kill from here on ends this process. One that came
                 // before has met nobody, and then its word is in the file.
-                if paper.metadata()?.len() != 0 {
+                if directly::is_ended(&paper)? {
                     return Err(io::Error::from_raw_os_error(ENDED));
                 }
                 must(libc::setsid().into())?;

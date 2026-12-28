@@ -7,13 +7,13 @@
 //!
 //! - Whoever moves sleepers says first where they belong ([`Movable::moves`]), and changes the number that they leave. A wait that begins
 //!   again there says EAGAIN, and the sleeper goes where it belongs by itself. Each user of a condition variable has such a loop.
-//! - Such a one sleeps nowhere for a moment. So [`Movable::places`] waits until each is asleep or back, and [`until_woken`] wakes until it
-//!   has reached enough.
+//! - Such a one sleeps nowhere for a moment. So [`Movable::places`] waits until each is asleep or back, and [`Movable::wakes`] says each
+//!   answer until a wake has reached somebody.
 //!
 //! **One thing is left: what a single call answers that finds sleepers,** as in `moved 2`, and what follows from it. If one is on its way
-//! just then, the call finds one fewer. With a stop from outside in each run that was about 5 in 1,000 runs of `futex_requeue`. Without one
-//! it hasn't been seen. If a record from Linux ever has such a number, this may be why. On carrick no wait begins again without a reason:
-//! `futexes::a_moved_sleeper_sleeps_on`.
+//! just then, the call finds one fewer. With one stop from outside in each run that was about 5 in 1,000 runs of `futex_requeue`, and of its
+//! part `processes` between 1 in 10,000 and 1 in 100. Without a stop it hasn't been seen. If a record from Linux ever has such a number,
+//! this may be why. On carrick no wait begins again without a reason: `futexes::a_moved_sleeper_sleeps_on`.
 #![allow(dead_code)]
 
 use crate::{shared::*, shared_futex::*, shared_signals::*};
@@ -180,6 +180,19 @@ impl<const N: usize> Movable<N> {
             (each.iter().sum::<i64>() + back >= N as i64).then_some(each)
         })
     }
+    /// Makes this call once all are asleep or back, until it has woken somebody. Each answer is said, so a call that finds nobody shows.
+    #[track_caller]
+    pub fn wakes<const P: usize>(&self, words: &[u8], at: [u64; P], wakes: impl Fn() -> i64) {
+        for _ in 0..10 {
+            self.places(at);
+            let woken = wakes();
+            say(words, woken);
+            if woken != 0 {
+                return;
+            }
+        }
+        stop(b"  somebody sleeps there, and no wake finds it ", 0)
+    }
     /// Wakes the last ones, wherever they are, and each says what its call has answered.
     #[track_caller]
     pub fn end(self, at: &[u64]) {
@@ -217,15 +230,4 @@ impl Sleeps {
             still_runs(*child)
         }
     }
-}
-/// Wakes again and again, until so many have been woken in all. Somebody may be on its way to where it belongs.
-pub fn until_woken(so_many: i64, wakes: impl Fn() -> i64) -> i64 {
-    let mut woken = 0;
-    while woken < so_many {
-        woken += must(wakes()) as i64;
-        if woken < so_many {
-            must(call(SCHED_YIELD, []));
-        }
-    }
-    woken
 }
