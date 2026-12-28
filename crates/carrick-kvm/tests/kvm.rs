@@ -25,7 +25,7 @@ use std::{
     panic::resume_unwind,
     ptr::null_mut,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
         mpsc::channel,
     },
@@ -41,7 +41,7 @@ const STUCK: Duration = Duration::from_secs(20);
 
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
-    ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
+    ".globl stand, stands, guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
     ".globl read_clock, take_turns, take_turns_here, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
@@ -84,6 +84,15 @@ global_asm!(
     "mov eax, 1",
     "out 0x14, eax",
     "ud2", // nothing here handles that, nor the faults that come of it
+    //
+    // Says that it's there, and stands still with numbers that the test knows.
+    "stand:",
+    "mov ebx, 0x103",
+    "mov ebp, 0x106",
+    "mov esp, 0x107",
+    "mov r15d, 0x10f",
+    "mov qword ptr [rdi + rsi * 8], 1",
+    "stands: jmp stands",
     //
     "spin:",
     "inc qword ptr [rdi + rsi * 8]",
@@ -220,6 +229,8 @@ unsafe extern "C" {
     static halt_with_registers: u8;
     static fill_registers: u8;
     static spin: u8;
+    static stand: u8;
+    static stands: u8;
     static ring: u8;
     static idle: u8;
     static on_host: u8;
@@ -242,6 +253,8 @@ macro_rules! at {
         CODE + (&raw const $program as u64) - (&raw const guest as u64)
     };
 }
+// Behind the macro, because it uses that.
+mod look;
 
 // One page each.
 const CODE: u64 = RAM_BASE.0;
@@ -250,12 +263,20 @@ const DATA: u64 = CODE + 0x4000;
 const IDT: u64 = CODE + 0x6000;
 
 #[derive(Default)]
-struct Rings(Mutex<Vec<(CpuId, ThreadId)>>, AtomicU64);
+struct Rings(
+    Mutex<Vec<(CpuId, ThreadId)>>,
+    AtomicU64,
+    /// What happens each time, while the CPU is out of the guest.
+    OnceLock<Box<dyn Fn() + Send + Sync>>,
+);
 impl Bell for Rings {
     fn ring(&self, cpu: CpuId) {
         if self.1.fetch_add(1, SeqCst) < 100 {
             let here = thread::current().id();
             self.0.lock().unwrap().push((cpu, here));
+        }
+        if let Some(meanwhile) = self.2.get() {
+            meanwhile()
         }
     }
 }

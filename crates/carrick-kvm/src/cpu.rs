@@ -125,7 +125,7 @@ impl EntryRefusals {
 
 pub struct KvmCpu {
     // Drop `cpu` before `vm` so the vCPU descriptor closes before `GuestRam` can be unmapped.
-    cpu: VcpuFd,
+    pub(crate) cpu: VcpuFd,
     vm: Arc<Kvm>,
     /// Which signals this thread blocked before it had a CPU.
     before: libc::sigset_t,
@@ -283,10 +283,17 @@ impl Cpu for KvmCpu {
                 Err(why) if why.errno() == libc::EINTR => {
                     refusals.reset();
                     kick.take_signal();
+                    // A look and a kick may have become one signal. So the answer comes first, and leaves `wanted` alone.
+                    if !wrong!(ALookWaitsForTheKick) {
+                        self.vm.lookout.answer(id, || self.sees());
+                    }
                     if kick.wanted() {
                         return Stop::Kicked;
                     }
-                    // Another signal, or a debugger. It has had its turn.
+                    if wrong!(ALookWaitsForTheKick) {
+                        self.vm.lookout.answer(id, || self.sees());
+                    }
+                    // A look, another signal, or a debugger. It has had its turn.
                     continue;
                 }
                 // The host's own page is gone, and only KVM hears of it: no signal comes to this process.

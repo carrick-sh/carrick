@@ -80,6 +80,9 @@ pub const AWAIT: u64 = 19;
 /// were side by side all the same.
 pub const HOARD: u64 = 18;
 pub const APART: usize = 4_000;
+/// Takes nothing, and never comes back. Whoever calls first waits for another one, and takes the kernel's lock then for good. Every later caller
+/// waits for that, and wants the lock in `wants_the_lock`. So a machine with two CPUs has one that waits there until it is stopped.
+pub const JAM: u64 = 20;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -221,6 +224,10 @@ pub struct Toy<S: Sys> {
     coming: AtomicU32,
     /// In `MEET`, whoever is refused has the token's lock.
     refuses: AtomicBool,
+    /// How many have called `JAM`.
+    jam: AtomicU32,
+    /// The first of them has the lock.
+    is_jammed: AtomicBool,
 }
 /// How often one in `MEET` looks for the other at most. That one may be on the same CPU, or have ended.
 const LOOKS: u32 = 10_000;
@@ -236,6 +243,8 @@ impl<S: Sys> Toy<S> {
             passed,
             coming: AtomicU32::new(0),
             refuses: AtomicBool::new(false),
+            jam: AtomicU32::new(0),
+            is_jammed: AtomicBool::new(false),
         }
     }
     fn roles(
@@ -607,6 +616,27 @@ impl<S: Sys> ToyThread<S> {
         (self.toy.passed)();
         Ok(handed.meetings)
     }
+    fn jam(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
+        let Toy { jam, is_jammed, .. } = self.toy;
+        if jam.fetch_add(1, Relaxed) > 0 {
+            while !is_jammed.load(Relaxed) {
+                cx.breathe()?;
+                spin_loop()
+            }
+            return Ok(wants_the_lock(&self.toy.token, cx));
+        }
+        while jam.load(Relaxed) < 2 {
+            cx.breathe()?;
+            spin_loop()
+        }
+        Ok(self.toy.token.with(&mut cx.at, |token, _| {
+            is_jammed.store(true, Relaxed);
+            while is_jammed.load(Relaxed) {
+                spin_loop()
+            }
+            token.threads
+        }))
+    }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
         let child = self.start_beside(cx, program)?;
@@ -664,6 +694,13 @@ impl<S: Sys> ToyThread<S> {
             child.end(&mut cx.at, Kill::Asked)
         }
     }
+}
+/// [`JAM`]: whoever looks at the kernel's lock from outside has to find this name.
+#[inline(never)]
+fn wants_the_lock<S: Sys>(token: &Gate<Token, ObjectL, S>, cx: &mut Cx<'_, S>) -> u64 {
+    let threads = token.with(&mut cx.at, |token, _| token.threads);
+    // Something is left to do here. Otherwise the compiler may leave this function before it goes there, and nothing on the stack knows of it.
+    black_box(threads)
 }
 /// [`GO_DOWN`], until so many bytes are full. Each frame has a few words, and is still in use while the next one is made.
 ///
@@ -753,6 +790,7 @@ where
             READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
             HOARD => range.and_then(|line| self.hoard(cx, [input, out], line)),
             FORK => self.fork(cx),
+            JAM => self.jam(cx),
             GO_DOWN => {
                 match b {
                     0 => go_down(index(a)),
