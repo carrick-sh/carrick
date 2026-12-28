@@ -156,10 +156,14 @@ extern "C" fn main(stack: *const u64) -> ! {
     if many == 1 {
         a_pair(rounds, true)
     }
+    let large = many > 200;
     let alone = many > 100;
-    let many = if alone { many - 100 } else { many };
+    let many = many % 100;
     for _ in 0..many {
         if fork() == 0 {
+            if large {
+                all_at_once(rounds)
+            }
             if alone {
                 by_itself(rounds)
             }
@@ -178,6 +182,18 @@ extern "C" fn main(stack: *const u64) -> ! {
 fn by_itself(rounds: i64) -> ! {
     let mine = pipe();
     let came = (0..rounds).take_while(|_| give(mine[1]) == 1 && take(mine[0]) == 1);
+    exit((came.count() as i64 != rounds).into())
+}
+/// As much as a pipe holds, in one write and one read.
+fn all_at_once(rounds: i64) -> ! {
+    const ALL: usize = 65536;
+    let mine = pipe();
+    let mut bytes = [1u8; ALL];
+    let place = bytes.as_mut_ptr() as u64;
+    let came = (0..rounds).take_while(|_| {
+        call(WRITE, [mine[1], place, ALL as u64]) == ALL as i64
+            && call(READ, [mine[0], place, ALL as u64]) == ALL as i64
+    });
     exit((came.count() as i64 != rounds).into())
 }
 fn a_pair(rounds: i64, says: bool) -> ! {
