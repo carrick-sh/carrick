@@ -13,6 +13,9 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "nobody can ask how a child ended that is ignored, or that process 1 got from its parent",
             ),
+            container: Some(Container::Otherwise(
+                "orphans come to it only if it is process 1",
+            )),
             ..Facts::of(Case {
                 name: "getrusage-children",
                 args: &["children"],

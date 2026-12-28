@@ -621,6 +621,7 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                 record => {
                     let run = linux.run(case, Duration::from_secs(120))?;
                     compare_run(&record?, &kernel, &run)?;
+                    linux.is_where_it_belongs(case, &run, false)?;
                     return Ok(Answer::Same);
                 }
             };
@@ -628,6 +629,7 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
             if is_here {
                 native::say_now(&format!("a new record of {} begins", case.name));
                 let run = linux.run_often(case)?;
+                linux.is_where_it_belongs(case, &run, true)?;
                 if let Some(old) = old {
                     compare_run(&old, &kernel, &run)?
                 }

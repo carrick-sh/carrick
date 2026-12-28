@@ -319,6 +319,18 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            asks_at_its_start: nothing,
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::Never("")),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::Otherwise("")),
+            ..PLAIN
+        },
+        Facts {
             otherwise_on_arm64: nothing,
             ..PLAIN
         },

@@ -56,6 +56,19 @@ commit messages and the dated documents in `docs/design` still say it that way.
   `cargo run --locked -p carrick-ladder --bin take_records < log`.
   To add the first older-Linux record for a CPU, add the version and CPU to
   `otherwise_on_linux` first.
+- **A program asks real Linux without a container, unless its answer depends on one**
+  (owner, 2026-12-28). It runs directly on GitHub's machines, which exist for one job.
+  Everywhere else, also on a Mac or your own machine, all of them run in Docker: they are
+  root. One that needs a container says so in its facts, with the reason:
+  - `Container::Never` if it could touch its machine: a signal to everybody or to number
+    1, a mount, a clock, a limit of the whole machine. Nobody ever tries it without one.
+  - `Container::Otherwise` if it says something else without one. Linux is asked, and
+    refuses the word if that isn't so.
+  - `asks_at_its_start` if it asks what a process begins with, such as its arguments, open
+    files, signals or limits. Then it is asked as a child without an `execve` too, in Docker.
+
+  All of them, with their reasons: `cargo test -p carrick-ladder --test native
+  who_needs_a_container -- --nocapture`.
 - **No speed-up without a measurement that asks for it.**
 - **Trace the running program to find where time goes** (owner, 2026-12-26), and
   put the script and its output into the issue or pull request. A total time says
