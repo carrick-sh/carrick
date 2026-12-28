@@ -2,8 +2,11 @@
 //! scenario takes all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
-//! `carrick-mem`'s own memory, and with Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Only the
-//! CPU, the scheduler and what is around those two are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
+//! `carrick-mem`'s own memory. The CPU and the scheduler are the model's: `machine.rs`. Each loom thread is a CPU.
+//!
+//! **There are two personalities.** `plain.rs` is neutral and has only what the core's own rules need. `family.rs` is for the scenarios
+//! about rules of Linux's: it runs Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Those scenarios are on
+//! their way out of this crate, and nothing new belongs there (#5337).
 //!
 //! **What it can't see:** memory's atomics, which aren't loom's but for the bits that say who gives, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
@@ -91,6 +94,7 @@ mod machine;
 mod memory;
 mod names;
 mod picks;
+mod plain;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]
 mod platform;

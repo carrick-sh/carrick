@@ -30,15 +30,14 @@
 //! are here once more with that. And with `CLONE_VM` alone nobody waits: the two are in one space and leave at the same time, and one
 //! of them is the last one there (`two_run_in_one_space`).
 use super::{
-    family::{Its, Program, Ready, add, knows_of_its_end, launch, leaves, runs_where},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_the_first, run_the_last,
         runs_beside_and, start, wait_for,
     },
+    plain::{Its, Nth, Program, Ready, add, exited, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill, Maker};
-use carrick_linux_abi::{ExitCode, Pid, Status};
 use carrick_mem::Space;
 use std::cell::Cell;
 
@@ -148,7 +147,7 @@ fn the_first_goes<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>) {
     goes(cx)
 }
 fn goes<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>) {
-    cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
+    cx.end_thread(exited(0))
 }
 /// The second one goes on in the space. It sleeps, and only the end of the child's parent ends that.
 struct TheFirstLeaves;
@@ -226,7 +225,7 @@ fn a_borrower_has_two<const COPY: bool, D: Does, const KILL: bool, const ONE: bo
         let child = is_waited_for::<COPY, ONE>(cx, its, |cx, its| {
             its.gets_a_sibling(cx, D::second::<ONE>);
             if KILL {
-                let parent = runs_where(its.member(), Pid::FIRST).process;
+                let parent = its.who_is(&mut cx.at, Nth::FIRST);
                 beside::<ONE>(move || parent.end(&mut top(), Kill::Asked))
             }
             runs_beside_and::<ONE>(|| reach::<ONE>(THE_SECOND_HAS_LEFT));
