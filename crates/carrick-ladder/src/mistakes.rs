@@ -770,6 +770,8 @@ carrick_wire::mistakes! {
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
+    /// The kernel gets a second feature, which only tests switch on.
+    AFeatureThatNobodyKnows => ["carrick-ladder features_are_all_known" says "a feature that nobody has looked at"];
     /// Somebody builds the kernel file with the feature that is for a personality's own models.
     TheKernelFileHasTheModel => ["carrick-ladder no_kernel_file_has_the_model" says "is built with carrick-model, which is for tests"];
     /// A line of the core asks for that feature with `cfg!`, and only attributes are looked at.
