@@ -1025,6 +1025,9 @@ carrick_wire::mistakes! {
     /// The last mapping of shared memory goes in the first piece of a long unmap, and the memory itself only with the last one.
     AnObjectWaitsForTheOthers => ["carrick-ladder objects::pauses::shared_memory_goes_before_a_pause"
         says "shared memory, before anybody else has a turn"];
+    /// A container has gone, and the page that showed its programs the time stays.
+    ALivePageStays => ["carrick-ladder clock::a_page_goes_with_its_container"
+        says "frames and pieces after more containers"];
     /// Somebody writes to shared memory, and the next fork looks at all of those 2 MiB, though it leaves everything there as it is.
     SharedMemoryOpensItsBlock => ["carrick-ladder a_fork_looks_only_where_somebody_wrote" says "blocks and flushes for shared memory"];
     /// Somebody gets a private mapping of shared memory, and what they write there everybody sees.

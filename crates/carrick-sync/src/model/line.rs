@@ -372,7 +372,7 @@ fn a_time_is_up_in_line_beside_a_frame<const SHIPS: bool>() {
     const END: Ticks = Ticks(5);
     let owed: &'static Owed<Loom<SHIPS>> = Box::leak(Box::new(Owed::new()));
     owed.is_wanted();
-    let w = World::<SHIPS>::with(|| Clock::owing(Ticks(0), owed));
+    let w = World::<SHIPS>::new();
     let (row, word) = (gate(Row::default()), one_more::<SHIPS>());
     let first = go!([w, row] {
         let until = Until { deadline: Some(END), ..Until::default() };
@@ -380,7 +380,7 @@ fn a_time_is_up_in_line_beside_a_frame<const SHIPS: bool>() {
             row.comes();
             Ok::<_, Infallible>(Want::Frames(1))
         };
-        let Ok(got) = row.wait_with(&mut top(), &w.me(0), until, joins);
+        let Ok(got) = row.wait_with(&mut top(), &w.me(0).owing(owed), until, joins);
         match got {
             // It ends, and gives back what it has.
             Ok(()) => frees(&row, 1),

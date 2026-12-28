@@ -27,7 +27,8 @@ scenarios! {
     gate_dropped_after_the_grant = gate_dropped_after_the_grant(), None;
     object_moves_between_gates = moves_between_gates(), None;
     object_timer = timer(), None;
-    object_timer_set_again_as_it_fires = timer_set_again(), None;
+    object_timer_set_again_as_it_fires = timer_set_again(false), None;
+    object_timer_set_again_as_its_counter_goes_on = timer_set_again(true), None;
     clock_says_what_is_next = clock_says_what_is_next(), None;
     clock_says_that_there_is_an_earlier_time = clock_says_that_there_is_an_earlier_time(), None;
     clock_never_goes_back = clock_never_goes_back(), None;
@@ -340,12 +341,16 @@ fn moves_between_gates<const SHIPS: bool>() {
 
 /// A timer that isn't a wait. It keeps its owner until it fires, or is cancelled.
 struct Alarm<const SHIPS: bool> {
-    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
+    node: Node<Clock, TimerL, Loom<SHIPS>>,
     log: Arc<Log>,
 }
-impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Alarm<SHIPS> {
+impl<const SHIPS: bool> Timed for Alarm<SHIPS> {
+    type P = Loom<SHIPS>;
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        None
+    }
+    fn time_is_over(this: &Ref<Self>, _: &mut At<'_, Drain>, _: Ticks) {
         this.log.calls.fetch_add(1, SeqCst);
     }
 }
@@ -359,7 +364,7 @@ fn timer<const SHIPS: bool>() {
     });
     let set = |t| {
         w.clock(0)
-            .enrol(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t))
+            .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t))
     };
     set(5);
     let t = go!([w] w.tick());
@@ -378,46 +383,67 @@ fn timer<const SHIPS: bool>() {
 
 /// As a personality would write a timer: what it is set to is under a lock of its own.
 struct Timer<const SHIPS: bool> {
-    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
+    node: Node<Clock, TimerL, Loom<SHIPS>>,
     set: Locked<Setting, MembersL, Loom<SHIPS>>,
     /// The hardware's.
     now: AtomicU32,
+    owed: Owed<Loom<SHIPS>>,
 }
 #[derive(Default)]
 struct Setting {
     when: Option<u32>,
     fired: std::vec::Vec<u32>,
+    /// Each time that is over was noted first.
+    is_noted: bool,
 }
 impl Law for Setting {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Timer<SHIPS> {
+impl<const SHIPS: bool> Timed for Timer<SHIPS> {
+    type P = Loom<SHIPS>;
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        Some(&self.owed)
+    }
+    fn time_is_over(this: &Ref<Self>, at: &mut At<'_, Drain>, Ticks(now): Ticks) {
         this.set.with(at, |s, _| {
-            let now = this.now.load(SeqCst);
-            if s.when.is_some_and(|w| now >= w) || wrong!(TrustsALateCall) {
-                s.fired.extend(s.when.take())
-            }
+            let now = if wrong!(ATimerLooksForItself) {
+                this.now.load(SeqCst).into()
+            } else {
+                now
+            };
+            let fires = s.when.is_some_and(|w| now >= u64::from(w)) || wrong!(TrustsALateCall);
+            let Some(when) = s.when.take_if(|_| fires) else {
+                return;
+            };
+            s.fired.push(when);
+            // Whoever has this lock next sees that the time is over.
+            let noted = this.owed.latest();
+            s.is_noted &= noted.is_some_and(|noted| noted.0 >= when.into())
         })
     }
 }
 /// It is set to 9 just as it fires for 5. The call for 5 may come after that, though the withdraw
 /// returned nothing.
-fn timer_set_again<const SHIPS: bool>() {
+fn timer_set_again<const SHIPS: bool>(counter_goes_on: bool) {
     let w = World::<SHIPS>::new();
     let timer = Ref::new(Timer::<SHIPS> {
         node: Node::new(),
-        set: Locked::new(Setting::default()),
+        set: Locked::new(Setting {
+            is_noted: true,
+            ..Setting::default()
+        }),
         now: AtomicU32::new(0),
+        owed: Owed::new(),
     });
+    timer.owed.is_wanted();
     let set = |when| {
         timer.set.with(&mut top(), |s, at| {
             let _ = w.clock(0).withdraw(at, &timer.node);
             s.when = Some(when);
             let when = Ticks(when as u64);
             w.clock(0)
-                .enrol(at, &timer, |t: &Timer<SHIPS>| &t.node, when)
+                .enrol_timer(at, &timer, |t: &Timer<SHIPS>| &t.node, when)
         })
     };
     let time = |timer: &Timer<SHIPS>, w: &World<SHIPS>, now| {
@@ -428,8 +454,21 @@ fn timer_set_again<const SHIPS: bool>() {
     set(5);
     let t = go!([w, timer] time(&timer, &w, 5));
     set(9);
+    if counter_goes_on {
+        // The clock hasn't said so yet.
+        timer.now.store(9, SeqCst)
+    }
     join(t);
-    let early = timer.set.with(&mut top(), |s, _| s.fired.clone());
+    let (early, is_noted) = timer
+        .set
+        .with(&mut top(), |s, _| (s.fired.clone(), s.is_noted));
+    let fired_early = early.contains(&9) && !counter_goes_on;
+    assert!(!fired_early, "it fired at 5 for 9");
+    assert!(
+        is_noted,
+        "a timer says that its time is over, and nobody has noted it"
+    );
+    // By its counter it might, but it doesn't go by that.
     assert!(early.is_empty() || early == [5], "it fired at 5 for 9");
     time(&timer, &w, 9);
     let last = timer.set.with(&mut top(), |s, _| s.fired.pop());
@@ -445,7 +484,7 @@ fn clock_says_what_is_next<const SHIPS: bool>() {
             log: Arc::default(),
         });
         w.clock(0)
-            .enrol(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
+            .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
         alarm
     });
     let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Ticks(now)));
@@ -461,7 +500,7 @@ fn clock_says_that_there_is_an_earlier_time<const SHIPS: bool>() {
         let alarm = alarm::<SHIPS>().0;
         let before = earlier_times();
         w.clock(0)
-            .enrol(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
+            .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
         if earlier_times() > before {
             said.push(t)
         }
@@ -488,7 +527,7 @@ fn clock_never_goes_back<const SHIPS: bool>() {
     w.clock(0).tick(&mut top(), Ticks(5));
     w.clock(0).tick(&mut top(), Ticks(3));
     w.clock(0)
-        .enrol(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(4));
+        .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(4));
     drain();
     assert_eq!(log.calls(), 1, "the clock went backwards");
 }
@@ -982,7 +1021,7 @@ fn timers_moved_by_hand<const SHIPS: bool>() {
         loom::thread::yield_now()
     }
     w.clock(1)
-        .enrol(&mut top(), &a, |a: &Alarm<SHIPS>| &a.node, Ticks(100));
+        .enrol_timer(&mut top(), &a, |a: &Alarm<SHIPS>| &a.node, Ticks(100));
     // SAFETY: the world outlives the call. In the kernel `Platform::clock` gives these safely.
     let (from, to): (&'static Timers<_>, &'static Timers<_>) = unsafe {
         (
@@ -1021,7 +1060,7 @@ fn timers_in_any_order<const SHIPS: bool>() {
         let all = order.map(|t| {
             let a = alarm::<SHIPS>();
             w.clock(0)
-                .enrol(&mut top(), &a.0, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
+                .enrol_timer(&mut top(), &a.0, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
             (t, a)
         });
         for now in 1..10 {
@@ -1040,13 +1079,17 @@ fn timers_in_any_order<const SHIPS: bool>() {
 }
 /// A timer that says which one it is when it fires.
 struct Numbered<const SHIPS: bool> {
-    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
+    node: Node<Clock, TimerL, Loom<SHIPS>>,
     number: usize,
     fired: Arc<Mutex<Vec<usize>>>,
 }
-impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Numbered<SHIPS> {
+impl<const SHIPS: bool> Timed for Numbered<SHIPS> {
+    type P = Loom<SHIPS>;
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        None
+    }
+    fn time_is_over(this: &Ref<Self>, _: &mut At<'_, Drain>, _: Ticks) {
         this.fired.lock().unwrap().push(this.number);
     }
 }
@@ -1072,7 +1115,7 @@ fn equal_timers_in_the_order_they_came<const SHIPS: bool>() {
                 number,
                 fired: fired.clone(),
             });
-            w.clock(0).enrol(
+            w.clock(0).enrol_timer(
                 &mut top(),
                 &timer,
                 |t: &Numbered<SHIPS>| &t.node,
@@ -1096,11 +1139,11 @@ fn timers_set_and_cancelled<const SHIPS: bool>() {
             let all = at.map(|t| {
                 let a = alarm::<SHIPS>();
                 w.clock(0)
-                    .enrol(&mut top(), &a.0, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
+                    .enrol_timer(&mut top(), &a.0, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
                 a
             });
             assert!(w.clock(0).withdraw(&mut top(), &all[gone].0.node).is_none());
-            w.clock(0).enrol(
+            w.clock(0).enrol_timer(
                 &mut top(),
                 &all[gone].0,
                 |a: &Alarm<SHIPS>| &a.node,
@@ -1123,7 +1166,7 @@ fn earlier_timer_while_ticking<const SHIPS: bool>() {
     let (w, never) = (World::<SHIPS>::new(), gate(Event(None)));
     let (a, log) = alarm::<SHIPS>();
     w.clock(0)
-        .enrol(&mut top(), &a, |a: &Alarm<SHIPS>| &a.node, Ticks(9));
+        .enrol_timer(&mut top(), &a, |a: &Alarm<SHIPS>| &a.node, Ticks(9));
     let t = go!([w, never] never.wait(&mut top(), &w.me(0), (), SOON).is_err());
     w.tick();
     assert!(join(t));

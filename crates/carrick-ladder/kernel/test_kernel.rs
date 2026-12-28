@@ -25,7 +25,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
     run::<Cpu>(record, cpu, |kinds, at| {
         kinds.add(at, Toy::new(|| ()))?;
-        let with_a_clock = Toy::with_a_clock(kinds, at)?;
+        let with_a_clock = Toy::with_a_clock(kinds);
         kinds.add(at, with_a_clock)?;
         Linux::add(kinds, at)
     })

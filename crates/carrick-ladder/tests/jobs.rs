@@ -23,7 +23,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL, Timers, Top,
+    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Owed, Platform, Timed, TimerL, Timers, Top,
 };
 use carrick_wire::{
     Command, Count, CpuId, Cursor, End, HostError, How, News, Offer, PersonalityName, Request,
@@ -855,13 +855,17 @@ const LEAVER: PersonalityName = PersonalityName::of(b"leaver");
 const CPUS: u32 = 4;
 /// Where the fifth program is held, before it takes back what the others have left.
 const TAKES_BACK: u64 = Host::A_TESTS_OWN;
-struct Waits(Node<Clock<Machine>, TimerL, Machine>);
+struct Waits(Node<Clock, TimerL, Machine>);
 impl Pooled for Waits {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Observer<Clock<Machine>> for Waits {
+impl Timed for Waits {
+    type P = Machine;
     type Ref = Ref<Waits>;
-    fn granted(_: &Ref<Waits>, _: &mut At<'_, Drain>, (): ()) {
+    fn owed(&self) -> Option<&Owed<Machine>> {
+        None
+    }
+    fn time_is_over(_: &Ref<Waits>, _: &mut At<'_, Drain>, _: Ticks) {
         unreachable!("an hour is over")
     }
 }
@@ -876,7 +880,7 @@ impl Leaver {
         let (one, clock) = (Waits(Node::new()), Machine::clock());
         let one = Ref::new(at, self.waits, one)?;
         let later = Ticks(FakeCpu::now().0 + HOUR.0);
-        clock.enrol(at, &one, |one: &Waits| &one.0, later);
+        clock.enrol_timer(at, &one, |one: &Waits| &one.0, later);
         self.left.with(at, |left, _| left.0.push((one, clock)));
         Ok(())
     }

@@ -479,6 +479,13 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// It reads a counter itself. So the call for its old time tells of the new one, which nobody has noted.
+    ATimerLooksForItself => ["carrick-sync model::objects::many::object_timer_set_again_as_its_counter_goes_on"
+        says "a timer says that its time is over, and nobody has noted it"];
+    ATimerSaysNothing => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
+        says "a timer says that its time is over, and nobody has noted it"];
+    ATimerNotesTooLate => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
+        says "a timer says that its time is over, and nobody has noted it"];
     /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
     WakeSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
@@ -492,16 +499,22 @@ carrick_wire::mistakes! {
         "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
     // Moments that have come.
-    /// A clock lets a thread go on, and says only after that which moment has come.
-    OwedAfterTheWake => [
+    /// A wait is over, and only its thread knows. Neither its own page nor that of another thread, whom it tells, is as late.
+    WhoTimesOutSaysNothing => [
         "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
             says "the page is older than the end of a sleep",
         "carrick-sync model::line::many::a_time_is_up_in_line_beside_a_frame"
-            says "its time is up, and nobody has noted that"];
-    /// A sleep is over before it begins, so no timer fires. And nobody says that its moment has come.
-    OnlyATickOwes => [
+            says "its time is up, and nobody has noted that",
         "carrick-kernel model::clock_page::ships::a_sleep_is_over_before_it_begins"
-            says "the page is older than the end of a sleep"];
+            says "the page is older than the end of a sleep",
+        "carrick-kernel model::clock_page::ships::who_has_slept_tells_another"
+            says "the page is older than what another thread has told",
+        "carrick-kernel model::clock_page::ships::a_wake_beside_the_end_of_its_time"
+            says "the page is older than the end of a sleep",
+        "carrick-kernel model::clock_page::ships::a_sleep_that_was_prolonged_ends"
+            says "the page is older than the end of a sleep",
+        "carrick-ladder clock::a_sleep_is_over_in_the_page"
+            says "the sleep is shorter by the page"];
 
     // A state that knows who waits for it, and the one place beside a queue.
     /// Whoever is killed in line goes, and the state never hears of it.

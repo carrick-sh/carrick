@@ -412,13 +412,9 @@ pub struct World<const SHIPS: bool> {
 }
 impl<const SHIPS: bool> World<SHIPS> {
     pub fn new() -> Arc<Self> {
-        Self::with(|| Clock::new(Ticks(0)))
-    }
-    /// Each of its CPUs gets such a clock.
-    pub fn with(clock: impl Fn() -> Clock<Loom<SHIPS>>) -> Arc<Self> {
         let w = Arc::new(World {
             word: [(); 3].map(|_| Word::new(Seat::new())),
-            clocks: [(); 2].map(|_| Gate::new(clock())),
+            clocks: [(); 2].map(|_| Gate::new(Clock::new(Ticks(0)))),
         });
         CLOCKS.set((&raw const w.clocks).cast());
         w
