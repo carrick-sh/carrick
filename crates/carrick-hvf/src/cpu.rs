@@ -176,27 +176,92 @@ struct Slots {
 pub extern "C" fn carrick_cpu_page(pc: usize, lr: usize) {
     std::hint::black_box((pc, lr));
 }
+/// Every area of this process that can be read and written: where, how long, and what it's for.
+fn areas() -> Vec<(usize, usize, u32)> {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region_recurse(
+            task: u32,
+            at: *mut u64,
+            len: *mut u64,
+            depth: *mut u32,
+            info: *mut i32,
+            count: *mut u32,
+        ) -> i32;
+    }
+    let (mut all, mut at) = (Vec::new(), 0u64);
+    loop {
+        let (mut len, mut depth, mut info, mut count) = (0u64, 8u32, [0i32; 19], 19u32);
+        // SAFETY: each pointer is to a local, and `info` has as many words as `count` says.
+        let said = unsafe {
+            mach_vm_region_recurse(
+                mach_task_self_,
+                &mut at,
+                &mut len,
+                &mut depth,
+                info.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if said != 0 {
+            return all;
+        }
+        if info[0] & 3 == 3 {
+            all.push((at as usize, len as usize, info[5] as u32));
+        }
+        at += len;
+    }
+}
 impl HvfCpu {
-    /// Which words beside the exit's reason change with a register, before the CPU has run.
+    /// Which words of this process change with a register, before the CPU has run. Large areas are left out, and this thread's stack.
     fn find_slots(&mut self) -> io::Result<()> {
-        let page = self.exit as usize & !0x3fff;
+        let here = 0u8;
+        let own = &raw const here as usize;
+        let areas: Vec<_> = (areas().into_iter())
+            .filter(|(at, len, _)| *len <= 4 << 20 && !(*at..at + len).contains(&own))
+            .collect();
         let has = |at: usize, what: u64| {
-            // SAFETY: the page has the exit's reason in it, so all of it can be read, and the CPU doesn't run.
+            // SAFETY: the area was readable a moment ago, and nothing of ours goes while the machine starts. For measuring only.
             unsafe { (at as *const u64).read_volatile() == what }
         };
         let find = |register| -> io::Result<Vec<usize>> {
             let was = self.get(register)?;
-            let mut all: Vec<usize> = (page..page + 0x4000).step_by(8).collect();
-            for what in [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4320] {
+            let mut all: Option<Vec<usize>> = None;
+            for what in [
+                0x1234_5678_9abc_def0,
+                0x0fed_cba9_8765_4320,
+                0x1357_9bdf_0246_8ace,
+            ] {
                 self.set(register, what)?;
-                all.retain(|at| has(*at, what));
+                all = Some(match all {
+                    None => (areas.iter())
+                        .flat_map(|(at, len, _)| (*at..at + len).step_by(8))
+                        .filter(|at| has(*at, what))
+                        .collect(),
+                    Some(all) => all.into_iter().filter(|at| has(*at, what)).collect(),
+                });
             }
             self.set(register, was)?;
-            Ok(all)
+            Ok(all.unwrap_or_default())
         };
         let (pc, lr) = (find(PC)?, find(X30)?);
-        let off = |all: &[usize]| all.iter().map(|at| at - page).collect::<Vec<_>>();
-        eprintln!("pc at {:x?}, lr at {:x?}", off(&pc), off(&lr));
+        let area = |at: &usize| {
+            areas
+                .iter()
+                .find(|(from, len, _)| (*from..from + len).contains(at))
+        };
+        let off = |all: &[usize]| {
+            let all = all
+                .iter()
+                .map(|at| area(at).map(|(from, len, tag)| (at - from, *len, *tag)));
+            all.collect::<Vec<_>>()
+        };
+        eprintln!(
+            "areas {}, pc at {:x?}, lr at {:x?}",
+            areas.len(),
+            off(&pc),
+            off(&lr)
+        );
         if let (Some(pc), Some(lr)) = (pc.first(), lr.first()) {
             carrick_cpu_page(*pc, *lr);
             self.slots.pc = Some(*pc);
