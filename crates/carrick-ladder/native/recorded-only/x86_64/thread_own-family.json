@@ -1,0 +1,45 @@
+{
+  "program": "thread_own",
+  "arch": "x86_64",
+  "program_sha256": "f7d5e0be42a00766dcc3a6af5efb456e060a5b0527c97555c479be16805f904c",
+  "args": [
+    "family"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 415,
+  "stdout_sha256": "081c353ca4a786d9a1c0819909740323599b82ef0f8f03351f6e8ac91276835e",
+  "stdout": "two threads have a child each\n  the first thread's child has heard 0\n    its parent is as before 1\n  the other thread's child has heard 0\n    its parent is as before 1\nthe other thread ends\n  the first thread's child has heard 0\n    its parent is as before 1\n  the other thread's child has heard 1\n      10\n    its parent is as before 1\n  its process still hears of the end 9\n  its process still hears of the end 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "03a564bed382f6d0914ff66c2539e28fd1acd8ce8dcc16ce1941e792d82fb146",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      14,
+      24,
+      39,
+      56,
+      61,
+      62,
+      110,
+      127,
+      157,
+      202,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}
