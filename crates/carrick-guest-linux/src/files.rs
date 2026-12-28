@@ -219,6 +219,8 @@ fn take<S: Sys>(
             got.map(ByteCount::capped)
         }
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
+        What::ProcStat(stat) => stat.read(cx, me, len, buffers),
+        What::ProcTask(_) => Err(Errno::EISDIR.into()),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
             let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
@@ -504,9 +506,11 @@ where
     let (now, kept) = (file.flags(&mut cx.at), file.kept());
     let (access, more) = match file.what() {
         // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-        What::Null(_) | What::File(..) | What::Folder(..) => {
-            (file.access(), Some(OpenFlag::LARGEFILE))
-        }
+        What::Null(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::ProcStat(_)
+        | What::ProcTask(_) => (file.access(), Some(OpenFlag::LARGEFILE)),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             (file.access(), None)
         }
@@ -539,7 +543,11 @@ fn set_flags<S: Sys, C: Cpu>(
             return Err(Errno::EINVAL.into());
         }
         What::Null(_) => to.has(OpenFlag::NOATIME),
-        What::File(..) | What::Folder(..) | What::Place(_) => false,
+        What::File(..)
+        | What::Folder(..)
+        | What::ProcStat(_)
+        | What::ProcTask(_)
+        | What::Place(_) => false,
         // An input or an output is a pipe to the program.
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
@@ -627,7 +635,11 @@ pub(crate) fn ioctl<S: Sys>(
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
-                What::Null(_) | What::Folder(..) | What::Place(_) => {
+                What::Null(_)
+                | What::Folder(..)
+                | What::ProcStat(_)
+                | What::ProcTask(_)
+                | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
@@ -666,7 +678,11 @@ pub(crate) fn fadvise64<S: Sys>(
 ) -> Result<(), Early> {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
-        What::Null(_) | What::File(..) | What::Folder(..) => {}
+        What::Null(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::ProcStat(_)
+        | What::ProcTask(_) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());

@@ -9,7 +9,7 @@ use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
-    ThreadName, Uid,
+    Uid,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
@@ -26,14 +26,13 @@ struct All<S: Sys> {
     /// Whether orphans from below come to this process: `PR_SET_CHILD_SUBREAPER`.
     orphans: Orphans,
 }
-/// Per-thread settings owned by one thread (`PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`,
-/// `PR_SET_TIMERSLACK`, `PR_MCE_KILL`).
+/// Per-thread settings owned by one thread (`PR_SET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`,
+/// `PR_SET_TIMERSLACK`, `PR_MCE_KILL`). A thread's name (`PR_SET_NAME`) lives in
+/// `signal::OfOne` so `/proc` and `prctl` share one owner under `SignalsL`.
 pub(crate) struct OfThread<S: Sys> {
     own: Locked<ThreadOwn, ObjectL, S>,
 }
 struct ThreadOwn {
-    /// What this thread is called. So far only the thread itself can ask: `/proc` comes later.
-    name: ThreadName,
     /// Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
     itself: Itself,
@@ -43,50 +42,40 @@ impl Law for ThreadOwn {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfThread<S> {
-    fn new(name: ThreadName, more_rights: MoreRights, itself: Itself) -> Self {
+    fn new(more_rights: MoreRights, itself: Itself) -> Self {
         OfThread {
             own: Locked::new(ThreadOwn {
-                name,
                 more_rights,
                 itself,
             }),
         }
     }
-    /// For the first thread of a container. It gets its name with its program.
+    /// For the first thread of a container.
     pub(crate) fn first() -> Self {
         let more_rights = if wrong!(NobodyEverGetsNewRights) {
             MoreRights::Never
         } else {
             MoreRights::Allowed
         };
-        OfThread::new(ThreadName::new(&[]), more_rights, Itself::FIRST)
+        OfThread::new(more_rights, Itself::FIRST)
     }
     /// For the first thread of a child process.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
-        let (mut name, mut more_rights, itself) = self
-            .own
-            .with(at, |own, _| (own.name, own.more_rights, own.itself));
-        if wrong!(AChildHasNoName) {
-            name = ThreadName::new(&[])
-        }
+        let (mut more_rights, itself) = self.own.with(at, |own, _| (own.more_rights, own.itself));
         if wrong!(AChildMayGetNewRights) {
             more_rights = MoreRights::Allowed
         }
-        OfThread::new(name, more_rights, itself.for_a_child())
+        OfThread::new(more_rights, itself.for_a_child())
     }
     /// For a new sibling thread (`CLONE_THREAD`). Inherits the creator thread's values.
     pub(crate) fn for_a_thread(&self, at: &mut At<'_, Top>) -> Self {
-        let (mut name, mut more_rights, mut itself) = self
-            .own
-            .with(at, |own, _| (own.name, own.more_rights, own.itself));
-        if wrong!(AThreadHasNoName) {
-            name = ThreadName::new(&[])
-        }
+        let (mut more_rights, mut itself) =
+            self.own.with(at, |own, _| (own.more_rights, own.itself));
         if wrong!(AThreadMayGetNewRights) {
             more_rights = MoreRights::Allowed
         }
         itself = itself.for_a_thread();
-        OfThread::new(name, more_rights, itself)
+        OfThread::new(more_rights, itself)
     }
     pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
         self.own.with(at, |own, _| own.more_rights)
@@ -101,20 +90,11 @@ impl<S: Sys> OfThread<S> {
     ) -> R {
         self.own.with(at, |own, _| says(&mut own.itself))
     }
-    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
-        self.own.with(at, |own, _| own.name = name)
-    }
-    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
-        self.own.with(at, |own, _| own.name)
-    }
-    /// For the next program (`execve`). Sets the calling thread's name, keeps `more_rights`, and
+    /// For the next program (`execve`). Keeps `more_rights`, and
     /// applies [`Itself::for_another_program`].
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
         self.own.with(at, |own, _| {
             own.itself = own.itself.for_another_program();
-            if !wrong!(ANewProgramKeepsTheOldName) {
-                own.name = name
-            }
             if wrong!(ANewProgramMayGetNewRights) {
                 own.more_rights = MoreRights::Allowed
             }

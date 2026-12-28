@@ -773,9 +773,12 @@ pub(crate) fn set_size<S: Sys>(
 fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
     match file.what() {
         What::Reading(Reading(pipe)) | What::Writing(Writing(pipe)) => Ok(pipe),
-        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
-            Err(Errno::EBADF.into())
-        }
+        What::Null(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::ProcStat(_)
+        | What::ProcTask(_)
+        | What::Place(_) => Err(Errno::EBADF.into()),
         // To a program it's a pipe, and nobody has asked for its size yet.
         What::Input(_) | What::Output(_) => Err(Early::Unwritten),
     }

@@ -129,6 +129,8 @@ fn send_all<S: Sys>(
             });
         }
         // None of these is ever open for writing.
+        What::ProcStat(_) => return Err(Errno::EINVAL.into()),
+        What::ProcTask(_) => return Err(Errno::EBADF.into()),
         What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
             return Err(Early::Unwritten);
         }

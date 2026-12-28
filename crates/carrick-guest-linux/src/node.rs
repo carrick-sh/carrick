@@ -5,7 +5,8 @@
 //! waiting on the host.
 use crate::{
     linux::{Early, LinuxThread},
-    load::Loader,
+    load::{Loader, WalkLoader},
+    proc::ProcNode,
     signal::{self, AtWait},
 };
 use carrick_files::{Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, ReadEnd, TreeSize};
@@ -15,12 +16,18 @@ use carrick_sync::{At, Current, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
 
-/// A node in an image or filesystem whose waiting operations always honor fatal signals.
-#[repr(transparent)]
-pub(crate) struct Node<S: Sys>(carrick_files::Node<S>);
+/// A node in an image or `/proc` whose waiting operations always honor fatal signals.
+pub(crate) enum Node<S: Sys> {
+    Image(carrick_files::Node<S>),
+    /// Virtual `/proc` entry (lives directly under the container's root).
+    Proc(ProcNode),
+}
 impl<S: Sys> Clone for Node<S> {
     fn clone(&self) -> Self {
-        Node(self.0.clone())
+        match self {
+            Node::Image(inner) => Node::Image(inner.clone()),
+            Node::Proc(proc) => Node::Proc(*proc),
+        }
     }
 }
 
@@ -88,17 +95,33 @@ fn wait_file<S: Sys, W: AtWait<S>, T>(
 
 impl<S: Sys> Node<S> {
     pub(crate) fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage> {
-        carrick_files::Node::root_of(image).map(Node)
+        carrick_files::Node::root_of(image).map(Node::Image)
     }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
-        Node(inner)
+        Node::Image(inner)
+    }
+    /// Enters the virtual `/proc` root beneath the container's root.
+    pub(crate) fn proc_root() -> Node<S> {
+        Node::Proc(ProcNode::Root)
+    }
+    pub(crate) fn as_proc(&self) -> Option<ProcNode> {
+        match self {
+            Node::Image(_) => None,
+            Node::Proc(proc) => Some(*proc),
+        }
     }
     pub(crate) fn id(&self) -> FileId {
-        self.0.id()
+        match self {
+            Node::Image(inner) => inner.id(),
+            Node::Proc(proc) => proc.file_id(),
+        }
     }
     pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.0.object(at)
+        match self {
+            Node::Image(inner) => inner.object(at),
+            Node::Proc(_) => Err(FileEnd::OtherKind),
+        }
     }
 
     pub(crate) fn attr<W: AtWait<S>>(
@@ -106,36 +129,58 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Attr, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.attr(tok, current, until)
-        })
+        match self {
+            Node::Image(inner) => wait_file(at, me, |tok, current, until| {
+                inner.attr(tok, current, until)
+            }),
+            Node::Proc(proc) => Ok(proc.attr()),
+        }
     }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<TreeSize, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.whole_tree(tok, current, until)
-        })
+        match self {
+            Node::Image(inner) => wait_file(at, me, |tok, current, until| {
+                inner.whole_tree(tok, current, until)
+            }),
+            Node::Proc(_) => Ok(TreeSize { bytes: 0, files: 0 }),
+        }
     }
     pub(crate) fn parent<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Node<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.parent(tok, current, until).map(Node)
-        })
+        match self {
+            Node::Image(inner) => wait_file(at, me, |tok, current, until| {
+                inner.parent(tok, current, until).map(Node::Image)
+            }),
+            Node::Proc(proc) => Ok(match proc.parent() {
+                Some(parent) => Node::Proc(parent),
+                None => Node::Proc(ProcNode::Root),
+            }),
+        }
     }
-    pub(crate) fn target<W: AtWait<S>>(
+    pub(crate) fn target<W: AtWait<S, Level = Top>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Bytes<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.target(tok, current, until)
-        })
+        match self {
+            Node::Image(inner) => wait_file(at, me, |tok, current, until| {
+                inner.target(tok, current, until)
+            }),
+            Node::Proc(proc) => {
+                let got = at.with_wait(|tok, _, _, _| proc.target(tok, me));
+                match got {
+                    Ok(Some(bytes)) => Ok(bytes),
+                    Ok(None) => Err(NodeEnd::File(FileEnd::OtherKind)),
+                    Err(_) => Err(NodeEnd::File(FileEnd::NoMemory)),
+                }
+            }
+        }
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `after` after a
     /// caught signal never yields a name twice.
@@ -146,11 +191,14 @@ impl<S: Sys> Node<S> {
         after: Mark,
         mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.list(tok, current, after, until, |tok, one| {
-                each(tok, current, one)
-            })
-        })
+        match self {
+            Node::Image(inner) => wait_file(at, me, |tok, current, until| {
+                inner.list(tok, current, after, until, |tok, one| {
+                    each(tok, current, one)
+                })
+            }),
+            Node::Proc(_) => Ok(ControlFlow::Continue(())),
+        }
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `from` after a
     /// caught signal never copies bytes into the wrong place.
@@ -163,11 +211,14 @@ impl<S: Sys> Node<S> {
         from: u64,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
     ) -> Result<usize, NodeReadEnd> {
+        let Node::Image(inner) = self else {
+            return Err(NodeReadEnd::Node(NodeEnd::File(FileEnd::OtherKind)));
+        };
         let mut non_wait = None;
         let got = signal::wait_until_fatal(at, me, |at, fatal| {
             let until = until_for_file(fatal.until());
             at.with_wait(
-                |tok, current, _, _| match self.0.read(tok, current, from, to, until) {
+                |tok, current, _, _| match inner.read(tok, current, from, to, until) {
                     Ok(n) => Ok(Some(n)),
                     Err(ReadEnd::File(FileEnd::Ended(why))) => Err(why),
                     Err(ReadEnd::File(other)) => {
@@ -189,34 +240,92 @@ impl<S: Sys> Node<S> {
     }
 
     pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
-        by.file_wait(|at, me, until| self.0.attr(at, me, until_for_file(until)))
+        match self {
+            Node::Image(inner) => {
+                by.file_wait(|at, me, until| inner.attr(at, me, until_for_file(until)))
+            }
+            Node::Proc(proc) => Ok(proc.attr()),
+        }
     }
     pub(crate) fn lookup_by(
         &self,
-        by: &mut impl Loader<S>,
+        by: &mut impl WalkLoader<S>,
         name: Name<'_>,
     ) -> Result<Option<Node<S>>, FileEnd> {
-        by.file_wait(|at, me, until| {
-            self.0
-                .lookup(at, me, name, until_for_file(until))
-                .map(|found| found.map(Node))
-        })
+        match self {
+            Node::Image(inner) => by.file_wait(|at, me, until| {
+                inner
+                    .lookup(at, me, name, until_for_file(until))
+                    .map(|found| found.map(Node::Image))
+            }),
+            Node::Proc(proc) => Ok(by
+                .with_thread(|at, me| proc.lookup(at, me, name.bytes()))
+                .flatten()
+                .map(Node::Proc)),
+        }
     }
-    pub(crate) fn called_by(&self, by: &mut impl Loader<S>) -> Result<Option<Called<S>>, FileEnd> {
-        by.file_wait(|at, me, until| {
-            self.0.called(at, me, until_for_file(until)).map(|called| {
-                called.map(|carrick_files::Called { above, name }| Called {
-                    above: Node(above),
-                    name,
+    pub(crate) fn called_by(
+        &self,
+        by: &mut impl Loader<S>,
+        root: &Node<S>,
+    ) -> Result<Option<Called<S>>, FileEnd> {
+        match self {
+            Node::Image(inner) => by.file_wait(|at, me, until| {
+                inner.called(at, me, until_for_file(until)).map(|called| {
+                    called.map(|carrick_files::Called { above, name }| Called {
+                        above: Node::Image(above),
+                        name,
+                    })
                 })
-            })
-        })
+            }),
+            Node::Proc(proc) => {
+                let (above, label): (Node<S>, &[u8]) = match *proc {
+                    ProcNode::Root => (root.clone(), b"proc"),
+                    ProcNode::TaskDir(pid) => (
+                        Node::Proc(ProcNode::Process {
+                            process: pid,
+                            thread: carrick_linux_abi::Tid::first_of(pid),
+                        }),
+                        b"task",
+                    ),
+                    ProcNode::Process { .. }
+                    | ProcNode::TaskEntry { .. }
+                    | ProcNode::SelfLink
+                    | ProcNode::Stat { .. } => return Ok(None),
+                };
+                let name = by
+                    .with(|at, _| Bytes::new(at, label))
+                    .or(Err(FileEnd::NoMemory))?;
+                Ok(Some(Called { above, name }))
+            }
+        }
     }
-    pub(crate) fn parent_by(&self, by: &mut impl Loader<S>) -> Result<Node<S>, FileEnd> {
-        by.file_wait(|at, me, until| self.0.parent(at, me, until_for_file(until)).map(Node))
+    pub(crate) fn parent_by(
+        &self,
+        by: &mut impl Loader<S>,
+        root: &Node<S>,
+    ) -> Result<Node<S>, FileEnd> {
+        match self {
+            Node::Image(inner) => by.file_wait(|at, me, until| {
+                inner.parent(at, me, until_for_file(until)).map(Node::Image)
+            }),
+            Node::Proc(proc) => Ok(match proc.parent() {
+                Some(parent) => Node::Proc(parent),
+                None => root.clone(),
+            }),
+        }
     }
-    pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
-        by.file_wait(|at, me, until| self.0.target(at, me, until_for_file(until)))
+    pub(crate) fn target_by(&self, by: &mut impl WalkLoader<S>) -> Result<Bytes<S>, FileEnd> {
+        match self {
+            Node::Image(inner) => {
+                by.file_wait(|at, me, until| inner.target(at, me, until_for_file(until)))
+            }
+            Node::Proc(proc) => match by.with_thread(|at, me| proc.target(at, me)) {
+                Some(Ok(Some(bytes))) => Ok(bytes),
+                Some(Ok(None)) | None => Err(FileEnd::OtherKind),
+                Some(Err(_)) => Err(FileEnd::NoMemory),
+            },
+        }
     }
     /// Bare: byte offset into the file, destination slice, and count of bytes read.
     pub(crate) fn look_at_by(
@@ -225,6 +334,11 @@ impl<S: Sys> Node<S> {
         from: u64,
         into: &mut [u8],
     ) -> Result<usize, FileEnd> {
-        by.file_wait(|at, me, until| self.0.look_at(at, me, from, into, until_for_file(until)))
+        match self {
+            Node::Image(inner) => by.file_wait(|at, me, until| {
+                inner.look_at(at, me, from, into, until_for_file(until))
+            }),
+            Node::Proc(_) => Err(FileEnd::OtherKind),
+        }
     }
 }

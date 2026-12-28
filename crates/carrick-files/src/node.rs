@@ -44,6 +44,12 @@ pub struct TreeId(
     u64,
 );
 impl TreeId {
+    /// Synthetic tree id for a virtual filesystem tree (above all packed image numbers).
+    ///
+    /// Bare: a number that programs see.
+    pub const fn virtual_tree(id: u64) -> TreeId {
+        TreeId(id)
+    }
     /// Bare: a number that programs see.
     pub fn get(self) -> u64 {
         self.0

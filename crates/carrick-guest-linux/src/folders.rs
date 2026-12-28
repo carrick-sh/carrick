@@ -39,9 +39,11 @@ pub(crate) fn getdents64<S: Sys>(
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     let (folder, next) = match file.what() {
         What::Folder(folder, next) => (folder, next),
+        What::ProcTask(task) => return task.getdents64(cx, me, &args.to.read()),
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Null(_)
         | What::File(..)
+        | What::ProcStat(_)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
@@ -115,11 +117,11 @@ enum End {
 ///
 /// Whoever is in there copies at most [`IN_ONE_STRETCH`] names and waits for nobody else, so a wait is over soon. First come, first
 /// served. So somebody who seeks all the time keeps nobody from a list.
-pub(crate) fn in_turn<S: Sys, R>(
+pub(crate) fn in_turn<S: Sys, T: carrick_sync::Law, R>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    next: &Mutex<Next, PositionL, S>,
-    does: impl FnOnce(&mut Next, Turn<'_, '_, S>) -> R,
+    next: &Mutex<T, PositionL, S>,
+    does: impl FnOnce(&mut T, Turn<'_, '_, S>) -> R,
 ) -> Result<R, Early> {
     if wrong!(AFolderIsWaitedForDeafly) {
         let (process, thread) = (cx.process(), cx.thread());
@@ -164,6 +166,17 @@ pub(crate) struct Turn<'a, 'c, S: Sys> {
     space: &'a Space<S>,
     process: &'a Process<S>,
     thread: &'a Thread<S>,
+}
+impl<'a, 'c, S: Sys> Turn<'a, 'c, S> {
+    pub(crate) fn at(&mut self) -> &mut At<'c, PositionL> {
+        self.at
+    }
+    pub(crate) fn space(&self) -> &'a Space<S> {
+        self.space
+    }
+    pub(crate) fn at_and_me(&mut self) -> (&mut At<'c, PositionL>, &'a Current<'a, S>) {
+        (self.at, self.me)
+    }
 }
 impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
     type Level = PositionL;

@@ -6,6 +6,7 @@ use crate::{
     linux::Early,
     node::Node,
     pipe::{PipeId, Reading, Writing},
+    proc::{OpenStat, OpenTask},
     signal::{self, NotYet},
 };
 use carrick_kernel::{Cx, Found, Look, Stream};
@@ -52,6 +53,10 @@ pub(crate) enum What<S: Sys> {
     Folder(Node<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
     Place(Node<S>),
+    /// `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat`.
+    ProcStat(OpenStat<S>),
+    /// `/proc/<pid>/task`.
+    ProcTask(OpenTask<S>),
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
 #[derive(Clone, Copy)]
@@ -90,6 +95,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
         match &self.what {
             What::Null(_) | What::Input(_) | What::Output(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
+            What::ProcStat(_) | What::ProcTask(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
         }
@@ -166,6 +172,8 @@ impl<S: Sys> OpenFile<S> {
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
+            What::ProcStat(stat) => stat.info(),
+            What::ProcTask(task) => task.info(),
             What::File(node, _)
             | What::Folder(node, _)
             | What::Place(node)
@@ -176,7 +184,11 @@ impl<S: Sys> OpenFile<S> {
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
-            What::Null(_) | What::File(..) | What::Folder(..) => PollEvent::IN
+            What::Null(_)
+            | What::File(..)
+            | What::Folder(..)
+            | What::ProcStat(_)
+            | What::ProcTask(_) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
@@ -212,6 +224,8 @@ impl<S: Sys> OpenFile<S> {
             | What::Null(_)
             | What::File(..)
             | What::Folder(..)
+            | What::ProcStat(_)
+            | What::ProcTask(_)
             | What::Place(_) => return Err(Early::Unwritten.into()),
         })
     }

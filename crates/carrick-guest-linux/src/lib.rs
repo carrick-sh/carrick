@@ -60,6 +60,7 @@ mod open;
 mod paths;
 mod pipe;
 mod prctl;
+mod proc;
 mod process;
 mod read;
 mod regs;

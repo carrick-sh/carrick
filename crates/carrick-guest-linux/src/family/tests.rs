@@ -4148,3 +4148,121 @@ fn a_threads_end_is_told_in_short_holds() {
         })
     })
 }
+
+/// `/proc/.../stat` reads `FamilyL` and `SignalsL` in one hold so a concurrent thread exit
+/// between them never drops the snapshot (catches `ProcLooksInTwoHolds`).
+#[test]
+fn proc_stat_is_one_hold() {
+    alone("family::tests::proc_stat_is_one_hold", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        let child_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let meeting = Barrier::new();
+        let saw_snap: Mutex<Option<bool>> = Mutex::new(None);
+        Fake::run(setup, |cpu, at, _| {
+            if cpu.0 == 0 {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let child = has_a_child(at, &first);
+                let id = first
+                    .proc_identity(at, child.pid, Tid::first_of(child.pid))
+                    .expect("identity");
+                *child_slot.lock().unwrap() = Some(child.clone());
+                come(&meeting);
+                let mut met = false;
+                let snap = Fake::during_if(
+                    Place::Opens,
+                    || {
+                        if !met {
+                            met = true;
+                            come(&meeting);
+                            come(&meeting);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    || first.proc_stat(at, &id),
+                );
+                assert!(met, "the two CPUs never met");
+                *saw_snap.lock().unwrap() = Some(snap.is_some());
+                goes(&child, &mut at.lend(), end_of(child.pid));
+                let zsnap = first.proc_stat(at, &id).expect("zombie has stat");
+                assert_eq!(zsnap.state, ProcState::Zombie);
+                assert_eq!(zsnap.ppid, Some(first.pid));
+                let _ = first
+                    .children
+                    .with(at, |all, _| all.take(&(), &just(child.pid)));
+                first.forgets(at, child.pid);
+                assert!(
+                    first.proc_stat(at, &id).is_none(),
+                    "reaped child has no stat"
+                );
+                come(&meeting);
+                Member::never_ran(&first, &mut at.lend());
+                *child_slot.lock().unwrap() = None;
+                drop(child);
+                drop(first);
+                own_errands(&mut at.lend());
+            } else {
+                come(&meeting);
+                let child = child_slot.lock().unwrap().clone().expect("child");
+                come(&meeting);
+                // Only takes SignalsL (never FamilyL), so no deadlock when FamilyL is held.
+                child
+                    .signals
+                    .thread_goes_alone(&mut at.lend(), Nth::FIRST, Numbered::AsItsProcess);
+                come(&meeting);
+                drop(child);
+                own_errands(&mut at.lend());
+                come(&meeting);
+            }
+        });
+        assert_eq!(
+            *saw_snap.lock().unwrap(),
+            Some(true),
+            "one hold: proc_stat must never miss a thread leaving beside the look"
+        );
+    })
+}
+
+/// `/proc/<pid>/task` iterates in bounded portions of 64 entries by `Tid` and never skips or
+/// duplicates any thread across portion boundaries (catches `TaskListSkipsOnPortion`).
+#[test]
+fn proc_task_list_spans_portions() {
+    alone("family::tests::proc_task_list_spans_portions", || {
+        first_process(|at, first| {
+            const SIBLINGS: usize = 70;
+            let mut expected = Vec::with_capacity(SIBLINGS + 1);
+            expected.push(Tid::first_of(first.pid));
+            for _ in 0..SIBLINGS {
+                expected.push(has_a_thread(at, first));
+            }
+            expected.sort();
+            let id = first
+                .proc_identity(at, first.pid, Tid::first_of(first.pid))
+                .expect("identity");
+            let mut got = Vec::new();
+            let mut batch: Array<Tid, Fake> = Array::new();
+            let mut cursor = Some(Tid::first_of(Pid::FIRST));
+            while let Some(from) = cursor {
+                let next = first
+                    .proc_task_batch(at, &id, from, &mut batch)
+                    .expect("memory")
+                    .expect("process lives");
+                for &tid in batch.iter() {
+                    got.push(tid);
+                }
+                cursor = next;
+            }
+            assert_eq!(got, expected, "all threads must be listed across portions");
+            for &tid in &expected[1..] {
+                a_thread_goes(at, first, tid);
+            }
+        })
+    })
+}

@@ -12,13 +12,13 @@ use super::{
 use carrick_arch::UserVa;
 use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, Tid,
-    ToGroup, WaitOptions, Whom, Word, Worker,
+    AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status,
+    ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Array, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
-    Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
-    State, Top, Until,
+    Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked,
+    MayAllocate, ObjectL, State, Top, Until,
 };
 use carrick_wire::{Count, InARow, check, low_half, must, stop};
 use core::{
@@ -204,6 +204,8 @@ enum Person<S: Sys> {
         worked: Used,
         /// Its first thread could run there: sched_getaffinity(2).
         ran_on: Option<CpuSet>,
+        /// What its first thread was called, for `/proc/<pid>/stat` while it is a zombie.
+        name: ThreadName,
         #[cfg(carrick_planted)]
         robust_list: Word,
     },
@@ -593,43 +595,48 @@ impl<S: Sys> Known<S> {
         (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, (the_rest, over, worked), ran_on, _kept_list) = match person {
-            Person::Lives {
-                parent,
-                belongs,
-                member,
-                robust_list,
-                ..
-            } => {
-                // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
-                let the_rest = (member.children).with(at, |all, _| {
-                    let over = all.at_its_own_end(how);
-                    let worked = if wrong!(AClockHasTheChildrenToo) {
-                        over.spent.usage.time
-                    } else {
-                        all.its.usage.time
-                    };
-                    (all.news_of_the_first(), over, worked)
-                });
-                (
-                    *parent,
-                    *belongs,
-                    member.about.clone(),
-                    the_rest,
-                    member.signals.the_first_ran_on(at),
-                    *robust_list,
-                )
-            }
-            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
-                stop("a process leaves that isn't there")
-            }
-        };
+        let (parent, belongs, about, (the_rest, over, worked), ran_on, name, _kept_list) =
+            match person {
+                Person::Lives {
+                    parent,
+                    belongs,
+                    member,
+                    main,
+                    robust_list,
+                    ..
+                } => {
+                    // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
+                    let the_rest = (member.children).with(at, |all, _| {
+                        let over = all.at_its_own_end(how);
+                        let worked = if wrong!(AClockHasTheChildrenToo) {
+                            over.spent.usage.time
+                        } else {
+                            all.its.usage.time
+                        };
+                        (all.news_of_the_first(), over, worked)
+                    });
+                    (
+                        *parent,
+                        *belongs,
+                        member.about.clone(),
+                        the_rest,
+                        member.signals.the_first_ran_on(at),
+                        member.signals.first_name(at, *main),
+                        *robust_list,
+                    )
+                }
+                Person::Comes
+                | Person::Thread { .. }
+                | Person::Left { .. }
+                | Person::OnlyAName(_) => stop("a process leaves that isn't there"),
+            };
         let wish = about.orphans(at);
         let left = Person::Left {
             belongs,
             about,
             worked,
             ran_on,
+            name,
             #[cfg(carrick_planted)]
             robust_list: if wrong!(TheDeadKeepTheirList) {
                 _kept_list
@@ -1859,7 +1866,7 @@ impl<S: Sys> Member<S> {
         at_its_end: Option<Signal>,
         memory: Memory,
     ) -> Result<Unborn<S>, NoChild> {
-        let (signals, held_back, sent_to_many) =
+        let (signals, held_back, name, sent_to_many) =
             self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
         let first_place = Vacant::new(at)?;
         let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
@@ -1868,7 +1875,7 @@ impl<S: Sys> Member<S> {
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
         let pid = pid.ok_or(NoChild::NoNumber)?;
-        signals.seed_first(at, first_place, held_back);
+        signals.seed_first(at, first_place, held_back, name);
         if wrong!(AChildGetsItsParentsSignal) {
             let its = self.signals.at_its_parents_end(at, caller);
             signals.wants_at_its_parents_end(at, Nth::FIRST, its)
@@ -2415,6 +2422,280 @@ impl<S: Sys> Member<S> {
     fn forgets(&self, at: &mut At<'_, Top>, pid: Pid) {
         drop((self.family.known).with(at, |known, _| known.forgets(pid)))
     }
+    /// Resolves a `/proc/<who>` entry in this PID namespace: returns `(process, thread)` if `<who>`
+    /// is a living process, a zombie, or a living non-leader thread.
+    pub(crate) fn proc_resolve(&self, at: &mut At<'_, Top>, who: Pid) -> Option<(Pid, Tid)> {
+        self.family.known.with(at, |known, _| {
+            let found = known.find(Tid::first_of(who))?;
+            Some((found.process, found.thread))
+        })
+    }
+    /// Whether `thread` is a task of `process` in this PID namespace (live thread, or the zombie itself).
+    pub(crate) fn proc_task_exists(&self, at: &mut At<'_, Top>, process: Pid, thread: Tid) -> bool {
+        self.family.known.with(at, |known, _| {
+            let Some(found) = known.find(thread) else {
+                return false;
+            };
+            found.process == process
+        })
+    }
+    /// Captures a stable identity for `(process, thread)` at `open` time so later reads detect reap or PID/TID reuse.
+    pub(crate) fn proc_identity(
+        &self,
+        at: &mut At<'_, Top>,
+        process: Pid,
+        thread: Tid,
+    ) -> Option<ProcIdentity<S>> {
+        self.family.known.with(at, |known, _| {
+            let found = known.find(thread)?;
+            if found.process != process {
+                return None;
+            }
+            let about = known.people.get(&process)?.person.about()?.clone();
+            Some(ProcIdentity {
+                process,
+                thread,
+                nth: found.nth,
+                about,
+            })
+        })
+    }
+    /// Read-only snapshot of a process or thread for `/proc/.../stat`.
+    ///
+    /// Takes one `FamilyL` hold (and `SignalsL` inside it for live processes, or `ObjectL` on
+    /// `children` to find a zombie's current parent). Never wakes, stops, or waits for anyone.
+    pub(crate) fn proc_stat<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        id: &ProcIdentity<S>,
+    ) -> Option<ProcStat> {
+        #[cfg(carrick_planted)]
+        if wrong!(ProcLooksInTwoHolds) {
+            let first = self.family.known.with(at, |known, _| {
+                let found = known.find(id.thread)?;
+                if found.process != id.process {
+                    return None;
+                }
+                match &known.people.get(&id.process)?.person {
+                    Person::Lives {
+                        member,
+                        parent,
+                        belongs,
+                        ..
+                    } if ptr::eq(&*member.about, &*id.about) && found.nth == id.nth => {
+                        Some((member.clone(), *parent, *belongs, found.nth?))
+                    }
+                    Person::Comes
+                    | Person::Lives { .. }
+                    | Person::Left { .. }
+                    | Person::Thread { .. }
+                    | Person::OnlyAName(_) => None,
+                }
+            });
+            if let Some((member, ppid, belongs, nth)) = first {
+                let ts = member.signals.proc_thread_stat(at, nth)?;
+                let state = if ts.waiting {
+                    ProcState::Sleeping
+                } else {
+                    ProcState::Running
+                };
+                return Some(ProcStat {
+                    tid: id.thread,
+                    name: ts.name,
+                    state,
+                    ppid,
+                    belongs,
+                    threads: ts.threads,
+                });
+            }
+        }
+        self.family.known.with(at, |known, at| {
+            let found = known.find(id.thread)?;
+            if found.process != id.process {
+                return None;
+            }
+            match &known.people.get(&id.process)?.person {
+                Person::Lives {
+                    member,
+                    parent,
+                    belongs,
+                    ..
+                } if ptr::eq(&*member.about, &*id.about) && found.nth == id.nth => {
+                    let ts = member.signals.proc_thread_stat(at, found.nth?)?;
+                    let state = if ts.waiting {
+                        ProcState::Sleeping
+                    } else {
+                        ProcState::Running
+                    };
+                    Some(ProcStat {
+                        tid: id.thread,
+                        name: ts.name,
+                        state,
+                        ppid: *parent,
+                        belongs: *belongs,
+                        threads: ts.threads,
+                    })
+                }
+                Person::Left {
+                    belongs,
+                    about,
+                    name,
+                    ..
+                } if ptr::eq(&**about, &*id.about) && id.thread == Tid::first_of(id.process) => {
+                    let ppid = known.parent_of_zombie(at, self, id.process);
+                    Some(ProcStat {
+                        tid: id.thread,
+                        name: *name,
+                        state: ProcState::Zombie,
+                        ppid,
+                        belongs: *belongs,
+                        threads: 1,
+                    })
+                }
+                Person::Comes
+                | Person::Lives { .. }
+                | Person::Left { .. }
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+    /// Collects up to `PROC_TASK_PORTION` thread IDs of `id.process` starting at `from`, in ascending
+    /// TID order. Returns `None` if the process has been reaped (or its PID reused), `Some(next)`
+    /// with the next TID to resume from, or `Some(None)` when the listing is complete.
+    pub(crate) fn proc_task_batch<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        id: &ProcIdentity<S>,
+        from: Tid,
+        out: &mut Array<Tid, S>,
+    ) -> Result<Option<Option<Tid>>, NoMemory> {
+        const PORTION: usize = 64;
+        *out = Array::new();
+        out.reserve(at, PORTION)?;
+        Ok(self.family.known.with(at, |known, _| {
+            let person = &known.people.get(&id.process)?.person;
+            let about = person.about()?;
+            if !ptr::eq(&**about, &*id.about) {
+                return None;
+            }
+            if matches!(person, Person::Left { .. }) {
+                let first = Tid::first_of(id.process);
+                if from <= first {
+                    must(out.push(first).ok(), "reserved room for portion");
+                }
+                return Some(None);
+            }
+            let start_raw = if wrong!(TaskListSkipsOnPortion) && from.get() > 1 {
+                from.get().saturating_add(1)
+            } else {
+                from.get()
+            };
+            let Some(mut cursor) = Pid::new(start_raw) else {
+                return Some(None);
+            };
+            let mut scanned = 0usize;
+            while scanned < PORTION {
+                let Some((&pid, number)) = known.people.starting_at(&cursor) else {
+                    return Some(None);
+                };
+                scanned = scanned.saturating_add(1);
+                let belongs_here = match &number.person {
+                    Person::Lives { .. } => pid == id.process,
+                    Person::Thread { of, .. } => *of == id.process,
+                    Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => false,
+                };
+                if belongs_here {
+                    must(
+                        out.push(Tid::first_of(pid)).ok(),
+                        "reserved room for portion",
+                    );
+                }
+                let Some(next) = pid.after() else {
+                    return Some(None);
+                };
+                cursor = next;
+            }
+            Some(Some(Tid::first_of(cursor)))
+        }))
+    }
+}
+
+impl<S: Sys> Known<S> {
+    /// Finds the current parent of a zombie `pid` in the same `FamilyL` hold. Checks `caller` and
+    /// `Pid::FIRST` first (O(1) for the common cases), then scans remaining living processes.
+    fn parent_of_zombie(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        caller: &Member<S>,
+        pid: Pid,
+    ) -> Option<Pid> {
+        if caller
+            .children
+            .with(at, |all, _| all.is_there(pid).is_some())
+        {
+            return Some(caller.pid);
+        }
+        if caller.pid != Pid::FIRST
+            && let Some(init) = self.living(Pid::FIRST)
+            && init.children.with(at, |all, _| all.is_there(pid).is_some())
+        {
+            return Some(Pid::FIRST);
+        }
+        let mut next = Pid::FIRST.after();
+        while let Some(cur) = next {
+            let Some((&who, number)) = self.people.starting_at(&cur) else {
+                break;
+            };
+            next = who.after();
+            if who == caller.pid {
+                continue;
+            }
+            if let Person::Lives { member, .. } = &number.person
+                && member
+                    .children
+                    .with(at, |all, _| all.is_there(pid).is_some())
+            {
+                return Some(who);
+            }
+        }
+        None
+    }
+}
+
+/// Process/thread state letter shown in `/proc/.../stat` (`T` comes with 5.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcState {
+    Running,
+    Sleeping,
+    Zombie,
+}
+impl ProcState {
+    pub(crate) const fn letter(self) -> u8 {
+        match self {
+            ProcState::Running => b'R',
+            ProcState::Sleeping => b'S',
+            ProcState::Zombie => b'Z',
+        }
+    }
+}
+/// Consistent snapshot of a process or thread for `/proc/.../stat`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProcStat {
+    pub(crate) tid: Tid,
+    pub(crate) name: ThreadName,
+    pub(crate) state: ProcState,
+    pub(crate) ppid: Option<Pid>,
+    pub(crate) belongs: Belongs,
+    /// Bare: count of living threads in this process (1 for a zombie).
+    pub(crate) threads: u32,
+}
+/// Stable handle to a `(process, thread)` captured when a `/proc` file is opened.
+pub(crate) struct ProcIdentity<S: Sys> {
+    pub(crate) process: Pid,
+    pub(crate) thread: Tid,
+    nth: Option<Nth>,
+    about: Ref<About<S>>,
 }
 
 /// A process's own children, until it has waited for them.

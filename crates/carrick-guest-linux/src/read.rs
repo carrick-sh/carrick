@@ -237,6 +237,11 @@ pub(crate) fn pread64<S: Sys>(
     from.behind(whole.len() as u64).ok_or(Errno::EINVAL)?;
     let (file, next) = match open.what() {
         What::File(file, next) => (file, next),
+        What::ProcStat(stat) => {
+            let (all, _) = split(whole, ByteCount::MAX);
+            return stat.pread(cx, me, from, all.len(), all);
+        }
+        What::ProcTask(_) => return Err(Errno::EISDIR.into()),
         What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
@@ -286,6 +291,8 @@ pub(crate) fn lseek<S: Sys>(
         What::Folder(_, next) => Ok(in_turn(cx, me, next, |next, _| {
             next.moves(whence, by, None)
         })??),
+        What::ProcStat(stat) => stat.lseek(cx, me, whence, by),
+        What::ProcTask(task) => task.lseek(cx, me, whence, by),
     }
 }
 impl Next {

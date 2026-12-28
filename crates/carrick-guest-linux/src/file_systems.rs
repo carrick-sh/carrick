@@ -45,6 +45,7 @@ pub(crate) fn fstatfs<S: Sys>(
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     let its = match file.info() {
         Err(node) => of_a_tree(cx, me, node)?,
+        Ok(info) if info.device == crate::proc::PROC_DEVICE => crate::proc::file_system(),
         Ok(info) => FileSystem {
             kind: if info.mode.is_a(FileKind::Pipe) || wrong!(TheNullDeviceIsAPipe) {
                 FileSystemKind::Pipes
@@ -63,6 +64,9 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &Node<S>,
 ) -> Result<FileSystem, Early> {
+    if node.as_proc().is_some() {
+        return Ok(crate::proc::file_system());
+    }
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
     Ok(FileSystem {

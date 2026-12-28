@@ -231,10 +231,10 @@ impl<S: Sys> LinuxThread<S> {
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
-        member.signals.begin_again(at, family.called.nth());
+        member.signals.begin_again(at, family.called.nth(), name);
         its_signals.begin_again(at);
         rseq.begin_again();
-        about.begin_again(at, name);
+        about.begin_again(at);
         member.about.begin_again(at, memory, before)
     }
 }

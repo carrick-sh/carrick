@@ -107,7 +107,7 @@ where
         |cx, [fd]| {
             number = Some(fd);
             let found = find(cx, me, folder, &path, last(how))?;
-            let file = opened(found, how, flags)?;
+            let file = opened(Some((&mut cx.at, me)), found, how, flags)?;
             let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
@@ -131,12 +131,25 @@ fn last(how: How) -> Last {
 }
 /// The file that open(2) opens, once the walk has come to its end.
 fn opened<S: Sys, C: Cpu>(
+    proc_ctx: Option<(
+        &mut carrick_sync::At<'_, carrick_sync::Top>,
+        &LinuxThread<S>,
+    )>,
     found: Found<S>,
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
+    let store = if found
+        .there
+        .as_ref()
+        .is_some_and(|there| there.node.as_proc().is_some())
+    {
+        Store::Proc
+    } else {
+        Store::ReadOnlyImage
+    };
     let kind = found.there.as_ref().map(|there| there.attr.kind);
-    let kind = at_the_end(how, flags, kind, found.wants)?;
+    let kind = at_the_end(how, flags, kind, found.wants, store)?;
     let there = found.there()?;
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
@@ -151,11 +164,19 @@ fn opened<S: Sys, C: Cpu>(
                 run: false,
             };
             may(Who::Root, &there.attr, want)?;
-            let what = match kind {
-                Kind::File => What::File(there.node, Locked::new(begin)),
-                Kind::Folder => What::Folder(there.node, Mutex::new(begin)),
-                Kind::Special => special(there, flags)?,
-                Kind::Link => return Err(Errno::ELOOP.into()),
+            let what = match (there.node.as_proc(), proc_ctx) {
+                (Some(crate::proc::ProcNode::Stat { process, thread }), Some((at, me))) => {
+                    What::ProcStat(crate::proc::OpenStat::open(at, me, process, thread)?)
+                }
+                (Some(crate::proc::ProcNode::TaskDir(process)), Some((at, me))) => {
+                    What::ProcTask(crate::proc::OpenTask::open(at, me, process)?)
+                }
+                _ => match kind {
+                    Kind::File => What::File(there.node, Locked::new(begin)),
+                    Kind::Folder => What::Folder(there.node, Mutex::new(begin)),
+                    Kind::Special => special(there, flags)?,
+                    Kind::Link => return Err(Errno::ELOOP.into()),
+                },
             };
             (what, access)
         }
@@ -167,6 +188,12 @@ fn opened<S: Sys, C: Cpu>(
     let open = open.with_kept_attr(kept_attr);
     Ok(open)
 }
+/// Whether the opened path lives on the read-only root image or in `/proc`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    ReadOnlyImage,
+    Proc,
+}
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
 fn at_the_end<C: Cpu>(
@@ -174,6 +201,7 @@ fn at_the_end<C: Cpu>(
     flags: OpenFlags<C>,
     there: Option<Kind>,
     wants: Wants,
+    store: Store,
 ) -> Result<Kind, Errno> {
     let or_a_folder = |folder| if folder { Wants::AFolder } else { wants };
     let (access, make, truncate, folder) = match how {
@@ -204,7 +232,7 @@ fn at_the_end<C: Cpu>(
             Err(Errno::EISDIR)
         }
         Kind::Folder if flags.has(OpenFlag::DIRECT) => Err(Errno::EINVAL),
-        Kind::File if writes => Err(Errno::EROFS),
+        Kind::File if writes && store == Store::ReadOnlyImage => Err(Errno::EROFS),
         // What is behind a device or a pipe isn't on the root.
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
@@ -394,7 +422,9 @@ fn itself<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::File(..)
-        | What::Folder(..) => Err(Errno::ENOENT),
+        | What::Folder(..)
+        | What::ProcStat(_)
+        | What::ProcTask(_) => Err(Errno::ENOENT),
     }
 }
 /// The first bytes of `from`, as many as `to` is long.

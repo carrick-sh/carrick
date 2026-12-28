@@ -644,6 +644,8 @@ impl<S: Sys> Wanted<S> {
             | What::Reading(_)
             | What::Writing(_)
             | What::Folder(..)
+            | What::ProcStat(_)
+            | What::ProcTask(_)
             | What::Place(_) => None,
         };
         Ok(Wanted { file, object })

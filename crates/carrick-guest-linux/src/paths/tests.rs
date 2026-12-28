@@ -46,6 +46,7 @@ impl Loader<Fake> for By<'_, '_, '_> {
         Ok(())
     }
 }
+impl crate::load::WalkLoader<Fake> for By<'_, '_, '_> {}
 pub(crate) fn in_the_kernel(name: &str, test: impl Fn(&mut By<'_, '_, '_>) + Sync) {
     alone(name, || {
         let setup = Setup {

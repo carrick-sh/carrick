@@ -56,6 +56,16 @@ pub trait Loader<S: Sys> {
     /// One more piece has been copied, and there may be hundreds of thousands of them. So this is where a kill is heard.
     fn step(&mut self) -> Result<(), Killed>;
 }
+/// Crate-internal extension of [`Loader`] for path walks that may enter `/proc`.
+pub(crate) trait WalkLoader<S: Sys>: Loader<S> {
+    /// Runs `what` with the walking Linux thread if this loader belongs to one.
+    fn with_thread<R>(
+        &mut self,
+        _what: impl FnOnce(&mut At<'_, Top>, &LinuxThread<S>) -> R,
+    ) -> Option<R> {
+        None
+    }
+}
 /// A thread with a long piece of work that nothing in it waits for: many steps, and each moves 512 bytes at most.
 ///
 /// It breathes after so many of them, and not after each. Whoever breathes gives its CPU away, and a program that computes
@@ -117,6 +127,14 @@ impl<S: Sys> Loader<S> for Steps<'_, '_, S> {
         }
         self.done = 0;
         self.cx.breathe()
+    }
+}
+impl<S: Sys> WalkLoader<S> for Steps<'_, '_, S> {
+    fn with_thread<R>(
+        &mut self,
+        what: impl FnOnce(&mut At<'_, Top>, &LinuxThread<S>) -> R,
+    ) -> Option<R> {
+        Some(what(&mut self.cx.at, self.me))
     }
 }
 /// Where a new program's strings come from: its arguments, and then its environment.

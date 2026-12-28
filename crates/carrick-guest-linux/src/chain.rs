@@ -8,7 +8,7 @@
 use crate::{
     LinuxRegs, Start, Strings,
     exec::Room,
-    load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
+    load::{Opened, Steps, WalkLoader, first_stack, piece, place, will_have},
     memory::Counted,
     node::Node,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
@@ -42,7 +42,7 @@ impl<E: Into<WalkEnd>> From<E> for NotRun {
 }
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
-    by: &mut impl Loader<S>,
+    by: &mut impl WalkLoader<S>,
     from: Place<S>,
     path: &Path<S>,
 ) -> Result<Node<S>, WalkEnd> {
@@ -62,7 +62,7 @@ fn may_run<S: Sys>(There { node, attr }: There<S>) -> Result<Node<S>, Errno> {
 ///
 /// Bare: a path without a zero.
 fn interpreter_at<S: Sys>(
-    by: &mut impl Loader<S>,
+    by: &mut impl WalkLoader<S>,
     from: &Place<S>,
     path: &[u8],
 ) -> Result<Node<S>, WalkEnd> {
@@ -114,7 +114,7 @@ where
     /// The first file on the way that is no script.
     fn up_to_a_program(
         &mut self,
-        by: &mut impl Loader<S>,
+        by: &mut impl WalkLoader<S>,
         from: &Place<S>,
         mut file: Node<S>,
         path: &CStr,
@@ -163,7 +163,7 @@ where
     /// What a script's first line says.
     fn runs(
         &mut self,
-        by: &mut impl Loader<S>,
+        by: &mut impl WalkLoader<S>,
         given: &mut Given,
         script: &Script<'_>,
     ) -> Result<(), WalkEnd> {
@@ -177,7 +177,7 @@ where
     /// Bare: a path, or a string for a program.
     fn puts(
         &mut self,
-        by: &mut impl Loader<S>,
+        by: &mut impl WalkLoader<S>,
         given: &mut Given,
         text: &[u8],
     ) -> Result<(), WalkEnd> {
@@ -208,7 +208,7 @@ where
     /// `given` changes if the file is a script: its first argument goes, and others come. They count against the same limit, and
     /// Linux looks at that before it looks for the interpreter.
     pub(crate) fn of(
-        by: &mut impl Loader<S>,
+        by: &mut impl WalkLoader<S>,
         from: &Place<S>,
         file: Node<S>,
         path: &CStr,
@@ -288,7 +288,7 @@ where
 }
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(
-    by: &mut impl Loader<S>,
+    by: &mut impl WalkLoader<S>,
     from: &Place<S>,
     node: &Node<S>,
     file: &Opened<S>,
