@@ -30,8 +30,9 @@ use std::{
 /// the rest is [free](FREE).
 const RAM: u64 = 66 << 20;
 /// At least so much is free, however many CPUs there are, and in a build with planted mistakes too: there the loader keeps a list of places
-/// as well. So a row that needs much memory has it in every build, or in none (`a_big_space_is_written_again` had a page too little in one).
-const FREE: u64 = 48 << 20;
+/// as well, so such a machine still has 49 pages less than a plain one. A row that needs much memory has enough in both
+/// (`a_big_space_is_written_again` had a few pages too little in one).
+const FREE: u64 = 50 << 20;
 /// All of it, in whole blocks.
 fn ram_of(cpus: CpuCount) -> u64 {
     let rings = u64::from(cpus.get()) * size_of::<TraceRing>() as u64;
