@@ -269,6 +269,7 @@ const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
+const SCHED_SETAFFINITY: u64 = 203;
 const SCHED_GETAFFINITY: u64 = 204;
 const SYSINFO: u64 = 99;
 const SETUID: u64 = 105;

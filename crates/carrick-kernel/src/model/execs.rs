@@ -3,8 +3,8 @@
 //!
 //! The new space is there before the second CPU starts, as in a real exec: all that can fail comes first.
 use super::{
-    family::{add, knows_of_its_end, launch, leaves},
     machine::{beside, join_all, kernel, nothing_is_left, run_all, start},
+    plain::{add, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
 };
 use crate::{

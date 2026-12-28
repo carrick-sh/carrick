@@ -6,11 +6,11 @@
 //! and the CPUs take turns only where one of them sleeps, waits for a lock or is through. That is all it needs: whom a loan wakes doesn't
 //! depend on a moment.
 use super::{
-    family::{Its, add, knows_of_its_end, launch, leaves},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_the_first, runs_beside, start,
         wait_for,
     },
+    plain::{Its, Program, add, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
     threads::is_alone,
 };
@@ -45,7 +45,7 @@ fn is_through(child: usize) {
 fn lends<const SHIPS: bool>(
     cx: Cpu<'_, '_, SHIPS>,
     its: &Its<Loom<SHIPS>>,
-    child: super::family::Program<Loom<SHIPS>>,
+    child: Program<Loom<SHIPS>>,
 ) {
     let child = its.lend(cx, child);
     (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");

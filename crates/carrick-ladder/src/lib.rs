@@ -5,6 +5,8 @@
 #[cfg(not(target_os = "none"))]
 pub mod alone;
 #[cfg(not(target_os = "none"))]
+pub mod apart;
+#[cfg(not(target_os = "none"))]
 pub mod ask;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]

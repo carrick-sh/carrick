@@ -56,7 +56,10 @@ fn a_kill_comes_in_the_middle_of_a_long_fork() {
 }
 #[test]
 fn a_kill_comes_in_the_middle_of_a_long_close() {
-    ends_in_the_middle("close", &["the end of the process closed the last one 1"])
+    ends_in_the_middle(
+        "close",
+        &["the last one closed before the one in the middle 1"],
+    )
 }
 /// The program that only computes loses its CPU after each slice. If this one is red, the two above say nothing about calls.
 /// No mistake: every test with two programs on one CPU notices a slice that never ends. This one shows what a wait is like without a call.
