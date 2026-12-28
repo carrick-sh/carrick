@@ -51,6 +51,8 @@ pub mod mistakes;
 pub mod named;
 #[cfg(not(target_os = "none"))]
 pub mod native;
+#[cfg(not(target_os = "none"))]
+pub mod never_started;
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
 pub mod packed;

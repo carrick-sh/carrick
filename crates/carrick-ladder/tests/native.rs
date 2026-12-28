@@ -1670,3 +1670,85 @@ fn numbers_without_a_call_arent_heard() {
         assert!(heard.calls.keys().eq([&write]), "{heard:?}");
     }
 }
+
+/// The first container of a program never starts, because containerd's time is over. The program gets a second one, and that is its answer.
+/// If the second one doesn't start either, that is an error. The real Docker does all of this but the first `start`, or both. The
+/// log names the case.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_container_that_never_started_gets_a_new_one() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            folder::Folder,
+            native::{Linux, RecordStatus},
+            programs::{Case, TargetArch},
+        };
+        use std::{env, fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+
+        const NAME: &str = "a_container_that_never_started_gets_a_new_one";
+        const GIVES_UP: &str = "CARRICK_DOCKER_GIVES_UP";
+        if let Ok(times) = env::var(GIVES_UP) {
+            // This process has another `docker`.
+            let arch = TargetArch::host().expect("supported Linux architecture");
+            let linux = Linux::new(arch).expect("a container with our programs");
+            let case = Case {
+                name: "gives-up",
+                ..Case::plain("hello")
+            };
+            let end = linux.run(&case, Duration::from_secs(30));
+            match times.as_str() {
+                "1" => assert_eq!(end.expect("a second one").status, RecordStatus::Exited(7)),
+                _ => {
+                    let why = end.expect_err("both never started").to_string();
+                    assert!(why.contains("two containers never started"), "{why}")
+                }
+            }
+            return;
+        }
+        // It says what Docker said in #5143, so many times, and has the real one do everything else.
+        const DOCKER: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+why='failed to create task for container: DeadlineExceeded: failed to create shim task: context deadline exceeded'
+case "$1" in
+start)
+    if [ -s "$here/left" ]; then
+        read -r left <"$here/left"
+        echo "${left#?}" >"$here/next"
+        if [ -n "$left" ]; then
+            mv "$here/next" "$here/left"
+            : >"$here/failed"
+            echo "Error response from daemon: $why" >&2
+            exit 1
+        fi
+    fi ;;
+inspect)
+    if [ -e "$here/failed" ]; then
+        rm "$here/failed"
+        echo "0001-01-01T00:00:00Z false $why"
+        exit
+    fi ;;
+esac
+PATH=${PATH#*:}
+exec docker "$@"
+"#;
+        for (times, left) in [("1", "x"), ("2", "xx")] {
+            let folder = Folder::new("gives-up").expect("a folder");
+            let docker = folder.join("docker");
+            fs::write(&docker, DOCKER).expect("a script");
+            fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("a program");
+            fs::write(folder.join("left"), format!("{left}\n")).expect("a file");
+            let path = env::var("PATH").expect("where programs are");
+            let ran = Command::new(env::current_exe().expect("this test"))
+                .args(["--exact", NAME, "--nocapture"])
+                .env(GIVES_UP, times)
+                .env("PATH", format!("{}:{path}", folder.display()))
+                .output()
+                .expect("this test once more");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "{times} never started: {said}");
+            let named = said.matches("NEVER STARTED: Docker gave up on the container of gives-up");
+            assert_eq!(named.count(), 1, "the log names it once: {said}")
+        }
+    }
+}

@@ -6,6 +6,7 @@ use crate::{
     folder::Folder,
     images::{self, Official},
     layers::Unpacks,
+    never_started::{self, After, NoAnswer},
     programs::{
         self, Case, Files, Finds, Form, Input, KEEPS_INPUT, KILLS_ONE, ProgramKind, REFUSES, START,
         Spec, TargetArch,
@@ -1358,6 +1359,29 @@ impl Linux {
         if let (Files::Of(_), Some(linux)) = (case.files, &self.with_files) {
             return linux.run_in(name, more, first, case, input, most);
         }
+        static NEVER_STARTED: AtomicU32 = AtomicU32::new(0);
+        never_started::anew_once(
+            || self.run_once(name, more, first, case, input, most),
+            |why| {
+                let so_many = NEVER_STARTED.fetch_add(1, Relaxed) + 1;
+                say_now(&format!(
+                    "NEVER STARTED: Docker gave up on the container of {} before anything in it ran, so it gets a new one. That is number \
+                     {so_many} here (#5143): {why}",
+                    case.name
+                ))
+            },
+        )
+    }
+    /// In one container.
+    fn run_once(
+        &self,
+        name: &str,
+        more: &[&str],
+        first: &[&str],
+        case: &Case,
+        input: Input,
+        most: Duration,
+    ) -> Result<RunDigest, NoAnswer> {
         let interactive = (!input.is_nothing()).then_some("--interactive");
         let mut create = Command::new("docker");
         create
@@ -1381,23 +1405,27 @@ impl Linux {
         docker(&mut create)?;
         start.arg(name);
         let run = watch(start, input, most);
-        let state = "{{.State.OOMKilled}} {{.State.Error}}";
-        let state = docker(Command::new("docker").args(["inspect", "--format", state, name]));
+        let about = ["inspect", "--format", never_started::ASKS, name];
+        let state = docker(Command::new("docker").args(about));
         // This also ends what still runs.
         docker(Command::new("docker").args(["rm", "--force", name]))?;
         // Memory first: if there was none left, that is why the program didn't end.
-        let state = state?;
-        let why_not = match state.strip_prefix("true") {
-            Some(_) => return Err(killed(case)),
-            None => state.trim_start_matches("false").trim_start(),
-        };
+        let After {
+            memory_ran_out,
+            complaint,
+            never_started,
+        } = After::of(&state?)?;
+        if memory_ran_out {
+            return Err(killed(case).into());
+        }
+        if never_started {
+            return Err(NoAnswer::NeverStarted(complaint));
+        }
         let run = run?;
         let said = run.stderr.as_deref().unwrap_or_default();
-        if !why_not.is_empty() {
-            return Err(io::Error::other(format!(
-                "{}: {why_not}: {said}",
-                case.name
-            )));
+        if !complaint.is_empty() {
+            let why = format!("{}: {complaint}: {said}", case.name);
+            return Err(io::Error::other(why).into());
         }
         let status = status(run.status, case.is_ours)
             .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;

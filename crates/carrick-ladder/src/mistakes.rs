@@ -367,6 +367,19 @@ carrick_wire::mistakes! {
     /// The memory of a program ran out, Docker says so too late, and the program's end counts as its answer.
     WhoIsKilledHasAnswered => ["carrick-ladder native::tests::who_is_killed_hasnt_answered"
         says "somebody killed it"] only_on "x86_64";
+    /// Docker gave up on a container before anything in it ran, and the test of real Linux is red.
+    NeverStartedIsAnAnswer => [
+        "carrick-ladder never_started::tests::a_second_container_is_the_last_one" says "a second container answers",
+        "carrick-ladder a_container_that_never_started_gets_a_new_one" says "a second one"] only_on "x86_64";
+    /// A container has run, and gets a new one all the same. So whatever its program did wrong is gone.
+    WhoeverRanGoesAnew => ["carrick-ladder never_started::tests::whatever_may_have_run_isnt_started_anew"
+        says "it would be started anew"];
+    /// Docker didn't hear in time that a program has started, and starts it a second time.
+    AFailedStartRanNothing => ["carrick-ladder never_started::tests::whatever_may_have_run_isnt_started_anew"
+        says "it would be started anew"];
+    /// A container can't be started for a reason that stays, and gets a second one.
+    AnyReasonGoesAnew => ["carrick-ladder never_started::tests::whatever_may_have_run_isnt_started_anew"
+        says "it would be started anew"];
     /// A case waits for a later slice, and that one never hears of it.
     NobodyAsksForItAgain => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` waited for slice 4"];
