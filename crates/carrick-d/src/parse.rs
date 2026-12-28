@@ -1,19 +1,21 @@
 //! Hand-written bounded lexer and recursive-descent parser for carrick's D subset.
 //!
 //! No external parser crate is used, and no byte-slicing is performed on untrusted input.
-//! Every unsupported DTrace construct or unknown word is refused with its 1-based line number
-//! before anything runs.
+//! Every unsupported DTrace construct, unavailable value, type mismatch, or unknown word is
+//! refused with its 1-based line number before anything runs.
 use crate::ast::{
-    AggName, BinOp, Clause, Expr, Limits, Line, ParseError, ProbeSpec, Script, Stmt, UnaryOp, Var,
+    AggName, BinOp, Clause, DurationNs, Expr, Limits, Line, MIN_TICK_INTERVAL, ParseError,
+    ProbeSpec, RateHz, Script, Stmt, UnaryOp, Var,
 };
-use crate::catalog::{Catalog, FieldDesc, PlaceDesc, PlaceMatch, ProviderDesc};
+use crate::catalog::{Availability, Catalog, FieldDesc, PlaceDesc, PlaceMatch, ProviderDesc};
+use crate::check::check_script;
 
-/// Parses a D script using the default [`Catalog`] and [`Limits`].
+/// Parses and statically checks a D script using the default [`Catalog`] and [`Limits`].
 pub fn parse(input: &str) -> Result<Script, ParseError> {
     parse_with_catalog(input, &Catalog::default(), Limits::default())
 }
 
-/// Parses a D script against an explicit [`Catalog`] and [`Limits`].
+/// Parses and statically checks a D script against an explicit [`Catalog`] and [`Limits`].
 pub fn parse_with_catalog(
     input: &str,
     catalog: &Catalog,
@@ -35,16 +37,20 @@ pub fn parse_with_catalog(
         catalog,
         limits,
         total_stmts: 0,
+        expr_nodes: 0,
         in_predicate: false,
         clause_fields: Vec::new(),
     };
-    parser.parse_script()
+    let script = parser.parse_script()?;
+    check_script(&script, catalog)?;
+    Ok(script)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TokKind {
     Ident(String),
     Int(i64),
+    Uint(u64),
     Str(String),
     Colon,
     Comma,
@@ -226,12 +232,12 @@ fn lex(input: &str, limits: Limits) -> Result<Vec<Token>, ParseError> {
             continue;
         }
 
-        // Integer literal (decimal, 0x hex, 0 octal)
+        // Integer literal (decimal, 0x hex, 0 octal; supports full u64 range for kernel addresses)
         if ch.is_ascii_digit() {
             let mut raw = String::new();
             let is_hex =
                 ch == '0' && matches!(chars.get(pos.saturating_add(1)), Some(&'x') | Some(&'X'));
-            if is_hex {
+            let uval: u64 = if is_hex {
                 pos = pos.saturating_add(2);
                 while let Some(c) = chars.get(pos).copied() {
                     if c.is_ascii_hexdigit() {
@@ -244,32 +250,32 @@ fn lex(input: &str, limits: Limits) -> Result<Vec<Token>, ParseError> {
                 if raw.is_empty() {
                     return Err(ParseError::syntax(tok_line, "empty hex integer literal"));
                 }
-                let val = i64::from_str_radix(&raw, 16)
-                    .map_err(|_| ParseError::syntax(tok_line, "integer literal out of range"))?;
-                tokens.push(Token {
-                    kind: TokKind::Int(val),
-                    line: tok_line,
-                    separated: tok_sep,
-                });
-                continue;
-            }
-            while let Some(c) = chars.get(pos).copied() {
-                if c.is_ascii_digit() {
-                    raw.push(c);
-                    pos = pos.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            let val = if raw.len() > 1 && raw.starts_with('0') {
-                i64::from_str_radix(&raw, 8)
-                    .map_err(|_| ParseError::syntax(tok_line, "invalid octal integer literal"))?
-            } else {
-                raw.parse::<i64>()
+                u64::from_str_radix(&raw, 16)
                     .map_err(|_| ParseError::syntax(tok_line, "integer literal out of range"))?
+            } else {
+                while let Some(c) = chars.get(pos).copied() {
+                    if c.is_ascii_digit() {
+                        raw.push(c);
+                        pos = pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if raw.len() > 1 && raw.starts_with('0') {
+                    u64::from_str_radix(&raw, 8).map_err(|_| {
+                        ParseError::syntax(tok_line, "invalid octal integer literal")
+                    })?
+                } else {
+                    raw.parse::<u64>()
+                        .map_err(|_| ParseError::syntax(tok_line, "integer literal out of range"))?
+                }
+            };
+            let kind = match i64::try_from(uval) {
+                Ok(s) => TokKind::Int(s),
+                Err(_) => TokKind::Uint(uval),
             };
             tokens.push(Token {
-                kind: TokKind::Int(val),
+                kind,
                 line: tok_line,
                 separated: tok_sep,
             });
@@ -298,6 +304,12 @@ fn lex(input: &str, limits: Limits) -> Result<Vec<Token>, ParseError> {
         // Two-character and single-character punctuation / operators
         let next = chars.get(pos.saturating_add(1)).copied();
         let (kind, advance) = match (ch, next) {
+            ('<', Some('<')) => {
+                return Err(ParseError::dtrace_only(tok_line, "bitwise shift '<<'"));
+            }
+            ('>', Some('>')) => {
+                return Err(ParseError::dtrace_only(tok_line, "bitwise shift '>>'"));
+            }
             ('=', Some('=')) => (TokKind::Eq, 2),
             ('!', Some('=')) => (TokKind::Ne, 2),
             ('<', Some('=')) => (TokKind::Le, 2),
@@ -374,6 +386,7 @@ struct Parser<'a> {
     catalog: &'a Catalog,
     limits: Limits,
     total_stmts: usize,
+    expr_nodes: usize,
     in_predicate: bool,
     clause_fields: Vec<&'static FieldDesc>,
 }
@@ -399,6 +412,20 @@ impl Parser<'_> {
             self.pos = self.pos.saturating_add(1);
         }
         tok
+    }
+
+    fn count_node(&mut self) -> Result<(), ParseError> {
+        self.expr_nodes = self.expr_nodes.saturating_add(1);
+        if self.expr_nodes > self.limits.max_expr_nodes {
+            return Err(ParseError::syntax(
+                self.peek().line,
+                format!(
+                    "expression exceeds maximum of {} terms/nodes",
+                    self.limits.max_expr_nodes
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn parse_script(&mut self) -> Result<Script, ParseError> {
@@ -446,7 +473,7 @@ impl Parser<'_> {
         let predicate = if matches!(self.peek().kind, TokKind::Slash) {
             self.bump();
             self.in_predicate = true;
-            let expr = self.parse_expr(0);
+            let expr = self.parse_root_expr();
             self.in_predicate = false;
             let expr = expr?;
             if !matches!(self.peek().kind, TokKind::Slash) {
@@ -471,7 +498,6 @@ impl Parser<'_> {
 
         let mut body = Vec::new();
         while !matches!(self.peek().kind, TokKind::RBrace | TokKind::Eof) {
-            // Allow empty `;` statements inside blocks? Refuse or skip cleanly — skip bare `;`.
             if matches!(self.peek().kind, TokKind::Semi) {
                 self.bump();
                 continue;
@@ -536,6 +562,13 @@ impl Parser<'_> {
                     break;
                 }
                 current.push_str(&n.to_string());
+                self.bump();
+                saw_any = true;
+            } else if let TokKind::Uint(u) = self.peek().kind {
+                if saw_any && !current.is_empty() && self.peek().separated {
+                    break;
+                }
+                current.push_str(&u.to_string());
                 self.bump();
                 saw_any = true;
             } else if matches!(self.peek().kind, TokKind::Minus) {
@@ -662,7 +695,7 @@ impl Parser<'_> {
                         ),
                     ));
                 }
-                keys.push(self.parse_expr(0)?);
+                keys.push(self.parse_root_expr()?);
                 if matches!(self.peek().kind, TokKind::Comma) {
                     self.bump();
                 } else {
@@ -719,7 +752,7 @@ impl Parser<'_> {
             ));
         }
         self.bump();
-        self.expect_semi()?;
+        self.expect_stmt_end()?;
 
         Ok(Stmt::AggCount { name, keys, line })
     }
@@ -746,7 +779,7 @@ impl Parser<'_> {
         let mut args = Vec::new();
         while matches!(self.peek().kind, TokKind::Comma) {
             self.bump();
-            args.push(self.parse_expr(0)?);
+            args.push(self.parse_root_expr()?);
         }
 
         if !matches!(self.peek().kind, TokKind::RParen) {
@@ -756,7 +789,7 @@ impl Parser<'_> {
             ));
         }
         self.bump();
-        self.expect_semi()?;
+        self.expect_stmt_end()?;
 
         Ok(Stmt::Printf { format, args, line })
     }
@@ -771,7 +804,7 @@ impl Parser<'_> {
             ));
         }
         self.bump();
-        let code = self.parse_expr(0)?;
+        let code = self.parse_root_expr()?;
         if !matches!(self.peek().kind, TokKind::RParen) {
             return Err(ParseError::syntax(
                 self.peek().line,
@@ -779,19 +812,23 @@ impl Parser<'_> {
             ));
         }
         self.bump();
-        self.expect_semi()?;
+        self.expect_stmt_end()?;
         Ok(Stmt::Exit { code, line })
     }
 
-    fn expect_semi(&mut self) -> Result<(), ParseError> {
-        if !matches!(self.peek().kind, TokKind::Semi) {
-            return Err(ParseError::syntax(
-                self.peek().line,
-                "expected ';' after statement",
-            ));
+    /// In D, the final statement before `}` may omit its trailing `;`.
+    fn expect_stmt_end(&mut self) -> Result<(), ParseError> {
+        if matches!(self.peek().kind, TokKind::Semi) {
+            self.bump();
+            return Ok(());
         }
-        self.bump();
-        Ok(())
+        if matches!(self.peek().kind, TokKind::RBrace) {
+            return Ok(());
+        }
+        Err(ParseError::syntax(
+            self.peek().line,
+            "expected ';' after statement",
+        ))
     }
 
     fn check_depth(&self, depth: usize) -> Result<usize, ParseError> {
@@ -808,6 +845,11 @@ impl Parser<'_> {
         Ok(next)
     }
 
+    fn parse_root_expr(&mut self) -> Result<Expr, ParseError> {
+        self.expr_nodes = 0;
+        self.parse_expr(0)
+    }
+
     fn parse_expr(&mut self, depth: usize) -> Result<Expr, ParseError> {
         let depth = self.check_depth(depth)?;
         self.parse_or(depth)
@@ -817,6 +859,7 @@ impl Parser<'_> {
         let mut left = self.parse_and(depth)?;
         while matches!(self.peek().kind, TokKind::Or) {
             self.bump();
+            self.count_node()?;
             let right = self.parse_and(depth)?;
             left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(right));
         }
@@ -827,6 +870,7 @@ impl Parser<'_> {
         let mut left = self.parse_eq(depth)?;
         while matches!(self.peek().kind, TokKind::And) {
             self.bump();
+            self.count_node()?;
             let right = self.parse_eq(depth)?;
             left = Expr::Binary(BinOp::And, Box::new(left), Box::new(right));
         }
@@ -844,6 +888,7 @@ impl Parser<'_> {
                 break;
             };
             self.bump();
+            self.count_node()?;
             let right = self.parse_rel(depth)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
@@ -865,6 +910,7 @@ impl Parser<'_> {
                 break;
             };
             self.bump();
+            self.count_node()?;
             let right = self.parse_add(depth)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
@@ -882,6 +928,7 @@ impl Parser<'_> {
                 break;
             };
             self.bump();
+            self.count_node()?;
             let right = self.parse_mul(depth)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
@@ -895,8 +942,6 @@ impl Parser<'_> {
             let op = if matches!(self.peek().kind, TokKind::Star) {
                 BinOp::Mul
             } else if matches!(self.peek().kind, TokKind::Slash) {
-                // Inside a `/predicate/ { ... }`, a `/` followed by `{` or EOF closes the
-                // predicate rather than starting a division.
                 if self.in_predicate
                     && matches!(self.peek_next().kind, TokKind::LBrace | TokKind::Eof)
                 {
@@ -909,6 +954,7 @@ impl Parser<'_> {
                 break;
             };
             self.bump();
+            self.count_node()?;
             let right = self.parse_unary(depth)?;
             if matches!(op, BinOp::Div | BinOp::Mod) && const_eval_int(&right) == Some(0) {
                 return Err(ParseError::syntax(
@@ -933,6 +979,7 @@ impl Parser<'_> {
         };
         if let Some(op) = op {
             self.bump();
+            self.count_node()?;
             let next_depth = self.check_depth(depth)?;
             let inner = self.parse_unary(next_depth)?;
             return Ok(Expr::Unary(op, Box::new(inner)));
@@ -941,10 +988,15 @@ impl Parser<'_> {
     }
 
     fn parse_primary(&mut self, depth: usize) -> Result<Expr, ParseError> {
+        self.count_node()?;
         let tok = self.peek().clone();
         if let TokKind::Int(n) = tok.kind {
             self.bump();
             return Ok(Expr::Int(n));
+        }
+        if let TokKind::Uint(u) = tok.kind {
+            self.bump();
+            return Ok(Expr::Uint(u));
         }
         if let TokKind::Str(s) = tok.kind {
             self.bump();
@@ -1026,11 +1078,41 @@ impl Parser<'_> {
                 format!("unknown function '{name}()'"),
             ));
         }
-        if let Some(var) = builtin_var(&name) {
-            return Ok(Expr::Var(var));
+        // Check universal built-in variable table first (including unavailable ones like pid/execname).
+        if let Some(desc) = Catalog::builtin_var(&name) {
+            match desc.availability {
+                Availability::Known => {
+                    if let Some(var) = desc.var {
+                        return Ok(Expr::Var(var));
+                    }
+                }
+                Availability::Unavailable(reason) => {
+                    return Err(ParseError::unavailable(tok.line, desc.name, reason));
+                }
+            }
         }
-        if self.clause_fields.iter().any(|f| f.name == name) {
-            return Ok(Expr::Field(name));
+        // Check probe-specific fields declared by the current clause's places.
+        if let Some(field) = self.clause_fields.iter().find(|f| f.name == name) {
+            match field.availability {
+                Availability::Known => {
+                    return Ok(match field.name {
+                        "arg0" => Expr::Var(Var::Arg0),
+                        "arg1" => Expr::Var(Var::Arg1),
+                        "idle" => Expr::Var(Var::Idle),
+                        _ => Expr::Field(name),
+                    });
+                }
+                Availability::Unavailable(reason) => {
+                    return Err(ParseError::unavailable(tok.line, field.name, reason));
+                }
+            }
+        }
+        if name == "arg0" || name == "arg1" || name == "idle" {
+            return Err(ParseError::unavailable(
+                tok.line,
+                &name,
+                "not exposed by this probe place",
+            ));
         }
         if is_dtrace_var(&name) {
             return Err(ParseError::dtrace_only(tok.line, &name));
@@ -1051,6 +1133,7 @@ static EOF_TOKEN: Token = Token {
 fn const_eval_int(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int(n) => Some(*n),
+        Expr::Uint(u) => i64::try_from(*u).ok(),
         Expr::Unary(UnaryOp::Neg, inner) => const_eval_int(inner).map(i64::wrapping_neg),
         Expr::Unary(UnaryOp::Pos, inner) => const_eval_int(inner),
         Expr::Unary(UnaryOp::Not, inner) => const_eval_int(inner).map(|n| i64::from(n == 0)),
@@ -1110,7 +1193,7 @@ fn resolve_probe_spec(
                     let all_fields: Vec<&'static FieldDesc> =
                         prov.places.iter().flat_map(|p| p.fields.iter()).collect();
                     let spec = match prov.name {
-                        "profile" => ProbeSpec::Profile { rate_hz: None },
+                        "profile" => ProbeSpec::Profile { rate: None },
                         "threads" => ProbeSpec::ThreadsAll,
                         other => ProbeSpec::Custom {
                             provider: other.to_owned(),
@@ -1189,11 +1272,11 @@ fn match_place(
             let Some(rest) = name.strip_prefix(prefix) else {
                 return Ok(None);
             };
-            let rate_hz = parse_rate_or_star(line, rest, raw)?;
+            let rate = parse_rate_or_star(line, rest, raw)?;
             let spec = match (prov_name, prefix) {
-                ("profile", "profile-") => ProbeSpec::Profile { rate_hz },
-                ("threads", "waits-") => ProbeSpec::ThreadsWaits { rate_hz },
-                ("threads", "ready-") => ProbeSpec::ThreadsReady { rate_hz },
+                ("profile", "profile-") => ProbeSpec::Profile { rate },
+                ("threads", "waits-") => ProbeSpec::ThreadsWaits { rate },
+                ("threads", "ready-") => ProbeSpec::ThreadsReady { rate },
                 _ => ProbeSpec::Custom {
                     provider: prov_name.to_owned(),
                     name: name.to_owned(),
@@ -1205,13 +1288,25 @@ fn match_place(
             let Some(rest) = name.strip_prefix(prefix) else {
                 return Ok(None);
             };
-            let interval_ns = parse_tick_rest(line, rest, raw)?;
-            Ok(Some(ProbeSpec::Tick { interval_ns }))
+            let interval = parse_tick_rest(line, rest, raw)?;
+            if interval < MIN_TICK_INTERVAL {
+                return Err(ParseError::syntax(
+                    line,
+                    format!(
+                        "tick interval in '{raw}' is below the 200us minimum ({}ns)",
+                        interval.as_nanos()
+                    ),
+                ));
+            }
+            Ok(Some(ProbeSpec::Tick {
+                interval,
+                probename: name.to_owned(),
+            }))
         }
     }
 }
 
-fn parse_rate_or_star(line: Line, rest: &str, raw: &str) -> Result<Option<u64>, ParseError> {
+fn parse_rate_or_star(line: Line, rest: &str, raw: &str) -> Result<Option<RateHz>, ParseError> {
     if rest == "*" {
         return Ok(None);
     }
@@ -1219,43 +1314,64 @@ fn parse_rate_or_star(line: Line, rest: &str, raw: &str) -> Result<Option<u64>, 
     let hz: u64 = trimmed
         .parse()
         .map_err(|_| ParseError::syntax(line, format!("invalid rate in probe '{raw}'")))?;
-    if hz == 0 {
+    let Some(rate) = RateHz::new(hz) else {
         return Err(ParseError::syntax(
             line,
             format!("probe rate must be positive in '{raw}'"),
         ));
-    }
-    Ok(Some(hz))
+    };
+    Ok(Some(rate))
 }
 
-fn parse_tick_rest(line: Line, rest: &str, raw: &str) -> Result<u64, ParseError> {
-    if let Some(digits) = rest.strip_suffix("ns") {
-        return parse_positive_u64(line, digits, raw);
+fn parse_tick_rest(line: Line, rest: &str, raw: &str) -> Result<DurationNs, ParseError> {
+    if let Some(digits) = rest
+        .strip_suffix("nsec")
+        .or_else(|| rest.strip_suffix("ns"))
+    {
+        return Ok(DurationNs(parse_positive_u64(line, digits, raw)?));
     }
-    if let Some(digits) = rest.strip_suffix("us") {
+    if let Some(digits) = rest
+        .strip_suffix("usec")
+        .or_else(|| rest.strip_suffix("us"))
+    {
         let n = parse_positive_u64(line, digits, raw)?;
-        return n
-            .checked_mul(1_000)
-            .ok_or_else(|| ParseError::syntax(line, format!("tick interval overflow in '{raw}'")));
+        let ns = n.checked_mul(1_000).ok_or_else(|| {
+            ParseError::syntax(line, format!("tick interval overflow in '{raw}'"))
+        })?;
+        return Ok(DurationNs(ns));
     }
-    if let Some(digits) = rest.strip_suffix("ms") {
+    if let Some(digits) = rest
+        .strip_suffix("msec")
+        .or_else(|| rest.strip_suffix("ms"))
+    {
         let n = parse_positive_u64(line, digits, raw)?;
-        return n
-            .checked_mul(1_000_000)
-            .ok_or_else(|| ParseError::syntax(line, format!("tick interval overflow in '{raw}'")));
+        let ns = n.checked_mul(1_000_000).ok_or_else(|| {
+            ParseError::syntax(line, format!("tick interval overflow in '{raw}'"))
+        })?;
+        return Ok(DurationNs(ns));
     }
     if let Some(digits) = rest.strip_suffix("hz") {
         let hz = parse_positive_u64(line, digits, raw)?;
-        return Ok(1_000_000_000u64.checked_div(hz).unwrap_or(1).max(1));
+        let ns = 1_000_000_000u64.checked_div(hz).unwrap_or(1).max(1);
+        return Ok(DurationNs(ns));
     }
-    if let Some(digits) = rest.strip_suffix('s') {
+    if let Some(digits) = rest.strip_suffix("sec").or_else(|| rest.strip_suffix('s')) {
         let n = parse_positive_u64(line, digits, raw)?;
-        return n
-            .checked_mul(1_000_000_000)
-            .ok_or_else(|| ParseError::syntax(line, format!("tick interval overflow in '{raw}'")));
+        let ns = n.checked_mul(1_000_000_000).ok_or_else(|| {
+            ParseError::syntax(line, format!("tick interval overflow in '{raw}'"))
+        })?;
+        return Ok(DurationNs(ns));
+    }
+    if let Some(digits) = rest.strip_suffix("min").or_else(|| rest.strip_suffix('m')) {
+        let n = parse_positive_u64(line, digits, raw)?;
+        let ns = n.checked_mul(60_000_000_000).ok_or_else(|| {
+            ParseError::syntax(line, format!("tick interval overflow in '{raw}'"))
+        })?;
+        return Ok(DurationNs(ns));
     }
     let hz = parse_positive_u64(line, rest, raw)?;
-    Ok(1_000_000_000u64.checked_div(hz).unwrap_or(1).max(1))
+    let ns = 1_000_000_000u64.checked_div(hz).unwrap_or(1).max(1);
+    Ok(DurationNs(ns))
 }
 
 fn parse_positive_u64(line: Line, digits: &str, raw: &str) -> Result<u64, ParseError> {
@@ -1269,24 +1385,6 @@ fn parse_positive_u64(line: Line, digits: &str, raw: &str) -> Result<u64, ParseE
         ));
     }
     Ok(val)
-}
-
-fn builtin_var(name: &str) -> Option<Var> {
-    match name {
-        "cpu" => Some(Var::Cpu),
-        "pid" => Some(Var::Pid),
-        "tid" => Some(Var::Tid),
-        "execname" => Some(Var::Execname),
-        "probefunc" => Some(Var::Probefunc),
-        "probeprov" => Some(Var::Probeprov),
-        "probemod" => Some(Var::Probemod),
-        "probename" => Some(Var::Probename),
-        "arg0" => Some(Var::Arg0),
-        "arg1" => Some(Var::Arg1),
-        "caller" => Some(Var::Caller),
-        "timestamp" => Some(Var::Timestamp),
-        _ => None,
-    }
 }
 
 fn is_dtrace_provider(name: &str) -> bool {

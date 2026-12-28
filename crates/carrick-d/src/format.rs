@@ -1,11 +1,15 @@
-//! Text (dtrace-like) and fixed-form JSON rendering for [`RunOutput`] and [`DiffOutput`].
-use crate::diff::{DiffOutput, Direction};
-use crate::engine::{AggKey, KeyPart, RunOutput, escape_guest_text, i64_to_u64_wrapping};
+//! Text (dtrace-like, plus provenance) and fixed-form JSON rendering for [`RunOutput`] and
+//! [`DiffOutput`].
+use crate::diff::{DiffOutput, Direction, RunSummary};
+use crate::engine::{
+    AggKey, KeyPart, LostSummary, RunOutput, escape_guest_text, i64_to_u64_wrapping,
+};
 use std::cmp::Ordering;
 
 impl RunOutput {
-    /// Formats the run output as human-readable text matching DTrace's `-q` output layout.
-    pub fn to_text(&self) -> String {
+    /// Formats ONLY the `printf` and aggregation body in exact `dtrace -q` layout (for
+    /// byte-for-byte comparison with real `dtrace` records).
+    pub fn to_dtrace_text(&self) -> String {
         let mut out = String::new();
         for p in &self.prints {
             out.push_str(p);
@@ -19,8 +23,6 @@ impl RunOutput {
             if !table.rows.is_empty() {
                 let mut rows: Vec<(&AggKey, u64)> =
                     table.rows.iter().map(|(k, &v)| (k, v)).collect();
-                // DTrace prints aggregations sorted ascending by count (highest last),
-                // with equal-count integer keys ordered as unsigned 64-bit numbers.
                 rows.sort_by(|(ka, va), (kb, vb)| {
                     va.cmp(vb).then_with(|| cmp_agg_key_dtrace(ka, kb))
                 });
@@ -28,22 +30,56 @@ impl RunOutput {
                     format_agg_row(&mut out, key, count);
                 }
             }
+        }
+        out
+    }
+
+    /// Formats the full run output as human-readable text, including provenance (samples, duration,
+    /// rate, kernel id), errors, drops, lost samples, cut stacks, and truncation/timeout notices.
+    pub fn to_text(&self) -> String {
+        let mut out = self.to_dtrace_text();
+
+        for table in &self.tables {
             if table.dropped > 0 {
                 out.push_str(&format!(
-                    "dropped {} rows in {} (table limit {})\n",
-                    table.dropped, table.name, self.max_table_rows
+                    "dropped {} updates in {} (table limit {})\n",
+                    table.dropped, table.name, self.max_table_rows.0
                 ));
             }
         }
 
+        for err in &self.errors {
+            out.push_str(&format!("error: {err}\n"));
+        }
+
         if self.lost.total > 0 {
+            let denom = self.samples.total.saturating_add(self.lost.total);
+            let pct_tenths = if denom == 0 {
+                0
+            } else {
+                u128::from(u64::try_from(self.lost.total).unwrap_or(0))
+                    .saturating_mul(1000)
+                    .checked_div(u128::from(u64::try_from(denom).unwrap_or(1)))
+                    .unwrap_or(0)
+            };
+            let whole = pct_tenths.checked_div(10).unwrap_or(0);
+            let frac = pct_tenths.checked_rem(10).unwrap_or(0);
             out.push_str(&format!(
-                "lost {} samples (cpu={}, moved={}, list_changed={}, too_many_threads={})\n",
+                "lost {} samples ({whole}.{frac}% of {denom}: cpu_late={}, cpu_not_running={}, cpu_refused={}, moved={}, list_changed={}, too_many_threads={})\n",
                 self.lost.total,
-                self.lost.cpu,
+                self.lost.cpu_late,
+                self.lost.cpu_not_running,
+                self.lost.cpu_refused,
                 self.lost.moved,
                 self.lost.list_changed,
                 self.lost.too_many_threads
+            ));
+        }
+
+        if self.cut_stacks > 0 {
+            out.push_str(&format!(
+                "cut stacks: {} of {} samples\n",
+                self.cut_stacks, self.samples.total
             ));
         }
 
@@ -54,17 +90,58 @@ impl RunOutput {
             ));
         }
 
+        if self.output_truncated {
+            out.push_str("printf output truncated at byte limit\n");
+        }
+
         if self.timed_out {
-            let secs = self.timeout_ns.checked_div(1_000_000_000).unwrap_or(0);
+            let secs = self
+                .timeout
+                .as_nanos()
+                .checked_div(1_000_000_000)
+                .unwrap_or(0);
             out.push_str(&format!("ended after {secs}s limit (no exit)\n"));
         }
+
+        let rate_str = self
+            .sampled_rate
+            .map_or_else(|| "unknown".to_owned(), |r| r.to_string());
+        out.push_str(&format!(
+            "basis: samples={} (profile={}, waits={}, ready={}), duration={}, rate={}, kernel={}\n",
+            self.samples.total,
+            self.samples.profile,
+            self.samples.waits,
+            self.samples.ready,
+            self.duration,
+            rate_str,
+            self.kernel
+        ));
 
         out
     }
 
-    /// Formats the run output as deterministic, fixed-schema JSON (`schema: 1`).
+    /// Formats the run output as deterministic, fixed-schema JSON (`schema: 2`) with full
+    /// provenance.
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"schema\":1,\"exit_code\":");
+        let mut out = String::from("{\"schema\":2,\"kernel\":");
+        push_json_str(&mut out, &self.kernel.to_string());
+        out.push_str(&format!(
+            ",\"samples\":{{\"total\":{},\"profile\":{},\"waits\":{},\"ready\":{},\"custom\":{}}},\"duration_ns\":{},\"sampled_rate_hz\":",
+            self.samples.total,
+            self.samples.profile,
+            self.samples.waits,
+            self.samples.ready,
+            self.samples.custom,
+            self.duration.as_nanos()
+        ));
+        match self.sampled_rate {
+            Some(r) => out.push_str(&r.get().to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(&format!(
+            ",\"cut_stacks\":{},\"output_truncated\":{},\"exit_code\":",
+            self.cut_stacks, self.output_truncated
+        ));
         match self.exit_code {
             Some(c) => out.push_str(&c.to_string()),
             None => out.push_str("null"),
@@ -110,36 +187,41 @@ impl RunOutput {
             }
             push_json_str(&mut out, f);
         }
-        out.push_str(&format!(
-            "],\"lost\":{{\"total\":{},\"cpu\":{},\"moved\":{},\"list_changed\":{},\"too_many_threads\":{}}}}}",
-            self.lost.total,
-            self.lost.cpu,
-            self.lost.moved,
-            self.lost.list_changed,
-            self.lost.too_many_threads
-        ));
+        out.push_str("],\"lost\":");
+        push_json_lost(&mut out, &self.lost);
+        out.push('}');
         out
     }
 }
 
 impl DiffOutput {
-    /// Formats a before-against-after comparison as human-readable text.
+    /// Formats a before-against-after comparison as human-readable text with full provenance for
+    /// both runs and explicit "smaller than the noise" labels.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
+        out.push_str(&format!("noise rule: {}\n", self.noise_rule));
+        push_summary_line(&mut out, "before", &self.before);
+        push_summary_line(&mut out, "after", &self.after);
+
         for table in &self.tables {
             out.push_str(&format!(
-                "{} (before total {}, after total {})\n",
-                table.name, table.before_total, table.after_total
+                "{} (before {}/{}, after {}/{})\n",
+                table.name,
+                table.before_total,
+                table.before_denominator,
+                table.after_total,
+                table.after_denominator
             ));
             for row in &table.rows {
-                let tag = match row.direction {
-                    Direction::Grew => "+",
-                    Direction::Shrank => "-",
-                    Direction::Same => "=",
+                let (tag, note) = match row.direction {
+                    Direction::Grew => ("+", ""),
+                    Direction::Shrank => ("-", ""),
+                    Direction::Noise => ("~", " [smaller than the noise]"),
+                    Direction::Same => ("=", ""),
                 };
                 let key_text = format_key_inline(&row.key);
                 out.push_str(&format!(
-                    "  [{tag}] {key_text}: {} -> {} ({:+}, {} -> {}, {})\n",
+                    "  [{tag}] {key_text}: {} -> {} ({:+}, {} -> {}, {}){note}\n",
                     row.before_count,
                     row.after_count,
                     row.delta_count,
@@ -150,23 +232,51 @@ impl DiffOutput {
             }
             if table.before_dropped > 0 || table.after_dropped > 0 {
                 out.push_str(&format!(
-                    "  dropped in {}: before={}, after={}\n",
+                    "  dropped updates in {}: before={}, after={}\n",
                     table.name, table.before_dropped, table.after_dropped
                 ));
             }
         }
-        if self.before_lost.total > 0 || self.after_lost.total > 0 {
+        if self.before.lost.total > 0 || self.after.lost.total > 0 {
             out.push_str(&format!(
-                "lost samples: before={}, after={}\n",
-                self.before_lost.total, self.after_lost.total
+                "lost samples: before={} (late={}), after={} (late={})\n",
+                self.before.lost.total,
+                self.before.lost.cpu_late,
+                self.after.lost.total,
+                self.after.lost.cpu_late
+            ));
+        }
+        if self.before.cut_stacks > 0 || self.after.cut_stacks > 0 {
+            out.push_str(&format!(
+                "cut stacks: before={}, after={}\n",
+                self.before.cut_stacks, self.after.cut_stacks
+            ));
+        }
+        if !self.before.errors.is_empty() || !self.after.errors.is_empty() {
+            out.push_str(&format!(
+                "errors: before={}, after={}\n",
+                self.before.errors.len(),
+                self.after.errors.len()
+            ));
+        }
+        if self.before.timed_out || self.after.timed_out {
+            out.push_str(&format!(
+                "timed out: before={}, after={}\n",
+                self.before.timed_out, self.after.timed_out
             ));
         }
         out
     }
 
-    /// Formats a before-against-after comparison as deterministic, fixed-schema JSON (`schema: 1`).
+    /// Formats a before-against-after comparison as deterministic, fixed-schema JSON (`schema: 2`).
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"schema\":1,\"tables\":[");
+        let mut out = String::from("{\"schema\":2,\"noise_rule\":");
+        push_json_str(&mut out, self.noise_rule);
+        out.push_str(",\"before\":");
+        push_json_summary(&mut out, &self.before);
+        out.push_str(",\"after\":");
+        push_json_summary(&mut out, &self.after);
+        out.push_str(",\"tables\":[");
         for (ti, table) in self.tables.iter().enumerate() {
             if ti > 0 {
                 out.push(',');
@@ -174,8 +284,13 @@ impl DiffOutput {
             out.push_str("{\"name\":");
             push_json_str(&mut out, &table.name.0);
             out.push_str(&format!(
-                ",\"before_total\":{},\"after_total\":{},\"before_dropped\":{},\"after_dropped\":{},\"rows\":[",
-                table.before_total, table.after_total, table.before_dropped, table.after_dropped
+                ",\"before_denominator\":{},\"after_denominator\":{},\"before_total\":{},\"after_total\":{},\"before_dropped\":{},\"after_dropped\":{},\"rows\":[",
+                table.before_denominator,
+                table.after_denominator,
+                table.before_total,
+                table.after_total,
+                table.before_dropped,
+                table.after_dropped
             ));
             for (ri, row) in table.rows.iter().enumerate() {
                 if ri > 0 {
@@ -184,6 +299,7 @@ impl DiffOutput {
                 let dir = match row.direction {
                     Direction::Grew => "grew",
                     Direction::Shrank => "shrank",
+                    Direction::Noise => "smaller than the noise",
                     Direction::Same => "same",
                 };
                 out.push_str("{\"key\":");
@@ -200,12 +316,76 @@ impl DiffOutput {
             }
             out.push_str("]}");
         }
-        out.push_str(&format!(
-            "],\"before_lost\":{},\"after_lost\":{}}}",
-            self.before_lost.total, self.after_lost.total
-        ));
+        out.push_str("]}");
         out
     }
+}
+
+fn push_summary_line(out: &mut String, label: &str, s: &RunSummary) {
+    let rate_str = s
+        .sampled_rate
+        .map_or_else(|| "unknown".to_owned(), |r| r.to_string());
+    out.push_str(&format!(
+        "{label}: samples={}, duration={}, rate={}, lost={}, cut_stacks={}, errors={}, kernel={}\n",
+        s.samples.total,
+        s.duration,
+        rate_str,
+        s.lost.total,
+        s.cut_stacks,
+        s.errors.len(),
+        s.kernel
+    ));
+}
+
+fn push_json_summary(out: &mut String, s: &RunSummary) {
+    out.push_str("{\"kernel\":");
+    push_json_str(out, &s.kernel.to_string());
+    out.push_str(&format!(
+        ",\"samples\":{{\"total\":{},\"profile\":{},\"waits\":{},\"ready\":{},\"custom\":{}}},\"duration_ns\":{},\"sampled_rate_hz\":",
+        s.samples.total,
+        s.samples.profile,
+        s.samples.waits,
+        s.samples.ready,
+        s.samples.custom,
+        s.duration.as_nanos()
+    ));
+    match s.sampled_rate {
+        Some(r) => out.push_str(&r.get().to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(&format!(
+        ",\"cut_stacks\":{},\"timed_out\":{},\"output_truncated\":{},\"lost\":",
+        s.cut_stacks, s.timed_out, s.output_truncated
+    ));
+    push_json_lost(out, &s.lost);
+    out.push_str(",\"errors\":[");
+    for (i, e) in s.errors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, e);
+    }
+    out.push_str("],\"prints\":[");
+    for (i, p) in s.prints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, p);
+    }
+    out.push_str("]}");
+}
+
+fn push_json_lost(out: &mut String, lost: &LostSummary) {
+    out.push_str(&format!(
+        "{{\"total\":{},\"cpu_late\":{},\"cpu_not_running\":{},\"cpu_refused\":{},\"moved\":{},\"list_changed\":{},\"too_many_threads\":{}}}",
+        lost.total,
+        lost.cpu_late,
+        lost.cpu_not_running,
+        lost.cpu_refused,
+        lost.moved,
+        lost.list_changed,
+        lost.too_many_threads
+    ));
 }
 
 fn cmp_agg_key_dtrace(a: &AggKey, b: &AggKey) -> Ordering {
@@ -214,6 +394,7 @@ fn cmp_agg_key_dtrace(a: &AggKey, b: &AggKey) -> Ordering {
             (KeyPart::Int(x), KeyPart::Int(y)) => {
                 i64_to_u64_wrapping(*x).cmp(&i64_to_u64_wrapping(*y))
             }
+            (KeyPart::Uint(x), KeyPart::Uint(y)) => x.cmp(y),
             _ => ka.cmp(kb),
         };
         if ord != Ordering::Equal {
@@ -237,12 +418,9 @@ fn format_agg_row(out: &mut String, key: &AggKey, count: u64) {
                         }
                     }
                 }
-                KeyPart::Int(n) => {
-                    out.push_str(&format!(" {n:>8}\n"));
-                }
-                KeyPart::Str(s) => {
-                    out.push_str(&format!("  {}\n", escape_guest_text(s)));
-                }
+                KeyPart::Int(n) => out.push_str(&format!(" {n:>8}\n")),
+                KeyPart::Uint(u) => out.push_str(&format!(" {u:>8}\n")),
+                KeyPart::Str(s) => out.push_str(&format!("  {}\n", escape_guest_text(s))),
             }
         }
         out.push_str(&format!(" {count:>16}\n"));
@@ -251,9 +429,8 @@ fn format_agg_row(out: &mut String, key: &AggKey, count: u64) {
 
     for part in &key.0 {
         match part {
-            KeyPart::Int(n) => {
-                out.push_str(&format!(" {n:>8}"));
-            }
+            KeyPart::Int(n) => out.push_str(&format!(" {n:>8}")),
+            KeyPart::Uint(u) => out.push_str(&format!(" {u:>8}")),
             KeyPart::Str(s) => {
                 let escaped = escape_guest_text(s);
                 out.push_str(&format!("  {escaped:<50}"));
@@ -273,6 +450,7 @@ fn format_key_inline(key: &AggKey) -> String {
         .iter()
         .map(|part| match part {
             KeyPart::Int(n) => n.to_string(),
+            KeyPart::Uint(u) => u.to_string(),
             KeyPart::Str(s) => escape_guest_text(s),
             KeyPart::Stack(frames) => {
                 if frames.is_empty() {
@@ -298,6 +476,7 @@ fn push_json_key(out: &mut String, key: &AggKey) {
         }
         match part {
             KeyPart::Int(n) => out.push_str(&n.to_string()),
+            KeyPart::Uint(u) => out.push_str(&u.to_string()),
             KeyPart::Str(s) => push_json_str(out, s),
             KeyPart::Stack(frames) => {
                 out.push('[');
