@@ -1,6 +1,6 @@
 //! Standard input, with a host that brings bytes when a test says so, or never. The kernel is the one that ships, on the fake
 //! CPU. The programs are the toy's.
-use carrick_arch::{PAGE, Pages, Rights, Ticks, UserVa, VaRange};
+use carrick_arch::{CpuId, PAGE, Pages, Rights, Ticks, UserVa, VaRange};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Personality, Process,
     ProcessRole, Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
@@ -25,7 +25,7 @@ use carrick_sync::{
 use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, bytes_of,
 };
-use std::{iter, sync::Mutex};
+use std::{collections::VecDeque, iter, sync::Mutex};
 
 /// The toy's second page, and where that ends.
 const BUFFER: u64 = CODE + 4096;
@@ -250,6 +250,57 @@ fn only_one_copies_at_a_time() {
             let all = String::from_utf8_lossy(&all);
             assert_eq!(all, wanted, "other bytes came out: {round}");
         }
+        stop(host)
+    })
+}
+/// The host answers one request just as the CPU is about to ring for another one. By then the CPU has looked for answers, and it has to
+/// look again. Nothing else ever comes: the second request has no answer. So if the CPU cleared its note only now, the first program would
+/// wait for ever.
+///
+/// The second request is the report of a container that is over. After any other one a program runs, or the CPU leaves the last one's
+/// space, and then it looks once more anyway.
+#[test]
+fn an_answer_as_its_cpu_rings_is_heard() {
+    alone("an_answer_as_its_cpu_rings_is_heard", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(ROOM));
+        // One answer at a time, and only once the kernel sleeps. So none meets a CPU that is still about to look, but for the one below.
+        let mut only = |host: &mut Host, is_it: fn(&Request) -> bool| {
+            let (mut asked, mut it) = (VecDeque::new(), None);
+            loop {
+                asked.extend(iter::from_fn(|| host.next_request()));
+                if let Some(at) = asked.iter().position(|one| is_it(&one.request)) {
+                    it = asked.remove(at)
+                }
+                match asked.pop_front() {
+                    Some(another) => slow.take(host, another),
+                    None => return it.expect("nobody has heard the answer"),
+                }
+            }
+        };
+        assert!(host.next_request().is_none(), "it wants only a command");
+        launch(&mut host, 1, [1, 0, 0], &code(&[copy(BUFFER, 100), LEAVE]));
+        let recv = only(&mut host, |one| matches!(one, Request::Recv { .. }));
+        launch(&mut host, 2, [1, 0, 0], &code(&[LEAVE]));
+        let close = only(&mut host, |one| matches!(one, Request::Close { .. }));
+        host.hold_bell(CpuId(0));
+        host.answer(close, DONE);
+        assert!(
+            host.next_request().is_none(),
+            "the host mustn't hear of it yet"
+        );
+        assert!(host.is_about_to_ring(CpuId(0)), "it has nothing to say");
+        host.brings(recv, b"1");
+        host.let_go_bell(CpuId(0));
+        // The report stays without an answer.
+        let report = host.next_request().expect("the second one is over");
+        let is_over =
+            |one: &Request| matches!(one, Request::Report { job, news: EXITED } if job.0 == 2);
+        assert!(is_over(&report.request), "{report:?}");
+        let close = only(&mut host, |one| matches!(one, Request::Close { .. }));
+        host.answer(close, DONE);
+        host.answer(report, DONE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)));
         stop(host)
     })
 }

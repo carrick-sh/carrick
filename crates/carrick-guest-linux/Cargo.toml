@@ -30,6 +30,7 @@ carrick-ladder.workspace = true
 # It packs their images.
 carrick-linux.workspace = true
 carrick-model.workspace = true
+loom.workspace = true
 
 # On the host it knows both, for its tests.
 [target.'cfg(any(target_arch = "aarch64", not(target_os = "none")))'.dependencies]

@@ -17,7 +17,11 @@ use super::{
 use carrick_kernel::{Cx, Process};
 use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::Ref;
-use std::cell::Cell;
+use loom::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
+use std::{cell::Cell, sync::Arc};
 
 carrick_kernel::scenarios! {
     a_kill_of_everybody = a_kill_of_everybody::<ONE>, None;
@@ -44,8 +48,16 @@ fn a_kill_of_everybody<const ONE: bool>() {
     let parent = launch(kernel::<ONE>(), |cx, its| {
         let child = its.fork(cx, makes_a_step::<ONE>);
         let member = its.member().clone();
-        beside::<ONE>(move || end_all(&member, &mut top()));
+        // Whoever finds this set knows all that was done before it.
+        let ended = Arc::new(AtomicBool::new(false));
+        let is_over = ended.clone();
+        beside::<ONE>(move || {
+            end_all(&member, &mut top());
+            is_over.store(true, Release)
+        });
+        let ended = ended.load(Acquire);
         if its.commit(&mut cx.at, child).is_ok() {
+            assert!(!ended, "a process forks after its end");
             CHILDREN.set([1, 0]);
             join_all::<ONE>();
             beside::<ONE>(run_the_last::<ONE>)

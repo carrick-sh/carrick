@@ -159,6 +159,7 @@ dependencies = [
  "carrick-sync",
  "carrick-wire",
  "libc",
+ "loom",
 ]
 
 [[package]]
