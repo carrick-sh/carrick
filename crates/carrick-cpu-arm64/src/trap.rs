@@ -192,6 +192,9 @@ mod tests {
             assert_eq!(fault(class), Some(Trap::Fault(want)), "{class:#x}");
         }
         let unaligned = from_user(syndrome(0x24, ALIGNMENT), 5, 0);
-        assert_eq!(unaligned, Some(Trap::Fault(UserFault::Unaligned { va: Some(5) })));
+        assert_eq!(
+            unaligned,
+            Some(Trap::Fault(UserFault::Unaligned { va: Some(5) }))
+        );
     }
 }

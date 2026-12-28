@@ -160,7 +160,7 @@ fn an_older_mistake_that_is_masked_doesnt_count() {
 
 #[test]
 fn each_mistake_has_its_signal_on_arm64() {
-    let mistake = |trouble| says(arm64_impl::mistake(AT.into(), trouble));
+    let mistake = |trouble| says(arm64_impl::mistake(AT.into(), trouble, BEFORE));
     let class = |class: u64, rest: u64| class << 26 | 1 << 25 | rest;
     let cpu = |fault, cause| Trouble::Cpu(fault, Cause(cause));
     let data = class(0x24, 7);
@@ -182,16 +182,18 @@ fn each_mistake_has_its_signal_on_arm64() {
         cause: Cause(data),
     };
     assert_eq!(mistake(past), wants(7, 2, TOUCHED, data, TOUCHED));
-    // Our kernel has something there, and nobody hears of it.
+    // One fixed level, whatever the CPU says.
     let out = UserFault::OutOfReach {
         va: !0xff,
         access: Access::Read,
     };
-    let [there, nothing] = [0b00_1111, 0b00_0111].map(|kind| class(0x24, kind));
-    assert_eq!(
-        mistake(cpu(out, there)),
-        wants(11, 1, !0xff, nothing, !0xff)
-    );
+    for kind in [0b00_1111, 0b00_0101] {
+        assert_eq!(
+            mistake(cpu(out, class(0x24, kind))),
+            wants(11, 1, !0xff, class(0x24, 0b00_0100), !0xff),
+            "one fixed level: {kind:#b}"
+        )
+    }
     let unaligned = UserFault::Unaligned { va: Some(TOUCHED) };
     for (class, shown) in [
         (class(0x24, 0b10_0001), TOUCHED),
@@ -205,7 +207,6 @@ fn each_mistake_has_its_signal_on_arm64() {
     }
     for (fault, cause, signal, code) in [
         (UserFault::Undefined, class(0, 0), 4, 1),
-        (UserFault::Breakpoint, class(0x3c, 1000), 5, 1),
         // Nobody has asked these two.
         (UserFault::Step, class(0x32, 0), 5, 2),
         (UserFault::Float, class(0x2c, 1 << 23 | 1 << 1), 8, 3),
@@ -217,4 +218,7 @@ fn each_mistake_has_its_signal_on_arm64() {
             "what the frame shows: {fault:?}"
         );
     }
+    let breakpoint = cpu(UserFault::Breakpoint, class(0x3c, 1000));
+    let want = wants(5, 1, AT, BEFORE.cause.0, 0);
+    assert_eq!(mistake(breakpoint), want, "a breakpoint");
 }

@@ -90,6 +90,10 @@ carrick_wire::mistakes! {
     NobodyKnowsTheLastFault => ["carrick-ladder cases_that_run_already" says "after_a_fault: not as on Linux"];
     /// On x86-64 the error code of a mistake in the kernel's half says whether our kernel has something there.
     TheKernelsHalfIsEmpty => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_x86" says "the kernel's half"];
+    /// On arm64 a breakpoint takes away what the CPU said about the thread's last mistake.
+    ABreakpointIsTheLastFault => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "a breakpoint"];
+    /// On arm64 a frame has another level than Linux's for an address outside of the program's half.
+    AnotherLevelOutside => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "one fixed level"];
     /// On arm64 a frame has a syndrome for an instruction that doesn't exist.
     EachMistakeHasASyndrome => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "what the frame shows"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.

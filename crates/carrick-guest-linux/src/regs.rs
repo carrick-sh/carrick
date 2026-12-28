@@ -622,8 +622,9 @@ mod arm64_impl {
     }
     /// Which signal a mistake is on arm64, and what is behind it: see [`LinuxRegs::mistake`]. `at` is where the program is.
     ///
-    /// A frame has a syndrome only if the mistake is about memory or alignment.
-    pub(super) fn mistake(at: Word, trouble: Trouble) -> Mistake {
+    /// A frame has a syndrome only if the mistake is about memory or alignment. After a breakpoint it still has the last one, and after any
+    /// other mistake none *(record: `after_a_fault`)*.
+    pub(super) fn mistake(at: Word, trouble: Trouble, before: LastFault) -> Mistake {
         let says_nothing = |signal, code, cause| Mistake {
             signal,
             code,
@@ -637,7 +638,8 @@ mod arm64_impl {
                 LastFault::NONE
             },
         };
-        const NOTHING_THERE: u64 = 0b0001;
+        /// What a syndrome says of an address outside of the program's half: nothing is there, at level 0 *(record: `after_a_fault`)*.
+        const OUTSIDE: u64 = 0b00_0100;
         const NOT_ALLOWED: u64 = 0b0011;
         let because = |cause: Cause, why| Cause(cause.0 & !(0b1111 << 2) | why << 2);
         match trouble {
@@ -652,9 +654,14 @@ mod arm64_impl {
             }
             Trouble::PastTheEnd { va, cause, .. } => Mistake::past_the_end(va, cause),
             Trouble::Cpu(fault, cause) => match fault {
-                // Nobody hears whether our kernel has something there.
+                // One fixed level for an address outside of the program's half, as Linux has it.
                 UserFault::OutOfReach { va, .. } => {
-                    Mistake::out_of_reach(va, because(cause, NOTHING_THERE))
+                    let changed = if wrong!(AnotherLevelOutside) {
+                        0b11_1100
+                    } else {
+                        0b11_1111
+                    };
+                    Mistake::out_of_reach(va, Cause(cause.0 & !changed | OUTSIDE))
                 }
                 UserFault::Unaligned { va } => {
                     /// Memory that the program reads or writes. The others are the stack pointer and the program counter.
@@ -674,7 +681,14 @@ mod arm64_impl {
                         },
                     }
                 }
-                UserFault::Breakpoint => says_nothing(Signal::SIGTRAP, SigCode::TRAP_BRKPT, cause),
+                UserFault::Breakpoint => Mistake {
+                    shows: if wrong!(ABreakpointIsTheLastFault) {
+                        LastFault::NONE
+                    } else {
+                        before
+                    },
+                    ..says_nothing(Signal::SIGTRAP, SigCode::TRAP_BRKPT, cause)
+                },
                 UserFault::Step => says_nothing(Signal::SIGTRAP, SigCode::TRAP_TRACE, cause),
                 UserFault::Float => says_nothing(Signal::SIGFPE, code_of_a_float(cause.0), cause),
                 // The last three are x86-64's.
@@ -749,8 +763,8 @@ mod arm64_impl {
         fn goes_on_at(&mut self, at: UserVa) {
             self.pc = at.get()
         }
-        fn mistake(&self, trouble: Trouble, _: &Self::Extra, _: LastFault) -> Mistake {
-            mistake(self.pc.into(), trouble)
+        fn mistake(&self, trouble: Trouble, _: &Self::Extra, before: LastFault) -> Mistake {
+            mistake(self.pc.into(), trouble, before)
         }
         fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
             abi::frame_below(chosen)
