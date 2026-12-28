@@ -1,7 +1,7 @@
 {
   "program": "exit_group",
   "arch": "aarch64",
-  "program_sha256": "f6e897f35230b9b8769aa71e7c61f5bab05682365ee428ac0751e3423318ec40",
+  "program_sha256": "32c7cbb15be2be1baccf2af85f06e5e191a3b1c93aa7f8c2bc2c66931b9fe654",
   "args": [
     "together"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "dfa712b4ba08c5f8bd568dbd5604c0bfd7aa4cfb14e37f61b6a7873774046b22",
+    "by_sha256": "a6e7961144f1ebfd473fb05ae2ecb12526b7d9d5d6229a7862164d45e8f84d34",
     "noticed": [
       64,
       98,

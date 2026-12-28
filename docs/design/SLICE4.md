@@ -1137,15 +1137,32 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 
 **What is decided** (director, 2026-12-27):
 
-1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU would keep a few free pages (#5295, paused and not on `main`). When it lands, the rows of `touches` are measured again, and this slice doesn't wait for that.
+1. **The free frames get no lock of their own.** Fewer holds take its place: each CPU would keep a few free pages (#5295, paused and not on `main`). When it lands, the rows of `touches` are measured again, and this slice doesn't wait for that. It stays paused for now: what shells and readers of small files wait for is mostly the kernel's heap for small pieces, which has the same level (`reads-8`: 53% of the CPU time against 14% for free frames, measured with counters). That gets a trace first.
 2. **If a lock is split, `ObjectL` goes first.** Pairs that wake each other wait at the gates and the run queue, and are still faster than in Docker. Short calls on pipes are not: programs that have nothing to do with each other slow each other down. `sort`, which this slice is about, waits 1%.
 3. **The design's second rule says split:** eight processes with a pipe each get under 3 times the rate of one. The first can't be asked yet, because it's about the stress, and that comes with slice 5. But most rows with 8 CPUs wait over 10%.
 
 **This slice may close with the row in bold over the limit** (owner, 2026-12-27, #5146). The owner decided that with 9.6 in view, and confirmed it on the same day with 24. A slice can't close with a test that takes more than four times as long as in Docker, and this one takes 24 times as long. It's an exception for this one test, and the limit itself stays.
 
-**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds: first fewer holds for each byte, then a lock of its own for `ObjectL`. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
+**The condition:** making this test fast is the first speed work of slice 5, and `bytes-8-alone` is its yardstick. That's the row in bold: eight processes, each with a pipe of its own. The program for it is on the branch `measure/lock-share`, and that work brings it to `main`. A plan is reviewed before anybody builds. **It's fast enough** when it gets 3 times the rate of one, which is the design's own rule, and takes less than twice Docker's time. The alarm stays too: slice 5 can't close while the lock is over its mark.
 
-**What these numbers don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
+**The order of that work** (director, 2026-12-28, #5146):
+
+1. **First the split:** each lock of `ObjectL` and of `NodeL` becomes a lock of its own, and all others stay one. It lands only with its loom models, and with a list of every `Relaxed` outside `carrick-sync` that says what makes each one safe without the one lock. A pass on an M4 replaces neither.
+2. **Then one kept page in each pipe,** for its next write. An empty pipe may keep it, also when memory is short. But it counts as in use for whoever the pipe belongs to, so that a limit on memory sees it, and a pipe that nobody has written to has none.
+3. **Nothing else until a number asks for it.** That goes for a pipe's turn as one atomic step, for fewer words to a pipe's two sides, and for free pages at each CPU.
+
+Trials on branches that never land say why. Each number is the median of one turn of ten runs, on KVM on x86-64, without counters:
+
+| `bytes-8-alone` | seconds | times Docker's median | rate against one |
+|---|---|---|---|
+| `main` | 7.98, 8.93, 8.98 | 12.7, 20.0, 25.0 | 0.3 |
+| the kept page without the split | 6.04, 6.21 | 16.6, 16.3 | 0.3 |
+| the split | 2.41, 2.43, 2.36 | 6.3, 5.4, 6.6 | 0.8 to 1.0 |
+| **the split and the kept page** | **0.20, 0.22** | **0.72, 0.65** | **7.3 to 7.5** |
+
+Others had some of our CPUs in the first two turns of `main` and in the second one of the split. No loom ran on these branches, so they say what the steps bring, and not that they are right.
+
+**What the numbers of 2026-12-27 don't say.** Other machines on the same host took part of the CPU time, in some turns up to half of it, and a CPU that is stopped with the lock in its hands makes all others wait. So they tell "far over 10%" from "near it", and no more. The counters cost time too: one process that passes bytes alone took 1.6 times as long with them, so the shares are too high by some amount. `contended` and `sort` were too disturbed to say whether they stay under twice Docker's time.
 
 **What wasn't measured, and when it is:** `storm` belongs to the stress of slice 5. A Mac's row of `bytes-8-alone` comes with slice 5's work on it. Neither has to be there before this slice closes. Bare KVM isn't needed: carrick and Docker are compared in the same virtual machine (owner, 2026-12-26).
 
@@ -1166,7 +1183,17 @@ So the second reading fails by far. Nobody sleeps there, and no two of its proce
 
 *Done when* every place in `first_thread`, `first_mutex`, `lent` and `replaced` has been tried, both ways.
 
-**How it was built (2026-12-27).** `replaced` is called `execve_threads`. A program comes to thousands of places, and most are alike: the same thread, about the same call, at the same step. `stumble.rs` lists these kinds by itself, sends a run to the first place of each, and names any kind that it has left out (`EACH_KIND`).
+**How it was built (2026-12-27).** `replaced` is called `execve_threads`. Two tests in `stumble.rs` do nothing else: on one CPU they go to each place that these programs come to, once without memory and once with a wait that takes a while. No time slice ends there, so a program runs the same way each time, and a run that misses its place is an error. The facts of a program say that it is one of them (`Stumbles::EachPlaceToo`). Those cases that wait for slice 5 aren't among them. Some others can't be, and there is another case for each of these:
+
+- `execve_threads together` has about 60,000 places. Each of its six pairs is also a case of its own with one round. In two of them the other thread kills the process or ends it. `another_thread_ends_an_exec_at_its_waits` makes that come in the middle of the `execve`, at each place where that waits.
+- `execve_threads` and `execve_threads fails` have a thread that computes for as long as the others want something, so slices have to end. `execve_threads takes-turns` and `execve_threads fails-in-turns` ask the same, but that thread gives way again and again, and nobody looks at a clock.
+- `first_mutex` waits at the same few places hundreds of times. `first_mutex briefly` has the same threads and the same lock, and adds 4,004 times.
+
+**What isn't tried for certain:**
+
+- *An `execve` that lacks memory at the moment when another thread ends the process.* Each is tried alone, and for a `fork` both at once.
+- *A place that comes up only with two CPUs, or only if the threads come in a rare order.* The list is made by one run on one CPU, so nobody names these. With two CPUs, chance picks a few places among them: `memory_may_run_out_anywhere` and `every_wait_may_take_a_while`. The models and `tests/fake_linux` make some of these meetings happen.
+- *Memory that is missing for good from one place on.* The same two tests try that as time allows.
 
 ---
 
