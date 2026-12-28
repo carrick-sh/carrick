@@ -217,8 +217,8 @@ static ALL: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(V
 /// `dtrace` counts these: CPU, place, return address.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn carrick_guest_at(cpu: u32, pc: u64, lr: u64) {
-    std::hint::black_box((cpu, pc, lr));
+pub extern "C" fn carrick_guest_at(cpu: u32, pc: u64, lr: u64, x0: u64) {
+    std::hint::black_box((cpu, pc, lr, x0));
 }
 /// Every 2 ms, for all CPUs. The hypervisor writes the words whenever the host interrupts a CPU, and `dtrace`'s timer does that.
 fn watch() {
@@ -230,7 +230,8 @@ fn watch() {
                 for (cpu, pc, lr) in ALL.lock().unwrap().iter() {
                     // SAFETY: a CPU takes its words out of the list before it goes.
                     let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
-                    carrick_guest_at(*cpu, read(*pc), read(*lr));
+                    // X0 is 30 registers before X30. In the lock's wait it's the lock.
+                    carrick_guest_at(*cpu, read(*pc), read(*lr), read(*lr - 240));
                 }
             }
         });
