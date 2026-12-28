@@ -3113,6 +3113,9 @@ impl<S: Sys> Children<S> {
             return None;
         }
         let pid = match wants.whom {
+            Means::One(pid) if wrong!(ANumberThatIsntThereIsTheNext) => {
+                *self.all.starting_at(&pid)?.0
+            }
             Means::One(pid) => pid,
             Means::Group(group) => self.first(Some(group), Half::Over, wants)?,
             Means::All => self.first(None, Half::Over, wants)?,

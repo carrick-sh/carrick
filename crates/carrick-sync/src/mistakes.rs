@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::a_wake_that_is_over"
             says "I9: the wake counts don't add up"];
     /// Claimed under the lock, and handed its result after it.
+    ///
+    /// The token test needs no luck for this: whoever takes the token lets the other one go in its own wait, and there nobody hands over the
+    /// result. Only a later change of the state does.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
             says "I3: the result doesn't match the winner",

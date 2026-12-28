@@ -182,6 +182,10 @@ carrick_wire::mistakes! {
     /// Somebody else has done the last step for a process that ends. Its parent waits for it, and a new process gets its number. The first
     /// one then takes that one for itself, and out of the family.
     ANumberIsEnough => ["carrick-guest-linux family::tests::leaving_is_one_step" says "and it hasn't ended"];
+    /// Somebody waits for a process that isn't its child, and gets the child with the next number.
+    ANumberThatIsntThereIsTheNext => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "sees of One(",
+        "carrick-guest-linux family::tests::what_happens_while_somebody_looks_for_an_heir" says "sees of One("];
     /// While any parent leaves process 1 its children, no wait of that one finds anybody. If one parent ends after the other, it never
     /// gets its own child (#4722). No program can see that any more, because whoever finds nobody first helps the parent to its end.
     WaitsStandStillMeanwhile => [
