@@ -23,6 +23,10 @@ use shared_signals::*;
 const PR_SET_PDEATHSIG: u64 = 1;
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
 const SIGNAL: u64 = 34;
+const SA_RESTART: u64 = 0x1000_0000;
+const P_PID: u64 = 1;
+const WEXITED: u64 = 4;
+const WNOWAIT: u64 = 1 << 24;
 
 /// What all of these processes have together.
 #[repr(C)]
@@ -35,6 +39,10 @@ struct Together {
     heard: [AtomicUsize; 4],
     /// The numbers of the process and of its second thread.
     second: [AtomicUsize; 2],
+    /// The process that the threads are in.
+    parent: AtomicUsize,
+    /// One of its children has ended, and none should before it does.
+    lost: AtomicUsize,
 }
 static PLACE: AtomicUsize = AtomicUsize::new(0);
 fn all() -> &'static Together {
@@ -100,22 +108,42 @@ fn process(stays: u64) -> ! {
         step(4);
         exit(0)
     }
+    extern "C" fn one_is_lost(_: i32) {
+        all().lost.store(1, Ordering::SeqCst)
+    }
+    let handler = one_is_lost as *const () as u64;
+    let flags = SA_RESTORER | SA_RESTART;
+    Action {
+        handler,
+        flags,
+        ..Action::heard(0)
+    }
+    .set(SIGCHLD);
     makes(OF_THE_FIRST, stays);
     Thread::new(the_third, stays);
     Thread::new(the_second, stays);
     step(3);
     leave(0)
 }
-/// This process can't see all that could go wrong with the others: a child may be refused memory and end, and then it never says anything. So it
-/// stops after ten seconds, and nobody waits for ever.
+/// Whether somebody has ended who shouldn't have, because there was no memory. Then nobody has to wait for what never comes.
+fn somebody_is_lost() -> bool {
+    const WITHOUT_TAKING: u64 = WNOWAIT | WNOHANG | WEXITED;
+    let mut news = [0u32; 32];
+    let parent = all().parent.load(Ordering::SeqCst) as u64;
+    let args = [P_PID, parent, &raw mut news as u64, WITHOUT_TAKING, 0];
+    // It has ended, and not with 0.
+    let is_wrong = call(WAITID, args) == 0 && news[2] != 0 && news[6] != 0;
+    is_wrong || all().lost.load(Ordering::SeqCst) != 0
+}
+/// If it takes ten seconds, something else is wrong, and this stops too.
 #[track_caller]
 fn soon(is_so: impl Fn() -> bool) {
     let end = time_by(MONOTONIC) + 10_000_000_000;
-    until(|| is_so() || time_by(MONOTONIC) > end);
+    until(|| is_so() || somebody_is_lost() || time_by(MONOTONIC) > end);
     if !is_so() {
         // The others go on to their ends.
         all().step.store(usize::MAX, Ordering::SeqCst);
-        stop(b"  nothing has come for so many seconds: ", 10)
+        stop(b"  somebody is lost: ", somebody_is_lost().into())
     }
 }
 /// This step comes, and these children hear of it. Then this says what all have heard so far.
@@ -210,6 +238,7 @@ fn main(start: Start) {
         process(stays.0)
     }
     stays.close();
+    all().parent.store(parent as usize, Ordering::SeqCst);
     soon(|| all().ready.load(Ordering::SeqCst) == 4);
     title(b"three threads have children, which want a signal when their parent dies");
     goes(1, b"  the second thread leaves", &[OF_THE_SECOND]);
