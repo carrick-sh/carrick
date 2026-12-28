@@ -10,7 +10,9 @@ use crate::{
 };
 use carrick_arch::{Arch, CpuId};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
+use carrick_sync::{
+    At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, Owed, SpinLock, State,
+};
 use carrick_wire::{
     Count, CpuRings, Event, News, Reply, Request, SLOTS, Slot, SlotId, SlotTable, Span, StreamId,
     TraceRing, check, index, low_half, must, stop, wrong,
@@ -30,6 +32,8 @@ pub struct Ground<S: Sys> {
     /// The one lock under every spinlock.
     pub lock: &'static SpinLock<S>,
     pub requests: &'static Requests<S>,
+    /// The latest moment that any CPU has called over. It's there before the kernel, because each CPU's clock says so there.
+    pub owed: &'static Owed<S>,
     /// The first CPU's. The others' follow it, one for each CPU.
     pub rings: NonNull<TraceRing>,
 }

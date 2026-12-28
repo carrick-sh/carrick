@@ -1,14 +1,16 @@
 //! A page that shows the time, beside whoever hears from the kernel what time it is (#5402). The clocks, the sleep, the page and the wall's
 //! setting are the real ones. Each CPU's counter is a number that the scenario gives it, so one can be behind.
 //!
-//! **What it can't see:** halves of a store, because loom has none. A personality that writes a time in two pieces has a test of its own.
-use super::platform::{Loom, Seat, World, cpu, go, join, top, whole};
+//! **What it can't see:** a store that some CPU makes in two steps, because loom has none. Here the first two of the three halves of a number
+//! come in one step, as all CPUs promise it at a multiple of 8.
+use super::platform::{Atom, Loom, Seat, World, cpu, go, join, top, whole};
 use crate::{
     ClockFace, ClockPage,
+    clock_page::in_order,
     time::{Now, Times, WallWaiters},
 };
-use carrick_sync::{Ended, Gate, ObjectL, Owed, Ticks, Until};
-use carrick_wire::{Setting, Shared, WallClock, WallTime, WallVersion};
+use carrick_sync::{Clock, Ended, Gate, ObjectL, Owed, Ticks, Until};
+use carrick_wire::{Setting, Shared, WallClock, WallTime, WallVersion, low_half};
 use loom::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering, fence},
@@ -23,6 +25,7 @@ scenarios! {
     two_doors_beside_a_reader = two_doors::<ONE>, Some(3), Some(3);
     a_call_beside_a_door = call_beside_a_door::<ONE>, None, None;
     the_wall_is_set_between_two_doors = wall_between_doors::<ONE>, None, None;
+    three_halves_beside_a_reader = three_halves::<ONE>, None, None;
 }
 
 /// A counter with a tick for each nanosecond.
@@ -146,7 +149,7 @@ const EARLY: &str = "the page is older than the end of a sleep";
 /// A thread sleeps, and goes on at a CPU whose counter isn't there yet.
 fn sleep_ends_elsewhere<const ONE: bool>() {
     let machine = Machine::<ONE>::new();
-    let world = World::owing(machine.owed);
+    let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let first = go!([world] {
         let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
@@ -159,7 +162,7 @@ fn sleep_ends_elsewhere<const ONE: bool>() {
 /// The CPU's clock is past its end already when it joins that. So no timer ever fires.
 fn sleep_is_over<const ONE: bool>() {
     let machine = Machine::<ONE>::new();
-    let world = World::owing(machine.owed);
+    let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
     sleeps(&world, end, 0);
@@ -171,7 +174,7 @@ fn sleep_is_over<const ONE: bool>() {
 /// sleep's end.
 fn sleep_ends_beside_a_door<const ONE: bool>() {
     let machine = Machine::<ONE>::new();
-    let world = World::owing(machine.owed);
+    let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = OLD + 100;
     let other = go!([machine] machine.door(end - 50));
     let first = go!([world] {
@@ -186,7 +189,7 @@ fn sleep_ends_beside_a_door<const ONE: bool>() {
 /// The CPU whose timer fires goes on with a program too, and writes the page. The one that has slept may find it written.
 fn its_cpu_writes_first<const ONE: bool>() {
     let machine = Machine::<ONE>::new();
-    let world = World::owing(machine.owed);
+    let world = World::with(|| Clock::owing(Ticks(0), machine.owed));
     let end = FIRST + 100;
     let first = go!([world, machine] {
         let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
@@ -239,4 +242,28 @@ fn wall_between_doors<const ONE: bool>() {
         shown >= zero,
         "the page shows the wall's time by an old setting"
     )
+}
+/// A program that can only read 32 bits at a time: the high half, the low one, and the high one again. If both high ones are the same, it
+/// takes the number for one that somebody has written.
+fn three_halves<const ONE: bool>() {
+    /// Each half is another one in both.
+    const NEW: u64 = 1 << 32 | 1;
+    let (both, again) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Number(AtomicU32::new(0))),
+    );
+    let writer = go!([both, again] {
+        in_order::<Atom, _>(&*again, NEW, || both.store(NEW, Ordering::Relaxed))
+    });
+    let high = both.load(Ordering::Relaxed) >> 32;
+    fence(Ordering::Acquire);
+    let low = low_half(both.load(Ordering::Relaxed));
+    fence(Ordering::Acquire);
+    let is_whole = u64::from(again.load(Ordering::Relaxed)) == high;
+    let number = high << 32 | u64::from(low);
+    assert!(
+        !is_whole || [0, NEW].contains(&number),
+        "halves of two numbers: {number:#x}"
+    );
+    join(writer)
 }

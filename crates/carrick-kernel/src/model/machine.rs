@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_sync::{At, ChangeL, Current, Keep, MembersL, Owed, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -131,6 +131,7 @@ struct Home<S: Sys> {
     memory: Memory<S>,
     lock: SpinLock<S>,
     requests: Requests<S>,
+    owed: Owed<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
     /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
     pockets: [UnsafeCell<Pocket<S>>; CPUS],
@@ -191,6 +192,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         lock: SpinLock::new(),
         // SAFETY: zeros are what `Owners` begins with.
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
+        owed: Owed::new(),
         cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
         pockets: [(); CPUS].map(|_| UnsafeCell::new(Pocket::empty())),
         pocket_limit: Cell::new(Pages(0)),
@@ -252,6 +254,7 @@ fn sit_down<const ONE: bool>(cpu: usize) {
         memory: &home.memory,
         lock: &home.lock,
         requests: &home.requests,
+        owed: &home.owed,
         rings: RINGS.at().cast(),
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
@@ -671,6 +674,9 @@ unsafe impl Arch for Cpu {
     }
     fn flush((): &(), _: VaRange) -> Nobody {
         Nobody
+    }
+    fn store_halves(_: &[core::sync::atomic::AtomicU32; 2], _: u64) {
+        unreachable!("no page with the time is mapped here")
     }
     fn publish_code(_: Frame) {
         unreachable!("{NOT_HERE}")

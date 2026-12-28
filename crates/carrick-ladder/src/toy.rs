@@ -13,17 +13,30 @@ use carrick_sync::{
     Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, index, sent, stop, wrong};
+use carrick_wire::{
+    Atomics, End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, index, sent,
+    stop, wrong,
+};
 use core::{
     convert::Infallible,
     fmt::Write,
     hint::{black_box, spin_loop},
-    mem::replace,
+    marker::PhantomData,
+    mem::{offset_of, replace},
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    time::Duration,
 };
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
+/// The same calls, and its programs have a page with the time at [`CLOCK`].
+pub const TOY_WITH_A_CLOCK: PersonalityName = PersonalityName::of(b"toy+clock");
+/// Behind a program's code and its stack.
+pub const CLOCK: u64 = UserVa::LOWEST.get() + 2 * PAGE as u64;
+/// How long the counter has run, in nanoseconds: 64 bits, and the high 32 of them once more.
+pub const SINCE: u64 = CLOCK + offset_of!(Clock<()>, since) as u64;
+/// What the wall clock shows, in the same way. It doesn't begin at a multiple of 8.
+pub const WALL: u64 = CLOCK + offset_of!(Clock<()>, wall) as u64;
 
 /// Answers with how many bytes went out. If some did and the rest can't, only the next call hears why.
 pub const WRITE_LINE: u64 = 1;
@@ -80,6 +93,14 @@ pub const AWAIT: u64 = 19;
 /// were side by side all the same.
 pub const HOARD: u64 = 18;
 pub const APART: usize = 4_000;
+/// Takes nothing, and answers how long the counter has run, in nanoseconds.
+pub const NOW: u64 = 20;
+/// Sleeps for so many nanoseconds, and answers 0.
+pub const SLEEP: u64 = 21;
+/// Has the counter run for so many nanoseconds? 1 is yes, and 0 is no.
+pub const IS_OVER: u64 = 22;
+/// Does the wall clock show so many nanoseconds, or more? 1 is yes, and 0 is no.
+pub const WALL_IS_THERE: u64 = 23;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -193,7 +214,7 @@ impl From<Killed> for Early {
 impl From<Ended> for Early {
     fn from(e: Ended) -> Self {
         match e {
-            // The toy accepts no alerts and sets no deadlines.
+            // The toy accepts no alerts, and whoever sets a deadline looks for it itself.
             Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut => Early::Dying,
         }
     }
@@ -209,7 +230,31 @@ impl From<StreamEnd> for Early {
     }
 }
 
+/// The page with the time, as a program sees it.
+#[repr(C)]
+pub struct Clock<A> {
+    /// Zeros.
+    nothing: [AtomicU32; 2],
+    since: Halves,
+    wall: Halves,
+    cpu: PhantomData<fn() -> A>,
+}
+// SAFETY: 32 bytes of atomics, one behind the other. The rest takes no room.
+unsafe impl<A> Atomics for Clock<A> {}
+impl<A: Arch> ClockFace for Clock<A> {
+    fn show(&self, now: Now) {
+        self.since.show::<A>(nanoseconds(now.since_zero));
+        self.wall.show::<A>(now.wall.0.cast_unsigned())
+    }
+}
+/// Bare: a number for a program. It's right for 584 years.
+fn nanoseconds(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 pub struct Toy<S: Sys> {
+    name: PersonalityName,
+    clock: Option<ClockMemory<S, Clock<S::A>>>,
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
@@ -228,6 +273,8 @@ impl<S: Sys> Toy<S> {
     /// Calls `passed` each time that somebody has handed the token on.
     pub fn new(passed: fn()) -> Self {
         Toy {
+            name: TOY,
+            clock: None,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
@@ -237,6 +284,14 @@ impl<S: Sys> Toy<S> {
             coming: AtomicU32::new(0),
             refuses: AtomicBool::new(false),
         }
+    }
+    /// [`TOY_WITH_A_CLOCK`].
+    pub fn with_a_clock(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Ok(Toy {
+            name: TOY_WITH_A_CLOCK,
+            clock: Some(kinds.clock_page(at)?),
+            ..Toy::new(|| ())
+        })
     }
     fn roles(
         &'static self,
@@ -248,7 +303,13 @@ impl<S: Sys> Toy<S> {
         <S::A as Arch>::Regs: ToyRegs,
     {
         let stdio = Locked::new(Stdio(stdio));
-        let process = Ref::new(at, &self.processes, ToyProcess { stdio, image })?;
+        let clock = self.clock.as_ref().map(ClockMemory::page);
+        let process = ToyProcess {
+            stdio,
+            image,
+            clock,
+        };
+        let process = Ref::new(at, &self.processes, process)?;
         let number = self.token.with(at, |token, _| {
             token.threads += 1;
             token.threads
@@ -324,7 +385,7 @@ where
     <S::A as Arch>::Regs: ToyRegs,
 {
     fn name(&self) -> PersonalityName {
-        TOY
+        self.name
     }
     fn admit(
         &'static self,
@@ -632,7 +693,7 @@ impl<S: Sys> ToyThread<S> {
             .launch(
                 &mut cx.at,
                 Launch {
-                    personality: TOY,
+                    personality: self.toy.name,
                     payload,
                     stdio,
                     image: self.process.image,
@@ -656,6 +717,16 @@ impl<S: Sys> ToyThread<S> {
         });
         drop(child?);
         Ok(1)
+    }
+    fn sleep(&self, cx: &mut Cx<'_, S>, time: Duration) -> Result<u64, Early> {
+        let until = Until {
+            deadline: cx.kernel().deadline(cx.moment_after(time)),
+            ..Until::default()
+        };
+        match self.toy.never.wait(&mut cx.at, &cx.me, (), until) {
+            Err(Ended::TimedOut) => Ok(0),
+            other => Ok(other.map(|()| 0)?),
+        }
     }
     fn kill(&self, cx: &mut Cx<'_, S>) {
         let child = self.child.with(&mut cx.at, |last, _| last.0.clone());
@@ -715,7 +786,20 @@ where
                 .wait(&mut cx.at, &cx.me, (), Until::default());
             return never.or(Err(StartError::BadProgram));
         }
-        load_code(cx, &what.payload)
+        load_code(cx, &what.payload)?;
+        let Some(clock) = &self.toy.clock else {
+            return Ok(());
+        };
+        let start = UserVa::new(CLOCK).ok_or(StartError::BadProgram)?;
+        let range = VaRange {
+            start,
+            pages: Pages(1),
+        };
+        let new = clock.mapping(&mut cx.at, carrick_mem::Mark::default())?;
+        let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+            all.map(at, &cx.me, range, new)
+        });
+        Ok(mapped?)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
@@ -759,6 +843,16 @@ where
                 }
                 Ok(0)
             }
+            NOW => Ok(nanoseconds(cx.now().since_zero)),
+            SLEEP => self.sleep(cx, Duration::from_nanos(a)),
+            IS_OVER => {
+                let then = Moment::since_zero(Duration::from_nanos(a));
+                Ok(cx.kernel().left_until(then).is_none().into())
+            }
+            WALL_IS_THERE => {
+                let (when, _) = cx.kernel().wall_deadline(WallTime(a.cast_signed()));
+                Ok((when == WallDeadline::Reached).into())
+            }
             KILL => {
                 self.kill(cx);
                 Ok(0)
@@ -787,6 +881,7 @@ where
 struct ToyProcess<S: Sys> {
     stdio: Locked<Stdio<S>, ObjectL, S>,
     image: Option<ImageBytes>,
+    clock: Option<&'static ClockPage<S>>,
 }
 /// All that it has until it ends.
 struct Stdio<S: Sys>([Option<Ref<Stream<S>>>; 3]);
@@ -822,5 +917,8 @@ impl<S: Sys> ProcessRole<S> for ToyProcess<S> {
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.
         let _ = out.write_str("a toy process");
+    }
+    fn clock_page(&self) -> Option<&'static ClockPage<S>> {
+        self.clock
     }
 }

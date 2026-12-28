@@ -1,6 +1,10 @@
 //! What time it is. The machine has one counter and one distance from there to the wall clock (`core.md` 10.3). Each personality
 //! gives a time the form that its programs know, and none can set a clock. The host sets the wall clock now and then.
-use crate::{ClockFace, ClockPage, Kernel};
+#![expect(
+    clippy::disallowed_types,
+    reason = "these are the wall clock's: its partner is the host, and `WallClock` has the order"
+)]
+use crate::{ClockFace, ClockPage, Cx, Kernel};
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
 use carrick_sync::{At, Gate, ObjectL, Platform, State, Top};
@@ -252,13 +256,14 @@ impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
     }
     /// The same, and by which setting of the wall clock. They are read as one, so nobody takes an old time for one by a new setting.
     pub(crate) fn at_with_version(&self, now: Ticks) -> (Now, WallVersion) {
-        let (setting, version) = if wrong!(WallIsForgotten) {
-            (Setting::always(WallTime(0)), WallVersion(0))
-        } else if wrong!(SettingAndVersionAreReadApart) {
+        let (mut setting, version) = if wrong!(SettingAndVersionAreReadApart) {
             (self.wall.get(), self.wall.version())
         } else {
             self.wall.get_versioned()
         };
+        if wrong!(WallIsForgotten) {
+            setting = Setting::always(WallTime(0))
+        }
         let now = Now {
             since_zero: now.since_zero(self.hz),
             wall: setting.shows(now, self.hz),
@@ -273,19 +278,48 @@ impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
         now: Ticks,
         time: Duration,
     ) -> Moment {
+        // It's over whatever the time is. If it were a moment that has just come, each of them would have the page written.
+        if page.is_some() && time.is_zero() && !wrong!(NoTimeAtAllIsAMoment) {
+            return Moment(Duration::ZERO);
+        }
         let page = page.filter(|_| !wrong!(ASleepBeginsAtItsOwnCounter));
         let now = page.map_or(now, |page| page.now(now));
         Moment::since_zero(now.since_zero(self.hz).saturating_add(time))
     }
 }
+impl<S: Sys> Cx<'_, S> {
+    /// What time it is. If the program has a page with the time, this is never earlier than what it has read there.
+    pub fn now(&self) -> Now {
+        let (kernel, page) = (self.kernel(), self.process().clock);
+        let now = kernel.counter();
+        kernel.times.at(page.map_or(now, |page| page.now(now)))
+    }
+    /// So much later than [`now`](Self::now), for a wait of this program.
+    pub fn moment_after(&self, time: Duration) -> Moment {
+        let (kernel, page) = (self.kernel(), self.process().clock);
+        kernel.times.moment_after(page, kernel.counter(), time)
+    }
+}
 impl<S: Sys> Kernel<S> {
     pub fn now(&self) -> Now {
+        self.times.at(self.counter())
+    }
+    fn counter(&self) -> Ticks {
         let mut now = S::A::now();
         if wrong!(EachCpuHasItsOwnTime) {
             // An hour, or a slow test would take as long as they are apart.
             now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
         }
-        self.times.at(now)
+        now
+    }
+    /// Somebody hears now that this tick has come. So a page that shows the time has to be as late, before that one's program goes on.
+    fn has_come(&self, tick: impl FnOnce() -> Option<Ticks>) {
+        if self.owed.latest().is_some()
+            && !wrong!(NobodyNotesWhoAsks)
+            && let Some(tick) = tick()
+        {
+            self.owed.has_come(tick)
+        }
     }
     /// So long is this many ticks of the counter.
     pub fn time_of(&self, ticks: Ticks) -> Duration {
@@ -302,23 +336,28 @@ impl<S: Sys> Kernel<S> {
     }
     /// How long it is until then. `None` if it has come.
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
-        let left = then.0.checked_sub(self.now().since_zero)?;
-        (!left.is_zero()).then_some(left)
+        let left = then.0.checked_sub(self.now().since_zero);
+        let left = left.filter(|left| !left.is_zero());
+        if left.is_none() {
+            self.has_come(|| self.deadline(then))
+        }
+        left
     }
     /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
     /// worked out with, using a single reading of the counter so a slowing or stepping clock
     /// cannot make a sleep end early.
     pub fn wall_deadline(&self, wall: WallTime) -> (WallDeadline, WallVersion) {
-        let mut now = S::A::now();
-        if wrong!(EachCpuHasItsOwnTime) {
-            now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
-        }
+        let now = self.counter();
         let (setting, version) = if wrong!(WallIsForgotten) {
             (Setting::always(WallTime(0)), WallVersion(0))
         } else {
             self.times.wall.get_versioned()
         };
-        (setting.when(wall, now, self.times.hz), version)
+        let when = setting.when(wall, now, self.times.hz);
+        if when == WallDeadline::Reached {
+            self.has_come(|| Some(now))
+        }
+        (when, version)
     }
     /// Registers the calling thread as a wall-clock sleeper and executes the full fence pairing
     /// with the host's [`WallClock::has_waiters`]. Must be called before [`wall_deadline`](Self::wall_deadline).

@@ -6,7 +6,7 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
     AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
     Transfer, UserRange, Whose,
@@ -579,6 +579,14 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "PAGE: a program goes on, and it was refused a page",
             );
             let now = S::A::now();
+            // Last of all, because the program may read the page at once.
+            if let Some(page) = self.program.process.clock {
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                cpu.passes_the_door(&mut at, page, now, &self.thread.kernel.times)
+            } else if wrong!(EveryProgramComesOutForThePage) {
+                let hz = self.thread.kernel.times.hz.get();
+                ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))
+            }
             trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)

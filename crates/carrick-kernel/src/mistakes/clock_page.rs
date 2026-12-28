@@ -44,4 +44,26 @@ carrick_wire::mistakes! {
     ANewPageIsWritten => [
         "carrick-kernel clock_page::tests::the_first_program_finds_the_time"
             says "a program finds a page that nobody has written"];
+    /// Whoever reads the new number's high half first may still find the old copy behind it, and then the low half is another number's.
+    TheThirdHalfComesLast => [
+        "carrick-kernel model::clock_page::one::three_halves_beside_a_reader" says "halves of two numbers"];
+    TheThirdHalfComesWhenItLikes => [
+        "carrick-kernel model::clock_page::one::three_halves_beside_a_reader" says "halves of two numbers"];
+    /// The door sets no alarm. So a program that waits in a loop for a later time waits for ever.
+    NoAlarmForAReader => [
+        "carrick-ladder clock::time_goes_on_while_a_program_computes"
+            says "alarms for a program that reads the time and computes"];
+    /// Every program that computes comes out for a page that it doesn't have.
+    EveryProgramComesOutForThePage => [
+        "carrick-ladder clock::only_a_reader_comes_out_for_the_page"
+            says "what a lone program pays that has no page"];
+    /// The alarm writes the page itself, and sets the next one.
+    AnIdleMachineWritesItsPage => [
+        "carrick-ladder clock::an_idle_machine_writes_no_page" says "an idle machine writes the page"];
+    /// The copy of a process has the page in its memory, and its doors leave it as it is.
+    ACopyHasNoPage => [
+        "carrick-ladder clock::a_child_has_the_page_too" says "the sleep is shorter by the page"];
+    ProgramsWriteTheClock => [
+        "carrick-ladder clock::no_program_writes_the_page"
+            says "the kernel writes the page for a program"];
 }

@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    Spent, ThisCpu, Thread, ThreadId, Usage,
+    Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
+    Roles, Spent, ThisCpu, Thread, ThreadId, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -47,6 +47,8 @@ pub struct Process<S: Sys> {
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
     container: Ref<Container<S>>,
+    /// Which page shows its program the time, if it has one.
+    pub(crate) clock: Option<&'static ClockPage<S>>,
     /// How long its threads have worked.
     pub(crate) account: Account,
 }
@@ -99,6 +101,10 @@ impl<S: Sys> Process<S> {
         load: Option<Result<(), StartError>>,
         most_before: Pages,
     ) -> Process<S> {
+        let mut clock = role.clock_page();
+        if wrong!(ACopyHasNoPage) && load.is_some() {
+            clock = None
+        }
         Process {
             id,
             members: Gate::new(Members {
@@ -115,6 +121,7 @@ impl<S: Sys> Process<S> {
             }),
             role,
             container,
+            clock,
             account: Account::new(),
         }
     }

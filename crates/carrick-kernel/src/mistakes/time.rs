@@ -38,4 +38,12 @@ carrick_wire::mistakes! {
     ASleepBeginsAtItsOwnCounter => [
         "carrick-kernel model::clock_page::one::a_call_beside_a_door"
             says "a sleep begins before what the page has shown"];
+    /// A program asks whether a time has come, and hears yes. It never slept for it.
+    NobodyNotesWhoAsks => [
+        "carrick-ladder clock::a_time_that_has_come_is_in_the_page"
+            says "the page is older than what a call has said"];
+    /// Whoever only looks whether something is there, without a wait, has the page written each time.
+    NoTimeAtAllIsAMoment => [
+        "carrick-ladder clock::a_sleep_of_no_time_writes_nothing"
+            says "the page is written for a sleep of no time"];
 }

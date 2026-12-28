@@ -46,7 +46,7 @@ use std::{
     sync::{
         Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{
-            AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -138,6 +138,8 @@ struct One {
     rang: AtomicUsize,
     /// Odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
     naps: AtomicUsize,
+    /// Its counter is so far behind the machine's: [`Host::falls_behind`].
+    behind: AtomicU64,
     /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
@@ -166,6 +168,10 @@ impl One {
             naps: self.naps.load(Relaxed),
             stops: self.stops.load(Relaxed),
         }
+    }
+    /// What its own counter says when the machine's is there.
+    fn says(&self, now: Ticks) -> Ticks {
+        Ticks(now.0 - self.behind.load(Relaxed))
     }
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
         self.alarm.lock().expect("a panic ends the process")
@@ -267,6 +273,7 @@ impl Machine {
                     #[cfg(carrick_planted)]
                     rang: AtomicUsize::new(0),
                     naps: AtomicUsize::new(0),
+                    behind: AtomicU64::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
                 })
@@ -1087,6 +1094,18 @@ unsafe impl Arch for FakeCpu {
     fn publish_entries() {
         memory::publish_entries()
     }
+    /// Half by half if it doesn't begin at a multiple of 8. A fake program can't read there anyhow.
+    fn store_halves(to: &[AtomicU32; 2], value: u64) {
+        machine().stop_if_held(Host::SHOWS_THE_TIME + u64::from(here().0), 1);
+        let whole = to.as_ptr().cast::<AtomicU64>();
+        if whole.is_aligned() {
+            // SAFETY: the same 8 bytes, all of atomics, and they begin where one of these may.
+            return unsafe { &*whole }.store(value, Relaxed);
+        }
+        let [low, high] = to;
+        low.store(value as u32, Relaxed);
+        high.store((value >> 32) as u32, Relaxed)
+    }
     fn publish_code(frame: Frame) {
         memory::publish_code(frame)
     }
@@ -1120,7 +1139,7 @@ unsafe impl Arch for FakeCpu {
         let now = machine().now();
         #[cfg(carrick_planted)]
         machine().seen.fetch_max(now.0, Relaxed);
-        now
+        machine().cpu(here()).says(now)
     }
     /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
     /// On arm64 that depends on when the interrupt comes, because it turns the timer off. If the clock stands still, it

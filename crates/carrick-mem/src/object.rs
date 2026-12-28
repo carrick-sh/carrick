@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, PagesL};
-use carrick_wire::{Record, check, image::FileBytes, must, wrong};
+use carrick_wire::{Atomics, Record, check, image::FileBytes, must, stop, wrong};
 use core::ptr::{self, NonNull};
 
 /// Pages that spaces can map: a file's, or shared memory.
@@ -34,7 +34,7 @@ enum Back<S: Sys> {
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
-    /// One page, and nothing behind it: there is more of the kernel.
+    /// One page of the kernel's file or a [`LivePage`], and nothing behind it: there is more of the kernel.
     Kernels(Frame),
 }
 /// A page of the kernel's own file that programs may read and run. It's there for as long as the machine, nobody in the machine can write to
@@ -61,6 +61,53 @@ impl<T: Record, const REST: usize> KernelPage<T, REST> {
         }
     }
 }
+/// A page that the kernel goes on writing, and that programs may read. It's there for as long as the machine, and it lies in memory that was
+/// free. Each value in it is an atomic, because programs look at any moment. Behind `T` there are zeros.
+pub struct LivePage<T: 'static> {
+    frame: Frame,
+    values: &'static T,
+}
+impl<T> Clone for LivePage<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for LivePage<T> {}
+impl<T: Atomics> LivePage<T> {
+    /// All of it is zeros at first.
+    pub fn new<S: Sys, H: carrick_sync::MayAllocate>(
+        at: &mut At<'_, H>,
+    ) -> Result<LivePage<T>, NoMemory> {
+        const {
+            check(
+                size_of::<T>() <= PAGE && align_of::<T>() <= PAGE,
+                "it fits into a page",
+            )
+        }
+        let [page] = S::memory().keep_zeroed::<WholePage, _>(at, 1)? else {
+            stop("somebody asked for one page, and got more or none")
+        };
+        let place = NonNull::from(page);
+        Ok(LivePage {
+            frame: S::memory().frames.frame_at(place.cast()),
+            // SAFETY: it's as large as a page at most, and begins with it. Whatever bytes an `Atomics` has are a value. Nobody else has the
+            // page, but for programs, and they only read.
+            values: unsafe { place.cast().as_ref() },
+        })
+    }
+    pub fn values(&self) -> &'static T {
+        self.values
+    }
+}
+#[expect(
+    clippy::disallowed_types,
+    reason = "nobody reads or writes these: only the page's own values, by their own types"
+)]
+#[repr(C, align(4096))]
+struct WholePage([core::sync::atomic::AtomicU64; PAGE / size_of::<u64>()]);
+// SAFETY: it's an array of them, with nothing in between.
+unsafe impl Atomics for WholePage {}
+
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
 struct Touched<S: Sys>(Map<BlockNr, List<S>, S>);
 impl<S: Sys> Law for Touched<S> {
@@ -101,6 +148,13 @@ impl<S: Sys> MemObject<S> {
         let page = NonNull::from(page).cast();
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
+    }
+    /// A page that the kernel goes on writing.
+    pub fn of_a_live_page<H: carrick_sync::MayAllocate, T: Atomics>(
+        at: &mut At<'_, H>,
+        page: LivePage<T>,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+        MemObject::new(at, Back::Kernels(page.frame))
     }
     fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
