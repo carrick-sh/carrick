@@ -7,18 +7,17 @@
 //!
 //! An end tells [one thread at once](crate::process::AT_ONCE) here, and whoever leaves tells the next.
 use super::{
-    family::{Its, add, knows_of_its_end, launch},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
     },
+    plain::{Its, add, exited, knows_of_its_end, launch},
     platform::{Loom, top, whole},
 };
 use crate::{
     Cx, Kill, Process, Thread,
     process::{Got, Want},
 };
-use carrick_linux_abi::{ExitCode, Status};
 use carrick_mem::Ref;
 use carrick_sync::{At, Top};
 use carrick_wire::{End, How};
@@ -49,9 +48,6 @@ std::thread_local! {
     static WAS_ALONE: Cell<u32> = const { Cell::new(0) };
     /// A thread has ended its own process in this order.
     static HAS_ENDED: Cell<bool> = const { Cell::new(false) };
-}
-fn exited(code: u32) -> End {
-    Status::Exited(ExitCode::new(code).expect("a small one")).into()
 }
 /// Its program goes by itself. If it's the last one, this is how the process has ended.
 fn goes<const CODE: u32, const ONE: bool>(cx: Cpu<'_, '_, ONE>, _: &Its<Machine<ONE>>) {

@@ -735,7 +735,7 @@ impl Crowd {
             self.live.retain(|one| *one != who);
             let walk = (self.it).begins_to_leave(at, who, &mut Budget(Self::LOOKS));
             self.keeps(walk);
-            let Ok(()) = (self.it).thread_goes(&mut at.lend(), who, Numbered::ByItself, |_, _| Ok::<_, core::convert::Infallible>(()));
+            (self.it).thread_goes(&mut at.lend::<Drain>(), who, Numbered::ByItself);
         }
     }
     fn sleeps_or_wakes(&mut self, at: &mut At<'_, Top>, who: Nth) {

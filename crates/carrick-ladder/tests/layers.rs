@@ -1,6 +1,8 @@
 //! Which crate may depend on which: the table in `DESIGN.md` section 2, against `cargo metadata`.
+use carrick_ladder::apart::{Crates, LEFT, differs};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     process::Command,
 };
 
@@ -118,6 +120,17 @@ fn layers() {
         "cargo metadata left crates out: {links:?}"
     );
     assert_eq!(broken(&links), Vec::<String>::new());
+}
+
+/// Tests too, unlike [`layers`]. So the core can be tested without any personality of ours.
+#[test]
+fn the_core_names_no_linux() {
+    let here = std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`");
+    let root = Path::new(&here).join("../..");
+    let crates = Crates::read(&root).expect("our crates");
+    let found = crates.names_linux(&root).expect("their files");
+    let wrong = differs(&found, LEFT);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"))
 }
 
 #[test]
