@@ -129,6 +129,9 @@ impl Place {
         // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this number.
         Place(unsafe { &*(at as *const AtomicUsize) })
     }
+    pub fn address(self) -> u64 {
+        self.0.as_ptr() as u64
+    }
     pub fn get(self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
