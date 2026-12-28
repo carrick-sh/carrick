@@ -34,7 +34,7 @@ unsafe impl<U: AtomU64 + 'static> Platform for Os<U> {
     type U64 = U;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = NoLock;
+    type Lock<L: Spin> = NoLock;
     type Seat = ();
     unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
         unreachable!("nobody sleeps")

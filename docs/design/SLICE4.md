@@ -308,7 +308,7 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 
 **What has to be split now: nothing. But the one lock won't live long** (owner and director, 26 Dec). Two rules follow.
 
-**1. Nothing new may rest on "there is only one lock".** Two places do today. A piece that needs a fourth asks first.
+**1. Nothing new may rest on "there is only one lock".** Two places do today. A piece that needs another one asks first.
 
 | Place | What it takes for granted | What it needs with several locks |
 |---|---|---|
@@ -319,7 +319,7 @@ A third one asks the right lock already: tests bring two CPUs together with `Gat
 
 A comment, a count or a test that says "the kernel's one lock" doesn't rest on it, as long as it stays true with several. "How many spinlocks does this take" does. "How often does it take *the* lock" doesn't.
 
-What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with one lock and with one for each gate *(code)*.
+What already holds with many locks: the gates, a requeue between two of them, a kill beside a thread that becomes ready (both take `CpuL`), and the scenarios of `carrick-kernel`'s own model. Loom runs all of these both ways, with the locks as the kernel is to have them and with one for each gate *(code)*.
 
 **2. When it is split, and what goes first.** The design's rule stands (`DESIGN.md`, 6.2): split when, on 8 CPUs, a stress spends over 10% of its CPU time waiting for the lock, or eight processes passing a byte through pipes get under 3 times the rate of one. So this is the order of steps:
 

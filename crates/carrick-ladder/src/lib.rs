@@ -503,7 +503,7 @@ pub mod must_not_compile {
     /// use carrick_mem::Sys;
     /// use carrick_sync::*;
     /// fn f<S: Sys>() {
-    ///     S::Lock::new().hold(|| ())
+    ///     S::Lock::<HeapL>::new().hold(|| ())
     /// }
     /// ```
     /// To take any spinlock with no token:
@@ -525,7 +525,7 @@ pub mod must_not_compile {
     ///         S::switch_away(cx.me.word().seat(), &mut cx.at, || true);
     ///         S::queue(cx.me.word().seat(), &mut cx.at.lend());
     ///         S::drain_list(|list| list.run(&mut cx.at.lend()));
-    ///         S::Lock::new().hold(|| ());
+    ///         S::Lock::<HeapL>::new().hold(|| ());
     ///         lock.hold_with(|_| (), || ())
     ///     }
     /// }

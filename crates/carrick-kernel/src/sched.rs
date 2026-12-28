@@ -14,7 +14,7 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, SpinLock, Timers, Top,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
@@ -500,7 +500,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = KernelLock<A>;
+    type Lock<L: Spin> = KernelLock<A>;
     type Seat = Seat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,

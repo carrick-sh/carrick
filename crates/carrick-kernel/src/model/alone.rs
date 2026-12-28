@@ -23,12 +23,12 @@ use carrick_wire::How;
 use std::{cell::Cell, ptr};
 
 scenarios! {
-    two_want_to_be_alone_and_a_kill = two_want_to_be_alone_and_a_kill::<ONE>, Some(1), Some(1);
-    alone_beside_a_lender = alone_beside_a_lender::<ONE>, Some(1), Some(1);
-    two_lend_at_once = two_lend_at_once::<ONE>, Some(0), Some(0);
+    two_want_to_be_alone_and_a_kill = two_want_to_be_alone_and_a_kill::<SHIPS>, Some(1), Some(1);
+    alone_beside_a_lender = alone_beside_a_lender::<SHIPS>, Some(1), Some(1);
+    two_lend_at_once = two_lend_at_once::<SHIPS>, Some(0), Some(0);
 }
 
-type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
+type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
 std::thread_local! {
     /// These children have let go of their parent's space, or are just about to: the first, and the second.
     static ARE_THROUGH: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
@@ -42,19 +42,19 @@ fn is_through(child: usize) {
     ARE_THROUGH.set(all)
 }
 /// It lends its space to a child, which has a CPU of its own at once. It hears whether it goes on.
-fn lends<const ONE: bool>(
-    cx: Cpu<'_, '_, ONE>,
-    its: &Its<Loom<ONE>>,
-    child: super::family::Program<Loom<ONE>>,
+fn lends<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+    child: super::family::Program<Loom<SHIPS>>,
 ) {
     let child = its.lend(cx, child);
     (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
-    runs_beside::<ONE>()
+    runs_beside::<SHIPS>()
 }
 /// This process becomes another program, with `new`. It's false if it has to go instead.
-fn becomes_another<const ONE: bool>(
-    cx: Cpu<'_, '_, ONE>,
-    new: Ref<Space<Loom<ONE>>>,
+fn becomes_another<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    new: Ref<Space<Loom<SHIPS>>>,
     is_through: impl FnOnce(),
 ) -> bool {
     let Ok(sole) = cx.narrow() else {
@@ -67,85 +67,85 @@ fn becomes_another<const ONE: bool>(
     old.release(&mut cx.at);
     true
 }
-fn new_space<const ONE: bool>(cx: Cpu<'_, '_, ONE>) -> Ref<Space<Loom<ONE>>> {
+fn new_space<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>) -> Ref<Space<Loom<SHIPS>>> {
     Space::new(&mut cx.at).expect("there is memory")
 }
 
 /// Two threads want to be alone, and somebody kills the process. One of them may be alone before that. Then it sleeps until it hears.
-fn two_want_to_be_alone_and_a_kill<const ONE: bool>() {
-    fn wants<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+fn two_want_to_be_alone_and_a_kill<const SHIPS: bool>() {
+    fn wants<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
         if is_alone(cx) {
             its.sleeps(cx)
         }
     }
-    start::<ONE>(add);
-    let process = launch(kernel::<ONE>(), |cx, its| {
-        its.gets_a_sibling(cx, wants::<ONE>);
-        runs_beside::<ONE>();
+    start::<SHIPS>(add);
+    let process = launch(kernel::<SHIPS>(), |cx, its| {
+        its.gets_a_sibling(cx, wants::<SHIPS>);
+        runs_beside::<SHIPS>();
         let process = cx.process().clone();
-        beside::<ONE>(move || process.end(&mut top(), Kill::Asked));
+        beside::<SHIPS>(move || process.end(&mut top(), Kill::Asked));
         wants(cx, its)
     });
-    run_the_first::<ONE>();
-    join_all::<ONE>();
+    run_the_first::<SHIPS>();
+    join_all::<SHIPS>();
     let Some(Got::Closed(end)) = process.members.try_now(&mut top(), &Want::Closed) else {
         panic!("all threads have gone, and the process hasn't ended")
     };
     assert_eq!(end.how, How::Killed, "how it ended");
     drop(process);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A thread sleeps because its child has the memory, or is about to. Its sibling becomes another program, and waits for that thread but
 /// never for the child. The child goes on in the old memory, and nobody waits for that any more.
-fn alone_beside_a_lender<const ONE: bool>() {
+fn alone_beside_a_lender<const SHIPS: bool>() {
     const IS_LENT: u32 = 1;
     const IS_ANOTHER: u32 = 2;
     IS_NEW.set(false);
     ARE_THROUGH.take();
-    start::<ONE>(add);
-    let process = launch(kernel::<ONE>(), |cx, its| {
+    start::<SHIPS>(add);
+    let process = launch(kernel::<SHIPS>(), |cx, its| {
         if IS_NEW.get() {
             return leaves(cx, its);
         }
         OLD.set(ptr::from_ref(&*cx.space).cast());
         its.gets_a_sibling(cx, |cx, its| {
             lends(cx, its, |cx, its| {
-                wait_for::<ONE>(IS_ANOTHER);
+                wait_for::<SHIPS>(IS_ANOTHER);
                 let has = ptr::from_ref(&*cx.space).cast();
                 assert!(ptr::eq(has, OLD.get()), "whose space the child has");
                 is_through(0);
                 leaves(cx, its)
             });
-            reach::<ONE>(IS_LENT);
+            reach::<SHIPS>(IS_LENT);
             let killed = cx.has_it_back();
             assert!(killed.is_err(), "it goes on, and its child has its space");
             knows_of_its_end(cx)
         });
-        runs_beside::<ONE>();
-        wait_for::<ONE>(IS_LENT);
+        runs_beside::<SHIPS>();
+        wait_for::<SHIPS>(IS_LENT);
         let new = new_space(cx);
         assert!(becomes_another(cx, new, || ()), "nobody ends it");
         IS_NEW.set(true);
         let has = ptr::from_ref(&*cx.space).cast();
         assert!(!ptr::eq(has, OLD.get()), "the new program has a new space");
-        reach::<ONE>(IS_ANOTHER);
+        reach::<SHIPS>(IS_ANOTHER);
         // It's the first of its container, so its end would be the child's too.
-        join_all::<ONE>()
+        join_all::<SHIPS>()
     });
-    run_the_first::<ONE>();
+    run_the_first::<SHIPS>();
     assert_eq!(ARE_THROUGH.get(), [true, false], "the child has gone on");
     drop(process);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// Two threads of one process have lent its space at once, each to a child of its own. The first one's child leaves, and only that thread
 /// goes on. The other one is still about to sleep, or sleeps already, and its child has yet to do anything.
-fn two_lend_at_once<const ONE: bool>() {
+fn two_lend_at_once<const SHIPS: bool>() {
     const BOTH_ARE_LENT: u32 = 1;
     const ONE_IS_BACK: u32 = 2;
     const BOTH_ARE_BACK: u32 = 3;
-    fn has_it_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, child: usize) {
+    fn has_it_back<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, child: usize) {
         cx.has_it_back().expect("nobody ends it");
         assert!(
             ARE_THROUGH.get()[child],
@@ -153,33 +153,33 @@ fn two_lend_at_once<const ONE: bool>() {
         )
     }
     ARE_THROUGH.take();
-    start::<ONE>(add);
-    let process = launch(kernel::<ONE>(), |cx, its| {
+    start::<SHIPS>(add);
+    let process = launch(kernel::<SHIPS>(), |cx, its| {
         its.gets_a_sibling(cx, |cx, its| {
             lends(cx, its, |cx, its| {
-                wait_for::<ONE>(ONE_IS_BACK);
+                wait_for::<SHIPS>(ONE_IS_BACK);
                 is_through(1);
                 leaves(cx, its)
             });
-            reach::<ONE>(BOTH_ARE_LENT);
+            reach::<SHIPS>(BOTH_ARE_LENT);
             has_it_back(cx, 1);
-            reach::<ONE>(BOTH_ARE_BACK);
+            reach::<SHIPS>(BOTH_ARE_BACK);
             its.sleeps(cx)
         });
-        runs_beside::<ONE>();
-        wait_for::<ONE>(BOTH_ARE_LENT);
+        runs_beside::<SHIPS>();
+        wait_for::<SHIPS>(BOTH_ARE_LENT);
         lends(cx, its, |cx, its| {
             is_through(0);
             leaves(cx, its)
         });
         has_it_back(cx, 0);
-        reach::<ONE>(ONE_IS_BACK);
+        reach::<SHIPS>(ONE_IS_BACK);
         // It's the first of its container, so its end would be the other child's too.
-        wait_for::<ONE>(BOTH_ARE_BACK);
+        wait_for::<SHIPS>(BOTH_ARE_BACK);
         leaves(cx, its)
     });
-    run_the_first::<ONE>();
-    join_all::<ONE>();
+    run_the_first::<SHIPS>();
+    join_all::<SHIPS>();
     drop(process);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }

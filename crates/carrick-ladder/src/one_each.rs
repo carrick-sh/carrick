@@ -10,8 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Note, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
-    Timers, Top, Word,
+    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, Spin,
+    SpinLock, Timers, Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -388,7 +388,7 @@ unsafe impl Platform for OneEach {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = OwnLock;
+    type Lock<L: Spin> = OwnLock;
     type Seat = OwnSeat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &OwnSeat,

@@ -152,7 +152,7 @@ fn home<S: Sys>() -> &'static Home<S> {
     // SAFETY: `start` put it there, and it stays until the next order.
     unsafe { &*HOME.get().cast() }
 }
-pub fn kernel<const ONE: bool>() -> &'static Kernel<Loom<ONE>> {
+pub fn kernel<const SHIPS: bool>() -> &'static Kernel<Loom<SHIPS>> {
     home().kernel.get().expect("`start` made it")
 }
 
@@ -162,11 +162,11 @@ pub fn first_program<S: Sys>() -> &'static OnceCell<Program<S>> {
 }
 
 /// A machine for this order. Whoever calls this is its first CPU.
-pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
+pub fn start<const SHIPS: bool>(kinds: Add<Loom<SHIPS>>) {
     start_with(FRAMES, kinds)
 }
 /// The same with so many frames of RAM.
-pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
+pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
@@ -180,7 +180,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             OWNERS.at().write_bytes(0, size_of::<Owners>());
         }
     }
-    let new = Box::new(ManuallyDrop::new(Home::<Loom<ONE>> {
+    let new = Box::new(ManuallyDrop::new(Home::<Loom<SHIPS>> {
         // SAFETY: once in this order. Frame 0 is nobody's.
         memory: unsafe {
             Memory::new(
@@ -205,12 +205,12 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     WAKES.with_borrow_mut(|w| *w = Some(std::sync::Arc::new(WakeLines::new())));
     HOME.set((&raw const **new).cast());
     KEPT.set(Some(new));
-    sit_down::<ONE>(0);
+    sit_down::<SHIPS>(0);
     let sched = const {
         &Scheduler {
             seat: Seat::new,
             prepare,
-            may_run: may_run::<ONE>,
+            may_run: may_run::<SHIPS>,
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
             cpus: |_| CpuSet::only(CpuId(0)),
@@ -220,7 +220,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             used_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
-            hurry: hurry::<ONE>,
+            hurry: hurry::<SHIPS>,
             runs_here: || RUNS.with(Cell::get),
             // The idle check doesn't run here. If it did, it would stop for want of these.
             checks: None,
@@ -232,7 +232,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
         wall: WALL.all(),
     };
     let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all(), times);
-    let home = home::<Loom<ONE>>();
+    let home = home::<Loom<SHIPS>>();
     let twice = home
         .kernel
         .set(kernel.expect("there is memory for the kernel"));
@@ -240,9 +240,9 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
     home.before.set(out())
 }
 /// This CPU has a record from now on.
-fn sit_down<const ONE: bool>(cpu: usize) {
+fn sit_down<const SHIPS: bool>(cpu: usize) {
     HERE.with(|here| here.set(cpu));
-    let home = home::<Loom<ONE>>();
+    let home = home::<Loom<SHIPS>>();
     let ground = Ground {
         memory: &home.memory,
         lock: &home.lock,
@@ -257,11 +257,11 @@ fn sit_down<const ONE: bool>(cpu: usize) {
     }
 }
 /// This CPU's thread is this one from now on. So it can wait for memory that is on its way back.
-pub fn runs<const ONE: bool>(me: Current<'static, Loom<ONE>>) {
+pub fn runs<const SHIPS: bool>(me: Current<'static, Loom<SHIPS>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
 /// It sees to a page fault from now on, and this is its note.
-pub fn faults<const ONE: bool>(note: &'static Note<Loom<ONE>>) {
+pub fn faults<const SHIPS: bool>(note: &'static Note<Loom<SHIPS>>) {
     NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
 }
 /// Called on this CPU whenever `Sys::count` runs.
@@ -281,8 +281,8 @@ pub fn on_claim(f: Option<fn()>) {
     ON_CLAIM.with(|slot| slot.set(f))
 }
 /// Enables per-CPU pockets with the given refill limit for the current scenario.
-pub fn enable_pockets<const ONE: bool>(limit: Pages) {
-    home::<Loom<ONE>>().pocket_limit.set(limit);
+pub fn enable_pockets<const SHIPS: bool>(limit: Pages) {
+    home::<Loom<SHIPS>>().pocket_limit.set(limit);
 }
 /// Registers a hook called between releasing `HeapL` after a pocket refill and storing the tail.
 pub fn on_before_pocket_fill(f: Option<fn()>) {
@@ -322,27 +322,31 @@ pub fn wake_cpu(cpu: usize) {
     Cpu::wake(CpuId(cpu as u32));
 }
 /// The next CPU does this.
-pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
-    let others = &home::<Loom<ONE>>().others;
+pub fn beside<const SHIPS: bool>(f: impl FnOnce() + 'static) {
+    let others = &home::<Loom<SHIPS>>().others;
     let n = others.borrow().len() + 1;
     let other = spawn(move || {
-        sit_down::<ONE>(n);
+        sit_down::<SHIPS>(n);
         cpu(f)
     });
     others.borrow_mut().push(other)
 }
 /// Waits until all of them have done it.
-pub fn join_all<const ONE: bool>() {
-    home::<Loom<ONE>>().others.take().into_iter().for_each(join)
+pub fn join_all<const SHIPS: bool>() {
+    home::<Loom<SHIPS>>()
+        .others
+        .take()
+        .into_iter()
+        .for_each(join)
 }
 /// Waits only for the one that began last.
-pub fn join_the_last<const ONE: bool>() {
-    let last = home::<Loom<ONE>>().others.borrow_mut().pop();
+pub fn join_the_last<const SHIPS: bool>() {
+    let last = home::<Loom<SHIPS>>().others.borrow_mut().pop();
     join(last.expect("somebody is beside"))
 }
 /// The scenario has come so far.
-pub fn reach<const ONE: bool>(step: u32) {
-    let home = home::<Loom<ONE>>();
+pub fn reach<const SHIPS: bool>(step: u32) {
+    let home = home::<Loom<SHIPS>>();
     home.step.store(step, Release);
     let others: Vec<_> = (home.others.borrow().iter())
         .map(|other| other.thread().clone())
@@ -351,58 +355,58 @@ pub fn reach<const ONE: bool>(step: u32) {
     home.first.unpark()
 }
 /// This CPU does nothing before that.
-pub fn wait_for<const ONE: bool>(step: u32) {
-    while home::<Loom<ONE>>().step.load(Acquire) < step {
+pub fn wait_for<const SHIPS: bool>(step: u32) {
+    while home::<Loom<SHIPS>>().step.load(Acquire) < step {
         park()
     }
 }
 
 /// All threads that have started, and those that they start, run here to their end.
-pub fn run_all<const ONE: bool>() {
+pub fn run_all<const SHIPS: bool>() {
     while let Some((_, next)) = STARTED.with_borrow_mut(VecDeque::pop_front) {
-        run::<ONE>(next)
+        run::<SHIPS>(next)
     }
 }
 /// Only the one that has started first.
-pub fn run_the_first<const ONE: bool>() {
+pub fn run_the_first<const SHIPS: bool>() {
     let first = STARTED.with_borrow_mut(VecDeque::pop_front);
-    run::<ONE>(first.expect("somebody has started").1)
+    run::<SHIPS>(first.expect("somebody has started").1)
 }
 /// The one that this CPU has started last gets a CPU of its own. Unlike [`run_the_last`], that is right beside others that start threads.
-pub fn runs_beside<const ONE: bool>() {
-    runs_beside_and::<ONE>(|| ())
+pub fn runs_beside<const SHIPS: bool>() {
+    runs_beside_and::<SHIPS>(|| ())
 }
 /// The same, and that CPU does `then` once the thread is through.
-pub fn runs_beside_and<const ONE: bool>(then: impl FnOnce() + 'static) {
+pub fn runs_beside_and<const SHIPS: bool>(then: impl FnOnce() + 'static) {
     let here = HERE.with(Cell::get);
     let mine = STARTED.with_borrow_mut(|all| {
         let place = all.iter().rposition(|(cpu, _)| *cpu == here)?;
         all.remove(place)
     });
     let (_, mine) = mine.expect("this CPU has started one");
-    beside::<ONE>(move || {
-        run::<ONE>(mine);
+    beside::<SHIPS>(move || {
+        run::<SHIPS>(mine);
         then()
     })
 }
 /// Only the one that has started last.
-pub fn run_the_last<const ONE: bool>() {
+pub fn run_the_last<const SHIPS: bool>() {
     let last = STARTED.with_borrow_mut(VecDeque::pop_back);
-    run::<ONE>(last.expect("somebody has started").1)
+    run::<SHIPS>(last.expect("somebody has started").1)
 }
-fn run<const ONE: bool>(thread: NonNull<()>) {
+fn run<const SHIPS: bool>(thread: NonNull<()>) {
     // SAFETY: `may_run` left it there, with its count.
-    let thread: Ref<Thread<Loom<ONE>>> = unsafe { Ref::from_raw(thread.cast()) };
+    let thread: Ref<Thread<Loom<SHIPS>>> = unsafe { Ref::from_raw(thread.cast()) };
     let queued = thread.seat().queued.swap(false, SeqCst);
     assert!(queued, "a thread could run, and nobody has queued it");
     let before = RUNS.with(|runs| runs.replace(Some(thread.id())));
     Thread::live(&thread);
     RUNS.with(|runs| runs.set(before));
     let stack = unused_stack(thread.seat()).expect("it had one");
-    let stacks = &home::<Loom<ONE>>().memory.stacks;
+    let stacks = &home::<Loom<SHIPS>>().memory.stacks;
     stacks.give(&mut top().lend(), stack);
     drop(thread);
-    drain_here::<Loom<ONE>>(&mut top().lend())
+    drain_here::<Loom<SHIPS>>(&mut top().lend())
 }
 /// This order uses the host's slot table.
 pub fn use_host() {
@@ -431,9 +435,9 @@ pub fn reply(cpu: usize, slot: SlotId, answer: Reply) {
     let _ = table.cpus[cpu].replies.push(slot);
 }
 /// Every program has gone, and has given everything back.
-pub fn nothing_is_left<const ONE: bool>() {
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    let kernel = kernel::<ONE>();
+pub fn nothing_is_left<const SHIPS: bool>() {
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let kernel = kernel::<SHIPS>();
     assert_eq!(kernel.threads.live(), 0, "threads are left");
     assert_eq!(kernel.processes.live(), 0, "processes are left");
     assert_eq!(kernel.containers.live(), 0, "containers are left");
@@ -444,7 +448,7 @@ pub fn nothing_is_left<const ONE: bool>() {
         kernel.requests.all_are_back(&mut top().lend()),
         "slots or stream numbers are left"
     );
-    let home = home::<Loom<ONE>>();
+    let home = home::<Loom<SHIPS>>();
     assert_eq!(out(), home.before.get(), "what is out");
     // SAFETY: every other CPU has stopped.
     let check = unsafe { home.memory.check(&mut top().lend()) };
@@ -480,7 +484,7 @@ fn unused_stack(seat: &Seat) -> Option<KernelStack> {
         Some(all.swap_remove(place).1)
     })
 }
-fn may_run<const ONE: bool>(thread: Ref<Thread<Loom<ONE>>>) {
+fn may_run<const SHIPS: bool>(thread: Ref<Thread<Loom<SHIPS>>>) {
     // Whoever queues it reads there which of loom's threads to wake. It gets a CPU of its own later, from `run`.
     // SAFETY: nobody has it yet, and loom checks that.
     (thread.seat().saved).with_mut(|saved| unsafe { *saved = Some(current()) });
@@ -489,9 +493,9 @@ fn may_run<const ONE: bool>(thread: Ref<Thread<Loom<ONE>>>) {
     STARTED.with_borrow_mut(|all| all.push_back((here, thread)))
 }
 /// The order of the run queue is `sched.rs`'s own, and its tests have that.
-fn hurry<const ONE: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
+fn hurry<const SHIPS: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 
-impl<const ONE: bool> Sys for Loom<ONE> {
+impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
     fn memory() -> &'static Memory<Self> {
         &home().memory

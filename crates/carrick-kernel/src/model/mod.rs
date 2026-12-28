@@ -55,19 +55,20 @@ mod instead {
 }
 use instead::{fewer_in_the_model, tests_beside, wrong};
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has. One limit is for both, or each has its own.
+/// Runs each in both modes: `many`, with a lock for each gate, and `ships`, with the locks as the kernel is to have them ([`Loom`](platform::Loom)).
+/// One limit is for both, or each has its own. That of `ships` is never the lower one.
 macro_rules! scenarios {
     ($($name:ident = $order:expr, $limit:expr;)*) => {
         scenarios! { $($name = $order, $limit, $limit;)* }
     };
-    ($($name:ident = $order:expr, $many:expr, $one:expr;)*) => {
+    ($($name:ident = $order:expr, $many:expr, $ships:expr;)*) => {
         /// One order of each.
-        struct Holds<const ONE: bool>;
-        impl<const ONE: bool> Holds<ONE> {
+        struct Holds<const SHIPS: bool>;
+        impl<const SHIPS: bool> Holds<SHIPS> {
             $(fn $name() { whole($order) })*
         }
         mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $many;)* } }
-        mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $one;)* } }
+        mod ships { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $ships;)* } }
     };
 }
 

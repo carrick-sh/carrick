@@ -79,7 +79,7 @@ call `granted` while the first call is still finishing. So it enrols last.
   invariants are assertions in every run, and a lost wake-up shows as a deadlock.
   A scenario with too many orders has a limit in its table: it tries every order with at most that many
   forced switches, and says so in its result. Each scenario runs twice: with a lock for each gate, and
-  with one lock under them all. Under `cfg(test)`, `hold_pair` orders two locks by creation number rather
+  with the locks as the kernel is to have them, where only objects and nodes have their own. Under `cfg(test)`, `hold_pair` orders two locks by creation number rather
   than address so loom replays stay identical even when heap addresses shift between replays; each
   two-gate scenario runs in both orders.
 - **The gate checks itself.** Whenever its lock opens, a build with debug assertions looks at everybody

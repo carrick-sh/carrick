@@ -373,7 +373,7 @@ impl<S: Sys> Kernel<S> {
 mod tests {
     use super::*;
     use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Timers,
+        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Spin, Timers,
     };
     use core::{
         cell::{Cell, UnsafeCell},
@@ -411,7 +411,7 @@ mod tests {
             type U64 = AtomicU64;
             type Ptr<T> = AtomicPtr<T>;
             type Cell<T> = UnsafeCell<T>;
-            type Lock = Held;
+            type Lock<L: Spin> = Held;
             type Seat = ();
             unsafe fn switch_away<H: MaySleep>(
                 _: &(),

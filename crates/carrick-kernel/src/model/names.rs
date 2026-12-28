@@ -20,13 +20,13 @@ use std::{
 };
 
 scenarios! {
-    a_name_beside_sigcont = a_name_beside_sigcont::<ONE>, None;
-    a_name_beside_a_signal_for_all = a_name_beside_a_signal_for_all::<ONE>, None;
-    a_name_beside_a_signal_for_it = a_name_beside_a_signal_for_it::<ONE>, None;
-    a_name_beside_a_fork_elsewhere = a_name_beside_a_fork_elsewhere::<ONE>, None;
+    a_name_beside_sigcont = a_name_beside_sigcont::<SHIPS>, None;
+    a_name_beside_a_signal_for_all = a_name_beside_a_signal_for_all::<SHIPS>, None;
+    a_name_beside_a_signal_for_it = a_name_beside_a_signal_for_it::<SHIPS>, None;
+    a_name_beside_a_fork_elsewhere = a_name_beside_a_fork_elsewhere::<SHIPS>, None;
 }
 
-type Cpu<'a, 'b, const ONE: bool> = &'a mut Cx<'b, Loom<ONE>>;
+type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
 std::thread_local! {
     /// Whether the thread's old number still led to it, in this order.
     static HAD_ITS_OLD_NUMBER: Cell<bool> = const { Cell::new(false) };
@@ -37,7 +37,10 @@ const OLD: Signal = Signal::SIGUSR1;
 const NEW: Signal = Signal::SIGUSR2;
 
 /// The first thread makes another one, which holds back the same. It runs last of all, and ends at once.
-fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> Called<Loom<ONE>> {
+fn has_another<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+) -> Called<Loom<SHIPS>> {
     let member = its.member();
     let new = member.expects_a_thread(&mut cx.at, Begins::AtOnce);
     let (new, its_own) = new.ok().expect("there is memory");
@@ -51,33 +54,33 @@ fn has_another<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> C
 }
 /// `sends` does it on another CPU, with the process and the other thread's number. Meanwhile the first thread goes, and the other one has
 /// the name from then on. What comes back is what waits for that one and is held back, and whether it has something to look for.
-fn has_the_name_beside<const ONE: bool>(
-    cx: Cpu<'_, '_, ONE>,
-    its: &Its<Loom<ONE>>,
-    other: Called<Loom<ONE>>,
-    sends: fn(&Member<Loom<ONE>>, Tid),
+fn has_the_name_beside<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+    other: Called<Loom<SHIPS>>,
+    sends: fn(&Member<Loom<SHIPS>>, Tid),
 ) -> (SignalSet, bool) {
     let member = its.member();
     let tid = other.tid();
     let its_process = member.clone();
-    beside::<ONE>(move || sends(&its_process, tid));
+    beside::<SHIPS>(move || sends(&its_process, tid));
     (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
     let named = member.gives_its_name_unproven(&mut cx.at, &other);
     assert_eq!(named, Ok(()), "it's another thread of this process");
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     let waits = member.signals.first_waits_for(&mut cx.at);
     let thread = member.signals.first_thread(&mut cx.at);
     let thread = thread.expect("the other one is left");
     let was_told = thread.word().take_attention() != Alerts::NONE;
     drop(thread);
-    run_the_last::<ONE>();
+    run_the_last::<SHIPS>();
     leaves(cx, its);
     (waits, was_told)
 }
 /// A stop signal waits for the other thread alone, and both hold everything back. SIGCONT takes that one away wherever the walk is, and
 /// waits itself.
-fn a_name_beside_sigcont<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_name_beside_sigcont<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         holds_back(cx, its, STOP);
         holds_back(cx, its, CONT);
         let other = has_another(cx, its);
@@ -98,8 +101,8 @@ fn a_name_beside_sigcont<const ONE: bool>() {
     })
 }
 /// The first thread holds the signal back, and the other one doesn't. So that one hears of it, whatever its name is by then.
-fn a_name_beside_a_signal_for_all<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_name_beside_a_signal_for_all<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         has_handlers(cx, its);
         let other = has_another(cx, its);
         holds_back(cx, its, OLD);
@@ -118,8 +121,8 @@ fn a_name_beside_a_signal_for_all<const ONE: bool>() {
 }
 /// One signal for the other thread's old number, and then one for the process's own. If the old number was nobody's any more, the second
 /// signal gets to that thread, because it has the name by then. Nothing comes twice, or gets to somebody whom nobody has asked for.
-fn a_name_beside_a_signal_for_it<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_name_beside_a_signal_for_it<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         has_handlers(cx, its);
         holds_back(cx, its, OLD);
         holds_back(cx, its, NEW);
@@ -143,8 +146,8 @@ fn a_name_beside_a_signal_for_it<const ONE: bool>() {
 }
 /// Another process takes a number, and the old one of the thread with the new name would be the next. That one goes, and gives back no
 /// number that belongs to somebody else by then.
-fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
-    runs::<ONE>(|cx, its| {
+fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
         let elsewhere = its.forks(cx, leaves);
         let member = its.member();
         let elsewhere = who_is(member, elsewhere);
@@ -153,7 +156,7 @@ fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
         member.gave_out_last(&mut cx.at, elsewhere.pid());
         let new = Rc::new(RefCell::new(None));
         let (takes, has) = (elsewhere.clone(), new.clone());
-        beside::<ONE>(move || {
+        beside::<SHIPS>(move || {
             let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
             *has.borrow_mut() = expects.ok()
         });
@@ -161,17 +164,17 @@ fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
         member.thread_goes(&mut cx.at.lend(), &other);
-        join_all::<ONE>();
+        join_all::<SHIPS>();
         let (new, _) = new.take().expect("there is memory");
         assert!(new.tid() >= old, "the next number that is free");
         // Somebody has to have that number still, or this stops.
         elsewhere.never_comes_a_thread(&mut cx.at, new);
         drop(elsewhere);
-        run_the_last::<ONE>();
+        run_the_last::<SHIPS>();
         leaves(cx, its)
     })
 }
-fn has_handlers<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
+fn has_handlers<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
     for signal in [OLD, NEW] {
         let new = SigAction {
             handler: 0x1000.into(),
@@ -181,7 +184,7 @@ fn has_handlers<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
     }
 }
 /// As `tkill` does it. Says whether anybody has the number.
-fn is_sent_one<const ONE: bool>(member: &Member<Loom<ONE>>, to: Tid, signal: Signal) -> bool {
+fn is_sent_one<const SHIPS: bool>(member: &Member<Loom<SHIPS>>, to: Tid, signal: Signal) -> bool {
     member.reaches(&mut top(), None, to, |at, who, found| {
         let Found::Lives { member, process } = found else {
             panic!("its process goes on")

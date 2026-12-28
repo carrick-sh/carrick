@@ -1,5 +1,8 @@
-//! The real wait code under loom. Each scenario runs with a lock for each gate, and with one lock under
-//! them all. `carrick-model` says what a limit is, and `src/mistakes.rs` which mistakes each must notice.
+//! The real wait code under loom. Each scenario runs in two modes. In `many`, each lock is a lock of its own. In `ships`,
+//! the locks are as the kernel is to have them: an object has its own, and so has a node, and all others are one lock.
+//! In `ships`, a hold orders at least as much as in `many`, and keeps at least as many out. So `many` has every order that
+//! `ships` has, but for what comes from two levels being one lock.
+//! `carrick-model` says what a limit is, and `src/mistakes.rs` which mistakes each must notice.
 mod locks;
 mod objects;
 mod platform;
@@ -12,29 +15,29 @@ fn queues() -> Ordering {
     carrick_wire::order!(Ordering::SeqCst, QueueCarriesNothing)
 }
 
-/// A test with many locks and one with one lock, for each scenario.
+/// A test in each mode, for each scenario.
 macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $limit:expr;)*) => {
     /// One order of each.
-    struct Holds<const ONE: bool>;
-    impl<const ONE: bool> Holds<ONE> {
-        $(fn $name() { crate::model::platform::whole(|| $f::<ONE>($($arg),*)) })*
+    struct Holds<const SHIPS: bool>;
+    impl<const SHIPS: bool> Holds<SHIPS> {
+        $(fn $name() { crate::model::platform::whole(|| $f::<SHIPS>($($arg),*)) })*
     }
     mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
-    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
+    mod ships { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
 } }
 use scenarios;
 
 /// Scenarios that must stop the kernel, and with which words.
 macro_rules! stops { ($($name:ident = $f:ident($($arg:expr),*), $why:expr;)*) => {
     /// One order of each.
-    struct Stops<const ONE: bool>;
-    impl<const ONE: bool> Stops<ONE> {
-        $(fn $name() { crate::model::platform::whole(|| $f::<ONE>($($arg),*)) })*
+    struct Stops<const SHIPS: bool>;
+    impl<const SHIPS: bool> Stops<SHIPS> {
+        $(fn $name() { crate::model::platform::whole(|| $f::<SHIPS>($($arg),*)) })*
     }
     mod stops {
         use super::Stops;
         mod many { carrick_model::stops! { $($name = super::Stops::<false>::$name, $why;)* } }
-        mod one { carrick_model::stops! { $($name = super::Stops::<true>::$name, $why;)* } }
+        mod ships { carrick_model::stops! { $($name = super::Stops::<true>::$name, $why;)* } }
     }
 } }
 use stops;

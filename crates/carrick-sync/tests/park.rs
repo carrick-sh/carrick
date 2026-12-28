@@ -116,7 +116,7 @@ unsafe impl Platform for Os {
     type U64 = Slow;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = Lock;
+    type Lock<L: Spin> = Lock;
     type Seat = Seat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
