@@ -7460,7 +7460,7 @@ fn image_operations_work_counts() {
             .file(
                 &TreePath::new("/dir/file").unwrap(),
                 file_about,
-                Contents::Here(payload.into()),
+                Contents::Here(payload),
             )
             .unwrap();
         packer
@@ -7493,7 +7493,7 @@ fn image_operations_work_counts() {
                 .file(
                     &TreePath::new(name).unwrap(),
                     exec_about,
-                    Contents::Here(bytes.clone().into()),
+                    Contents::Here(bytes.clone()),
                 )
                 .unwrap();
         }

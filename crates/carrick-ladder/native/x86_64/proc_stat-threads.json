@@ -1,7 +1,7 @@
 {
   "program": "proc_stat",
   "arch": "x86_64",
-  "program_sha256": "cc2b5b203142962e303864364a9b64a8d7aebbe8a4a0fde34cc424914b155dfd",
+  "program_sha256": "e857848b1bcc72c861da994b7e3274446330e33e069979aebf88ee91619f08ac",
   "args": [
     "threads"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d800a2f66bb1a781c63c52bec179dc4fa40aa2bbcf94af2374dd6d7ae988504c",
+    "by_sha256": "616fd40bafb875860c35f689c19f3021d1a64b56d99b2d3ac6618d0bce87ebe9",
     "noticed": [
       0,
       1,
