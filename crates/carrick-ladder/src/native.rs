@@ -1704,7 +1704,7 @@ impl<R: io::Read, W: Write> io::Read for Conversation<R, W> {
 }
 
 /// If the program ends before it has read everything, nobody takes the rest, and what it says shows whether that's right.
-fn write_beside(mut to: impl Write + Send + 'static, input: Vec<u8>) {
+pub fn write_beside(mut to: impl Write + Send + 'static, input: Vec<u8>) {
     thread::spawn(move || _ = to.write_all(&input));
 }
 /// The end of a pipe that these bytes come out of, and then nothing more.
@@ -1866,7 +1866,7 @@ impl Write for StreamDigest {
     }
 }
 
-fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<String>)> {
+pub fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<String>)> {
     let mut sink = StreamDigest {
         hasher: Sha256::new(),
         total: 0,
