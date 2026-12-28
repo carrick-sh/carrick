@@ -54,6 +54,11 @@ impl HvfCpu {
     /// Before every entry. Whoever asks from now on sends an exit after it, and that ends the next run.
     pub(crate) fn answer(&self) {
         let CpuId(cpu) = self.seat.id();
+        match crate::WAY.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => return,
+            1 => return self.vm.lookout.answer(CpuId(cpu), || self.sees()),
+            _ => {}
+        }
         let asked = self.vm.asked.get(cpu as usize);
         if asked.is_some_and(|asked| asked.load(SeqCst) && asked.swap(false, SeqCst)) {
             self.vm.lookout.answer(CpuId(cpu), || self.sees())

@@ -42,6 +42,8 @@ use std::io;
 mod cpu;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod look;
+/// For measuring only: 0 looks for no question, 1 takes the lock at each entry, 2 is the flag.
+pub static WAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

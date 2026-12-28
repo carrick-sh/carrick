@@ -445,3 +445,36 @@ fn a_look_takes_no_alarm() {
         },
     );
 }
+
+/// For measuring only: a CPU rings and does nothing else. How long does one ring take, with each way to look for a question?
+#[test]
+fn experiment_what_an_entry_costs() {
+    let m = Machine::new(1);
+    m.while_running(Program::Ring, |_| {
+        until("it never rang", || m.vm.exits() > 1000);
+        let mut all = [vec![], vec![], vec![]];
+        for turn in 0..60 {
+            let way = (turn + turn / 3) % 3;
+            carrick_hvf::WAY.store(way as u32, SeqCst);
+            let (from, exits) = (Instant::now(), m.vm.exits());
+            thread::park_timeout(Duration::from_millis(200));
+            let (took, rang) = (from.elapsed(), m.vm.exits() - exits);
+            all[way].push(took.as_nanos() as f64 / rang as f64);
+        }
+        for (way, mut ns) in ["looks for no question", "a lock", "a flag"]
+            .into_iter()
+            .zip(all)
+        {
+            ns.sort_by(f64::total_cmp);
+            println!(
+                "ENTRY {way}: {:.1} ns ({:.1} to {:.1}), quarters {:.1} to {:.1}, {} turns",
+                ns[10],
+                ns[0],
+                ns[19],
+                ns[5],
+                ns[14],
+                ns.len()
+            );
+        }
+    });
+}
