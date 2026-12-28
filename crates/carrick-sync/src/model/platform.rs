@@ -83,7 +83,7 @@ impl<const SHIPS: bool, L: Spin> RawLock for Lock<SHIPS, L> {
             level: PhantomData,
         }
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let alive = || assert!(!self.gone.get(), "a lock was used after it went away");
         alive();
         let held = self.lock().lock().unwrap_or_else(|e| e.into_inner());

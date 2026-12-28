@@ -622,11 +622,26 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
     fn new() -> Self {
         KernelLock(Keeps::new(SpinLock::new))
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let lock = self.lock();
         if !cfg!(debug_assertions) {
+            let (from, waited, had) = (A::now().0, Cell::new(false), Cell::new(0));
             // SAFETY: the caller's.
-            return unsafe { lock.hold_with(|_| spin_loop(), f) };
+            let r = unsafe {
+                lock.hold_with(
+                    |_| {
+                        waited.set(true);
+                        spin_loop()
+                    },
+                    || {
+                        had.set(A::now().0);
+                        f()
+                    },
+                )
+            };
+            let (had, now) = (had.get(), A::now().0);
+            crate::trace::held::<Real<A>, F>(Self::ONE, waited.get(), had.saturating_sub(from), now.saturating_sub(had));
+            return r;
         }
         let desk = Desk::<A>::here();
         if Self::ONE || !wrong!(AnObjectsLockSkipsTheChecker) {

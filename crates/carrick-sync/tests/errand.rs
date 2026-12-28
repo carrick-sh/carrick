@@ -71,7 +71,7 @@ impl RawLock for Lock {
     fn new() -> Self {
         Lock(SpinLock::new())
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         // SAFETY: the caller's.
         unsafe { self.0.hold_with(|_| thread::yield_now(), f) }
     }

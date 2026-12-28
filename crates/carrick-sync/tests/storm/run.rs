@@ -41,7 +41,7 @@ impl<const SHIPS: bool, L: Spin> RawLock for Lock<SHIPS, L> {
     fn new() -> Self {
         Lock(SpinLock::new(), std::marker::PhantomData)
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         static KERNEL: LazyLock<SpinLock<Os<true>>> = LazyLock::new(SpinLock::new);
         // The host may stop a thread that holds the lock, so whoever spins lets it run.
         let relax = |n| match n {

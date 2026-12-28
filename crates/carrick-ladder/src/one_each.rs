@@ -475,7 +475,7 @@ impl RawLock for OwnLock {
     fn new() -> Self {
         OwnLock(SpinLock::new())
     }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
         let steps = || here().steps.load(Relaxed);
         // SAFETY: the caller's.
         let done = unsafe {

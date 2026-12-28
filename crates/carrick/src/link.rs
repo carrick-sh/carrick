@@ -198,6 +198,10 @@ impl Link {
         }
         true
     }
+    pub fn holds(&self) -> Vec<[u64; 7]> {
+        let wire = self.wire.get();
+        wire.map_or(Vec::new(), |wire| carrick_machine::holds(&wire.ram, &wire.record))
+    }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         let wire = self.wire.get();

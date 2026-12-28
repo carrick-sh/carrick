@@ -113,6 +113,11 @@ impl Machine {
         let all = self.0.link.counts();
         all.get(what as usize).copied().unwrap_or_default()
     }
+    /// Only on this measuring branch.
+    #[doc(hidden)]
+    pub fn holds(&self) -> Vec<[u64; 7]> {
+        self.0.link.holds()
+    }
     /// What each CPU has noted last, for a test that has to know what they did at the same moment.
     #[doc(hidden)]
     pub fn trace(&self) -> Vec<Vec<Noted>> {
