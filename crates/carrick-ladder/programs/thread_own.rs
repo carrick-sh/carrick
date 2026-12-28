@@ -433,18 +433,19 @@ fn leaves() {
 
     // Nobody handles it, so whoever takes it ends the process.
     title(b"a thread has cleared its number, and the only other one blocks the signal");
-    let mut taken = 0;
+    let mut waits = 0;
     for _ in 0..ROUNDS {
         block_only(NONE_AT_ALL);
         let thread = Thread::new(at_once, 0);
         block_only(only(SIGUSR2));
         thread.join();
         send();
-        let (set, now) = (only(SIGUSR2), [0u64; 2]);
-        let args = [&raw const set as u64, 0, &raw const now as u64, SET_LEN];
-        taken += u32::from(call(RT_SIGTIMEDWAIT, args) == SIGUSR2 as i64);
+        waits += u32::from(waiting() == only(SIGUSR2));
+        // Whatever waits goes when it's ignored.
+        Action::plain(IGNORE).set(SIGUSR2);
+        Action::plain(DEFAULT).set(SIGUSR2);
     }
-    say(b"  it waits for the process, so many times ", taken.into());
+    say(b"  it waits for the process, so many times ", waits.into());
 
     let handler = counts as *const () as u64;
     let action = Action {
