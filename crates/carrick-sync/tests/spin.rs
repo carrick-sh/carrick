@@ -357,6 +357,9 @@ impl AtomU64 for Scripted {
     fn sub(&self, v: u64, o: Ordering) -> u64 {
         self.0.fetch_sub(v, o)
     }
+    fn fence(o: Ordering) {
+        std::sync::atomic::fence(o)
+    }
 }
 
 /// One attempt is before the first look. After `PATIENCE` more, whoever is too late again gets in line. The other CPU

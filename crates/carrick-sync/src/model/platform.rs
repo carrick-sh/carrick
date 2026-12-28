@@ -193,6 +193,9 @@ impl AtomU64 for Atom {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
+    fn fence(o: Ordering) {
+        fence(o)
+    }
 }
 pub struct Ptr<T>(AtomicPtr<T>);
 impl<T> AtomPtr<T> for Ptr<T> {
@@ -394,9 +397,16 @@ pub struct World<const ONE: bool> {
 }
 impl<const ONE: bool> World<ONE> {
     pub fn new() -> Arc<Self> {
+        Self::with(|| Clock::new(Ticks(0)))
+    }
+    /// Its clocks say which moments have come.
+    pub fn owing(owed: &'static Owed<Loom<ONE>>) -> Arc<Self> {
+        Self::with(|| Clock::owing(Ticks(0), owed))
+    }
+    fn with(clock: impl Fn() -> Clock<Loom<ONE>>) -> Arc<Self> {
         let w = Arc::new(World {
             word: [(); 3].map(|_| Word::new(Seat::new())),
-            clocks: [(); 2].map(|_| Gate::new(Clock::new(Ticks(0)))),
+            clocks: [(); 2].map(|_| Gate::new(clock())),
         });
         CLOCKS.set((&raw const w.clocks).cast());
         w

@@ -30,4 +30,12 @@ carrick_wire::mistakes! {
             says "missed a setting",
         "carrick-kernel model::wall::one::arming_beside_two_settings"
             says "missed a setting"];
+    /// The page has the old time of the wall, and the number of the new setting. So nobody ever mends it.
+    SettingAndVersionAreReadApart => [
+        "carrick-kernel model::clock_page::one::the_wall_is_set_between_two_doors"
+            says "the page shows the wall's time by an old setting"];
+    /// A program has read the page, which another CPU has written, and sleeps from an earlier moment on.
+    ASleepBeginsAtItsOwnCounter => [
+        "carrick-kernel model::clock_page::one::a_call_beside_a_door"
+            says "a sleep begins before what the page has shown"];
 }

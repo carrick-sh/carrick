@@ -464,4 +464,13 @@ carrick_wire::mistakes! {
             says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
+    // Moments that have come.
+    /// A clock lets a thread go on, and says only after that which moment has come.
+    OwedAfterTheWake => [
+        "carrick-kernel model::clock_page::one::a_sleep_ends_at_a_cpu_that_is_behind"
+            says "the page is older than the end of a sleep"];
+    /// A sleep is over before it begins, so no timer fires. And nobody says that its moment has come.
+    OnlyATickOwes => [
+        "carrick-kernel model::clock_page::one::a_sleep_is_over_before_it_begins"
+            says "the page is older than the end of a sleep"];
 }

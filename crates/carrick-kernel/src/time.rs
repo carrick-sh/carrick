@@ -1,13 +1,17 @@
 //! What time it is. The machine has one counter and one distance from there to the wall clock (`core.md` 10.3). Each personality
 //! gives a time the form that its programs know, and none can set a clock. The host sets the wall clock now and then.
-use crate::Kernel;
+use crate::{ClockFace, ClockPage, Kernel};
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
-use carrick_sync::{At, Gate, ObjectL, State, Top};
+use carrick_sync::{At, Gate, ObjectL, Platform, State, Top};
 use carrick_wire::{
-    BootRecord, Setting, WallClock, WallDeadline, WallTime, WallVersion, must, wrong,
+    BootRecord, Setting, Shared, WallClock, WallDeadline, WallTime, WallVersion, must, wrong,
 };
-use core::{num::NonZeroU64, time::Duration};
+use core::{
+    num::NonZeroU64,
+    sync::atomic::{AtomicU32, AtomicU64},
+    time::Duration,
+};
 
 /// Registers a thread as a wall-clock sleeper in [`WallClock`] for the duration of its wait.
 /// Dropping this guard decrements the waiter count.
@@ -209,7 +213,7 @@ impl Now {
 /// A moment that somebody waits for, by how long the counter has run then. No clock here shows a later one than 292 years after zero,
 /// as far as a [`WallTime`] reaches. Whoever waits for longer waits until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Moment(Duration);
+pub struct Moment(pub(crate) Duration);
 impl Moment {
     const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
     /// When the counter has run for so long.
@@ -218,11 +222,12 @@ impl Moment {
     }
 }
 /// How the counter becomes a time, as the host has said it.
-#[derive(Clone, Copy)]
-pub(crate) struct Times {
+///
+/// The model has other atomics.
+pub(crate) struct Times<N: 'static = AtomicU32, W: 'static = AtomicU64> {
     /// Bare: how many ticks a second has, and it's never 0.
     pub(crate) hz: NonZeroU64,
-    pub(crate) wall: &'static WallClock,
+    pub(crate) wall: &'static WallClock<N, W>,
 }
 impl Times {
     pub(crate) fn new(record: &BootRecord, wall: &'static WallClock) -> Times {
@@ -238,18 +243,39 @@ impl Times {
             wall,
         }
     }
+}
+impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
     /// The counter has been read already. The other way round, a CPU could find a setting, stay away for a second, and then read a time by it
     /// that all others have corrected meanwhile.
-    fn at(&self, now: Ticks) -> Now {
-        let setting = if wrong!(WallIsForgotten) {
-            Setting::always(WallTime(0))
+    pub(crate) fn at(&self, now: Ticks) -> Now {
+        self.at_with_version(now).0
+    }
+    /// The same, and by which setting of the wall clock. They are read as one, so nobody takes an old time for one by a new setting.
+    pub(crate) fn at_with_version(&self, now: Ticks) -> (Now, WallVersion) {
+        let (setting, version) = if wrong!(WallIsForgotten) {
+            (Setting::always(WallTime(0)), WallVersion(0))
+        } else if wrong!(SettingAndVersionAreReadApart) {
+            (self.wall.get(), self.wall.version())
         } else {
-            self.wall.get()
+            self.wall.get_versioned()
         };
-        Now {
+        let now = Now {
             since_zero: now.since_zero(self.hz),
             wall: setting.shows(now, self.hz),
-        }
+        };
+        (now, version)
+    }
+    /// So much later than now, for a program that may have a page with the time. If it has, it never begins before what the program has read
+    /// there, or it would be over too early by the page.
+    pub(crate) fn moment_after<P: Platform, F: ClockFace + ?Sized>(
+        &self,
+        page: Option<&ClockPage<P, F>>,
+        now: Ticks,
+        time: Duration,
+    ) -> Moment {
+        let page = page.filter(|_| !wrong!(ASleepBeginsAtItsOwnCounter));
+        let now = page.map_or(now, |page| page.now(now));
+        Moment::since_zero(now.since_zero(self.hz).saturating_add(time))
     }
 }
 impl<S: Sys> Kernel<S> {
