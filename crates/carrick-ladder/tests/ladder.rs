@@ -395,9 +395,12 @@ fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) ->
 /// never come that close, so a number of passes says nothing, and nor does how often a CPU was woken. Here the toy
 /// arranges it: whoever has to wait keeps the lock until the other one stands in line at it, and so goes first. It counts
 /// those moments, and the programs go on until there were enough of them.
+///
+/// The models show that a gate is right in every order. This shows that the one that ships works on two real CPUs. It can't promise to find
+/// a gap between the look and the queue: if the host stops the CPU that stands in line, the lock is anybody's after a while (#5342).
 #[test]
 fn a_token_between_two_cpus() {
-    /// `toy_meets` knows it too. A gate with the gap survived one meeting in 100 on KVM.
+    /// `toy_meets` knows it too. On a quiet machine with KVM, a gate with the gap survived one meeting in 100.
     const ENOUGH: u32 = 20;
     alone(|| {
         let met = token("toy_meets", |_, _| ());
