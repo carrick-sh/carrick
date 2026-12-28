@@ -360,6 +360,10 @@ impl<S: Sys> Kernel<S> {
 /// Says that [`Kernel::start_no_more`] has been called. That can't be taken back, so it's true for ever.
 pub(crate) struct NoMoreStarts(());
 
+/// Only a trial: nothing else lies on its cache line, which has 128 bytes on Apple's CPUs.
+#[repr(align(128))]
+struct Alone<T>(T);
+
 /// All that the machine has one of. It lies where free memory starts, so every CPU finds it by itself,
 /// and there is no writable static. What is free starts behind it.
 ///
@@ -369,7 +373,7 @@ struct Home<A: Arch> {
     /// 0 in fresh RAM, and 1 once all the rest is there but the other CPUs' desks.
     ready: AtomicU32,
     memory: Memory<Real<A>>,
-    lock: SpinLock<Real<A>>,
+    lock: Alone<SpinLock<Real<A>>>,
     /// Never written: zeros will do.
     owners: Owners,
     requests: Requests<Real<A>>,
@@ -415,7 +419,7 @@ impl<A: Arch> Home<A> {
         // SAFETY: the caller's. RAM that nobody has used is zero.
         unsafe {
             Self::lay_the_memory(home, record);
-            (&raw mut (*home).lock).write(SpinLock::new());
+            (&raw mut (*home).lock).write(Alone(SpinLock::new()));
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
             let each = &mut (*home).each;
@@ -446,7 +450,7 @@ impl<A: Arch> Home<A> {
         unsafe {
             let ground = Ground {
                 memory: &(*home).memory,
-                lock: &(*home).lock,
+                lock: &(*home).lock.0,
                 requests: &(*home).requests,
                 rings: seen::<A>(record.trace).cast(),
             };
