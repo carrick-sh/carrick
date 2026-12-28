@@ -602,6 +602,99 @@ fn a_new_page_is_there_once_it_is_published() {
     })
 }
 
+/// CPU 0 has written an entry, and `then` does something else with it. CPU 1 has a program that reads there, and enters it again after each
+/// fault, as a kernel does that finds the entry. It says to `each` how many faults there were, until there are no more.
+fn faults_at_an_entry_on_its_way(
+    then: impl Fn(&Space, &mut At<'_, Top>, &AtomicU64) + Sync,
+    each: impl Fn(u64) + Sync,
+) {
+    static SPACE: OnceLock<Space> = OnceLock::new();
+    let (both, faults) = (Barrier::new(2), AtomicU64::new(0));
+    let (code, data) = (va(0x1000), va(0x7000));
+    Fake::run(setup(2), |cpu, at, _| {
+        if cpu == CpuId(0) {
+            let space = Space::new(at);
+            let (runs, new) = (frame(at), frame(at));
+            write_steps(runs, &[Step::Load(data.get()), Step::Call([7, 0, 0])]);
+            FakeCpu::publish_code(runs);
+            space.show(at, code, Entry::Page(runs, RUN));
+            space.map(at, data, Entry::Page(new, READ));
+            assert!(SPACE.set(space).is_ok());
+            both.wait();
+            return then(SPACE.get().expect("just now"), at, &faults);
+        }
+        both.wait();
+        SPACE.get().expect("CPU 0 made it").activate();
+        let mut regs = FakeRegs::start(code, va(0x9000));
+        loop {
+            match enter(&mut regs) {
+                Trap::PageFault { va, .. } => {
+                    assert_eq!(va, data);
+                    each(faults.fetch_add(1, SeqCst) + 1)
+                }
+                Trap::Syscall { .. } => return,
+                other @ (Trap::Fault(_) | Trap::Pending) => {
+                    panic!("neither the fault nor the call: {other:?}")
+                }
+            }
+        }
+    });
+}
+/// More than any count of faults in a row that ends a test.
+const VERY_OFTEN: u64 = 1_000;
+/// Another CPU has written the entry, and is in the kernel still. Until it has published that, a program may fault there however often: on a
+/// busy host that was more than 100 times (#5367).
+#[test]
+fn a_fault_may_come_back_until_the_entry_is_published() {
+    alone("a_fault_may_come_back_until_the_entry_is_published", || {
+        faults_at_an_entry_on_its_way(
+            |_, _, faults| {
+                while faults.load(SeqCst) < VERY_OFTEN {
+                    std::thread::yield_now()
+                }
+                FakeCpu::publish_entries()
+            },
+            |_| {},
+        )
+    })
+}
+fn notices(faults: u64) {
+    assert!(
+        faults < VERY_OFTEN,
+        "nobody notices that no entry will come"
+    )
+}
+/// It has gone to a program instead. So it has forgotten the entry, and that is a mistake of the kernel's.
+#[test]
+fn an_entry_that_a_program_left_behind_never_comes() {
+    let name = "an_entry_that_a_program_left_behind_never_comes";
+    stops(name, "a fault that never ends", || {
+        faults_at_an_entry_on_its_way(
+            |space, _, faults| {
+                space.activate();
+                // The other one has met the entry by then.
+                while faults.load(SeqCst) == 0 {
+                    std::thread::yield_now()
+                }
+                let mut regs = FakeRegs::start(va(0x1000 + Step::LEN), va(0x9000));
+                while !matches!(enter(&mut regs), Trap::Syscall { .. }) {}
+                while faults.load(SeqCst) < VERY_OFTEN {
+                    std::thread::yield_now()
+                }
+            },
+            notices,
+        )
+    })
+}
+/// The same, but it has gone to sleep.
+#[test]
+fn an_entry_that_a_sleeper_left_behind_never_comes() {
+    let name = "an_entry_that_a_sleeper_left_behind_never_comes";
+    stops(name, "a fault that never ends", || {
+        faults_at_an_entry_on_its_way(|_, _, _| FakeCpu::idle(), notices)
+    })
+}
+
 /// A real CPU may see a new entry before anybody has published it, or after. So whoever shows a page has to be
 /// ready for both.
 #[test]

@@ -103,7 +103,10 @@ carrick_wire::mistakes! {
     /// On the shared-list touch path, the new page-table entry is written without publishing it.
     ASharedTouchForgetsPublish => [
         "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"
-            says "another CPU didn't see the published entry"];
+            says "another CPU didn't see the published entry",
+        // Nobody will publish it any more. Without the second one, a CPU that a test holds would count as one that still may.
+        "carrick-ladder vfork::two_programs_do_what_they_want_in_one_memory" says "a fault that never ends",
+        "carrick-ladder vfork::a_refused_borrower_ends_alone" says "a fault that never ends"];
     /// `Tables::look` loads the leaf page-table entry `Relaxed`, so another CPU under `LayoutLock::read`
     /// can see a new entry before seeing the slot claim that preceded it.
     ALookLoadsEntryRelaxed => [

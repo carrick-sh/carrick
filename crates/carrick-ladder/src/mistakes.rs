@@ -175,6 +175,13 @@ carrick_wire::mistakes! {
     /// Whoever takes the kernel's entries in a first table for a program's doesn't notice.
     TheKernelsPartIsEmpty => ["carrick-ladder the_kernels_part_is_no_programs"
         says "passes, and should stop"];
+    /// A CPU faults at an entry that another one is about to publish, and somebody counts how often. Then a slow host makes a test red.
+    WhatIsOnItsWayCounts => ["carrick-ladder a_fault_may_come_back_until_the_entry_is_published"
+        says "a fault that never ends"];
+    /// Nobody will publish an entry any more, and nobody notices.
+    ItIsOnItsWayForEver => [
+        "carrick-ladder an_entry_that_a_program_left_behind_never_comes" says "nobody notices",
+        "carrick-ladder an_entry_that_a_sleeper_left_behind_never_comes" says "nobody notices"];
     /// A program comes back only if there is something in `pending`.
     NobodyComesBackForNothing => ["carrick-ladder a_program_may_come_back_for_nothing"
         says "never came back for nothing"];
