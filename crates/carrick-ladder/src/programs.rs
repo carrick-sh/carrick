@@ -1096,6 +1096,16 @@ pub const MEASURED: &[Timed] = &[
         pairs: Some(108),
         ..Timed::plain("pingpong", Some(Rounds(3000000)))
     },
+    Timed {
+        name: "bulk-1-alone",
+        pairs: Some(201),
+        ..Timed::plain("pingpong", Some(Rounds(200000)))
+    },
+    Timed {
+        name: "bulk-8-alone",
+        pairs: Some(208),
+        ..Timed::plain("pingpong", Some(Rounds(100000)))
+    },
 ];
 /// What `pairs` writes if all of its pairs have finished these rounds.
 pub fn pairs_says(Rounds(rounds): Rounds, pairs: u32) -> String {
