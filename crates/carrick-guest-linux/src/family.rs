@@ -2702,15 +2702,15 @@ impl TaskBatch {
         }
     }
     pub(crate) fn as_slice(&self) -> &[Tid] {
-        &self.tids[..self.len]
+        self.tids.get(..self.len).unwrap_or(&[])
     }
     fn clear(&mut self) {
         self.len = 0;
     }
     fn push(&mut self, tid: Tid) {
-        if self.len < Self::PORTION {
-            self.tids[self.len] = tid;
-            self.len += 1;
+        if let Some(slot) = self.tids.get_mut(self.len) {
+            *slot = tid;
+            self.len = self.len.saturating_add(1);
         }
     }
 }
