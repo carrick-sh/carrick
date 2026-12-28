@@ -33,7 +33,7 @@ mod around {
         use carrick_mem::Sys;
         use std::marker::PhantomData;
         /// Nobody opens one here.
-        pub(in super::super) struct Node<S: Sys>(PhantomData<fn() -> S>);
+        pub(in super::super) struct Place<S: Sys>(PhantomData<fn() -> S>);
         #[cfg(carrick_planted)]
         #[derive(Clone, Copy)]
         pub(in super::super) struct Attr;
