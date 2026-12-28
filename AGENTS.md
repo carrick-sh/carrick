@@ -100,6 +100,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
     Text alone has a job of its own, `documents`.
   - The last line of the job `limits` says which set it was. Quick and green is
     never enough to land.
+- **A plan before code** for anything that waits, wakes or locks. Somebody else
+  reads it first, and its loom model comes before the kernel's code.
 - **The third mend of one rule is a decision first:** keep the rule, or change it
   (owner, 2026-12-27).
 - **A second review round that finds a new P0 means stop and redesign** (owner,
