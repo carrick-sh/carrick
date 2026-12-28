@@ -12,7 +12,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
-    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, who_tries_some};
+    use carrick_ladder::named::{LEFT_OUT, alone_too, case_of, healthy, never_run, nobody_brings};
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
@@ -116,13 +116,15 @@ fn main() -> ExitCode {
         Some(reached) if !try_all => left_alone(&all, reached, &tests),
         _ => Vec::new(),
     };
-    if near && !new.is_empty() {
-        // No mistake that is left may name these, and a new program needs them.
-        alone.extend(
-            who_tries_some()
-                .filter(|test| !alone.contains(test))
-                .collect::<Vec<_>>(),
-        )
+    if near
+        && !new.is_empty()
+        && let Some(reached) = &reached
+    {
+        let tried = all.iter().zip(reached);
+        let tried = tried.filter_map(|(mistake, why)| why.as_ref().map(|_| mistake));
+        let mut needs = nobody_brings(tried, env::consts::ARCH);
+        needs.retain(|test| !alone.contains(test));
+        alone.extend(needs)
     }
     // Without a commit it's empty, and then each of them is tried.
     let reached = reached.into_iter().flatten();

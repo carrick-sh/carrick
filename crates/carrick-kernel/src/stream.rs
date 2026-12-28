@@ -351,6 +351,8 @@ impl<S: Sys> Stream<S> {
             && wrong!(ADeadReaderLeavesItsBytes)
         {
             0
+        } else if wrong!(AReaderTakesWhatItAskedFor) {
+            before
         } else {
             n
         };

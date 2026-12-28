@@ -276,6 +276,8 @@ impl Host {
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
+        self.machine.note_slice_ended();
+        let mut state = self.machine.clock.lock().expect("a panic ends the process");
         let mut stands = self.machine.stands.write().expect("nobody panics here");
         let now = stands.unwrap_or_else(|| self.machine.runs());
         #[cfg(carrick_planted)]
@@ -290,7 +292,12 @@ impl Host {
             stands = self.machine.stands.write().expect("nobody panics here");
         }
         *stands = Some(now);
+        *state = super::ClockState::Stopped;
         now
+    }
+    /// Lets the clock run (spawning per-CPU clock threads once). By default the clock stands still.
+    pub fn let_the_clock_run(&mut self) {
+        self.machine.let_the_clock_run()
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
@@ -430,6 +437,7 @@ impl Host {
         let power = self
             .machine
             .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
+        self.machine.note_slice_ended();
         self.has_not_given_up(&power);
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");

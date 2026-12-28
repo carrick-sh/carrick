@@ -519,7 +519,7 @@ where
         child.member().may_begin(&mut cx.at)
     }
     let its_member = child.member().clone();
-    let done = member.commit(&mut cx.at, ready, child);
+    let done = member.commit(&mut cx.at, ready, child, me.family.called.nth());
     let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::comes_first(cx, me),
@@ -629,7 +629,15 @@ pub(crate) fn wait4<S: Sys>(
 ) -> Result<Option<Pid>, Early> {
     let how = args.options.read()?;
     let whom = args.whom.read()?;
-    match wait(cx, me, Wants { whom, how })? {
+    match wait(
+        cx,
+        me,
+        Wants {
+            whom,
+            how,
+            by: me.family.called.nth(),
+        },
+    )? {
         Got::Child(child, how, spent) => {
             if let Some(status) = args.status.read() {
                 let put = status.put(cx, how.into());
@@ -725,7 +733,15 @@ fn end_of_one<S: Sys>(
         // Nobody can have one of a process: `pidfd_open` and CLONE_PIDFD aren't written.
         WaitsFor::Pidfd(_) => return Err(Errno::EBADF.into()),
     };
-    match wait(cx, me, Wants { whom, how })? {
+    match wait(
+        cx,
+        me,
+        Wants {
+            whom,
+            how,
+            by: me.family.called.nth(),
+        },
+    )? {
         Got::Child(child, how, spent) => Ok(Some((ChildNews::new(child, EVERYBODY, how), spent))),
         Got::NotYet => Ok(None),
         Got::Nobody => Err(Errno::ECHILD.into()),

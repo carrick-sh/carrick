@@ -159,6 +159,12 @@ impl<S: Sys> Its<S> {
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
         self.copies(cx, Maker::GoesOn, program)
     }
+    /// The same as another thread of this process does, at once.
+    pub fn forks_as(&self, cx: &mut Cx<'_, S>, by: Nth, program: Program<S>) -> Pid {
+        let Ready { ready, child } = self.copies_as(cx, by, Maker::GoesOn, program);
+        let child = self.member.commit(&mut cx.at, ready, child, by);
+        child.expect("nobody ends it")
+    }
     /// The child has a copy of the memory.
     pub fn copies<'a>(
         &self,
@@ -166,12 +172,17 @@ impl<S: Sys> Its<S> {
         maker: Maker,
         program: Program<S>,
     ) -> Ready<'a, S> {
-        let child = self.member.expects(
-            &mut cx.at,
-            Nth::FIRST,
-            Some(Signal::SIGCHLD),
-            Memory::Copied,
-        );
+        self.copies_as(cx, Nth::FIRST, maker, program)
+    }
+    fn copies_as<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        by: Nth,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let sends = Some(Signal::SIGCHLD);
+        let child = (self.member).expects(&mut cx.at, by, sends, Memory::Copied);
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let roles = roles.expect("there is memory");
@@ -208,7 +219,7 @@ impl<S: Sys> Its<S> {
     }
     pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
-        self.member.commit(at, ready, child)
+        self.member.commit(at, ready, child, Nth::FIRST)
     }
     /// Both at once, for whoever is alone.
     pub fn forks(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Pid {
@@ -248,7 +259,17 @@ impl<S: Sys> Its<S> {
 }
 /// The same for another process of the family. The thread that asks does it for that one.
 pub fn waits_as<S: Sys>(who: &Member<S>, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
-    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how });
+    waits_by(who, cx, Nth::FIRST, whom, how)
+}
+/// And for this thread of it.
+pub fn waits_by<S: Sys>(
+    who: &Member<S>,
+    cx: &mut Cx<'_, S>,
+    by: Nth,
+    whom: Whom,
+    how: WaitOptions,
+) -> Got {
+    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how, by });
     got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
 }
 /// Kills everybody in the family that `member` is in, in one hold.
