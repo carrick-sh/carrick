@@ -579,4 +579,14 @@ carrick_wire::mistakes! {
     OnlyItsFirstThreadIsAsked => [
         "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
             says "what a child gets"];
+    /// `/proc/.../stat` reads `FamilyL` and `SignalsL` in two separate holds instead of one.
+    ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_two_holds_sees_zombie_as_gone" says "zombie"];
+    /// `/proc/<pid>/task` skips an entry when continuing a listing across portions.
+    TaskListSkipsOnPortion => ["carrick-guest-linux family::tests::proc_task_list_portions" says "all threads listed"];
+    /// `/proc/<pid>` ignores the process's birth number and speaks of a reused PID.
+    ANumberIsSomebody => ["carrick-guest-linux family::tests::proc_birth_rejects_reused_pid" says "reused pid"];
+    /// `execve` replaces the process's birth number, breaking open `/proc/<pid>/stat` descriptors.
+    ABirthEndsAtExec => ["carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
+    /// A container's `/proc` / `Family` ring is never broken on exit, leaking objects.
+    AProcessKeepsItsProc => ["carrick-ladder proc_containers_leave_nothing_behind" says "objects left"];
 }

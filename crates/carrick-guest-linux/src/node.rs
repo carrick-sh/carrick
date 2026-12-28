@@ -8,9 +8,10 @@ use crate::{
     load::Loader,
     signal::{self, AtWait},
 };
+pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, FileEnd, FileId, Listed, ListedEnd, Mark, Name, PlaceCalled, ReadEnd,
-    TreeSize, Writable,
+    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, More, Name,
+    PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_linux_abi::Errno;
 use carrick_mem::{
@@ -52,6 +53,26 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
+    }
+    pub(crate) fn is_made(&self) -> bool {
+        self.0.node().is_made()
+    }
+    pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
+        self.0.node().tree::<T>()
+    }
+    /// Generates text for a made-up file.
+    ///
+    /// Bare: generated text bytes.
+    pub(crate) fn text<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        after: Mark,
+        to: &mut carrick_mem::Array<u8, S>,
+    ) -> Result<More, NodeEnd> {
+        wait_file(at, me, |tok, asker, _until| {
+            self.0.node().text(tok, asker, after, to)
+        })
     }
     pub(crate) fn into_node(self) -> Node<S> {
         Node(self.0.into_node())
@@ -131,7 +152,6 @@ impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
         Mounts(carrick_files::Mounts::new(root.0, writable))
     }
-    #[cfg(test)]
     pub(crate) fn mount(
         &mut self,
         at: &mut At<'_, impl carrick_sync::MayAllocate>,
@@ -185,6 +205,16 @@ impl<S: Sys> Mounts<S> {
                         name,
                     })
                 })
+        })
+    }
+    pub(crate) fn parent<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        folder: &Place<S>,
+    ) -> Result<Place<S>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.parent(tok, asker, &folder.0, until).map(Place)
         })
     }
 }

@@ -196,6 +196,14 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
+    /// Whether this thread is currently in a wait (`Arming` or `Parked`).
+    ///
+    /// Lock-free `Relaxed` load: never wakes, stops, or waits for the thread; a concurrent state
+    /// change may be observed one step late. A thread that was woken and has no CPU yet reports
+    /// `false`.
+    pub fn is_waiting(&self) -> bool {
+        self.word.is_waiting()
+    }
     pub(crate) fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
     }

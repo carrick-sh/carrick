@@ -4261,3 +4261,306 @@ fn a_thread_goes_after_its_childrens_signals() {
         })
     })
 }
+
+/// Step budget (<= 6,000) for zombie `ppid` lookup beside 1,000 living processes.
+#[test]
+fn proc_stat_zombie_ppid_is_bounded() {
+    const MOST: u64 = 6000;
+    const MANY: usize = 1000;
+    alone("family::tests::proc_stat_zombie_ppid_is_bounded", || {
+        first_process(|at, first| {
+            let mut living = Vec::with_capacity(MANY);
+            for _ in 0..MANY {
+                living.push(has_a_child(at, first));
+            }
+            let parent = living.last().expect("parent");
+            let zombie = has_a_child(at, parent);
+            let target = first
+                .family
+                .proc_find_root(&mut at.lend(), zombie.pid)
+                .expect("target");
+            goes(&zombie, &mut at.lend(), end_of(zombie.pid));
+
+            let (snap, steps) = Fake::longest_hold(|| {
+                first.family.proc_stat(
+                    &mut at.lend(),
+                    zombie.pid,
+                    Tid::first_of(zombie.pid),
+                    Some(target.birth),
+                )
+            });
+            let snap = snap.expect("zombie stat");
+            assert_eq!(snap.state, ThreadState::Zombie);
+            assert_eq!(snap.ppid, Some(parent.pid));
+            assert!(
+                steps <= MOST,
+                "zombie proc_stat took {steps} steps (limit {MOST})"
+            );
+
+            // Also check reparented zombie: when `parent` exits, `zombie`'s ppid becomes `first`.
+            goes(parent, &mut at.lend(), end_of(parent.pid));
+            let (reparented, reparent_steps) = Fake::longest_hold(|| {
+                first.family.proc_stat(
+                    &mut at.lend(),
+                    zombie.pid,
+                    Tid::first_of(zombie.pid),
+                    Some(target.birth),
+                )
+            });
+            let reparented = reparented.expect("reparented zombie stat");
+            assert_eq!(reparented.state, ThreadState::Zombie);
+            assert_eq!(reparented.ppid, Some(first.pid));
+            assert!(
+                reparent_steps <= MOST,
+                "reparented zombie proc_stat took {reparent_steps} steps (limit {MOST})"
+            );
+
+            // Clean up.
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(zombie.pid)));
+            first.forgets(at, zombie.pid);
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(parent.pid)));
+            first.forgets(at, parent.pid);
+            for child in &living[..MANY - 1] {
+                goes(child, &mut at.lend(), end_of(child.pid));
+            }
+            let pids: Vec<_> = living[..MANY - 1].iter().map(|c| c.pid).collect();
+            gets_all(at, first, &pids);
+        })
+    })
+}
+
+/// `/proc/.../stat` reads `FamilyL` and `SignalsL` in one hold so a zombie stays visible.
+#[test]
+fn proc_stat_two_holds_sees_zombie_as_gone() {
+    alone("family::tests::proc_stat_two_holds_sees_zombie_as_gone", || {
+        first_process(|at, first| {
+            let child = has_a_child(at, first);
+            let target = first
+                .family
+                .proc_find_root(&mut at.lend(), child.pid)
+                .expect("target");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            let snap = first
+                .family
+                .proc_stat(
+                    &mut at.lend(),
+                    child.pid,
+                    Tid::first_of(child.pid),
+                    Some(target.birth),
+                )
+                .expect("zombie stat must be visible");
+            assert_eq!(snap.state, ThreadState::Zombie);
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(child.pid)));
+            first.forgets(at, child.pid);
+        })
+    })
+}
+
+/// Listing `/proc/<pid>/task` across multiple portions emits every thread without skipping.
+#[test]
+fn proc_task_list_portions() {
+    const EXTRA: usize = 20;
+    alone("family::tests::proc_task_list_portions", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let target = first
+                .family
+                .proc_find_root(&mut at.lend(), parent.pid)
+                .expect("target");
+            let mut expected = Vec::with_capacity(EXTRA + 1);
+            expected.push(parent.pid.get());
+            let mut threads = Vec::with_capacity(EXTRA);
+            for _ in 0..EXTRA {
+                let tid = has_a_thread(at, &parent);
+                let nth = parent
+                    .find(at, tid)
+                    .expect("thread exists")
+                    .nth
+                    .expect("living");
+                parent.signals.enters(at, nth, SignalSet::EMPTY, None);
+                expected.push(tid.get());
+                threads.push(Called::new(pid(tid.get()), nth));
+            }
+            expected.sort_unstable();
+
+            let mut listed = Vec::new();
+            let mut after = 0u64;
+            loop {
+                let batch = first
+                    .family
+                    .proc_list_tasks(&mut at.lend(), parent.pid, Some(target.birth), after)
+                    .expect("task list");
+                listed.extend_from_slice(&batch.items[..batch.len]);
+                match batch.next_mark {
+                    Some(mark) => after = mark,
+                    None => break,
+                }
+            }
+            assert_eq!(listed, expected, "all threads listed across portions");
+
+            for one in threads {
+                assert_eq!(parent.thread_goes(&mut at.lend(), &one, Goes::ItAlone), Ok(()));
+                while !parent.sorts(&mut at.lend(), one.row()) {}
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            gets_all(at, first, &[parent.pid]);
+        })
+    })
+}
+
+/// A `/proc/<pid>` key carrying an old `birth` rejects a newer process that reused the PID.
+#[test]
+fn proc_birth_rejects_reused_pid() {
+    alone("family::tests::proc_birth_rejects_reused_pid", || {
+        first_process(|at, first| {
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let high = has_a_child(at, first);
+            let old = has_a_child(at, first);
+            let reused_pid = old.pid;
+            let old_birth = first
+                .family
+                .proc_find_root(&mut at.lend(), reused_pid)
+                .expect("old target")
+                .birth;
+            goes(&old, &mut at.lend(), end_of(reused_pid));
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(reused_pid)));
+            first.forgets(at, reused_pid);
+
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let fresh = has_a_child(at, first);
+            assert_eq!(fresh.pid, reused_pid, "PID was reused");
+            let new_birth = first
+                .family
+                .proc_find_root(&mut at.lend(), reused_pid)
+                .expect("new target")
+                .birth;
+            assert_ne!(old_birth, new_birth, "fresh process has a new birth");
+
+            assert!(
+                !first
+                    .family
+                    .proc_check_process(&mut at.lend(), reused_pid, Some(old_birth)),
+                "reused pid must not match old birth"
+            );
+            assert!(
+                first
+                    .family
+                    .proc_stat(
+                        &mut at.lend(),
+                        reused_pid,
+                        Tid::first_of(reused_pid),
+                        Some(old_birth),
+                    )
+                    .is_none(),
+                "reused pid stat must not match old birth"
+            );
+            assert!(
+                first
+                    .family
+                    .proc_check_process(&mut at.lend(), reused_pid, Some(new_birth)),
+                "fresh birth must match"
+            );
+
+            goes(&fresh, &mut at.lend(), end_of(fresh.pid));
+            goes(&high, &mut at.lend(), end_of(high.pid));
+            gets_all(at, first, &[high.pid, fresh.pid]);
+        })
+    })
+}
+
+/// Listing `/proc/<pid>/task` when hundreds of other processes sit between a process's threads
+/// yields empty portions (`len == 0`, `next_mark == Some(_)`) while staying under the 6,000-step
+/// hold budget and still returning every thread of the target process.
+#[test]
+fn proc_task_list_with_full_table_of_other_processes() {
+    const MOST: u64 = 6000;
+    const OTHERS: usize = 200;
+    const EXTRA_THREADS: usize = 3;
+    alone(
+        "family::tests::proc_task_list_with_full_table_of_other_processes",
+        || {
+            first_process(|at, first| {
+                let target_proc = has_a_child(at, first);
+                let target = first
+                    .family
+                    .proc_find_root(&mut at.lend(), target_proc.pid)
+                    .expect("target");
+                let mut others = Vec::with_capacity(OTHERS);
+                for _ in 0..OTHERS {
+                    others.push(has_a_child(at, first));
+                }
+                let mut expected = Vec::with_capacity(EXTRA_THREADS + 1);
+                expected.push(target_proc.pid.get());
+                let mut threads = Vec::with_capacity(EXTRA_THREADS);
+                for _ in 0..EXTRA_THREADS {
+                    let tid = has_a_thread(at, &target_proc);
+                    let nth = target_proc
+                        .find(at, tid)
+                        .expect("thread exists")
+                        .nth
+                        .expect("living");
+                    target_proc.signals.enters(at, nth, SignalSet::EMPTY, None);
+                    expected.push(tid.get());
+                    threads.push(Called::new(pid(tid.get()), nth));
+                }
+                expected.sort_unstable();
+
+                let mut listed = Vec::new();
+                let mut empty_portions = 0usize;
+                let mut after = 0u64;
+                loop {
+                    let (batch, steps) = Fake::longest_hold(|| {
+                        first.family.proc_list_tasks(
+                            &mut at.lend(),
+                            target_proc.pid,
+                            Some(target.birth),
+                            after,
+                        )
+                    });
+                    assert!(
+                        steps <= MOST,
+                        "proc_list_tasks hold took {steps} steps (limit {MOST})"
+                    );
+                    let batch = batch.expect("task list");
+                    if batch.len == 0 && batch.next_mark.is_some() {
+                        empty_portions += 1;
+                    }
+                    listed.extend_from_slice(&batch.items[..batch.len]);
+                    match batch.next_mark {
+                        Some(mark) => after = mark,
+                        None => break,
+                    }
+                }
+                assert!(
+                    empty_portions >= 2,
+                    "expected >= 2 empty portions across {OTHERS} intervening processes, got {empty_portions}"
+                );
+                assert_eq!(listed, expected, "all threads listed across sparse table");
+
+                for one in threads {
+                    assert_eq!(
+                        target_proc.thread_goes(&mut at.lend(), &one, Goes::ItAlone),
+                        Ok(())
+                    );
+                    while !target_proc.sorts(&mut at.lend(), one.row()) {}
+                }
+                goes(&target_proc, &mut at.lend(), end_of(target_proc.pid));
+                for child in &others {
+                    goes(child, &mut at.lend(), end_of(child.pid));
+                }
+                let mut pids = Vec::with_capacity(OTHERS + 1);
+                pids.push(target_proc.pid);
+                pids.extend(others.iter().map(|c| c.pid));
+                gets_all(at, first, &pids);
+            })
+        },
+    )
+}

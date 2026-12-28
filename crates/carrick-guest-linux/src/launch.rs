@@ -63,7 +63,7 @@ where
         Err(why) => return Err(not_run(why)),
     };
     if !wrong!(TheFirstProgramHasNoName) {
-        me.about_thread().is_called(&mut by.cx.at, chain.name)
+        me.signals().set_name(&mut by.cx.at, chain.name)
     }
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());

@@ -102,6 +102,8 @@ where
             named.ok(),
             "a thread that isn't in its process becomes another program",
         )
+    } else {
+        member.bump_birth_for_planted(&mut cx.at);
     }
     // The old memory hears of it under the new name, as on Linux *(record: `execve_shared`)*.
     if !wrong!(AnExecSaysNoFarewell) && !too_early {
@@ -224,7 +226,7 @@ where
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     if wrong!(ANameComesTooEarly) {
-        me.about_thread().is_called(&mut by.cx.at, chain.name)
+        me.signals().set_name(&mut by.cx.at, chain.name)
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;

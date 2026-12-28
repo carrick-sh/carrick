@@ -28,9 +28,10 @@ const PAGE: u32 = 4096;
 /// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
 pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
+    // Image folders (TreeId 1..=8192) report PAGE (4096) bytes; generated trees report their own size (0 for /proc).
     let size = match file.kind {
-        Kind::Folder => PAGE.into(),
-        Kind::File | Kind::Link | Kind::Special => file.size,
+        Kind::Folder if file.id.tree.get() <= 8192 => PAGE.into(),
+        Kind::Folder | Kind::File | Kind::Link | Kind::Special => file.size,
     };
     let time = TimeSpec::from(file.modified);
     Ok(FileInfo {

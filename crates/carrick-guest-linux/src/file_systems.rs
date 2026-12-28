@@ -63,6 +63,9 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &NodePlace<S>,
 ) -> Result<FileSystem, Early> {
+    if node.tree::<crate::proc::Proc<S>>().is_some() {
+        return Ok(crate::proc::Proc::<S>::file_system());
+    }
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
     Ok(FileSystem {

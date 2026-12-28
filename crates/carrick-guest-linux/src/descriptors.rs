@@ -8,7 +8,7 @@
 use super::{
     fewer_in_the_model,
     linux::Early,
-    node::Place,
+    node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
     signal::{self, NotYet},
     tests_beside, wrong,
@@ -53,13 +53,26 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
-    /// Something in an image, and where the next read of it begins.
-    File(Place<S>, Locked<Next, ObjectL, S>),
+    /// A file in a tree (image or made-up), and its read state.
+    File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
     /// on Linux: [`in_turn`](crate::folders::in_turn).
     Folder(Place<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
     Place(Place<S>),
+}
+/// Per-open read state for [`What::File`]: in-place (image) or generated text (made-up).
+pub(crate) enum Reads<S: Sys> {
+    InPlace(Locked<Next, ObjectL, S>),
+    Text(Mutex<TextState<S>, PositionL, S>),
+}
+/// Buffered generated text and current read position for one open made-up file.
+pub(crate) struct TextState<S: Sys> {
+    pub(crate) shown: Shown<S>,
+    pub(crate) pos: Next,
+}
+impl<S: Sys> Law for TextState<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
 #[derive(Clone, Copy)]

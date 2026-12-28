@@ -580,7 +580,13 @@ pub(crate) fn way_to<S: Sys>(
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;
     while !here.same(&root) {
-        let above = mounts.called_by(by, &here)?;
+        let above = mounts.called_by(by, &here).map_err(|why| match why {
+            FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+            other @ (FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind) => WalkEnd::File(other),
+        })?;
         let Some(Called { above, name }) = above else {
             break;
         };

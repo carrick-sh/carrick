@@ -4,7 +4,7 @@ use crate::{
     about::{self, About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
-    family::{BEGINS, Families, Goes, Member},
+    family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     files,
     futex::Futexes,
@@ -12,12 +12,13 @@ use crate::{
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
+    proc::Proc,
     process,
     regs::Heard,
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::Writable;
+use carrick_files::{Name, Writable};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -32,6 +33,7 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
+    procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
 }
@@ -44,6 +46,7 @@ impl<S: Sys> Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            procs: Pool::new::<S>(),
             pipes: Pipes::default(),
         })
     }
@@ -234,10 +237,10 @@ impl<S: Sys> LinuxThread<S> {
         member.begins_again(at);
         // A child may end just before this. If the old program had SA_NOCLDWAIT, it leaves nothing then. On Linux that happens too: 86 times
         // in 40,000 tries (6.12, x86-64).
-        member.signals.begin_again(at, family.called.nth());
+        member.signals.begin_again(at, family.called.nth(), name);
         its_signals.begin_again(at);
         rseq.begin_again();
-        about.begin_again(at, name);
+        about.begin_again(at);
         member.about.begin_again(at, memory, before)
     }
 }
@@ -245,6 +248,29 @@ impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    #[inline(never)]
+    fn mount_initial(
+        &'static self,
+        at: &mut At<'_, Top>,
+        root: Node<S>,
+        family: Ref<crate::family::Family<S>>,
+    ) -> Result<Ref<Mounts<S>>, StartError> {
+        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let mut mounts = Mounts::new(root, Writable::No);
+        let root_place = mounts.root();
+        let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
+        mounts
+            .mount(
+                at,
+                root_place,
+                proc_name,
+                Node::from_raw(Proc::root_node(proc_tree)),
+                Writable::Yes,
+            )
+            .or(Err(StartError::NoMemory))?;
+        Ok(Ref::new(at, &self.mounts, mounts)?)
+    }
+
     fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
@@ -260,8 +286,8 @@ where
         // program either.
         let image = what.image.ok_or(StartError::BadProgram)?;
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
-        let mounts = Ref::new(at, &self.mounts, Mounts::new(root, Writable::No))?;
         let member = self.families.first(at)?;
+        let mounts = self.mount_initial(at, root, member.family())?;
         let process = LinuxProcess {
             linux: self,
             features,
@@ -287,6 +313,7 @@ where
         let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
+        Family::leak_for_planted(&member.family(), at);
         Ok((self.roles(at, process, thread)?, member))
     }
     #[cfg(test)]
