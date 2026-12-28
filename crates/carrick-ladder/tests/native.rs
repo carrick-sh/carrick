@@ -1022,6 +1022,73 @@ fn without_a_container_a_run_stays_by_itself() {
     }
 }
 
+/// The end of a run comes after its starter has made the cgroup, and before the program is in it. The kill finds nobody then. A move by
+/// `cgroup.procs` is no fork, so neither the kill nor `pids.max` keeps the program out: cgroups(7). It still may not run.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_a_run_that_was_ended_never_begins() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly::{self, ENDER, STARTER, Unpacked},
+            folder::Folder,
+            native::Linux,
+            programs::TargetArch,
+        };
+        use std::{
+            os::unix::net::{UnixListener, UnixStream},
+            process::Stdio,
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let mut unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
+        let holds = Folder::new("holds").expect("a folder");
+        unpacked.holds(&holds);
+        // Somebody who never gets there makes this red, and doesn't make it wait for ever.
+        let place = |name: &str| {
+            let listener = UnixListener::bind(holds.join(name)).expect("a socket");
+            let (says, there) = mpsc::channel::<UnixStream>();
+            thread::spawn(move || says.send(listener.accept().expect("it connects").0));
+            move || {
+                let there = there.recv_timeout(Duration::from_secs(60));
+                there.expect("it gets there")
+            }
+        };
+        let (starter, ender) = (place(STARTER), place(ENDER));
+
+        let name = format!("carrick-ladder-{}-ended", std::process::id());
+        let words = ["/hello".to_owned()];
+        let mut starts = unpacked.starts(&name, None, &words).expect("a command");
+        starts.stdin(Stdio::null());
+        starts.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let run = starts.spawn().expect("it starts");
+        let starter = starter();
+        let run = thread::scope(|both| {
+            let end = both.spawn(|| unpacked.end(&name));
+            // It has killed whoever was in the cgroup, and that was nobody.
+            drop(ender());
+            drop(starter);
+            let run = run.wait_with_output().expect("it ends");
+            end.join().expect("no panic").expect("nobody is left");
+            run
+        });
+        let why = String::from_utf8_lossy(&run.stderr);
+        assert!(run.stdout.is_empty(), "the program ran: {run:?}");
+        assert_eq!(run.status.code(), Some(directly::FAILED.into()), "{why}");
+        assert!(why.contains("ended it before it began"), "{why}");
+        let group = std::path::Path::new("/sys/fs/cgroup/carrick-ladder").join(&name);
+        assert!(!group.exists(), "its cgroup is still there");
+    }
+}
+
 /// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
 #[cfg(target_os = "linux")]
 fn busy(child: std::process::Child) -> std::time::Duration {

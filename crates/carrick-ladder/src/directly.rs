@@ -143,7 +143,7 @@ pub fn added() -> [(&'static str, String); 3] {
 }
 
 /// `on-linux`, as root.
-fn as_root(args: &[&OsStr]) -> io::Result<Command> {
+fn as_root(args: &[&OsStr], holds: Option<&Path>) -> io::Result<Command> {
     // `cargo test` puts the tests into a folder below our programs.
     let here = env::current_exe()?;
     let on_linux = (here.ancestors().skip(1).take(2))
@@ -155,11 +155,17 @@ fn as_root(args: &[&OsStr]) -> io::Result<Command> {
         .arg("--non-interactive")
         .args(GITHUBS.map(|(name, value)| format!("{name}={value}")))
         .arg(on_linux)
+        .args(
+            holds
+                .map(|folder| [OsStr::new("holds"), folder.as_os_str()])
+                .into_iter()
+                .flatten(),
+        )
         .args(args);
     Ok(command)
 }
-fn does(args: &[&OsStr]) -> io::Result<()> {
-    let done = as_root(args)?.output()?;
+fn does(args: &[&OsStr], holds: Option<&Path>) -> io::Result<()> {
+    let done = as_root(args, holds)?.output()?;
     if !done.status.success() {
         let why = String::from_utf8_lossy(&done.stderr);
         return Err(io::Error::other(format!(
@@ -171,7 +177,14 @@ fn does(args: &[&OsStr]) -> io::Result<()> {
 }
 
 /// The files of an image, where a program can run in them.
-pub struct Unpacked(PathBuf);
+pub struct Unpacked {
+    folder: PathBuf,
+    holds: Option<PathBuf>,
+}
+/// Where a run and its end can be held, see [`Unpacked::holds`]: the starter's child, right before it moves into its cgroup.
+pub const STARTER: &str = "starter";
+/// And whoever ends the run, after the kill, and before waiting for the starter.
+pub const ENDER: &str = "ender";
 impl Unpacked {
     /// `export` puts the whole image into this file, as one archive.
     pub fn new(
@@ -189,15 +202,24 @@ impl Unpacked {
             .to_str()
             .expect("text")
             .replace("carrick-ladder-exported", FOLDER);
-        let unpacked = Unpacked(env::temp_dir().join(name));
+        let unpacked = Unpacked {
+            folder: env::temp_dir().join(name),
+            holds: None,
+        };
         let runs_it = programs::committed_path(programs::named("runs_it"), arch);
-        does(&[
+        let args = [
             "unpack".as_ref(),
             archive.as_ref(),
-            unpacked.0.as_ref(),
+            unpacked.folder.as_ref(),
             runs_it.as_ref(),
-        ])?;
+        ];
+        does(&args, None)?;
         Ok(unpacked)
+    }
+    /// For a test: from now on every run and every end connects to a socket in this folder at [`STARTER`] and at [`ENDER`], and goes on
+    /// when the test lets go of that connection.
+    pub fn holds(&mut self, folder: &Path) {
+        self.holds = Some(folder.to_owned());
     }
     /// What starts this program there. It ends as the program does, and nobody is left then.
     ///
@@ -207,11 +229,12 @@ impl Unpacked {
         let first = ["run", name].map(OsStr::new);
         let first = first
             .into_iter()
-            .chain([self.0.as_os_str(), ear, RUNS_IT.as_ref()]);
+            .chain([self.folder.as_os_str(), ear, RUNS_IT.as_ref()]);
         as_root(
             &first
                 .chain(words.iter().map(OsStr::new))
                 .collect::<Vec<_>>(),
+            self.holds.as_deref(),
         )
     }
 }
@@ -219,14 +242,17 @@ impl Unpacked {
     /// Ends this run, with everybody in it, and comes back once nobody is left. If it hasn't begun yet, it never does. It's no mistake if
     /// it has ended by itself.
     pub fn end(&self, name: &str) -> io::Result<()> {
-        does(&["end".as_ref(), name.as_ref(), self.0.as_ref()])
+        does(
+            &["end".as_ref(), name.as_ref(), self.folder.as_ref()],
+            self.holds.as_deref(),
+        )
     }
 }
 impl Drop for Unpacked {
     fn drop(&mut self) {
-        let gone = does(&["remove".as_ref(), self.0.as_ref()]);
-        if (gone.is_err() || self.0.exists()) && !std::thread::panicking() {
-            panic!("{} stays behind: {gone:?}", self.0.display())
+        let gone = does(&["remove".as_ref(), self.folder.as_ref()], None);
+        if (gone.is_err() || self.folder.exists()) && !std::thread::panicking() {
+            panic!("{} stays behind: {gone:?}", self.folder.display())
         }
     }
 }

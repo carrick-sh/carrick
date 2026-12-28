@@ -8,6 +8,8 @@
 //!   the program finds as `/listener`, or `-`.
 //! - `on-linux end NAME` ends such a run, with everybody in it.
 //! - `on-linux unpack ARCHIVE FOLDER RUNS_IT` makes a folder out of an image, and `on-linux remove FOLDER` removes it.
+//!
+//! `on-linux holds FOLDER run …` and `on-linux holds FOLDER end …` stop at two places until a test lets them go on: `waits_at`.
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("it needs Linux");
@@ -30,6 +32,7 @@ mod linux {
             unix::{
                 ffi::OsStrExt,
                 fs::{FileTypeExt, PermissionsExt, chroot, fchown},
+                net::UnixStream,
                 process::{CommandExt, ExitStatusExt},
             },
         },
@@ -48,12 +51,16 @@ mod linux {
         assert_eq!(unsafe { libc::geteuid() }, 0, "it needs root");
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-        let done = match args[..] {
+        let (holds, args) = match args[..] {
+            [holds, folder, ref rest @ ..] if holds == "holds" => (Some(Path::new(folder)), rest),
+            _ => (None, &args[..]),
+        };
+        let done = match *args {
             [does, name, folder, ear, program, ref rest @ ..] if does == "run" => {
                 let ear = (ear != "-").then(|| Path::new(ear));
-                run(name, Path::new(folder), ear, program, rest)
+                run(name, Path::new(folder), ear, holds, program, rest)
             }
-            [does, name, folder] if does == "end" => end(name, &ours(folder)).map(|()| 0),
+            [does, name, folder] if does == "end" => end(name, &ours(folder), holds).map(|()| 0),
             [does, archive, folder, runs_it] if does == "unpack" => {
                 unpack(archive, &ours(folder), Path::new(runs_it)).map(|()| 0)
             }
@@ -67,6 +74,12 @@ mod linux {
                 ExitCode::from(FAILED)
             }
         }
+    }
+    /// Stops here if a test has a socket for this place, until the test lets go of the connection.
+    fn waits_at(place: &str, holds: Option<&Path>) -> io::Result<()> {
+        let Some(holds) = holds else { return Ok(()) };
+        let mut test = UnixStream::connect(holds.join(place))?;
+        test.read_to_end(&mut Vec::new()).map(drop)
     }
     /// Root removes and fills only what `src/directly.rs` has named.
     fn ours(folder: &OsStr) -> PathBuf {
@@ -163,7 +176,7 @@ mod linux {
         folder.into()
     }
     /// Ends a run of another process of ours, and comes back once its starter has gone, and nobody of it is left.
-    fn end(name: &OsStr, root: &Path) -> io::Result<()> {
+    fn end(name: &OsStr, root: &Path, holds: Option<&Path>) -> io::Result<()> {
         let mut paper = paper(name, root)?;
         paper.write_all(b"ended")?;
         // The starter removes the cgroup once nobody is left, and maybe it hasn't made one yet. ENODEV is what an open file of it says when
@@ -178,9 +191,8 @@ mod linux {
             }
             done => done,
         };
-        // Maybe the program comes into it only after this. Then it can't fork, and `runs_it` ends.
-        if_there("pids.max", "0")?;
         if_there("cgroup.kill", "1")?;
+        waits_at(directly::ENDER, holds)?;
         // Now its starter has gone. It has cleared up, unless something went wrong with it.
         paper.lock()?;
         let group = Group(Group::path(name));
@@ -257,6 +269,7 @@ mod linux {
         name: &OsStr,
         root: &Path,
         ear: Option<&Path>,
+        holds: Option<&Path>,
         program: &OsStr,
         args: &[&OsStr],
     ) -> io::Result<u8> {
@@ -278,11 +291,13 @@ mod linux {
             .write(true)
             .open(group.0.join("cgroup.procs"))?;
         let within = root.to_owned();
+        let holds = holds.map(Path::to_owned);
         let mut command = Command::new(program);
         command.args(args).env_clear();
         // SAFETY: nobody else is in this process, so whatever its `fork` leaves behind is as it was.
         unsafe {
             command.pre_exec(move || {
+                waits_at(directly::STARTER, holds.as_deref())?;
                 (&procs).write_all(b"0")?;
                 must(libc::setsid().into())?;
                 chroot(&within)?;
