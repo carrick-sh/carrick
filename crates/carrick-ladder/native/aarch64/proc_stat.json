@@ -1,0 +1,42 @@
+{
+  "program": "proc_stat",
+  "arch": "aarch64",
+  "program_sha256": "d0ec114952c70ef45b42366fdd9b34bcc3980544835fabefbc7bae2d7bf4115f",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1448,
+  "stdout_sha256": "c6b6a29d9b8cc81beed65d79f77182eb7ae06446268661db0a4ffcf7c8f7deae",
+  "stdout": "/proc/self symlink\n  points to pid 1\n/proc/self/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 1\n  fields after comm 50\n  ends with newline 1\n/proc/<pid>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 1\n  fields after comm 50\n  ends with newline 1\nsmall reads and offsets\n  7-byte chunks valid 1\n  lseek 0 0\n  re-read after lseek 0 valid 1\n  pread64 at 2 matches 1\n  lseek 10000 10000\n  read past end 0\n  fstat 0\n  fstat is regular 1\n  fstat size 0\nopen errors\n  dir /proc/self/stat -20\n  missing pid stat -2\n  missing tid stat -2\nzombie /proc/<child>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 1\n  fields after comm 50\n  ends with newline 1\nzombie /proc/<child>/task/<child>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 1\n  fields after comm 50\n  ends with newline 1\nafter child is reaped\n  open stat -2\n  open task/tid/stat -2\n  open task -2\n  read unread stat -3\n  read unread task/tid/stat -3\n  getdents64 on reaped task -2\nopen while alive then reaped\n  read 5 bytes while alive 5\n  read rest after reap > 0 1\n  lseek 0 on partial 0\n  read after lseek 0 -3\n  read unread after reap -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f3e3e8f39d53457b9859d1909e868d3cc5d5305e0a83e77158b564504feb659c",
+    "noticed": [
+      56,
+      57,
+      59,
+      61,
+      62,
+      63,
+      64,
+      67,
+      78,
+      80,
+      155,
+      156,
+      167,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": [],
+    "sometimes": [
+      124
+    ]
+  }
+}

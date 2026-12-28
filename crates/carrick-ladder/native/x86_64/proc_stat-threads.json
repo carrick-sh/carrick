@@ -1,0 +1,42 @@
+{
+  "program": "proc_stat",
+  "arch": "x86_64",
+  "program_sha256": "cc2b5b203142962e303864364a9b64a8d7aebbe8a4a0fde34cc424914b155dfd",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1585,
+  "stdout_sha256": "84456937bc0f7a9aa1d731968ab79db49a3e15d45d3dc0728249380361858e47",
+  "stdout": "/proc/self/task single thread\n  fstat 0\n  fstat is dir 1\n  count 3\n  has . 1\n  has .. 1\n  has pid 1\n  all DT_DIR 1\n/proc/self/task/<tid>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 2\n  fields after comm 50\n  ends with newline 1\n/proc/<pid>/task/<tid>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 2\n  fields after comm 50\n  ends with newline 1\n/proc/<tid>/stat\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 2\n  fields after comm 50\n  ends with newline 1\n/proc/self/stat with sibling\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 2\n  fields after comm 50\n  ends with newline 1\n/proc/self/task two threads\n  count 4\n  has . 1\n  has .. 1\n  has pid 1\n  has tid 1\n  all DT_DIR 1\n  small buf count 4\n  small buf has pid 1\n  small buf has tid 1\nwrong process in task\n  open other pid in self/task -2\nsibling in futex wait\n  parsed 1\n  pid matches 1\n  comm matches 1\n  state matches 1\n  ppid matches 1\n  pgrp matches 1\n  session matches 1\n  num_threads 2\n  fields after comm 50\n  ends with newline 1\nafter sibling exits\n  open task/tid/stat -2\n  open /proc/tid/stat -2\n  read rest of partial > 0 1\n  read unread -3\n  task count after exit 3\n  still has tid 0\nzombie /proc/<child>/task\n  count 3\n  has . 1\n  has .. 1\n  has child 1\n  all DT_DIR 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d800a2f66bb1a781c63c52bec179dc4fa40aa2bbcf94af2374dd6d7ae988504c",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      9,
+      39,
+      56,
+      61,
+      110,
+      121,
+      124,
+      157,
+      186,
+      202,
+      217,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}
