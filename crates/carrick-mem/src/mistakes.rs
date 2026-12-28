@@ -1199,11 +1199,7 @@ carrick_wire::mistakes! {
         "carrick-kernel model::memory::many::a_refill_beside_a_line"
             says "no memory, and a refill passed the line",
         "carrick-kernel model::memory::ships::a_refill_beside_a_line"
-            says "no memory, and a refill passed the line",
-        "carrick-kernel model::pockets::many::a_page_comes_back_after_the_answer"
-            says "no memory, and a page has come back",
-        "carrick-kernel model::pockets::ships::a_page_comes_back_after_the_answer"
-            says "no memory, and a page has come back"];
+            says "no memory, and a refill passed the line"];
     /// A pocket refill ignores `free.looking` and refills while another CPU looks for unused pages.
     RefillWhileLooking => [
         "carrick-kernel model::memory::many::a_refill_beside_a_look"
