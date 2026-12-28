@@ -1102,7 +1102,7 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
             programs::TargetArch,
         };
         use std::{
-            io::{BufRead, BufReader, Read},
+            io::{BufRead, BufReader},
             process::{Command, Stdio},
         };
         if !directly::is_possible() {
@@ -1114,27 +1114,28 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
         let linux = Linux::new(arch).expect("our programs");
         let unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
         let name = format!("carrick-ladder-{}-kill-one", std::process::id());
-        // Keep a run alive in its cgroup while we ask. `hears_letters` prints before waiting on stdin.
+        // Keep a run alive in its cgroup while we ask. `asks` prints getpid to stderr, then sleeps forever in ppoll.
+        let words: Vec<String> = match arch {
+            TargetArch::X86_64 => ["/asks", "call:27", "call:10f"],
+            TargetArch::Aarch64 => ["/asks", "call:ac", "call:49"],
+        }
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         let mut live = unpacked
-            .starts(&name, None, &["/hears_letters".to_owned()])
+            .starts(&name, None, &words)
             .expect("a command")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("start hears_letters");
+            .expect("start asks");
         let mut line = String::new();
-        let mut stdout = BufReader::new(live.stdout.take().expect("piped stdout"));
-        let read = stdout.read_line(&mut line).expect("read first line");
+        let mut stderr = BufReader::new(live.stderr.take().expect("piped stderr"));
+        let read = stderr.read_line(&mut line).expect("read first line");
         if read == 0 {
-            let mut stderr = String::new();
-            let _ = live
-                .stderr
-                .take()
-                .expect("piped stderr")
-                .read_to_string(&mut stderr);
-            let status = live.wait().expect("wait for hears_letters");
-            panic!("hears_letters ended before printing ({status}): {stderr}");
+            let status = live.wait().expect("wait for asks");
+            panic!("asks ended before printing ({status}): {line}");
         }
         // A separate child so that a mistake skipping the cgroup check never kills the test itself.
         let mut outsider = Command::new("sleep")
@@ -1151,7 +1152,6 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
         let _ = outsider.kill();
         let _ = outsider.wait();
         let _ = unpacked.end(&name);
-        drop(live.stdin.take());
         let _ = live.wait();
         gone_res.expect_err("a process that has gone is an error");
         let outside = outside_res.expect_err("a live process outside the run's cgroup is refused");
