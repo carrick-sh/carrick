@@ -1109,7 +1109,7 @@ impl<S: Sys> Frames<S> {
             self.empty_pocket(&mut at.lend());
             #[cfg(carrick_planted)]
             if wrong!(APocketNeedsMuchStack) {
-                needs_much_stack()
+                needs_much_stack(8)
             }
         }
     }
@@ -2126,11 +2126,15 @@ unsafe fn leave_errand<S: Sys, T>(frame: Frame, dead: T) {
         on_its_way::<S>(place.cast())
     }
 }
-/// Apart, or its caller would need as much with nothing planted.
+/// Apart, or its caller would need as much with nothing planted. Half a KiB, and as much for each step more.
 #[cfg(carrick_planted)]
 #[inline(never)]
-fn needs_much_stack() {
-    core::hint::black_box([0_u64; 512]);
+fn needs_much_stack(more: u32) {
+    let part = core::hint::black_box([0_u64; 64]);
+    if let Some(more) = more.checked_sub(1) {
+        needs_much_stack(more)
+    }
+    core::hint::black_box(&part);
 }
 /// All memory that comes back goes on this CPU's drain list here: a run, a piece of the heap, or an object, with all that ends
 /// with it. A space has nearly all that its program had.
