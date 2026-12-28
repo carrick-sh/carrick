@@ -24,7 +24,22 @@ use carrick_wire::{must, stop, wrong};
 use core::ffi::CStr;
 
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
-pub(crate) struct Path<S: Sys>(Array<u8, S>);
+pub(crate) struct Path<S: Sys>(Text1<S>);
+/// Trial `p`: a short one stays on the stack.
+pub(crate) enum Text1<S: Sys> {
+    Long(Array<u8, S>),
+    Short([u8; SHORT_PATH], usize),
+}
+pub(crate) const SHORT_PATH: usize = 128;
+impl<S: Sys> core::ops::Deref for Text1<S> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Text1::Long(all) => all,
+            Text1::Short(all, len) => must(all.get(..*len), "it is as long as that"),
+        }
+    }
+}
 impl<S: Sys> Path<S> {
     /// One that no program gave: it came with a launch, or it is in a file. `None` if it's empty or too long.
     ///
@@ -41,7 +56,7 @@ impl<S: Sys> Path<S> {
         for byte in parts.iter().copied().flatten().chain(&[0]) {
             must(path.push(*byte).ok(), "there is room for all of it");
         }
-        Ok(Some(Path(path)))
+        Ok(Some(Path(Text1::Long(path))))
     }
     pub(crate) fn is_absolute(&self) -> bool {
         self.0.starts_with(b"/")
@@ -248,6 +263,7 @@ pub(crate) fn walk<S: Sys>(
     let mut walk = Walk {
         root,
         here: There { node, attr },
+        first: None,
         texts: Array::new(),
         last,
         links: 0,
@@ -271,6 +287,8 @@ struct Walk<'p, S: Sys> {
     /// Where the last name led to. If that is no folder, the next name finds it out.
     here: There<S>,
     /// What is left to go: the path, and on top of it a text for each link that isn't done yet. Each has a name left.
+    /// Trial `p`: the lowest one needs no memory of the heap.
+    first: Option<Left<'p, S>>,
     texts: Array<Left<'p, S>, S>,
     last: Last,
     /// How many have been followed.
@@ -361,6 +379,10 @@ impl<'p, S: Sys> Walk<'p, S> {
     }
     fn goes_by(&mut self, at: &mut At<'_, Top>, text: Words<'p, S>) -> Result<(), WalkEnd> {
         if let Some(left) = Left::of(text) {
+            if carrick_wire::trial(b'p') && self.first.is_none() {
+                self.first = Some(left);
+                return Ok(());
+            }
             self.texts.reserve(at, 1)?;
             must(self.texts.push(left).ok(), "there is room for it")
         }
@@ -368,7 +390,7 @@ impl<'p, S: Sys> Walk<'p, S> {
     }
     /// One name, or the end if none is left.
     fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One, WalkEnd> {
-        let Some(text) = self.texts.last() else {
+        let Some(text) = self.texts.last().or(self.first.as_ref()) else {
             return Ok(One::End(End::Here));
         };
         if self.here.attr.kind != Kind::Folder {
@@ -376,7 +398,7 @@ impl<'p, S: Sys> Walk<'p, S> {
         }
         may(Who::Root, &self.here.attr, Wanted::RUN)?;
         let (name, behind) = text.name();
-        let is_last = behind == text.end && self.texts.len() == 1;
+        let is_last = behind == text.end && self.texts.len() + usize::from(self.first.is_some()) == 1;
         let node = match name {
             b"." => None,
             b".." if self.here.node.id() == self.root.id() && !wrong!(DotsLeaveTheRoot) => None,
@@ -405,10 +427,13 @@ impl<'p, S: Sys> Walk<'p, S> {
             None => Ok(One::Name),
         }
     }
+    fn no_text(&self) -> bool {
+        self.first.is_none() && self.texts.is_empty()
+    }
     /// The name before led there.
     fn comes_to(&mut self, by: &mut impl Loader<S>, node: Node<S>) -> Result<One, WalkEnd> {
         let attr = node.attr_by(by)?;
-        let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
+        let goes_on = !self.no_text() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
             return self.follows(by, &node);
         }
@@ -419,14 +444,16 @@ impl<'p, S: Sys> Walk<'p, S> {
     ///
     /// Bare: a count of bytes.
     fn passes(&mut self, behind: usize) {
-        let Some(text) = self.texts.last_mut() else {
+        let Some(text) = self.texts.last_mut().or(self.first.as_mut()) else {
             return;
         };
         text.done = behind;
         if behind == text.end {
             let wants = text.wants();
-            drop(self.texts.pop());
-            if self.texts.is_empty() {
+            if self.texts.pop().is_none() {
+                self.first = None
+            }
+            if self.no_text() {
                 self.wants = self.wants.or(wants)
             }
         }

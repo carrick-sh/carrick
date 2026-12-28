@@ -3,6 +3,7 @@
     clippy::disallowed_types,
     reason = "whoever drops a count releases, and the last one acquires"
 )]
+use core::sync::atomic::Ordering::SeqCst;
 use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, check_zeroed, poison},
@@ -485,6 +486,8 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU on which a marked shared list just dropped from 2 owners to 1, with no frame freed.
     /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused` so waiters look again.
     alone: S::U64,
+    /// Trial `b`: how many look for memory that found none at once.
+    wants: AtomicU64,
     /// A bit for each CPU that a waiter has asked to empty its [`Pocket`]. Set under `free`'s lock
     /// when joining `free.line`; cleared under `free`'s lock in [`Frames::empty_pocket`].
     asks_pocket: S::U64,
@@ -889,6 +892,7 @@ impl<S: Sys> Frames<S> {
             }),
             gives: S::U64::new(0),
             alone: S::U64::new(0),
+            wants: AtomicU64::new(0),
             asks_pocket: S::U64::new(0),
             is_gone: Gone {
                 thread: S::U64::new(0),
@@ -1334,6 +1338,10 @@ impl<S: Sys> Frames<S> {
         {
             found = tries(at);
         }
+        let slow = found.is_none() && may_wait;
+        if slow {
+            self.wants.fetch_add(1, SeqCst);
+        }
         let mut pockets_checked = false;
         while found.is_none() && may_wait {
             // Reclaim other CPUs' pockets before dropping unused program pages, so no program loses
@@ -1376,6 +1384,9 @@ impl<S: Sys> Frames<S> {
                     break;
                 }
             }
+        }
+        if slow {
+            self.wants.fetch_sub(1, SeqCst);
         }
         match found {
             Some(found) => Ok(Got::Run(self.begins(found))),
@@ -1924,6 +1935,21 @@ pub(crate) fn gives_soon<S: Sys>() {
 }
 /// This CPU's list is empty.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
+    if carrick_wire::trial(b'b') {
+        let frames = &S::memory().frames;
+        let id = S::A::cpu().id.0;
+        let cpu = 1 << id;
+        frames.gives.clear_bits(cpu, SeqCst);
+        let gone = |whose| frames.is_gone.of(whose).load(Relaxed) == u64::from(id) + 1;
+        if frames.wants.load(SeqCst) == 0
+            && frames.alone.load(Relaxed) & cpu == 0
+            && !gone(Whose::AThreads)
+            && !gone(Whose::ASpaces)
+        {
+            return;
+        }
+        frames.gives.set_bits(cpu, SeqCst);
+    }
     S::memory().frames.free.with(at, |free, _| gave_all(free))
 }
 fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {

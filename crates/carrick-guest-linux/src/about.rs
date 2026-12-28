@@ -18,6 +18,8 @@ use core::mem;
 
 pub(crate) struct About<S: Sys> {
     all: Locked<All<S>, SignalsL, S>,
+    /// Trial `p`: the soft limit of open files, which only changes in a hold of `all`.
+    open_soft: core::sync::atomic::AtomicU64,
 }
 struct All<S: Sys> {
     limits: Limits,
@@ -140,6 +142,7 @@ impl<S: Sys> About<S> {
         more_rights: MoreRights,
         itself: Itself,
     ) -> Self {
+        let open_soft = limits.of(Resource::OpenFiles).soft.0;
         let all = All {
             limits,
             memory: Whose::ItsMemorys(memory),
@@ -149,6 +152,7 @@ impl<S: Sys> About<S> {
         };
         About {
             all: Locked::new(all),
+            open_soft: open_soft.into(),
         }
     }
     /// For the first process of a container. It gets its name with its program.
@@ -230,6 +234,12 @@ impl<S: Sys> About<S> {
         })
     }
     /// How many descriptors the process may have. One that it has already stays, whatever its number is.
+    pub(crate) fn may_open(&self, at: &mut At<'_, Top>) -> Limit {
+        if carrick_wire::trial(b'p') {
+            return Limit(self.open_soft.load(core::sync::atomic::Ordering::Relaxed));
+        }
+        self.open_files(at).soft
+    }
     pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
         if wrong!(DescriptorsKeepTheFirstLimit) {
             return first_limit(Resource::OpenFiles);
@@ -329,6 +339,9 @@ impl<S: Sys> About<S> {
                 return Err(Stays::Unwritten);
             }
             all.limits.set(what, new);
+            if what == Resource::OpenFiles {
+                (self.open_soft).store(new.soft.0, core::sync::atomic::Ordering::Relaxed)
+            }
             Ok(old)
         })
     }

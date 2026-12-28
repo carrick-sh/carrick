@@ -313,13 +313,13 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
-    let below = me.about().open_files(&mut cx.at).soft;
+    let below = me.about().may_open(&mut cx.at);
     let open = &me.process.files.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
 pub(crate) fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
-    let below = me.about().open_files(&mut cx.at).soft;
+    let below = me.about().may_open(&mut cx.at);
     Numbers { from, below }
 }
 arguments! {
@@ -440,7 +440,7 @@ where
         fd,
         command,
         with,
-        |at| me.about().open_files(at).soft,
+        |at| me.about().may_open(at),
     )? {
         FcntlOne::Done(answer) => return Ok(answer),
         FcntlOne::File(file, command, with) => (file, command, with),

@@ -23,6 +23,23 @@ const STAY: usize = 4;
 /// So the heap sees when it's the only one left, and gives the page back.
 pub(crate) struct Heap<S: Sys> {
     spare: [Locked<Spare, HeapL, S>; SIZES],
+    /// Trial `s`: what each of the first 8 CPUs keeps. To the rest of the heap these pieces are out.
+    stash: Stash,
+}
+struct Stash([core::cell::UnsafeCell<[Few; SIZES]>; 8]);
+struct Few {
+    pieces: FreeList,
+    many: usize,
+}
+const MOST: usize = 16;
+// SAFETY: each CPU uses only its own, and nothing takes a CPU away in the kernel.
+unsafe impl Sync for Stash {}
+impl Stash {
+    fn mine<S: Sys>(&self, size: Size) -> Option<&mut Few> {
+        let of = self.0.get(S::A::cpu().id.0 as usize)?;
+        // SAFETY: as above, and nobody keeps the reference.
+        unsafe { (*of.get()).get_mut(usize::from(size.0)) }
+    }
 }
 struct Spare {
     pieces: FreeList,
@@ -89,6 +106,12 @@ impl<S: Sys> Heap<S> {
                     out: 0,
                 })
             }),
+            stash: Stash(array::from_fn(|_| {
+                core::cell::UnsafeCell::new(array::from_fn(|_| Few {
+                    pieces: FreeList::new(),
+                    many: 0,
+                }))
+            })),
         }
     }
     /// Of each size, as many are out or spare as there is room for in its pages. And no page stays without need.
@@ -196,6 +219,28 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Option<NonNull<u8>> {
+        if carrick_wire::trial(b's')
+            && let Some(few) = self.stash.mine::<S>(size)
+        {
+            if few.many == 0 {
+                self.spare(size).with(at, |spare, _| {
+                    while few.many < MOST / 2
+                        && let Some(piece) = spare.pieces.pop()
+                    {
+                        spare.out += 1;
+                        let page = from.frame_at(piece);
+                        spare.whole -= usize::from(!from.is_shared(page));
+                        from.share(page);
+                        // SAFETY: it is ours alone.
+                        unsafe { few.pieces.push(piece) }
+                        few.many += 1;
+                    }
+                });
+            }
+            let piece = few.pieces.pop()?;
+            few.many -= 1;
+            return Some(piece);
+        }
         self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
@@ -239,6 +284,54 @@ impl<S: Sys> Heap<S> {
         // SAFETY: the caller's.
         unsafe { poison(piece, size.bytes()) };
         S::count(Count::PieceBack);
+        if carrick_wire::trial(b's')
+            && let Some(few) = self.stash.mine::<S>(size)
+        {
+            // SAFETY: the caller's.
+            unsafe { few.pieces.push(piece) }
+            few.many += 1;
+            if few.many <= MOST {
+                return;
+            }
+            return self.returns(at, few, size);
+        }
+        // SAFETY: the caller's.
+        unsafe { self.give_one(at, piece, size) }
+    }
+    /// Half of a full stash, in one hold.
+    fn returns(&self, at: &mut At<'_, Drain>, few: &mut Few, size: Size) {
+        let frames = &S::memory().frames;
+        let mut empty: [Option<NonNull<u8>>; MOST] = [None; MOST];
+        self.spare(size).with(at, |spare, _| {
+            for gone in empty.iter_mut().take(MOST / 2) {
+                let Some(piece) = few.pieces.pop() else { break };
+                few.many -= 1;
+                let page = frames.frame_at(piece);
+                // SAFETY: it is ours alone.
+                unsafe { spare.pieces.push(piece) }
+                spare.out -= 1;
+                check(!frames.let_go(page), "PAGE: a piece without a page");
+                if frames.is_shared(page) {
+                    continue;
+                }
+                if spare.whole < STAY {
+                    spare.whole += 1;
+                    continue;
+                }
+                let start = S::A::window(page);
+                // SAFETY: the table says that only the heap has it.
+                unsafe { spare.lose(start, size) }
+                *gone = Some(piece);
+            }
+        });
+        for piece in empty.into_iter().flatten() {
+            // SAFETY: as in `give_one`.
+            drop(unsafe { Run::<S>::from_first(frames.frame_at(piece)) })
+        }
+    }
+    /// # Safety
+    /// As for `give`.
+    unsafe fn give_one(&self, at: &mut At<'_, Drain>, piece: NonNull<u8>, size: Size) {
         let frames = &S::memory().frames;
         let page = frames.frame_at(piece);
         let start = S::A::window(page);

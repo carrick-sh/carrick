@@ -32,6 +32,7 @@
 //! - no part at all, or an entry that lies outside the user half.
 //!
 //! Others are ENOEXEC here and run on Linux. [`Program`](carrick_linux_abi::Program)'s file lists them.
+use crate::paths::{SHORT_PATH, Text1};
 use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
     about::OfTheMemory,
@@ -340,7 +341,7 @@ const LONGEST_STRING: usize = 128 << 10;
 /// All of a path, and nothing behind its zero.
 ///
 /// Bare: [`Path`](crate::paths::Path) is the type of it.
-pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u8, S>, Early> {
+pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Text1<S>, Early> {
     let mut path = Array::new();
     let mut piece = [0; PIECE];
     while path.len() < LONGEST_PATH {
@@ -348,12 +349,22 @@ pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u
         let into = must(piece.get_mut(..left), SHORT);
         let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
         let come = come.map_err(|why| not_copied(cx, why))?;
+        if carrick_wire::trial(b'p')
+            && path.is_empty()
+            && let Some(zero) = come.iter().position(|byte| *byte == 0)
+            && let Some(all) = come.get(..=zero)
+            && let mut short = [0; SHORT_PATH]
+            && let Some(to) = short.get_mut(..=zero)
+        {
+            to.copy_from_slice(all);
+            return Ok(Text1::Short(short, zero + 1));
+        }
         path.reserve(&mut cx.at, come.len())
             .or(Err(Errno::ENOMEM))?;
         for byte in come {
             must(path.push(*byte).ok(), "there is room for all that came");
             if *byte == 0 {
-                return Ok(path);
+                return Ok(Text1::Long(path));
             }
         }
     }
