@@ -19,6 +19,7 @@ pub(crate) enum Who<T: State, L: Spin, P: Platform> {
     Object(*const Node<T, L, P>),
 }
 impl<T: State, L: Spin, P: Platform> Clone for Who<T, L, P> {
+    #[track_caller]
     fn clone(&self) -> Self {
         *self
     }
@@ -54,12 +55,15 @@ enum Rearm {
 }
 
 impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
+    #[track_caller]
     pub fn new() -> Self {
         Self::make(Rearm::No)
     }
+    #[track_caller]
     pub fn new_rearmable() -> Self {
         Self::make(Rearm::Yes)
     }
+    #[track_caller]
     fn make(rearm: Rearm) -> Self {
         let inner = Inner {
             prev: ptr::null(),
@@ -80,6 +84,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     }
     /// # Safety
     /// As for `inner`.
+    #[track_caller]
     pub unsafe fn is_rearmable(&self) -> bool {
         // SAFETY: the caller's.
         unsafe { self.inner(|i| i.rearmable) }
@@ -87,6 +92,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     /// # Safety
     /// The caller holds the lock of the gate that has this place in its queue. If none has, the
     /// caller is the thread or the object that owns the place.
+    #[track_caller]
     pub unsafe fn inner<R>(&self, f: impl FnOnce(&mut Inner<T, L, P>) -> R) -> R {
         self.inner.with(|i| {
             // SAFETY: the caller's.
@@ -98,20 +104,24 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     }
     /// # Safety
     /// As for `inner`, and somebody waits here.
+    #[track_caller]
     pub unsafe fn waiter(&self) -> (Who<T, L, P>, T::Want) {
         // SAFETY: the caller's.
         let waiter = unsafe { self.inner(|i| i.waiter) };
         must(waiter, "a place in a queue has no waiter")
     }
+    #[track_caller]
     pub fn home(&self) -> *const Gate<T, L, P> {
         self.home.load(Relaxed)
     }
     /// Under the locks of both the old gate and the new one, or of the new one if it is in no queue.
+    #[track_caller]
     pub fn move_to(&self, home: *const Gate<T, L, P>) {
         self.home.store(home.cast_mut(), Relaxed)
     }
 }
 impl<T: State, L: Spin, P: Platform> Drop for Place<T, L, P> {
+    #[track_caller]
     fn drop(&mut self) {
         self.inner.with(|i| {
             // SAFETY: we have the only reference.
@@ -125,10 +135,12 @@ impl<T: State, L: Spin, P: Platform> Drop for Place<T, L, P> {
     }
 }
 impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
+    #[track_caller]
     unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
         // SAFETY: the caller's. A gate stays for as long as somebody waits for it.
         unsafe { (*self.home()).look(self, at, out) }
     }
+    #[track_caller]
     unsafe fn also(&self) -> Option<NonNull<dyn Look>> {
         // SAFETY: as above.
         unsafe { self.inner(|i| i.also) }
@@ -142,35 +154,43 @@ pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
 /// gate's lock, which guards the queue.
 impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
+    #[track_caller]
     pub fn new() -> Self {
         Queue {
             first: ptr::null(),
             last: ptr::null(),
         }
     }
+    #[track_caller]
     pub fn is_empty(&self) -> bool {
         self.first.is_null()
     }
+    #[track_caller]
     pub fn first<'a>(&self) -> Option<&'a Place<T, L, P>> {
         // SAFETY: it is in the queue, so it is valid.
         unsafe { self.first.as_ref() }
     }
+    #[track_caller]
     pub fn tail<'a>(&self) -> Option<&'a Place<T, L, P>> {
         // SAFETY: it is in the queue, so it is valid.
         unsafe { self.last.as_ref() }
     }
+    #[track_caller]
     pub fn last(&self) -> *const Place<T, L, P> {
         self.last
     }
+    #[track_caller]
     pub fn before<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.prev).as_ref() }
     }
+    #[track_caller]
     pub fn after<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.next).as_ref() }
     }
     /// True if `place` is linked in this queue. Only compares pointers, never follows `place`.
+    #[track_caller]
     pub fn has(&self, place: &Place<T, L, P>) -> bool {
         let mut next = self.first();
         while let Some(p) = next {
@@ -185,6 +205,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
+    #[track_caller]
     pub unsafe fn insert_after(&mut self, after: Option<&Place<T, L, P>>, place: &Place<T, L, P>) {
         // SAFETY: it is in no queue yet, and the caller is about to wait in it. `after` and its
         // neighbours are in this queue.
@@ -219,6 +240,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     }
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
+    #[track_caller]
     pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
         if wrong!(LifoQueue) {
             // SAFETY: the caller's.
@@ -233,6 +255,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     ///
     /// # Safety
     /// It isn't in another gate's queue.
+    #[track_caller]
     pub unsafe fn unlink(&mut self, place: &Place<T, L, P>) {
         // SAFETY: the caller's, and its neighbours are in this queue too.
         unsafe {

@@ -43,26 +43,33 @@ pub trait State: Send + 'static {
     /// waiter without blocking later-arriving ready waiters in `may_go`.
     const SORTED: bool = false;
     /// Ordering for a [`Self::SORTED`] state's queue (earliest woken first).
+    #[track_caller]
     fn cmp_want(_a: &Self::Want, _b: &Self::Want) -> Ordering {
         Ordering::Equal
     }
     /// True when fast-path holders may release `Shared` without taking the gate's lock.
     const EXTERNAL_RELEASE: bool = false;
     /// May a waiter with this want go now? It may look only at `self`, `shared` and `want`.
+    #[track_caller]
     fn ready(&self, shared: &Self::Shared, want: &Self::Want) -> bool;
     /// Called only when `ready` has just said yes, under the same lock.
+    #[track_caller]
     fn take(&mut self, shared: &Self::Shared, want: &Self::Want) -> Self::Got;
     /// Called at the start of every gate hold (before `catch_up`) to fence out fast-path entrants.
+    #[track_caller]
     fn enter_hold(&self, _shared: &Self::Shared) {}
     /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue still holds waiters.
+    #[track_caller]
     fn leave_hold(&self, _shared: &Self::Shared, _line: Line) {}
     /// For `audit` when `EXTERNAL_RELEASE` is true: checks readiness using what the gate last observed
     /// under its lock, ignoring fast-path reader releases in flight.
+    #[track_caller]
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
         self.ready(shared, want)
     }
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
+    #[track_caller]
     fn is_over(&self) -> bool {
         false
     }
@@ -102,6 +109,7 @@ pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
 // SAFETY: it points at places that are reached only under the gate's lock.
 unsafe impl<T: State, L: Spin, P: Platform> Send for Waiting<T, L, P> {}
 impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
+    #[track_caller]
     fn drop(&mut self) {
         check(
             self.queue.is_empty(),
@@ -111,6 +119,7 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
 }
 
 /// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
+#[track_caller]
 fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
     (TypeId::of::<T>() == TypeId::of::<Clock>()).then(|| {
         // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
@@ -120,10 +129,12 @@ fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
 
 impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// It is there, and nobody else is first in line.
+    #[track_caller]
     pub(crate) fn may_go(&self, shared: &T::Shared, want: &T::Want) -> bool {
         (!T::FIFO || self.queue.is_empty() || wrong!(Barge)) && self.state.ready(shared, want)
     }
     /// True if `place` is the head of a FIFO queue (so removing it may unblock whoever follows).
+    #[track_caller]
     pub(crate) fn is_fifo_head(&self, place: &Place<T, L, P>) -> bool {
         T::FIFO && self.queue.first().is_some_and(|f| ptr::eq(f, place))
     }
@@ -133,6 +144,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// `place` is the caller's own and in no queue, and neither moves nor goes away until it has left
     /// this one. So does whoever waits in it.
+    #[track_caller]
     pub(crate) unsafe fn queue_up(
         &mut self,
         home: &Gate<T, L, P>,
@@ -154,6 +166,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     ///
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
+    #[track_caller]
     unsafe fn link(&mut self, home: &Gate<T, L, P>, place: &Place<T, L, P>, want: T::Want) {
         if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
@@ -228,16 +241,19 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
     /// # Safety
     /// `place` isn't in another gate's queue.
+    #[track_caller]
     pub(crate) unsafe fn leave(&mut self, place: &Place<T, L, P>) {
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place) }
     }
     /// True if `place` is linked in this gate's queue. Only compares pointers.
+    #[track_caller]
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
         self.queue.has(place)
     }
 
     /// The law: nobody is left waiting for something that is already true.
+    #[track_caller]
     pub(crate) fn settle(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
         #[cfg(carrick_planted)]
         if self.late || core::mem::take(&mut self.lawless) {
@@ -319,6 +335,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
 
     /// Nobody can go any more, so `settle` needn't look.
+    #[track_caller]
     fn is_over(&self) -> bool {
         // Whoever queued late may go although nothing has happened since.
         #[cfg(carrick_planted)]
@@ -328,6 +345,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         self.state.is_over() && !wrong!(OverIsNeverAsked)
     }
     /// The law for one who is in this queue: may it go?
+    #[track_caller]
     fn could_go(&self, shared: &T::Shared, place: &Place<T, L, P>, want: &T::Want) -> bool {
         let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
         self.state.ready(shared, want) && (!T::FIFO || first)
@@ -335,6 +353,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// Stops a test build if somebody has been overlooked. It asks everyone, and not only those whom
     /// `settle` would, and also those whose wait has ended already, because `settle` takes them out. So
     /// it touches no atomic, and a model has no more orders to try.
+    #[track_caller]
     fn audit(&self, shared: &T::Shared) {
         if !cfg!(debug_assertions) {
             return;
@@ -370,6 +389,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// For whoever has just taken the lock. Nothing has changed here since somebody queued late, so they go as they could
     /// have gone then.
     #[cfg(carrick_planted)]
+    #[track_caller]
     fn catch_up(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
         if core::mem::take(&mut self.late) {
             self.catches_up = true;
@@ -382,6 +402,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     ///
     /// # Safety
     /// `place` is in this queue.
+    #[track_caller]
     pub(crate) unsafe fn look(
         &self,
         shared: &T::Shared,
@@ -402,6 +423,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
 
     /// Moves up to `n` waiting threads whose want `pick` changes to `to`, or to the back of this
     /// queue.
+    #[track_caller]
     fn shift(
         &mut self,
         mut to: Option<&mut Self>,
@@ -464,6 +486,7 @@ pub(crate) enum Goes {
 }
 impl Goes {
     /// Goes wherever a thread may have to wait, once for each time.
+    #[track_caller]
     pub(crate) fn here<P: Platform>() -> Goes {
         if P::stumbles(Stumble::WaitOnce) {
             Goes::Late
@@ -493,6 +516,7 @@ enum First<G> {
 }
 
 impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
+    #[track_caller]
     pub fn new(state: T) -> Self {
         Gate {
             shared: T::Shared::default(),
@@ -511,10 +535,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
     }
     /// The atomic state kept beside the gate's lock.
+    #[track_caller]
     pub(crate) fn shared(&self) -> &T::Shared {
         &self.shared
     }
     /// Takes the lock for `f`, and then restores the law.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -529,6 +555,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// The same, but `f` calls `settle` itself, and only if it can have let somebody go. A test build
     /// looks whether that was right. Everybody who changes something takes the lock through here,
     /// except for a requeue, which takes two.
+    #[track_caller]
     pub(crate) fn hold_raw<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -562,10 +589,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
 
     /// Another CPU stands in line at the lock of this gate, and goes first once the caller lets go of it. For whoever holds it, so
     /// that a test can bring two CPUs together here.
+    #[track_caller]
     pub fn others_want_it(&self, at: &At<'_, L>) -> bool {
         self.inner.others_want_it(at)
     }
     /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -586,6 +615,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         r
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
+    #[track_caller]
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
         self.hold_raw(at, |w, at| {
             let got = w
@@ -599,6 +629,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For a lock whose holders are mostly quick, before the caller queues for it. Gives up at once
     /// if somebody else has queued, because nobody may overtake them.
+    #[track_caller]
     pub(crate) fn try_briefly<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -621,6 +652,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         None
     }
     /// Sleeps until granted.
+    #[track_caller]
     pub fn wait<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -632,6 +664,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         r
     }
     /// As `wait`, but `veto` runs first, in the lock hold that enrols (a futex's check).
+    #[track_caller]
     pub fn wait_unless<H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
@@ -643,6 +676,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.wait_with(at, me, until, |s, at| veto(s, at).map(|()| want))
     }
     /// As `wait_unless`, but `want` is built from the gate's state under the lock that enrols.
+    #[track_caller]
     pub fn wait_with<H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
@@ -659,6 +693,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// [`ControlFlow::Continue`] re-arms the thread's word under its current home gate's lock
     /// (following any requeue) so the initial check (`want`) is never re-run and no concurrent
     /// wake or requeue is lost.
+    #[track_caller]
     pub fn wait_with_rearm<H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
@@ -761,6 +796,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
     }
     /// `goes` as for `wait_for`.
+    #[track_caller]
     pub(crate) fn wait_until<H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
@@ -772,6 +808,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> Result<Result<T::Got, Ended>, E> {
         self.wait_until_with(at, me, until, goes, |s, at| veto(s, at).map(|()| want))
     }
+    #[track_caller]
     fn wait_until_with<H: MayWaitForever, E>(
         &self,
         at: &mut At<'_, H>,
@@ -789,6 +826,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.wait_for(at, me, until.deadline, accept, goes, want)
     }
     /// Sleeps until granted, even if the thread is killed.
+    #[track_caller]
     pub fn wait_prompt<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -801,6 +839,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.wait_prompt_after(at, me, want, |_| ())
     }
     /// The same, but `first` runs before anything else, in the lock hold that looks and queues.
+    #[track_caller]
     pub fn wait_prompt_after<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -814,6 +853,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.wait_promptly(at, me, want, Goes::here::<P>(), first)
     }
     /// `goes` as for `wait_for`.
+    #[track_caller]
     pub(crate) fn wait_promptly<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -839,6 +879,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
 
     /// `goes` is about a thread that could go on.
+    #[track_caller]
     fn wait_for<H: MaySleep, E>(
         &self,
         at: &mut At<'_, H>,
@@ -934,6 +975,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
 
     /// Changes the state, grants, then changes it back, in one hold (`FUTEX_WAKE`, `PulseEvent`).
+    #[track_caller]
     pub fn pulse<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -955,6 +997,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// Both gates must be in a table that is never freed, and only threads may wait in them: moving
     /// an object stops the kernel.
+    #[track_caller]
     pub fn pulse_and_requeue<H: Level, R, E>(
         &'static self,
         to: &'static Self,
@@ -976,6 +1019,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// As [`Self::pulse_and_requeue`], giving `set` and `finish` both gates' states and `pick` the destination gate's state.
     #[expect(clippy::too_many_arguments, reason = "two gates, each with its step")]
+    #[track_caller]
     pub fn pulse_and_requeue_with<H: Level, R, E>(
         &'static self,
         to: &'static Self,
@@ -1036,6 +1080,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clippy::too_many_arguments,
         reason = "two gates, each with set and clear"
     )]
+    #[track_caller]
     pub fn pulse_pair<H: Level, C, R1, R2, E>(
         &'static self,
         other: &'static Self,
@@ -1096,6 +1141,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// the next `withdraw` or `check` of a node that was in it: both compare the address and look
     /// for the node in this gate's own queue. Once the node is granted, the gate may go: nothing
     /// looks for it again.
+    #[track_caller]
     pub fn enrol<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1107,6 +1153,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
     /// inserting. If `keep` returns `false`, the node is not inserted and `false` is returned.
+    #[track_caller]
     pub fn enrol_if<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1124,11 +1171,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// After a `None`, one last `granted` may still be on its way on another CPU, even once the node
     /// has been enrolled again. So an object that enrols again must be able to tell which wait a
     /// call belongs to: by its `Got`, or, for a timer, by looking at the time.
+    #[track_caller]
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }
     /// For the idle check. Is anybody at fault that this node waits here? Says in `out` what it
     /// waits for. The answer is only about this moment, unless every CPU is idle.
+    #[track_caller]
     pub fn check<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1149,6 +1198,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// # Safety
     /// `place` is in this queue.
+    #[track_caller]
     pub(crate) unsafe fn look(
         &self,
         place: &Place<T, L, P>,
@@ -1167,6 +1217,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// # Safety
     /// The caller doesn't return before it has called `leave`.
+    #[track_caller]
     unsafe fn join<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1197,6 +1248,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
 #[cfg(test)]
 impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// Would somebody who goes now overtake a live waiter?
+    #[track_caller]
     fn overtakes(&self) -> bool {
         // SAFETY: we hold the lock, and it is in our queue.
         T::FIFO
@@ -1225,14 +1277,17 @@ impl State for Clock {
     type Want = Ticks;
     type Got = ();
     const NAME: &'static str = "the clock";
+    #[track_caller]
     fn ready(&self, _: &(), deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
+    #[track_caller]
     fn take(&mut self, _: &(), _: &Ticks) {}
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
     /// The queue is sorted by deadline, so the head holds the earliest.
+    #[track_caller]
     fn earliest(&self) -> Option<Ticks> {
         let first = self.queue.first()?;
         // SAFETY: we hold the lock, and it is in our queue.
@@ -1245,6 +1300,7 @@ impl<P: Platform> Timers<P> {
     ///
     /// # Safety
     /// The caller isn't in a hold of this clock.
+    #[track_caller]
     pub unsafe fn has_a_waiter<H: Spin>(&self, at: &At<'_, H>) -> bool {
         // SAFETY: the caller's.
         unsafe { self.inner.look_beside(at, |w| !w.queue.is_empty()) }
@@ -1252,6 +1308,7 @@ impl<P: Platform> Timers<P> {
     /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
     /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
     /// one has.
+    #[track_caller]
     pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Ticks) -> Option<Ticks> {
         #[cfg(carrick_planted)]
         if wrong!(TimerClaimsLate) {
@@ -1285,6 +1342,8 @@ impl<P: Platform> Timers<P> {
     }
 }
 
+#[track_caller]
+
 fn sleep<H: MaySleep, P: Platform>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
@@ -1310,6 +1369,7 @@ fn sleep<H: MaySleep, P: Platform>(
 }
 
 /// Unlinks it under the lock of the gate that it calls home, which a requeue may have changed.
+#[track_caller]
 fn leave<T: State, L: Spin, P: Platform, H: Level>(
     place: Pin<&Place<T, L, P>>,
     at: &mut At<'_, H>,
@@ -1348,6 +1408,7 @@ enum Rearm<G> {
 
 /// Re-arms `me.word()` under `place.home()`'s lock (following any requeue) while `place` stays
 /// linked in that gate's queue.
+#[track_caller]
 fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
     place: Pin<&Place<T, L, P>>,
     at: &mut At<'_, H>,
@@ -1384,6 +1445,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
 }
 
 /// Every queue has been left. Says how the wait ended.
+#[track_caller]
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
     got: Option<R>,
@@ -1416,6 +1478,7 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
     word: PhantomData<(&'g Word<P>, *mut ())>,
 }
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
+    #[track_caller]
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
         Watch {
             gate,
@@ -1425,10 +1488,12 @@ impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
         }
     }
     /// Takes this gate's result. A result nobody fetches is dropped at the next wait.
+    #[track_caller]
     pub fn got(self: Pin<&Self>) -> Option<T::Got> {
         // SAFETY: it is in a queue only during `wait_any`, and that is where our thread is then.
         unsafe { self.place.inner(|i| i.got.take()) }
     }
+    #[track_caller]
     fn place(self: Pin<&Self>) -> Pin<&Place<T, L, P>> {
         // SAFETY: the place is pinned with its watch.
         unsafe { self.map_unchecked(|w| &w.place) }
@@ -1442,16 +1507,21 @@ mod sealed {
     pub trait Watched<P: Platform> {
         /// # Safety
         /// The caller doesn't return before it has called `leave`.
+        #[track_caller]
         unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool;
+        #[track_caller]
         fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool;
         /// Drops a result that nobody fetched.
+        #[track_caller]
         fn forget(self: Pin<&Self>);
         /// Leaves the queue. True if this one won.
+        #[track_caller]
         fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool;
     }
 }
 impl<T: State, L: Spin, P: Platform> Watch<'_, T, L, P> {
     /// Keeps the result, and says whether there is one.
+    #[track_caller]
     fn keep(&self, got: Option<T::Got>) -> bool {
         let some = got.is_some();
         // SAFETY: this watch is in no queue (called before any watch joins, or after `leave`
@@ -1461,6 +1531,7 @@ impl<T: State, L: Spin, P: Platform> Watch<'_, T, L, P> {
     }
 }
 impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
+    #[track_caller]
     unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool {
         // SAFETY: the caller's.
         unsafe {
@@ -1468,12 +1539,15 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
                 .join(at, me, Source::Gate, self.place(), self.want)
         }
     }
+    #[track_caller]
     fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
         self.keep(self.gate.try_now(at, &self.want))
     }
+    #[track_caller]
     fn forget(self: Pin<&Self>) {
         self.keep(None);
     }
+    #[track_caller]
     fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
         self.keep(leave(self.place(), at))
     }
@@ -1481,6 +1555,7 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
 
 /// Waits for whichever comes first, and says which. It looks at every gate before it looks at the
 /// alerts. Each [`Watch`] in `set` must be distinct: listing one twice stops the kernel.
+#[track_caller]
 pub fn wait_any<P: Platform>(
     at: &mut At<'_, Top>,
     me: &Current<'_, P>,

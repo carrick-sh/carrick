@@ -55,6 +55,7 @@ pub struct Killed(());
 #[cfg(carrick_planted)]
 impl Killed {
     /// Under a mistake: nobody has killed it.
+    #[track_caller]
     pub fn for_nothing() -> Self {
         Killed(())
     }
@@ -63,6 +64,7 @@ impl Killed {
 #[derive(Debug)]
 pub struct Attention(Alerts);
 impl Attention {
+    #[track_caller]
     pub fn alerts(&self) -> Alerts {
         self.0
     }
@@ -79,6 +81,7 @@ pub enum Ended {
 }
 impl Ended {
     /// By these alerts. A kill comes first.
+    #[track_caller]
     pub(crate) fn by(alerts: Alerts) -> Ended {
         let attention = Alerts(alerts.0 & !Alerts::KILL.0);
         if wrong!(AttentionBeforeKill) && attention.any() {
@@ -127,6 +130,7 @@ pub(crate) enum Source {
 #[derive(Clone, Copy)]
 struct Bits(u64);
 impl Bits {
+    #[track_caller]
     fn phase(self) -> Phase {
         match self.0 & 3 {
             0 => Phase::Running,
@@ -135,6 +139,7 @@ impl Bits {
             _ => Phase::Woken,
         }
     }
+    #[track_caller]
     fn source(self) -> Source {
         match self.0 >> 2 & 3 {
             0 => Source::Gate,
@@ -142,28 +147,35 @@ impl Bits {
             _ => Source::Alert,
         }
     }
+    #[track_caller]
     fn alerts(self) -> Alerts {
         Alerts((self.0 >> 8 & 0xff) as u8)
     }
+    #[track_caller]
     fn accept(self) -> Alerts {
         Alerts((self.0 >> 16 & 0xff) as u8)
     }
     /// Posted, and accepted.
+    #[track_caller]
     fn due(self) -> Alerts {
         self.alerts().both(self.accept())
     }
+    #[track_caller]
     fn to(self, p: Phase) -> Self {
         Bits(self.0 & !3 | p as u64)
     }
+    #[track_caller]
     fn woken(self, s: Source) -> Self {
         Bits(self.0 & !0xf | (s as u64) << 2 | Phase::Woken as u64)
     }
+    #[track_caller]
     fn waiting(self) -> bool {
         matches!(self.phase(), Phase::Arming | Phase::Parked)
     }
 }
 
 /// Adds to the idle check's report.
+#[track_caller]
 pub(crate) fn say(out: &mut dyn fmt::Write, what: impl fmt::Display) {
     #[expect(
         clippy::let_underscore_must_use,
@@ -176,9 +188,11 @@ pub(crate) fn say(out: &mut dyn fmt::Write, what: impl fmt::Display) {
 pub(crate) trait Look {
     /// # Safety
     /// Every CPU is idle, and somebody waits here.
+    #[track_caller]
     unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits;
     /// # Safety
     /// As above.
+    #[track_caller]
     unsafe fn also(&self) -> Option<NonNull<dyn Look>>;
 }
 
@@ -200,6 +214,7 @@ unsafe impl<P: Platform> Send for Word<P> {}
 unsafe impl<P: Platform> Sync for Word<P> {}
 
 impl<P: Platform> Word<P> {
+    #[track_caller]
     pub fn new(seat: P::Seat) -> Self {
         Word {
             errand: Errand {
@@ -211,18 +226,22 @@ impl<P: Platform> Word<P> {
             seat,
         }
     }
+    #[track_caller]
     pub fn seat(&self) -> &P::Seat {
         &self.seat
     }
     /// Ends the thread's wait if it accepts this, and otherwise interrupts its CPU. The caller has
     /// nothing left to do. Whoever sees the alert sees what the caller did before.
+    #[track_caller]
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, alert: Alert) {
         self.tell(at, Alerts(alert.0))
     }
     /// Never taken back: the thread can't return to user mode.
+    #[track_caller]
     pub fn kill<H: Level>(&self, at: &mut At<'_, H>) {
         self.tell(at, Alerts::KILL)
     }
+    #[track_caller]
     pub fn alive(&self) -> Result<(), Killed> {
         let alerts = Bits(self.word.load(order!(Acquire, AliveRelaxed))).alerts();
         if alerts.both(Alerts::KILL).any() {
@@ -233,6 +252,7 @@ impl<P: Platform> Word<P> {
     }
     /// Clears the alerts and returns them. Do it before looking at what they mean. If there are none, this
     /// only looks.
+    #[track_caller]
     pub fn take_attention(&self) -> Alerts {
         const ALL: u64 = 0xfe << 8;
         let order = order!(Acquire, AttentionRelaxed);
@@ -242,6 +262,7 @@ impl<P: Platform> Word<P> {
         Alerts(old.alerts().0 & !Alerts::KILL.0)
     }
     /// Clears one alert bit (leaving all other alerts untouched) and returns whether it was set.
+    #[track_caller]
     pub fn take_alert(&self, alert: Alert) -> bool {
         let mask = u64::from(alert.0) << 8;
         let order = order!(Acquire, AttentionRelaxed);
@@ -255,6 +276,7 @@ impl<P: Platform> Word<P> {
     ///
     /// # Safety
     /// Every CPU is idle, and stays so. The caller has seen what each did before.
+    #[track_caller]
     pub unsafe fn check(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits {
         let b = Bits(self.word.load(Acquire));
         match b.phase() {
@@ -290,6 +312,7 @@ impl<P: Platform> Word<P> {
     }
 
     /// The old bits, as `Err` if `f` refuses them.
+    #[track_caller]
     fn update(word: &P::U64, ok: Ordering, f: impl Fn(Bits) -> Option<Bits>) -> Result<Bits, Bits> {
         let mut old = word.load(Relaxed);
         loop {
@@ -304,6 +327,7 @@ impl<P: Platform> Word<P> {
     }
 
     /// Running -> Arming. Refused if an accepted alert is already posted.
+    #[track_caller]
     pub(crate) fn arm(&self, accept: Alerts) -> Result<(), Alerts> {
         #[cfg(carrick_planted)]
         if wrong!(ArmChecksFirst) {
@@ -333,6 +357,7 @@ impl<P: Platform> Word<P> {
 
     /// While it is Arming, more may end its wait than [`arm`](Word::arm) has said. That may be there already.
     #[cfg(carrick_planted)]
+    #[track_caller]
     pub(crate) fn accept_too(&self, accept: Alerts) {
         let (Ok(_) | Err(_)) = Self::update(&self.word, Acquire, |b| {
             let more = Bits(b.0 | (accept.0 as u64) << 16);
@@ -353,6 +378,7 @@ impl<P: Platform> Word<P> {
     ///
     /// # Safety
     /// `this` is the word of a thread that is Arming, and its registers are saved.
+    #[track_caller]
     unsafe fn park(this: *const Self) -> bool {
         // SAFETY: the thread is there until it is Parked. After that, nobody uses this again.
         let word = unsafe { &(*this).word };
@@ -384,6 +410,7 @@ impl<P: Platform> Word<P> {
 
     /// Arming or Parked -> Woken. One caller wins, and this wait ends as it says. If the thread was
     /// asleep, it is queued once this CPU holds no spinlock.
+    #[track_caller]
     pub(crate) fn claim(&self, by: Source) -> bool {
         #[cfg(carrick_planted)]
         if wrong!(TimeoutAlwaysWins) && by == Source::Clock {
@@ -414,6 +441,8 @@ impl<P: Platform> Word<P> {
             }
         }
     }
+
+    #[track_caller]
 
     fn tell<H: Level>(&self, at: &mut At<'_, H>, alert: Alerts) {
         let hits = |b: Bits| {
@@ -454,6 +483,7 @@ impl<P: Platform> Word<P> {
     /// Only for the test of the idle check: an alert that ends the wait, and nobody acts on it. [`tell`](Word::tell)
     /// would.
     #[cfg(test)]
+    #[track_caller]
     pub(crate) fn only_note(&self, alert: Alert) {
         let noted = |b: Bits| Some(Bits(b.0 | u64::from(alert.0) << 8));
         check(
@@ -465,12 +495,14 @@ impl<P: Platform> Word<P> {
     ///
     /// # Safety
     /// This is the only call for this thread, and [`Platform::queue`] may have its seat. It can't end before it has run.
+    #[track_caller]
     pub unsafe fn begin<H: Level>(&self, at: &mut At<'_, H>) {
         note!("starts a thread");
         self.woken();
         queue_woken::<H, P>(at)
     }
     /// It was asleep, and we have claimed it. Or it's new.
+    #[track_caller]
     fn woken(&self) {
         // SAFETY: only one claim wins, and nobody can claim a new thread. So it is on no list. A thread that isn't
         // queued doesn't run, so it can't end. The pointer is to the whole word. Pushing doesn't sleep.
@@ -478,6 +510,7 @@ impl<P: Platform> Word<P> {
     }
     /// # Safety
     /// The errand of a thread that was claimed asleep, or is new, and wasn't queued since.
+    #[track_caller]
     unsafe fn queue(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         note!("queues a thread");
         // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs. The
@@ -486,6 +519,7 @@ impl<P: Platform> Word<P> {
     }
 
     /// This thread is about to wait in this place too.
+    #[track_caller]
     pub(crate) fn remember<T: State, L: Spin>(&self, place: &Place<T, L, P>) {
         let look: NonNull<dyn Look> = NonNull::from(place);
         // SAFETY: only this thread changes its places, and this one is in no queue yet.
@@ -494,6 +528,8 @@ impl<P: Platform> Word<P> {
             place.inner(|i| i.also = also)
         }
     }
+
+    #[track_caller]
 
     pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
         nothing_woken::<P>();
@@ -504,6 +540,7 @@ impl<P: Platform> Word<P> {
     }
 
     /// Woken -> Running. Says who won, and the alerts that were due.
+    #[track_caller]
     pub(crate) fn disarm(&self) -> (Source, Alerts) {
         if !wrong!(OldPlacesStay) {
             // SAFETY: only this thread changes it.
@@ -520,6 +557,7 @@ impl<P: Platform> Word<P> {
         (old.source(), old.due())
     }
     /// In a wait that nothing has decided yet.
+    #[track_caller]
     pub(crate) fn waiting(&self) -> bool {
         Bits(self.word.load(Relaxed)).waiting()
     }
@@ -533,12 +571,14 @@ pub struct Current<'a, P: Platform> {
 impl<'a, P: Platform> Current<'a, P> {
     /// # Safety
     /// `word` belongs to the thread that calls this.
+    #[track_caller]
     pub unsafe fn new(word: &'a Word<P>) -> Self {
         Current {
             word,
             here: PhantomData,
         }
     }
+    #[track_caller]
     pub fn word(&self) -> &'a Word<P> {
         self.word
     }

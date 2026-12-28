@@ -28,6 +28,7 @@ pub trait Observer<T: State>: Send + Sync + Sized + 'static {
     /// and make the next call before this one has returned. So enrol last.
     ///
     /// [`crate::DrainList::run`] may never end if an object enrols again at a gate that stays ready.
+    #[track_caller]
     fn granted(this: &Self::Ref, at: &mut At<'_, Drain>, got: T::Got);
 }
 /// A counted pointer, which a node can hold on to. One CPU may take a count, and another give it
@@ -37,9 +38,11 @@ pub trait Observer<T: State>: Send + Sync + Sized + 'static {
 /// The object neither moves nor goes away while a clone exists. `into_raw` keeps its count, until
 /// `from_raw` takes it back.
 pub unsafe trait Keep<O>: Clone + Send + Deref<Target = O> {
+    #[track_caller]
     fn into_raw(self) -> NonNull<O>;
     /// # Safety
     /// `raw` came from `into_raw`, and this is its only use.
+    #[track_caller]
     unsafe fn from_raw(raw: NonNull<O>) -> Self;
 }
 
@@ -89,6 +92,7 @@ type Granted<'a, 'c, T> = (<T as State>::Got, &'a mut At<'c, Drain>);
 // SAFETY: a `Keep` is `Send`, and this is one.
 unsafe impl<T: State> Send for Count<T> {}
 impl<T: State> Count<T> {
+    #[track_caller]
     fn of<O: Observer<T>>(owner: O::Ref) -> Self {
         Count {
             owner: owner.into_raw().cast(),
@@ -107,6 +111,7 @@ impl<T: State> Count<T> {
         }
     }
     /// Its last count may take the owner away, and the node with it.
+    #[track_caller]
     fn spend(self, granted: Option<Granted<'_, '_, T>>) {
         // SAFETY: a count is made once, and this takes it.
         unsafe { (self.spend)(self.owner, granted) }
@@ -114,6 +119,7 @@ impl<T: State> Count<T> {
 }
 
 impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
+    #[track_caller]
     pub fn new() -> Self {
         Node {
             errand: Errand {
@@ -126,6 +132,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
 
     /// Joins the queue of `gate`, in an object that `owner` keeps alive.
+    #[track_caller]
     pub(crate) fn enrol<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -137,6 +144,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
     /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
     /// inserting. If `keep` returns `false`, returns `false` without touching the node or queue.
+    #[track_caller]
     pub(crate) fn enrol_if<O: Observer<T>, H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -193,6 +201,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
 
     /// Takes it out of the queue of `gate`, or takes back a result that isn't handed over yet.
+    #[track_caller]
     pub(crate) fn withdraw<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -242,6 +251,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         got
     }
     /// With both locks held. True if leaving the head of a FIFO queue.
+    #[track_caller]
     fn leave(&self, w: &mut Waiting<T, L, P>, gate: &Gate<T, L, P>) -> bool {
         self.must_be_in(w, gate);
         let was_first = w.is_fifo_head(&self.place);
@@ -258,6 +268,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     ///
     /// # Safety
     /// `this` was in the queue of a gate whose lock is held.
+    #[track_caller]
     pub(crate) unsafe fn grant(this: *const Self, at: &mut At<'_, L>, got: T::Got) {
         let grant = |stage: &mut Stage<T>, _: &mut At<'_, NodeL>| {
             let (count, listed) = match replace(stage, Stage::Free) {
@@ -281,6 +292,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
 
     /// # Safety
     /// The errand of a node, which `grant` put on a list, now taken off it.
+    #[track_caller]
     unsafe fn run(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         let node = errand.cast::<Self>().as_ptr();
         #[cfg(carrick_planted)]
@@ -321,6 +333,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
 
     /// With the lock of `gate` held, whose queue `w` is.
+    #[track_caller]
     pub(crate) fn check(
         &self,
         w: &Waiting<T, L, P>,
@@ -342,6 +355,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         })
     }
     #[cfg(carrick_planted)]
+    #[track_caller]
     pub(crate) fn home(&self) -> *const Gate<T, L, P> {
         self.place.home()
     }
@@ -349,6 +363,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     /// looked for in this gate's own queue, because `mem::replace` or `mem::swap` can put another
     /// gate at the same address. The queue check alone is what keeps this memory-safe (a moved
     /// gate takes its queue with it); the address check is a rule we chose to stop on.
+    #[track_caller]
     fn must_be_in(&self, w: &Waiting<T, L, P>, gate: &Gate<T, L, P>) {
         check(
             ptr::eq(self.place.home(), gate) || wrong!(SkipsHomeCheck),
@@ -361,16 +376,19 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
 }
 /// This CPU's count of enrolled nodes changes by `by`.
+#[track_caller]
 fn enrolled<P: Platform>(by: isize) {
     // SAFETY: counting doesn't sleep.
     unsafe { P::drain_list(|list| list.count(by)) }
 }
 impl<T: State, L: Spin, P: Platform> Default for Node<T, L, P> {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
 }
 impl<T: State, L: Spin, P: Platform> Drop for Node<T, L, P> {
+    #[track_caller]
     fn drop(&mut self) {
         let free = self.stage.last_look(|stage| matches!(stage, Stage::Free));
         check(free, "O2: an object went away while its node was in use")

@@ -39,6 +39,7 @@ unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
 impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -62,6 +63,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         }
     }
     /// `with`, for this crate's own values, which keep their law themselves.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -75,6 +77,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ///
     /// # Safety
     /// `this` is valid until the lock opens.
+    #[track_caller]
     pub(crate) unsafe fn hold_and_part<H: Level, R>(
         this: *const Self,
         at: &mut At<'_, H>,
@@ -97,6 +100,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     /// a scenario to make the same choices, and addresses can shift between replays while other
     /// tests allocate beside them. Shipping code keeps ordering by address, where a gate cannot
     /// move while its lock is held.
+    #[track_caller]
     pub(crate) fn hold_pair<H: Level, R>(
         &self,
         other: &Self,
@@ -173,7 +177,9 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If it's the one lock, and `H` says that we hold a spinlock, then we hold
 /// this one already: [`At::take`] lets nobody come here from a lock that is [apart](crate::is_apart).
+#[track_caller]
 fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock<L>, f: impl FnOnce() -> R) -> R {
+    let _seen = crate::twice::enters(core::ptr::from_ref(raw).addr(), L::RANK as u32, crate::is_apart::<L>());
     let is_held = P::Lock::<L>::ONE || wrong!(ALockHeldIsEveryLock);
     if is_held && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()

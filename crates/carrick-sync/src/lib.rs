@@ -24,6 +24,9 @@ macro_rules! look {
 #[cfg(test)]
 mod model;
 
+#[cfg(not(target_os = "none"))]
+extern crate std;
+mod twice;
 mod drain;
 mod gate;
 mod level;

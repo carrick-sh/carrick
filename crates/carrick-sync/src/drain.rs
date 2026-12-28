@@ -26,11 +26,13 @@ impl Errands {
             last: Cell::new(None),
         }
     }
+    #[track_caller]
     fn is_empty(&self) -> bool {
         self.first.get().is_none()
     }
     /// # Safety
     /// `errand` is on no list, and stays valid until its `run` is called.
+    #[track_caller]
     unsafe fn push(&self, errand: NonNull<Errand>) {
         // SAFETY: the caller's.
         unsafe { errand.as_ref() }.next.set(None);
@@ -41,6 +43,7 @@ impl Errands {
         }
     }
     /// Off the list before it runs: then it may join another CPU's, or be gone.
+    #[track_caller]
     fn pop(&self) -> Option<NonNull<Errand>> {
         let errand = self.first.get()?;
         // SAFETY: it is on this list, so it is valid.
@@ -51,6 +54,7 @@ impl Errands {
         }
         Some(errand)
     }
+    #[track_caller]
     fn run(&self, at: &mut At<'_, Drain>) -> bool {
         let mut ran = false;
         #[cfg(carrick_planted)]
@@ -97,21 +101,25 @@ impl DrainList {
     }
     /// # Safety
     /// `errand` is on no list, and stays valid until its `run` is called.
+    #[track_caller]
     pub unsafe fn push(&self, errand: NonNull<Errand>) {
         // SAFETY: the caller's.
         unsafe { self.errands.push(errand) }
     }
     /// For whoever is about to [`push`](DrainList::push): the next time that this list is empty, `then` is called, once. True if
     /// nobody has asked for that since the last time. There is one such thing in a kernel, so nobody asks for another.
+    #[track_caller]
     pub fn at_the_end(&self, then: AtTheEnd) -> bool {
         self.at_the_end.replace(Some(then)).is_none()
     }
     /// For an errand that adds none: is it the last one? Then the caller does what was to come at the end, and nobody else will.
+    #[track_caller]
     pub fn is_the_end(&self) -> bool {
         self.errands.is_empty() && self.at_the_end.take().is_some()
     }
     /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
     /// already.
+    #[track_caller]
     pub fn run(&self, at: &mut At<'_, Drain>) -> bool {
         #[cfg(carrick_planted)]
         if wrong!(DrainsOnce) {
@@ -130,30 +138,36 @@ impl DrainList {
         }
         ran
     }
+    #[track_caller]
     pub fn is_empty(&self) -> bool {
         self.errands.is_empty() && self.woken.is_empty()
     }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
     /// sum over all CPUs is how many nodes wait.
+    #[track_caller]
     pub fn enrolled(&self) -> isize {
         self.enrolled.get()
     }
+    #[track_caller]
     pub(crate) fn count(&self, by: isize) {
         self.enrolled.set(self.enrolled.get() + by)
     }
     /// # Safety
     /// As for `push`, and it is a thread that this CPU has just claimed.
+    #[track_caller]
     pub(crate) unsafe fn push_woken(&self, thread: NonNull<Errand>) {
         // SAFETY: the caller's.
         unsafe { self.woken.push(thread) }
     }
 }
 impl Default for DrainList {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
 }
 /// The whole list, which is empty afterwards.
+#[track_caller]
 fn take(list: &Errands) -> Errands {
     Errands {
         first: Cell::new(list.first.take()),
@@ -163,6 +177,7 @@ fn take(list: &Errands) -> Errands {
 
 /// Queues the threads that this CPU has woken, unless it still holds a spinlock. Whatever opens the
 /// last one calls this again.
+#[track_caller]
 pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
     if wrong!(WokenNeverQueued) {
         return;
@@ -175,6 +190,7 @@ pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
     }
 }
 /// Before a thread leaves its CPU.
+#[track_caller]
 pub(crate) fn nothing_woken<P: Platform>() {
     // SAFETY: looking doesn't sleep.
     let none = unsafe { P::drain_list(|list| list.woken.is_empty()) };
