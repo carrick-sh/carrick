@@ -244,7 +244,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now".
 
-- **`clock_gettime`:** Every clock but those that say how long another process or thread has worked, by its number: ENOSYS. How long the own process and thread have worked is there. A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
+- **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children answer ENOSYS, and are counted. For what is always 0 see "Different for now".
+
+- **`clock_gettime`:** Every clock but that of a process that has ended and that nobody has waited for: ENOSYS, and counted. Those that say how long somebody has worked go by its number: any other process of the container, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
 
@@ -268,7 +270,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`vfork`, only on x86-64:** All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. If the child has made threads, its first one counts: once that has left, the parent goes on, though the others are still in its memory. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
 
-- **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted.
+- **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted. With `__WNOTHREAD` a thread finds only the children that it has made itself. If a thread leaves, the oldest one that is left gets its children, and that one gets orphans too. After an `execve` the new program has all of them, and each sends it SIGCHLD when it ends, whatever the old program asked for *(record: `wait4_threads-older`)*. Without `__WNOTHREAD` a thread finds its own children first, then those of the threads made after it, and then those of the older ones, beginning with the oldest *(record: `wait4_threads-whose`)*. If a child ends and leaves an orphan that has ended already, each of two threads that sleep gets one of them *(record: `wait4_threads`)*. "Different on purpose" has more about a thread that leaves.
 
 - **`waitid`:** The same. EBADF for a process by its descriptor, because there are none.
 
@@ -608,7 +610,11 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
   And it comes when the parent *process* ends. On Linux it comes when the *thread* ends that made the child, though its process goes on, also if a sibling's `execve` ends that thread (Linux 7.0 and 6.12: `execve_shared parents`). prctl(2) warns of that. So here a child of a program with several threads may get it later, or not before the last of them has gone.
-  *Why:* The family keeps who made a child by the process, and not by the thread. #5225 has it.
+  *Why:* The signal still goes by the process, though the family knows which thread has made a child. #5225 has it.
+
+- **A thread's children, once it has left.**
+  The oldest thread that is left gets them. If that one sleeps in a wait with `__WNOTHREAD`, and one of them has ended already, it wakes and has it. On Linux it sleeps on until something else wakes it, although the same call made anew would find that child at once (6.12, x86-64).
+  *Why:* No wait here sleeps beside what it waits for. A program that relies on the longer sleep would have to know that no other child ends.
 
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.
@@ -839,7 +845,7 @@ Nobody has chosen these for good. Don't rely on them.
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
 
 - **How much CPU time a process may use.**
-  A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up.
+  A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
 
 - **Every program is root, and stays root.**
   `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user.
@@ -849,6 +855,12 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
+
+- **What `getrusage` says of faults, of memory and of files.**
+  It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.
+
+- **The clock of a first thread that has left with `pthread_exit`.**
+  The others of its process may still ask for it by its number, because that number stays taken. Linux goes on to show the time that it had at the end, and here it's EINVAL (#5353).
 
 - **What `sysinfo` says when several containers share a machine.**
   It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does.

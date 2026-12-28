@@ -77,8 +77,8 @@ carrick_wire::mistakes! {
     AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
     /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
     AProgramLosesItsMark => [
-        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
-        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "execve_threads-fails-in-turns doesn't go to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "execve_threads-fails-in-turns doesn't go to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -310,6 +310,9 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// A mistake brings a test that a new program needs, and the runner runs all cases of that program a second time. So a part of a quick run
+    /// takes longer than it may.
+    ANewProgramRunsTwice => ["carrick-ladder named::tests::whoever_tries_a_new_program_does_it_once" says "a mistake brings it, and it runs twice"];
     /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
     ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
     /// A run has tried a quarter of a case's places, and its last words don't say so.

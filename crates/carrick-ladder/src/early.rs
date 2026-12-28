@@ -78,7 +78,7 @@ pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
 
 /// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
 /// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
-pub const TRIED: &[u8] = &[3];
+pub const TRIED: &[u8] = &[3, 4];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
 /// of them in its image, whatever its slice, and holds it to that. Of the others in [`TRIED`] it wants that they still miss a call.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =

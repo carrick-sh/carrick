@@ -1,0 +1,44 @@
+{
+  "program": "wait4_threads",
+  "arch": "aarch64",
+  "program_sha256": "ab42ba2871247d2dba66a94d8a68d5ad3adaddba56ef26128f79fffeec45b70d",
+  "args": [
+    "whose"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1040,
+  "stdout_sha256": "ec42536d303f67d3108baa69207f177303361285ac8c00be129091e250879781",
+  "stdout": "five threads, and who sees a child with __WNOTHREAD\n  the fourth thread's child\n    the first thread -10\n    the third -10\n    the fourth 0\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\n  and the fifth one's child\n    the first thread -10\n    the third -10\n    the fifth 0\n    the second, which asks -10\n  the first one has gone too, and this was its own\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  this it had from the fourth one\n    the third -10\n    the fifth -10\n    the second, which asks 0\n  the fourth thread's child has left an orphan\n    the first thread 0\n    the third -10\n    the fourth -10\n    the fifth -10\n    the second, which asks -10\n  the fourth one has gone\n    the first thread 0\n    the third -10\n    the fifth -10\n    the second, which asks -10\neach of the others has a child, and the second one, which has none, runs another program\n  the new program has with __WNOTHREAD 4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a44dc0cf2bade85d91425d57b42e0ac5656953ced5a9e6dae4b38ac4fcc38c6a",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      98,
+      113,
+      124,
+      131,
+      167,
+      172,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

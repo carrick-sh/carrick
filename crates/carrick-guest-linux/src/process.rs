@@ -518,7 +518,7 @@ where
         child.member().may_begin(&mut cx.at)
     }
     let its_member = child.member().clone();
-    let done = member.commit(&mut cx.at, ready, child);
+    let done = member.commit(&mut cx.at, ready, child, me.family.called.nth());
     let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::comes_first(cx, me),
@@ -620,7 +620,7 @@ arguments! {
 /// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
 /// that place is bad, the status is there.
 ///
-/// How much CPU time a child has used comes with `getrusage`, in slice 4. Until then it's an unwritten case to ask for that.
+/// How much CPU time a child has used comes in slice 5. Until then it's an unwritten case to ask for that.
 pub(crate) fn wait4<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -631,7 +631,15 @@ pub(crate) fn wait4<S: Sys>(
     if args.usage.read() != Word::ZERO {
         return Err(Early::Unwritten);
     }
-    match wait(cx, me, Wants { whom, how })? {
+    match wait(
+        cx,
+        me,
+        Wants {
+            whom,
+            how,
+            by: me.family.called.nth(),
+        },
+    )? {
         Got::Child(child, how) => {
             if let Some(status) = args.status.read() {
                 let put = status.put(cx, how.into());
@@ -717,7 +725,15 @@ fn end_of_one<S: Sys>(
         // Nobody can have one of a process: `pidfd_open` and CLONE_PIDFD aren't written.
         WaitsFor::Pidfd(_) => return Err(Errno::EBADF.into()),
     };
-    match wait(cx, me, Wants { whom, how })? {
+    match wait(
+        cx,
+        me,
+        Wants {
+            whom,
+            how,
+            by: me.family.called.nth(),
+        },
+    )? {
         Got::Child(child, how) => Ok(Some(ChildNews::new(child, EVERYBODY, how))),
         Got::NotYet => Ok(None),
         Got::Nobody => Err(Errno::ECHILD.into()),

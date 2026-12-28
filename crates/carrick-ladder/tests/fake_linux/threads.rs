@@ -275,6 +275,210 @@ fn a_thread_that_has_gone_has_worked() {
         stop(host)
     })
 }
+const GETRUSAGE: u64 = 98;
+/// pthread_getcpuclockid(3): the bits of the number turned round, and three behind them for "a thread's" and "all of it".
+fn clock_of(thread: u32) -> u64 {
+    (!thread << 3 | 6).into()
+}
+const EVERYBODY: u64 = 0;
+const ITSELF: u64 = 1;
+/// Where getrusage(2) has its numbers, as words: whole seconds of both halves, faults, sleeps, and how often it gave way.
+const SECONDS: [u64; 2] = [0, 2];
+const FAULTS: u64 = 8;
+const SLEPT: u64 = 16;
+const GAVE_WAY: u64 = 17;
+impl Family {
+    fn has_used(&mut self, whose: u64, numbers: &[(u64, u64)]) {
+        self.does([GETRUSAGE, whose, GIVES.into()]);
+        for (which, number) in numbers {
+            self.finds_at(u64::from(GIVES) + 8 * which, *number)
+        }
+    }
+}
+/// Two threads work for a second, one after the other, and the first one sleeps once. It hears of its own second and its sleep. The
+/// process has both seconds, and that sleep.
+#[test]
+fn a_thread_hears_what_it_has_used() {
+    const NOWHERE: u64 = 0x1000;
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.has_used(ITSELF, &[(SECONDS[0], 1), (SECONDS[1], 0), (SLEPT, 0)]);
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    all.comes_to(SECOND);
+    let its = [(SECONDS[0], 1), (SECONDS[1], 0), (SLEPT, 1), (GAVE_WAY, 0)];
+    all.has_used(ITSELF, &its);
+    all.has_used(EVERYBODY, &[(SECONDS[0], 2), (SECONDS[1], 0), (SLEPT, 1)]);
+    all.asks([GETRUSAGE, 2, NOWHERE], Errno::EINVAL.into());
+    all.asks([GETRUSAGE, ITSELF, NOWHERE], Errno::EFAULT.into());
+    all.ends();
+    alone("threads::a_thread_hears_what_it_has_used", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, SECOND] {
+            only_one_is_at(&host, at);
+            host.time_passes(Ticks(FakeCpu::HZ));
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// The clock goes on for a second while one thread is in the middle of its program and another one in the middle of a call. For the first
+/// that was its program's time, and for the second the kernel's. The process has one of each.
+#[test]
+fn a_programs_second_and_the_kernels() {
+    let used = |program, kernel| [(SECONDS[0], program), (SECONDS[1], kernel)];
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.has_used(ITSELF, &used(1, 0));
+    all.leaves();
+    let begins = all.here();
+    all.adds(second, 2, NUMBER);
+    all.comes_to(SECOND);
+    all.joins(2, NUMBER);
+    all.has_used(ITSELF, &used(0, 1));
+    all.has_used(EVERYBODY, &used(1, 1));
+    all.ends();
+    alone("threads::a_programs_second_and_the_kernels", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        host.hold(Host::LEAVES);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        assert_eq!(
+            places,
+            [FIRST, Host::LEAVES],
+            "one computes, and one is in a call"
+        );
+        host.time_passes(Ticks(FakeCpu::HZ));
+        for at in [Host::LEAVES, FIRST] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A new thread has had no fault. Then it touches a page that nobody has touched, and that is one.
+#[test]
+fn a_touch_of_a_new_page_is_counted() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(FIRST);
+    all.has_used(ITSELF, &[(FAULTS, 0)]);
+    all.0.push(Step::Store(FAR, 1));
+    all.has_used(ITSELF, &[(FAULTS, 1)]);
+    all.0.push(Step::Store(FAR, 2));
+    all.has_used(ITSELF, &[(FAULTS, 1)]);
+    all.ends();
+    let begins = all.here();
+    all.maps([FAR as u32, PAGE as u32], 3, 0, true);
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    alone("threads::a_touch_of_a_new_page_is_counted", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        // What the kernel writes for the second is where the first waits, so that one has to sleep by then.
+        host.hold(FIRST);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// The first thread works for two seconds and sleeps, and the second one for one. Then that one looks at both clocks, by their numbers.
+#[test]
+fn whose_time_a_threads_clock_shows() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.sees(clock_of(1), [2, 0]);
+    all.sees(clock_of(2), [1, 0]);
+    all.leaves();
+    let begins = all.here();
+    all.comes_to(FIRST);
+    all.adds(second, 2, NUMBER);
+    all.joins(2, NUMBER);
+    all.ends();
+    alone("threads::whose_time_a_threads_clock_shows", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for (at, seconds) in [(FIRST, 2), (SECOND, 1)] {
+            only_one_is_at(&host, at);
+            host.time_passes(Ticks(seconds * FakeCpu::HZ));
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A thread's own time is read without the queue's lock. So whoever asks for it takes no more locks than whoever asks how late it is.
+/// getrusage(2) takes one, for the most memory that the process had. To ask for the whole process takes one too, so the locks are counted.
+#[test]
+fn a_threads_own_time_needs_no_lock() {
+    const TIMES: u64 = 10;
+    let [of_the_process, of_the_thread] = CPU_TIMES;
+    let shows = |clock| [CLOCK_GETTIME, clock, GIVES.into()];
+    // Each of them, and how many locks it takes more than the first one.
+    let asks = [
+        ("how late it is", shows(1), 0),
+        ("its clock", shows(of_the_thread), 0),
+        ("its clock by its number", shows(clock_of(1)), 0),
+        ("its usage", [GETRUSAGE, ITSELF, GIVES.into()], 1),
+        ("its process's clock", shows(of_the_process), 1),
+    ];
+    let programs = asks.map(|(_, call, _)| {
+        let mut all = Family::new();
+        let begins = all.here();
+        for _ in 0..TIMES {
+            all.does(call)
+        }
+        all.ends();
+        program(&all.0, begins.0)
+    });
+    alone("threads::a_threads_own_time_needs_no_lock", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        let mut jobs = 1..;
+        let mut locks_of = |program| {
+            let (before, job) = (host.locks(), jobs.next().unwrap());
+            launch_linux(&mut host, job, [0; 3], program);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)));
+            host.locks() - before
+        };
+        let [first, ..] = &programs;
+        // The first program of a machine finds nothing prepared.
+        locks_of(first);
+        let few = locks_of(first);
+        for ((what, _, more), program) in asks.iter().zip(&programs) {
+            assert_eq!(locks_of(program), few + more * TIMES, "the locks of {what}")
+        }
+        stop(host)
+    })
+}
 /// sigaltstack(2): a new thread has none, and its maker keeps its own.
 #[test]
 fn a_new_thread_has_no_other_stack() {
@@ -2006,6 +2210,61 @@ fn an_ending_process_gives_way_to_a_waiter() {
     })
 }
 
+/// One CPU, clock stopped: a thread with 40 children goes after its slice is over, while the first thread waits for the CPU. All of them get
+/// another thread, 16 in one hold. The first thread runs before that is over, so the other one's number is still there.
+#[test]
+fn a_thread_with_many_children_gives_way() {
+    const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
+    const CHILDREN: u32 = 40;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 6, 0], ().into());
+    all.moves(READ, [5, 1], OWN, bytes(0));
+    all.ends();
+    let second = all.here();
+    for n in 0..CHILDREN {
+        all.forks(child, 3 + n)
+    }
+    // The forks have made this page common, and the kernel clears the thread's number in it. It's its own again before the test holds the
+    // thread at `THIRD`, so that no fault gives way before the children go.
+    all.0.push(Step::Store(THIRD + 16, 0));
+    // The host answers all that it was asked while the thread stands there. This call takes that interrupt, and all children have their turn.
+    all.comes_to(FIRST);
+    all.is_told(GETTID, 2);
+    // The first thread is ready from now on.
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(THIRD);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.asks([TGKILL, with_a_third(1, 0), 2], ().into());
+    all.ends();
+    alone("threads::a_thread_with_many_children_gives_way", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(THIRD);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.time_passes(Ticks(SLICE));
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "how the other thread ended, which has the CPU before all of them are its own"
+        );
+        stop(host)
+    })
+}
+
 /// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
 /// `clone` has answered. The handler asks which thread it is on, and none of the signals has gone to whoever sent it.
 #[test]
@@ -2159,8 +2418,9 @@ fn a_child_that_has_ended_comes_into_a_group() {
     all.adds_on_stack(second, 4, NUMBER, (FAR as u32) + 0x800);
     all.moves(READ, [5, 1], OWN, bytes(1));
     all.asks([SETPGID, MOVED.into(), STAYS.into()], ().into());
-    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    // The sleeper has it now, and not only once the other child has ended too.
     all.moves(READ, [5, 1], OWN, bytes(1));
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
     all.waits_for_a_good_one(STAYS);
     all.ends();
     alone("threads::a_child_that_has_ended_comes_into_a_group", || {

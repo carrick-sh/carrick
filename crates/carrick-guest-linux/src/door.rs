@@ -8,7 +8,7 @@ use crate::{
     attributes, clock, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
     machine, memory, open, pipe, prctl, process, read, rseq, signal, sleep, sockets, start, turns,
-    users, write,
+    usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -182,6 +182,7 @@ where
         | Call::SchedSetaffinity
         | Call::SchedGetaffinity
         | Call::Getcpu
+        | Call::Getrusage
         | Call::Sysinfo => who_and_where(cx, me, call, passed),
 
         Call::ClockGettime
@@ -358,6 +359,7 @@ fn who_and_where<S: Sys>(
         Call::SchedSetaffinity => passed.to(|args| turns::sched_setaffinity(cx, me, args)),
         Call::SchedGetaffinity => passed.to(|args| turns::sched_getaffinity(cx, me, args)),
         Call::Getcpu => passed.to(|args| turns::getcpu(cx, me, args)),
+        Call::Getrusage => passed.to(|args| usage::getrusage(cx, me, args)),
         Call::Sysinfo => passed.to(|args| machine::sysinfo(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
