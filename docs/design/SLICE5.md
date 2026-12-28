@@ -185,7 +185,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 |---|---|---|
 | `first_handler`, `first_wait`, `cuts`, `frames`, `bad_frames` | 5.1 | Their questions are in the ladder, under other names (`cut_short`, `sigframe`, `kinds_in_frames`, `several_signals`) |
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
-| `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order` |
+| `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
 | `stress` | 5.12 | Not there |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
@@ -247,7 +247,7 @@ pub struct Cause { .. }
 - **On arm64 it shows the address, and an `ESR` record for memory and alignment only.** `udf`, `brk`, `hlt` and `mrs` have none, and the address is 0. For the stack pointer and the program counter there is a record, but the address in the context is 0 too, while `si_addr` has it. In the record, a page that is there but was never touched looks like none, as on x86-64 *(record: the same two)*.
 - **While a program writes to a page that another thread has just made read-only,** the answer must come from the list of mappings, not from what the CPU still remembers: `SEGV_ACCERR`, never `SEGV_MAPERR` (S7).
 - **`by_mistake` goes.** A fault becomes a signal that this thread takes at once, in the hold that asks for the action, as `queue_sigsegv` does for a frame without room. Nobody else can take it, and it isn't one of the waiting signals.
-- **A fault is taken before a signal that somebody has sent, so its frame is the lower one.** If its handler holds the other signal back, it runs first. If it doesn't, the other handler interrupts it before its first instruction, and so runs first *(record: `faults-order`, with a queued SIGSEGV beside a SIGUSR1, because no program can make a signal come in the same moment as its fault)*. So the program counter that the fault's handler sees is always that of the fault.
+- **A fault is taken before a signal that somebody has sent, so its frame is the lower one.** If its handler holds the other signal back, it runs first. If it doesn't, the other handler interrupts it before its first instruction, and so runs first *(record: `faults-at-once`, with a queued SIGSEGV beside a SIGUSR1, because no program can make a signal come in the same moment as its fault)*. So the program counter that the fault's handler sees is always that of the fault.
 - **The calls don't change.** One that gets a bad address answers EFAULT, whatever the reason.
 
 **Without a record still:** the race of a write against another thread's `mprotect` (S7), and an unmasked mistake of arm64's floating point.

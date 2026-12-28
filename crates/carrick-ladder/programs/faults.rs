@@ -9,6 +9,7 @@
 //! - `faults instructions` asks about instructions that can't be carried out. Each CPU has its own.
 //! - `faults order` asks who hears of a fault, and when: a signal that is blocked or ignored, another one that comes too, and
 //!   handlers that mend the mistake.
+//! - `faults at-once` asks which handler comes first when a signal and a fault-like signal arrive together (needs `rt_tgsigqueueinfo`).
 //!
 //! It never says where something is, but only what is there.
 
@@ -660,7 +661,6 @@ fn order() {
             reads(a_used_page(NONE))
         },
     );
-    both_at_once()
 }
 /// No program can make a signal come in the same moment as a fault. But it can send itself one that looks like a fault's, with
 /// this code, and both wait until it lets them come: rt_sigqueueinfo(2).
@@ -711,6 +711,7 @@ fn main(start: Start) {
         b"" => memory(start.path),
         b"instructions" => instructions(),
         b"order" => order(),
+        b"at-once" => both_at_once(),
         _ => no_such_part(),
     }
 }

@@ -33,5 +33,14 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("faults")
             })
         },
+        Facts {
+            due: Due::With(Slice(5)),
+            after: EACH_CHILD,
+            ..Facts::of(Case {
+                name: "faults-at-once",
+                args: &["at-once"],
+                ..Case::plain("faults")
+            })
+        },
     ],
 );
