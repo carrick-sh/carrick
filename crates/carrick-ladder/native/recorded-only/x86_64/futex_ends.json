@@ -1,8 +1,8 @@
 {
   "program": "futex_ends",
   "arch": "x86_64",
-  "program_sha256": "4d8ab665539db760950a2863ac54cb589ee7a782cdd1052a6168d3d656bfa0f0",
-  "kernel": "7.0.0-1018-aws",
+  "program_sha256": "583d14a1effca8518257ad7fd72c2045a2d3017ff15d884f4b734cee51190ff5",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "34edea31837a20b960d9bd65f91e4f9a6c5c3c16452b43e64fe0e4a725d25030",
+    "by_sha256": "5ca3b28afaa21fc19f5c62172f74b7ce29c817e9b2efb1123061fbcd4ae39b4b",
     "noticed": [
       0,
       1,
