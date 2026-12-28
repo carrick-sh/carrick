@@ -61,6 +61,9 @@ mod trial {
     /// have a record as its child, and that is what they are compared with here.
     const ASKS_ABOUT_THE_CONTAINER: &[&str] = &[
         "after_echild",
+        "pidnsroot",
+        "pidnsinitreap",
+        "pidnsorphanreap",
         "another",
         "cuts-orphans",
         "cuts-last-signal",
@@ -119,6 +122,8 @@ mod trial {
     const MOST: Duration = Duration::from_secs(60);
     const ALL: Duration = Duration::from_secs(420);
     const RUNS: usize = 10;
+    /// In a folder of its own, which `lists` leaves out as something that isn't the image's.
+    const RUNS_IT: &str = "/carrick/runs_it";
     const GROUPS: &str = "/sys/fs/cgroup";
 
     pub fn main() {
@@ -154,6 +159,7 @@ mod trial {
         unpack(&folders.yardstick, arch).expect("the image");
         fill(&folders.small, arch).expect("the folder");
         for folder in [&folders.small, &folders.yardstick] {
+            starter(folder, arch).expect("the starter");
             is_ready(folder).expect("its mounts")
         }
         let groups = Path::new(GROUPS).join("carrick-trial");
@@ -323,6 +329,16 @@ mod trial {
                 &archive,
             ],
         )
+    }
+    fn starter(root: &Path, arch: TargetArch) -> io::Result<()> {
+        let path = root.join(RUNS_IT.trim_start_matches('/'));
+        fs::create_dir_all(root.join("carrick"))?;
+        fs::write(
+            &path,
+            programs::committed_bytes(programs::named("runs_it"), arch)?,
+        )?;
+        #[expect(clippy::disallowed_methods, reason = "it stands for an image")]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
     }
     /// Nobody can write to it, but for `/dev/shm`. `/dev` has a null device and nothing else.
     fn is_ready(root: &Path) -> io::Result<()> {
@@ -513,13 +529,14 @@ mod trial {
                 command
             }
             Input::Counted(_) | Input::Sequences { .. } => {
-                let mut command = Command::new("/runs_it");
+                let mut command = Command::new(RUNS_IT);
                 command.env_clear();
                 command.envs(case.env.iter().filter_map(|one| one.split_once('=')));
                 command
             }
         };
-        let started = case.started();
+        let mut started = case.started();
+        started[0] = RUNS_IT.to_owned();
         // With `start` in front, `runs_it` is what that one becomes. Else it's the first program.
         command.args(match case.input {
             Input::Nothing | Input::Letters => &started[..],
