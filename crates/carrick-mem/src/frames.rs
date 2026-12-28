@@ -1828,9 +1828,9 @@ enum Contents {
 /// A CPU's own few free frames. They come in one hold, and single pages that come back on this CPU go in too.
 ///
 /// Only the CPU that owns it ever touches it, so neither way needs a lock or an atomic. Who may put a page in without the lock of
-/// `free` is decided by `is_marked` alone: [`Frames::pockets_it`].
+/// `free` is decided by `is_marked` alone: `Frames::pockets_it`.
 ///
-/// To the table and to [`FreeFrames::out`], each frame in here is out and has one owner, the pocket. `Count::FrameOut` is counted when
+/// To the table and to `FreeFrames::out`, each frame in here is out and has one owner, the pocket. `Count::FrameOut` is counted when
 /// a frame gets an owner outside, and `Count::FrameBack` when it loses the last of those.
 pub struct Pocket<S: Sys> {
     frames: [Frame; POCKET_CAP.0],
@@ -1846,7 +1846,7 @@ pub struct Pocket<S: Sys> {
 }
 impl<S: Sys> Pocket<S> {
     pub const fn empty() -> Pocket<S> {
-        const { assert!(POCKET_CAP.0 <= u32::BITS as usize) };
+        const { laid_out(POCKET_CAP.0 <= u32::BITS as usize) };
         Pocket {
             frames: [Frame(0); POCKET_CAP.0],
             many: Pages(0),
