@@ -1,14 +1,15 @@
 //! The rules of Linux's that only a few orders break: a signal beside a fork, a name beside a signal. Each scenario takes all orders of what
 //! it lets meet, or those with a few forced switches: its line says which.
 //!
-//! **It runs the library's own code:** `family.rs` and `signal/state.rs` are compiled in here by their paths, with portions of one, so that
-//! others come in between. The kernel is the real one, and its CPUs and scheduler are the model's:
+//! **It runs the library's own code:** `family.rs`, `signal/state.rs` and `descriptors.rs` are compiled in here by their paths, with
+//! portions of one, so that others come in between. The kernel is the real one, and its CPUs and scheduler are the model's:
 //! [`carrick_kernel::model`]. The core's own rules have their scenarios there.
 //!
 //! | Meeting | Where |
 //! |---|---|
 //! | a signal to a group beside a fork (`SLICE2.md` 5, 20), and a kill of a whole group (9) | `groups.rs` |
 //! | a thread gets its process's name, beside signals (`SLICE4.md` 4.9) | `names.rs` |
+//! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 #[path = "../../src/about.rs"]
@@ -22,6 +23,7 @@ mod instead;
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
 mod names;
+mod open_files;
 #[path = "../../src/signal/state.rs"]
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]
 mod signal;
