@@ -178,7 +178,7 @@ pub const RUN: [Part; 12] = [
         long: &[
             (
                 ladder("children"),
-                "threads_leave_nothing::nothing_is_left_of_a_crowd_beside_an_exec",
+                "nothing_is_left_of_a_crowd_beside_an_exec",
             ),
             (ladder("children"), "a_signal_at_any_moment"),
             (ladder("children"), "programs_from_the_manuals"),
