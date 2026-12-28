@@ -157,8 +157,8 @@ mod linux {
 
     /// The file that stands for one run, beside the image. Its starter has the lock on it from the first moment to the last.
     ///
-    /// Whoever ends the run writes into it **before** looking for the cgroup, and the starter reads it **after** the cgroup is there with
-    /// its limits. So one of the two always sees the other, and a run that has been ended never begins.
+    /// Whoever ends the run writes into it **before** the kill, and the starter's child looks at it **after** it has moved into the cgroup.
+    /// So either the kill meets that child, or the child sees the word, and a run that has been ended never begins.
     fn paper(name: &OsStr, root: &Path) -> io::Result<File> {
         assert!(
             !name.is_empty() && !name.as_bytes().contains(&b'/'),
@@ -265,6 +265,8 @@ mod linux {
         }
     }
 
+    /// What the starter's child says if somebody has ended the run: ECANCELED. No call that it makes there says that.
+    const ENDED: i32 = libc::ECANCELED;
     fn run(
         name: &OsStr,
         root: &Path,
@@ -277,16 +279,10 @@ mod linux {
         stands_alone()?;
         mounts(root, ear)?;
         let ended = || io::Error::other("somebody has ended it before it began");
-        let mut paper = paper(name, root)?;
+        // `command` has it below, and the lock with it, until this function ends.
+        let paper = paper(name, root)?;
         paper.try_lock().map_err(|_| ended())?;
         let group = Group::new(name)?;
-        // Whoever has ended it by now has seen no cgroup, and this sees that. Whoever ends it later finds the cgroup.
-        let mut words = String::new();
-        paper.read_to_string(&mut words)?;
-        if !words.is_empty() {
-            group.ends()?;
-            return Err(ended());
-        }
         let procs = File::options()
             .write(true)
             .open(group.0.join("cgroup.procs"))?;
@@ -299,6 +295,11 @@ mod linux {
             command.pre_exec(move || {
                 waits_at(directly::STARTER, holds.as_deref())?;
                 (&procs).write_all(b"0")?;
+                // Only now, because a move is no fork, and nothing refuses it. A kill from here on ends this process. One that came
+                // before has met nobody, and then its word is in the file.
+                if paper.metadata()?.len() != 0 {
+                    return Err(io::Error::from_raw_os_error(ENDED));
+                }
                 must(libc::setsid().into())?;
                 chroot(&within)?;
                 #[expect(
@@ -313,7 +314,11 @@ mod linux {
         let ran_out = group.ran_out();
         // Also if nothing has begun. Whoever is left behind has the pipes too, and somebody waits for the end of those.
         group.ends()?;
-        let end = end?;
+        // The number is all that a child can say here.
+        let end = end.map_err(|why| match why.raw_os_error() {
+            Some(ENDED) => ended(),
+            _ => why,
+        })?;
         if ran_out? {
             return Ok(NO_MEMORY);
         }
