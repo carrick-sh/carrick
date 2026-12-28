@@ -2715,7 +2715,6 @@ impl TaskBatch {
     }
 }
 
-
 /// Process/thread state letter shown in `/proc/.../stat` (`T` comes with 5.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcState {

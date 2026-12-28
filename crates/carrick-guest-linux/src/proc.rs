@@ -655,7 +655,11 @@ pub(crate) fn write_stat(snap: &ProcStat, out: &mut [u8; STAT_BUF_LEN]) -> usize
     let mut len = 0usize;
     let mut digits = [0u8; 24];
     // 1: pid (tid)
-    push_bytes(out, &mut len, format_u64(u64::from(snap.tid.get()), &mut digits));
+    push_bytes(
+        out,
+        &mut len,
+        format_u64(u64::from(snap.tid.get()), &mut digits),
+    );
     // 2: (comm)
     push_bytes(out, &mut len, b" (");
     let raw_comm = snap.name.bytes();
@@ -717,12 +721,7 @@ fn push_bytes(out: &mut [u8; STAT_BUF_LEN], len: &mut usize, bytes: &[u8]) {
 }
 
 /// Bare: appends `" <n>"` into `out[len..]`.
-fn push_field_u64(
-    out: &mut [u8; STAT_BUF_LEN],
-    len: &mut usize,
-    n: u64,
-    digits: &mut [u8; 24],
-) {
+fn push_field_u64(out: &mut [u8; STAT_BUF_LEN], len: &mut usize, n: u64, digits: &mut [u8; 24]) {
     push_bytes(out, len, b" ");
     push_bytes(out, len, format_u64(n, digits));
 }
@@ -781,9 +780,9 @@ fn parse_tid(bytes: &[u8]) -> Option<Tid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::Belongs;
     use crate::family::ProcState;
     use carrick_linux_abi::{Group, Session, ThreadName};
-    use crate::family::Belongs;
 
     /// Formatting `/proc/.../stat` keeps brackets and spaces inside `comm`, emits 52 fields,
     /// and formats zombie state `'Z'` (catches `TheNameEndsTheField`).

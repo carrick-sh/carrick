@@ -240,6 +240,9 @@ fn wait_state(path: &CStr, want: u8) -> ([u8; 512], usize) {
     let mut buf = [0u8; 512];
     loop {
         let n = read_stat(path, &mut buf);
+        if n < 0 {
+            exit(1);
+        }
         if n > 0 {
             if let Some(p) = parse_stat(&buf[..n as usize]) {
                 if p.state == want {
