@@ -1,0 +1,37 @@
+{
+  "program": "faults",
+  "arch": "aarch64",
+  "program_sha256": "889d7c593f31a477fff10b5847a80f152c648a346269660838f99a70b82282f9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5736,
+  "stdout_sha256": "a26ce01d0a819cb461f6aee2bd6572a2a6b77d37411518298124400c260c4ecd",
+  "stdout": "nothing is there\n  it reads\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\n  it goes on there\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 1\n        a write 0\nthe kernel's half\n  it reads\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\n  it goes on there\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 1\n        a write 0\na page that may not be used, and nobody ever has\n  it reads\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 1\n        a write 0\na page that may not be used, and somebody has written to it before\n  it reads\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 1\n        a write 0\na page that may only be read, and nobody ever has\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 1\n        a write 0\na page that may only be read, and somebody has written to it before\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 3\n        a write 1\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 32\n        why 3\n        a write 0\na page behind the end of a file\n  it reads\n    signal 7\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 7\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\neight bytes, and the last one of them is in the next page\n  it reads them\n    signal 11\n      code 2\n      errno 0\n      si_addr: the page behind what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: the page behind what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "89531285a3607b00445d5d737ef30ed182532ba97c2de9e12b3859020260fdb2",
+    "noticed": [
+      56,
+      57,
+      62,
+      64,
+      134,
+      135,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,7 +1,7 @@
 {
   "program": "rt_sigtimedwait",
   "arch": "aarch64",
-  "program_sha256": "c480b6051c91522805a09c00ec0a5aa0ee1708dabf8993c21ebdf9c8bff35d60",
+  "program_sha256": "3d7d2e9383fc4693f44dde34928d3e77bd12c26a96fc704295ddedd800337977",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "931f7ad5c73a4da26fffbf4d7d4dfbfb4e5e768921fccc413e7ceb1bed19ae9b",
+    "by_sha256": "6f07be7f44fa4a2b704bab4b7030beccb08b4a4f6088036dbcec20efc2636dfc",
     "noticed": [
       64,
       129,
