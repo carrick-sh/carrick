@@ -1,0 +1,37 @@
+{
+  "program": "faults",
+  "arch": "x86_64",
+  "program_sha256": "6f5b44ce1175050b082ff425f473f635410aa9cc024041263a45786cb2be89ed",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4868,
+  "stdout_sha256": "74f290850039fa1dedb2562ccdb62940864ecfe01979bef746eac644236dce97",
+  "stdout": "nothing is there\n  it reads\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 4\n      CR2 in the context: what it has touched\n  it writes\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 6\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 20\n      CR2 in the context: what it has touched\nthe kernel's half\n  it reads\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 5\n      CR2 in the context: what it has touched\n  it writes\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 7\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 21\n      CR2 in the context: what it has touched\na page that may not be used, and nobody ever has\n  it reads\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 4\n      CR2 in the context: what it has touched\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 6\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 20\n      CR2 in the context: what it has touched\na page that may not be used, and somebody has written to it before\n  it reads\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 4\n      CR2 in the context: what it has touched\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 6\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 20\n      CR2 in the context: what it has touched\na page that may only be read, and nobody ever has\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 6\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 21\n      CR2 in the context: what it has touched\na page that may only be read, and somebody has written to it before\n  it writes\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 7\n      CR2 in the context: what it has touched\n  it goes on there\n    signal 11\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      trap 14\n      error code 21\n      CR2 in the context: what it has touched\na page behind the end of a file\n  it reads\n    signal 7\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 4\n      CR2 in the context: what it has touched\n  it writes\n    signal 7\n      code 2\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 6\n      CR2 in the context: what it has touched\neight bytes, and the last one of them is in the next page\n  it reads them\n    signal 11\n      code 2\n      errno 0\n      si_addr: the page behind what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      trap 14\n      error code 4\n      CR2 in the context: the page behind what it has touched\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "588bde7f58271f09a1f14edd03e1b88b10892b22fe41a3ee89be12522b6fb0a9",
+    "noticed": [
+      1,
+      3,
+      8,
+      9,
+      10,
+      13,
+      14,
+      56,
+      61,
+      157,
+      257
+    ],
+    "unnoticed": []
+  }
+}
