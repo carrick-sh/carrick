@@ -9,4 +9,10 @@ carrick_wire::mistakes! {
     /// The counters of all other CPUs begin with the host's.
     OnlyTheFirstMacCpuBegins => ["carrick-hvf adapter::two_cpus_never_see_time_go_back"
         says "time went back"] only_on "aarch64";
+    /// A cancelled run was for a look, so nobody can have kicked the CPU.
+    ALookTakesTheKick => ["carrick-hvf adapter::look::a_look_takes_no_kick"
+        says "a look took a kick"] only_on "aarch64";
+    /// The stack pointer is the one for level 0, whichever the CPU uses.
+    ALookTakesTheProgramsStack => ["carrick-hvf adapter::look::a_look_says_where_each_cpu_is"
+        says "register 31"] only_on "aarch64";
 }
