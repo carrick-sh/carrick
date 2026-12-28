@@ -1,0 +1,39 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "x86_64",
+  "program_sha256": "c4c96ce0604deaec94a1c0e5a85f5fd8bfb60720d0fea61509f72bed45c2c72b",
+  "args": [
+    "moves"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 214,
+  "stdout_sha256": "70228a09b26fb08ca36d7f695fcf1b13b405a2397783d2757a18523521fa6ad7",
+  "stdout": "a thread that computes\n  so often it was elsewhere after a call 0\na thread that sleeps\n  it wakes up where it was sent 1\n  it wakes up where it was sent 1\ntwo threads that move each other\n  another answer than 0 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2c8ecaa99ab5d5a2c85983a865722011eaf1bc22b50667c1c575b15d0482dace",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      56,
+      202,
+      203,
+      204,
+      293,
+      309
+    ],
+    "unnoticed": []
+  }
+}

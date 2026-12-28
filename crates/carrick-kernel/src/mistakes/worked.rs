@@ -27,6 +27,8 @@ carrick_wire::mistakes! {
     NoSleepIsASleep => ["carrick-kernel worked::tests::whoever_didnt_sleep_isnt_counted" says "nobody has slept"];
     /// A thread's slice is over, and its process hears that it has slept.
     ALostCpuIsASleep => ["carrick-kernel worked::tests::each_switch_has_its_reason" says "one of each"];
+    /// A thread that waits for another one to leave its CPU counts as if it had given way.
+    AVisitIsNoWait => ["carrick-kernel sched::tests::a_visit_is_a_wait" says "a visitor waits for somebody"];
     /// The kernel brings a page that a program has touched, and forgets that once the thread leaves its CPU.
     AFaultIsLost => ["carrick-kernel worked::tests::a_fault_counts_before_its_thread_leaves_and_after" says "while it sleeps"];
     /// The kernel brings a page, and the thread doesn't hear of it.

@@ -1,0 +1,36 @@
+{
+  "program": "sched_setaffinity",
+  "arch": "aarch64",
+  "program_sha256": "27e1489ff0968a2c1777856afad42bc2a85233dbe0c9511819ad48ae1173a93f",
+  "args": [
+    "rights"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 152,
+  "stdout_sha256": "747a06fa088a7ecd91b0ff1eace06303c0d6d648a5be8f64a49d55efc0444d44",
+  "stdout": "another user\n  reads root's 1\n  sets root's -1\n  no CPU left -1\n  no length -1\n  nowhere -14\n  sets nobody's -3\n  sets its own 0\nroot has what it had 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a3c170c3b4e1a1d797002b7289a86136666ccce13947cd0dbd28eeef06332f40",
+    "noticed": [
+      64,
+      122,
+      123,
+      146,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -93,7 +93,7 @@ fn beside_sleepers() {
                 let ready = ready.writer();
                 Thread::new(counts, &raw const on as u64);
                 until(|| on.get() > 0);
-                Sleepers::begin();
+                Sleepers::begin(false);
                 ready.give(1);
                 if by_another {
                     Thread::new(ends, &raw const how as u64);
@@ -134,7 +134,7 @@ fn only_one() {
         extern "C" fn leaves(_: u64) {
             leave(9)
         }
-        let sleepers = Sleepers::begin();
+        let sleepers = Sleepers::begin(false);
         Thread::new(leaves, 0).join();
         let me = must(call(GETPID, []));
         let there = |thread: &Thread| i64::from(call(TGKILL, [me, thread.id, 0]) == 0);
