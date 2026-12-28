@@ -1012,8 +1012,7 @@ fn how_long_a_ten_name_walk_takes() {
     };
     Fake::run(setup, |_, at, me| {
         let by = &mut By { at, me, steps: 0 };
-        let root_node =
-            crate::node::Node::root_of(FakeCpu::image(img.file())).expect("good image");
+        let root_node = crate::node::Node::root_of(FakeCpu::image(img.file())).expect("good image");
         let other_root =
             crate::node::Node::root_of(FakeCpu::image(other_img.file())).expect("good other");
         let path = by.path("/d1/d2/d3/d4/d5/d6/d7/d8/d9/file");
@@ -1165,7 +1164,11 @@ fn review_mounts_in_a_walk() {
             };
             for (path, should) in rows {
                 let is = ask(&start, path);
-                assert_eq!(&is, &should.replace("\\\\", "\\"), "{path}, itself {itself}");
+                assert_eq!(
+                    &is,
+                    &should.replace("\\\\", "\\"),
+                    "{path}, itself {itself}"
+                );
             }
         }
     })

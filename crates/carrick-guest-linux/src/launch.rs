@@ -132,6 +132,9 @@ fn find<S: Sys>(
         }
     }
 }
+/// Looks up a direct path (containing `/`) against the process's mounts.
+///
+/// Bare: path bytes.
 fn find_direct<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     from: &WalkFrom<'_, S>,

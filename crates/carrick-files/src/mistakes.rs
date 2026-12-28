@@ -43,7 +43,7 @@ carrick_wire::mistakes! {
     /// `..` and `called` at the root of a mounted tree stay inside the mount instead of crossing up.
     DotsStayInTheMount => ["carrick-ladder a_mount_crosses_both_ways" says "crosses up out of mount"];
     /// `Place::same` ignores the mount number, conflating the same image mounted in two places.
-    PlaceSameIgnoresMount => ["carrick-guest-linux paths::tests::review_mounts_in_a_walk" says "sub, itself true"];
+    PlaceSameIgnoresMount => ["carrick-ladder a_mount_matches_folder_and_name" says "same image mounted elsewhere"];
     /// `Mounts::mounted_on` matches by name alone and ignores which folder the mount sits in.
-    AMountMatchesByNameAlone => ["carrick-guest-linux paths::tests::review_mounts_in_a_walk" says "dir/sub, itself false"];
+    AMountMatchesByNameAlone => ["carrick-ladder a_mount_matches_folder_and_name" says "different folder must not match mount"];
 }

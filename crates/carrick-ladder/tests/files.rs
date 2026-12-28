@@ -1450,3 +1450,70 @@ fn mounts_enforce_max_limit() {
         );
     });
 }
+
+/// Mounting the same image at `/sub` gives a distinct `Place` (`!same`), and a `/dir/sub` in
+/// another folder does not match the mount on `(/, "sub")`.
+#[test]
+fn a_mount_matches_folder_and_name() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+        p.folder(&at("/dir"), ABOUT).unwrap();
+        p.folder(&at("/dir/sub"), ABOUT).unwrap();
+    });
+    in_the_kernel("a_mount_matches_folder_and_name", |cx| {
+        let root = root_of(&outer);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let m1 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                root,
+                Writable::No,
+            )
+            .unwrap();
+        let sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.mount(), m1);
+        assert!(
+            !top.same(&sub),
+            "same image mounted elsewhere is not the same place"
+        );
+
+        let dir = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"dir").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let dir_sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dir_sub.mount(),
+            top.mount(),
+            "different folder must not match mount"
+        );
+    });
+}
