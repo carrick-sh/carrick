@@ -1066,3 +1066,107 @@ fn how_long_a_ten_name_walk_takes() {
         std::println!("1a_1mount_ns={ns_one:.2} 1a_15mounts_ns={ns_fifteen:.2}");
     });
 }
+
+/// Review of #5439, 1a: the walk itself over borders of mounts.
+#[test]
+fn review_mounts_in_a_walk() {
+    fn tree(all: &[(&str, Is)]) -> Tree {
+        all.iter().map(|(p, is)| (p.to_string(), *is)).collect()
+    }
+    let outer = tree(&[
+        ("sub", Is::Folder),
+        ("sub/hidden", Is::File),
+        ("dir", Is::Folder),
+        ("dir/b", Is::Folder),
+        ("f", Is::File),
+        ("tosub", Is::Link("sub/")),
+        ("abs", Is::Link("/sub/d/../in")),
+    ]);
+    let inner = tree(&[
+        ("in", Is::File),
+        ("d", Is::Folder),
+        ("d/up", Is::Link("../../dir/b")),
+        ("rootlink", Is::Link("/dir")),
+        ("loop", Is::Link("../sub/loop")),
+        ("back", Is::Link("..")),
+    ]);
+    in_the_kernel("paths::tests::review_mounts_in_a_walk", |by| {
+        for itself in [false, true] {
+            // The second round mounts the outer image on its own folder: the same numbers in two places.
+            let mut mounts = root_of(&outer, |_| 0o700);
+            let root = mounts.root();
+            let on = if itself {
+                root.node()
+            } else {
+                root_of(&inner, |_| 0o700).root().node()
+            };
+            let name = Name::new(b"sub").unwrap();
+            mounts
+                .mount(by.at, root.clone(), name, on, Writable::Yes)
+                .unwrap();
+            let start = Location {
+                root: root.clone(),
+                folder: root.clone(),
+            };
+            let mut ask = |from: &Location<Fake>, path: &str| {
+                let path = by.path(path);
+                let found = walk(by, &mounts, from.clone(), &path, Last::Follow);
+                own_errands(&mut by.at.lend());
+                match found.and_then(|f| {
+                    let w = f.writable;
+                    f.there().map(|t| (t, w)).map_err(Into::into)
+                }) {
+                    Err(WalkEnd::Refused(e)) => format!("{e:?}"),
+                    Err(_) => "other".into(),
+                    Ok((t, w)) if t.attr.kind == Kind::Folder => {
+                        let l = Location {
+                            root: from.root.clone(),
+                            folder: t.place,
+                        };
+                        let way = way_to(by, &mounts, l).expect("way");
+                        format!("{} {w:?}", way.escape_ascii())
+                    }
+                    Ok((t, w)) => format!("{:?} {w:?}", t.attr.kind),
+                }
+            };
+            let rows: &[(&str, &str)] = if itself {
+                &[
+                    ("sub", "/sub\\x00 Yes"),
+                    ("sub/..", "/\\x00 No"),
+                    ("sub/../..", "/\\x00 No"),
+                    ("sub/dir/b/../../..", "/\\x00 No"),
+                    ("sub/dir/b", "/sub/dir/b\\x00 Yes"),
+                    ("sub/sub", "/sub/sub\\x00 Yes"),
+                    ("sub/sub/hidden", "File Yes"),
+                    ("sub/sub/../..", "/\\x00 No"),
+                ]
+            } else {
+                &[
+                    ("sub", "/sub\\x00 Yes"),
+                    ("sub/", "/sub\\x00 Yes"),
+                    ("sub/..", "/\\x00 No"),
+                    ("sub/hidden", "Errno(2)"),
+                    ("sub/hidden/x", "Errno(2)"),
+                    ("sub/in/", "Errno(20)"),
+                    ("sub/in/..", "Errno(20)"),
+                    ("sub/in", "File Yes"),
+                    ("f/sub", "Errno(20)"),
+                    ("tosub/d", "/sub/d\\x00 Yes"),
+                    ("abs", "File Yes"),
+                    ("sub/d/up", "/dir/b\\x00 No"),
+                    ("sub/d/up/../..", "/\\x00 No"),
+                    ("sub/rootlink/b", "/dir/b\\x00 No"),
+                    ("sub/loop", "Errno(40)"),
+                    ("sub/back/dir", "/dir\\x00 No"),
+                    ("dir/sub", "Errno(2)"),
+                    ("sub/d/../../../..", "/\\x00 No"),
+                    ("sub/sub", "Errno(2)"),
+                ]
+            };
+            for (path, should) in rows {
+                let is = ask(&start, path);
+                assert_eq!(&is, &should.replace("\\\\", "\\"), "{path}, itself {itself}");
+            }
+        }
+    })
+}

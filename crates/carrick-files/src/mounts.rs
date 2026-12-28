@@ -33,7 +33,7 @@ pub enum Writable {
 /// A node together with the mount it was reached through.
 ///
 /// Only [`Mounts`] constructs a `Place`. Two mounts of the same tree share [`FileId`]s but have
-/// distinct [`MountNr`]s so `..` and `getcwd` return to each mount's own parent.
+/// distinct [`MountNr`]s so `..` and upward path reconstruction return to each mount's own parent.
 pub struct Place<S: Sys> {
     mount: MountNr,
     node: Node<S>,
@@ -63,6 +63,9 @@ impl<S: Sys> Place<S> {
     pub fn same(&self, other: &Place<S>) -> bool {
         let a = self.node.id();
         let b = other.node.id();
+        if wrong!(PlaceSameIgnoresMount) {
+            return a.nr == b.nr && a.tree == b.tree;
+        }
         a.nr == b.nr && self.mount == other.mount && a.tree == b.tree
     }
 }
@@ -85,9 +88,24 @@ struct Mount<S: Sys> {
     writable: Writable,
 }
 
+/// Why [`Mounts::mount`] could not attach another tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountError {
+    NoMemory,
+    /// The mount table already holds [`Mounts::MAX_MOUNTS`] entries.
+    TooMany,
+}
+impl From<NoMemory> for MountError {
+    fn from(_: NoMemory) -> MountError {
+        MountError::NoMemory
+    }
+}
+
 /// A container's mount table. Immutable once set up, so it needs no lock.
 ///
 /// The root mount is stored inline so a container with only `/` allocates no extra array.
+/// Bounded to [`MAX_MOUNTS`](Self::MAX_MOUNTS) entries so every lookup and reverse lookup
+/// scans at most 63 mounts in one step.
 pub struct Mounts<S: Sys> {
     root: Mount<S>,
     others: Array<Mount<S>, S>,
@@ -99,6 +117,10 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 
 impl<S: Sys> Mounts<S> {
+    /// Maximum number of mounts in one table (including `/`). Bounds `mounted_on` and
+    /// `find_mount` to at most 63 comparisons per step.
+    pub const MAX_MOUNTS: usize = 64;
+
     /// Creates a mount table with only `/` mounted. Performs no heap allocation.
     pub fn new(root: Node<S>, writable: Writable) -> Self {
         Mounts {
@@ -128,15 +150,11 @@ impl<S: Sys> Mounts<S> {
         1usize.saturating_add(self.others.len())
     }
 
-    /// Always false (the root mount is always present).
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
     /// Mounts `root` on entry `name` inside folder `parent`.
     ///
     /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
-    /// and is returned by [`lookup`](Self::lookup).
+    /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::TooMany`] once
+    /// [`MAX_MOUNTS`](Self::MAX_MOUNTS) are present.
     pub fn mount<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
@@ -144,7 +162,10 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         root: Node<S>,
         writable: Writable,
-    ) -> Result<MountNr, NoMemory> {
+    ) -> Result<MountNr, MountError> {
+        if self.len() >= Self::MAX_MOUNTS {
+            return Err(MountError::TooMany);
+        }
         let name = Bytes::new(at, name.bytes())?;
         self.others.reserve(at, 1)?;
         let nr = MountNr(self.next);
@@ -271,6 +292,9 @@ impl<S: Sys> Mounts<S> {
             let Some(on) = &m.on else {
                 return false;
             };
+            if wrong!(AMountMatchesByNameAlone) {
+                return &*on.name == want;
+            }
             on.parent.same(folder) && &*on.name == want
         })
     }

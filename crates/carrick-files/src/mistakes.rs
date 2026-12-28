@@ -42,4 +42,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_kill_ends_file_and_page_waits" says "folder_numbers has no file waits"];
     /// `..` and `called` at the root of a mounted tree stay inside the mount instead of crossing up.
     DotsStayInTheMount => ["carrick-ladder a_mount_crosses_both_ways" says "crosses up out of mount"];
+    /// `Place::same` ignores the mount number, conflating the same image mounted in two places.
+    PlaceSameIgnoresMount => ["carrick-guest-linux paths::tests::review_mounts_in_a_walk" says "sub, itself true"];
+    /// `Mounts::mounted_on` matches by name alone and ignores which folder the mount sits in.
+    AMountMatchesByNameAlone => ["carrick-guest-linux paths::tests::review_mounts_in_a_walk" says "dir/sub, itself false"];
 }

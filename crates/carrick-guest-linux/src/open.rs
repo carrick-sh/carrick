@@ -190,7 +190,6 @@ fn at_the_end<C: Cpu>(
     };
     let read_only = writable == Writable::No;
     match (make, there) {
-        (Some(_), None) if read_only => return Err(Errno::EROFS),
         (Some(_), None) => return Err(Errno::EROFS),
         (Some(Make::New), Some(_)) => return Err(Errno::EEXIST),
         (Some(Make::IfMissing), Some(_)) | (None, _) => {}

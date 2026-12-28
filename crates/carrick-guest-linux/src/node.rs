@@ -85,6 +85,15 @@ impl<S: Sys> Place<S> {
     pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
         self.0.node().object(at)
     }
+    pub(crate) fn parent_in_tree<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Node<S>, NodeEnd> {
+        wait_file(at, me, |tok, current, until| {
+            self.0.node().parent(tok, current, until).map(Node)
+        })
+    }
     pub(crate) fn list<W: AtWait<S>, B>(
         &self,
         at: &mut W,
@@ -126,7 +135,7 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         root: Node<S>,
         writable: Writable,
-    ) -> Result<carrick_files::MountNr, carrick_mem::NoMemory> {
+    ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
         self.0.mount(at, parent.0, name, root.0, writable)
     }
     pub(crate) fn root(&self) -> Place<S> {
@@ -172,16 +181,6 @@ impl<S: Sys> Mounts<S> {
                         name,
                     })
                 })
-        })
-    }
-    pub(crate) fn parent<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-        folder: &Place<S>,
-    ) -> Result<Place<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.parent(tok, current, &folder.0, until).map(Place)
         })
     }
 }
@@ -245,6 +244,9 @@ fn wait_file<S: Sys, W: AtWait<S>, T>(
 impl<S: Sys> Node<S> {
     pub(crate) fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage> {
         carrick_files::Node::root_of(image).map(Node)
+    }
+    pub(crate) fn id(&self) -> FileId {
+        self.0.id()
     }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {

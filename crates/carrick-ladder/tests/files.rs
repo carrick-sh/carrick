@@ -1424,3 +1424,29 @@ fn stacked_mounts_show_the_top_one() {
         assert!(back.same(&top), "parent of stacked mount crosses to outer");
     });
 }
+
+/// No mistake: `Mounts::MAX_MOUNTS` is a hard cap bounding every table scan.
+#[test]
+fn mounts_enforce_max_limit() {
+    use carrick_files::{MountError, Mounts, Writable};
+    let img = packed(|p| {
+        p.folder(&at("/m"), ABOUT).unwrap();
+    });
+    in_the_kernel("mounts_enforce_max_limit", |cx| {
+        let root = root_of(&img);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let name = Name::new(b"m").unwrap();
+        for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
+            mounts
+                .mount(cx.at, top.clone(), name, root.clone(), Writable::No)
+                .expect("under MAX_MOUNTS");
+        }
+        assert_eq!(mounts.len(), Mounts::<Fake>::MAX_MOUNTS);
+        assert_eq!(
+            mounts.mount(cx.at, top, name, root, Writable::No),
+            Err(MountError::TooMany),
+            "exceeding MAX_MOUNTS is refused"
+        );
+    });
+}

@@ -259,25 +259,16 @@ pub(crate) fn walk<S: Sys>(
         wants: Wants::Anything,
     };
     by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
+    let end = walk.goes_on(by)?;
     let writable = mounts.writable(&walk.here.place);
-    let there = match walk.goes_on(by)? {
-        End::Here => {
-            let w = mounts.writable(&walk.here.place);
-            return Ok(Found {
-                there: Some(walk.here),
-                writable: w,
-                wants: walk.wants,
-            });
-        }
+    let there = match end {
+        End::Here => Some(walk.here),
         End::Nothing => None,
     };
-    let _ = writable;
-    let writable = mounts.writable(&walk.here.place);
-    let wants = walk.wants;
     Ok(Found {
         there,
         writable,
-        wants,
+        wants: walk.wants,
     })
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
