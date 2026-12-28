@@ -27,6 +27,8 @@ pub struct HvfCpu {
     /// True once `Kick::listen` succeeded for this CPU, so a refused bind never unregisters an
     /// existing listener on `Drop`.
     listening: bool,
+    /// For measuring only: where the hypervisor keeps this CPU's place and its return address.
+    slots: Slots,
 }
 impl HvfCpu {
     pub(crate) fn new(vm: Arc<Hvf>, seat: Seat, entry: &EntryState) -> io::Result<HvfCpu> {
@@ -47,8 +49,12 @@ impl HvfCpu {
             exit,
             seat,
             listening: false,
+            slots: Slots::default(),
         };
         cpu.set_registers(entry)?;
+        if std::env::var_os("MAC_TRACE").is_some() {
+            cpu.find_slots()?;
+        }
         cpu.vm.kick_of(cpu.seat.id()).listen(cpu.cpu).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -159,6 +165,157 @@ impl HvfCpu {
         })
     }
 }
+/// For measuring only. `dtrace` reads both on each tick, so it sees where the guest is.
+#[derive(Default)]
+struct Slots {
+    pc: Option<usize>,
+    right: u32,
+    wrong: u32,
+}
+/// `dtrace` has a probe on it. It runs on the CPU's own thread.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn carrick_cpu_page(pc: usize, lr: usize) {
+    std::hint::black_box((pc, lr));
+}
+/// Every area of this process that can be read and written: where, how long, and what it's for.
+fn areas() -> Vec<(usize, usize, u32)> {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region_recurse(
+            task: u32,
+            at: *mut u64,
+            len: *mut u64,
+            depth: *mut u32,
+            info: *mut i32,
+            count: *mut u32,
+        ) -> i32;
+    }
+    let (mut all, mut at) = (Vec::new(), 0u64);
+    loop {
+        let (mut len, mut depth, mut info, mut count) = (0u64, 8u32, [0i32; 19], 19u32);
+        // SAFETY: each pointer is to a local, and `info` has as many words as `count` says.
+        let said = unsafe {
+            mach_vm_region_recurse(
+                mach_task_self_,
+                &mut at,
+                &mut len,
+                &mut depth,
+                info.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if said != 0 {
+            return all;
+        }
+        if info[0] & 3 == 3 {
+            all.push((at as usize, len as usize, info[5] as u32));
+        }
+        at += len;
+    }
+}
+/// The words of each CPU that is there: its number, its place and its return address.
+static ALL: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// `dtrace` counts these: CPU, place, return address.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn carrick_guest_at(cpu: u32, pc: u64, lr: u64) {
+    std::hint::black_box((cpu, pc, lr));
+}
+/// Every 2 ms, for all CPUs. The hypervisor writes the words whenever the host interrupts a CPU, and `dtrace`'s timer does that.
+fn watch() {
+    static ONE: std::sync::Once = std::sync::Once::new();
+    ONE.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_micros(1900));
+                for (cpu, pc, lr) in ALL.lock().unwrap().iter() {
+                    // SAFETY: a CPU takes its words out of the list before it goes.
+                    let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
+                    carrick_guest_at(*cpu, read(*pc), read(*lr));
+                }
+            }
+        });
+    });
+}
+impl HvfCpu {
+    /// Which words of this process change with a register, before the CPU has run. Large areas are left out, and this thread's stack.
+    fn find_slots(&mut self) -> io::Result<()> {
+        let here = 0u8;
+        let own = &raw const here as usize;
+        let areas: Vec<_> = (areas().into_iter())
+            .filter(|(at, len, _)| *len <= 4 << 20 && !(*at..at + len).contains(&own))
+            .collect();
+        let has = |at: usize, what: u64| {
+            // SAFETY: the area was readable a moment ago, and nothing of ours goes while the machine starts. For measuring only.
+            unsafe { (at as *const u64).read_volatile() == what }
+        };
+        let find = |register| -> io::Result<Vec<usize>> {
+            let was = self.get(register)?;
+            let mut all: Option<Vec<usize>> = None;
+            for what in [
+                0x1234_5678_9abc_def0,
+                0x0fed_cba9_8765_4320,
+                0x1357_9bdf_0246_8ace,
+            ] {
+                self.set(register, what)?;
+                all = Some(match all {
+                    None => (areas.iter())
+                        .flat_map(|(at, len, _)| (*at..at + len).step_by(8))
+                        .filter(|at| has(*at, what))
+                        .collect(),
+                    Some(all) => all.into_iter().filter(|at| has(*at, what)).collect(),
+                });
+            }
+            self.set(register, was)?;
+            Ok(all.unwrap_or_default())
+        };
+        let (pc, lr) = (find(PC)?, find(X30)?);
+        let area = |at: &usize| {
+            areas
+                .iter()
+                .find(|(from, len, _)| (*from..from + len).contains(at))
+        };
+        let off = |all: &[usize]| {
+            let all = all
+                .iter()
+                .map(|at| area(at).map(|(from, len, tag)| (at - from, *len, *tag)));
+            all.collect::<Vec<_>>()
+        };
+        eprintln!(
+            "areas {}, pc at {:x?}, lr at {:x?}",
+            areas.len(),
+            off(&pc),
+            off(&lr)
+        );
+        let pc_lr = lr.clone();
+        if let (Some(pc), Some(lr)) = (pc.first(), lr.first()) {
+            // The return address is two words before the place, and other areas may hold a copy of it.
+            let lr = if pc_lr.contains(&(*pc - 16)) {
+                *pc - 16
+            } else {
+                *lr
+            };
+            ALL.lock().unwrap().push((self.seat.id().0, *pc, lr));
+            watch();
+            carrick_cpu_page(*pc, lr);
+            self.slots.pc = Some(*pc);
+        }
+        Ok(())
+    }
+    /// Whether that word is right after a run too.
+    fn look_for_slots(&mut self) {
+        let (Some(at), Ok(pc)) = (self.slots.pc, self.get(PC)) else {
+            return;
+        };
+        // SAFETY: as above.
+        if unsafe { (at as *const u64).read_volatile() } == pc {
+            self.slots.right += 1;
+        } else {
+            self.slots.wrong += 1;
+        }
+    }
+}
 enum Call {
     Ring,
     Halt,
@@ -183,6 +340,7 @@ impl Cpu for HvfCpu {
                 return Stop::Broken(BackendFault(why.to_string()));
             }
             self.vm.exits.fetch_add(1, Relaxed);
+            self.look_for_slots();
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
                 // A look, a kick, both at once, or the rest of one that was taken before it got here. The answer comes first and leaves `wanted`
                 // alone, so a kick is found right after it. The other way round, a kick would take the look's only way out.
@@ -213,6 +371,15 @@ impl Cpu for HvfCpu {
 }
 impl Drop for HvfCpu {
     fn drop(&mut self) {
+        if self.slots.pc.is_some() {
+            let own = self.seat.id().0;
+            ALL.lock().unwrap().retain(|(cpu, ..)| *cpu != own);
+            eprintln!(
+                "after a run the word was right: {}, wrong: {}",
+                self.slots.right > 0,
+                self.slots.wrong > 0
+            );
+        }
         if self.listening {
             self.vm.kick_of(self.seat.id()).stop_listening();
         }

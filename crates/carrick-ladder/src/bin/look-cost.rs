@@ -75,6 +75,7 @@ fn asked() -> Result<Asked, String> {
                 .map_err(|why| format!("{word}: {why}"))
         };
         match word.split_once('=') {
+            Some(("--rates", "none")) => asked.rates = vec![Rate(0)],
             Some(("--rates", rates)) => {
                 let rates = rates.split(',').map(|rate| number(rate).map(Rate));
                 asked.rates = [Ok(Rate(0))]
@@ -117,7 +118,14 @@ fn measures() -> Result<(), String> {
     println!("{}", load().map_err(|why| why.to_string())?);
     println!("{} CPUs, {} turns", asked.cpus, asked.turns);
     let ships = "carrick-kernel-linux";
-    let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
+    let kernel = build_kernel_as("release", ships, ships);
+    let kept = kernel.clone();
+    let kernel = System::from_kernel_file(kernel);
+    std::fs::write("/tmp/look-cost.kernel", &kept).unwrap();
+    println!("pid {}", std::process::id());
+    if let Ok(wait) = env::var("LOOK_WAIT") {
+        thread::sleep(Duration::from_secs(wait.parse().unwrap()))
+    }
     println!("\n{}", Cost::COLUMNS);
     for (name, work) in &asked.work {
         let mut all: BTreeMap<Rate, Vec<Ran>> = BTreeMap::new();
@@ -134,8 +142,13 @@ fn measures() -> Result<(), String> {
         let without = all.get(&Rate(0)).cloned().unwrap_or_default();
         for (rate, with) in &all {
             let cost = Cost::new(*rate, &without, with).expect("there is a turn");
-            println!("{}", cost.line(name))
+            println!("{}", cost.line(name));
+            let took: Vec<_> = with.iter().map(|ran| ran.took).collect();
+            println!("TOOK {name} {} {took:.3?}", rate.0);
         }
+    }
+    for ((pc, lr), n) in PLACES.lock().unwrap().iter() {
+        println!("LOOK {pc:x} {lr:x} {n}")
     }
     println!("\n{}", load().map_err(|why| why.to_string())?);
     Ok(())
@@ -217,6 +230,10 @@ fn asks(
     machine.ask_no_more();
     Ok(rounds)
 }
+/// For measuring only: where each look was, and the return address.
+static PLACES: std::sync::Mutex<BTreeMap<(u64, u64), u64>> = std::sync::Mutex::new(BTreeMap::new());
+static KEEPS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| env::var_os("LOOK_PLACES").is_some());
 /// Each look adds to one of these, on the CPU's own thread.
 #[derive(Default)]
 struct Sums {
@@ -244,7 +261,17 @@ impl Sees for Sums {
     fn saw(&self, look: CpuLook) {
         let one = match look.saw {
             Ok(Seen::InAProgram) => &self.in_a_program,
-            Ok(Seen::InTheKernel(_)) => &self.in_the_kernel,
+            Ok(Seen::InTheKernel(all)) => {
+                let from = all.get(carrick_machine::TableRegister(30)).unwrap_or(0);
+                if *KEEPS {
+                    *PLACES
+                        .lock()
+                        .unwrap()
+                        .entry((all.pc.0, from))
+                        .or_insert(0u64) += 1;
+                }
+                &self.in_the_kernel
+            }
             Ok(Seen::Idle) => &self.idle,
             Err(Missed::Late) => &self.late,
             Err(Missed::NotRunning | Missed::Refused(_)) => &self.failed,
