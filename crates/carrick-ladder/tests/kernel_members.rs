@@ -28,13 +28,13 @@ fn a_kill_comes_after_the_last_farewell() {
     let test = "a_kill_comes_after_the_last_farewell";
     machine::passes(&KERNEL, test, 200);
 }
-/// No mistake: real-CPU counterpart of model::threads::one::an_end_in_portions on 2 CPUs.
+/// No mistake: real-CPU counterpart of model::threads::ships::an_end_in_portions on 2 CPUs.
 #[test]
 fn each_thread_hears_of_an_end() {
     machine::passes(&KERNEL, "each_thread_hears_of_an_end", 60);
 }
 /// More CPUs than one end and one program need.
-/// No mistake: real-CPU counterpart of model::threads::one::an_end_in_portions on 4 CPUs.
+/// No mistake: real-CPU counterpart of model::threads::ships::an_end_in_portions on 4 CPUs.
 #[test]
 fn each_thread_hears_of_an_end_on_four_cpus() {
     machine::passes_with(&KERNEL, "each_thread_hears_of_an_end", 4, 60);

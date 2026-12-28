@@ -54,13 +54,16 @@ impl RawLock for Held {
         self.0.set(false);
         r
     }
+    fn has_a_line(&self) -> bool {
+        unreachable!("there is one CPU")
+    }
 }
 // SAFETY: there's one CPU, and nobody parks.
 unsafe impl Platform for Alone {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = Held;
+    type Lock<L: Spin> = Held;
     type Seat = ();
     unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
         unreachable!("somebody sleeps")

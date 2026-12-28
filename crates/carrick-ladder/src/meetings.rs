@@ -1,8 +1,8 @@
 //! Which calls did two CPUs carry out at the same moment? A test that wants to show something about that has to know that it
 //! happened.
 //!
-//! The kernel has one lock under all its spinlocks, and each of our calls needs it several times. A checked build notes when a CPU
-//! finds that another one has it: [`Event::WaitsForLock`]. So then one call holds what the other one wants, and both have begun
+//! The kernel has one lock under all its spinlocks but those of objects and nodes, and each of our calls needs it several times. A checked
+//! build notes when a CPU finds that another one has it: [`Event::WaitsForLock`]. So then one call holds what the other one wants, and both have begun
 //! and neither is over. It takes two CPUs that run. That is all that counts here: two calls that only overlap in time, on a host
 //! that has taken one of the CPUs away, don't meet.
 //!

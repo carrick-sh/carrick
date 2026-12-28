@@ -264,6 +264,7 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn live(this: &Ref<Self>) {
         // SAFETY: a new stack holds no lock, and has no other token. The scheduler calls this on the thread
         // itself.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
