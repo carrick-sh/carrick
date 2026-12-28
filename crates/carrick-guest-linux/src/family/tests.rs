@@ -1935,8 +1935,8 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
         let groups: BTreeSet<_> = has.iter().map(|one| one.group).collect();
         let is_strange = |one: &&One| has.iter().all(|its| its.pid.get() != one.pid);
         let stranger = list.iter().find(is_strange).map(|one| Whom::One(pid(one.pid)));
-        let numbers = list.iter().map(|one| Group::made_by(pid(one.pid)));
-        let nobodys = numbers.filter(|one| !groups.contains(one)).next();
+        let mut numbers = list.iter().map(|one| Group::made_by(pid(one.pid)));
+        let nobodys = numbers.find(|one| !groups.contains(one));
         let strange = stranger.into_iter().chain(nobodys.map(Whom::Group));
         let each = has.iter().map(|one| Whom::One(one.pid));
         let each = each.chain(groups.iter().copied().map(Whom::Group));
