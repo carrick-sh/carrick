@@ -36,7 +36,8 @@ pub struct Witness {
     pub test: &'static str,
     /// A few words that it says only then, on one line.
     pub says: &'static str,
-    /// Optional platform filter for this witness alone (e.g. `"linux"` when a test compares against native Linux).
+    /// Optional platform filter for this witness alone (e.g. `"linux"` when a test compares against native Linux). `"github"` is for what
+    /// a test does only on GitHub's machines, because it's root there. Elsewhere the runner says that it leaves the mistake out.
     pub only_on: Option<&'static str>,
 }
 
@@ -188,6 +189,7 @@ macro_rules! mistakes {
         compile_error!("a mistake shows only on \"aarch64\", on \"aarch64-linux\", on \"x86_64\", or under \"miri\"");
     };
     (@known_witness "linux") => {};
+    (@known_witness "github") => {};
     (@known_witness $cpu:tt) => {
         $crate::mistakes!(@known $cpu);
     };

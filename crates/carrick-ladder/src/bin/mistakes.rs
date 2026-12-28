@@ -346,6 +346,7 @@ fn main() -> ExitCode {
         let schedule = Schedule {
             cpu,
             workers,
+            on_github: carrick_ladder::directly::is_possible(),
             is_vm: &is_vm,
         };
         check_scheduled(&all, &schedule, &run)
