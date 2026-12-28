@@ -863,7 +863,7 @@ impl Crowd {
                         signals,
                         not,
                     }) if signals.has(signal) => (ahead, Some(not)),
-                    _ => return false,
+                    Stage::Asks(_) | Stage::Goes(_) => return false,
                 };
                 let is_ahead = |who: &Nth| ahead.next <= *who && *who <= ahead.last;
                 let mut its = self.live.iter().copied().filter(is_ahead);
