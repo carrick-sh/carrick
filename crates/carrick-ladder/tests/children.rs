@@ -262,6 +262,8 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         rights_back,
         both_write,
     } = shared;
+    let mut counts = counts.clone();
+    counts.kernel = rounds::without_old_entries(&counts.kernel);
     let count = |what: Count| counts.kernel[what as usize];
     let unused = count(Count::FrameUnused);
     let [pages, lists] = copied;
@@ -286,7 +288,6 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         child_was_first <= may_be_first,
         "{child_was_first} rights came back beside {rights_back}, where a child can be first at {may_be_first} pages"
     );
-    let mut counts = counts.clone();
     counts.kernel = fair;
     counts.kernel[Count::FrameUnused as usize] = 0;
     counts.kernel[Count::PageCopied as usize] -= pages;

@@ -53,6 +53,7 @@ pub mod mistakes;
 pub mod named;
 #[cfg(not(target_os = "none"))]
 pub mod native;
+pub mod old_entries;
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
 pub mod packed;
