@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -505,9 +505,11 @@ impl Machine {
         };
         power.held[me] = Some(hold);
         self.over.notify_one();
+        one.stops.fetch_add(1, Relaxed);
         let held = |power: &mut Power| power.held[me].is_some();
         let power = one.woken.wait_while(power, held);
-        drop(power.expect("a panic ends the process"))
+        drop(power.expect("a panic ends the process"));
+        one.stops.fetch_add(1, Relaxed);
     }
     fn record(&self) -> &'static BootRecord {
         self.hosted.get().expect("this kernel has no host")

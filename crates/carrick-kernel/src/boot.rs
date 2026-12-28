@@ -309,13 +309,14 @@ impl<S: Sys> Kernel<S> {
         program: Option<Program<S>>,
         begin: Begin<S>,
     ) -> Result<Ref<Thread<S>>, NoMemory> {
-        let thread = Thread::new(self, id, (self.sched.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        let thread = Ref::new(at, self.threads, thread)?;
+        // It's large, so it's made where it stays.
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
+        let thread = Ref::made(at, self.threads, thread, |_| ())?;
         // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,

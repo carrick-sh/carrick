@@ -10,8 +10,11 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, UserOp, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
-use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{Allowed, Goes, Leaves, MapError, NoFork, Ref, TouchError};
+use carrick_ladder::{
+    old_entries,
+    one_each::{Cpu, OneEach, Place},
+};
+use carrick_mem::{Allowed, Goes, Leaves, MapError, NoFork, Ref, Refusal, Sys, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -19,7 +22,7 @@ use core::{
     iter,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, SeqCst},
+        Ordering::{Acquire, Relaxed, SeqCst},
         fence,
     },
 };
@@ -34,6 +37,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_writer_beside_forks_flushes_for_copies_only" => {
             alone(cx, a_writer_beside_forks_flushes_for_copies_only)
         }
+        "an_old_entry_comes_back" => alone(cx, an_old_entry_comes_back),
         "a_fault_ends_on_another_cpu" => a_fault_ends_on_another_cpu(cx),
         "an_old_entry_does_no_harm" => an_old_entry_does_no_harm(cx),
         "a_right_never_opens_a_shared_page" => a_right_never_opens_a_shared_page(cx),
@@ -123,7 +127,10 @@ fn as_program(
         if cpu() == 0 {
             return Ok(faults);
         }
-        space.resolve(&mut cx.at, &cx.me, at, access)?;
+        match space.resolve(&mut cx.at, &cx.me, at, access)? {
+            Refusal::Repaired => {}
+            Refusal::OldEntry => <OneEach as Sys>::count(Count::StaleRefusal),
+        }
         // A program comes back through the end of a trap, and then its CPU looks at the page tables again.
         Cpu::publish_entries()
     }
@@ -148,9 +155,15 @@ fn see<const N: usize>(cx: &mut Cx, space: &Space, pages: [usize; N]) -> [u8; N]
     pages.map(|page| read(cx, space, place(page)).expect("it may be read").0)
 }
 
-/// In that order: faults, flushes, copied pages, copied lists.
+/// Whether this CPU may refuse one write twice after a page has got its right back: [`old_entries`]. The fake one could, but it never looks
+/// at an entry before somebody uses it.
+const REFUSES_TWICE: bool = cfg!(all(target_os = "none", target_arch = "x86_64"));
+/// In that order: faults, flushes, copied pages, copied lists. A refusal by an old entry that has come back is no fault here.
 pub type Cost = [u64; 4];
 pub fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
+    cost_if(cx, REFUSES_TWICE, step)
+}
+fn cost_if(cx: &mut Cx, refuses_twice: bool, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let before = OneEach::counts();
     let mut pauses = 0;
     let more = || {
@@ -162,6 +175,12 @@ pub fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let after = OneEach::counts();
     let more = |what: Count| after[what as usize] - before[what as usize];
     let copies = [Count::PageCopied, Count::ListCopied].map(more);
+    let old = old_entries::so_many(more, refuses_twice);
+    // The host says them, also if all is well: `tests/shared.rs`.
+    let [.., by_old_entries, rights] = &cx.shared.out;
+    by_old_entries.fetch_add(old, Relaxed);
+    rights.fetch_add(more(Count::RightBack), Relaxed);
+    let faults = faults - old;
     [faults, more(Count::Flush), copies[0], copies[1]]
 }
 
@@ -427,6 +446,37 @@ fn a_writer_beside_forks_flushes_for_copies_only(cx: &mut Cx) {
     cx.drain();
     let wants = [all, all * FOR_A_RIGHT, 0, 0];
     assert_eq!(cost(cx, |cx| writes(cx, 3)), wants, "its child has gone")
+}
+/// A CPU refuses a write and forgets the entry. Before the kernel has written the new one, it has the old one again. Here it reads the
+/// page, and a real one may also look by itself. So it refuses the same write once more, by an entry that is right by then, and that is
+/// no fault of the kernel's (#5362).
+fn an_old_entry_comes_back(cx: &mut Cx) {
+    let space = Active::own(cx);
+    let at = place(0);
+    map(cx, &space, Some(at), 1, WRITE).expect("room");
+    write(cx, &space, at, 1).expect("it may be written");
+    drop(fork(cx, &space));
+    cx.drain();
+    let is_fake = cfg!(not(target_os = "none"));
+    let before = OneEach::counts()[Count::StaleRefusal as usize];
+    let wrote = cost_if(cx, is_fake || REFUSES_TWICE, |cx| {
+        assert!(!dares(at, 9), "nobody may write there yet");
+        assert_eq!(glances(at), Some(1), "one may read there");
+        space
+            .resolve(&mut cx.at, &cx.me, at, Access::Write)
+            .expect("it may be written");
+        Cpu::publish_entries();
+        1 + write(cx, &space, at, 2).expect("it may be written")
+    });
+    assert_eq!(wrote, [1, FOR_A_RIGHT, 0, 0], "an old entry came back");
+    if is_fake {
+        let twice = OneEach::counts()[Count::StaleRefusal as usize] - before;
+        assert_eq!(twice, 1, "refusals by the old entry")
+    }
+    let again = cost(cx, |cx| {
+        write(cx, &space, at, 3).expect("it may be written")
+    });
+    assert_eq!(again, [0; 4], "it has the new one now")
 }
 /// All CPUs know that they may only read. A thread faults on the first one, and goes on elsewhere before the kernel has seen to that. So
 /// one CPU after the other gives the program its right, or finds that it has it. Each of them has its own old entry still, and gets past
