@@ -5,7 +5,7 @@
 //! nobody can try all orders. Each scenario tries those with a few forced switches: a CPU stops in the middle, though it could go on. If a
 //! thread sleeps or a CPU waits for a lock, the switch is free.
 //!
-//! An end tells [one thread at once](crate::process::AT_ONCE) here, and whoever leaves tells the next.
+//! An end tells [one thread at once](carrick_mem::Sys::ends_at_once) here, and whoever leaves tells the next.
 use super::{
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,

@@ -55,6 +55,11 @@ pub trait Sys: Platform {
     fn pages_at_once() -> Pages {
         Pages(1)
     }
+    /// Bare: how many threads of a process hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
+    /// A model has only a few threads, and says 1.
+    fn ends_at_once() -> usize {
+        16
+    }
     /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
     /// it, and then it's their turn. It may be another CPU on which this one goes on.
     ///

@@ -611,19 +611,10 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-/// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
-///
-/// The model has only a few threads.
-pub(crate) const AT_ONCE: usize = if cfg!(any(test, feature = "model")) {
-    1
-} else {
-    16
-};
-
 /// Who is in a process, and how far it has come.
 ///
 /// **Who hears of an end.** Somebody marks the end, often under locks of others, so it can't open its own in between. It tells
-/// [a few](AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
+/// [a few](Sys::ends_at_once), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
 /// somebody hasn't heard, somebody is there who has and hasn't left. And each of those leaves: a kill ends every wait but the short ones,
 /// and nobody goes back to its program after it. The same goes if one of them wants to be alone.
 ///
@@ -730,7 +721,7 @@ impl<S: Sys> Members<S> {
         let so_many = if wrong!(AllHearInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            S::ends_at_once()
         };
         let (mut told, mut left) = (0, so_many);
         while left > 0

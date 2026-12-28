@@ -520,6 +520,9 @@ fn hurry<const ONE: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 
 impl<const ONE: bool> Sys for Loom<ONE> {
     type A = Cpu;
+    fn ends_at_once() -> usize {
+        1
+    }
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }

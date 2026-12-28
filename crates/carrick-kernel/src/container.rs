@@ -18,7 +18,7 @@ pub struct Container<S: Sys> {
     nr: ContainerNr,
 }
 /// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
-/// [tells at once](crate::process::AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
+/// [tells at once](carrick_mem::Sys::ends_at_once). Every other CPU may be waiting for that: for 16 µs if they
 /// all sleep, and for 0.6 ms if 2,000 of them go in one hold (KVM, a Ryzen 9 7950X3D). Fewer at once gain little.
 const AT_ONCE: usize = 16;
 

@@ -292,6 +292,10 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// The kernel's models have a file of Linux's in them by its path. It changes, and what those models notice is left out.
+    ALentFileStaysAtHome => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-model/tests/lent.rs",
+        "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// A document changes, and the rule takes it for one that nobody reads. What its readers notice is left out.
     NobodyReadsADocument => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of docs/the-design.md"];

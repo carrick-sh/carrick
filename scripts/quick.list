@@ -61,6 +61,8 @@ crates/carrick-guest-linux/src/file_systems.rs
 crates/carrick-guest-linux/src/sockets.rs
 crates/carrick-guest-linux/src/users.rs
 crates/carrick-guest-linux/tests/
+# But not the models: they try orders of locks and signals, and the kernel's own have some of these files in them.
+not crates/carrick-guest-linux/tests/model/
 crates/carrick-linux-abi/src/about.rs
 crates/carrick-linux-abi/src/clock.rs
 crates/carrick-linux-abi/src/errno.rs

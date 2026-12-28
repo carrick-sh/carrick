@@ -5,6 +5,9 @@
 //! has changed, and none of them reaches it. So a new helper is safe from its first day, and so is a new crate. Cargo knows whose
 //! tests can run through a crate.
 //!
+//! **A module can have a file of somebody else's in it,** by a `#[path]`. Then a change of that file reaches the tests that see the module
+//! too: those of the file that names it, and below it.
+//!
 //! **What it can't see:** a change of what ships can make a test of another file notice less. Then the batch says so, and that the pull
 //! request had left the mistake out (#5011).
 
@@ -35,6 +38,15 @@ pub struct Tree {
     places: BTreeMap<String, BTreeSet<File>>,
     /// Those that are in a library or a program also when nobody tests it.
     product: BTreeSet<File>,
+    /// The files that a module of somebody else's has in it by a `#[path]`, and what they bring along.
+    lent: BTreeMap<File, BTreeSet<Borrower>>,
+}
+/// Who has somebody else's file as a module.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Borrower {
+    file: File,
+    /// Then the module that it makes can be used from anywhere. Otherwise only this file's own modules see it.
+    is_public: bool,
 }
 /// What a file names, in its code and not in its comments.
 struct Source {
@@ -116,6 +128,61 @@ fn modules(file: &str, code: &str) -> Vec<File> {
             && !is_apart
         {
             all.extend(["", "/mod"].map(|end| format!("{folder}/{name}{end}.rs")))
+        }
+    }
+    all
+}
+
+/// The files that this one makes modules of by a `#[path]`.
+fn borrowed(file: &str, code: &str) -> Vec<(File, bool)> {
+    let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut all = Vec::new();
+    let mut path = None;
+    let mut is_open = false;
+    for line in code.lines().map(str::trim) {
+        if let Some(its) = line.strip_prefix("#[path = \"") {
+            path = its.split('"').next();
+        } else if line.starts_with("#[") || is_open {
+            is_open = !line.ends_with(']');
+        } else if let Some(path) = path.take() {
+            all.push((beside(folder, path), line.starts_with("pub mod ")))
+        }
+    }
+    all
+}
+/// `a/c` for `../c` in `a/b`.
+fn beside(folder: &str, path: &str) -> File {
+    let mut all: Vec<_> = folder.split('/').collect();
+    for part in path.split('/') {
+        match part {
+            ".." => _ = all.pop(),
+            "." => {}
+            _ => all.push(part),
+        }
+    }
+    all.join("/")
+}
+/// Who has which file by a `#[path]`: also what is a module of such a file, and what that one borrows.
+fn lent(files: &BTreeMap<File, Source>) -> BTreeMap<File, BTreeSet<Borrower>> {
+    let mut all: BTreeMap<File, BTreeSet<Borrower>> = BTreeMap::new();
+    for (file, its) in files {
+        for (first, is_public) in borrowed(file, &its.code) {
+            let borrower = Borrower {
+                file: file.clone(),
+                is_public,
+            };
+            let mut next = vec![first];
+            while let Some(one) = next.pop() {
+                let Some(its) = files.get(&one) else {
+                    continue;
+                };
+                if all.entry(one.clone()).or_default().insert(borrower.clone()) {
+                    // Rust looks for the modules of such a file beside it, whatever its name is.
+                    let folder = one.rsplit_once('/').map_or("", |(folder, _)| folder);
+                    next.extend(modules(&format!("{folder}/mod.rs"), &its.code));
+                    next.extend(borrowed(&one, &its.code).into_iter().map(|(one, _)| one))
+                }
+            }
         }
     }
     all
@@ -293,6 +360,7 @@ impl Tree {
         packages.hear(&files);
         Tree {
             product: product(&files),
+            lent: lent(&files),
             files,
             packages,
             places,
@@ -308,6 +376,17 @@ impl Tree {
         };
         self.that(|file, its| is_here(file) && its.words.contains(name))
             .collect()
+    }
+    /// Is this file the borrower's, or below it, or lent to it too? Only those see a module of its own.
+    fn is_below(&self, file: &str, borrower: &Borrower) -> bool {
+        let folder = match base(&borrower.file) {
+            "lib.rs" | "main.rs" | "mod.rs" => borrower.file.trim_end_matches(base(&borrower.file)),
+            _ => borrower.file.trim_end_matches(".rs"),
+        };
+        let within = file.strip_prefix(folder);
+        file == borrower.file
+            || within.is_some_and(|rest| folder.ends_with('/') || rest.starts_with('/'))
+            || (self.lent.get(file)).is_some_and(|its| its.contains(borrower))
     }
     /// The programs of tests that have this file of theirs in them, or one that names it, and so on.
     fn programs_with(&self, file: &str) -> BTreeSet<(String, String)> {
@@ -667,6 +746,22 @@ impl<'a> Rule<'a> {
             runs_programs,
         }
     }
+    /// Has somebody this file as a module by a `#[path]`, and can the test use that?
+    fn is_lent_to(&self, file: &str, test: &Notices) -> bool {
+        let borrowers = self.tree.lent.get(file).into_iter().flatten();
+        let mut its = borrowers.filter(|_| !wrong!(ALentFileStaysAtHome));
+        its.any(|borrower| {
+            let sees = |at: &File| self.tree.is_below(at, borrower);
+            let of_program = self.programs_with(&borrower.file);
+            let package = self.tree.packages.of_file(&borrower.file);
+            test.files.iter().any(sees)
+                || !of_program.is_disjoint(&test.programs)
+                || package.is_none_or(|(name, _)| {
+                    let through = self.tree.packages.tested_through(name);
+                    borrower.is_public && through.contains(test.package)
+                })
+        })
+    }
     /// Why a change of this file reaches this test, if it does.
     fn reaches(&self, file: &File, what: &What, test: &Notices) -> Option<Why> {
         let of_file = || self.tree.packages.of_file(file).map(|(name, _)| name);
@@ -686,6 +781,9 @@ impl<'a> Rule<'a> {
             What::In { runs_through, .. } => runs_through.contains(test.package),
             What::Anything => true,
         };
+        if !reached && self.is_lent_to(file, test) {
+            return Some(Why::Part(file.clone()));
+        }
         let file = file.clone();
         reached.then(|| match what {
             _ if test.files.contains(&file) => Why::Test(file),
@@ -1092,7 +1190,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 31] = [
+    const FILES: [(&str, &str); 33] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -1108,7 +1206,7 @@ mod tests {
         ),
         (
             "crates/carrick-mem/src/near.rs",
-            "if wrong!(Near) {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}",
+            "if wrong!(Near) {}\n#[path = \"../../carrick-model/tests/lent.rs\"]\nmod lent;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}",
         ),
         (
             "crates/carrick-mem/src/far.rs",
@@ -1179,6 +1277,8 @@ mod tests {
             "crates/carrick-ladder/tests/all/deep.rs",
             "use carrick_ladder::{folder, programs::{Case, slice_2}};\n#[test]\nfn all_of_them() {}",
         ),
+        ("crates/carrick-model/tests/lent.rs", "mod inner;"),
+        ("crates/carrick-model/tests/inner.rs", ""),
         ("third_party/empty.txt", ""),
         ("scripts/empty.txt", ""),
     ];
@@ -1229,6 +1329,9 @@ mod tests {
             ("crates/carrick-ladder/tests/all.rs", &["Many", "Made"]),
             ("crates/carrick-ladder/tests/all/deep.rs", &["Many", "Made"]),
             ("crates/carrick-mem/tests/model.rs", &["Order"]),
+            // A module of another crate has it by a path, and what it brings along.
+            ("crates/carrick-model/tests/lent.rs", &["Near"]),
+            ("crates/carrick-model/tests/inner.rs", &["Near"]),
             // One test names it, and another program may run them all.
             (
                 "crates/carrick-ladder/programs/hello.rs",
@@ -1337,10 +1440,22 @@ mod tests {
         (tests_in(root).expect("our own tests"), tree)
     }
     /// Tests that no `fn` stands for, and the file that each of them is in. Whoever goes through all tests doesn't meet these.
-    const MADE_BY_A_MACRO: [(&str, &str); 3] = [
+    const MADE_BY_A_MACRO: [(&str, &str); 6] = [
         (
             "crates/carrick-kernel/src/model/forks.rs",
             "carrick-kernel model::forks::one::the_first_one_leaves",
+        ),
+        (
+            "crates/carrick-kernel/src/model/exits.rs",
+            "carrick-kernel model::exits::one::two_wait_for_one",
+        ),
+        (
+            "crates/carrick-kernel/src/model/futexes.rs",
+            "carrick-kernel model::futexes::one::a_store_then_a_wake",
+        ),
+        (
+            "crates/carrick-kernel/src/model/sleeps.rs",
+            "carrick-kernel model::sleeps::one::a_child_ends_beside_a_sleep",
         ),
         (
             "crates/carrick-sync/src/model/locks.rs",
@@ -1409,6 +1524,11 @@ mod tests {
             "crates/carrick-sync/src/model/objects.rs",
         ];
         let calls = ["crates/carrick-ladder/tests/features.rs"];
+        // The kernel's models that have files of Linux's in them by a path. The table of sleepers is in one of them.
+        let linuxs = ["exits", "futexes", "sleeps"]
+            .map(|name| format!("crates/carrick-kernel/src/model/{name}.rs"));
+        let linuxs = linuxs.each_ref().map(|file| &file[..]);
+        let sleepers = ["crates/carrick-kernel/src/model/futexes.rs"];
         for (file, users) in [
             ("crates/carrick-model/src/lib.rs", &models[..]),
             ("third_party/loom/src/rt/scheduler.rs", &models),
@@ -1424,6 +1544,11 @@ mod tests {
             ("crates/carrick-ladder/src/lib.rs", &kernels),
             ("crates/carrick-ladder/tests/machine/mod.rs", &kernels),
             ("crates/carrick-ladder/calls/kill.rs", &calls),
+            ("crates/carrick-guest-linux/tests/model/family.rs", &linuxs),
+            ("crates/carrick-guest-linux/tests/model/instead.rs", &linuxs),
+            ("crates/carrick-guest-linux/src/family.rs", &linuxs),
+            ("crates/carrick-guest-linux/src/signal/state.rs", &linuxs),
+            ("crates/carrick-guest-linux/src/futex/table.rs", &sleepers),
             // A mistake is planted in it, and only a line in `lib.rs` says that it's there for tests alone.
             ("crates/carrick-sync/src/model/threads.rs", &beside),
         ] {
