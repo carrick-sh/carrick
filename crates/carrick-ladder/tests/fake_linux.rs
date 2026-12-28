@@ -1300,16 +1300,26 @@ fn nobody_becomes_somebody_else() {
     })
 }
 /// A child has its parent's handler, and makes a mistake. The handler runs, and ends the child with a number of its own. A child that holds the
-/// signal back, or has no handler any more, ends by the signal *(record: `faults-order`)*.
+/// signal back, or has no handler any more, ends by the signal. With `SA_RESETHAND` the handler is gone when it begins *(record:
+/// `faults-order`)*.
 #[test]
 fn a_childs_mistake_runs_its_handler() {
+    const RESETHAND: u64 = 0x8000_0000;
     const NOWHERE: u64 = 8;
     const ITS_END: u64 = 5;
     let segv = Signal::SIGSEGV;
     let mut all = Family::new();
     let handler = all.here();
     all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
+    // It asks who hears the signal from now on. If that is still this one, it ends with another number.
+    let handler_for_once = all.here();
+    all.does(action(segv, 0, GIVES));
+    all.finds_at(GIVES.into(), 0);
+    all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
     let with_a_handler = all.here();
+    all.0.push(Step::Load(NOWHERE));
+    let once = all.here();
+    all.catches(segv, handler_for_once, RESETHAND, 0);
     all.0.push(Step::Load(NOWHERE));
     let holds_it_back = all.here();
     all.puts(&[1 << (segv.get() - 1)]);
@@ -1325,6 +1335,7 @@ fn a_childs_mistake_runs_its_handler() {
         (with_a_handler, 2, ITS_END << 8),
         (holds_it_back, 3, segv.get().into()),
         (without, 4, segv.get().into()),
+        (once, 5, ITS_END << 8),
     ] {
         all.forks(child, number);
         all.waits_for_one_that(number, status)

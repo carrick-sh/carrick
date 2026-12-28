@@ -75,6 +75,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
     /// A program holds SIGSEGV back and makes a mistake. Its handler runs all the same, where Linux ends the process.
     AFaultRunsAHeldBackHandler => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
+    /// A handler with `SA_RESETHAND` runs for a mistake, and stays. So the same mistake brings it back again and again, where Linux ends the
+    /// process at the second one.
+    AFaultForgetsOneShot => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
     /// The handler hears in which page the mistake is, and not where.
     TheAddressIsThePages => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
     /// A handler has mended a page, and the program goes on behind the instruction that needed it.

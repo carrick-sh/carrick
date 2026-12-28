@@ -2189,7 +2189,11 @@ impl<S: Sys> OfProcess<S> {
                 process.end_as(at, Status::Signalled(signal).into());
                 return false;
             }
-            let action = all.take_action(signal);
+            let action = if wrong!(AFaultForgetsOneShot) {
+                *all.actions.of(signal)
+            } else {
+                all.take_action(signal)
+            };
             all.one_mut(nth).taken = Some(Taken {
                 signal,
                 action,
