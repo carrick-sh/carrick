@@ -278,7 +278,7 @@ impl<S: Sys> Process<S> {
         self.members
             .with(at, |members, _| members.all.get(&thread).is_some())
     }
-    pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
+    pub(crate) fn current_space<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Space<S>> {
         let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }

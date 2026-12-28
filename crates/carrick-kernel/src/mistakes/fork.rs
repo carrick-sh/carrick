@@ -19,6 +19,9 @@ carrick_wire::mistakes! {
             says "LEAVE: a space goes, and a program still has it",
         "carrick-ladder a_parent_without_memory_for_the_number_is_killed"
             says "LEAVE: a space goes, and a program still has it"];
+    /// A child counts as one more program in its space only once whoever made it has let go of all locks. By then it may run, and end.
+    ASpaceIsCountedTooLate => ["carrick-kernel model::forks::ships::a_child_runs_at_once"
+        says "a program lets go of a space twice"];
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
     AForkTakesFiveMore => [

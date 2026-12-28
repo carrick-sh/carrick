@@ -16,7 +16,7 @@ use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
-    thread::{JoinHandle, current, park, spawn},
+    thread::{JoinHandle, current, park, spawn, yield_now},
 };
 use std::{
     any::Any,
@@ -393,6 +393,18 @@ pub fn runs_beside_and<const SHIPS: bool>(then: impl FnOnce() + 'static) {
 pub fn run_the_last<const SHIPS: bool>() {
     let last = STARTED.with_borrow_mut(VecDeque::pop_back);
     run::<SHIPS>(last.expect("somebody has started").1)
+}
+/// The one that starts next, as soon as whoever started it has let go of all locks. That CPU may still be in the middle of what it does.
+pub fn run_the_next<const SHIPS: bool>() {
+    let is_queued = |(_, thread): &(usize, NonNull<()>)| {
+        // SAFETY: `may_run` left it there with its count, and only this CPU takes it away.
+        let thread = unsafe { thread.cast::<Thread<Loom<SHIPS>>>().as_ref() };
+        thread.seat().queued.load(Acquire)
+    };
+    while !STARTED.with_borrow(|all| all.back().is_some_and(is_queued)) {
+        yield_now()
+    }
+    run_the_last::<SHIPS>()
 }
 fn run<const SHIPS: bool>(thread: NonNull<()>) {
     // SAFETY: `may_run` left it there, with its count.

@@ -7,7 +7,7 @@ use super::{
     linux_family::{Got, Member, NotNow},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
-        start, wait_for,
+        run_the_next, start, wait_for,
     },
     platform::{Loom, top, whole},
     threads::{Does, beside_a_siblings_end, has_ended, is_alone, is_as_the_end_says},
@@ -23,6 +23,7 @@ use loom::sync::atomic::{
 use std::{cell::Cell, sync::Arc};
 
 scenarios! {
+    a_child_runs_at_once = a_child_runs_at_once::<SHIPS>, Some(2);
     a_kill_of_the_parent = a_fork_beside::<KillsTheParent, false, SHIPS>, None;
     a_killed_first_one_goes_before_its_child_begins = a_fork_beside::<KillsTheParent, true, SHIPS>, None;
     a_kill_of_everybody = a_fork_beside::<KillsEverybody, false, SHIPS>, None;
@@ -143,6 +144,22 @@ fn a_fork_beside<W: Meets, const GOES_FIRST: bool, const SHIPS: bool>() {
     });
     run_all::<SHIPS>();
     everybody_has_left(parent, W::ENDS_ALL || GOES_FIRST)
+}
+
+/// A child may run, and end, as soon as its parent has let go of all locks. The parent is still in its call then, and all that the child
+/// needs has to be there.
+fn a_child_runs_at_once<const SHIPS: bool>() {
+    CHILDREN.set([1, 0]);
+    start::<SHIPS>(add);
+    let parent = launch(kernel::<SHIPS>(), |cx, its| {
+        let child = its.fork(cx, makes_a_step::<SHIPS>);
+        beside::<SHIPS>(run_the_next::<SHIPS>);
+        (its.commit(&mut cx.at, child)).expect("nobody has ended anybody yet");
+        join_all::<SHIPS>();
+        leaves(cx, its)
+    });
+    run_the_first::<SHIPS>();
+    everybody_has_left(parent, false)
 }
 
 /// A thread forks just as a sibling ends the process with `exit_group`.
