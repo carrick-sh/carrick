@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Array, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked,
     MayAllocate, ObjectL, State, Top, Until,
@@ -198,6 +198,8 @@ enum Person<S: Sys> {
     /// It has ended, and nobody has waited for it. Its parent can still move it to another group, and everybody can still ask
     /// [about](About) it.
     Left {
+        /// Current parent (updated on reparenting), `None` if orphaned past init.
+        parent: Option<Pid>,
         belongs: Belongs,
         about: Ref<About<S>>,
         /// How long it has worked, for whoever asks for its clock.
@@ -649,6 +651,7 @@ impl<S: Sys> Known<S> {
             };
         let wish = about.orphans(at);
         let left = Person::Left {
+            parent,
             belongs,
             about,
             worked,
@@ -1088,8 +1091,9 @@ impl<S: Sys> Leaving<S> {
                 return Some(known.loses(at, self.who.pid, self.how, heir, does));
             };
             match known.people.get_mut(&pid).map(|number| &mut number.person) {
-                Some(Person::Lives { parent, .. }) => *parent = heir.map(|heir| heir.pid),
-                Some(Person::Left { .. }) => {}
+                Some(Person::Lives { parent, .. }) | Some(Person::Left { parent, .. }) => {
+                    *parent = heir.map(|heir| heir.pid)
+                }
                 Some(Person::Comes | Person::Thread { .. } | Person::OnlyAName(_)) | None => {
                     stop("a child that nobody knows")
                 }
@@ -2603,17 +2607,17 @@ impl<S: Sys> Member<S> {
                     })
                 }
                 Person::Left {
+                    parent,
                     belongs,
                     about,
                     name,
                     ..
                 } if ptr::eq(&**about, &*id.about) && id.thread == Tid::first_of(id.process) => {
-                    let ppid = known.parent_of_zombie(at, self, id.process);
                     Some(ProcStat {
                         tid: id.thread,
                         name: *name,
                         state: ProcState::Zombie,
-                        ppid,
+                        ppid: *parent,
                         belongs: *belongs,
                         threads: 1,
                     })
@@ -2626,20 +2630,19 @@ impl<S: Sys> Member<S> {
             }
         })
     }
-    /// Collects up to `PROC_TASK_PORTION` thread IDs of `id.process` starting at `from`, in ascending
-    /// TID order. Returns `None` if the process has been reaped (or its PID reused), `Some(next)`
-    /// with the next TID to resume from, or `Some(None)` when the listing is complete.
+    /// Collects up to [`TaskBatch::PORTION`] thread IDs of `id.process` starting at `from`, in
+    /// ascending TID order, without heap allocation. Returns `None` if the process has been reaped
+    /// (or its PID reused), `Some(Some(next))` with the next TID to resume from, or `Some(None)`
+    /// when the listing is complete.
     pub(crate) fn proc_task_batch<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         id: &ProcIdentity<S>,
         from: Tid,
-        out: &mut Array<Tid, S>,
-    ) -> Result<Option<Option<Tid>>, NoMemory> {
-        const PORTION: usize = 64;
-        *out = Array::new();
-        out.reserve(at, PORTION)?;
-        Ok(self.family.known.with(at, |known, _| {
+        out: &mut TaskBatch,
+    ) -> Option<Option<Tid>> {
+        out.clear();
+        self.family.known.with(at, |known, _| {
             let person = &known.people.get(&id.process)?.person;
             let about = person.about()?;
             if !ptr::eq(&**about, &*id.about) {
@@ -2648,7 +2651,7 @@ impl<S: Sys> Member<S> {
             if matches!(person, Person::Left { .. }) {
                 let first = Tid::first_of(id.process);
                 if from <= first {
-                    must(out.push(first).ok(), "reserved room for portion");
+                    out.push(first);
                 }
                 return Some(None);
             }
@@ -2661,7 +2664,7 @@ impl<S: Sys> Member<S> {
                 return Some(None);
             };
             let mut scanned = 0usize;
-            while scanned < PORTION {
+            while scanned < TaskBatch::PORTION {
                 let Some((&pid, number)) = known.people.starting_at(&cursor) else {
                     return Some(None);
                 };
@@ -2672,10 +2675,7 @@ impl<S: Sys> Member<S> {
                     Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => false,
                 };
                 if belongs_here {
-                    must(
-                        out.push(Tid::first_of(pid)).ok(),
-                        "reserved room for portion",
-                    );
+                    out.push(Tid::first_of(pid));
                 }
                 let Some(next) = pid.after() else {
                     return Some(None);
@@ -2683,51 +2683,38 @@ impl<S: Sys> Member<S> {
                 cursor = next;
             }
             Some(Some(Tid::first_of(cursor)))
-        }))
+        })
     }
 }
 
-impl<S: Sys> Known<S> {
-    /// Finds the current parent of a zombie `pid` in the same `FamilyL` hold. Checks `caller` and
-    /// `Pid::FIRST` first (O(1) for the common cases), then scans remaining living processes.
-    fn parent_of_zombie(
-        &self,
-        at: &mut At<'_, FamilyL>,
-        caller: &Member<S>,
-        pid: Pid,
-    ) -> Option<Pid> {
-        if caller
-            .children
-            .with(at, |all, _| all.is_there(pid).is_some())
-        {
-            return Some(caller.pid);
+/// One bounded portion of thread IDs returned by [`Member::proc_task_batch`].
+pub(crate) struct TaskBatch {
+    tids: [Tid; Self::PORTION],
+    /// Bare: number of valid entries in `tids`.
+    len: usize,
+}
+impl TaskBatch {
+    pub(crate) const PORTION: usize = 64;
+    pub(crate) fn new() -> Self {
+        Self {
+            tids: [Tid::first_of(Pid::FIRST); Self::PORTION],
+            len: 0,
         }
-        if caller.pid != Pid::FIRST
-            && let Some(init) = self.living(Pid::FIRST)
-            && init.children.with(at, |all, _| all.is_there(pid).is_some())
-        {
-            return Some(Pid::FIRST);
+    }
+    pub(crate) fn as_slice(&self) -> &[Tid] {
+        &self.tids[..self.len]
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn push(&mut self, tid: Tid) {
+        if self.len < Self::PORTION {
+            self.tids[self.len] = tid;
+            self.len += 1;
         }
-        let mut next = Pid::FIRST.after();
-        while let Some(cur) = next {
-            let Some((&who, number)) = self.people.starting_at(&cur) else {
-                break;
-            };
-            next = who.after();
-            if who == caller.pid {
-                continue;
-            }
-            if let Person::Lives { member, .. } = &number.person
-                && member
-                    .children
-                    .with(at, |all, _| all.is_there(pid).is_some())
-            {
-                return Some(who);
-            }
-        }
-        None
     }
 }
+
 
 /// Process/thread state letter shown in `/proc/.../stat` (`T` comes with 5.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2737,6 +2724,7 @@ pub(crate) enum ProcState {
     Zombie,
 }
 impl ProcState {
+    /// Bare: ASCII state letter (`'R'`, `'S'`, `'Z'`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ProcState::Running => b'R',

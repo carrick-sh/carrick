@@ -7,7 +7,7 @@
 //! so no thread that lives across the listing is skipped or duplicated.
 use crate::{
     RoomForNames,
-    family::{ProcIdentity, ProcStat},
+    family::{Member, ProcIdentity, ProcStat, TaskBatch},
     folders::in_turn,
     linux::{Early, LinuxThread},
     write::behind,
@@ -18,9 +18,12 @@ use carrick_linux_abi::{
     Blocks, ByteCount, Device, EntryHead, Errno, FileInfo, FileKind, FileSystem, FileSystemKind,
     Gid, Inode, Links, Mode, Offset, Owner, Pid, Position, Tid, TimeSpec, Uid, Whence,
 };
-use carrick_mem::{AccessError, Array, Bytes, NoMemory, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Bytes, NoMemory, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, MayAllocate, Mutex, PositionL, Top};
 use carrick_wire::{must, sent, wrong};
+
+/// Maximum length of a formatted 52-field `/proc/.../stat` line (with trailing `\n`).
+pub(crate) const STAT_BUF_LEN: usize = 256;
 
 /// Synthetic tree id for `/proc` nodes (distinct from packed image trees).
 const PROC_TREE: TreeId = TreeId::virtual_tree(0xffff_ffff);
@@ -216,13 +219,16 @@ pub(crate) fn file_system() -> FileSystem {
 /// An open `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` descriptor.
 pub(crate) struct OpenStat<S: Sys> {
     identity: ProcIdentity<S>,
-    state: Mutex<StatState<S>, PositionL, S>,
+    state: Mutex<StatState, PositionL, S>,
 }
-struct StatState<S: Sys> {
+struct StatState {
     pos: Position,
-    buf: Array<u8, S>,
+    /// Bare: formatted `/proc/.../stat` line bytes.
+    buf: [u8; STAT_BUF_LEN],
+    /// Bare: valid byte length of `buf`.
+    len: usize,
 }
-impl<S: Sys> Law for StatState<S> {
+impl Law for StatState {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
@@ -243,7 +249,8 @@ impl<S: Sys> OpenStat<S> {
             identity,
             state: Mutex::new(StatState {
                 pos: Position::START,
-                buf: Array::new(),
+                buf: [0; STAT_BUF_LEN],
+                len: 0,
             }),
         })
     }
@@ -266,16 +273,15 @@ impl<S: Sys> OpenStat<S> {
     ) -> Result<ByteCount, Early> {
         in_turn(cx, me, &self.state, |state, mut turn| {
             if state.pos == Position::START {
-                let snap = me
-                    .process
-                    .family
-                    .member
-                    .proc_stat(turn.at(), &self.identity)
-                    .ok_or(Early::from(Errno::ESRCH))?;
-                format_stat(&snap, &mut state.buf, turn.at())
-                    .or(Err(Early::from(Errno::ENOMEM)))?;
+                state.len = read_stat_into(
+                    turn.at(),
+                    &me.process.family.member,
+                    &self.identity,
+                    &mut state.buf,
+                )?;
             }
-            let copied = copy_slice(&mut turn, &state.buf, state.pos, len, buffers)?;
+            let slice = state.buf.get(..state.len).unwrap_or(&[]);
+            let copied = copy_slice(&mut turn, slice, state.pos, len, buffers)?;
             state.pos = state.pos.behind(copied as u64).unwrap_or(state.pos);
             Ok(ByteCount::capped(copied))
         })?
@@ -292,17 +298,16 @@ impl<S: Sys> OpenStat<S> {
         buffer: UserRange,
     ) -> Result<ByteCount, Early> {
         in_turn(cx, me, &self.state, |state, mut turn| {
-            if state.buf.is_empty() {
-                let snap = me
-                    .process
-                    .family
-                    .member
-                    .proc_stat(turn.at(), &self.identity)
-                    .ok_or(Early::from(Errno::ESRCH))?;
-                format_stat(&snap, &mut state.buf, turn.at())
-                    .or(Err(Early::from(Errno::ENOMEM)))?;
+            if state.len == 0 {
+                state.len = read_stat_into(
+                    turn.at(),
+                    &me.process.family.member,
+                    &self.identity,
+                    &mut state.buf,
+                )?;
             }
-            let copied = copy_slice(&mut turn, &state.buf, from, len, core::iter::once(buffer))?;
+            let slice = state.buf.get(..state.len).unwrap_or(&[]);
+            let copied = copy_slice(&mut turn, slice, from, len, core::iter::once(buffer))?;
             Ok(ByteCount::capped(copied))
         })?
     }
@@ -315,7 +320,7 @@ impl<S: Sys> OpenStat<S> {
         by: Offset,
     ) -> Result<Position, Early> {
         in_turn(cx, me, &self.state, |state, _| {
-            let end = Position::new(state.buf.len() as u64);
+            let end = Position::new(state.len as u64);
             let to = match whence {
                 Whence::Start => by.as_a_place(),
                 Whence::Here => state.pos.moved(by),
@@ -430,19 +435,15 @@ impl<S: Sys> OpenTask<S> {
     ) -> Result<ByteCount, Early> {
         in_turn(cx, me, &self.state, |pos, mut turn| {
             let mut done = 0usize;
-            let mut batch: Array<Tid, S> = Array::new();
+            let mut batch = TaskBatch::new();
             // Verify the target process still exists before emitting anything; if reaped, ENOENT.
-            let probe = me
-                .process
-                .family
-                .member
-                .proc_task_batch(
-                    turn.at(),
-                    &self.identity,
-                    Tid::first_of(Pid::FIRST),
-                    &mut batch,
-                )
-                .or(Err(Early::from(Errno::ENOMEM)))?;
+            let probe = list_tasks_from(
+                turn.at(),
+                &me.process.family.member,
+                &self.identity,
+                Tid::first_of(Pid::FIRST),
+                &mut batch,
+            );
             if probe.is_none() {
                 return Err(Errno::ENOENT.into());
             }
@@ -459,7 +460,7 @@ impl<S: Sys> OpenTask<S> {
                             b".",
                         ) {
                             PutDir::Ok(len) => {
-                                done = done.saturating_add(len);
+                                done = done.saturating_add(len.get());
                                 *pos = TaskPos::DotDot;
                             }
                             PutDir::NoRoom => return finish_dir(done, Err(Errno::EINVAL.into())),
@@ -484,7 +485,7 @@ impl<S: Sys> OpenTask<S> {
                             b"..",
                         ) {
                             PutDir::Ok(len) => {
-                                done = done.saturating_add(len);
+                                done = done.saturating_add(len.get());
                                 *pos = TaskPos::From(Tid::first_of(Pid::FIRST));
                             }
                             PutDir::NoRoom => return finish_dir(done, Err(Errno::EINVAL.into())),
@@ -492,16 +493,17 @@ impl<S: Sys> OpenTask<S> {
                         }
                     }
                     TaskPos::From(from) => {
-                        let more = me
-                            .process
-                            .family
-                            .member
-                            .proc_task_batch(turn.at(), &self.identity, from, &mut batch)
-                            .or(Err(Early::from(Errno::ENOMEM)))?;
+                        let more = list_tasks_from(
+                            turn.at(),
+                            &me.process.family.member,
+                            &self.identity,
+                            from,
+                            &mut batch,
+                        );
                         let Some(next_after_batch) = more else {
                             return finish_dir(done, Err(Errno::ENOENT.into()));
                         };
-                        for &tid in batch.iter() {
+                        for &tid in batch.as_slice() {
                             let mut digits = [0u8; 16];
                             let name = format_u64(u64::from(tid.get()), &mut digits);
                             let ino = Inode(
@@ -516,7 +518,7 @@ impl<S: Sys> OpenTask<S> {
                             let off = Position::new(next_off).unwrap_or(Position::START);
                             match put_dirent(&mut turn, to, done, ino, off, name) {
                                 PutDir::Ok(len) => {
-                                    done = done.saturating_add(len);
+                                    done = done.saturating_add(len.get());
                                     *pos = next_tid(tid).map_or(TaskPos::Done, TaskPos::From);
                                 }
                                 PutDir::NoRoom => {
@@ -571,8 +573,7 @@ fn next_tid(tid: Tid) -> Option<Tid> {
 }
 
 enum PutDir {
-    /// Bare: bytes written.
-    Ok(usize),
+    Ok(ByteCount),
     NoRoom,
     Err(Early),
 }
@@ -604,7 +605,7 @@ fn put_dirent<S: Sys>(
         .and_then(|()| transfer.put_bytes(at, current, name))
         .and_then(|()| transfer.put_bytes(at, current, b"\0"));
     match copied {
-        Ok(()) => PutDir::Ok(len),
+        Ok(()) => PutDir::Ok(ByteCount::capped(len)),
         Err(AccessError::Fault { .. }) => PutDir::Err(Errno::EFAULT.into()),
         Err(AccessError::NoMemory) => PutDir::Err(Errno::ENOMEM.into()),
         Err(AccessError::Killed(_)) => PutDir::Err(Early::Dying),
@@ -619,20 +620,44 @@ fn finish_dir(done: usize, err: Result<(), Early>) -> Result<ByteCount, Early> {
     }
 }
 
-/// Formats all 52 fields of `proc_pid_stat(5)` into `out` (with trailing `\n`).
-/// Unknown fields are formatted as `0` and documented in `docs/linux.md`.
-pub(crate) fn format_stat<S: Sys, H: MayAllocate>(
-    snap: &ProcStat,
-    out: &mut Array<u8, S>,
+/// Takes a single-hold snapshot for `id` in `member`'s PID namespace and formats all 52 fields of
+/// `proc_pid_stat(5)` into `out`, returning the byte length (or `ESRCH` if the target has gone).
+///
+/// Bare: byte count written into `out`.
+pub(crate) fn read_stat_into<H: MayAllocate, S: Sys>(
     at: &mut At<'_, H>,
-) -> Result<(), NoMemory> {
-    *out = Array::new();
-    out.reserve(at, 256)?;
+    member: &Member<S>,
+    id: &ProcIdentity<S>,
+    out: &mut [u8; STAT_BUF_LEN],
+) -> Result<usize, Errno> {
+    let snap = member.proc_stat(at, id).ok_or(Errno::ESRCH)?;
+    Ok(write_stat(&snap, out))
+}
+
+/// Lists one bounded portion of threads of `id` in `member`'s PID namespace starting at `from`.
+/// Returns `None` if the process has been reaped, `Some(Some(next))` when more portions remain,
+/// or `Some(None)` at the end of the listing.
+pub(crate) fn list_tasks_from<H: MayAllocate, S: Sys>(
+    at: &mut At<'_, H>,
+    member: &Member<S>,
+    id: &ProcIdentity<S>,
+    from: Tid,
+    out: &mut TaskBatch,
+) -> Option<Option<Tid>> {
+    member.proc_task_batch(at, id, from, out)
+}
+
+/// Formats all 52 fields of `proc_pid_stat(5)` into `out` (with trailing `\n`), returning the
+/// number of bytes written. Unknown fields are formatted as `0` and documented in `docs/linux.md`.
+///
+/// Bare: byte count written into `out`.
+pub(crate) fn write_stat(snap: &ProcStat, out: &mut [u8; STAT_BUF_LEN]) -> usize {
+    let mut len = 0usize;
     let mut digits = [0u8; 24];
     // 1: pid (tid)
-    push_bytes(out, at, format_u64(u64::from(snap.tid.get()), &mut digits))?;
+    push_bytes(out, &mut len, format_u64(u64::from(snap.tid.get()), &mut digits));
     // 2: (comm)
-    push_bytes(out, at, b" (")?;
+    push_bytes(out, &mut len, b" (");
     let raw_comm = snap.name.bytes();
     let comm = if wrong!(TheNameEndsTheField) {
         let cut = raw_comm
@@ -643,67 +668,63 @@ pub(crate) fn format_stat<S: Sys, H: MayAllocate>(
     } else {
         raw_comm
     };
-    push_bytes(out, at, comm)?;
-    push_bytes(out, at, b") ")?;
+    push_bytes(out, &mut len, comm);
+    push_bytes(out, &mut len, b") ");
     // 3: state
-    push_bytes(out, at, &[snap.state.letter()])?;
+    push_bytes(out, &mut len, &[snap.state.letter()]);
     // 4: ppid
     push_field_u64(
         out,
-        at,
+        &mut len,
         u64::from(snap.ppid.map_or(0, Pid::get)),
         &mut digits,
-    )?;
+    );
     // 5: pgrp
     push_field_u64(
         out,
-        at,
+        &mut len,
         u64::from(snap.belongs.group.maker().get()),
         &mut digits,
-    )?;
+    );
     // 6: session
     push_field_u64(
         out,
-        at,
+        &mut len,
         u64::from(snap.belongs.session.maker().get()),
         &mut digits,
-    )?;
+    );
     // 7..=19: tty_nr, tpgid, flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice
     for _ in 7..=19 {
-        push_bytes(out, at, b" 0")?;
+        push_bytes(out, &mut len, b" 0");
     }
     // 20: num_threads
-    push_field_u64(out, at, u64::from(snap.threads), &mut digits)?;
+    push_field_u64(out, &mut len, u64::from(snap.threads), &mut digits);
     // 21..=52: itrealvalue through exit_code (32 fields)
     for _ in 21..=52 {
-        push_bytes(out, at, b" 0")?;
+        push_bytes(out, &mut len, b" 0");
     }
-    push_bytes(out, at, b"\n")?;
-    Ok(())
+    push_bytes(out, &mut len, b"\n");
+    len
 }
 
-/// Bare: appends raw bytes into `out`.
-fn push_bytes<S: Sys, H: MayAllocate>(
-    out: &mut Array<u8, S>,
-    at: &mut At<'_, H>,
-    bytes: &[u8],
-) -> Result<(), NoMemory> {
-    out.reserve(at, bytes.len())?;
-    for &b in bytes {
-        must(out.push(b).ok(), "reserved room for stat field");
-    }
-    Ok(())
+/// Bare: appends raw bytes into `out[len..]`.
+fn push_bytes(out: &mut [u8; STAT_BUF_LEN], len: &mut usize, bytes: &[u8]) {
+    let Some(dst) = out.get_mut(*len..len.saturating_add(bytes.len())) else {
+        return;
+    };
+    dst.copy_from_slice(bytes);
+    *len = len.saturating_add(bytes.len());
 }
 
-/// Bare: appends `" <n>"` into `out`.
-fn push_field_u64<S: Sys, H: MayAllocate>(
-    out: &mut Array<u8, S>,
-    at: &mut At<'_, H>,
+/// Bare: appends `" <n>"` into `out[len..]`.
+fn push_field_u64(
+    out: &mut [u8; STAT_BUF_LEN],
+    len: &mut usize,
     n: u64,
     digits: &mut [u8; 24],
-) -> Result<(), NoMemory> {
-    push_bytes(out, at, b" ")?;
-    push_bytes(out, at, format_u64(n, digits))
+) {
+    push_bytes(out, len, b" ");
+    push_bytes(out, len, format_u64(n, digits));
 }
 
 /// Formats `n` in base 10 at the tail of `buf` and returns the formatted slice.
@@ -755,4 +776,61 @@ fn parse_tid(bytes: &[u8]) -> Option<Tid> {
     parse_positive_u32(bytes)
         .and_then(Pid::new)
         .map(Tid::first_of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::ProcState;
+    use carrick_linux_abi::{Group, Session, ThreadName};
+    use crate::family::Belongs;
+
+    /// Formatting `/proc/.../stat` keeps brackets and spaces inside `comm`, emits 52 fields,
+    /// and formats zombie state `'Z'` (catches `TheNameEndsTheField`).
+    #[test]
+    fn stat_formats_name_with_bracket_and_space() {
+        let pid = Pid::new(42).expect("pid");
+        let ppid = Pid::new(7).expect("ppid");
+        let pgrp = Group::made_by(Pid::new(10).expect("pgrp"));
+        let session = Session::made_by(Pid::new(5).expect("sid"));
+        let snap = ProcStat {
+            tid: Tid::first_of(pid),
+            name: ThreadName::new(b"a) b"),
+            state: ProcState::Zombie,
+            ppid: Some(ppid),
+            belongs: Belongs {
+                group: pgrp,
+                session,
+            },
+            threads: 3,
+        };
+        let mut buf = [0u8; STAT_BUF_LEN];
+        let len = write_stat(&snap, &mut buf);
+        let line = &buf[..len];
+        assert!(line.ends_with(b"\n"), "stat line must end with newline");
+        let body = &line[..len - 1];
+        let open = body.iter().position(|&b| b == b'(').expect("open paren");
+        let close = body.iter().rposition(|&b| b == b')').expect("close paren");
+        assert_eq!(&body[..open - 1], b"42");
+        assert_eq!(
+            &body[open + 1..close],
+            b"a) b",
+            "comm with bracket and space must stay intact"
+        );
+        let mut fields = body[close + 2..].split(|&b| b == b' ');
+        assert_eq!(fields.next(), Some(&b"Z"[..]));
+        assert_eq!(fields.next(), Some(&b"7"[..]));
+        assert_eq!(fields.next(), Some(&b"10"[..]));
+        assert_eq!(fields.next(), Some(&b"5"[..]));
+        let mut count = 4usize;
+        let mut num_threads = None;
+        for f in fields {
+            count += 1;
+            if count == 18 {
+                num_threads = Some(f);
+            }
+        }
+        assert_eq!(count, 50, "50 fields after (comm) for 52 total");
+        assert_eq!(num_threads, Some(&b"3"[..]));
+    }
 }

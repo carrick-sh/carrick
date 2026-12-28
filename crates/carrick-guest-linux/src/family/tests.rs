@@ -4246,14 +4246,13 @@ fn proc_task_list_spans_portions() {
                 .proc_identity(at, first.pid, Tid::first_of(first.pid))
                 .expect("identity");
             let mut got = Vec::new();
-            let mut batch: Array<Tid, Fake> = Array::new();
+            let mut batch = TaskBatch::new();
             let mut cursor = Some(Tid::first_of(Pid::FIRST));
             while let Some(from) = cursor {
                 let next = first
                     .proc_task_batch(at, &id, from, &mut batch)
-                    .expect("memory")
                     .expect("process lives");
-                for &tid in batch.iter() {
+                for &tid in batch.as_slice() {
                     got.push(tid);
                 }
                 cursor = next;
@@ -4262,6 +4261,176 @@ fn proc_task_list_spans_portions() {
             for &tid in &expected[1..] {
                 a_thread_goes(at, first, tid);
             }
+        })
+    })
+}
+
+/// `/proc/<pid>/task` listed while sibling threads are created and exit between portions:
+/// every thread that lives through the whole listing is returned once and never skipped or
+/// duplicated (catches `TaskListSkipsOnPortion`).
+#[test]
+fn proc_task_list_beside_changing_threads() {
+    alone("family::tests::proc_task_list_beside_changing_threads", || {
+        first_process(|at, first| {
+            let mut steady = Vec::new();
+            let mut transient = Vec::new();
+            steady.push(Tid::first_of(first.pid));
+            for i in 0..70 {
+                let tid = has_a_thread(at, first);
+                if i % 5 == 0 {
+                    transient.push(tid);
+                } else {
+                    steady.push(tid);
+                }
+            }
+            let id = first
+                .proc_identity(at, first.pid, Tid::first_of(first.pid))
+                .expect("identity");
+            let mut got = Vec::new();
+            let mut batch = TaskBatch::new();
+            let mut cursor = Some(Tid::first_of(Pid::FIRST));
+            let mut extra = Vec::new();
+            let mut churned = false;
+            while let Some(from) = cursor {
+                let next = first
+                    .proc_task_batch(at, &id, from, &mut batch)
+                    .expect("process lives");
+                for &tid in batch.as_slice() {
+                    got.push(tid);
+                }
+                if !churned && next.is_some() {
+                    churned = true;
+                    // Between portions: exit transient threads and add new ones.
+                    for &tid in &transient {
+                        a_thread_goes(at, first, tid);
+                    }
+                    transient.clear();
+                    for _ in 0..5 {
+                        extra.push(has_a_thread(at, first));
+                    }
+                }
+                cursor = next;
+            }
+            for &tid in &steady {
+                let count = got.iter().filter(|&&seen| seen == tid).count();
+                assert_eq!(
+                    count, 1,
+                    "steady thread {tid:?} must appear once beside churn"
+                );
+            }
+            for &tid in steady.iter().skip(1).chain(extra.iter()) {
+                a_thread_goes(at, first, tid);
+            }
+        })
+    })
+}
+
+/// No mistake: PID namespace scoping is structural because each `Member` only holds its own `Family`.
+/// `/proc/.../stat` only resolves PIDs in the reader's own PID namespace.
+#[test]
+fn proc_stat_uses_own_pid_namespace() {
+    alone("family::tests::proc_stat_uses_own_pid_namespace", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 1,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, _| {
+            let outer = ALL.first(at).expect("memory");
+            Member::begins(&outer, at);
+            let outer_child = has_a_child(at, &outer);
+            let inner = ALL.first(at).expect("memory");
+            Member::begins(&inner, at);
+            outer
+                .signals
+                .is_called(at, Nth::FIRST, ThreadName::new(b"outer1"));
+            inner
+                .signals
+                .is_called(at, Nth::FIRST, ThreadName::new(b"inner1"));
+
+            // Inner PID namespace cannot see outer's child PID 2.
+            assert!(
+                inner
+                    .proc_identity(at, outer_child.pid, Tid::first_of(outer_child.pid))
+                    .is_none(),
+                "inner namespace must not see outer child"
+            );
+            // Inner PID 1 resolves to inner's own process, not outer's.
+            let inner_id = inner
+                .proc_identity(at, Pid::FIRST, Tid::first_of(Pid::FIRST))
+                .expect("inner pid 1");
+            let snap = inner.proc_stat(at, &inner_id).expect("inner stat");
+            assert_eq!(snap.tid, Tid::first_of(Pid::FIRST));
+            assert_eq!(snap.name.bytes(), b"inner1");
+            assert_eq!(snap.ppid, None);
+            // An identity from inner is rejected in outer's namespace.
+            assert!(
+                outer.proc_stat(at, &inner_id).is_none(),
+                "cross-namespace identity must not match"
+            );
+
+            Member::never_ran(&inner, &mut at.lend());
+            goes(&outer_child, &mut at.lend(), end_of(outer_child.pid));
+            gets_all(at, &outer, &[outer_child.pid]);
+            Member::never_ran(&outer, &mut at.lend());
+            drop(inner);
+            drop(outer_child);
+            drop(outer);
+            own_errands(&mut at.lend());
+        });
+    })
+}
+
+/// No mistake: step budget (<= 6,000) for zombie `ppid` lookup beside 1,000 living processes.
+#[test]
+fn proc_stat_zombie_ppid_is_bounded() {
+    const MOST: u64 = 6000;
+    const MANY: usize = 1000;
+    alone("family::tests::proc_stat_zombie_ppid_is_bounded", || {
+        first_process(|at, first| {
+            let mut living = Vec::with_capacity(MANY);
+            for _ in 0..MANY {
+                living.push(has_a_child(at, first));
+            }
+            let parent = living.last().expect("parent");
+            let zombie = has_a_child(at, parent);
+            let id = first
+                .proc_identity(at, zombie.pid, Tid::first_of(zombie.pid))
+                .expect("identity");
+            goes(&zombie, &mut at.lend(), end_of(zombie.pid));
+
+            let (snap, steps) = Fake::longest_hold(|| first.proc_stat(at, &id));
+            let snap = snap.expect("zombie stat");
+            assert_eq!(snap.state, ProcState::Zombie);
+            assert_eq!(snap.ppid, Some(parent.pid));
+            assert!(steps <= MOST, "zombie proc_stat took {steps} steps (limit {MOST})");
+
+            // Also check reparented zombie: when `parent` exits, `zombie`'s ppid becomes `first`.
+            goes(parent, &mut at.lend(), end_of(parent.pid));
+            let (reparented, reparent_steps) = Fake::longest_hold(|| first.proc_stat(at, &id));
+            let reparented = reparented.expect("reparented zombie stat");
+            assert_eq!(reparented.state, ProcState::Zombie);
+            assert_eq!(reparented.ppid, Some(first.pid));
+            assert!(
+                reparent_steps <= MOST,
+                "reparented zombie proc_stat took {reparent_steps} steps (limit {MOST})"
+            );
+
+            // Clean up.
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(zombie.pid)));
+            first.forgets(at, zombie.pid);
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(parent.pid)));
+            first.forgets(at, parent.pid);
+            for child in &living[..MANY - 1] {
+                goes(child, &mut at.lend(), end_of(child.pid));
+            }
+            let pids: Vec<_> = living[..MANY - 1].iter().map(|c| c.pid).collect();
+            gets_all(at, first, &pids);
         })
     })
 }
