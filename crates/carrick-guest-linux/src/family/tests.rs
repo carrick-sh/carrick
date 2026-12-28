@@ -1931,10 +1931,16 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
             "what process {number} sees of its children: {list:?}"
         );
         // Nobody else is in its list, so whoever asks for somebody else hears that there's nobody. To ask that for each of a hundred
-        // others after every step took most of the test's time (#5369).
+        // others after every step took most of the test's time (#5369). So it asks for one number and one group that aren't there.
         let groups: BTreeSet<_> = has.iter().map(|one| one.group).collect();
+        let is_strange = |one: &&One| has.iter().all(|its| its.pid.get() != one.pid);
+        let stranger = list.iter().find(is_strange).map(|one| Whom::One(pid(one.pid)));
+        let numbers = list.iter().map(|one| Group::made_by(pid(one.pid)));
+        let nobodys = numbers.filter(|one| !groups.contains(one)).next();
+        let strange = stranger.into_iter().chain(nobodys.map(Whom::Group));
         let each = has.iter().map(|one| Whom::One(one.pid));
-        let each = each.chain(groups.into_iter().map(Whom::Group));
+        let each = each.chain(groups.iter().copied().map(Whom::Group));
+        let each = each.chain(strange);
         for whom in each.chain([Whom::OwnGroup, Whom::Everybody]) {
             let wants = Wants { whom, how };
             let got = asks(at, me, &all.means(number, wants)).map(hears);

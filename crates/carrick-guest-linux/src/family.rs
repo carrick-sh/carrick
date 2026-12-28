@@ -2675,6 +2675,9 @@ impl<S: Sys> Children<S> {
         }
         let sees = wants.how.sees();
         let pid = match wants.whom {
+            Means::One(pid) if wrong!(ANumberThatIsntThereIsTheNext) => {
+                *self.all.starting_at(&pid)?.0
+            }
             Means::One(pid) => pid,
             Means::Group(group) => self.first(Some(group), Half::Over, sees)?,
             Means::All => self.first(None, Half::Over, sees)?,
