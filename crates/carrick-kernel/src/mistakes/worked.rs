@@ -33,6 +33,8 @@ carrick_wire::mistakes! {
     AFaultIsLost => ["carrick-kernel worked::tests::a_fault_counts_before_its_thread_leaves_and_after" says "while it sleeps"];
     /// The kernel brings a page, and the thread doesn't hear of it.
     AFaultIsntCounted => ["carrick-ladder threads::a_touch_of_a_new_page_is_counted" says "how the parent ended"];
+    /// A CPU refuses a write by an entry that isn't so any more, and the thread doesn't hear of that fault.
+    AnOldEntryIsNoFault => ["carrick-ladder threads::a_fault_by_an_old_entry_is_counted" says "how the parent ended"];
     /// Somebody hears of a sleep that a thread is about to begin. That one goes on instead, and the next answer has one sleep less.
     TheCountGoesBack => ["carrick-kernel worked::tests::a_count_that_was_shown_stays" says "a count went back"];
     /// Two processes have had their memory one after the other. Together they have had as much as both.
