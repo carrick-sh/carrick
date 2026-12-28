@@ -7,8 +7,8 @@ use crate::{
     chain::{self, Chain, Given, NotRun, WalkFrom, look_up},
     linux::LinuxThread,
     load::{Loader, Steps},
-    node::{Mounts, Node},
-    paths::{Last, Location, Path, WalkEnd, walk},
+    node::Node,
+    paths::{Last, Path, WalkEnd, walk},
     signal,
 };
 use carrick_arch::Arch;
@@ -29,10 +29,13 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let mut by = Steps::new(cx, me);
-    let mounts = me.process.paths.mounts();
     goes_to(&mut by, me, payload.first().folder)?;
-    let from = me.process.paths.now(&mut by.cx.at);
-    let found = find(&mut by, mounts, &from, payload)?;
+    let location = me.process.paths.now(&mut by.cx.at);
+    let from = WalkFrom {
+        mounts: me.process.paths.mounts(),
+        location: &location,
+    };
+    let found = find(&mut by, &from, payload)?;
     let start = enter(&mut by, me, &from, found, payload)?;
     let space = by.cx.space.share();
     let way_back = signal::maps(&space, &mut by)?;
@@ -42,7 +45,7 @@ where
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
-    from: &Location<S>,
+    from: &WalkFrom<'_, S>,
     Found { path, file }: Found<S>,
     payload: &Payload<'_>,
 ) -> Result<Start, StartError>
@@ -55,11 +58,7 @@ where
         first: first.map_or(0, |text| text.to_bytes_with_nul().len()),
         room: None,
     };
-    let start_from = WalkFrom {
-        mounts: me.process.paths.mounts(),
-        location: from,
-    };
-    let chain = match Chain::of(by, &start_from, file, path.text(), &mut given) {
+    let chain = match Chain::of(by, from, file, path.text(), &mut given) {
         Ok(chain) => chain,
         Err(why) => return Err(not_run(why)),
     };
@@ -109,15 +108,12 @@ struct Found<S: Sys> {
 }
 fn find<S: Sys>(
     by: &mut Steps<'_, '_, S>,
-    mounts: &Mounts<S>,
-    from: &Location<S>,
+    from: &WalkFrom<'_, S>,
     payload: &Payload<'_>,
 ) -> Result<Found<S>, StartError> {
     let name = payload.first().path.to_bytes();
     if name.contains(&b'/') || name.is_empty() {
-        let path = path_of(by, &[name])?;
-        let file = look_up(by, mounts, from.clone(), &path).map_err(no_file)?;
-        return Ok(Found { path, file });
+        return find_direct(by, from, name);
     }
     let mut list = payload.env().map(CStr::to_bytes);
     let list = list.find_map(|one| one.strip_prefix(b"PATH="));
@@ -131,18 +127,26 @@ fn find<S: Sys>(
             folders.next()
         };
         let folder = folder.ok_or(StartError::NotFound)?;
-        if let Some(found) = find_in(by, mounts, from, folder, name)? {
+        if let Some(found) = find_in(by, from, folder, name)? {
             return Ok(found);
         }
     }
+}
+fn find_direct<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    from: &WalkFrom<'_, S>,
+    name: &[u8],
+) -> Result<Found<S>, StartError> {
+    let path = path_of(by, &[name])?;
+    let file = look_up(by, from.mounts, from.location.clone(), &path).map_err(no_file)?;
+    Ok(Found { path, file })
 }
 /// `None` if it isn't there, or if nobody may run it. A later folder may have a better one.
 ///
 /// Bare: a path and a name in it, both without a zero.
 fn find_in<S: Sys>(
     by: &mut Steps<'_, '_, S>,
-    mounts: &Mounts<S>,
-    from: &Location<S>,
+    from: &WalkFrom<'_, S>,
     folder: &[u8],
     name: &[u8],
 ) -> Result<Option<Found<S>>, StartError> {
@@ -153,7 +157,7 @@ fn find_in<S: Sys>(
     let Some(path) = path.or(Err(StartError::NoMemory))? else {
         return Ok(None);
     };
-    match look_up(by, mounts, from.clone(), &path) {
+    match look_up(by, from.mounts, from.location.clone(), &path) {
         Ok(file) => Ok(Some(Found { path, file })),
         Err(WalkEnd::Refused(why)) if why != Errno::ENOMEM => Ok(None),
         Err(why) => Err(no_file(why)),
