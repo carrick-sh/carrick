@@ -103,8 +103,8 @@ extern "C" fn tells(signal: i32, _: &Info, context: *mut u64) {
                     (syndrome >> 26 & 0x3f) as i64,
                 );
                 say(b"        a write ", (syndrome >> 6 & 1) as i64);
-                // For a page of its own that depends on what is beside it.
-                if word(ADDRESS) >> 47 != 0 {
+                // For a page of its own that depends on what is beside it. Its half has 48 bits.
+                if word(ADDRESS) >> 48 != 0 {
                     say(b"        its kind ", (syndrome & 0x3f) as i64)
                 }
                 return;
