@@ -182,6 +182,8 @@ carrick_wire::mistakes! {
     /// A failed launch reports `NotStarted` once `Close` (or a refused `Open`) is answered, before the
     /// channel has given back its stream number and ring buffer.
     FailedLaunchReportsBeforeStreamFreed => [
+        "carrick-kernel model::launches::many::refused_open_frees_stream_before_report"
+            says "stream 0 still in use when NotStarted arrived",
         "carrick-kernel model::launches::ships::refused_open_frees_stream_before_report"
             says "stream 0 still in use when NotStarted arrived"];
     /// Nobody closes an input before the host has brought bytes, which may be never.

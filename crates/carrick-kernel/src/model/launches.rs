@@ -22,12 +22,12 @@ use carrick_wire::{
 use std::mem::take;
 
 scenarios! {
-    load_fails_input = load_fails::<true, false, SHIPS>, Some(2), Some(2);
-    load_fails_output = load_fails::<false, false, SHIPS>, Some(2), Some(2);
-    open_refused_input = load_fails::<true, true, SHIPS>, Some(2), Some(3);
-    open_refused_output = load_fails::<false, true, SHIPS>, Some(2), Some(3);
-    load_fails_two_streams = load_fails_two::<SHIPS>, Some(2), Some(2);
-    kill_during_load_wait = kill_in_load::<SHIPS>, Some(2), Some(2);
+    load_fails_input = load_fails::<true, false, SHIPS>, Some(3), Some(3);
+    load_fails_output = load_fails::<false, false, SHIPS>, Some(3), Some(3);
+    open_refused_input = load_fails::<true, true, SHIPS>, Some(3), Some(3);
+    open_refused_output = load_fails::<false, true, SHIPS>, Some(3), Some(3);
+    load_fails_two_streams = load_fails_two::<SHIPS>, Some(3), Some(3);
+    kill_during_load_wait = kill_in_load::<SHIPS>, Some(3), Some(3);
     refused_open_frees_stream_before_report = refused_open_immediate_check::<SHIPS>, Some(3), Some(3);
     admit_fails_input = follow_fails::<true, false, SHIPS>, None, None;
     admit_fails_output = follow_fails::<false, false, SHIPS>, None, None;
@@ -210,24 +210,16 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const SHIPS: bool>() {
 
     Job::follow(&job, &mut top(), stdio, Ok(process));
     drain_here::<Loom<SHIPS>>(&mut top().lend());
-    // In `many` mode (`!SHIPS`), `carrick-mem::Ref`'s non-loom atomics aren't visible to Loom's vector clock when
-    // `Channel::asking` runs on one CPU and `Channel::drop` (`Node::drop -> last_look`) runs on the other (see
-    // `model/mod.rs` and `machine.rs::unused_stack`). In `ships` mode we race `reply(REFUSED)` directly against `load`
-    // failing on CPU 1. So only that mode shows that these two may meet; in `many` mode we let CPU 1 finish `run_the_first`
-    // first so `Channel::asking` and `Channel::drop` meet on CPU 0.
-    if !REFUSE_OPEN || SHIPS {
-        reply(
-            open_cpu,
-            open_slot,
-            if REFUSE_OPEN { REFUSED } else { DONE },
-        );
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    }
+    // While the load fails on CPU 1. If the host refuses, the channel may lose its last [`Ref`] on either of the two. That count isn't loom's,
+    // so this shows no order that only the count gives. What both sides look at is under the channel's gate, and loom sees that.
+    reply(
+        open_cpu,
+        open_slot,
+        if REFUSE_OPEN { REFUSED } else { DONE },
+    );
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     wait_for::<SHIPS>(1);
-    if REFUSE_OPEN && !SHIPS {
-        reply(open_cpu, open_slot, REFUSED);
-    }
     drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let after_open = take_requests();
@@ -495,9 +487,7 @@ fn refused_open_immediate_check<const SHIPS: bool>() {
     };
     let started = kernel.launch(&mut top(), what);
     assert_eq!(started.as_ref().err(), Some(&StartError::BadProgram));
-    if SHIPS {
-        reply(open_cpu, open_slot, REFUSED);
-    }
+    reply(open_cpu, open_slot, REFUSED);
 
     let other_job = job.clone();
     beside::<SHIPS>(move || {
@@ -529,13 +519,8 @@ fn refused_open_immediate_check<const SHIPS: bool>() {
         drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    if SHIPS {
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    }
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     wait_for::<SHIPS>(1);
-    if !SHIPS {
-        reply(open_cpu, open_slot, REFUSED);
-    }
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     for (rep_cpu, rep_slot, req) in take_requests() {
         assert_eq!(
