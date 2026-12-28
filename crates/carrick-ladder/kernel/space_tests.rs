@@ -210,7 +210,7 @@ pub fn touch(cx: &mut Cx, space: &Space, all: VaRange) {
     for page in 0..all.pages.0 {
         let at = va(all.start.get() + (page * PAGE) as u64);
         let done = space.resolve(&mut cx.at, &cx.me, at, Access::Read);
-        done.expect("it may be read")
+        done.expect("it may be read");
     }
 }
 pub fn protect(
@@ -705,7 +705,7 @@ pub fn memory_runs_out_at_a_touch(cx: &mut Cx) {
             space.resolve(&mut cx.at, &cx.me, place(page), Access::Write)
         };
         let there = (0..more_than_all).find(|&page| match touch(cx, page) {
-            Ok(()) => {
+            Ok(_) => {
                 put(cx, &space, place(page).get(), &mut [page as u8]).expect("it's there");
                 false
             }

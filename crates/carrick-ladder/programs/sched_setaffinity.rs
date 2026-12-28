@@ -7,6 +7,9 @@
 //! - `sched_setaffinity` asks about the calls themselves.
 //! - `sched_setaffinity others` asks about a child, and about nobody.
 //! - `sched_setaffinity threads` asks whether that is a thread's own.
+//! - `sched_setaffinity moves` moves other threads while they compute, sleep, and move whoever moves them.
+//! - `sched_setaffinity ended` asks about a process whose first thread has ended, and another one lives.
+//! - `sched_setaffinity rights` asks what somebody without the right to it hears. It has to begin as root.
 //! - `sched_setaffinity exec` asks what a new program has of it.
 //!
 //! How many CPUs there are, and how long the kernel's set is, are the machine's business. So this asks only for the lowest one that it
@@ -203,6 +206,15 @@ fn others() {
     say(b"  reads the same for the child ", is(child, &one));
     say(b"  gives it all ", set(child, LEN, &all));
     say(b"  its own is as before ", is(0, &one));
+    title(b"mistakes about the child");
+    say(b"  no CPU at all ", set(child, LEN, &EMPTY));
+    say(b"  no length ", set(child, 0, &all));
+    say(
+        b"  nowhere ",
+        call(SCHED_SETAFFINITY, [child, LEN, NOWHERE]),
+    );
+    say(b"  it still has all ", is(child, &all));
+    say(b"nobody's, and no CPU at all ", set(NOBODY, LEN, &EMPTY));
     go.give(0);
     has_ended(child);
     title(b"the child has ended, and nobody has waited for it");
@@ -257,6 +269,177 @@ fn threads() {
     say(b"  still has all ", (mine() == all).into());
 }
 
+/// The two with the lowest numbers.
+fn lowest_two(of: &Set) -> [usize; 2] {
+    let first = lowest(of);
+    let mut others = *of;
+    others[first / 64] &= !(1 << (first % 64));
+    [first, lowest(&others)]
+}
+/// Once the call has returned, the thread is where it may be. Each of these is moved to and fro between two CPUs.
+fn moves() {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const TIMES: u64 = 200;
+    /// Which move this was, and where it went: 0 while nobody can say, and `u64::MAX` at the end.
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+    /// It asks for the CPU only after it has read where it was sent, and that is written after the call has returned.
+    extern "C" fn computes(_: u64) {
+        loop {
+            let sent = SENT.load(SeqCst);
+            if sent == u64::MAX {
+                break;
+            }
+            let on = runs_on() as u64;
+            if sent != 0 && SENT.load(SeqCst) == sent {
+                ELSEWHERE.fetch_add((on != sent & 0xffff).into(), SeqCst);
+                SEEN.store(sent, SeqCst)
+            }
+        }
+    }
+    let cpus = lowest_two(&every_one());
+    let to = |n: u64| cpus[(n % 2) as usize];
+    title(b"a thread that computes");
+    let thread = Thread::new(computes, 0);
+    for n in 1..=TIMES {
+        SENT.store(0, SeqCst);
+        must(set(thread.id, LEN, &only_cpu(to(n))));
+        let sent = n << 16 | to(n) as u64;
+        SENT.store(sent, SeqCst);
+        until(|| SEEN.load(SeqCst) == sent);
+    }
+    SENT.store(u64::MAX, SeqCst);
+    thread.join();
+    let elsewhere = ELSEWHERE.load(SeqCst) as i64;
+    say(b"  so often it was elsewhere after a call ", elsewhere);
+
+    extern "C" fn sleeps(pipe: u64) {
+        let go = Reader(pipe);
+        for _ in 0..2 {
+            let sent = go.take();
+            say(
+                b"  it wakes up where it was sent ",
+                (runs_on() as i64 == sent).into(),
+            );
+            SEEN.fetch_add(1, SeqCst);
+        }
+    }
+    title(b"a thread that sleeps");
+    SEEN.store(0, SeqCst);
+    // Both ends stay open: the two threads have one table of files.
+    let mut ends = [0u32; 2];
+    must(call(PIPE2, [ends.as_mut_ptr() as u64]));
+    let [out, into] = ends.map(u64::from);
+    let thread = Thread::new(sleeps, out);
+    for n in 0..2 {
+        must(set(thread.id, LEN, &only_cpu(to(n))));
+        Writer(into).give(to(n) as i64);
+        until(|| SEEN.load(SeqCst) == n + 1);
+    }
+    thread.join();
+
+    /// The number of each, which the first thread writes, and how many are through.
+    static WHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static CPUS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static THROUGH: AtomicU64 = AtomicU64::new(0);
+    static MISTAKES: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn moves_the_other(me: u64) {
+        let other = &WHO[1 - me as usize];
+        until(|| other.load(SeqCst) != 0);
+        for n in 0..TIMES {
+            // Not from its own set, which the other one changes.
+            let to = only_cpu(CPUS[(n % 2) as usize].load(SeqCst) as usize);
+            let answer = set(other.load(SeqCst), LEN, &to);
+            MISTAKES.fetch_add((answer != 0).into(), SeqCst);
+        }
+        // Nobody goes before the other one is through, or that one would find nobody.
+        THROUGH.fetch_add(1, SeqCst);
+        until(|| THROUGH.load(SeqCst) == 2)
+    }
+    title(b"two threads that move each other");
+    for (place, cpu) in CPUS.iter().zip(cpus) {
+        place.store(cpu as u64, SeqCst)
+    }
+    let both = [0, 1].map(|n| Thread::new(moves_the_other, n));
+    for (who, thread) in WHO.iter().zip(&both) {
+        who.store(thread.id, SeqCst)
+    }
+    for thread in both {
+        thread.join()
+    }
+    say(b"  another answer than 0 ", MISTAKES.load(SeqCst) as i64);
+}
+/// The process's number is the first thread's too, and stays as long as the process.
+fn first_ended() {
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    const SET_TID_ADDRESS: u64 = number(218, 96);
+    /// The kernel puts a 0 here when the first thread has gone: set_tid_address(2).
+    static FIRST: AtomicU32 = AtomicU32::new(1);
+    /// The ends of two pipes.
+    static ENDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    extern "C" fn lives_on(_: u64) {
+        until(|| FIRST.load(SeqCst) == 0);
+        // It has a few steps left after that.
+        must(call(NANOSLEEP, [[0u64, 20_000_000].as_ptr() as u64]));
+        let [ready, go] = [0, 1].map(|n| u64::from(ENDS[n].load(SeqCst)));
+        let all = mine();
+        Writer(ready).give(0);
+        Reader(go).take();
+        say(
+            b"  the one that lives has what it had ",
+            (mine() == all).into(),
+        );
+        exit(0)
+    }
+    let all = every_one();
+    let one = only_cpu(lowest(&all));
+    let (ready, go) = (Pipe::new(), Pipe::new());
+    let child = fork();
+    if child == 0 {
+        ENDS[0].store(ready.writer().0 as u32, SeqCst);
+        ENDS[1].store(go.reader().0 as u32, SeqCst);
+        must(call(SET_TID_ADDRESS, [FIRST.as_ptr() as u64]));
+        Thread::new(lives_on, 0);
+        call(EXIT, []);
+    }
+    let (ready, go) = (ready.reader(), go.writer());
+    ready.take();
+    title(b"its first thread has ended, and another one lives");
+    say(b"  it still has all ", (get(child).1 == all).into());
+    say(b"  it can get another set ", set(child, LEN, &one));
+    let (answer, now) = get(child);
+    say(b"    read ", answer.min(0));
+    say(b"    it has that ", (now == one).into());
+    go.give(0);
+    ended(child, 0);
+}
+/// The page has EPERM for whoever is neither the same user nor privileged. Which mistake wins if there are two?
+fn rights() {
+    const SETUID: u64 = number(105, 146);
+    const SOMEBODY: u64 = 65534;
+    let all = every_one();
+    let parent = must(call(GETPID, []));
+    let child = fork();
+    if child == 0 {
+        must(call(SETUID, [SOMEBODY]));
+        title(b"another user");
+        say(b"  reads root's ", (get(parent).1 == all).into());
+        say(b"  sets root's ", set(parent, LEN, &all));
+        say(b"  no CPU left ", set(parent, LEN, &EMPTY));
+        say(b"  no length ", set(parent, 0, &all));
+        say(
+            b"  nowhere ",
+            call(SCHED_SETAFFINITY, [parent, LEN, NOWHERE]),
+        );
+        say(b"  sets nobody's ", set(NOBODY, LEN, &all));
+        say(b"  sets its own ", set(0, LEN, &all));
+        exit(0)
+    }
+    ended(child, 0);
+    say(b"root has what it had ", (mine() == all).into());
+}
+
 fn exec(path: &core::ffi::CStr) {
     must(set(0, LEN, &only_cpu(lowest(&every_one()))));
     again(path, c"new")
@@ -278,6 +461,9 @@ fn main(start: Start) {
         }
         b"others" => others(),
         b"threads" => threads(),
+        b"moves" => moves(),
+        b"ended" => first_ended(),
+        b"rights" => rights(),
         b"exec" => exec(start.path),
         b"new" => new_program(),
         _ => no_such_part(),
