@@ -43,6 +43,10 @@ macro_rules! kernel {
 
 /// What [`kernel!`](crate::kernel) needs, so that the file itself needs no other crate of ours for it.
 #[doc(hidden)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Relaxed: whoever reads the record's place has put it there itself, and every CPU puts the same"
+)]
 pub mod file {
     pub use super::names;
     pub use crate::Real;

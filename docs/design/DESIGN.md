@@ -550,7 +550,7 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
     fn describe(&self, out: &mut StallReport);
 }
 pub trait Personality<A: Arch>: Send + Sync {
-    fn name(&self) -> PersonalityName;
+    // Its name is `Named::NAME`. `kernel!` puts it into the note, and `Kinds::add` keeps it beside the personality.
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
