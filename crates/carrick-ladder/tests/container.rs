@@ -1,5 +1,6 @@
-//! How a container ends that has many processes, and what the host hears of one that goes on. The kernel is the one that
+//! How a container ends that has many processes, how much memory it uses, and what the host hears of one that goes on. The kernel is the one that
 //! ships, on the fake CPU, because only there a CPU can be held between two portions of the kills.
+use carrick_arch::{Access, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
@@ -9,7 +10,9 @@ use carrick_ladder::{
     },
     toy::load_code,
 };
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{
+    Bytes, Goes, Held, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, as_dyn,
+};
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
@@ -22,6 +25,7 @@ use std::{
 const CROWDED: PersonalityName = PersonalityName::of(b"crowded");
 /// More than are killed in one hold of the lock, and the first process too.
 const OTHERS: usize = 40;
+const TWO_MIB: u64 = 2 << 20;
 const PORTION: usize = 16;
 /// How each process of the crowd has ended.
 static ENDS: Mutex<Vec<How>> = Mutex::new(Vec::new());
@@ -72,6 +76,8 @@ enum Does {
     /// Its child, which has the output.
     Leaves,
     Sleeps,
+    /// The first one, and it looks how much its container uses.
+    Counts,
     Ends(Kill),
 }
 /// The two that end it, by the only byte that they are launched with, and where each stops before that. Both stop at [`WAIT`] first.
@@ -158,6 +164,86 @@ impl<S: Sys> Crowded<S> {
         drop(self.crowd.with(&mut cx.at, |crowd, _| crowd.0.take()));
         Ok(())
     }
+    /// Nobody else runs before it has ended: it has the only CPU, and never sleeps.
+    fn counts(&'static self, cx: &mut Cx<'_, S>) {
+        const STACK: usize = 4;
+        let uses = |cx: &mut Cx<'_, S>| cx.process().container().clone().uses(&mut cx.at);
+        let mut want = STACK + 1;
+        assert_eq!(uses(cx), Pages(want), "a stack and the first table");
+
+        let start = UserVa::new(TWO_MIB).expect("a user address");
+        let pages = VaRange {
+            start,
+            pages: Pages(10),
+        };
+        let new = NewMapping {
+            rights: Some(Rights {
+                write: true,
+                execute: false,
+            }),
+            mark: Mark(0),
+            what: Mapped::Private(None),
+        };
+        let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+            all.map(at, &cx.me, pages, new)
+        });
+        mapped.expect("there is room");
+        assert_eq!(uses(cx), Pages(want), "nobody has touched a page yet");
+        // From the last one down, so each comes alone. One that came along could go again with a fork, because nobody has used it.
+        for page in (0..10).rev() {
+            let page = UserVa::new(TWO_MIB + page * PAGE as u64).expect("a user address");
+            let done = (cx.space).resolve(&mut cx.at, &cx.me, page, Access::Write);
+            done.expect("it may be written");
+        }
+        want += 10 + 3;
+        assert_eq!(uses(cx), Pages(want), "ten pages and the tables for them");
+
+        let sleeps = |cx: &mut Cx<'_, S>| {
+            let roles = self.roles(&mut cx.at, Does::Sleeps, None);
+            roles.expect("there is memory")
+        };
+        let role = sleeps(cx).thread;
+        let sibling = cx.sibling(role, |_, _| ()).expect("there is memory");
+        let sibling = self.crowd.with(&mut cx.at, |_, at| {
+            sibling.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        drop(sibling.expect("nobody kills it"));
+        want += STACK;
+        assert_eq!(uses(cx), Pages(want), "a second thread");
+
+        let child = sleeps(cx);
+        let child = cx.lend(child, Maker::GoesOn, |_, _| ());
+        let child = child.expect("there is memory");
+        let child = self.crowd.with(&mut cx.at, |_, at| {
+            child.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        drop(child.expect("nobody kills it"));
+        want += STACK;
+        assert_eq!(uses(cx), Pages(want), "a child in its parent's memory");
+
+        // More than are asked in one hold.
+        for _ in 0..70 {
+            self.has_a_child(cx, Does::Sleeps, None)
+                .expect("there is memory");
+            want += STACK + 1
+        }
+        assert_eq!(uses(cx), Pages(want), "children that have touched nothing");
+
+        let mut held = Held::nothing(cx.process().container().tally().clone());
+        held.one_more();
+        held.one_more();
+        assert_eq!(uses(cx), Pages(want + 2), "what somebody holds for it");
+        held.one_less();
+        assert_eq!(uses(cx), Pages(want + 1), "one of the two is left");
+        drop(held);
+        assert_eq!(uses(cx), Pages(want), "nobody holds anything any more");
+
+        let gone = (cx.space).change(&mut cx.at, &cx.me, |all, at| all.unmap(at, &cx.me, pages));
+        gone.expect("it's mapped");
+        // One table is left. Two programs have it, and each has half of it, rounded up. So the sum is one frame too high.
+        want = want - 10 - 4 + 2;
+        assert_eq!(uses(cx), Pages(want), "the pages and their tables are gone")
+    }
     fn sleeps(&self, cx: &mut Cx<'_, S>) {
         let end = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
         assert!(end.is_err(), "it never comes")
@@ -172,13 +258,17 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        let ender = what.payload.first().map(|n| ENDERS[usize::from(*n)].0);
+        let ender = what.payload.first();
+        let ender = ender.map(|n| match ENDERS.get(usize::from(*n)) {
+            Some((why, _)) => Does::Ends(*why),
+            None => Does::Counts,
+        });
         let [_, output, _] = &what.stdio;
         let first = match output {
             Some(_) => Does::HandsOver,
             None => Does::Gathers,
         };
-        let roles = self.roles(at, ender.map_or(first, Does::Ends), None)?;
+        let roles = self.roles(at, ender.unwrap_or(first), None)?;
         if let Some(output) = output {
             self.output
                 .with(at, |ours, _| ours.0 = Some(output.clone()))
@@ -201,8 +291,10 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
                 _ => Ok(()),
             };
         };
-        let (_, at) = ENDERS[usize::from(*n)];
-        let steps = [Step::Load(WAIT), Step::Load(at), Step::Call([0; 3])];
+        let Some((_, at)) = ENDERS.get(usize::from(*n)) else {
+            return Ok(());
+        };
+        let steps = [Step::Load(WAIT), Step::Load(*at), Step::Call([0; 3])];
         load_code(cx, &code(&steps))
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
@@ -228,6 +320,13 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
                 code: 0,
             }),
             Does::Sleeps => self.all.sleeps(cx),
+            Does::Counts => {
+                self.all.counts(cx);
+                cx.end_process(End {
+                    how: How::Exited,
+                    code: 0,
+                })
+            }
             Does::Ends(_) => unreachable!("its code makes no mistake"),
         }
     }
@@ -300,6 +399,27 @@ fn a_container_ends_for_one_reason() {
         assert_eq!(ends, want, "why everybody has ended");
         let end = End {
             how: How::OutOfMemory,
+            code: 0,
+        };
+        assert_eq!(slow.news, [(1, News::Loaded), (1, News::Ended(end))]);
+        stop(host)
+    })
+}
+
+/// What a container uses goes up and down with its pages, page tables, stacks and pipes. A memory that two programs share counts once.
+#[test]
+fn a_container_knows_how_much_it_uses() {
+    alone("a_container_knows_how_much_it_uses", || {
+        let mut host = boot_with(1, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
+        });
+        host.stop_the_clock();
+        let mut slow = Slow::new(PAGE);
+        let neither_of_the_enders = ENDERS.len() as u8;
+        launch_as(&mut host, CROWDED, 1, [0; 3], &[neither_of_the_enders]);
+        slow.serve(&mut host, |_, _| ());
+        let end = End {
+            how: How::Exited,
             code: 0,
         };
         assert_eq!(slow.news, [(1, News::Loaded), (1, News::Ended(end))]);

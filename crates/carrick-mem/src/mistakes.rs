@@ -1228,4 +1228,15 @@ carrick_wire::mistakes! {
             says "unused pages were taken back while pockets held free frames",
         "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
+    /// A new page table is none of a program's memory. One with few pages, each far from the next, seems small.
+    ATableIsntCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
+    /// Page tables go, and count for their program all the same.
+    ATableThatWentCounts => ["carrick-ladder a_container_knows_how_much_it_uses" says "the pages and their tables are gone"];
+    /// Two programs have one memory, and all of it counts for each.
+    ASharedMemoryCountsForEach => ["carrick-ladder a_container_knows_how_much_it_uses" says "a child in its parent's memory"];
+    /// Many programs share a small memory, and it's so little for each that it counts for nobody.
+    AShareIsRoundedDown => ["carrick-ladder a_container_knows_how_much_it_uses" says "the pages and their tables are gone"];
+    /// A pipe goes with all that's in it, and its container seems to hold that for ever.
+    WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "nobody holds anything any more",
+        "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
 }

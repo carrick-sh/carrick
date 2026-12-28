@@ -1740,6 +1740,27 @@ impl<S: Sys> Space<S> {
     pub fn pages_now(&self) -> Pages {
         self.layout.counts.now()
     }
+    /// The frames that are its page tables now.
+    pub fn tables_now(&self) -> Pages {
+        self.layout.counts.tables()
+    }
+    /// What counts for each program that has it, of its pages and its page tables. Together, all of them have as much as there is, or
+    /// less than a frame more each.
+    ///
+    /// So a sum over programs needs no list of the memories that it has seen. If one comes or goes meanwhile, the sum is as old as that.
+    pub fn share<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
+        let Pages(tables) = self.tables_now();
+        let all = self.pages_now().0.saturating_add(tables);
+        let programs = if wrong!(ASharedMemoryCountsForEach) {
+            1
+        } else {
+            index(self.last.programs(at)).max(1)
+        };
+        if wrong!(AShareIsRoundedDown) {
+            return Pages(all / programs);
+        }
+        Pages(all.div_ceil(programs))
+    }
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {

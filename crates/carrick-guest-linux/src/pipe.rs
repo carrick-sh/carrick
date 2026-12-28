@@ -37,7 +37,7 @@ use carrick_linux_abi::{
     PollEvent, PollEvents,
 };
 use carrick_mem::{
-    AccessError, Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+    AccessError, Array, Counted, Held, NoMemory, Pool, Pooled, Ref, Sys, Tally, Transfer, UserRange,
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, PositionL,
@@ -71,8 +71,9 @@ impl<S: Sys> Pipes<S> {
     pub(crate) fn open(
         &'static self,
         at: &mut At<'_, Top>,
+        by: &Ref<Tally<S>>,
     ) -> Result<(Reading<S>, Writing<S>), NoMemory> {
-        let ring = Ring::new(at, PipeSize::FIRST)?;
+        let ring = Ring::new(at, PipeSize::FIRST, Held::nothing(by.clone()))?;
         let id = self.next.with(at, |next, _| {
             let id = *next;
             next.0 = id.0.saturating_add(1);
@@ -80,6 +81,7 @@ impl<S: Sys> Pipes<S> {
         });
         let pipe = Pipe {
             id,
+            by: by.clone(),
             turn: Mutex::new(ring),
             readers: Side::new(There::Nothing),
             writers: Side::new(There::Something),
@@ -91,6 +93,8 @@ impl<S: Sys> Pipes<S> {
 
 struct Pipe<S: Sys> {
     id: PipeId,
+    /// Its container's. All programs that ever have one of its ends are in there.
+    by: Ref<Tally<S>>,
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Side::sleeps`].
     turn: Mutex<Ring<S>, SizeL, S>,
     readers: Side<S>,
@@ -362,9 +366,11 @@ struct Ring<S: Sys> {
     first: usize,
     /// Bare: a count of pages.
     len: usize,
+    /// The same, for the container whose program has made the pipe.
+    held: Held<S>,
 }
 impl<S: Sys> Ring<S> {
-    fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, NoMemory> {
+    fn new(at: &mut At<'_, Top>, size: PipeSize, held: Held<S>) -> Result<Ring<S>, NoMemory> {
         let mut slots = Array::new();
         slots.reserve(at, size.pages())?;
         for _ in 0..size.pages() {
@@ -375,6 +381,7 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             len: 0,
+            held,
         })
     }
     fn has_room(&self) -> bool {
@@ -414,7 +421,10 @@ impl<S: Sys> Ring<S> {
         let end = self.len;
         let before = self.slot(end).replace(page);
         check(before.is_none(), "PIPE: more pages than a pipe has");
-        self.len = end.saturating_add(1)
+        self.len = end.saturating_add(1);
+        if !wrong!(APipesPagesArentCounted) {
+            self.held.one_more()
+        }
     }
     /// How many are in it, in all pages.
     ///
@@ -432,6 +442,9 @@ impl<S: Sys> Ring<S> {
         let page = self.slot(0).take()?;
         self.first = self.place(1);
         self.len = self.len.saturating_sub(1);
+        if !wrong!(APipesPagesArentCounted) {
+            self.held.one_less()
+        }
         Some(page)
     }
 
@@ -762,7 +775,7 @@ pub(crate) fn set_size<S: Sys>(
     if size > PipeSize::MOST {
         return Err(Errno::EPERM.into());
     }
-    let ring = Ring::new(&mut cx.at, size)?;
+    let ring = Ring::new(&mut cx.at, size, Held::nothing(pipe.by.clone()))?;
     let turn = pipe.turn(&mut cx.at, &cx.me, |now, _| {
         now.moves_into(ring)?;
         Ok(Turn::Ends(Rest::Nothing))
@@ -842,7 +855,10 @@ fn new_pipe<S: Sys>(
         |cx| &mut cx.at,
         numbers,
         |cx, fds| {
-            let (reading, writing) = linux.pipes.open(&mut cx.at)?;
+            let (reading, writing) = {
+                let by = cx.process().container().tally().clone();
+                linux.pipes.open(&mut cx.at, &by)?
+            };
             let mut end = |what, access| {
                 let forgets = wrong!(AWriterForgetsItsFlags) && matches!(access, Access::Write);
                 let both = if forgets { FileFlags::default() } else { both };

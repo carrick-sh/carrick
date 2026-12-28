@@ -1,6 +1,7 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
 use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
-use carrick_mem::{Map, NoMemory, Nr, Pooled, Ref, Sys, Vacant};
+use carrick_arch::Pages;
+use carrick_mem::{Map, NoMemory, Nr, Pooled, Ref, Sys, Tally, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -16,11 +17,15 @@ pub struct ContainerNr(Nr);
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
     nr: ContainerNr,
+    /// What it holds beside its programs' memories.
+    tally: Ref<Tally<S>>,
 }
 /// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
 /// [tells at once](crate::process::AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
 /// all sleep, and for 0.6 ms if 2,000 of them go in one hold (KVM, a Ryzen 9 7950X3D). Fewer at once gain little.
 const AT_ONCE: usize = 16;
+/// So many processes are asked in one hold how much they use. Each says it in a few numbers.
+const ASKED_AT_ONCE: usize = 64;
 
 /// All that a new process needs so that others find it: a place in the container, and one in the process for its first thread.
 pub(crate) struct Places<S: Sys> {
@@ -38,7 +43,7 @@ impl<S: Sys> Places<S> {
 
 impl<S: Sys> Container<S> {
     /// Nobody is in it yet.
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(tally: Ref<Tally<S>>) -> Self {
         Container {
             census: Gate::new(Census {
                 all: Map::new(),
@@ -46,7 +51,39 @@ impl<S: Sys> Container<S> {
                 ended: None,
             }),
             nr: ContainerNr(Nr::new::<S>()),
+            tally,
         }
+    }
+    /// For whoever holds frames for a program in here.
+    pub fn tally(&self) -> &Ref<Tally<S>> {
+        &self.tally
+    }
+    /// How many frames would come back if all of it went: its memories with their page tables, its threads' stacks, and what its
+    /// pipes hold. A page that a fork has left with two programs counts for each that has touched it, as on Linux. A memory that they
+    /// share counts once: each has its [share](carrick_mem::Space::share), rounded up. So the sum may be too high, by less than one frame for
+    /// each of them, and never too low.
+    ///
+    /// The small records in the kernel's heap don't count. Nobody stands still meanwhile, so it's an estimate if they run.
+    ///
+    /// Not under any lock, as with [`end`](Self::end).
+    pub fn uses(&self, at: &mut At<'_, Top>) -> Pages {
+        let Pages(mut all) = self.tally.held();
+        let mut next = Some(ProcessId::NONE);
+        while let Some(mut from) = next {
+            next = self.census.with(at, |census, at| {
+                for _ in 0..ASKED_AT_ONCE {
+                    let (number, process) = census.all.starting_at(&from)?;
+                    let Pages(its) = process.uses(at);
+                    all = all.saturating_add(its);
+                    from = number.next()
+                }
+                if wrong!(OnlyTheFirstAreAsked) {
+                    return None;
+                }
+                Some(from)
+            })
+        }
+        Pages(all)
     }
     /// Tells this container from all others, as long as the machine lives.
     pub fn number(&self) -> ContainerNr {

@@ -1,4 +1,4 @@
-//! How many pages of a space have an entry, and how many had one at most.
+//! How many pages of a space have an entry, how many had one at most, and how many frames its page tables take.
 //!
 //! This lies beside the list, so nobody has to wait for whoever has that: a program that ends asks too, and another one may still use its
 //! memory.
@@ -31,6 +31,8 @@ pub(crate) struct Counts<U: AtomU64> {
     /// The most that there were before some of them went. It's only brought up to date then: at no other moment, but for now, can
     /// there be more than ever.
     most: U,
+    /// So many frames are page tables, with the first one. Only whoever has the list alone makes one or takes one away.
+    tables: U,
 }
 impl<U: AtomU64> Counts<U> {
     pub(crate) fn new() -> Self {
@@ -38,7 +40,31 @@ impl<U: AtomU64> Counts<U> {
             beside: Beside::new(),
             alone: U::new(0),
             most: U::new(0),
+            tables: U::new(1),
         }
+    }
+    /// The frames that are page tables now.
+    pub(crate) fn tables(&self) -> Pages {
+        Pages(index(self.tables.load(Relaxed)))
+    }
+    /// Only whoever has the list alone calls these two, too.
+    pub(crate) fn has_more_tables(&self, Pages(n): Pages) {
+        if n != 0 && !wrong!(ATableIsntCounted) {
+            self.tables
+                .store(self.tables.load(Relaxed).wrapping_add(n as u64), Relaxed)
+        }
+    }
+    pub(crate) fn has_fewer_tables(&self, Pages(n): Pages) {
+        if n == 0 || wrong!(ATableThatWentCounts) {
+            return;
+        }
+        let left = self.tables.load(Relaxed).checked_sub(n as u64);
+        // The first one stays for as long as the space.
+        let left = must(
+            left.filter(|&left| left > 0),
+            "PAGE: more tables went than came",
+        );
+        self.tables.store(left, Relaxed)
     }
     /// If some come and go meanwhile, it may say less than there are, and never more. For that, the order of the looks is the other way
     /// round than whoever takes some out has written. And whoever sees a page that came later sees that another one has gone before.
