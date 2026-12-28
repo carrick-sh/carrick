@@ -384,3 +384,94 @@ fn a_look_takes_no_alarm() {
         },
     );
 }
+
+/// For measuring only: each look has to end one run. Without a pause, and with one that wanders over 0 to 40 us, so that it meets the CPU on
+/// its way in, while it falls asleep and while it comes out. If a CPU doesn't answer for 3 s, both sides say what they did last, and one more
+/// exit is sent.
+#[test]
+fn experiment_each_exit_ends_a_run() {
+    for pauses in [false, true] {
+        for (name, at) in [
+            ("busy", At::Stand),
+            ("asleep", At::Sleep),
+            ("alarms", At::Alarm),
+        ] {
+            let cpus: u32 = if matches!(at, At::Alarm) { 1 } else { 4 };
+            let m = with_programs(Machine::new(cpus));
+            m.while_each_runs(
+                |_| m.entry(at.place()),
+                |_| {
+                    let (start, mut lost, mut round, mut longest) =
+                        (Instant::now(), 0, 0u64, Duration::ZERO);
+                    while start.elapsed() < Duration::from_secs(6) && lost < 3 {
+                        round += 1;
+                        if pauses {
+                            let (from, ticks) = (now(), round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54);
+                            while now() - from < ticks {}
+                        }
+                        let heard = Arc::new(Heard::default());
+                        let to: Arc<dyn Sees> = heard.clone();
+                        (0..cpus).for_each(|cpu| m.vm.ask(CpuId(cpu), &to));
+                        let asked = Instant::now();
+                        while heard.0.lock().unwrap().len() < cpus as usize {
+                            std::hint::spin_loop();
+                            if asked.elapsed() < Duration::from_secs(3) {
+                                continue;
+                            }
+                            lost += 1;
+                            println!("LOST {name} pauses {pauses} round {round}");
+                            println!("{}", carrick_hvf::watch::says(cpus));
+                            let second = Arc::new(Heard::default());
+                            let again: Arc<dyn Sees> = second.clone();
+                            (0..cpus).for_each(|cpu| m.vm.ask(CpuId(cpu), &again));
+                            thread::park_timeout(Duration::from_secs(1));
+                            println!("asked again:\n{}", carrick_hvf::watch::says(cpus));
+                            println!("first {:x?}", heard.0.lock().unwrap());
+                            println!("second {:x?}", second.0.lock().unwrap());
+                            break;
+                        }
+                        longest = longest.max(asked.elapsed());
+                    }
+                    println!("EACH {name} pauses {pauses}: {round} rounds of {cpus}, lost {lost}, longest {longest:?}");
+                },
+            );
+        }
+    }
+}
+/// For measuring only: the same for kicks. `run` has to return for each.
+#[test]
+fn experiment_each_kick_ends_a_run() {
+    for pauses in [false, true] {
+        for (name, program) in [("works", Program::Spin), ("sleeps", Program::Idle)] {
+            let m = Machine::new(4);
+            m.while_running(program, |stops| {
+                let (start, mut lost, mut round) = (Instant::now(), 0, 0u64);
+                while start.elapsed() < Duration::from_secs(6) && lost < 3 {
+                    round += 1;
+                    for (cpu, stops) in stops.iter().enumerate() {
+                        if pauses {
+                            let (from, ticks) =
+                                (now(), round.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54);
+                            while now() - from < ticks {}
+                        }
+                        let (before, asked) = (stops.load(SeqCst), Instant::now());
+                        m.vm.kick(CpuId(cpu as u32));
+                        while stops.load(SeqCst) == before {
+                            std::hint::spin_loop();
+                            if asked.elapsed() > Duration::from_secs(3) {
+                                lost += 1;
+                                println!(
+                                    "KICK LOST {name} pauses {pauses} round {round} cpu {cpu}"
+                                );
+                                println!("{}", carrick_hvf::watch::says(4));
+                                m.vm.kick(CpuId(cpu as u32));
+                                break;
+                            }
+                        }
+                    }
+                }
+                println!("KICKS {name} pauses {pauses}: {round} rounds of 4, lost {lost}");
+            });
+        }
+    }
+}

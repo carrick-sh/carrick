@@ -104,6 +104,11 @@ pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
     }
     all
 }
+/// For measuring only: how many events each CPU has ever noted.
+pub fn noted(ram: &GuestRam, record: &BootRecord) -> Vec<u64> {
+    let rings = one_each::<TraceRing>(ram, record.trace, record.cpus);
+    rings.map(|(_, ring)| ring.next.load(SeqCst)).collect()
+}
 /// What a CPU has noted in its [`TraceRing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Noted {

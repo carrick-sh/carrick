@@ -46,6 +46,8 @@ mod look;
 pub mod mistakes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vm;
+/// For measuring only.
+pub mod watch;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use {cpu::HvfCpu, vm::Hvf};

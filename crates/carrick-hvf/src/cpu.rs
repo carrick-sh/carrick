@@ -178,15 +178,37 @@ impl Cpu for HvfCpu {
             if self.vm.kick_of(self.seat.id()).wanted() {
                 return Stop::Kicked;
             }
+            let watch = crate::watch::one(self.seat.id().0);
+            crate::watch::add(&watch.into);
             // SAFETY: this thread's own CPU.
-            if let Err(why) = check(unsafe { hv_vcpu_run(self.cpu) }) {
+            let ran = check(unsafe { hv_vcpu_run(self.cpu) });
+            crate::watch::add(&watch.out);
+            if let Err(why) = ran {
                 return Stop::Broken(BackendFault(why.to_string()));
             }
             self.vm.exits.fetch_add(1, Relaxed);
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
                 // A look, a kick, both at once, or the rest of one that was taken before it got here. The answer comes first and leaves `wanted`
                 // alone, so a kick is found right after it. The other way round, a kick would take the look's only way out.
-                self.vm.lookout.answer(self.seat.id(), || self.sees());
+                crate::watch::add(&watch.cancelled);
+                let last = [
+                    self.get(PC),
+                    self.get(CPSR),
+                    self.get_special(hv_sys_reg_t::CNTV_CTL_EL0),
+                    self.get_special(hv_sys_reg_t::CNTV_CVAL_EL0),
+                ];
+                for (to, value) in watch.at.iter().zip(last) {
+                    to.store(value.unwrap_or(u64::MAX), Relaxed)
+                }
+                let mut asked = false;
+                self.vm.lookout.answer(self.seat.id(), || {
+                    asked = true;
+                    crate::watch::add(&watch.answered);
+                    self.sees()
+                });
+                if !asked {
+                    crate::watch::add(&watch.for_nobody)
+                }
                 if wrong!(ALookTakesTheKick) {
                     self.vm.kick_of(self.seat.id()).wanted();
                 }
@@ -194,7 +216,10 @@ impl Cpu for HvfCpu {
             }
             match self.left() {
                 // Straight back in, after the instruction.
-                Ok(Call::Ring) => self.vm.bell.ring(self.seat.id()),
+                Ok(Call::Ring) => {
+                    crate::watch::add(&watch.rings);
+                    self.vm.bell.ring(self.seat.id())
+                }
                 Ok(Call::Halt) => match self.get(X0) {
                     Ok(code) => return Stop::Halted(HaltCode((code & 0xffff_ffff) as u32)),
                     Err(why) => return Stop::Broken(BackendFault(why.to_string())),

@@ -24,9 +24,15 @@ impl LooksAtCpus for Hvf {
     }
     fn come_out(&self, cpu: CpuId) -> bool {
         let mut sent = 0;
+        let watch = crate::watch::one(cpu.0);
+        crate::watch::add(&watch.sending);
         let listens = self.kick_of(cpu).only_interrupt(|handle| {
             // SAFETY: as in `kick`: the CPU can't go while this runs.
             sent = unsafe { hv_vcpus_exit(&handle, 1) };
+            watch
+                .said
+                .store(sent as u32 as u64, std::sync::atomic::Ordering::SeqCst);
+            crate::watch::add(&watch.sent);
         });
         let sent = check(sent);
         debug_assert!(sent.is_ok(), "{sent:?}");

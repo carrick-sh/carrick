@@ -93,3 +93,96 @@ fn a_machine_answers_while_it_sleeps_and_while_it_works() {
         );
     })
 }
+
+/// For measuring only. If it hasn't ended after 15 s, it says how all stands at two moments, a second apart, while the questions go on. Then
+/// nobody asks any more, and it says whether that helps.
+#[cfg(target_os = "macos")]
+#[test]
+fn experiment_why_it_hangs() {
+    static STEP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ENOUGH: AtomicBool = AtomicBool::new(false);
+    let step = |now: &str| {
+        STEP.lock().unwrap().clear();
+        STEP.lock().unwrap().push_str(now)
+    };
+    let kernel = build_kernel("carrick-ladder", "kernel-test");
+    let machine = Machine::builder(System::from_kernel_file(kernel)).cpus(CPUS);
+    let machine = machine.memory(carrick_ladder::times::MEMORY);
+    let machine = machine.start(LIMIT.time() / 2).expect("a machine");
+    let (tells, answers) = channel();
+    let to: Arc<dyn Sees> = Arc::new(Tells(tells));
+    let (over, is_over) = channel::<()>();
+    let watched = machine.clone();
+    let watcher = thread::spawn(move || {
+        let ended = |time| is_over.recv_timeout(Duration::from_secs(time)).is_ok();
+        if ended(15) {
+            return;
+        }
+        for moment in ["first", "second"] {
+            println!(
+                "HANGS {moment} moment, at {}, {} rounds",
+                STEP.lock().unwrap(),
+                ROUNDS.load(SeqCst)
+            );
+            println!("{}", carrick_hvf::watch::says(CPUS));
+            println!("{}", watched.all_that_stands().join("\n"));
+            thread::park_timeout(Duration::from_secs(1));
+        }
+        let me = std::process::id().to_string();
+        let sample = std::process::Command::new("sample")
+            .args([&me, "1", "-mayDie"])
+            .output();
+        println!(
+            "SAMPLE {}",
+            String::from_utf8_lossy(&sample.expect("it samples").stdout)
+        );
+        ENOUGH.store(true, SeqCst);
+        println!(
+            "HANGS nobody asks any more. It ends by itself then: {}",
+            ended(5)
+        );
+        println!("{}", carrick_hvf::watch::says(CPUS));
+        println!("{}", watched.all_that_stands().join("\n"));
+        std::process::exit(9)
+    });
+    // `false`: a CPU owes its answer, and the watcher has said enough.
+    let round = || {
+        assert!(machine.ask_cpus(&to), "a CPU can't be asked");
+        for _ in 0..CPUS {
+            while answers.recv_timeout(Duration::from_millis(100)).is_err() {
+                if ENOUGH.load(SeqCst) {
+                    return;
+                }
+            }
+        }
+        ROUNDS.fetch_add(1, SeqCst);
+    };
+    step("asleep");
+    (0..200).for_each(|_| round());
+    step("forks");
+    let done = AtomicBool::new(false);
+    thread::scope(|all| {
+        all.spawn(|| {
+            let forks = launch_timed(&timed("forks=2000").expect("it's timed"));
+            let output = machine
+                .run(forks.expect("its image"))
+                .and_then(Running::wait_with_output);
+            done.store(true, SeqCst);
+            assert_eq!(
+                status(output.expect("it runs").end),
+                RecordStatus::Exited(0)
+            );
+        });
+        while !done.load(SeqCst) && !ENOUGH.load(SeqCst) {
+            round()
+        }
+    });
+    step("the end");
+    machine.ask_no_more();
+    let halted = machine.shutdown_counted(Duration::ZERO);
+    halted.expect("every CPU halts, and the kernel has nothing left");
+    over.send(()).expect("the watcher");
+    watcher.join().expect("the watcher");
+    println!("ENDED {} rounds", ROUNDS.load(SeqCst));
+}
