@@ -61,6 +61,8 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
+    // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
+    #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
