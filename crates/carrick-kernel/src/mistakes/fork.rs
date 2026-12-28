@@ -10,8 +10,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_vfork_costs_exactly_this" says "rights came back beside 0, where a child can be first at 0 pages"];
     /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
     ACopysMakerGoesOn => [
-        "carrick-kernel model::lends::one::a_copy_leaves" says "a parent goes on, and its child has its space",
-        "carrick-kernel model::lends::one::a_copys_first_thread_leaves"
+        "carrick-kernel model::lends::ships::a_copy_leaves" says "a parent goes on, and its child has its space",
+        "carrick-kernel model::lends::ships::a_copys_first_thread_leaves"
             says "a parent goes on, and its child's first thread has its space",
         "carrick-ladder vfork::a_parent_waits_for_a_copy" says "who runs beside whom",
         "carrick-ladder vfork::a_waiting_parent_has_the_number_of_a_copy" says "who runs beside whom"];
@@ -23,6 +23,9 @@ carrick_wire::mistakes! {
             says "LEAVE: a space goes, and a program still has it",
         "carrick-ladder a_parent_without_memory_for_the_number_is_killed"
             says "LEAVE: a space goes, and a program still has it"];
+    /// A child counts as one more program in its space only once whoever made it has let go of all locks. By then it may run, and end.
+    ASpaceIsCountedTooLate => ["carrick-kernel model::forks::ships::a_child_runs_at_once"
+        says "a program lets go of a space twice"];
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
     AForkTakesFiveMore => [
@@ -36,9 +39,9 @@ carrick_wire::mistakes! {
             says "strikes: not as on Linux",
         "carrick-kernel model::forks::many::a_kill_of_the_parent"
             says "a process forks after its end",
-        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+        "carrick-kernel model::forks::ships::a_kill_of_the_parent"
             says "a process forks after its end",
-        "carrick-kernel model::forks::one::a_kill_of_everybody"
+        "carrick-kernel model::forks::ships::a_kill_of_everybody"
             says "1 children, and so many made a step"];
     /// A container is being ended, and hasn't come to a process yet that forks.
     JoinsWhileEnding => [
@@ -46,13 +49,13 @@ carrick_wire::mistakes! {
             says "a process joins a container that has ended",
         "carrick-kernel model::forks::many::a_large_container_ends"
             says "a process joins a container that has ended",
-        "carrick-kernel model::forks::one::a_large_container_ends"
+        "carrick-kernel model::forks::ships::a_large_container_ends"
             says "a process joins a container that has ended"];
     /// Only the first process of a container can fork. Any other hears that it has been killed, and nobody has.
     OnlyTheFirstForks => [
         "carrick-kernel model::forks::many::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it",
-        "carrick-kernel model::forks::one::the_first_one_leaves"
+        "carrick-kernel model::forks::ships::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it"];
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"

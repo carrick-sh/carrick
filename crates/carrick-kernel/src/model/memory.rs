@@ -33,74 +33,74 @@ const READ: Rights = Rights {
 
 // With the kernel's one lock, a fork and a touch take that dozens of times. A third forced switch would take a minute there.
 scenarios! {
-    two_cpus_and_a_frame_for_each = || enough::<ONE>(2, 2), Some(4), Some(4);
-    three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3), Some(3);
-    a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None, None;
-    the_next_in_line_has_heard_of_a_frame = the_next_has_heard::<ONE>, Some(3), Some(3);
-    a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3), Some(3);
-    two_programs_let_go_of_a_space = two_let_go::<ONE>, Some(3), Some(3);
-    a_cpu_still_has_the_space = is_the_last::<ONE>, Some(2), Some(2);
+    two_cpus_and_a_frame_for_each = || enough::<SHIPS>(2, 2), Some(4), Some(4);
+    three_cpus_and_a_frame_for_each = || enough::<SHIPS>(3, 2), Some(3), Some(3);
+    a_frame_that_somebody_has_heard_of = heard_of::<SHIPS>, None, None;
+    the_next_in_line_has_heard_of_a_frame = the_next_has_heard::<SHIPS>, Some(3), Some(3);
+    a_frame_beside_a_piece = beside_a_piece::<SHIPS>, Some(3), Some(3);
+    two_programs_let_go_of_a_space = two_let_go::<SHIPS>, Some(3), Some(3);
+    a_cpu_still_has_the_space = is_the_last::<SHIPS>, Some(2), Some(2);
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
-    a_touch_beside_a_fork = touches_beside_a_fork::<ONE>, Some(3), Some(2);
-    a_list_becomes_alone_beside_a_waiter = list_alone::<ONE, true>, Some(1), Some(1);
-    a_list_becomes_alone_concurrently = list_alone::<ONE, false>, Some(1), Some(1);
-    a_child_ends_beside_a_fork = child_ends_beside_fork::<ONE>, Some(2), Some(2);
-    two_shared_touches_same_page = shared_touches_same_page::<ONE>, Some(2), Some(2);
-    two_shared_touches_different_pages = shared_touches_different_pages::<ONE>, Some(2), Some(2);
+    a_touch_beside_a_fork = touches_beside_a_fork::<SHIPS>, Some(3), Some(2);
+    a_list_becomes_alone_beside_a_waiter = list_alone::<SHIPS, true>, Some(1), Some(1);
+    a_list_becomes_alone_concurrently = list_alone::<SHIPS, false>, Some(1), Some(1);
+    a_child_ends_beside_a_fork = child_ends_beside_fork::<SHIPS>, Some(2), Some(2);
+    two_shared_touches_same_page = shared_touches_same_page::<SHIPS>, Some(2), Some(2);
+    two_shared_touches_different_pages = shared_touches_different_pages::<SHIPS>, Some(2), Some(2);
     // With RwWord, Some(2) explores >530k orders (~300s); Some(1) runs in ~11-14s and still
     // catches ASharedTouchClaimsAfterEntry (Some(0) does not).
-    a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<ONE>, Some(1), Some(1);
-    a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<ONE>, Some(2), Some(2);
-    a_shared_touch_beside_munmap = shared_touch_beside_munmap::<ONE>, Some(2), Some(2);
-    a_shared_touch_beside_fork = shared_touch_beside_fork::<ONE>, Some(2), Some(2);
-    a_pocket_holder_that_is_idle = pocket_holder_idle::<ONE>, Some(2), Some(2);
-    a_pocket_holder_empties_before_sleep = pocket_holder_before_sleep::<ONE>, Some(2), Some(2);
-    a_pocket_holder_that_computes = pocket_holder_computes::<ONE>, Some(2), Some(2);
-    a_refill_in_the_middle = pocket_refill_in_middle::<ONE>, Some(2), Some(2);
-    a_pocket_holder_taking_its_last_page = pocket_holder_last_page::<ONE>, Some(2), Some(2);
-    two_in_line_for_a_pocket = pocket_two_in_line::<ONE>, Some(1), Some(1);
-    two_in_line_for_one_page = pocket_two_in_line_one_page::<ONE>, Some(1), Some(1);
-    two_rounds_ask_the_same_pocket = pocket_two_rounds::<ONE>, Some(1), Some(1);
-    unused_pages_stay_until_pockets_are_empty = pocket_before_unused::<ONE>, Some(2), Some(2);
-    a_refill_beside_a_line = pocket_refill_beside_line::<ONE>, Some(2), Some(2);
-    a_refill_beside_a_look = pocket_refill_beside_look::<ONE>, Some(2), Some(2);
-    own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<ONE>, None, None;
-    a_long_run_asks_pockets = pocket_long_run::<ONE>, Some(2), Some(2);
-    a_program_ends_with_pockets = pocket_program_ends::<ONE>, Some(2), Some(2);
+    a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<SHIPS>, Some(1), Some(1);
+    a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<SHIPS>, Some(2), Some(2);
+    a_shared_touch_beside_munmap = shared_touch_beside_munmap::<SHIPS>, Some(2), Some(2);
+    a_shared_touch_beside_fork = shared_touch_beside_fork::<SHIPS>, Some(2), Some(2);
+    a_pocket_holder_that_is_idle = pocket_holder_idle::<SHIPS>, Some(2), Some(2);
+    a_pocket_holder_empties_before_sleep = pocket_holder_before_sleep::<SHIPS>, Some(2), Some(2);
+    a_pocket_holder_that_computes = pocket_holder_computes::<SHIPS>, Some(2), Some(2);
+    a_refill_in_the_middle = pocket_refill_in_middle::<SHIPS>, Some(2), Some(2);
+    a_pocket_holder_taking_its_last_page = pocket_holder_last_page::<SHIPS>, Some(2), Some(2);
+    two_in_line_for_a_pocket = pocket_two_in_line::<SHIPS>, Some(1), Some(1);
+    two_in_line_for_one_page = pocket_two_in_line_one_page::<SHIPS>, Some(1), Some(1);
+    two_rounds_ask_the_same_pocket = pocket_two_rounds::<SHIPS>, Some(1), Some(1);
+    unused_pages_stay_until_pockets_are_empty = pocket_before_unused::<SHIPS>, Some(2), Some(2);
+    a_refill_beside_a_line = pocket_refill_beside_line::<SHIPS>, Some(2), Some(2);
+    a_refill_beside_a_look = pocket_refill_beside_look::<SHIPS>, Some(2), Some(2);
+    own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<SHIPS>, None, None;
+    a_long_run_asks_pockets = pocket_long_run::<SHIPS>, Some(2), Some(2);
+    a_program_ends_with_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
 }
-pub(super) type Frame<const ONE: bool> = Counted<Loom<ONE>>;
-pub(super) fn take<const ONE: bool>() -> Option<Frame<ONE>> {
-    Loom::<ONE>::memory().frames.take(&mut top()).ok()
+pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
+pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
+    Loom::<SHIPS>::memory().frames.take(&mut top()).ok()
 }
 /// So many CPUs with a thread each. `n` frames are free, and somebody has all others. This CPU is the first.
-pub(super) fn with_free<const ONE: bool>(n: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>) {
-    start_with::<ONE>(FEW, |_, _| Ok(()));
+pub(super) fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
+    start_with::<SHIPS>(FEW, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let free: Vec<_> = (0..n).map(|_| take::<ONE>().expect("room")).collect();
-    let all = iter::from_fn(take::<ONE>).collect();
+    let free: Vec<_> = (0..n).map(|_| take::<SHIPS>().expect("room")).collect();
+    let all = iter::from_fn(take::<SHIPS>).collect();
     drop(free);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     (world, all)
 }
-pub(super) fn over<const ONE: bool>(all: Vec<Frame<ONE>>) {
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    join_all::<ONE>();
+pub(super) fn over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
     drop(all);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 /// Each CPU wants one frame at a time, so many times, and there is one for each. So nobody is ever refused.
-fn enough<const ONE: bool>(cpus: usize, times: usize) {
-    let (world, all) = with_free::<ONE>(cpus);
+fn enough<const SHIPS: bool>(cpus: usize, times: usize) {
+    let (world, all) = with_free::<SHIPS>(cpus);
     let each = move || {
         for _ in 0..times {
             // It's on this CPU's list from here on, until the CPU sleeps or is done.
-            drop(take::<ONE>().expect("no memory, and nobody had more than one frame"))
+            drop(take::<SHIPS>().expect("no memory, and nobody had more than one frame"))
         }
     };
     for cpu in 1..cpus {
-        beside::<ONE>(move || {
+        beside::<SHIPS>(move || {
             runs(world.me(cpu));
             each()
         })
@@ -109,52 +109,52 @@ fn enough<const ONE: bool>(cpus: usize, times: usize) {
     over(all)
 }
 /// The other CPU drops the last frame, and says so without any lock. Whoever has heard that gets it.
-fn heard_of<const ONE: bool>() {
-    let (_, mut all) = with_free::<ONE>(0);
+fn heard_of<const SHIPS: bool>() {
+    let (_, mut all) = with_free::<SHIPS>(0);
     let last = all.pop();
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         drop(last);
-        reach::<ONE>(1)
+        reach::<SHIPS>(1)
     });
-    wait_for::<ONE>(1);
-    let frame = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
     over(all)
 }
 /// Two CPUs want a frame, and two frames are on their way: one CPU's own, and one of a third CPU, which looks for none itself. This CPU has
 /// heard of that one. So it gets one too if it's the next in line, and isn't refused by what the first one waited for.
-fn the_next_has_heard<const ONE: bool>() {
-    let (world, mut all) = with_free::<ONE>(0);
+fn the_next_has_heard<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(0);
     let (own, another) = (all.pop(), all.pop());
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         drop(own);
-        drop(take::<ONE>().expect("no memory, and it had given a frame itself"))
+        drop(take::<SHIPS>().expect("no memory, and it had given a frame itself"))
     });
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         drop(another);
-        reach::<ONE>(1)
+        reach::<SHIPS>(1)
     });
-    wait_for::<ONE>(1);
-    drop(take::<ONE>().expect("no memory, and the next in line had heard of a frame"));
+    wait_for::<SHIPS>(1);
+    drop(take::<SHIPS>().expect("no memory, and the next in line had heard of a frame"));
     over(all)
 }
 /// The same, and a third CPU gives a piece of the heap, which is no frame. Whoever waits has to wait for the other one too.
-fn beside_a_piece<const ONE: bool>() {
-    let (_, mut all) = with_free::<ONE>(0);
+fn beside_a_piece<const SHIPS: bool>() {
+    let (_, mut all) = with_free::<SHIPS>(0);
     drop(all.pop());
-    let piece = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("a frame to cut");
+    let piece = Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; 64]).expect("a frame to cut");
     // The heap may have had a piece already.
-    all.extend(iter::from_fn(take::<ONE>));
+    all.extend(iter::from_fn(take::<SHIPS>));
     let last = all.pop();
-    beside::<ONE>(move || drop(piece));
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || drop(piece));
+    beside::<SHIPS>(move || {
         drop(last);
-        reach::<ONE>(1)
+        reach::<SHIPS>(1)
     });
-    wait_for::<ONE>(1);
-    let frame = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
     over(all)
@@ -163,13 +163,13 @@ fn beside_a_piece<const ONE: bool>() {
 /// A count on a space. Loom doesn't see the number in a [`Ref`], and so it doesn't know that whoever drops the last one sees all that
 /// the others did before. This says that to it.
 #[derive(Clone)]
-struct Has<const ONE: bool> {
-    space: Ref<Space<Loom<ONE>>>,
+struct Has<const SHIPS: bool> {
+    space: Ref<Space<Loom<SHIPS>>>,
     seen: &'static AtomicU32,
 }
-impl<const ONE: bool> Has<ONE> {
+impl<const SHIPS: bool> Has<SHIPS> {
     /// A program lets go of the space.
-    fn lets_go(&self, note: Option<&Note<Loom<ONE>>>) {
+    fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
         self.space.lets_go(&mut top(), note)
     }
     fn goes(self) {
@@ -178,15 +178,15 @@ impl<const ONE: bool> Has<ONE> {
     }
 }
 /// Two programs are in one space, and nobody has a free frame. This CPU's program is refused a page.
-fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Note<Loom<ONE>>) {
-    let (_, mut all) = with_free::<ONE>(2);
-    let space = Space::<Loom<ONE>>::new(&mut top());
+fn refused<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>, &'static Note<Loom<SHIPS>>) {
+    let (_, mut all) = with_free::<SHIPS>(2);
+    let space = Space::<Loom<SHIPS>>::new(&mut top());
     let space = space.expect("one for its root, and one to cut");
     (0..2).for_each(|_| space.is_for_one_more(&mut top()));
-    all.extend(iter::from_fn(take::<ONE>));
+    all.extend(iter::from_fn(take::<SHIPS>));
     let note = Box::leak(Box::default());
     faults(note);
-    assert!(take::<ONE>().is_none(), "somebody has all frames");
+    assert!(take::<SHIPS>().is_none(), "somebody has all frames");
     assert!(
         note.is_here(),
         "it was refused a page, and doesn't end of it"
@@ -195,41 +195,41 @@ fn refused<const ONE: bool>() -> (Vec<Frame<ONE>>, Has<ONE>, &'static Note<Loom<
     (all, Has { space, seen }, note)
 }
 /// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
-fn has_gone<const ONE: bool>(note: &Note<Loom<ONE>>) {
+fn has_gone<const SHIPS: bool>(note: &Note<Loom<SHIPS>>) {
     note.goes();
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    faults::<ONE>(Box::leak(Box::default()))
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    faults::<SHIPS>(Box::leak(Box::default()))
 }
 /// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
 /// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
-fn two_let_go<const ONE: bool>() {
-    let (all, space, note) = refused::<ONE>();
+fn two_let_go<const SHIPS: bool>() {
+    let (all, space, note) = refused::<SHIPS>();
     let theirs = space.clone();
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         theirs.lets_go(None);
         theirs.goes()
     });
     space.lets_go(Some(note));
     space.goes();
     has_gone(note);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     // If the note were still there, the last of these would wait for ever.
-    let its: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     assert!(!its.is_empty(), "no memory, and a space has gone");
     drop(its);
     over(all)
 }
 /// The other program has let go before, and the refused one is the last. But a CPU still has a count on the space, and drops it only
 /// now. Whoever is next in line waits for that, and gets a frame.
-fn is_the_last<const ONE: bool>() {
-    let (all, space, note) = refused::<ONE>();
+fn is_the_last<const SHIPS: bool>() {
+    let (all, space, note) = refused::<SHIPS>();
     let of_a_cpu = space.clone();
     space.lets_go(None);
-    beside::<ONE>(move || of_a_cpu.goes());
+    beside::<SHIPS>(move || of_a_cpu.goes());
     space.lets_go(Some(note));
     space.goes();
     has_gone(note);
-    let frame = take::<ONE>();
+    let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
     over(all)
@@ -253,11 +253,11 @@ fn range(first: u64, n: usize) -> VaRange {
 /// no frame comes free and another CPU is still giving.
 /// With `ORDERED = false`, all three CPUs run concurrently after setup, proving CPU 0 gets a frame or is refused cleanly
 /// and never sleeps for ever.
-fn list_alone<const ONE: bool, const ORDERED: bool>() {
-    start_with::<ONE>(64, |_, _| Ok(()));
+fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
+    start_with::<SHIPS>(64, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
     let me0 = world.me(0);
     let rw = || NewMapping {
@@ -268,7 +268,7 @@ fn list_alone<const ONE: bool, const ORDERED: bool>() {
 
     // Parent: page 0 (to be unmapped under OOM) and pages 1..1001 (for `child`'s move).
     // Touch pages 1 and 0 in reverse order so `#4821` brings zero `unused` pages.
-    let parent = Space::<Loom<ONE>>::new(&mut top()).expect("parent");
+    let parent = Space::<Loom<SHIPS>>::new(&mut top()).expect("parent");
     parent
         .change(&mut top(), &me0, |m, at| {
             m.map(at, &me0, range(0, 1), rw())?;
@@ -310,33 +310,33 @@ fn list_alone<const ONE: bool, const ORDERED: bool>() {
         .expect("child own block 3");
 
     // Two small heap pieces in the same heap page: dropping `piece` sets `gives |= cpu2` and frees 0 frames.
-    let keep_heap = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("keep heap");
-    let piece = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("piece");
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    let keep_heap = Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; 64]).expect("keep heap");
+    let piece = Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; 64]).expect("piece");
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     // Exhaust every free frame, then unmap `va(0)` in BOTH parent and child so `va(0)` stays left behind in their
     // shared list with frame count 1 and list count 2.
-    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let mut all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     for space in [&parent, &child] {
         space
             .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(0, 1)))
             .expect("unmap under OOM succeeds");
     }
     // Re-collect any heap page freed by `unmap` so that exactly 1 free frame remains (for CPU 1's `new_list`).
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    all.extend(iter::from_fn(take::<ONE>));
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    all.extend(iter::from_fn(take::<SHIPS>));
     drop(all.pop());
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let child_for_cpu1 = child.clone();
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         let me1 = world.me(1);
         on_count(Some(|what| {
             if what == Count::FrameOut {
                 on_count(None);
-                reach::<ONE>(1);
-                wait_for::<ONE>(2);
+                reach::<SHIPS>(1);
+                wait_for::<SHIPS>(2);
             }
         }));
         std::thread_local! {
@@ -346,7 +346,7 @@ fn list_alone<const ONE: bool, const ORDERED: bool>() {
         on_pause(Some(|| {
             on_pause(None);
             PAUSED.set(true);
-            wait_for::<ONE>(3);
+            wait_for::<SHIPS>(3);
         }));
         child_for_cpu1
             .change(&mut top(), &me1, |m, at| {
@@ -354,43 +354,43 @@ fn list_alone<const ONE: bool, const ORDERED: bool>() {
             })
             .expect("relocate succeeds");
         assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(2));
-        wait_for::<ONE>(1);
+        wait_for::<SHIPS>(1);
         // Sets `gives |= cpu2` without freeing any frame.
         drop(piece);
-        reach::<ONE>(2);
+        reach::<SHIPS>(2);
         if ORDERED {
-            wait_for::<ONE>(3);
+            wait_for::<SHIPS>(3);
         }
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    wait_for::<ONE>(2);
-    let frame = take::<ONE>();
+    wait_for::<SHIPS>(2);
+    let frame = take::<SHIPS>();
     if ORDERED {
         assert!(frame.is_some(), "no memory, and a list had become alone");
     }
     drop(frame);
     drop(all);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    reach::<ONE>(3);
-    join_all::<ONE>();
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    reach::<SHIPS>(3);
+    join_all::<SHIPS>();
     drop((child, parent, keep_heap));
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A parent and its first child share a list with a left-behind page. While the parent forks a second child
 /// (driving real [`Space::duplicate`], `copy_block`, and `List::share_if_shared`), the first child ends and drops
 /// its real `List` concurrently (#5045).
-fn child_ends_beside_fork<const ONE: bool>() {
-    start_with::<ONE>(64, |_, _| Ok(()));
+fn child_ends_beside_fork<const SHIPS: bool>() {
+    start_with::<SHIPS>(64, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
     let me0 = world.me(0);
     let rw = || NewMapping {
@@ -398,7 +398,7 @@ fn child_ends_beside_fork<const ONE: bool>() {
         mark: Mark::default(),
         what: Mapped::Private(None),
     };
-    let parent = Space::<Loom<ONE>>::new(&mut top()).expect("parent");
+    let parent = Space::<Loom<SHIPS>>::new(&mut top()).expect("parent");
     parent
         .change(&mut top(), &me0, |m, at| {
             m.map(at, &me0, range(0, 2), rw())?;
@@ -416,22 +416,22 @@ fn child_ends_beside_fork<const ONE: bool>() {
         .duplicate(&mut top(), &me0, |_| Goes::Too)
         .expect("first child");
     // Unmap page 1 under OOM so it stays left behind in the shared marked list.
-    let all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     parent
         .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(1, 1)))
         .expect("unmap under OOM succeeds");
     drop(all);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
     let second = parent
         .duplicate(&mut top(), &me0, |_| Goes::Too)
         .expect("second child");
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     // Both spaces still hold page 0 intact after `first` dropped concurrently.
     parent
         .resolve(&mut top(), &me0, va(0), Access::Read)
@@ -439,9 +439,9 @@ fn child_ends_beside_fork<const ONE: bool>() {
     second
         .resolve(&mut top(), &me0, va(0), Access::Read)
         .expect("second child page 0");
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     drop((second, parent));
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// Where the program has its memory.
@@ -457,22 +457,26 @@ fn page(n: u64) -> UserVa {
     clippy::disallowed_methods,
     reason = "a test says itself where its bytes are"
 )]
-fn first_of<'s, const ONE: bool>(space: &'s Space<Loom<ONE>>, n: u64) -> Transfer<'s, Loom<ONE>> {
+fn first_of<'s, const SHIPS: bool>(
+    space: &'s Space<Loom<SHIPS>>,
+    n: u64,
+) -> Transfer<'s, Loom<SHIPS>> {
     let range = UserRange::new(page(n).get(), 1);
     Transfer::new(space, range.expect("a program's address"))
 }
 /// This CPU's thread touches a page, and writes this number there.
-fn writes<const ONE: bool>(space: &Space<Loom<ONE>>, n: u64, number: u8) {
-    let done = Loom::<ONE>::with_me(|me, _| {
+fn writes<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64, number: u8) {
+    let done = Loom::<SHIPS>::with_me(|me, _| {
         first_of(space, n).put(&mut top(), me, &Racy::of(&mut [number]))
     });
     let done = done.expect("a thread");
     assert!(done.is_ok(), "there is memory")
 }
-fn reads<const ONE: bool>(space: &Space<Loom<ONE>>, n: u64) -> u8 {
+fn reads<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64) -> u8 {
     let mut byte = [0];
-    let done =
-        Loom::<ONE>::with_me(|me, _| first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte)));
+    let done = Loom::<SHIPS>::with_me(|me, _| {
+        first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte))
+    });
     let done = done.expect("a thread");
     assert!(done.is_ok(), "there is memory");
     byte[0]
@@ -480,14 +484,14 @@ fn reads<const ONE: bool>(space: &Space<Loom<ONE>>, n: u64) -> u8 {
 /// A program has two threads. One forks, and that settles the pages that came along. The other one touches the next page meanwhile, and 7
 /// more come along with that one. In whichever order: no such page is in both spaces afterwards, and a test build looks at each. Both
 /// have an end, and the program has what it wrote.
-fn touches_beside_a_fork<const ONE: bool>() {
-    start_with::<ONE>(1024, |_, _| Ok(()));
+fn touches_beside_a_fork<const SHIPS: bool>() {
+    start_with::<SHIPS>(1024, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let space = Space::<Loom<ONE>>::new(&mut top()).expect("there is memory");
-    let done = Loom::<ONE>::with_me(|me, _| {
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("there is memory");
+    let done = Loom::<SHIPS>::with_me(|me, _| {
         let new = NewMapping {
             rights: Some(Rights {
                 write: true,
@@ -512,17 +516,17 @@ fn touches_beside_a_fork<const ONE: bool>() {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         writes(&theirs.space, NEXT, 2);
         theirs.goes()
     });
-    let child = Loom::<ONE>::with_me(|me, _| {
+    let child = Loom::<SHIPS>::with_me(|me, _| {
         let child = space.duplicate(&mut top(), me, |_| Goes::Too);
         child.map_err(|_| "it was refused")
     });
     let child = child.expect("a thread").expect("there is memory");
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert_eq!(reads(&space, NEXT), 2, "the program has lost a write");
     let was = reads(&child, NEXT);
     assert!(
@@ -533,18 +537,18 @@ fn touches_beside_a_fork<const ONE: bool>() {
         assert_eq!(reads(&child, n), 1, "page {n} of the child");
     });
     drop((space, child));
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A space with a writable 16-page mapping whose first page is already touched, so `is_touched`,
 /// block 0, leaf table, and `is_open` are warm, while pages 2 and 4 are empty and come alone (`new_pages == 1`).
-fn warm_shared_space<const ONE: bool>() -> (&'static World<ONE>, Ref<Space<Loom<ONE>>>) {
-    start_with::<ONE>(128, |_, _| Ok(()));
+fn warm_shared_space<const SHIPS: bool>() -> (&'static World<SHIPS>, Ref<Space<Loom<SHIPS>>>) {
+    start_with::<SHIPS>(128, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*std::sync::Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let space = Space::<Loom<ONE>>::new(&mut top()).expect("there is memory");
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("there is memory");
     let me0 = world.me(0);
     space
         .change(&mut top(), &me0, |all, at| {
@@ -571,74 +575,74 @@ fn warm_shared_space<const ONE: bool>() -> (&'static World<ONE>, Ref<Space<Loom<
 /// Two threads touch the same empty page concurrently under `LayoutLock::read`. CPU 0 pauses right
 /// before `PageSlot::claim` while CPU 1 wins the CAS and fills the entry; CPU 0 then loses the CAS,
 /// gives back its frame, and falls back to `LayoutLock::write`.
-fn shared_touches_same_page<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn shared_touches_same_page<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let theirs = Has {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
-        wait_for::<ONE>(1);
+        wait_for::<SHIPS>(1);
         writes(&theirs.space, 2, 22);
-        reach::<ONE>(2);
+        reach::<SHIPS>(2);
         theirs.goes()
     });
     on_before_claim(Some(|| {
         on_before_claim(None);
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
     }));
     writes(&space, 2, 11);
     on_before_claim(None);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     let was = reads(&space, 2);
     assert!(matches!(was, 11 | 22), "page 2 has {was}");
     drop(space);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// Two threads touch different empty pages concurrently under `LayoutLock::read`. CPU 0 holds the shared
 /// lock between claim and entry until CPU 1 finishes its own touch, proving neither took `LayoutLock::write`.
 /// Then CPU 1 touches one more in any order beside the rest of CPU 0's touch, which counts its page there.
-fn shared_touches_different_pages<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn shared_touches_different_pages<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let theirs = Has {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
-        wait_for::<ONE>(1);
+        wait_for::<SHIPS>(1);
         writes(&theirs.space, 4, 44);
-        reach::<ONE>(2);
+        reach::<SHIPS>(2);
         writes(&theirs.space, 5, 55);
         theirs.goes()
     });
     on_claim(Some(|| {
         on_claim(None);
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
     }));
     writes(&space, 2, 22);
     on_claim(None);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert_eq!(reads(&space, 2), 22);
     assert_eq!(reads(&space, 4), 44);
     assert_eq!(reads(&space, 5), 55);
     let most = space.most_pages();
     assert_eq!(most, Pages(4), "each thread's page counts");
     drop(space);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// CPU 0 claims an empty slot on the shared path; CPU 1 touches another page; CPU 2 reads page 2 right
 /// between CPU 0's claim and its page-table entry. In the right order CPU 2 sees no entry yet and falls
 /// back to `LayoutLock::write` until CPU 0 finishes; with entry-before-claim CPU 2 sees an entry with no slot.
-fn third_cpu_reads_between_claim_and_entry<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn third_cpu_reads_between_claim_and_entry<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let cpu1 = Has {
         space: space.clone(),
@@ -648,40 +652,40 @@ fn third_cpu_reads_between_claim_and_entry<const ONE: bool>() {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         writes(&cpu1.space, 4, 44);
         cpu1.goes()
     });
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(2));
-        wait_for::<ONE>(1);
+        wait_for::<SHIPS>(1);
         let was = reads(&cpu2.space, 2);
         assert!(matches!(was, 0 | 22), "page 2 read {was}");
         cpu2.goes()
     });
     on_claim(Some(|| {
         on_claim(None);
-        reach::<ONE>(1);
+        reach::<SHIPS>(1);
     }));
     writes(&space, 2, 22);
     on_claim(None);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert_eq!(reads(&space, 2), 22);
     assert_eq!(reads(&space, 4), 44);
     drop(space);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A shared-list write touch races with `mprotect` downgrading the page to read-only.
-fn shared_touch_beside_mprotect<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn shared_touch_beside_mprotect<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let theirs = Has {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         let me1 = world.me(1);
         theirs
@@ -707,7 +711,7 @@ fn shared_touch_beside_mprotect<const ONE: bool>() {
     });
     let me0 = world.me(0);
     let _ = space.resolve(&mut top(), &me0, page(2), Access::Write);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert!(
         space
             .resolve(&mut top(), &me0, page(2), Access::Write)
@@ -716,18 +720,18 @@ fn shared_touch_beside_mprotect<const ONE: bool>() {
     );
     assert_eq!(reads(&space, 2), 0);
     drop(space);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A shared-list write touch races with `munmap` removing the page.
-fn shared_touch_beside_munmap<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn shared_touch_beside_munmap<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let theirs = Has {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         let me1 = world.me(1);
         theirs
@@ -747,7 +751,7 @@ fn shared_touch_beside_munmap<const ONE: bool>() {
     });
     let me0 = world.me(0);
     let _ = space.resolve(&mut top(), &me0, page(2), Access::Write);
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert!(
         space
             .resolve(&mut top(), &me0, page(2), Access::Read)
@@ -755,18 +759,18 @@ fn shared_touch_beside_munmap<const ONE: bool>() {
         "read still allowed after munmap"
     );
     drop(space);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A shared-list write touch on an empty page races with `fork` (`Space::duplicate`).
-fn shared_touch_beside_fork<const ONE: bool>() {
-    let (world, space) = warm_shared_space::<ONE>();
+fn shared_touch_beside_fork<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
     let theirs = Has {
         space: space.clone(),
         seen,
     };
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         writes(&theirs.space, 2, 9);
         theirs.goes()
@@ -775,13 +779,13 @@ fn shared_touch_beside_fork<const ONE: bool>() {
     let child = space
         .duplicate(&mut top(), &me0, |_| Goes::Too)
         .expect("fork succeeds");
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     assert_eq!(reads(&space, 2), 9, "parent lost its write");
     let was = reads(&child, 2);
     assert!(matches!(was, 0 | 9), "child has {was}");
     assert_eq!(reads(&child, 0), 1, "child lost page 0");
     drop((space, child));
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 // ---- Per-CPU take-only Pocket scenarios on the real Frames allocator (A4, #5146) ----
@@ -791,55 +795,55 @@ const POCKET_TOTAL: usize = 128;
 /// Starts a 128-frame machine (`all / 16 = 8`) with `free.runs` holding exactly one aligned 8-frame
 /// run and one aligned 4-frame run (12 free total, so `for_a_wish(128) = 4`), then enables pockets
 /// with `limit`.
-fn with_pocket_12<const ONE: bool>(limit: usize) -> (&'static World<ONE>, Vec<Frame<ONE>>) {
-    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+fn with_pocket_12<const SHIPS: bool>(limit: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
+    start_with::<SHIPS>(POCKET_TOTAL, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
-    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
-    let all = iter::from_fn(take::<ONE>).collect();
+    let buf8 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let all = iter::from_fn(take::<SHIPS>).collect();
     drop((buf8, buf4));
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    enable_pockets::<ONE>(Pages(limit));
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    enable_pockets::<SHIPS>(Pages(limit));
     (world, all)
 }
 
-fn pocket_over<const ONE: bool>(all: Vec<Frame<ONE>>) {
-    Loom::<ONE>::memory().frames.empty_pocket(&mut top());
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    join_all::<ONE>();
+fn pocket_over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
+    Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
     drop(all);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// CPU 1 refills its pocket from the 4-frame aligned run (while `free == 12`, so `for_a_wish(128)`
 /// is `4`), keeping 3 frames in its pocket. CPU 0 then takes the remaining 8 frames in one shot
 /// (`filler`), leaving `free.runs` empty and CPU 1 holding the last 3 free frames.
-fn take_filler_after_refill<const ONE: bool>() -> Buffer<Loom<ONE>> {
+fn take_filler_after_refill<const SHIPS: bool>() -> Buffer<Loom<SHIPS>> {
     assert_eq!(
-        Loom::<ONE>::memory().frames.pocket_mask(&mut top()),
+        Loom::<SHIPS>::memory().frames.pocket_mask(&mut top()),
         PocketCpus::of(CpuId(1)),
         "CPU 1 must hold a non-empty pocket"
     );
-    Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames")
+    Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames")
 }
 
 /// CPU 1 holds the last 3 frames in its pocket and heads to `idle`. CPU 0 asks for a frame, wakes
 /// CPU 1 via `Arch::wake`, and receives a frame (never refused).
-fn pocket_holder_idle<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_holder_idle<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let first = take::<ONE>().expect("refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let first = take::<SHIPS>().expect("refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -848,12 +852,12 @@ fn pocket_holder_idle<const ONE: bool>() {
             idle_until_wake();
         }
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    let got = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    let got = take::<SHIPS>();
     assert!(
         got.is_some(),
         "no memory, and an idle CPU had pages in its pocket"
@@ -866,25 +870,25 @@ fn pocket_holder_idle<const ONE: bool>() {
 
 /// Recommended `Desk::next` rule: CPU 1 empties its pocket before going to sleep and verifies it
 /// with `check_pocket_is_empty`. CPU 0 gets a frame without waking an idle CPU.
-fn pocket_holder_before_sleep<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
-    beside::<ONE>(move || {
+fn pocket_holder_before_sleep<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
+    beside::<SHIPS>(move || {
         runs(world.me(1));
-        let first = take::<ONE>().expect("refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        let frames = &Loom::<ONE>::memory().frames;
+        let first = take::<SHIPS>().expect("refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        let frames = &Loom::<SHIPS>::memory().frames;
         frames.empty_pocket_before_sleep(&mut top());
         frames.check_pocket_is_empty();
-        reach::<ONE>(3);
+        reach::<SHIPS>(3);
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    wait_for::<ONE>(3);
-    let got = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    wait_for::<SHIPS>(3);
+    let got = take::<SHIPS>();
     assert!(
         got.is_some(),
         "no memory, and a sleeping CPU left pages in its pocket"
@@ -895,17 +899,17 @@ fn pocket_holder_before_sleep<const ONE: bool>() {
 
 /// CPU 1 holds the last 3 frames in its pocket while computing (`catch_up` checks `asks_pocket`
 /// between steps). CPU 0 asks for a frame and receives one.
-fn pocket_holder_computes<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_holder_computes<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let first = take::<ONE>().expect("refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        let frames = &Loom::<ONE>::memory().frames;
+        let first = take::<SHIPS>().expect("refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        let frames = &Loom::<SHIPS>::memory().frames;
         // One computing check before entering the idle-safe wake loop.
         frames.empty_pocket_if_asked(&mut top());
         loop {
@@ -917,12 +921,12 @@ fn pocket_holder_computes<const ONE: bool>() {
             idle_until_wake();
         }
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    let got = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    let got = take::<SHIPS>();
     assert!(
         got.is_some(),
         "no memory, and a computing CPU had pages in its pocket"
@@ -936,11 +940,11 @@ fn pocket_holder_computes<const ONE: bool>() {
 /// CPU 1 is paused between releasing `HeapL` (with `free.pockets |= bit(1)` already set) and
 /// storing the 3 remaining frames in its pocket. CPU 0 asks for a frame during that window and
 /// still receives one once CPU 1 finishes filling and reaches `catch_up`.
-fn pocket_refill_in_middle<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_refill_in_middle<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
         fn pause_mid_refill() {
@@ -951,16 +955,16 @@ fn pocket_refill_in_middle<const ONE: bool>() {
             reach::<false>(1);
             loom::thread::yield_now();
         }
-        on_before_pocket_fill(Some(if ONE {
+        on_before_pocket_fill(Some(if SHIPS {
             pause_mid_refill
         } else {
             pause_mid_refill_many
         }));
-        let first = take::<ONE>().expect("refills pocket of 4");
+        let first = take::<SHIPS>().expect("refills pocket of 4");
         on_before_pocket_fill(None);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -969,11 +973,11 @@ fn pocket_refill_in_middle<const ONE: bool>() {
             idle_until_wake();
         }
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    let got = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    let got = take::<SHIPS>();
     assert!(
         got.is_some(),
         "no memory, and a CPU was in the middle of a refill"
@@ -986,24 +990,24 @@ fn pocket_refill_in_middle<const ONE: bool>() {
 
 /// CPU 1 spends the last frame from its pocket (leaving `free.pockets` set with 0 frames inside)
 /// right as CPU 0 asks for a frame. CPU 0 must wake up cleanly refused instead of waiting forever.
-fn pocket_holder_last_page<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_holder_last_page<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let f1 = take::<ONE>().expect("refills pocket of 4");
-        let f2 = take::<ONE>().expect("from pocket");
-        let f3 = take::<ONE>().expect("from pocket");
+        let f1 = take::<SHIPS>().expect("refills pocket of 4");
+        let f2 = take::<SHIPS>().expect("from pocket");
+        let f3 = take::<SHIPS>().expect("from pocket");
         // Take the last frame from the pocket before signalling CPU 0 so `free.pockets` is set
         // with zero frames left inside.
-        let f4 = take::<ONE>().expect("last from pocket");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let f4 = take::<SHIPS>().expect("last from pocket");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1012,12 +1016,12 @@ fn pocket_holder_last_page<const ONE: bool>() {
             idle_until_wake();
         }
         drop((f1, f2, f3, f4));
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    let got = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    let got = take::<SHIPS>();
     assert!(got.is_none(), "no free frame remained anywhere");
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
@@ -1027,20 +1031,20 @@ fn pocket_holder_last_page<const ONE: bool>() {
 
 /// CPU 1 holds 2 frames in its pocket while CPU 0 and CPU 2 both ask for a frame concurrently.
 /// Both must receive a frame (neither refused, neither sleeping forever).
-fn pocket_two_in_line<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_two_in_line<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let f1 = take::<ONE>().expect("refills pocket of 4");
-        let f2 = take::<ONE>().expect("from pocket, 2 left");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let f1 = take::<SHIPS>().expect("refills pocket of 4");
+        let f2 = take::<SHIPS>().expect("from pocket, 2 left");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1049,23 +1053,23 @@ fn pocket_two_in_line<const ONE: bool>() {
             idle_until_wake();
         }
         drop((f1, f2));
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    beside::<ONE>(move || {
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    beside::<SHIPS>(move || {
         runs(world.me(2));
-        let got2 = take::<ONE>();
+        let got2 = take::<SHIPS>();
         assert!(got2.is_some(), "CPU 2 refused while a pocket had 2 frames");
         drop(got2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    let got0 = take::<ONE>();
+    let got0 = take::<SHIPS>();
     assert!(got0.is_some(), "CPU 0 refused while a pocket had 2 frames");
     drop(got0);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    super::machine::join_the_last::<ONE>();
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    super::machine::join_the_last::<SHIPS>();
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
     drop(filler);
@@ -1076,56 +1080,56 @@ fn pocket_two_in_line<const ONE: bool>() {
 /// already on `free.runs` and the other 2 (`buf2b`) sit on CPU 2's drain list. CPU 1 calls `take()`
 /// while `free.line.long == 1` and `free.runs` holds `buf2a`. Without the `line.long == 0` guard in
 /// `pocket_there_now`, CPU 1 steals from `buf2a` and CPU 0 is refused (`RefillWhileLineWaits`).
-fn pocket_refill_beside_line<const ONE: bool>() {
-    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+fn pocket_refill_beside_line<const SHIPS: bool>() {
+    start_with::<SHIPS>(POCKET_TOTAL, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
-    let all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let buf4 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     drop(buf4);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    let buf2a = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(2)).expect("first 2 frames");
-    let buf2b = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(2)).expect("second 2 frames");
-    enable_pockets::<ONE>(Pages(4));
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let buf2a = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(2)).expect("first 2 frames");
+    let buf2b = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(2)).expect("second 2 frames");
+    enable_pockets::<SHIPS>(Pages(4));
 
     let drained = Arc::new(AtomicBool::new(false));
     let drained2 = Arc::clone(&drained);
 
     // CPU 1 registers its wake handle first, then calls `take()` if CPU 0 is standing in `free.line`.
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        reach::<ONE>(1);
+        reach::<SHIPS>(1);
         while !drained.load(loom::sync::atomic::Ordering::SeqCst) {
             idle_until_wake();
         }
-        if !Loom::<ONE>::memory().frames.has_waiters(&mut top()) {
+        if !Loom::<SHIPS>::memory().frames.has_waiters(&mut top()) {
             return;
         }
-        let got1 = take::<ONE>();
+        let got1 = take::<SHIPS>();
         drop(got1);
-        Loom::<ONE>::memory().frames.empty_pocket(&mut top());
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    wait_for::<ONE>(1);
+    wait_for::<SHIPS>(1);
 
     // CPU 2 puts `buf2a` on `free.runs`, queues `buf2b` on its drain list (`gives |= bit(2)`),
     // lets CPU 0 join `free.line` and CPU 1 race in, then drains `buf2b`.
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(2));
         drop(buf2a);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
         drop(buf2b);
-        reach::<ONE>(2);
+        reach::<SHIPS>(2);
         drained2.store(true, loom::sync::atomic::Ordering::SeqCst);
         wake_cpu(1);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    wait_for::<ONE>(2);
-    let buf0 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    wait_for::<SHIPS>(2);
+    let buf0 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4));
     assert!(buf0.is_ok(), "no memory, and a refill passed the line");
     drop(buf0);
     pocket_over(all);
@@ -1134,21 +1138,21 @@ fn pocket_refill_beside_line<const ONE: bool>() {
 /// CPU 1 fills its pocket with a 4-frame aligned run `a..a+4`, returns `a` to `free.runs`, and
 /// keeps `a+1..a+4` in its pocket. CPU 0 asks for `Buffer::new_exact(Pages(4))` (4 aligned frames):
 /// it empties its own pocket, asks CPU 1's pocket back, coalesces `a..a+4`, and succeeds.
-fn pocket_long_run<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_long_run<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let first = take::<ONE>().expect("refills pocket of 4");
+        let first = take::<SHIPS>().expect("refills pocket of 4");
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1157,10 +1161,10 @@ fn pocket_long_run<const ONE: bool>() {
             idle_until_wake();
         }
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    let got = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    let got = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4));
     assert!(
         got.is_ok(),
         "long run failed while a pocket held its neighbours"
@@ -1174,19 +1178,19 @@ fn pocket_long_run<const ONE: bool>() {
 /// A faulting program with a `Note` is NOT ended while free frames sit in CPU 1's pocket. Once
 /// those frames are also taken, a faulting program IS refused and sets its `Note`, and dropping
 /// the frames unblocks the next waiter cleanly.
-fn pocket_program_ends<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_program_ends<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let first = take::<ONE>().expect("refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let first = take::<SHIPS>().expect("refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1195,15 +1199,15 @@ fn pocket_program_ends<const ONE: bool>() {
             idle_until_wake();
         }
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
 
-    let note_saved: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    let note_saved: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
     faults(note_saved);
-    let first_saved = take::<ONE>();
+    let first_saved = take::<SHIPS>();
     assert!(
         first_saved.is_some(),
         "program missed frames in CPU 1's pocket"
@@ -1213,23 +1217,23 @@ fn pocket_program_ends<const ONE: bool>() {
         "program ended while free frames were in a pocket"
     );
     // Drain the remaining 2 frames from CPU 1's emptied pocket onto `saved`.
-    let second_saved = take::<ONE>().expect("second frame from pocket");
-    let third_saved = take::<ONE>().expect("third frame from pocket");
+    let second_saved = take::<SHIPS>().expect("second frame from pocket");
+    let third_saved = take::<SHIPS>().expect("third frame from pocket");
     assert!(!note_saved.is_here(), "program ended with frames left");
 
     // Now no free frames remain anywhere: a fault must set `note_end` cleanly.
-    let note_end: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    let note_end: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
     faults(note_end);
-    assert!(take::<ONE>().is_none(), "no frame remained");
+    assert!(take::<SHIPS>().is_none(), "no frame remained");
     assert!(note_end.is_here(), "refused program did not set its note");
 
     // End the refused program cleanly and verify the next waiter succeeds.
     note_end.goes();
     drop((first_saved, second_saved, third_saved));
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    let next_note: &'static Note<Loom<ONE>> = Box::leak(Box::default());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let next_note: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
     faults(next_note);
-    let after = take::<ONE>();
+    let after = take::<SHIPS>();
     assert!(after.is_some(), "next waiter stuck after program ended");
     drop((after, filler));
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
@@ -1241,21 +1245,21 @@ fn pocket_program_ends<const ONE: bool>() {
 /// Exactly one gets the frame and the other is refused; neither sleeps forever. If `empty_pocket`
 /// leaves `free.pockets` set (`PocketsBitStaysSet`), the second waiter inherits the stale bit and
 /// waits forever.
-fn pocket_two_in_line_one_page<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_two_in_line_one_page<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let f1 = take::<ONE>().expect("refills pocket of 4");
-        let f2 = take::<ONE>().expect("from pocket, 2 left");
-        let f3 = take::<ONE>().expect("from pocket, 1 left");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let f1 = take::<SHIPS>().expect("refills pocket of 4");
+        let f2 = take::<SHIPS>().expect("from pocket, 2 left");
+        let f3 = take::<SHIPS>().expect("from pocket, 1 left");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1264,24 +1268,24 @@ fn pocket_two_in_line_one_page<const ONE: bool>() {
             idle_until_wake();
         }
         drop((f1, f2, f3));
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
     let got2_had = Arc::new(AtomicBool::new(false));
     let got2_flag = Arc::clone(&got2_had);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(2));
-        let got2 = take::<ONE>();
+        let got2 = take::<SHIPS>();
         got2_flag.store(got2.is_some(), loom::sync::atomic::Ordering::SeqCst);
-        wait_for::<ONE>(3);
+        wait_for::<SHIPS>(3);
         drop(got2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    let got0 = take::<ONE>();
-    reach::<ONE>(3);
-    super::machine::join_the_last::<ONE>();
+    let got0 = take::<SHIPS>();
+    reach::<SHIPS>(3);
+    super::machine::join_the_last::<SHIPS>();
     assert_eq!(
         u8::from(got0.is_some()) + u8::from(got2_had.load(loom::sync::atomic::Ordering::SeqCst)),
         1,
@@ -1296,22 +1300,22 @@ fn pocket_two_in_line_one_page<const ONE: bool>() {
 /// CPU 1 refills and is asked to empty its pocket across two consecutive rounds. If `empty_pocket`
 /// forgets to clear `asks_pocket` (`AsksPocketStaysSet`), round 2 never wakes CPU 1 and CPU 0
 /// sleeps forever.
-fn pocket_two_rounds<const ONE: bool>() {
-    let (world, all) = with_pocket_12::<ONE>(4);
+fn pocket_two_rounds<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
     let round1_done = Arc::new(AtomicBool::new(false));
     let round1_done1 = Arc::clone(&round1_done);
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
         // Round 1.
-        let f1 = take::<ONE>().expect("round 1 refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let f1 = take::<SHIPS>().expect("round 1 refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if round1_done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1320,17 +1324,17 @@ fn pocket_two_rounds<const ONE: bool>() {
             idle_until_wake();
         }
         drop(f1);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
         // Wait until CPU 0's round-1 wake has been sent, then consume it so round 2 starts idle.
-        wait_for::<ONE>(3);
+        wait_for::<SHIPS>(3);
         let _ = take_wake();
         // Round 2.
-        let f2 = take::<ONE>().expect("round 2 refills pocket of 4");
-        reach::<ONE>(4);
-        wait_for::<ONE>(5);
+        let f2 = take::<SHIPS>().expect("round 2 refills pocket of 4");
+        reach::<SHIPS>(4);
+        wait_for::<SHIPS>(5);
         loop {
             idle_until_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1338,24 +1342,24 @@ fn pocket_two_rounds<const ONE: bool>() {
             }
         }
         drop(f2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
     // Round 1.
-    wait_for::<ONE>(1);
-    let filler1 = take_filler_after_refill::<ONE>();
-    reach::<ONE>(2);
-    let got1 = take::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler1 = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(2);
+    let got1 = take::<SHIPS>();
     assert!(got1.is_some(), "round 1 refused while a pocket had frames");
     drop((got1, filler1));
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     round1_done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
-    reach::<ONE>(3);
+    reach::<SHIPS>(3);
     // Round 2.
-    wait_for::<ONE>(4);
-    let filler2 = take_filler_after_refill::<ONE>();
-    reach::<ONE>(5);
-    let got2 = take::<ONE>();
+    wait_for::<SHIPS>(4);
+    let filler2 = take_filler_after_refill::<SHIPS>();
+    reach::<SHIPS>(5);
+    let got2 = take::<SHIPS>();
     assert!(got2.is_some(), "round 2 refused while a pocket had frames");
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
@@ -1365,13 +1369,13 @@ fn pocket_two_rounds<const ONE: bool>() {
 
 /// CPU 0 has unused program pages and CPU 1 holds the last free frames in its pocket. CPU 0 must
 /// reclaim CPU 1's pocket before touching unused program pages (`LooksUnusedBeforePockets`).
-fn pocket_before_unused<const ONE: bool>() {
-    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+fn pocket_before_unused<const SHIPS: bool>() {
+    start_with::<SHIPS>(POCKET_TOTAL, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let space = Space::<Loom<ONE>>::new(&mut top()).expect("space");
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("space");
     let me0 = world.me(0);
     space
         .change(&mut top(), &me0, |all, at| {
@@ -1391,35 +1395,35 @@ fn pocket_before_unused<const ONE: bool>() {
             Ok::<_, MapError>(())
         })
         .expect("mapped");
-    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
-    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let buf8 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
     // Drain every other frame BEFORE touching pages 0..3 so this drain cannot reclaim page 3.
-    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let mut all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     let spare: Vec<_> = all.drain(..16).collect();
     drop(spare);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     // Touch pages 0, 1, 2 so page 2 brings unused page 3 along without writing to it.
     (0..3).for_each(|n| writes(&space, n, 1));
     // Reclaim the exact remaining count so `take()` never hits empty and never runs `gives_back_unused`.
-    let left = Loom::<ONE>::memory().frames.free(&mut top().lend()).0;
+    let left = Loom::<SHIPS>::memory().frames.free(&mut top().lend()).0;
     for _ in 0..left {
-        all.push(take::<ONE>().expect("exact remaining frame"));
+        all.push(take::<SHIPS>().expect("exact remaining frame"));
     }
     drop((buf8, buf4));
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    enable_pockets::<ONE>(Pages(4));
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    enable_pockets::<SHIPS>(Pages(4));
 
     let done = Arc::new(AtomicBool::new(false));
     let done1 = Arc::clone(&done);
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let first = take::<ONE>().expect("refills pocket of 4");
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        let first = take::<SHIPS>().expect("refills pocket of 4");
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
         loop {
             let _ = take_wake();
-            Loom::<ONE>::memory()
+            Loom::<SHIPS>::memory()
                 .frames
                 .empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
@@ -1428,10 +1432,10 @@ fn pocket_before_unused<const ONE: bool>() {
             idle_until_wake();
         }
         drop(first);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
-    wait_for::<ONE>(1);
-    let filler = take_filler_after_refill::<ONE>();
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
     std::thread_local! {
         static UNUSED_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
@@ -1441,8 +1445,8 @@ fn pocket_before_unused<const ONE: bool>() {
             UNUSED_TAKEN.set(UNUSED_TAKEN.get() + 1);
         }
     }));
-    reach::<ONE>(2);
-    let got = take::<ONE>();
+    reach::<SHIPS>(2);
+    let got = take::<SHIPS>();
     on_count(None);
     assert!(
         got.is_some(),
@@ -1462,19 +1466,20 @@ fn pocket_before_unused<const ONE: bool>() {
 /// CPU 0 holds the last 3 free frames in its own pocket (alongside a 1-frame free piece `f1`),
 /// and asks for a 4-frame aligned run. Its first try fails, so it must empty its own pocket before
 /// waiting; otherwise it asks itself and sleeps forever (`OwnPocketNotEmptiedBeforeWait`).
-fn own_pocket_emptied_before_wait<const ONE: bool>() {
-    let (_world, all) = with_pocket_12::<ONE>(4);
-    let f1 = take::<ONE>().expect("refills pocket of 4");
+fn own_pocket_emptied_before_wait<const SHIPS: bool>() {
+    let (_world, all) = with_pocket_12::<SHIPS>(4);
+    let f1 = take::<SHIPS>().expect("refills pocket of 4");
     assert_eq!(
-        Loom::<ONE>::memory().frames.pocket_mask(&mut top()),
+        Loom::<SHIPS>::memory().frames.pocket_mask(&mut top()),
         PocketCpus::of(CpuId(0)),
         "CPU 0 must hold a non-empty pocket"
     );
-    let filler = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
+    let filler =
+        Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
     drop(f1);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
-    let got = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4));
+    let got = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4));
     assert!(
         got.is_ok(),
         "CPU 0 was refused while its own pocket held the missing neighbours"
@@ -1487,13 +1492,13 @@ fn own_pocket_emptied_before_wait<const ONE: bool>() {
 /// pauses inside `gives_back_unused`. CPU 1 then drops 8+4 aligned frames and calls `take()`.
 /// With `looking == 1`, CPU 1 must NOT refill a pocket; if `RefillWhileLooking` lets it refill,
 /// CPU 0's `wait_for` fires `PAGE: a pocket appeared while looking for unused pages`.
-fn pocket_refill_beside_look<const ONE: bool>() {
-    start_with::<ONE>(POCKET_TOTAL, |_, _| Ok(()));
+fn pocket_refill_beside_look<const SHIPS: bool>() {
+    start_with::<SHIPS>(POCKET_TOTAL, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
-    let world = unsafe { &*Arc::into_raw(World::<ONE>::new()) };
+    let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
-    let space = Space::<Loom<ONE>>::new(&mut top()).expect("space");
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("space");
     let me0 = world.me(0);
     space
         .change(&mut top(), &me0, |all, at| {
@@ -1513,43 +1518,43 @@ fn pocket_refill_beside_look<const ONE: bool>() {
             Ok::<_, MapError>(())
         })
         .expect("mapped");
-    let buf8 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
-    let buf4 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
+    let buf8 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 aligned frames");
+    let buf4 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(4)).expect("4 aligned frames");
     // Drain every other frame before touching pages 0..3 so this drain cannot reclaim page 3.
-    let mut all: Vec<_> = iter::from_fn(take::<ONE>).collect();
+    let mut all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     let spare: Vec<_> = all.drain(..16).collect();
     drop(spare);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     // Touch pages 0, 1, 2 so page 2 brings unused page 3 along without writing to it.
     (0..3).for_each(|n| writes(&space, n, 1));
-    let left = Loom::<ONE>::memory().frames.free(&mut top().lend()).0;
+    let left = Loom::<SHIPS>::memory().frames.free(&mut top().lend()).0;
     for _ in 0..left {
-        all.push(take::<ONE>().expect("exact remaining frame"));
+        all.push(take::<SHIPS>().expect("exact remaining frame"));
     }
-    enable_pockets::<ONE>(Pages(4));
+    enable_pockets::<SHIPS>(Pages(4));
 
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         runs(world.me(1));
-        wait_for::<ONE>(1);
+        wait_for::<SHIPS>(1);
         // Take the single page CPU 0 just returned so `buf8` + `buf4` are the only free frames.
-        let p3 = Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(1)).expect("returned page 3");
+        let p3 = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(1)).expect("returned page 3");
         drop((buf8, buf4));
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        let f1 = take::<ONE>().expect("frame while CPU 0 looks");
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        let f1 = take::<SHIPS>().expect("frame while CPU 0 looks");
         let filler =
-            Buffer::<Loom<ONE>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
-        reach::<ONE>(2);
+            Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(8)).expect("8 remaining frames");
+        reach::<SHIPS>(2);
         drop((f1, filler, p3));
-        Loom::<ONE>::memory().frames.empty_pocket(&mut top());
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
     on_pause(Some(|| {
         on_pause(None);
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
     }));
-    let got0 = take::<ONE>();
+    let got0 = take::<SHIPS>();
     on_pause(None);
     assert!(got0.is_some(), "CPU 0 refused after CPU 1 took 1 of 4");
     drop((got0, space));

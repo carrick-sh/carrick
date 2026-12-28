@@ -73,6 +73,7 @@ fn the_drain_list_follows_the_cpu() {
             wait_for(&LOOKED);
             FakeCpu::on_another_thread(|| {
                 // SAFETY: this thread's first token, and the other one waits.
+                #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
                 own_errands(&mut unsafe { At::<Top>::enter() }.lend())
             });
             assert_eq!(ENDED.load(SeqCst), 1, "the list stayed with the thread");
