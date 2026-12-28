@@ -172,6 +172,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-inspect"
+version = "0.0.0"
+dependencies = [
+ "carrick-machine",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-kernel"
 version = "0.0.0"
 dependencies = [
@@ -222,6 +230,7 @@ dependencies = [
  "carrick-files",
  "carrick-guest-linux",
  "carrick-hvf",
+ "carrick-inspect",
  "carrick-kernel",
  "carrick-kvm",
  "carrick-linux",
@@ -265,6 +274,7 @@ dependencies = [
 name = "carrick-look"
 version = "0.0.0"
 dependencies = [
+ "carrick-inspect",
  "carrick-machine",
  "carrick-wire",
 ]

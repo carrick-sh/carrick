@@ -13,5 +13,6 @@ linted = ["host", "library"]
 workspace = true
 
 [dependencies]
+carrick-inspect.workspace = true
 carrick-machine.workspace = true
 carrick-wire.workspace = true

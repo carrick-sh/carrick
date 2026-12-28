@@ -25,6 +25,7 @@ carrick-kvm = { path = "crates/carrick-kvm" }
 carrick-ladder = { path = "crates/carrick-ladder" }
 carrick-linux = { path = "crates/carrick-linux" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
+carrick-inspect = { path = "crates/carrick-inspect" }
 carrick-look = { path = "crates/carrick-look" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }

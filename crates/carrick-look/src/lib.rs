@@ -6,5 +6,9 @@
 #![forbid(unsafe_code)]
 
 mod looks;
+mod running;
 
 pub use looks::*;
+pub use running::*;
+
+pub use carrick_inspect::{Call, Cut, KernelId, KernelVa, Stack, StackEnd};

@@ -1,0 +1,17 @@
+[package]
+name = "carrick-inspect"
+description = "Reads a kernel's memory from outside: address spaces, stacks and names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host", "library"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-machine.workspace = true
+carrick-wire.workspace = true
