@@ -248,10 +248,12 @@ fn follow(
         return Err(NoWay::NoAddress);
     }
     let mut table = root.table;
-    for left in (0..4).rev() {
-        let below = PAGE_BITS + LEVEL_BITS * left;
+    // Three levels are below the first table.
+    for (left, below) in [(3, 39), (2, 30), (1, 21), (0, PAGE_BITS)] {
         let nr = (at >> below) & ((1 << LEVEL_BITS) - 1);
-        let slot = table.0.checked_add(nr * size_of::<u64>() as u64);
+        let slot = table
+            .0
+            .checked_add(nr.wrapping_mul(size_of::<u64>() as u64));
         let slot = Gpa(slot.ok_or(NoWay::BadTable)?);
         let entry: u64 = received(|to| memory.read(slot, to)).map_err(NoWay::Memory)?;
         let entry = Entry(entry);
@@ -262,8 +264,9 @@ fn follow(
             Says::Table => table = Gpa(paging.leads_to(entry)),
             Says::Page => {
                 let size = 1_u64 << below;
+                let inside = size.wrapping_sub(1);
                 // A large page has other flags in the low bits of its address.
-                let page = paging.leads_to(entry) & !(size - 1);
+                let page = paging.leads_to(entry) & !inside;
                 let (accessed, dirty) = match paging {
                     Paging::X86 => (entry.has(5), Some(entry.has(6))),
                     Paging::Arm64Upper | Paging::Arm64Lower => {
@@ -271,7 +274,7 @@ fn follow(
                     }
                 };
                 return Ok(Mapped {
-                    at: Gpa(page | at & (size - 1)),
+                    at: Gpa(page | at & inside),
                     page: Gpa(page),
                     size,
                     rights: paging.rights(steps),
@@ -298,11 +301,11 @@ pub fn read_into(
         let here = from.plus(done as u64).ok_or(NoWay::NoAddress)?;
         let to = translate(memory, here)?;
         // A large page is read in pieces of the smallest too.
-        let in_page = index(PAGE - here.at % PAGE);
-        let len = in_page.min(into.len() - done);
+        let in_page = index(PAGE.saturating_sub(here.at % PAGE));
+        let len = in_page.min(into.len().saturating_sub(done));
         let part = into.part(done, len).ok_or(NoWay::NoAddress)?;
         memory.read(to, &part).map_err(NoWay::Memory)?;
-        done += len;
+        done = done.saturating_add(len);
     }
     Ok(())
 }

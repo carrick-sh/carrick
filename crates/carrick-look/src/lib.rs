@@ -5,10 +5,16 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod callers;
+mod looker;
 mod looks;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod running;
 
+pub use callers::*;
+pub use looker::*;
 pub use looks::*;
 pub use running::*;
 
-pub use carrick_inspect::{Call, Cut, KernelId, KernelVa, Stack, StackEnd};
+pub use carrick_inspect::{Call, Cut, KernelId, KernelThread, KernelVa, Stack, StackEnd};

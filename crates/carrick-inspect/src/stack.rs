@@ -21,6 +21,9 @@ impl fmt::Debug for KernelId {
 }
 
 /// Which functions somebody was in, from the innermost one out.
+///
+/// Even a whole one may have fewer calls than the source. If the last thing that a function does is a call, the compiler may leave it first and jump
+/// there. Then nothing in memory knows of it any more, and its own caller comes next here.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stack {
     /// Only what is certain. Nobody ever guesses one.
