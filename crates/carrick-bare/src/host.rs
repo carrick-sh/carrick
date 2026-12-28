@@ -5,7 +5,7 @@ use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, ImageFile, KernelFile, Loaded, Next,
     Roster, Start, Stop, VmConfig, WallTime, crashes, run_cpu, said,
 };
-use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, TraceRing, bytes_of, image::BLOCK, wrong};
 use std::{
     any::Any,
     ffi::OsStr,
@@ -26,7 +26,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RAM: u64 = 64 << 20;
+/// What a test machine has, beside a trace ring for each CPU. The kernel file comes first, then what the loader keeps for both sides, and
+/// the rest is [free](FREE).
+const RAM: u64 = 66 << 20;
+/// At least so much is free, however many CPUs there are, and in a build with planted mistakes too: there the loader keeps a list of places
+/// as well. So a row that needs much memory has it in every build, or in none (`a_big_space_is_written_again` had a page too little in one).
+const FREE: u64 = 48 << 20;
+/// All of it, in whole blocks.
+fn ram_of(cpus: CpuCount) -> u64 {
+    let rings = u64::from(cpus.get()) * size_of::<TraceRing>() as u64;
+    RAM + rings.next_multiple_of(BLOCK)
+}
 
 /// How long a test waits for something before it says that it hangs. That has nothing to do with how long anything should
 /// take: a limit that a test is about is a plain [`Duration`].
@@ -675,8 +685,15 @@ fn run_inner<B: Backend>(
     let kernel = KernelFile::parse(&kernel.file, B::MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
     let rings = Arc::new(Rings(AtomicU64::new(0)));
-    let (vm, facts) =
-        B::create(&VmConfig { cpus, ram: RAM }, own, rings.clone()).expect("a machine");
+    let (vm, facts) = B::create(
+        &VmConfig {
+            cpus,
+            ram: ram_of(cpus),
+        },
+        own,
+        rings.clone(),
+    )
+    .expect("a machine");
     if let Some(file) = image {
         let image = ImageFile::open(file).expect("a file of whole blocks");
         let at = vm.map_image(image).expect("room for one image");
@@ -699,6 +716,11 @@ fn run_inner<B: Backend>(
         "the guest looks there"
     );
     let Loaded { entry, record, own } = loaded;
+    let free = record.ram_base + record.ram_len - record.free_base;
+    assert!(
+        free >= FREE,
+        "a test machine has only {free:#x} bytes free, because the loader keeps more than before: give it more RAM"
+    );
     let mut told = record;
     change(&mut told);
     ram.write(Gpa(entry.record), &[bytes_of(&told)])
