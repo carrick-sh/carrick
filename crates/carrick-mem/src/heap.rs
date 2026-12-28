@@ -339,7 +339,7 @@ impl<S: Sys> Heap<S> {
         let Some(many) = S::with_pocket(many).flatten() else {
             return false;
         };
-        if most == Pieces(0) {
+        if most == Pieces(0) || wrong!(EachPieceGoesToAll) {
             return false;
         }
         if many >= most {

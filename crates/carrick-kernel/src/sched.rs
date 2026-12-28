@@ -201,7 +201,7 @@ impl<S: Sys> ThisCpu<S> {
                 (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
             }
             if wrong!(AnswersThenClears) {
-                self.ground.memory.frames.empty_pocket_if_asked(at)
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
             }
             // First of all, or we'd lose what comes while we look.
             let came = S::take_pending();
@@ -217,7 +217,7 @@ impl<S: Sys> ThisCpu<S> {
             }
             // Whoever wants the pages in this CPU's pocket has noted that before it rang. What has just come back may be among them.
             if !wrong!(AnswersThenClears) {
-                self.ground.memory.frames.empty_pocket_if_asked(at)
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
             }
             let now = S::A::now();
             let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
