@@ -216,8 +216,8 @@ fn release_two_turns<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, 
 
 /// How many gates there are. Two numbers rarely come to the same one, and it does no harm but for a longer look.
 const GATES: usize = 64;
-/// So many are made at once. All of them wouldn't fit on a kernel stack.
-const IN_A_RACK: usize = 4;
+/// So many are made at once, on a kernel stack. All of them wouldn't fit there, and neither would four.
+const IN_A_RACK: usize = 2;
 pub(crate) const RACKS: usize = GATES / IN_A_RACK;
 pub(crate) type Rack<K, P> = [Futex<K, P>; IN_A_RACK];
 pub(crate) fn empty_rack<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>() -> Rack<K, P>
