@@ -17,7 +17,7 @@
 //!
 //! `src/bin/on-linux.rs` does the part that needs root.
 use crate::{
-    facts::{self, Container, Files, Form, Image},
+    facts::{self, Container, Facts, Files, Form, Image},
     folder::Folder,
     programs::{self, Case, TargetArch},
 };
@@ -63,11 +63,13 @@ const GITHUBS: [(&str, &str); 2] = [
     ("RUNNER_ENVIRONMENT", "github-hosted"),
 ];
 
+fn its_facts(case: &Case) -> Option<&'static Facts> {
+    facts::cases().find(|its| its.case.program == case.program && its.case.args == case.args)
+}
 /// Why real Linux runs this case in Docker, or None if it needs no container. **There is one list,** and it's in the facts of each program:
 /// [`Facts::container`](facts::Facts::container). Two sorts of cases are on it without a word of their own.
 pub fn needs_a_container(case: &Case) -> Option<Container> {
-    let is_it = |its: &Case| its.program == case.program && its.args == case.args;
-    let Some(its) = facts::cases().find(|its| is_it(&its.case)) else {
+    let Some(its) = its_facts(case) else {
         return Some(Container::Otherwise(NO_FACTS));
     };
     match its.case.files {
@@ -80,6 +82,17 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
     let as_process_1 = (its.otherwise_in_a_child)
         .filter(|_| case.form == Form::First && !wrong!(ProcessOneIsNothingSpecial));
     its.container.or(as_process_1.map(Container::Otherwise))
+}
+/// Whether the answer of this very case says if its facts have [`Container::Otherwise`] for nothing. Without that word all its forms would
+/// be one program, and compared with the record of a child if there is such a one.
+pub fn shows_whether_it_needs_one(case: &Case) -> bool {
+    its_facts(case).is_some_and(|its| match its.container {
+        None | Some(Container::Never(_) | Container::Official) => false,
+        Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {
+            Some(_) => case.form == Form::Child,
+            None => case.form == Form::First,
+        },
+    })
 }
 /// A program that only checks the runner. Its test says itself how it runs.
 const NO_FACTS: &str = "it has no facts, so nobody has looked at what it does";

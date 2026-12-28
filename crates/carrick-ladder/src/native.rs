@@ -1316,8 +1316,8 @@ impl Linux {
         self.run_as(Way::InAContainer, case, RUN_TIMEOUT)
     }
     /// Once without one, though its facts say that it says something else then. It's an error if nobody may try that.
-    pub fn run_without_a_container(&self, case: &Case) -> io::Result<RunDigest> {
-        self.run_as(Way::WithoutAContainer, case, RUN_TIMEOUT)
+    pub fn run_without_a_container(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
+        self.run_as(Way::WithoutAContainer, case, most)
     }
     /// An error if this case doesn't belong where its facts put it. `run` is what it said there. This asks only where a case may run
     /// without a container, and each question costs one run.
@@ -1351,17 +1351,19 @@ impl Linux {
                 ))
             }
             Some(Container::Never(_) | Container::Official) => Ok(()),
-            // One question is enough: as a child it is compared with a record of its own.
-            Some(Container::Otherwise(_)) if case.form != Form::First => Ok(()),
-            Some(Container::Otherwise(why)) => match self.run_without_a_container(case) {
-                Ok(here) if here == *run => wrong(format!(
-                    "it says the same without a container, so its facts don't have to say {why:?}"
-                )),
-                Ok(_) => Ok(()),
-                // It waits for what only a container has.
-                Err(why) if why.kind() == io::ErrorKind::TimedOut => Ok(()),
-                Err(why) => Err(why.into()),
-            },
+            // If it's here only because it is otherwise as process 1, its two records say that already.
+            Some(Container::Otherwise(_)) if !directly::shows_whether_it_needs_one(case) => Ok(()),
+            Some(Container::Otherwise(why)) => {
+                match self.run_without_a_container(case, RUN_TIMEOUT) {
+                    Ok(here) if here == *run => wrong(format!(
+                        "it says the same without a container, so its facts don't have to say {why:?}"
+                    )),
+                    Ok(_) => Ok(()),
+                    // It waits for what only a container has.
+                    Err(why) if why.kind() == io::ErrorKind::TimedOut => Ok(()),
+                    Err(why) => Err(why.into()),
+                }
+            }
         }
     }
     fn run_as(&self, way: Way, case: &Case, most: Duration) -> io::Result<RunDigest> {

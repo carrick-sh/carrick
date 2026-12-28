@@ -26,10 +26,10 @@ mod linux {
         fs::{self, File},
         io::{self, Read, Seek},
         os::{
-            fd::AsRawFd,
+            fd::{AsFd, AsRawFd},
             unix::{
                 ffi::OsStrExt,
-                fs::{PermissionsExt, chroot},
+                fs::{FileTypeExt, PermissionsExt, chroot, fchown},
                 process::{CommandExt, ExitStatusExt},
             },
         },
@@ -102,7 +102,13 @@ mod linux {
             fs::create_dir_all(root.join(folder))?
         }
         for (path, text) in directly::added() {
-            fs::write(root.join(path), text)?
+            let path = root.join(path);
+            fs::write(&path, text)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it stands for a file of Docker's, and nobody runs it"
+            )]
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644))?
         }
         let null = root.join("dev/null");
         if null.symlink_metadata().is_ok() {
@@ -205,6 +211,7 @@ mod linux {
         program: &OsStr,
         args: &[&OsStr],
     ) -> io::Result<u8> {
+        pipes_are_roots()?;
         mounts(root, ear)?;
         let group = Group::new(name)?;
         let procs = File::options()
@@ -241,6 +248,18 @@ mod linux {
                 "signal {signal:?} ended the starter"
             ))),
         }
+    }
+    /// Docker makes the pipes for the input and the output, so they belong to root. Here somebody else has made them.
+    fn pipes_are_roots() -> io::Result<()> {
+        let (input, output, errors) = (io::stdin(), io::stdout(), io::stderr());
+        for fd in [input.as_fd(), output.as_fd(), errors.as_fd()] {
+            let its = File::from(fd.try_clone_to_owned()?);
+            // Nothing else changes its owner: the null device is the machine's.
+            if its.metadata()?.file_type().is_fifo() {
+                fchown(its, Some(0), Some(0))?
+            }
+        }
+        Ok(())
     }
     /// What the program finds as its files. This process has mounts of its own for that, and they go with it: mount_namespaces(7).
     ///

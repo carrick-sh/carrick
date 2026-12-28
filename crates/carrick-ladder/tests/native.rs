@@ -815,15 +815,16 @@ fn without_a_container_a_program_finds_the_same() {
                 "NOT CHECKED: only GitHub's machines run a program without a container"
             );
         }
+        const MOST: std::time::Duration = std::time::Duration::from_secs(60);
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("our programs");
         let surroundings = Case::plain("surroundings");
         let run = linux
-            .run_without_a_container(&surroundings)
+            .run_without_a_container(&surroundings, MOST)
             .expect("it runs");
         assert_eq!(run.status, RecordStatus::Exited(0));
         let found = run.stdout.expect("text");
-        // It isn't process 1, and it leads a session and a group of its own. A filter refuses it some signals.
+        // It isn't process 1, and it is in the session of whoever has started it. A filter refuses it some signals.
         let is_a_number = |line: &str| {
             let others = ["pid ", "parent ", "group ", "session "];
             others.iter().any(|name| {
@@ -846,8 +847,9 @@ fn without_a_container_a_program_finds_the_same() {
                 .to_owned()
         };
         assert_ne!(number("pid "), "1");
-        assert_eq!(number("pid "), number("session "));
-        assert_eq!(number("pid "), number("group "));
+        // Whoever has started it leads the session, and does nothing else.
+        assert_eq!(number("parent "), number("session "));
+        assert_eq!(number("parent "), number("group "));
 
         // Whoever could end the machine is refused, and the check of the list notices a wrong place on it.
         let named = |name| {
@@ -857,16 +859,14 @@ fn without_a_container_a_program_finds_the_same() {
                 .expect("one of ours")
         };
         let never = linux
-            .run_without_a_container(&named("kills"))
+            .run_without_a_container(&named("kills"), MOST)
             .expect_err("it signals process 1");
         assert!(
             never.to_string().contains("never runs without a container"),
             "{never}"
         );
         let hello = named("hello");
-        let run = linux
-            .run(&hello, std::time::Duration::from_secs(60))
-            .expect("it runs");
+        let run = linux.run(&hello, MOST).expect("it runs");
         linux
             .is_where_it_belongs(&hello, &run, true)
             .expect("it says the same in both");
@@ -878,14 +878,85 @@ fn without_a_container_a_program_finds_the_same() {
             .is_where_it_belongs(&hello, &other, true)
             .expect_err("a container gives another answer");
         assert!(why.in_words().contains("`Container::Never`"), "{why:?}");
-        // As if a container had said what it says without one.
-        let run = linux
-            .run_without_a_container(&named("pidnsroot"))
-            .expect("it ends");
+        // As if a container had said what it says without one. As a child it asks whether its parent is process 1.
+        let asks = named("pidnsroot").in_a_child();
+        let run = linux.run_without_a_container(&asks, MOST).expect("it ends");
         let why = linux
-            .is_where_it_belongs(&named("pidnsroot"), &run, false)
+            .is_where_it_belongs(&asks, &run, false)
             .expect_err("it is on the list for nothing");
         assert!(why.in_words().contains("without a container"), "{why:?}");
+    }
+}
+
+/// Whoever runs without a container can't end anybody else, and ends itself with all that it has begun.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_a_run_stays_by_itself() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly,
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        use std::{io::ErrorKind, time::Duration};
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let asks = |name, args, seconds| {
+            let case = Case {
+                name,
+                args,
+                ..Case::plain("asks")
+            };
+            linux.run_without_a_container(&case, Duration::from_secs(seconds))
+        };
+        // kill(2) with the signal 0 sends nothing, also if nobody refuses it: to number 1, and to everybody.
+        let run = asks(
+            "signals nobody",
+            match arch {
+                TargetArch::X86_64 => &["call:3e,1,0", "call:3e,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:81,1,0", "call:81,ffffffffffffffff,0"],
+            },
+            60,
+        );
+        let refused = format!("-{}\n", directly::REFUSED);
+        assert_eq!(run.expect("it runs").stderr, Some(refused.repeat(2)));
+
+        // A child of it sleeps for ever: ppoll without descriptors and without a limit.
+        let hangs = asks(
+            "hangs directly",
+            match arch {
+                TargetArch::X86_64 => &["child:1", "call:10f"],
+                TargetArch::Aarch64 => &["child:1", "call:49"],
+            },
+            2,
+        );
+        let why = hangs.expect_err("it never ends");
+        assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
+        // Linux removes no cgroup that has somebody in it: cgroups(7).
+        let groups = std::fs::read_dir("/sys/fs/cgroup/carrick-ladder").expect("of all runs");
+        let left: Vec<_> = groups
+            .map(|group| group.expect("one of them").file_name())
+            .filter(|name| name.to_string_lossy().ends_with("hangs directly"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        // 2 GB, and all of its pages at once.
+        let takes = asks(
+            "takes much",
+            match arch {
+                TargetArch::X86_64 => &["call:9,0,80000000,3,8022,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:de,0,80000000,3,8022,ffffffffffffffff,0"],
+            },
+            60,
+        );
+        let why = takes.expect_err("it has 1 GB").to_string();
+        assert!(why.starts_with("takes much was killed: "), "{why}");
     }
 }
 
