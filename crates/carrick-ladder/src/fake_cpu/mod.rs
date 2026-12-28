@@ -942,9 +942,11 @@ impl FakeCpu {
         back.expect("a panic ends the process")
     }
 }
-/// The frames of the stack at each place, until a flush after its end is over.
-/// How often a CPU has taken the kernel's lock.
+/// How often a CPU has taken a spinlock: the kernel's, or an object's own.
 static LOCKS: AtomicU64 = AtomicU64::new(0);
+/// How often that was the kernel's.
+static KERNELS_LOCKS: AtomicU64 = AtomicU64::new(0);
+/// The frames of the stack at each place, until a flush after its end is over.
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
@@ -1177,8 +1179,11 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
-    fn has_the_lock() {
+    fn has_the_lock(of: LockOf) {
         LOCKS.fetch_add(1, Relaxed);
+        if of == LockOf::TheKernel {
+            KERNELS_LOCKS.fetch_add(1, Relaxed);
+        }
     }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)
