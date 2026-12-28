@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::named::{
-        LEFT_OUT, NewCase, case_of, check_new_cases, never_run, new_cases,
+        LEFT_OUT, NewCase, NewCases, case_of, check_new_cases, never_run, new_cases,
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
@@ -134,7 +134,6 @@ fn main() -> ExitCode {
     let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
         None => {}
-        Some(_) if lane.is_some() || part.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") if since.is_some() => {
             for (name, why) in &reached {
@@ -144,7 +143,7 @@ fn main() -> ExitCode {
                 }
             }
             alone.iter().for_each(|test| println!("healthy {test}"));
-            for NewCase { test, case } in new_cases(&new, arch, Part::All) {
+            for NewCase { test, case } in new_cases(&new, arch, Part::All).ours {
                 println!("new     {test}, {case}")
             }
             return ExitCode::from(u8::from(!wrong.is_empty()));
@@ -179,14 +178,8 @@ fn main() -> ExitCode {
             };
             return outcome(all.len(), None, &check(&all, "miri", &run));
         }
-        Some(other) => {
-            let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
-            let lanes = lanes.join(", ");
-            eprintln!(
-                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {other:?}"
-            );
-            return ExitCode::FAILURE;
-        }
+        // `Asked` knows no others.
+        Some(_) => assert!(lane.is_some() || part.is_some() || asked.as_deref() == Some(ARM_LINUX)),
     }
     // Only what shows nowhere else, or it would take hours.
     let on_arm_linux = asked.as_deref() == Some(ARM_LINUX);
@@ -231,7 +224,10 @@ fn main() -> ExitCode {
     let all = share(all, ours, SLOW);
     // The parts share these too.
     let alone = ours.of(alone);
-    let mut new_ones = new_cases(&new, arch, ours);
+    let NewCases {
+        ours: mut new_ones,
+        of_all,
+    } = new_cases(&new, arch, ours);
     // Whoever tries only some mistakes tries only what these ask for.
     let is_named = |test| {
         all.iter()
@@ -327,7 +323,8 @@ fn main() -> ExitCode {
     };
     // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
     let its_limit = LIMIT.time() * 4;
-    let mut broken = check_new_cases(&new_ones, |new| {
+    let say = |line: &str| println!("{line}");
+    let mut broken = check_new_cases(&new_ones, say, |new| {
         run_built(
             &binaries,
             new.test,
@@ -349,6 +346,7 @@ fn main() -> ExitCode {
         let schedule = Schedule {
             cpu,
             workers,
+            on_github: carrick_ladder::directly::is_possible(),
             is_vm: &is_vm,
         };
         check_scheduled(&all, &schedule, &run)
@@ -366,6 +364,7 @@ fn main() -> ExitCode {
         }
     }
     report.errors.append(&mut wrong);
+    report.new_cases = (new_ones.len(), of_all);
     let part = only.as_deref().map(|only| (only, all.len()));
     if report.not_tried > 0 {
         println!(
@@ -490,14 +489,7 @@ fn outcome(
     }
     match only {
         None => println!("\nOf {whole}: {report}"),
-        Some((only, tried)) => println!(
-            "\nNOT A WHOLE RUN, only the {only}: {tried} of {whole} mistakes. {} noticed, {} left out for another \
-             CPU, {} wrong. The other {} belong to others, and a landing tries them.",
-            report.noticed.len(),
-            report.left_out.len(),
-            report.errors.len(),
-            whole - tried,
-        ),
+        Some((only, tried)) => println!("\n{}", report.of_a_part(only, tried, whole)),
     }
     if report.errors.is_empty() {
         ExitCode::SUCCESS

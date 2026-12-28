@@ -44,8 +44,7 @@ fn one_is_killed(mut two: Movable<2>, there: u64) {
     say(b"  its end ", two.kills(0).into());
     let [sleep] = two.places([there]);
     say(b"  so many sleep there ", sleep);
-    let woken = until_woken(1, || wake(there, 0, 1));
-    say(b"  a wake for one reaches ", woken);
+    two.wakes(b"  a wake for one reaches ", [there], || wake(there, 0, 1));
     two.answers()
 }
 fn killed() {
