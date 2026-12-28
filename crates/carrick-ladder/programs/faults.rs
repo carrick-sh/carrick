@@ -360,8 +360,9 @@ fn memory(path: &CStr) {
     a_child(b"  it reads them", || reads_eight(next - 7));
 }
 
-/// A program's addresses end long before this one, and the kernel's begin long after it.
-const NEITHER: u64 = 1 << 52 | INSIDE;
+/// A program's addresses end before this one, and the kernel's begin behind it. An x86-64 with five levels of tables has 57 bits for an
+/// address, so bit 52 would be in a program's half there. An arm64 ignores the top byte, so it can't be bit 62 there.
+const NEITHER: u64 = 1 << if cfg!(target_arch = "x86_64") { 62 } else { 52 } | INSIDE;
 #[cfg(target_arch = "x86_64")]
 fn instructions() {
     title(b"an address in neither half");

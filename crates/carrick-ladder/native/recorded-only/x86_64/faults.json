@@ -1,7 +1,7 @@
 {
   "program": "faults",
   "arch": "x86_64",
-  "program_sha256": "6f5b44ce1175050b082ff425f473f635410aa9cc024041263a45786cb2be89ed",
+  "program_sha256": "5da9721edd7b8ec826d5d8878e78e4efa38a1dd439431f60949a335065e35df7",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "588bde7f58271f09a1f14edd03e1b88b10892b22fe41a3ee89be12522b6fb0a9",
+    "by_sha256": "169045aeb781a4f7e7d75bf8ad6892b66b23ba54d92c725519734b27e049bbc0",
     "noticed": [
       1,
       3,
