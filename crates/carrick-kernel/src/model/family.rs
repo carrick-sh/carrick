@@ -12,9 +12,7 @@ use crate::*;
 use carrick_arch::Pages;
 use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{
-    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
-};
+use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
 use std::{any::Any, cell::RefCell};
 
@@ -78,22 +76,11 @@ pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
 
 pub struct Kin<S: Sys> {
     families: Families<S>,
-    /// A new thread is committed under this. No scenario about threads asks for their numbers.
+    /// A new thread is committed under this. No scenario here asks for a thread's number.
     threads: Locked<Nothing, FamilyL, S>,
-    never: Gate<Nothing, ObjectL, S>,
     roles: Pool<Its<S>>,
 }
 struct Nothing;
-impl State for Nothing {
-    type Shared = ();
-    type Want = ();
-    type Got = ();
-    const NAME: &'static str = "what never comes";
-    fn ready(&self, _: &(), (): &()) -> bool {
-        false
-    }
-    fn take(&mut self, _: &(), (): &()) {}
-}
 impl Law for Nothing {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -125,7 +112,6 @@ pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoM
     let kin = Kin {
         families: Families::new(),
         threads: Locked::new(Nothing),
-        never: Gate::new(Nothing),
         roles: Pool::new::<S>(),
     };
     kinds.add(at, kin)
@@ -219,12 +205,6 @@ impl<S: Sys> Its<S> {
     pub fn gets_a_sibling(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Ref<Thread<S>> {
         let ready = self.sibling(cx, program);
         self.adds(cx, ready).expect("nobody ends it")
-    }
-    /// Only a kill ends this.
-    pub fn sleeps(&self, cx: &mut Cx<'_, S>) {
-        let never = &self.kin.never;
-        let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
-        assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
     }
     /// As `wait4` and `waitid` wait.
     pub fn waits(&self, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
