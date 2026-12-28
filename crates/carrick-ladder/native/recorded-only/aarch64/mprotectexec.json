@@ -1,0 +1,39 @@
+{
+  "program": "mprotectexec",
+  "arch": "aarch64",
+  "program_sha256": "a7b1aa6948ef920f916fe7f6757dbd11e396ebd180b6c6dc079275412c7f94a3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 160,
+  "stdout_sha256": "4dc419f1ef57533e8d78192839310c3b41cd0df08f25dc1c6751c30305c10790",
+  "stdout": "nonexec_mmap_faults=true\nexec_mmap_fetch_allowed=true\nmprotect_drop_exec_faults=true\nmprotect_add_exec_fetch_allowed=true\nmprotect_exec_only_fetch_allowed=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cf3ff560afa6eb47db348c5eea912f6432be7aa1f8a2b1c62bb096de15840cb0",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
