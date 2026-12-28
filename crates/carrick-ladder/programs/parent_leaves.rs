@@ -132,13 +132,16 @@ fn somebody_is_lost() -> bool {
     let parent = all().parent.load(Ordering::SeqCst) as u64;
     let args = [P_PID, parent, &raw mut news as u64, WITHOUT_TAKING, 0];
     // It has ended, and not with 0.
-    let is_wrong = call(WAITID, args) == 0 && news[2] != 0 && news[6] != 0;
+    must(call(WAITID, args));
+    let is_wrong = news[2] != 0 && news[6] != 0;
     is_wrong || all().lost.load(Ordering::SeqCst) != 0
 }
 /// If it takes ten seconds, something else is wrong, and this stops too.
 #[track_caller]
 fn soon(is_so: impl Fn() -> bool) {
     let end = time_by(MONOTONIC) + 10_000_000_000;
+    // Once in any case, or it would be luck whether anybody notices that the call is refused.
+    somebody_is_lost();
     until(|| is_so() || somebody_is_lost() || time_by(MONOTONIC) > end);
     if !is_so() {
         // The others go on to their ends.
