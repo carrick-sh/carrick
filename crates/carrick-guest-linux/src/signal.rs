@@ -29,8 +29,9 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, Nth, Numbered, OfProcess, Rest, SOMEBODY_RUNS, Sent, SentToMany,
-    ThreadPlace, To, Unwritten, Whose, goes_on_at_once, others_go_first, until_a_signal,
+    Budget, ForThread, FromAChild, ItsPlace, Nth, Numbered, OfProcess, Rest, SOMEBODY_RUNS, Sent,
+    SentToMany, ThreadPlace, To, Unwritten, Whose, goes_on_at_once, others_go_first,
+    until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 

@@ -2,10 +2,7 @@
 //! who may run. The locks and all else that two CPUs share are `carrick-sync`'s, from `platform.rs`.
 //!
 //! The memory is `carrick-mem`'s own. No program has a page, but in the one scenario that says so: [`have_pages`].
-use super::{
-    family::Program,
-    platform::{Loom, Seat, cpu, join, top},
-};
+use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
     Add, CpuSet, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId,
     drain_here, time::Times, trace::count,
@@ -137,7 +134,8 @@ struct Home<S: Sys> {
     pockets: [UnsafeCell<Pocket<S>>; CPUS],
     pocket_limit: Cell<Pages>,
     kernel: OnceCell<&'static Kernel<S>>,
-    program: OnceCell<Program<S>>,
+    /// In the terms of its personality.
+    program: OnceCell<Box<dyn Any>>,
     /// What was out before there was any program.
     before: Cell<[u64; 3]>,
     /// The other CPUs, until somebody waits for them.
@@ -157,9 +155,15 @@ pub fn kernel<const ONE: bool>() -> &'static Kernel<Loom<ONE>> {
     home().kernel.get().expect("`start` made it")
 }
 
-/// What the launch starts. A program is a function here, and a [`Launch`](crate::Launch) has only bytes.
-pub fn first_program<S: Sys>() -> &'static OnceCell<Program<S>> {
-    &home().program
+/// The launch starts this. A program is a function here, and a [`Launch`](crate::Launch) has only bytes.
+pub fn starts_with<S: Sys>(program: impl Any) {
+    let twice = home::<S>().program.set(Box::new(program));
+    assert!(twice.is_ok(), "there is one launch in each order")
+}
+/// For the personality that the launch has asked.
+pub fn first_program<S: Sys, P: Any + Copy>() -> P {
+    let program = home::<S>().program.get().and_then(|it| it.downcast_ref());
+    *program.expect("`starts_with` had one for this personality")
 }
 
 /// A machine for this order. Whoever calls this is its first CPU.

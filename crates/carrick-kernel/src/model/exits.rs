@@ -120,7 +120,7 @@ pub fn all_but_leave<const ONE: bool>() -> Vec<Leaves> {
     })
 }
 /// Here and now.
-fn leaves(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
+pub fn leaves(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
     now(&mut top().lend());
     rest
 }
