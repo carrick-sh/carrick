@@ -1,11 +1,11 @@
 {
   "program": "wait4_threads",
   "arch": "x86_64",
-  "program_sha256": "084c51433d5b437148291a6798de9ca2ae33f7139804746dfbe683edd440f102",
+  "program_sha256": "f2f75448d6f80fefce6fcf242c80291855b8e3e63801b44f5ba8016ca8a57ff0",
   "args": [
     "crowd"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c974976dceaab24bc08088b3b44392d9849510e0aeb854cb538ef3487598df25",
+    "by_sha256": "095caf9b3ea3e2ea7ee892ee125309ac9620b0bfde9c5dd924cfa68dc325e97a",
     "noticed": [
       0,
       1,

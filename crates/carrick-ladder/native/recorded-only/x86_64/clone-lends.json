@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "f31356bf4ea46ae78c0c8cd8b7435ebd7540eb2fabf7170df01f6842e691e068",
+  "program_sha256": "c7dc63947ad3792b7a434ded77c57bc8d173fda399609292bd42dfb16ef084bb",
   "args": [
     "lends"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f0e5b2029c5165d60b52c95b237b67c9a9daa3a5c530d9e255a1ec785bce219c",
+    "by_sha256": "210698c4088e117b37adb9505a871dcda06818107381348113581ddf28ad879d",
     "noticed": [
       1,
       3,

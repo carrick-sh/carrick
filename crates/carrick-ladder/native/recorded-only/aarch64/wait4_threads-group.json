@@ -1,0 +1,42 @@
+{
+  "program": "wait4_threads",
+  "arch": "aarch64",
+  "program_sha256": "ab42ba2871247d2dba66a94d8a68d5ad3adaddba56ef26128f79fffeec45b70d",
+  "args": [
+    "group"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 213,
+  "stdout_sha256": "42f0d8198ed6db2b159a7a014ccd5c476575c018c8879172e0eaec1ecfe0659e",
+  "stdout": "five threads, and one sleeps with __WNOTHREAD for a group\n  the third one sleeps, and its child goes to another group. Another thread's child of the old group ends\n    it has heard of that 0\n    it gets its own 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8a96adf4ce413e2672cbb8de15d0d93e10d0c6bf32bf6cd05acf6426d9755db6",
+    "noticed": [
+      59,
+      63,
+      64,
+      95,
+      98,
+      113,
+      124,
+      129,
+      154,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

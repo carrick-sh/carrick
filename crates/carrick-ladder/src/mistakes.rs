@@ -207,6 +207,10 @@ carrick_wire::mistakes! {
     /// Every CPU sets CPU 0's alarm.
     OneAlarmForAll => ["carrick-ladder each_cpu_has_an_alarm_of_its_own"
         says "it has another's alarm"];
+    /// Two CPUs start the clock at once, and the first looks at `stands` and `clock` outside the lock in two steps.
+    /// It waits in between until the other has started the clock, so it mistakes a running clock for a stopped one.
+    AClockStartsInTwoSteps => ["carrick-ladder two_cpus_start_the_clock_together"
+        says "a clock that was stopped cannot run again"];
     /// A machine is over once its CPUs have finished, whatever they still have to do for each other.
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
     /// The same if an alarm is due, and the clock hasn't said so yet.
@@ -283,6 +287,9 @@ carrick_wire::mistakes! {
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
+    /// A mistake brings a test that a new program needs, and the runner runs all cases of that program a second time. So a part of a quick run
+    /// takes longer than it may.
+    ANewProgramRunsTwice => ["carrick-ladder named::tests::whoever_tries_a_new_program_does_it_once" says "a mistake brings it, and it runs twice"];
     /// All places of a long case take longer than a test may, and a pull request that changes it runs into the limit.
     ALongOneRunsAlone => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "a long one would run into the limit"];
     /// A run has tried a quarter of a case's places, and its last words don't say so.
