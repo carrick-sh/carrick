@@ -1,0 +1,27 @@
+#!/bin/sh
+# Stands in front of the real `docker` for `a_container_that_never_started_gets_a_new_one` in ../native.rs. The file `left` in
+# $CARRICK_DOCKER_GIVES_UP has a letter for each container that is still to be given up. For those it says what Docker said in #5143, and
+# the container never starts. The real one does everything else.
+set -eu
+here=$CARRICK_DOCKER_GIVES_UP
+why='failed to create task for container: DeadlineExceeded: failed to create shim task: context deadline exceeded'
+case "$1" in
+start)
+    left=$(cat "$here/left")
+    if [ -n "$left" ]; then
+        printf %s "${left#?}" >"$here/left"
+        : >"$here/failed"
+        echo "Error response from daemon: $why" >&2
+        exit 1
+    fi
+    ;;
+inspect)
+    if [ -e "$here/failed" ]; then
+        rm "$here/failed"
+        echo "0001-01-01T00:00:00Z false $why"
+        exit
+    fi
+    ;;
+esac
+PATH=${PATH#*:}
+exec docker "$@"

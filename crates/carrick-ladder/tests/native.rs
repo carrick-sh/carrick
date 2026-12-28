@@ -1684,11 +1684,12 @@ fn a_container_that_never_started_gets_a_new_one() {
             native::{Linux, RecordStatus},
             programs::{Case, TargetArch},
         };
-        use std::{env, fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+        use std::{env, fs, process::Command, time::Duration};
 
         const NAME: &str = "a_container_that_never_started_gets_a_new_one";
         const GIVES_UP: &str = "CARRICK_DOCKER_GIVES_UP";
-        if let Ok(times) = env::var(GIVES_UP) {
+        const TIMES: &str = "CARRICK_GIVES_UP_SO_OFTEN";
+        if let Ok(times) = env::var(TIMES) {
             // This process has another `docker`.
             let arch = TargetArch::host().expect("supported Linux architecture");
             let linux = Linux::new(arch).expect("a container with our programs");
@@ -1706,43 +1707,16 @@ fn a_container_that_never_started_gets_a_new_one() {
             }
             return;
         }
-        // It says what Docker said in #5143, so many times, and has the real one do everything else.
-        const DOCKER: &str = r#"#!/bin/sh
-here=$(dirname "$0")
-why='failed to create task for container: DeadlineExceeded: failed to create shim task: context deadline exceeded'
-case "$1" in
-start)
-    if [ -s "$here/left" ]; then
-        read -r left <"$here/left"
-        echo "${left#?}" >"$here/next"
-        if [ -n "$left" ]; then
-            mv "$here/next" "$here/left"
-            : >"$here/failed"
-            echo "Error response from daemon: $why" >&2
-            exit 1
-        fi
-    fi ;;
-inspect)
-    if [ -e "$here/failed" ]; then
-        rm "$here/failed"
-        echo "0001-01-01T00:00:00Z false $why"
-        exit
-    fi ;;
-esac
-PATH=${PATH#*:}
-exec docker "$@"
-"#;
         for (times, left) in [("1", "x"), ("2", "xx")] {
             let folder = Folder::new("gives-up").expect("a folder");
-            let docker = folder.join("docker");
-            fs::write(&docker, DOCKER).expect("a script");
-            fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("a program");
-            fs::write(folder.join("left"), format!("{left}\n")).expect("a file");
+            fs::write(folder.join("left"), left).expect("a file");
+            let docker = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gives_up");
             let path = env::var("PATH").expect("where programs are");
             let ran = Command::new(env::current_exe().expect("this test"))
                 .args(["--exact", NAME, "--nocapture"])
-                .env(GIVES_UP, times)
-                .env("PATH", format!("{}:{path}", folder.display()))
+                .env(GIVES_UP, &*folder)
+                .env(TIMES, times)
+                .env("PATH", format!("{docker}:{path}"))
                 .output()
                 .expect("this test once more");
             let said = String::from_utf8_lossy(&ran.stderr);
