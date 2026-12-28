@@ -402,6 +402,9 @@ carrick_wire::mistakes! {
     LocksTheOneLockTwice => [
         "carrick-sync model::locks::ships::a_level_inside_another"
             says "a thread sleeps for ever"];
+    /// Whoever holds a gate is told that somebody stands in line there, and it's only itself.
+    AHolderIsALine => ["carrick-sync a_line_is_at_its_own_gate"
+        says "it stands in line at the other gate"];
     /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
     TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::ships::written_before_the_first_hold"
         says "it didn't stop"];
@@ -422,6 +425,8 @@ carrick_wire::mistakes! {
         "carrick-sync model::objects::many::object_withdrawn_while_granted"
             says "O1: a token was lost or made up",
         "carrick-sync many_locks"
+            says "I4: tokens: ",
+        "carrick-sync the_locks_that_ship"
             says "I4: tokens: "];
     /// The node keeps nobody alive.
     NodeTakesNoCount => ["carrick-sync model::objects::many::object_kept_alive_while_enrolled"

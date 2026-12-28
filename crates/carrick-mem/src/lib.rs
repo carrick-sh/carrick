@@ -150,7 +150,8 @@ pub trait Sys: Platform {
         }
     }
 }
-/// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
-/// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a
-/// fork copies 64 of 524,288 descriptors.
+/// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. Most of the kernel's are one lock, so every other CPU may be
+/// waiting meanwhile. Each object has a lock of its own ([`is_apart`](carrick_sync::is_apart)), and the same limit: whoever wants
+/// that object waits. If the kernel's lock is held around it, its steps count for both. On a machine of today the limit is about 15 us.
+/// The most that we know of is 4,885: a fork copies 64 of 524,288 descriptors.
 pub const STEPS_IN_ONE_HOLD: u32 = 6_000;
