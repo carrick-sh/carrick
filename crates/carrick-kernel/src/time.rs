@@ -4,7 +4,7 @@
     clippy::disallowed_types,
     reason = "these are the wall clock's: its partner is the host, and `WallClock` has the order"
 )]
-use crate::{ClockFace, ClockPage, Cx, Kernel};
+use crate::{ClockFace, ClockPage, Cx, Kernel, Thread};
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
 use carrick_sync::{At, Gate, ObjectL, Platform, State, Top};
@@ -290,14 +290,41 @@ impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
 impl<S: Sys> Cx<'_, S> {
     /// What time it is. If the program has a page with the time, this is never earlier than what it has read there.
     pub fn now(&self) -> Now {
-        let (kernel, page) = (self.kernel(), self.process().clock);
-        let now = kernel.counter();
-        kernel.times.at(page.map_or(now, |page| page.now(now)))
+        self.kernel().times.at(self.thread().counter())
     }
     /// So much later than [`now`](Self::now), for a wait of this program.
     pub fn moment_after(&self, time: Duration) -> Moment {
         let (kernel, page) = (self.kernel(), self.process().clock);
         kernel.times.moment_after(page, kernel.counter(), time)
+    }
+    /// How long it is until then. `None` if it has come. If the program has read that moment in its page, or a later one, it has.
+    pub fn left_until(&self, then: Moment) -> Option<Duration> {
+        let kernel = self.kernel();
+        let now = if wrong!(AMomentInThePageHasntCome) {
+            kernel.counter()
+        } else {
+            self.thread().counter()
+        };
+        let left = then.0.checked_sub(now.since_zero(kernel.times.hz));
+        let left = left.filter(|left| !left.is_zero());
+        if left.is_none() {
+            kernel.has_come(|| kernel.deadline(then))
+        }
+        left
+    }
+    /// When the wall clock reaches `wall` for this program, and by which setting: [`Kernel::arm_wall_wait`] asks the same.
+    pub fn wall_deadline(&self, wall: WallTime) -> (WallDeadline, WallVersion) {
+        self.kernel().wall_deadline(self.thread(), wall)
+    }
+}
+impl<S: Sys> Thread<S> {
+    /// This CPU's counter, for the thread that runs here. If its program has a page with the time, this is never less than what it has read
+    /// there. Whatever the kernel tells a program about the time begins with this.
+    fn counter(&self) -> Ticks {
+        let now = self.kernel().counter();
+        let program = self.program.as_ref();
+        let page = program.and_then(|program| program.process.clock);
+        page.map_or(now, |page| page.now(now))
     }
 }
 impl<S: Sys> Kernel<S> {
@@ -334,20 +361,15 @@ impl<S: Sys> Kernel<S> {
         let now = self.now();
         Moment::since_zero(now.since_zero.saturating_add(wall.since(now.wall)))
     }
-    /// How long it is until then. `None` if it has come.
-    pub fn left_until(&self, then: Moment) -> Option<Duration> {
-        let left = then.0.checked_sub(self.now().since_zero);
-        let left = left.filter(|left| !left.is_zero());
-        if left.is_none() {
-            self.has_come(|| self.deadline(then))
-        }
-        left
-    }
     /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
     /// worked out with, using a single reading of the counter so a slowing or stepping clock
-    /// cannot make a sleep end early.
-    pub fn wall_deadline(&self, wall: WallTime) -> (WallDeadline, WallVersion) {
-        let now = self.counter();
+    /// cannot make a sleep end early. If `thread`'s program has read a time in its page, then that one has come.
+    fn wall_deadline(&self, thread: &Thread<S>, wall: WallTime) -> (WallDeadline, WallVersion) {
+        let now = if wrong!(AWallTimeInThePageHasntCome) {
+            self.counter()
+        } else {
+            thread.counter()
+        };
         let (setting, version) = if wrong!(WallIsForgotten) {
             (Setting::always(WallTime(0)), WallVersion(0))
         } else {
@@ -360,7 +382,7 @@ impl<S: Sys> Kernel<S> {
         (when, version)
     }
     /// Registers the calling thread as a wall-clock sleeper and executes the full fence pairing
-    /// with the host's [`WallClock::has_waiters`]. Must be called before [`wall_deadline`](Self::wall_deadline).
+    /// with the host's [`WallClock::has_waiters`]. Must be called before [`Cx::wall_deadline`].
     pub fn enter_wall_wait(&self) -> WallWaitGuard<'_> {
         self.times.wall.enter_wait();
         WallWaitGuard(self.times.wall)
@@ -375,32 +397,32 @@ impl<S: Sys> Kernel<S> {
     pub fn enrol_wall_wait<H: carrick_sync::Level>(
         &self,
         at: &mut At<'_, H>,
-        thread: &carrick_mem::Ref<crate::Thread<S>>,
+        thread: &carrick_mem::Ref<Thread<S>>,
         version: WallVersion,
     ) -> bool {
         WallWaiters::enrol_if_current(
             &self.wall_waiters,
             at,
             thread,
-            |t: &crate::Thread<S>| &t.wall_node,
+            |t: &Thread<S>| &t.wall_node,
             version,
         )
     }
-    /// Computes the wall-clock deadline for `wall` and enrols `thread` in [`Self::wall_waiters`]
+    /// Computes the wall-clock deadline for `wall` and enrols the running `thread` in [`Self::wall_waiters`]
     /// with the matching version, re-reading if the setting advanced before the lock was taken.
     pub fn arm_wall_wait<H: carrick_sync::Level>(
         &self,
         at: &mut At<'_, H>,
-        thread: &carrick_mem::Ref<crate::Thread<S>>,
+        thread: &carrick_mem::Ref<Thread<S>>,
         wall: WallTime,
     ) -> WallDeadline {
         WallWaiters::arm_wait(
             &self.wall_waiters,
             at,
             thread,
-            |t: &crate::Thread<S>| &t.wall_node,
+            |t: &Thread<S>| &t.wall_node,
             || {
-                let (deadline, version) = self.wall_deadline(wall);
+                let (deadline, version) = self.wall_deadline(thread, wall);
                 if matches!(deadline, WallDeadline::Reached) {
                     Err(deadline)
                 } else {
@@ -413,7 +435,7 @@ impl<S: Sys> Kernel<S> {
     pub fn withdraw_wall_wait<H: carrick_sync::Level>(
         &self,
         at: &mut At<'_, H>,
-        thread: &crate::Thread<S>,
+        thread: &Thread<S>,
     ) {
         let _ = self.wall_waiters.withdraw(at, &thread.wall_node);
         let _ = thread.word().take_alert(crate::WALL_CLOCK_ALERT);

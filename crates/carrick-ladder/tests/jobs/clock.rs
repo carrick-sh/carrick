@@ -154,6 +154,39 @@ fn a_call_is_never_behind_the_page() {
         stop(host)
     })
 }
+/// It has read a moment in the page, and its CPU's counter isn't there yet. Whoever asks whether that moment has come hears yes.
+#[test]
+fn what_the_page_shows_has_come() {
+    alone("clock::what_the_page_shows_has_come", || {
+        let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        host.time_passes(Ticks(MS));
+        let since = shown_at(1 + MS);
+        let wall = FakeCpu::WALL.0.cast_unsigned() + since;
+        let mut hears = |program: Notes, call, about| {
+            host.hold(HERE);
+            let program = program.comes_to(HERE).asks(call, about);
+            starts(&mut host, &mut slow, 1, &program.code());
+            host.falls_behind(FIRST, BEHIND);
+            host.let_go(HERE);
+            serve(&mut host, &mut slow);
+            host.falls_behind(FIRST, Ticks(0));
+            found(&mut slow)
+        };
+        let found = hears(notes().reads(), IS_OVER, since);
+        assert_eq!(
+            found,
+            [since, 1],
+            "the page shows it, and a call says not yet"
+        );
+        let found = hears(notes().reads_the_wall(), WALL_IS_THERE, wall);
+        assert_eq!(wall_in(&found[..2]), wall);
+        assert_eq!(
+            found[2], 1,
+            "the page shows the wall's time, and a call says not yet"
+        );
+        stop(host)
+    })
+}
 /// Nobody sleeps, and no timer fires. The program only asks whether a time has come, and hears yes.
 #[test]
 fn a_time_that_has_come_is_in_the_page() {

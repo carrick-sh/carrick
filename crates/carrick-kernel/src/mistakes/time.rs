@@ -38,6 +38,13 @@ carrick_wire::mistakes! {
     ASleepBeginsAtItsOwnCounter => [
         "carrick-kernel model::clock_page::one::a_call_beside_a_door"
             says "a sleep begins before what the page has shown"];
+    /// The program has read a moment in the page, and its CPU's counter is behind. It asks whether that moment has come, and hears no.
+    AMomentInThePageHasntCome => [
+        "carrick-ladder clock::what_the_page_shows_has_come"
+            says "the page shows it, and a call says not yet"];
+    AWallTimeInThePageHasntCome => [
+        "carrick-ladder clock::what_the_page_shows_has_come"
+            says "the page shows the wall's time, and a call says not yet"];
     /// A program asks whether a time has come, and hears yes. It never slept for it.
     NobodyNotesWhoAsks => [
         "carrick-ladder clock::a_time_that_has_come_is_in_the_page"

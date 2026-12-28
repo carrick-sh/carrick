@@ -847,10 +847,10 @@ where
             SLEEP => self.sleep(cx, Duration::from_nanos(a)),
             IS_OVER => {
                 let then = Moment::since_zero(Duration::from_nanos(a));
-                Ok(cx.kernel().left_until(then).is_none().into())
+                Ok(cx.left_until(then).is_none().into())
             }
             WALL_IS_THERE => {
-                let (when, _) = cx.kernel().wall_deadline(WallTime(a.cast_signed()));
+                let (when, _) = cx.wall_deadline(WallTime(a.cast_signed()));
                 Ok((when == WallDeadline::Reached).into())
             }
             KILL => {
