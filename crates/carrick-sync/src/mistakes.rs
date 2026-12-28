@@ -1,5 +1,5 @@
 //! What can go wrong in this crate, and who notices. A test with `many` in its path has a lock for each
-//! gate, and one with `one` has a single lock under them all.
+//! gate, and one with `ships` has the locks as the kernel has them.
 carrick_wire::mistakes! {
     // Threads.
     /// The state is changed for a waiter that something else has already claimed.
@@ -28,7 +28,7 @@ carrick_wire::mistakes! {
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => [
         "carrick-sync model::threads::many::timeout" says "I3: the result doesn't match the winner",
-        "carrick-kernel model::futexes::one::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
+        "carrick-kernel model::futexes::ships::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
     RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
         says "I9: a waiter that had timed out was moved"];
     /// The look at the alerts and the arming are two steps.
@@ -55,8 +55,13 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::signal"
             says "Causality violation: Concurrent read and write accesses"];
     /// A post that doesn't carry what was done before it.
-    PostWithoutRelease => ["carrick-sync model::threads::many::alert_carries"
-        says "I13: the alert came without its news"];
+    PostWithoutRelease => [
+        "carrick-sync model::threads::many::alert_carries"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_signal_beside_a_sleep"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_kill_beside_a_sleep"
+            says "I13: the alert came without its news"];
     AttentionRelaxed => ["carrick-sync model::threads::many::attention_alone_carries"
         says "I13: the alert came without its news"];
     /// Parking overwrites a claim that came first. Then a second gate, an alert or the clock can win the same wait. So the storm sees any of
@@ -204,7 +209,7 @@ carrick_wire::mistakes! {
     SortedInsertAtBack => [
         "carrick-kernel model::wall::many::out_of_order_versions_wake_in_order"
             says "I2: a sorted queue is out of order",
-        "carrick-kernel model::wall::one::out_of_order_versions_wake_in_order"
+        "carrick-kernel model::wall::ships::out_of_order_versions_wake_in_order"
             says "I2: a sorted queue is out of order"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
@@ -376,15 +381,32 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::requeues_cross"
             says "a thread sleeps for ever",
         "carrick-sync model::threads::many::requeues_cross_reversed"
-            says "a thread sleeps for ever"];
-    /// Taking a second spinlock when all of them are one.
-    LocksTheOneLockTwice => [
-        "carrick-sync model::locks::one::threads_queue_after_the_outer_lock"
             says "a thread sleeps for ever",
-        "carrick-sync model::objects::one::object_granted_once"
+        "carrick-sync model::threads::ships::requeues_cross"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::requeues_cross_reversed"
             says "a thread sleeps for ever"];
+    /// Whoever has an object's lock waits for the kernel's, and whoever has that waits for the object's. The type refuses it.
+    TheKernelsLockAfterAnObjects => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "a thread sleeps for ever"];
+    /// Whoever has an object's lock says that it has the kernel's too, and doesn't take it. The type refuses this one as well.
+    AnObjectsTokenIsTheKernels => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "Causality violation: Concurrent write accesses"];
+    /// Whoever has the kernel's lock believes that it has every object's too, as it was while there was only one lock.
+    ALockHeldIsEveryLock => [
+        "carrick-sync model::locks::ships::an_object_inside_another_lock"
+            says "Causality violation: Concurrent write accesses",
+        "carrick-sync model::threads::ships::post_and_grant_under_outer"
+            says "Causality violation: Concurrent write accesses"];
+    /// Taking a second spinlock when both are the one lock.
+    LocksTheOneLockTwice => [
+        "carrick-sync model::locks::ships::a_level_inside_another"
+            says "a thread sleeps for ever"];
+    /// Whoever holds a gate is told that somebody stands in line there, and it's only itself.
+    AHolderIsALine => ["carrick-sync a_line_is_at_its_own_gate"
+        says "it stands in line at the other gate"];
     /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
-    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::one::written_before_the_first_hold"
+    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::ships::written_before_the_first_hold"
         says "it didn't stop"];
     // Objects.
     SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
@@ -403,6 +425,8 @@ carrick_wire::mistakes! {
         "carrick-sync model::objects::many::object_withdrawn_while_granted"
             says "O1: a token was lost or made up",
         "carrick-sync many_locks"
+            says "I4: tokens: ",
+        "carrick-sync the_locks_that_ship"
             says "I4: tokens: "];
     /// The node keeps nobody alive.
     NodeTakesNoCount => ["carrick-sync model::objects::many::object_kept_alive_while_enrolled"
@@ -459,12 +483,12 @@ carrick_wire::mistakes! {
     WakeSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+        "carrick-kernel model::futexes::ships::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
     /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
     RequeueSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
+        "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
 }

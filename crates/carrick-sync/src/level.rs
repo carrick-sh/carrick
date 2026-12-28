@@ -30,7 +30,37 @@ pub trait MayWaitForever: MayAllocate {}
 /// A spinlock's level: it comes after [`Drain`]. A lock at any other level would let its holder
 /// sleep.
 #[diagnostic::on_unimplemented(message = "`{Self}` isn't the level of a spinlock")]
-pub trait Spin: Level {}
+pub trait Spin: Level {
+    /// What a kernel keeps in each lock of this level: a lock of its own if it [is apart](is_apart), and otherwise nothing.
+    type Keeps<T>: Keeps<T>;
+}
+/// Something, or nothing: see [`Spin::Keeps`].
+pub trait Keeps<T> {
+    fn new(own: impl FnOnce() -> T) -> Self;
+    fn own(&self) -> Option<&T>;
+}
+/// For a level whose locks are locks of their own.
+pub struct ItsOwn<T>(T);
+impl<T> Keeps<T> for ItsOwn<T> {
+    fn new(own: impl FnOnce() -> T) -> Self {
+        ItsOwn(own())
+    }
+    #[inline]
+    fn own(&self) -> Option<&T> {
+        Some(&self.0)
+    }
+}
+/// For a level whose locks are the kernel's one lock.
+pub struct TheKernels;
+impl<T> Keeps<T> for TheKernels {
+    fn new(_: impl FnOnce() -> T) -> Self {
+        TheKernels
+    }
+    #[inline]
+    fn own(&self) -> Option<&T> {
+        None
+    }
+}
 
 /// The level with rank `N`. Use the names below: no other can be a lock's.
 pub struct Rank<const N: u8>;
@@ -93,15 +123,22 @@ impl MayWaitForever for NameL {}
 impl MayWaitForever for SizeL {}
 
 macro_rules! spin {
-    ($($level:ty)*) => {$(
-        impl Spin for $level {}
+    ($keeps:ty, $is_apart:literal: $($level:ty)*) => {$(
+        impl Spin for $level {
+            type Keeps<T> = $keeps;
+        }
+        const _: () = check(
+            is_apart::<$level>() == $is_apart,
+            "a level keeps a lock of its own if it is apart, and only then",
+        );
         const _: () = check(
             <$level>::RANK > Drain::RANK,
             "the drain list comes before every spinlock",
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TimerL CpuL HeapL NodeL);
+spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL PagesL TimerL CpuL HeapL);
+spin!(ItsOwn<T>, true: ObjectL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.
@@ -120,17 +157,35 @@ impl At<'static, Top> {
 impl<L: Level> At<'_, L> {
     /// Pretends to be later in the order, for code that asks for less. Never earlier, and never
     /// from "no spinlock" to a spinlock's level: under one kernel lock, that level says it's held.
+    /// And never from an [object's](is_apart) level to one of the kernel's lock, for the same reason.
     pub fn lend<To: Level>(&mut self) -> At<'_, To> {
         const {
             check(L::RANK <= To::RANK, "a token lent as an earlier level");
             check(!spins::<To>() || spins::<L>(), "no spinlock is held here");
+            check(
+                !is_apart::<L>() || is_apart::<To>(),
+                "an object's lock doesn't say that the kernel's is held",
+            );
         }
+        At(PhantomData)
+    }
+
+    /// Only for mistakes in the models: any token at all. The rules of [`lend`](At::lend) and [`take`](At::take) refuse those that the mistakes need,
+    /// so without this no model could show what the rules are for.
+    #[cfg(test)]
+    pub(crate) fn claims<To: Level>(&mut self) -> At<'_, To> {
         At(PhantomData)
     }
 
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
-        const { check(L::RANK < To::RANK, "lock taken out of order") };
+        const {
+            check(L::RANK < To::RANK, "lock taken out of order");
+            check(
+                !is_apart::<L>() || is_apart::<To>(),
+                "the kernel's lock comes before an object's",
+            );
+        };
         At(PhantomData)
     }
 
@@ -143,4 +198,11 @@ impl<L: Level> At<'_, L> {
 /// Does `At<L>` say that a spinlock is held?
 pub(crate) const fn spins<L: Level>() -> bool {
     L::RANK > Drain::RANK
+}
+/// Each object has a lock of its own, and so has each node. All other spinlocks are the kernel's one lock (`SLICE4.md`,
+/// 4.14). So the kernel's comes first, then an object's, then a node's, and whoever has a later one never waits for an earlier.
+///
+/// The kernel's order asks this, and so do its locks, and the mode of the models that ships. So they can't differ.
+pub const fn is_apart<L: Level>() -> bool {
+    L::RANK == ObjectL::RANK || L::RANK == NodeL::RANK
 }
