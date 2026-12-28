@@ -799,6 +799,41 @@ fn a_program_finds_what_carrick_would_give_it() {
     }
 }
 
+/// All that need a container and why, for whoever reads the log or runs this with `--nocapture`. Each stands once, and says why.
+#[test]
+fn who_needs_a_container_and_why() {
+    use carrick_ladder::{directly, facts::Container};
+    let list: Vec<_> = directly::who_needs_a_container().collect();
+    let mut words = String::new();
+    for (title, is_so) in [
+        (
+            "never without a container, because it could touch its machine",
+            (|why| matches!(why, Container::Never(_))) as fn(Container) -> bool,
+        ),
+        ("says something else without one", |why| {
+            matches!(why, Container::Otherwise(_))
+        }),
+        ("somebody else's program, in an image of theirs", |why| {
+            matches!(why, Container::Official)
+        }),
+    ] {
+        let its: Vec<_> = list.iter().filter(|(_, why)| is_so(*why)).collect();
+        assert!(!its.is_empty(), "nobody: {title}");
+        words += &format!("{title}: {}\n", its.len());
+        for (name, why) in its {
+            assert!(!why.why().is_empty(), "{name} has no reason");
+            words += &format!("  {name}: {}\n", why.why())
+        }
+    }
+    println!("{words}");
+    let names: BTreeSet<_> = list.iter().map(|(name, _)| name).collect();
+    assert_eq!(names.len(), list.len(), "one of them is there twice");
+    assert_eq!(
+        words.lines().count(),
+        list.len() + 3,
+        "one of them is in no part:\n{words}"
+    );
+}
 /// The way without a container is checked like the other one, before any record rests on it.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]

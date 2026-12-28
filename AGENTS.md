@@ -64,6 +64,9 @@ commit messages and the dated documents in `docs/design` still say it that way.
     1, a mount, a clock, a limit of the whole machine. Nobody ever tries it without one.
   - `Container::Otherwise` if it says something else without one. Linux is asked, and
     refuses the word if that isn't so.
+
+  All of them, with their reasons: `cargo test -p carrick-ladder --test native
+  who_needs_a_container -- --nocapture`.
 - **No speed-up without a measurement that asks for it.**
 - **Trace the running program to find where time goes** (owner, 2026-12-26), and
   put the script and its output into the issue or pull request. A total time says

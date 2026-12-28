@@ -83,6 +83,13 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         .filter(|_| case.form == Form::First && !wrong!(ProcessOneIsNothingSpecial));
     its.container.or(as_process_1.map(Container::Otherwise))
 }
+/// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
+pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)> {
+    facts::cases().filter_map(|its| {
+        let why = needs_a_container(&its.case.as_a(Form::First))?;
+        Some((its.case.name, why))
+    })
+}
 /// Whether the answer of this very case says if its facts have [`Container::Otherwise`] for nothing. Without that word all its forms would
 /// be one program, and compared with the record of a child if there is such a one.
 pub fn shows_whether_it_needs_one(case: &Case) -> bool {
