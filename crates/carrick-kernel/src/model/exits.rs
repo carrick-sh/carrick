@@ -341,7 +341,7 @@ fn a_parent_and_its_living_child<const ONE: bool>(
     });
     let both = all_but_leave::<ONE>().try_into();
     let both = both.unwrap_or_else(|_| panic!("both have ended"));
-    child_3(its).hears_of_its_parent(&mut cx.at, wants);
+    child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, wants);
     both
 }
 fn child_3<const ONE: bool>(its: &Its<Loom<ONE>>) -> Ref<Member<Loom<ONE>>> {
@@ -444,7 +444,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
             ..SigAction::NONE
         };
         two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
-        three.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        three.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
         if !three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT) {
             join_all::<ONE>()
@@ -472,7 +472,7 @@ fn a_child_that_asks<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(None));
         let rest = leaves_beside::<ONE>(parent);
-        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         join_all::<ONE>();
         let has_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
@@ -489,7 +489,7 @@ fn a_child_that_wants_none<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
-        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(None));
+        child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(None));
         let had_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         assert!(
@@ -591,7 +591,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
         let all = all_but_leave::<ONE>().try_into();
         let [second, third, fourth, fifth]: [Leaves; 4] = all.unwrap_or_else(|_| panic!("four"));
         let [two, four] = [2, 4].map(|number| who_is(its.member(), pid(number)));
-        four.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        four.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(third);
         let has_it = four.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         if has_it && THE_PARENT_WAITS {

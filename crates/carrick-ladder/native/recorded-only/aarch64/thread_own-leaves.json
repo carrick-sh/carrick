@@ -1,0 +1,40 @@
+{
+  "program": "thread_own",
+  "arch": "aarch64",
+  "program_sha256": "a7a44e6951935e0da85d53c5aefb7df6ebec1574f0806b2f7896e8cb08295e6c",
+  "args": [
+    "leaves"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 345,
+  "stdout_sha256": "75c9114342da0a2b5e7f2f1b5f7942e7b5f68799124ceb8898ec1cbe2ca8a9da",
+  "stdout": "a thread has cleared its number, and the only other one blocks the signal\n  it waits for the process, so many times 10\nthe signal comes while the thread leaves, and the only other one blocks it\n  one of them handles it, so many times 10\nthe same, and a third one doesn't block it\n  one of them handles it, so many times 10\n  the first one has 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "260ccd6229d23a8f7f6fe4c64b497a98931a617b8d49ad46a6b81094529fb13a",
+    "noticed": [
+      64,
+      98,
+      113,
+      124,
+      129,
+      134,
+      135,
+      136,
+      172,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

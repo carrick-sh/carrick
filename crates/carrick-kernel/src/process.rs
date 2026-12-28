@@ -234,6 +234,10 @@ impl<S: Sys> Process<S> {
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))
     }
+    /// Somebody has ended it, or its last thread has.
+    pub(crate) fn is_ending(&self, at: &mut At<'_, Drain>) -> bool {
+        self.members.with(at, |members, _| !members.goes_on())
+    }
     /// Nobody has ended it.
     pub(crate) fn is_open(&self, at: &mut At<'_, ContainerL>) -> bool {
         self.members.with(at, |members, _| members.goes_on())

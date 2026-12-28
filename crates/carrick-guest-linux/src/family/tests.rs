@@ -895,7 +895,7 @@ fn whoever_has_its_signal_has_another_parent() {
                 let child = has_a_child(at, &parent);
                 child.signals.holds_back(at, IT);
                 if n > 0 {
-                    child.hears_of_its_parent(at, ONE)
+                    child.hears_of_its_parent(at, Nth::FIRST, ONE)
                 }
                 children.push(child)
             }
@@ -913,8 +913,8 @@ fn whoever_has_its_signal_has_another_parent() {
                     let its = children[1].parent(at);
                     assert_eq!(its, Some(nearest.pid), "whose child has its signal")
                 }
-                1 => children[AT_ONCE].hears_of_its_parent(at, AtItsParentsEnd(None)),
-                _ => children[0].hears_of_its_parent(at, ONE),
+                1 => children[AT_ONCE].hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(None)),
+                _ => children[0].hears_of_its_parent(at, Nth::FIRST, ONE),
             }
             for (n, child) in children.iter().enumerate() {
                 let has_come = child.signals.has_come(at, IT);
@@ -962,7 +962,7 @@ fn whoever_ends_while_its_parent_leaves_comes_after_it() {
             let child = |_| has_a_child_that_sends(at, &parent, sends);
             let children: Vec<_> = (0..=AT_ONCE).map(child).collect();
             children[0].signals.holds_back(at, Signal::SIGTERM);
-            children[0].hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)));
+            children[0].hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(Signal::SIGTERM)));
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
@@ -1010,6 +1010,8 @@ struct One {
     wants_orphans: bool,
     /// The signal that it gets when its parent ends. Whoever it forks has said nothing yet.
     wants: Option<Signal>,
+    /// It has wanted one some time. So it helps whoever leaves before it hears who its parent is, although it may want none by now.
+    has_asked: bool,
     /// What it has had of those. It holds all of them back.
     heard: SignalSet,
 }
@@ -1036,6 +1038,7 @@ impl Plainly {
             ignores: false,
             wants_orphans: false,
             wants: None,
+            has_asked: false,
             heard: SignalSet::EMPTY,
         };
         Plainly([first].to_vec())
@@ -1218,6 +1221,7 @@ impl<'a> World<'a> {
             another: false,
             wants_orphans: false,
             wants: None,
+            has_asked: false,
             heard: SignalSet::EMPTY,
             ..its
         });
@@ -1230,10 +1234,12 @@ impl<'a> World<'a> {
         if let Some(signal) = signal {
             member.signals.holds_back(at, signal)
         }
-        member.hears_of_its_parent(at, AtItsParentsEnd(signal));
+        member.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(signal));
         self.has_helped(at);
         let its = self.plain.0.iter_mut().find(|one| one.pid == me);
-        its.expect("it lives").wants = signal
+        let its = its.expect("it lives");
+        its.wants = signal;
+        its.has_asked |= signal.is_some()
     }
     /// getppid(2). Whoever may have its signal already hears of its new parent, and then the old one has left for everybody.
     fn asks_for_its_parent(&mut self, at: &mut At<'_, Top>, me: u32) {
@@ -1723,7 +1729,7 @@ fn whoever_helps_gives_its_cpu_away() {
             let children: Vec<_> = children.collect();
             for child in &children {
                 child.signals.holds_back(at, Signal::SIGTERM);
-                child.hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)))
+                child.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(Signal::SIGTERM)))
             }
             let is_done = parent.leaves(&mut at.lend(), end_of(parent.pid));
             assert!(!is_done, "one hold is enough");
@@ -1735,7 +1741,7 @@ fn whoever_helps_gives_its_cpu_away() {
             Fake::during_if(Place::Pauses, counts, || match what {
                 0 => assert_eq!(one.parent(at), Some(Pid::FIRST), "whose child it is"),
                 1 => one.gets_orphans(at, Orphans::ComeHere),
-                2 => one.hears_of_its_parent(at, AtItsParentsEnd(None)),
+                2 => one.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(None)),
                 _ => first.helps_whoever_leaves(at),
             });
             assert_eq!(pauses, 2, "how often a helper gives its CPU away, number {what}");
@@ -1941,10 +1947,16 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
             "what process {number} sees of its children: {list:?}"
         );
         // Nobody else is in its list, so whoever asks for somebody else hears that there's nobody. To ask that for each of a hundred
-        // others after every step took most of the test's time (#5369).
+        // others after every step took most of the test's time (#5369). So it asks for one number and one group that aren't there.
         let groups: BTreeSet<_> = has.iter().map(|one| one.group).collect();
+        let is_strange = |one: &&One| has.iter().all(|its| its.pid.get() != one.pid);
+        let stranger = list.iter().find(is_strange).map(|one| Whom::One(pid(one.pid)));
+        let mut numbers = list.iter().map(|one| Group::made_by(pid(one.pid)));
+        let nobodys = numbers.find(|one| !groups.contains(one));
+        let strange = stranger.into_iter().chain(nobodys.map(Whom::Group));
         let each = has.iter().map(|one| Whom::One(one.pid));
-        let each = each.chain(groups.into_iter().map(Whom::Group));
+        let each = each.chain(groups.iter().copied().map(Whom::Group));
+        let each = each.chain(strange);
         for whom in each.chain([Whom::OwnGroup, Whom::Everybody]) {
             let wants = Wants { whom, how, by: Nth::FIRST };
             let got = asks(at, me, &all.means(number, wants)).map(hears);
@@ -1957,7 +1969,7 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     }
     for one in &all.living {
         let its = all.plain.get(one.pid.get()).expect("it lives");
-        if its.wants.is_none() {
+        if !its.has_asked {
             let got = one.parent(at);
             assert_eq!(got, Pid::new(its.parent), "whose child {:?} is", one.pid)
         }
@@ -2083,7 +2095,7 @@ fn whoever_leaves_hears_nothing() {
             let (lives, ends) = (&children[0], &children[AT_ONCE]);
             for one in [lives, ends] {
                 one.signals.holds_back(at, IT);
-                one.hears_of_its_parent(at, AtItsParentsEnd(Some(IT)))
+                one.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(IT)))
             }
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
@@ -2167,7 +2179,9 @@ fn has_threads(at: &mut At<'_, Top>, who: &Member<Fake>, how_many: u32, held_bac
 #[test]
 fn a_parents_end_is_short() {
     alone("family::tests::a_parents_end_is_short", || {
-        const WHAT: [(Signal, u32); 8] = [
+        const WHAT: [(Signal, u32); 9] = [
+            // Just as many as one hold can ask and tell for a single child.
+            (Signal::SIGCONT, 19),
             (Signal::SIGUSR1, 0),
             (Signal::SIGUSR1, 8),
             (Signal::SIGUSR1, 60),
@@ -2182,7 +2196,7 @@ fn a_parents_end_is_short() {
             let parent = has_a_child(at, first);
             let children: Vec<_> = (0..AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
             for child in &children {
-                child.hears_of_its_parent(at, AtItsParentsEnd(Some(signal)));
+                child.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(signal)));
                 has_threads(at, child, threads, signal.into())
             }
             let (_, steps) =
@@ -2911,7 +2925,7 @@ fn each_thread_has_its_own_children() {
                         let (oldest, its) = &mut plain.0[0];
                         its.extend(list);
                         let goes = |all: &mut Children<Fake>| {
-                            assert_eq!(all.thread_goes(nth, Some(*oldest)), Ok(()), "alone")
+                            assert_eq!(all.thread_goes(nth, Some(*oldest), Goes::ItAlone), Ok(()), "alone")
                         };
                         first.children.pulse(at, goes, Children::all_is_told);
                         while !first.sorts(&mut at.lend(), RowOf(nth)) {}
@@ -3118,7 +3132,7 @@ fn a_threads_end_is_short() {
                 has_one(at, first, number, goes)
             }
             let its = Called::new(pid(50), goes);
-            let (goes, steps) = Fake::longest_hold(|| first.thread_goes(&mut at.lend(), &its));
+            let (goes, steps) = Fake::longest_hold(|| first.thread_goes(&mut at.lend(), &its, Goes::ItAlone));
             assert_eq!(goes, Ok(()));
             assert!(steps <= 100, "steps in the hold in which it leaves: {steps}, with {MANY} children");
             let own = wants(Whom::Everybody, 1 | 1 << 29);
@@ -3243,10 +3257,10 @@ fn a_look_beside_two_threads_that_leave() {
                 asks(at, first, &wants)
             };
             let mut heard = Vec::from([looks(at, 1)]);
-            assert_eq!(first.thread_goes(&mut at.lend(), &its), Ok(()));
+            assert_eq!(first.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
             heard.push(looks(at, 1));
             // It has no row of its own, so it needn't wait for the other one's.
-            assert_eq!(first.thread_goes(&mut at.lend(), &the_first), Ok(()));
+            assert_eq!(first.thread_goes(&mut at.lend(), &the_first, Goes::ItAlone), Ok(()));
             heard.extend([looks(at, 1), looks(at, 1 | 1 << 29)]);
             one_ends(at, first, number);
             let sees = |at: &mut At<'_, Top>| {
@@ -3286,19 +3300,19 @@ fn whoever_leaves_finishes_the_row_before() {
             let [_, one, other, overtaken] = &its;
             let top = at;
             let at = &mut top.lend();
-            assert_eq!(first.thread_goes(at, one), Ok(()));
-            assert_eq!(first.thread_goes(at, overtaken), Err(one.row()), "another row is there");
-            assert_eq!(first.thread_goes(at, other), Err(one.row()), "for this one too");
+            assert_eq!(first.thread_goes(at, one, Goes::ItAlone), Ok(()));
+            assert_eq!(first.thread_goes(at, overtaken, Goes::ItAlone), Err(one.row()), "another row is there");
+            assert_eq!(first.thread_goes(at, other, Goes::ItAlone), Err(one.row()), "for this one too");
             assert!(!first.sorts(at, one.row()), "that was one portion of two");
             assert!(first.sorts(at, one.row()), "and this the other one");
-            assert_eq!(first.thread_goes(at, other), Ok(()), "it's faster");
+            assert_eq!(first.thread_goes(at, other, Goes::ItAlone), Ok(()), "it's faster");
             assert!(first.sorts(at, one.row()), "whoever sorts the first row stops here");
-            assert_eq!(first.thread_goes(at, overtaken), Err(other.row()), "the second time");
+            assert_eq!(first.thread_goes(at, overtaken, Goes::ItAlone), Err(other.row()), "the second time");
             assert!(!first.sorts(at, other.row()), "nobody has sorted any of these before");
             assert!(first.sorts(at, other.row()), "the second row is done");
-            assert_eq!(first.thread_goes(at, overtaken), Ok(()), "nobody else is before it");
+            assert_eq!(first.thread_goes(at, overtaken, Goes::ItAlone), Ok(()), "nobody else is before it");
             // One that has made none never has to finish anybody's.
-            assert_eq!(first.thread_goes(at, &its[0]), Ok(()), "it has no children");
+            assert_eq!(first.thread_goes(at, &its[0], Goes::ItAlone), Ok(()), "it has no children");
             while !first.sorts(at, overtaken.row()) {}
             all_go(top, first)
         })
@@ -3316,8 +3330,8 @@ fn the_last_thread_leaves_beside_a_row() {
             let children = [(); 2].map(|()| has_a_child_of(at, &parent, other));
             let own = has_a_child_of(at, &parent, Nth::FIRST);
             let the_first = Called::as_the_first(parent.pid);
-            assert_eq!(parent.thread_goes(&mut at.lend(), &its), Ok(()));
-            assert_eq!(parent.thread_goes(&mut at.lend(), &the_first), Ok(()));
+            assert_eq!(parent.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
+            assert_eq!(parent.thread_goes(&mut at.lend(), &the_first, Goes::ItAlone), Ok(()));
             assert!(parent.sorts(&mut at.lend(), its.row()), "two are one portion");
             for one in [&own, &children[0], &children[1]] {
                 goes(one, &mut at.lend(), end_of(one.pid))
@@ -3380,7 +3394,7 @@ fn a_new_wait_looks_at_a_few_rows() {
             // The one that has left stands just before the one that asks, and later just behind it.
             for left in [MANY / 2, MANY / 2 + 2] {
                 let its = Called::new(pid(50), all[left as usize]);
-                assert_eq!(first.thread_goes(&mut at.lend(), &its), Ok(()));
+                assert_eq!(first.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
                 let by = all[MANY as usize / 2 + 1];
                 for own in [0, 1 << 29] {
                     for whom in [Whom::Everybody, Whom::Group(Group::made_by(pid(77)))] {
@@ -3480,7 +3494,7 @@ fn threads_leave_side_by_side() {
                         }
                         let its = Called::new(pid(50), by);
                         let beside = (first.children).with(at, |all, _| all.left.is_some());
-                        if let Err(row) = first.thread_goes(&mut at.lend(), &its) {
+                        if let Err(row) = first.thread_goes(&mut at.lend(), &its, Goes::ItAlone) {
                             assert!(beside && row != its.row(), "whom it has to help");
                             // It comes back for the rest, or somebody else does it.
                             let _ = first.sorts(&mut at.lend(), row);
@@ -3734,6 +3748,307 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
                 steps <= most as u64,
                 "steps in one hold: {steps}, with {MANY} sleepers and {ORPHANS} orphans"
             )
+        })
+    })
+}
+/// Each child wants this at its parent's end, and holds it back. So one that has come waits until [`who_has_heard`] takes it.
+const AT_THE_END: AtItsParentsEnd = AtItsParentsEnd(Some(Signal::SIGUSR1));
+/// A child of this thread's, which wants that.
+fn has_one_that_wants(
+    at: &mut At<'_, Top>,
+    parent: &Member<Fake>,
+    by: Nth,
+    at_its_end: Option<Signal>,
+) -> Ref<Member<Fake>> {
+    let child = has_a_child_with(at, parent, by, at_its_end);
+    child.signals.holds_back(at, Signal::SIGUSR1);
+    child.hears_of_its_parent(at, Nth::FIRST, AT_THE_END);
+    child
+}
+/// Which of these have heard of an end since the last time.
+fn who_has_heard<'a>(
+    at: &mut At<'_, Top>,
+    all: impl IntoIterator<Item = &'a Ref<Member<Fake>>>,
+) -> Vec<bool> {
+    let has = |one: &Ref<Member<Fake>>| one.signals.has_come(at, Signal::SIGUSR1);
+    all.into_iter().map(has).collect()
+}
+/// It leaves, and nobody else does meanwhile.
+fn leaves_alone(at: &mut At<'_, Top>, of: &Member<Fake>, its: &Called<Fake>) {
+    assert_eq!(of.thread_goes(&mut at.lend(), its, Goes::ItAlone), Ok(()));
+    while !of.sorts(&mut at.lend(), its.row()) {}
+}
+/// Three threads have two children each, and leave one after the other. Those hear of it that the thread has by then: its own, and if it's the
+/// oldest one, all that others have left it. That is what `parent_leaves` shows of real Linux. If the last one goes, the process does, and
+/// they hear of that.
+#[test]
+fn whoever_leaves_tells_the_children_that_it_has() {
+    alone("family::tests::whoever_leaves_tells_the_children_that_it_has", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let [second, third] =
+                [(); 2].map(|()| parent.signals.adds_an_entry(at, SignalSet::EMPTY));
+            let by = [Nth::FIRST, second, third, Nth::FIRST, second, third];
+            let children = by.map(|by| has_one_that_wants(at, &parent, by, CHLD));
+            let whose = |these: [bool; 3]| [these, these].concat();
+            leaves_alone(at, &parent, &Called::new(pid(50), second));
+            let heard = who_has_heard(at, &children);
+            assert_eq!(heard, whose([false, true, false]), "the second thread leaves");
+            leaves_alone(at, &parent, &Called::as_the_first(parent.pid));
+            let heard = who_has_heard(at, &children);
+            assert_eq!(heard, whose([true, true, false]), "the oldest one leaves");
+            leaves_alone(at, &parent, &Called::new(pid(51), third));
+            let heard = who_has_heard(at, &children);
+            assert_eq!(heard, whose([false; 3]), "the last one leaves, and the process hasn't yet");
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            let heard = who_has_heard(at, &children);
+            assert_eq!(heard, whose([true; 3]), "the process leaves");
+            for one in &children {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            first.children.with(at, |all, _| assert_eq!(all.may_want, 6, "who may want a signal"));
+            let [one, two, three, four, five, six] = children.each_ref().map(|one| one.pid);
+            // First what the last thread has made, then what the one before it had made, and last what the second one had.
+            gets_all(at, first, &[parent.pid, three, six, one, four, two, five]);
+            first.children.with(at, |all, _| assert_eq!(all.may_want, 0, "and who does afterwards"));
+        })
+    })
+}
+/// The oldest thread leaves, and has more children from another one than one hold goes through. Between two holds one of those that haven't
+/// heard of it yet calls execve, one ends, and the next oldest thread makes a new one, which asks for a signal too. All that live and were
+/// there before hear of it, and the new one doesn't.
+///
+/// They send no SIGCHLD when they end. The one that calls execve does from then on, so it stands among other children.
+#[test]
+fn a_child_changes_while_its_parents_thread_leaves() {
+    alone("family::tests::a_child_changes_while_its_parents_thread_leaves", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let next = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let other = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let has = |at: &mut At<'_, Top>, sends| has_one_that_wants(at, &parent, other, sends);
+            // First one that sends SIGCHLD, and behind it those that don't.
+            let ordinary = has(at, CHLD);
+            let clones = [(); 2 * AT_ONCE].map(|()| has(at, None));
+            leaves_alone(at, &parent, &Called::new(pid(50), other));
+            let all = || iter::once(&ordinary).chain(&clones);
+            who_has_heard(at, all());
+            let its = Called::as_the_first(parent.pid);
+            assert_eq!(parent.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
+            assert!(!parent.sorts(&mut at.lend(), its.row()), "one hold isn't enough");
+            let heard = who_has_heard(at, all());
+            let so_many = heard.iter().filter(|heard| **heard).count();
+            assert_eq!(so_many, AT_ONCE, "how many the first hold tells: {heard:?}");
+            assert!(!heard[AT_ONCE] && !heard[AT_ONCE + 1], "in their order: {heard:?}");
+            let [execs, ends] = [&clones[AT_ONCE], &clones[AT_ONCE + 1]];
+            (parent.children).with(at, |all, _| all.is_another(execs.pid));
+            goes(ends, &mut at.lend(), end_of(ends.pid));
+            let new = has_one_that_wants(at, &parent, next, None);
+            while !parent.sorts(&mut at.lend(), its.row()) {}
+            let heard = who_has_heard(at, all());
+            for (n, (one, heard)) in all().zip(heard).enumerate() {
+                let should = n >= AT_ONCE && one.pid != ends.pid;
+                assert_eq!(heard, should, "whether number {n} hears of it after that")
+            }
+            assert_eq!(who_has_heard(at, [&new]), [false], "one that came later has another parent");
+            for one in all().chain([&new]).filter(|one| one.pid != ends.pid) {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            first.children.with(at, |all, _| while all.loses_first(Half::Over).is_some() {});
+            for one in all().chain([&new, &parent]) {
+                first.family.known.with(at, |known, _| drop(known.forgets(one.pid)))
+            }
+        })
+    })
+}
+/// The second thread leaves with more children than one hold sorts, and then the oldest one, before the rest of them are done. It finishes that
+/// row first, and tells them of the second one's end. Then it tells them again, of its own.
+#[test]
+fn whoever_finishes_a_row_tells_its_children() {
+    alone("family::tests::whoever_finishes_a_row_tells_its_children", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let [second, _] = [(); 2].map(|()| parent.signals.adds_an_entry(at, SignalSet::EMPTY));
+            let children =
+                [(); AT_ONCE + 4].map(|()| has_one_that_wants(at, &parent, second, CHLD));
+            let [its, oldest] = [Called::new(pid(50), second), Called::as_the_first(parent.pid)];
+            let leaves = |at: &mut At<'_, Top>, who: &Called<Fake>| {
+                parent.thread_goes(&mut at.lend(), who, Goes::ItAlone)
+            };
+            let sorts = |at: &mut At<'_, Top>, row| parent.sorts(&mut at.lend(), row);
+            assert_eq!(leaves(at, &its), Ok(()));
+            assert!(!sorts(at, its.row()), "that was one portion of two");
+            // It has made none itself, and has to tell those of the other one all the same.
+            assert_eq!(leaves(at, &oldest), Err(its.row()), "a row is there");
+            assert!(sorts(at, its.row()), "and this the other one");
+            assert_eq!(who_has_heard(at, &children), [true; AT_ONCE + 4], "the second one's end");
+            assert_eq!(leaves(at, &oldest), Ok(()));
+            while !sorts(at, oldest.row()) {}
+            assert_eq!(who_has_heard(at, &children), [true; AT_ONCE + 4], "the oldest one's end");
+            for one in &children {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// The process ends, and its threads leave one after the other. No child hears of any of them, and no hold is spent on it. Each hears once,
+/// when the process leaves its family.
+#[test]
+fn an_ending_process_tells_its_children_once() {
+    alone("family::tests::an_ending_process_tells_its_children_once", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let last = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let other = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let children = [(); 2 * AT_ONCE].map(|()| has_one_that_wants(at, &parent, other, CHLD));
+            leaves_alone(at, &parent, &Called::new(pid(50), other));
+            who_has_heard(at, &children);
+            for its in [Called::as_the_first(parent.pid), Called::new(pid(51), last)] {
+                assert_eq!(parent.thread_goes(&mut at.lend(), &its, Goes::ItsProcess), Ok(()));
+                assert!(parent.sorts(&mut at.lend(), its.row()), "it has nothing to do");
+                let heard = who_has_heard(at, &children);
+                assert_eq!(heard, [false; 2 * AT_ONCE], "a thread leaves as its process ends")
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            assert_eq!(who_has_heard(at, &children), [true; 2 * AT_ONCE], "the process's own end");
+            for one in &children {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// The oldest thread leaves, and has many children from others. None of them has ever asked for a signal, so nobody goes through them.
+#[test]
+fn nobody_looks_for_children_that_want_nothing() {
+    alone("family::tests::nobody_looks_for_children_that_want_nothing", || {
+        first_process(|at, first| {
+            let [other, _] = [(); 2].map(|()| first.signals.adds_an_entry(at, SignalSet::EMPTY));
+            for number in 100..100 + 3 * AT_ONCE as u32 {
+                has_one(at, first, number, other)
+            }
+            leaves_alone(at, first, &Called::new(pid(50), other));
+            let its = Called::as_the_first(first.pid);
+            assert_eq!(first.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
+            assert!(first.sorts(&mut at.lend(), its.row()), "it looks through children for nothing");
+            all_go(at, first)
+        })
+    })
+}
+/// Several threads of a child have asked for a signal each, and one of these has left since. A thread of its parent's leaves. As many children as
+/// one hold takes hear of that, and none of the holds is long. Each gets what its threads want that are there, also if there are more of them
+/// than one hold asks.
+#[test]
+fn each_thread_of_a_child_may_ask_for_a_signal() {
+    alone("family::tests::each_thread_of_a_child_may_ask_for_a_signal", || {
+        const THREADS: [u32; 4] = [0, 8, 60, 130];
+        first_process_of_each(THREADS.len(), |round, at, first| {
+            let threads = THREADS[round];
+            let parent = has_a_child(at, first);
+            let other = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let want = [Signal::SIGUSR1, Signal::SIGCONT, Signal::SIGUSR2];
+            let all = want.into_iter().fold(SignalSet::EMPTY, |all, one| all.with(one.into()));
+            let gone = Signal::SIGTERM;
+            let children = [(); AT_ONCE].map(|()| {
+                let child = has_a_child_of(at, &parent, other);
+                child.signals.holds_back_only(at, Nth::FIRST, all.with(gone.into()));
+                let enters = |signal: Option<Signal>, at: &mut At<'_, Top>| {
+                    let nth = child.signals.adds_an_entry(at, all.with(gone.into()));
+                    if signal.is_some() {
+                        child.hears_of_its_parent(at, nth, AtItsParentsEnd(signal))
+                    }
+                    nth
+                };
+                let left = enters(Some(gone), at);
+                enters(Some(want[1]), at);
+                for _ in 0..threads {
+                    enters(None, at);
+                }
+                enters(Some(want[2]), at);
+                child.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(want[0])));
+                child.signals.thread_goes_alone(&mut at.lend(), left, Numbered::ByItself);
+                child
+            });
+            let its = Called::new(pid(50), other);
+            let (_, steps) = Fake::longest_hold(|| leaves_alone(at, &parent, &its));
+            for child in &children {
+                let waits = child.signals.waiting(at, Nth::FIRST);
+                assert_eq!(waits, all, "what a child gets with {threads} threads more")
+            }
+            assert!(
+                steps <= STEPS_IN_ONE_HOLD.into(),
+                "steps in one hold: {steps}, with {threads} threads more in each child"
+            );
+            for one in children.iter().chain([&parent]) {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// A thread leaves, and then the oldest one, before anybody has sorted a single child of the first. By then they are the oldest one's, so they hear
+/// of both ends. For that the oldest one does the other row first.
+#[test]
+fn an_unsorted_row_hears_of_the_next_end_too() {
+    alone("family::tests::an_unsorted_row_hears_of_the_next_end_too", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let [second, _] = [(); 2].map(|()| parent.signals.adds_an_entry(at, SignalSet::EMPTY));
+            let children = [(); 3].map(|()| has_one_that_wants(at, &parent, second, CHLD));
+            let its = Called::new(pid(50), second);
+            let oldest = Called::as_the_first(parent.pid);
+            assert_eq!(parent.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
+            let mut ends = 0;
+            while let Err(row) = parent.thread_goes(&mut at.lend(), &oldest, Goes::ItAlone) {
+                while !parent.sorts(&mut at.lend(), row) {}
+                ends += usize::from(who_has_heard(at, &children) == [true; 3])
+            }
+            while !parent.sorts(&mut at.lend(), its.row()) {}
+            while !parent.sorts(&mut at.lend(), oldest.row()) {}
+            ends += usize::from(who_has_heard(at, &children) == [true; 3]);
+            for one in children.iter().chain([&parent]) {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all);
+            assert_eq!(ends, 2, "of how many ends they have all heard")
+        })
+    })
+}
+/// The same when only one of the parent's threads leaves. Each child has just as many threads as one hold can ask and tell for a single one.
+#[test]
+fn a_threads_end_is_told_in_short_holds() {
+    alone("family::tests::a_threads_end_is_told_in_short_holds", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let other = parent.signals.adds_an_entry(at, SignalSet::EMPTY);
+            let children = [(); 2 * AT_ONCE].map(|()| has_a_child_of(at, &parent, other));
+            for child in &children {
+                let wants = AtItsParentsEnd(Some(Signal::SIGCONT));
+                child.hears_of_its_parent(at, Nth::FIRST, wants);
+                has_threads(at, child, 19, Signal::SIGCONT.into())
+            }
+            let its = Called::new(pid(50), other);
+            let (_, steps) = Fake::longest_hold(|| leaves_alone(at, &parent, &its));
+            assert!(
+                steps <= STEPS_IN_ONE_HOLD.into(),
+                "steps in one hold: {steps}, as a thread leaves"
+            );
+            for child in &children {
+                let waits = child.signals.waiting(at, Nth::FIRST);
+                assert_eq!(waits, Signal::SIGCONT.into(), "what waits for a child")
+            }
+            for one in children.iter().chain([&parent]) {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all)
         })
     })
 }

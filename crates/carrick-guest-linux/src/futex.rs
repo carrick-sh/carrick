@@ -512,6 +512,7 @@ fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), 
     if wrong!(ARefusedLookIsAFault) {
         return Err(Errno::EFAULT.into());
     }
+    // Nobody has counted a fault for this look. So whether the entry was right already isn't counted either.
     let done = cx.space.resolve(&mut cx.at, &cx.me, at, access);
     done.map_err(|why| {
         let why = match why {

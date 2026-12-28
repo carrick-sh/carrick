@@ -42,24 +42,18 @@ fn a_child_and_the_next_program_have_most_of_it() {
     let slack = TimerSlack::from_any_arg;
     assert_eq!(late(Itself::FIRST), 50_000);
 
-    let signal = AtItsParentsEnd(Some(Signal::SIGTERM));
     let mut says = Itself::FIRST;
-    says.at_its_parents_end = signal;
-    says.orphans = Orphans::ComeHere;
     says.keeps_rights = KeepsRights::Yes;
     says.broken_memory = BrokenMemory::Early;
     says.may_be_late(slack(12_345));
 
     let child = says.for_a_child();
-    assert_eq!(
-        child.at_its_parents_end,
-        AtItsParentsEnd(None),
-        "a child's signal"
-    );
-    assert_eq!(child.orphans, Orphans::GoOn, "a child's orphans");
-    assert_eq!(child.keeps_rights, KeepsRights::Yes);
-    assert_eq!(child.broken_memory, BrokenMemory::Early);
-    assert_eq!(late(child), 12_345, "a child's timers");
+    let sibling = says.for_a_thread();
+    for (who, copy) in [("a child", child), ("a thread", sibling)] {
+        assert_eq!(copy.keeps_rights, KeepsRights::Yes, "{who}");
+        assert_eq!(copy.broken_memory, BrokenMemory::Early, "{who}");
+        assert_eq!(late(copy), 12_345, "{who}'s timers");
+    }
 
     // What the next program has of the parent's.
     let mut without = says;
@@ -68,7 +62,11 @@ fn a_child_and_the_next_program_have_most_of_it() {
     assert_eq!(next, without, "what the next program has");
 
     // The way back is to what each of them began with.
-    for (who, mut its, began) in [("itself", says, 50_000), ("a child", child, 12_345)] {
+    for (who, mut its, began) in [
+        ("itself", says, 50_000),
+        ("a child", child, 12_345),
+        ("a thread", sibling, 12_345),
+    ] {
         its.may_be_late(slack(1));
         assert_eq!(late(its), 1, "{who}");
         its.may_be_late(slack(0));

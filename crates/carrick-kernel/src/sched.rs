@@ -2732,7 +2732,8 @@ impl<A: Arch> Desk<A> {
                             let this = seat.as_ref();
                             this.state.set(SeatState::Saved);
                             // In here, because whoever ends its process looks here after that. So one of the two sees the other.
-                            let is_killed = this.thread::<A>().as_ref().is_prompt_common();
+                            let is_killed = this.thread::<A>().as_ref().is_prompt_common()
+                                && !wrong!(AKilledVisitorWaits);
                             let waits = !is_killed && queue.visits(seat, of.as_ref(), on, A::now);
                             if waits && self.cpu.woke.get() == Woke::AndGoesOn {
                                 this.shown.set(Shown::Nothing)

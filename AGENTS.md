@@ -113,6 +113,11 @@ commit messages and the dated documents in `docs/design` still say it that way.
     Text alone has a job of its own, `documents`.
   - The last line of the job `limits` says which set it was. Quick and green is
     never enough to land.
+- **A plan before code** for a new way to wait, wake or lock, or a change to an
+  existing one (owner, 2026-12-28). One page is enough: who owns the state, who
+  wakes whom, and what can go wrong. Somebody else reads it first, and a loom
+  model comes before the kernel's code. A mend that leaves the rule as it is needs
+  only its test. The plan replaces no test and no review.
 - **The third mend of one rule is a decision first:** keep the rule, or change it
   (owner, 2026-12-27).
 - **A second review round that finds a new P0 means stop and redesign** (owner,

@@ -116,6 +116,7 @@ record! {
 }
 impl SignalSet {
     pub const EMPTY: SignalSet = SignalSet(0);
+    pub const EVERY: SignalSet = SignalSet(u64::MAX);
     pub fn has(self, signal: Signal) -> bool {
         self.0 & SignalSet::from(signal).0 != 0
     }
