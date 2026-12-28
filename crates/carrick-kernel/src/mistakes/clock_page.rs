@@ -6,6 +6,8 @@ carrick_wire::mistakes! {
             says "the page is older than the end of a sleep",
         "carrick-ladder clock::a_sleep_is_over_in_the_page"
             says "the sleep is shorter by the page",
+        "carrick-ladder clock::another_program_has_the_page_too"
+            says "the sleep is shorter by the page",
         "carrick-ladder programs_read_the_time_from_their_memory"
             says "the time was wrong for [(\"clock_sleeps\", 1)"];
     /// The CPU's counter is behind the one by which a sleep has ended, and the page gets what this one says.

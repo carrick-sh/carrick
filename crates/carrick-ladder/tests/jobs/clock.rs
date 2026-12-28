@@ -2,7 +2,7 @@
 //! is due, and no test waits for a time.
 use super::*;
 use carrick_ladder::toy::{
-    CLOCK, COUNT, IS_OVER, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
+    CLOCK, COUNT, EXEC, IS_OVER, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
 };
 use carrick_wire::{Cursor, Setting, WallTime};
 
@@ -481,6 +481,26 @@ fn a_child_has_the_page_too() {
         for (time, began) in found.iter().zip([1, 1 + LATER]) {
             assert!(*time >= shown_at(began) + HALF_MS, "{SHORT}: {found:?}")
         }
+        stop(host)
+    })
+}
+/// A process goes on as another program, in new memory. The page is there too, and the new program's sleep is over in it.
+#[test]
+fn another_program_has_the_page_too() {
+    alone("clock::another_program_has_the_page_too", || {
+        let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let new = notes().reads().sleeps(HALF_MS).reads().code();
+        // Its code lies behind the old program's one step.
+        let exec = Step::Call([EXEC, CODE + size_of::<[u64; 3]>() as u64, new.len() as u64]);
+        let old = [code(&[exec]), new].concat();
+        starts(&mut host, &mut slow, 1, &old);
+        host.time_passes(Ticks(MS / 2 + 1));
+        assert_eq!(host.ring_due(), 1, "its time");
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news[1..], [(1, EXITED)]);
+        let found = found(&mut slow);
+        assert_eq!(found[0], shown_at(1), "what the new program finds");
+        assert!(found[1] >= found[0] + HALF_MS, "{SHORT}: {found:?}");
         stop(host)
     })
 }

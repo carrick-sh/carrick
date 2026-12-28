@@ -101,6 +101,8 @@ pub const SLEEP: u64 = 21;
 pub const IS_OVER: u64 = 22;
 /// Does the wall clock show so many nanoseconds, or more? 1 is yes, and 0 is no.
 pub const WALL_IS_THERE: u64 = 23;
+/// Goes on as another program, in new memory: that many bytes of code from the caller's. It answers only if it can't.
+pub const EXEC: u64 = 24;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -475,6 +477,18 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
     Ok(())
 }
 
+/// A program that the caller has in its memory.
+fn its_code<'c, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    program: UserRange,
+    code: &'c mut [u8; MAX_CODE],
+) -> Result<&'c mut [u8], Early> {
+    let mut from = Transfer::new(&cx.space, program);
+    let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
+    from.get(&mut cx.at, &cx.me, &Racy::of(code))
+        .map_err(StreamEnd::from)?;
+    Ok(code)
+}
 struct ToyThread<S: Sys> {
     toy: &'static Toy<S>,
     number: u64,
@@ -681,11 +695,8 @@ impl<S: Sys> ToyThread<S> {
         cx: &mut Cx<'_, S>,
         program: UserRange,
     ) -> Result<Ref<Process<S>>, Early> {
-        let mut from = Transfer::new(&cx.space, program);
         let mut code = [0; MAX_CODE];
-        let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
-        from.get(&mut cx.at, &cx.me, &Racy::of(code))
-            .map_err(StreamEnd::from)?;
+        let code = its_code(cx, program, &mut code)?;
         let payload = Bytes::new(&mut cx.at, code)?.share(&mut cx.at)?;
         let stdio = self.process.streams(&mut cx.at);
         let child = cx
@@ -703,6 +714,42 @@ impl<S: Sys> ToyThread<S> {
         self.child
             .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
+    }
+    /// The code, and the page with the time if its programs have one.
+    fn load_program(&self, cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
+        load_code(cx, code)?;
+        let Some(clock) = &self.toy.clock else {
+            return Ok(());
+        };
+        let start = UserVa::new(CLOCK).ok_or(StartError::BadProgram)?;
+        let range = VaRange {
+            start,
+            pages: Pages(1),
+        };
+        let new = clock.mapping(&mut cx.at, carrick_mem::Mark::default())?;
+        let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+            all.map(at, &cx.me, range, new)
+        });
+        Ok(mapped?)
+    }
+    /// The old memory has gone before the new program is there. So if that can't be loaded, the process ends.
+    fn exec(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<(), Early> {
+        let mut code = [0; MAX_CODE];
+        let code = its_code(cx, program, &mut code)?;
+        let new = Space::new(&mut cx.at)?;
+        let sole = cx.narrow()?;
+        let old = cx.commit_space(&sole, new);
+        cx.reopen(sole);
+        if let Some(lent) = old.leaves(&mut cx.at) {
+            lent.release(&mut cx.at)
+        }
+        if self.load_program(cx, code).is_err() {
+            cx.end_process(End {
+                how: How::Faulted,
+                code: 0,
+            })
+        }
+        Ok(())
     }
     fn fork(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early>
     where
@@ -786,20 +833,7 @@ where
                 .wait(&mut cx.at, &cx.me, (), Until::default());
             return never.or(Err(StartError::BadProgram));
         }
-        load_code(cx, &what.payload)?;
-        let Some(clock) = &self.toy.clock else {
-            return Ok(());
-        };
-        let start = UserVa::new(CLOCK).ok_or(StartError::BadProgram)?;
-        let range = VaRange {
-            start,
-            pages: Pages(1),
-        };
-        let new = clock.mapping(&mut cx.at, carrick_mem::Mark::default())?;
-        let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
-            all.map(at, &cx.me, range, new)
-        });
-        Ok(mapped?)
+        self.load_program(cx, &what.payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
@@ -849,6 +883,10 @@ where
                 let then = Moment::since_zero(Duration::from_nanos(a));
                 Ok(cx.left_until(then).is_none().into())
             }
+            EXEC => match range.and_then(|program| self.exec(cx, program)) {
+                Ok(()) => return,
+                Err(why) => Err(why),
+            },
             WALL_IS_THERE => {
                 let (when, _) = cx.wall_deadline(WallTime(a.cast_signed()));
                 Ok((when == WallDeadline::Reached).into())
