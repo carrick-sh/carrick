@@ -92,6 +92,15 @@ commit.
     2026-12-28. Linux moves out last,
     once few changes touch both it and the core.
     (Owner, 2026-12-27, #5337)
+16. **The core carries the technical foundations, and personalities express them.**
+    Waiting, waking, locks, memory, files, mounts and pipes are built once, in the
+    core. A personality says what they look like to its programs: names, numbers,
+    errors, rights and rules. So the machinery behind a file such as
+    `/proc/self/stat` is the core's, and its name and text are Linux's. Ask of each
+    new mechanism whether a second personality or an embedder would need the same.
+    If so, it goes into the core, without a word about who needs it. It still comes
+    only when a running program needs it.
+    (Owner, 2026-12-28, #5439)
 
 ## How it is built
 
