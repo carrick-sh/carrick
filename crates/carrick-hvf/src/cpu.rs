@@ -212,6 +212,30 @@ fn areas() -> Vec<(usize, usize, u32)> {
         at += len;
     }
 }
+/// The words of each CPU that is there: its number, its place and its return address.
+static ALL: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// `dtrace` counts these: CPU, place, return address.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn carrick_guest_at(cpu: u32, pc: u64, lr: u64) {
+    std::hint::black_box((cpu, pc, lr));
+}
+/// Every 2 ms, for all CPUs. The hypervisor writes the words whenever the host interrupts a CPU, and `dtrace`'s timer does that.
+fn watch() {
+    static ONE: std::sync::Once = std::sync::Once::new();
+    ONE.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_micros(1900));
+                for (cpu, pc, lr) in ALL.lock().unwrap().iter() {
+                    // SAFETY: a CPU takes its words out of the list before it goes.
+                    let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
+                    carrick_guest_at(*cpu, read(*pc), read(*lr));
+                }
+            }
+        });
+    });
+}
 impl HvfCpu {
     /// Which words of this process change with a register, before the CPU has run. Large areas are left out, and this thread's stack.
     fn find_slots(&mut self) -> io::Result<()> {
@@ -262,8 +286,17 @@ impl HvfCpu {
             off(&pc),
             off(&lr)
         );
+        let pc_lr = lr.clone();
         if let (Some(pc), Some(lr)) = (pc.first(), lr.first()) {
-            carrick_cpu_page(*pc, *lr);
+            // The return address is two words before the place, and other areas may hold a copy of it.
+            let lr = if pc_lr.contains(&(*pc - 16)) {
+                *pc - 16
+            } else {
+                *lr
+            };
+            ALL.lock().unwrap().push((self.seat.id().0, *pc, lr));
+            watch();
+            carrick_cpu_page(*pc, lr);
             self.slots.pc = Some(*pc);
         }
         Ok(())
@@ -330,6 +363,8 @@ impl Cpu for HvfCpu {
 }
 impl Drop for HvfCpu {
     fn drop(&mut self) {
+        let own = self.seat.id().0;
+        ALL.lock().unwrap().retain(|(cpu, ..)| *cpu != own);
         eprintln!(
             "after a run the word was right: {}, wrong: {}",
             self.slots.right > 0,
