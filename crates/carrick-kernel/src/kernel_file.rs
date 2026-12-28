@@ -109,6 +109,8 @@ pub mod file {
 /// # const B: PersonalityName = PersonalityName::of(b"b");
 /// const _: [PersonalityName; 4] = names([A, B, A]);
 /// ```
+///
+/// Bare: `N` is a count of names.
 #[doc(hidden)]
 pub const fn names<const N: usize>(
     names: [PersonalityName; N],
