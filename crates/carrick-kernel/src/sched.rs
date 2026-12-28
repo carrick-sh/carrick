@@ -10,7 +10,7 @@ use crate::{
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
@@ -644,7 +644,10 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
             if has_a_note {
                 desk.checker.takes_it(desk)
             }
-            A::has_the_lock();
+            A::has_the_lock(match Self::ONE {
+                true => LockOf::TheKernel,
+                false => LockOf::AnObject,
+            });
             // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
             let outer = desk.steps.replace(0);
             let objects = desk.objects.get();

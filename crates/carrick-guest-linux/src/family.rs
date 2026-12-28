@@ -61,6 +61,8 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
+    /// A function of its own, so that this and all that comes before it are never on the stack together.
+    #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
