@@ -42,7 +42,7 @@ fn drains<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend())
 }
 fn answers<const SHIPS: bool>() {
-    (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top().lend())
+    let _ = (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top().lend());
 }
 /// The scenario is over, and nothing may be left.
 fn gives_all<const SHIPS: bool>() {

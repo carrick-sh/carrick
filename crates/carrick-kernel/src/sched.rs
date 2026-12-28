@@ -2616,23 +2616,23 @@ impl<A: Arch> Desk<A> {
         crash: &'static CrashRecord,
         lengths: Lengths,
     ) -> &'static Desk<A> {
-        let desk = Desk {
-            cpu: ThisCpu::new(A::now(), ground, lengths.brake),
-            queue,
-            checker,
-            asks: Cell::new(false),
-            told: Cell::new(0),
-            crash,
-            seat: Cell::new(None),
-            own: Cell::new(SavedSp(0)),
-            left: Cell::new(None),
-            steps: Cell::new(0),
-            objects: Cell::new(0),
-            slice_ticks: lengths.slice,
-        };
         // SAFETY: the caller's.
         unsafe {
-            place.write(desk);
+            // Written where it's made: it's too large to lie on the stack twice.
+            place.write(Desk {
+                cpu: ThisCpu::new(A::now(), ground, lengths.brake),
+                queue,
+                checker,
+                asks: Cell::new(false),
+                told: Cell::new(0),
+                crash,
+                seat: Cell::new(None),
+                own: Cell::new(SavedSp(0)),
+                left: Cell::new(None),
+                steps: Cell::new(0),
+                objects: Cell::new(0),
+                slice_ticks: lengths.slice,
+            });
             A::cpu().set_kernel(place.cast());
         }
         Self::here()
