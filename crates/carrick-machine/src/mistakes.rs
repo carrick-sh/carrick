@@ -46,4 +46,6 @@ carrick_wire::mistakes! {
     /// A CPU is asked again before it has answered. The first question is called late, and is answered all the same.
     ALateAnswerCounts => ["carrick-machine look::tests::each_question_ends_once"
         says "a question has another end"];
+    /// The machine ends with a question that is still open, and whoever asked never hears of it.
+    AQuestionGoesWithItsMachine => ["carrick-machine a_question_at_the_end_has_an_end" says "a question got no end"];
 }

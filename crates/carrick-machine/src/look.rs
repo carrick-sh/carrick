@@ -175,6 +175,15 @@ impl Lookout {
         }
     }
 }
+/// A CPU that has stopped for good still listens until all others have. It can be asked, and never answers. So the machine's end is the end of its
+/// question too.
+impl Drop for Lookout {
+    fn drop(&mut self) {
+        if !wrong!(AQuestionGoesWithItsMachine) {
+            self.close()
+        }
+    }
+}
 /// A backend whose CPUs can be looked at while they run.
 pub trait LooksAtCpus: Backend {
     fn lookout(&self) -> &Lookout;
