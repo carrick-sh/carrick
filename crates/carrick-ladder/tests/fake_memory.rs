@@ -183,6 +183,7 @@ mod rows {
         each_step_costs_what_it_must: 5;
         the_last_one_keeps_the_page: 100;
         a_writer_beside_forks_flushes_for_copies_only: 5;
+        an_old_entry_comes_back: 5;
         a_fault_ends_on_another_cpu: 100;
         a_right_never_opens_a_shared_page: 100;
         a_child_opens_what_it_never_touched: 40;
@@ -1642,7 +1643,7 @@ fn a_kill_ends_a_read_within_a_turn() {
             let parent = parent.leave();
             let reads = |cx: &mut Cx, space: &Space| {
                 let done = space.resolve(&mut cx.at, &cx.me, all.start, Access::Read);
-                done.expect("it has its page, killed or not")
+                done.expect("it has its page, killed or not");
             };
             let there = || {
                 let there = |n: &u64| shared_tests::glances(pages(*n, 1).start).is_some();
@@ -4976,7 +4977,7 @@ impl Needs {
             let page = pages(2 * page, 1).start;
             let done = space.resolve(&mut cx.at, &cx.me, page, Access::Write);
             let answer = match done {
-                Ok(()) => 1,
+                Ok(_) => 1,
                 Err(TouchError::NoMemory) => 2,
                 Err(why) => panic!("{why:?}"),
             };

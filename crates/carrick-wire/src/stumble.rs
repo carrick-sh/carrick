@@ -57,7 +57,7 @@ pub enum Noted {
     /// This thread's process was ended because there was no memory.
     Ended,
     /// This thread's process was to be ended because there was no memory for what the thread wanted, and somebody else had ended it
-    /// before.
+    /// before. Or its call was to say that there is none, and never answers, for the same reason.
     EndedBefore,
     /// This thread's call has answered that there is no memory, and that was so. A call may say ENOMEM about something else,
     /// and that is no note.
@@ -319,7 +319,7 @@ pub enum Spots {
     /// There, once.
     At(Place),
     /// There, once, and its thread goes on only once somebody else has ended its process. It does so in a page fault
-    /// without memory, and before a wait. A call without memory doesn't stay.
+    /// without memory, in the middle of a fork without memory, and before a wait. Another call without memory doesn't stay.
     Late(Place),
     /// There, and at every place that anybody comes to after that.
     From(Place),
@@ -671,6 +671,8 @@ mod build {
         steps: [AtomicU32; Stumble::ALL],
         /// There was no memory for something since.
         lacked: AtomicBool,
+        /// And what came of that is noted.
+        told: AtomicBool,
     }
     impl Errand {
         /// For a new thread, which begins. The launch makes the first one, and each other one is a child's, unless somebody says that it
@@ -685,6 +687,7 @@ mod build {
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
                 lacked: AtomicBool::new(false),
+                told: AtomicBool::new(false),
             }
         }
         /// Before it runs: it's in the same process as this one.
@@ -724,6 +727,7 @@ mod build {
             let stumbles = here.stumbles(Place { who, errand, step }, Kind { who, doing, step });
             if stumbles {
                 self.lacked.store(what == Stumble::NoMemory, Relaxed);
+                self.told.store(false, Relaxed);
                 self.note(Noted::Stumbled)
             }
             stumbles
@@ -744,6 +748,13 @@ mod build {
             if is_about_it && !self.lacked.load(Relaxed) {
                 return;
             }
+            // A thread that has ended its process for want of memory leaves its call without an answer too.
+            let is_told = self.told.load(Relaxed);
+            if what == Noted::EndedBefore && is_told && !wrong!(OneEndIsNotedTwice) {
+                return;
+            }
+            let is_an_outcome = !matches!(what, Noted::Stumbled | Noted::NoPage | Noted::Queued);
+            self.told.store(is_told || is_an_outcome, Relaxed);
             if let Some(here) = stumbling() {
                 let doing = Doing::of(self.doing.load(Relaxed));
                 let whose = if self.is_a_childs.load(Relaxed) {

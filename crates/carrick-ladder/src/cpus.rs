@@ -2,8 +2,23 @@
 //! Linux mustn't choose among all that a host has. And if only Docker were tied to them, whatever else runs there would slow only
 //! Docker down.
 use carrick_wire::wrong;
-use std::{fmt, fs, io, num::NonZeroUsize, path::Path, time::Duration};
+use std::{fmt, fs, io, num::NonZeroUsize, path::Path, process::Command, time::Duration};
 
+/// The name of this host's CPU, as its maker gave it.
+pub fn name() -> io::Result<String> {
+    if cfg!(target_os = "macos") {
+        let said = Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()?;
+        return Ok(String::from_utf8_lossy(&said.stdout).trim().to_owned());
+    }
+    let about = fs::read_to_string("/proc/cpuinfo")?;
+    let name = about
+        .lines()
+        .find_map(|line| line.strip_prefix("model name"));
+    let name = name.map(|name| name.trim_start_matches([' ', '\t', ':']).trim_end());
+    Ok(name.unwrap_or("a CPU without a name").to_owned())
+}
 /// The number of a CPU, as Linux counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CpuNumber(pub u32);

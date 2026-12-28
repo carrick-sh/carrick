@@ -1,0 +1,43 @@
+{
+  "program": "execve_threads",
+  "arch": "aarch64",
+  "program_sha256": "4cf4ab5096b97f97dbf14b4dc6ba61203da7669d70dab34de98b51381a41d495",
+  "args": [
+    "pair-ends-all"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 162,
+  "stdout_sha256": "100a866652d4bdfc0bd2d9c1ffd8fd0ee03823093dd3b813319984a628f05bd7",
+  "stdout": "one does, and another one ends the process with 7\n  so often a new program has ended with 4, or there was none and it has ended that way 1\n  so often otherwise 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f34260c086335087e1620bdacd7fd0b2edacc2c5d10765dca8c2a27f8f7769f8",
+    "noticed": [
+      24,
+      57,
+      59,
+      64,
+      98,
+      124,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      63
+    ],
+    "sometimes": [
+      221
+    ]
+  }
+}

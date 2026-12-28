@@ -9,6 +9,8 @@ carrick_wire::mistakes! {
     AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
     /// A program was cut, and one fault more is counted than there was. The bounds allow it, and only the entries tell.
     ACutCostsAFaultAlone => ["carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "faults and entries, more by this"];
+    /// Any refusal by an old entry is excused, though no right came back. So a flush that a CPU never got passes.
+    AnyOldEntryIsFine => ["carrick-ladder old_entries::tests::only_a_right_excuses_an_old_entry" says "old entries are excused by"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
     ACutIsARight => ["carrick-ladder rounds::tests::only_a_right_stands_for_a_flush" says "a flush is lost"];
     /// A time slice has ended in the middle of a run. That costs a switch more, and somebody calls it a mistake.
@@ -69,10 +71,14 @@ carrick_wire::mistakes! {
         says "a call that this CPU hasn't got"];
     /// The list names the place, and the test goes wherever chance wants all the same.
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
-    /// The budget of a program ends before all kinds of its places have had their turn, and chance decides which ones have.
-    AKindIsLeftToChance => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "chance decides about these"];
-    /// No run was sent to some kind of place, and the test is green.
-    NobodyMissesAKind => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "nobody hears of a kind"];
+    /// The budget of a program ends before all of its places have had their turn, and chance decides which ones have.
+    APlaceIsLeftToChance => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "chance decides about"];
+    /// A run doesn't get to its place, and nobody finds that odd.
+    AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
+    /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
+    AProgramLosesItsMark => [
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -175,6 +181,23 @@ carrick_wire::mistakes! {
     /// Whoever takes the kernel's entries in a first table for a program's doesn't notice.
     TheKernelsPartIsEmpty => ["carrick-ladder the_kernels_part_is_no_programs"
         says "passes, and should stop"];
+    /// A CPU faults at an entry that another one is about to publish, and somebody counts how often. Then a slow host makes a test red.
+    WhatIsOnItsWayCounts => ["carrick-ladder a_fault_may_come_back_until_the_entry_is_published"
+        says "a fault that never ends"];
+    /// Nobody will publish an entry any more, and nobody notices.
+    ItIsOnItsWayForEver => [
+        "carrick-ladder an_entry_that_a_program_left_behind_never_comes" says "nobody notices",
+        "carrick-ladder an_entry_that_a_sleeper_left_behind_never_comes" says "nobody notices",
+        "carrick-ladder an_entry_that_a_halted_cpu_left_behind_never_comes" says "nobody notices"];
+    /// Somebody notes where the other CPUs are, and only then looks for the entry. One of them has come from a program and written it in between.
+    ThePlacesAreOld => ["carrick-ladder an_entry_may_come_while_a_cpu_looks_for_it"
+        says "a fault that never ends"];
+    /// The program has gone on since, and the same entry is on its way there once more.
+    ANoteOutlivesItsFault => ["carrick-ladder the_same_entry_may_be_on_its_way_twice"
+        says "a fault that never ends"];
+    /// Whoever writes another entry at each fault, and publishes none, gets away with it.
+    ANewEntryIsFree => ["carrick-ladder another_entry_at_each_fault_never_comes"
+        says "nobody notices"];
     /// A program comes back only if there is something in `pending`.
     NobodyComesBackForNothing => ["carrick-ladder a_program_may_come_back_for_nothing"
         says "never came back for nothing"];

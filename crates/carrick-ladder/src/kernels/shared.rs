@@ -8,6 +8,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("each_step_costs_what_it_must"),
     each_cpu("the_last_one_keeps_the_page"),
     each_cpu("a_writer_beside_forks_flushes_for_copies_only"),
+    each_cpu("an_old_entry_comes_back"),
     each_cpu("a_fault_ends_on_another_cpu"),
     each_cpu("an_old_entry_does_no_harm"),
     each_cpu("a_right_never_opens_a_shared_page"),

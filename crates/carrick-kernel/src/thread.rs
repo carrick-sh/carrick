@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Process, ThisCpu, ThreadRole,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
     Trouble, WallWaiters,
     drain::catch_up,
     drain_here,
@@ -10,8 +10,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Staying, Sys, TouchError, Transfer,
-    UserRange, Whose,
+    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
+    Transfer, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -216,13 +216,25 @@ impl<S: Sys> Thread<S> {
         (self.kernel.sched.runs_here)()
     }
     /// Which CPUs this thread may run on.
-    pub fn allowed<H: Level>(&self, at: &mut At<'_, H>) -> CpuSet {
-        (self.kernel.sched.allowed)(self.seat(), &mut at.lend())
+    pub fn allowed(&self, at: &mut At<'_, MembersL>) -> CpuSet {
+        (self.kernel.sched.allowed)(self.seat(), at)
     }
-    /// Limits which CPUs this thread may run on. Returns `false` if none of the machine's CPUs are in `set`.
-    /// If this is the running thread and its current CPU is no longer allowed, it leaves it before returning.
-    pub fn restrict(&self, at: &mut At<'_, Top>, set: CpuSet) -> bool {
+    /// Limits which CPUs this thread may run on. Returns `None`, and changes nothing, if none of the machine's CPUs are in `set`.
+    ///
+    /// It may still be on another one then. [`leaves`](Self::leaves) comes next, once the caller holds no lock.
+    pub fn restrict(&self, at: &mut At<'_, MembersL>, set: CpuSet) -> Option<Moved> {
         (self.kernel.sched.restrict)(self.seat(), set, at)
+    }
+    /// Returns once this thread isn't on the CPU any more that [`restrict`](Self::restrict) has forbidden, or once the caller is
+    /// killed. The caller itself has [a way of its own](Cx::may_run_on).
+    ///
+    /// If this thread has just let go of its CPU to sleep, and then needn't, it goes on with its own call there until its next look. Its
+    /// program doesn't.
+    ///
+    /// It waits for a call of this thread only until that looks at its CPU again, and never for the end of the call. The caller has a
+    /// turn or a loan of nothing.
+    pub fn leaves(&self, at: &mut At<'_, Top>, moved: Moved) {
+        (self.kernel.sched.leaves)(self.seat(), moved, at)
     }
     /// Killed threads and the kernel's own go first in the common line regardless of affinity mask (point 7).
     pub(crate) fn is_prompt_common(&self) -> bool {
@@ -407,6 +419,11 @@ impl<'a, S: Sys> Cx<'a, S> {
         cpu.slice_ended.set(false);
         cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
+    }
+    /// This thread may run on these CPUs from now on, and is on one of them when this returns. It says no, and changes nothing, if the
+    /// machine has none of them.
+    pub fn may_run_on(&mut self, set: CpuSet) -> bool {
+        (self.kernel().sched.restrict_me)(set, &mut self.at)
     }
     /// The CPU that runs this thread just now.
     pub fn cpu(&self) -> CpuId {
@@ -632,7 +649,8 @@ impl<'a, S: Sys> Cx<'a, S> {
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
-                    Ok(()) => {}
+                    Ok(Refusal::Repaired) => {}
+                    Ok(Refusal::OldEntry) => count::<S>(Count::StaleRefusal),
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
                         role.trouble(self, Trouble::PastTheEnd { va, access })
                     }

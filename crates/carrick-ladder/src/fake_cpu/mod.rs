@@ -21,7 +21,7 @@ pub use memory::{
     FakeFlush, FakePte, FakeRoot, at_a_roots_end, entry_becomes, frame_at, may_run,
     page_among_tables,
 };
-pub use programs::{FakeExtra, FakeRegs, Step};
+pub use programs::{FakeExtra, FakeRegs, Step, at_next_fault};
 
 use crate::{
     alone,
@@ -126,6 +126,10 @@ struct One {
     user: Mutex<memory::User>,
     /// How often it was told to run a program.
     entered: AtomicUsize,
+    /// How often it has come back from one.
+    left: AtomicUsize,
+    /// Odd while a [`Host`] holds it, and once it has halted.
+    stops: AtomicUsize,
     /// What a trap doesn't save. It is relaxed, because it's a register and no memory.
     extra: AtomicU64,
     woken: Condvar,
@@ -139,7 +143,30 @@ struct One {
     /// There is a new alarm.
     clock: Condvar,
 }
+/// Where a CPU is: on its way through the kernel, in a program, asleep, or held by a test. It isn't the same if it has been somewhere else meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stay {
+    entered: usize,
+    left: usize,
+    naps: usize,
+    stops: usize,
+}
+impl Stay {
+    /// No test holds a CPU between two steps that belong together. So one that is held has done what it had begun.
+    fn is_in_the_kernel(self) -> bool {
+        self.entered == self.left && self.naps.is_multiple_of(2) && self.stops.is_multiple_of(2)
+    }
+}
 impl One {
+    /// It's relaxed, so it tells no CPU anything about what another one has done.
+    fn stay(&self) -> Stay {
+        Stay {
+            entered: self.entered.load(Relaxed),
+            left: self.left.load(Relaxed),
+            naps: self.naps.load(Relaxed),
+            stops: self.stops.load(Relaxed),
+        }
+    }
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
         self.alarm.lock().expect("a panic ends the process")
     }
@@ -233,6 +260,8 @@ impl Machine {
                     head: CpuHead::new(CpuId(cpu)),
                     user: Mutex::default(),
                     entered: AtomicUsize::new(0),
+                    left: AtomicUsize::new(0),
+                    stops: AtomicUsize::new(0),
                     extra: AtomicU64::new(FakeExtra::LEFT_OVER),
                     woken: Condvar::new(),
                     #[cfg(carrick_planted)]
@@ -962,7 +991,9 @@ unsafe impl Arch for FakeCpu {
 
     fn enter_user(regs: &mut FakeRegs) -> Trap {
         memory::barrier();
-        programs::enter_user(regs)
+        let trap = programs::enter_user(regs);
+        machine().cpu(here()).left.fetch_add(1, Relaxed);
+        trap
     }
     fn save_extra(out: &mut FakeExtra) {
         programs::save_extra(out)

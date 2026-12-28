@@ -235,6 +235,30 @@ carrick_wire::mistakes! {
     /// `restrict` leaves a queued thread in its old disallowed line (point 2).
     RestrictStaysInOldLine => ["carrick-kernel model::turns::a_thread_is_moved_wherever_it_is"
         says "a CPU takes a thread that may not run there"];
+    /// Whoever moves another thread off a CPU doesn't wait until it has gone.
+    NobodyWaitsForTheMove => [
+        "carrick-kernel model::visits::one_that_computes_is_moved"
+            says "a call has returned, and the program goes on where it may not",
+        "carrick-ladder threads::whoever_moves_another_one_waits_until_it_has_gone"
+            says "the call is over, and the other one is still there"];
+    /// It waits in the line of that CPU, and another one may take it from there.
+    AnyCpuTakesAVisitor => ["carrick-kernel model::visits::a_third_cpu_has_nothing_to_do"
+        says "a call has returned, and the program goes on where it may not"];
+    /// The thread has left just before the caller joined the line. It waits there all the same, and nobody calls that CPU.
+    AVisitorDoesntLookAgain => ["carrick-kernel model::visits::one_that_computes_is_moved"
+        says "sleeps for ever"];
+    /// It joins the line at the end, behind the slices of strangers.
+    AVisitorJoinsAtTheEnd => ["carrick-kernel sched::tests::a_visitor_is_the_next_one"
+        says "somebody else goes before the visitor"];
+    /// Its visit is over, and it may still run only there.
+    AVisitorStays => ["carrick-kernel sched::tests::a_visitor_goes_back_to_where_it_may_run"
+        says "the visitor doesn't have its own CPUs back"];
+    /// Somebody says where the visitor may run, and that ends its visit.
+    AVisitorGoesElsewhere => ["carrick-kernel model::visits::whoever_waits_is_moved_too"
+        says "a call has returned, and the program goes on where it may not"];
+    /// Whoever asks where the visitor may run hears of its visit.
+    AVisitShows => ["carrick-kernel sched::tests::a_visitor_goes_back_to_where_it_may_run"
+        says "its visit shows"];
     /// `notify_for` treats any coming CPU as covering a bound thread (point 3).
     AnyCpuComingWillDo => ["carrick-kernel model::turns::a_bound_thread_ends_the_turn_of_a_common_one"
         says "sleeps for ever"];

@@ -1,11 +1,11 @@
 {
   "program": "sched_setaffinity",
   "arch": "x86_64",
-  "program_sha256": "39937d1b6491ed0e2fd675cfd78f075fc7df82330e01dddcba9885f5037fd13a",
+  "program_sha256": "c4c96ce0604deaec94a1c0e5a85f5fd8bfb60720d0fea61509f72bed45c2c72b",
   "args": [
     "threads"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1a0b9032b70b4175ec93945905d71d394e338d935869bf37b0a6a55b5c9ebe51",
+    "by_sha256": "491bc9f0044887cd4859dd0753da6325cccddbb95f70ffaa7eb3bcfc6b6ef0b5",
     "noticed": [
       1,
       9,

@@ -333,10 +333,7 @@ fn a_look_on_another_cpu_doesnt_count() {
             // Behind the first call its code is there. Before that, the fault for it brings a look too.
             if IS_CALLED.load(Relaxed) && !HAS_MOVED.swap(true, Relaxed) {
                 let other = CpuId(1 - here.0);
-                assert!(
-                    cx.thread()
-                        .restrict(&mut cx.at, [other].into_iter().collect())
-                );
+                assert!(cx.may_run_on([other].into_iter().collect()));
                 assert_eq!(cx.cpu(), other, "it has gone to the other one")
             }
             true
@@ -353,10 +350,7 @@ fn a_look_on_another_cpu_doesnt_count() {
             }
             // It loses its CPU, so somebody looks before it goes on.
             let other = CpuId(1 - cx.cpu().0);
-            assert!(
-                cx.thread()
-                    .restrict(&mut cx.at, [other].into_iter().collect())
-            )
+            assert!(cx.may_run_on([other].into_iter().collect()))
         },
         ..PLAIN
     };
@@ -378,10 +372,7 @@ fn a_fault_that_takes_the_cpu_is_no_call() {
     fn goes_to_the_other_cpu(cx: &mut Cx<'_, Machine>) {
         LEFT_AT.lock().expect("a panic ends the process").clear();
         let other = CpuId(1 - cx.cpu().0);
-        assert!(
-            cx.thread()
-                .restrict(&mut cx.at, [other].into_iter().collect())
-        )
+        assert!(cx.may_run_on([other].into_iter().collect()))
     }
     fn has_left_at() -> Option<LeftAt> {
         let all = LEFT_AT.lock().expect("a panic ends the process");

@@ -363,7 +363,7 @@ fn runs(cx: &mut Cx, space: &Ref<Space>, at: UserVa) -> (u16, u32) {
             match run(at) {
                 (Trap::PageFault { va, access }, _) => {
                     let done = space.resolve(&mut cx.at, &cx.me, va, access);
-                    done.expect("it may be run")
+                    done.expect("it may be run");
                 }
                 (Trap::Syscall { .. }, said) => return (said as u16, faults),
                 (other, _) => panic!("{other:?}"),
