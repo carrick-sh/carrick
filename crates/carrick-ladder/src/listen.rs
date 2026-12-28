@@ -23,8 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Where the container has the socket. `programs/refuses.rs` knows it too.
-pub const IN_THE_CONTAINER: &str = "/listener";
 /// So long somebody waits for `refuses` to come. Docker makes the container in that time, which can take seconds on a busy machine.
 const COMES: Duration = Duration::from_secs(120);
 /// So long somebody listens to a program that comes to an end. `pingpong` takes longest: each of its 480,000 calls wakes the listener,

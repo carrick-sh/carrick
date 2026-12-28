@@ -1126,6 +1126,7 @@ pub fn recorded(arch: TargetArch) -> impl Iterator<Item = Case> {
 }
 /// All that `tests/native.rs` asks real Linux about, but for a child of process 1, which has a test of its own there. Each case as
 /// process 1, and each of slice 2 once more after an `execve`: that one says what a child says that was the program from its start.
+/// Whoever asks leaves out what a direct run has [asked already](crate::directly::is_asked_already).
 pub fn asked_of_linux(arch: TargetArch) -> Vec<Case> {
     let first = |case: &Case| case.form == Form::First;
     let mut cases: Vec<_> = recorded(arch).filter(first).collect();

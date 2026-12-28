@@ -3,7 +3,10 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "rt_sigaction",
     &[
-        Facts::of(Case::plain("rt_sigaction")),
+        Facts {
+            asks_at_its_start: Some("what a signal does before it has said anything"),
+            ..Facts::of(Case::plain("rt_sigaction"))
+        },
         Facts {
             due: Due::With(Slice(5)),
             ..Facts::of(Case {
