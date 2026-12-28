@@ -225,7 +225,7 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     for lost in &looks.lost {
         let why = match &lost.why {
             Why::Cpu(_, missed) => format!("{missed:?}"),
-            other => format!("{other:?}"),
+            why @ (Why::Moved(_) | Why::ListChanged | Why::TooManyThreads) => format!("{why:?}"),
         };
         *sums.lost.entry(why).or_default() += 1
     }
