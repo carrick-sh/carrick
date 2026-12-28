@@ -11,6 +11,7 @@ use core::{
     cell::Cell,
     convert::Infallible,
     marker::PhantomData,
+    ops::Deref,
     ptr,
     sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
@@ -719,14 +720,53 @@ const NO_NUMBER: u64 = u64::MAX;
 ///   11,000 times meanwhile.
 /// - One left it to all who had looked 50 times. If the others hold it for longer than that, each of them has
 ///   looked 50 times when it opens, and the one further away sees it last. They had it up to 3,586 times.
-pub struct SpinLock<P: Platform> {
-    state: P::U64,
+pub struct SpinLock<P: Platform, W: Words = Together> {
+    state: W::Of<P::U64>,
     /// The lowest number that somebody in line has said, or 0. Only a hint, so it guards nothing. It has a word of
     /// its own, or whoever opens the lock would have to look and write in one step, and pay for that each time. In
     /// two steps, what others have written between them would be lost.
-    next: P::U64,
+    next: W::Of<P::U64>,
     /// The last number that somebody took. The first one is 1.
-    taken: P::U64,
+    taken: W::Of<P::U64>,
+}
+/// Only a trial: where a lock's three words lie.
+pub trait Words {
+    type Of<T>: Deref<Target = T>;
+    fn of<T>(word: T) -> Self::Of<T>;
+}
+/// One behind the other.
+pub struct Together;
+/// Each on a cache line of its own, which has 128 bytes on Apple's CPUs.
+pub struct Apart;
+#[repr(transparent)]
+pub struct Plain<T>(T);
+#[repr(align(128))]
+pub struct OnItsLine<T>(T);
+impl<T> Deref for Plain<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> Deref for OnItsLine<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl Words for Together {
+    type Of<T> = Plain<T>;
+    fn of<T>(word: T) -> Plain<T> {
+        Plain(word)
+    }
+}
+impl Words for Apart {
+    type Of<T> = OnItsLine<T>;
+    fn of<T>(word: T) -> OnItsLine<T> {
+        OnItsLine(word)
+    }
 }
 /// Only on this measuring branch: how one CPU got the lock that it had to wait for.
 #[derive(Clone, Copy, Default)]
@@ -743,7 +783,7 @@ pub struct Waited {
     pub cleared: bool,
     pub looks: u32,
 }
-impl<P: Platform> SpinLock<P> {
+impl<P: Platform, W: Words> SpinLock<P, W> {
     /// After so many looks a CPU gets in line, and nobody waits longer than that for one who is next and doesn't
     /// come. A running CPU that is next needs one look of its own, and the cache line has to go there and back:
     /// less than a microsecond, even between two sockets. A look is a pause of 7 to 50 ns. With fewer, somebody who
@@ -752,9 +792,9 @@ impl<P: Platform> SpinLock<P> {
 
     pub fn new() -> Self {
         SpinLock {
-            state: P::U64::new(OPEN),
-            next: P::U64::new(0),
-            taken: P::U64::new(0),
+            state: W::of(P::U64::new(OPEN)),
+            next: W::of(P::U64::new(0)),
+            taken: W::of(P::U64::new(0)),
         }
     }
     /// `relax` is told how long it has been spinning.
@@ -873,7 +913,7 @@ impl<P: Platform> SpinLock<P> {
         self.state.load(Relaxed) == OPEN && self.next.load(Relaxed) == 0
     }
 }
-impl<P: Platform> Default for SpinLock<P> {
+impl<P: Platform, W: Words> Default for SpinLock<P, W> {
     fn default() -> Self {
         Self::new()
     }

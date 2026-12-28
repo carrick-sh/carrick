@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_sync::{Apart, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -126,7 +126,7 @@ loom::thread_local! {
 /// All that one order's machine has.
 struct Home<S: Sys> {
     memory: Memory<S>,
-    lock: SpinLock<S>,
+    lock: SpinLock<S, Apart>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
     /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).

@@ -20,7 +20,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
+    SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -369,7 +370,7 @@ struct Home<A: Arch> {
     /// 0 in fresh RAM, and 1 once all the rest is there but the other CPUs' desks.
     ready: AtomicU32,
     memory: Memory<Real<A>>,
-    lock: SpinLock<Real<A>>,
+    lock: SpinLock<Real<A>, Apart>,
     /// Never written: zeros will do.
     owners: Owners,
     requests: Requests<Real<A>>,

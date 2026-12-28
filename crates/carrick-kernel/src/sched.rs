@@ -14,7 +14,7 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, Words, is_apart,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
@@ -610,20 +610,9 @@ unsafe impl<A: Arch> Platform for Real<A> {
 /// found through this CPU.
 pub struct KernelLock<A: Arch, L: Spin>(L::Keeps<SpinLock<Real<A>>>);
 impl<A: Arch, L: Spin> KernelLock<A, L> {
-    #[inline]
-    fn lock(&self) -> &SpinLock<Real<A>> {
-        self.0
-            .own()
-            .unwrap_or_else(|| Desk::<A>::here().cpu.ground.lock)
-    }
-}
-impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
-    const ONE: bool = !is_apart::<L>();
-    fn new() -> Self {
-        KernelLock(Keeps::new(SpinLock::new))
-    }
-    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
-        let lock = self.lock();
+    /// # Safety
+    /// As for [`RawLock::hold`].
+    unsafe fn hold_it<W: Words, R, F: FnOnce() -> R>(lock: &SpinLock<Real<A>, W>, f: F) -> R {
         if !cfg!(debug_assertions) {
             let (from, waited, had) = (A::now().0, Cell::new(None), Cell::new(0));
             // SAFETY: the caller's.
@@ -691,11 +680,28 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
     }
+}
+impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
+    const ONE: bool = !is_apart::<L>();
+    fn new() -> Self {
+        KernelLock(Keeps::new(SpinLock::new))
+    }
+    unsafe fn hold<R, F: FnOnce() -> R>(&self, f: F) -> R {
+        match self.0.own() {
+            // SAFETY: the caller's.
+            Some(own) => unsafe { Self::hold_it(own, f) },
+            // SAFETY: the caller's.
+            None => unsafe { Self::hold_it(Desk::<A>::here().cpu.ground.lock, f) },
+        }
+    }
     fn has_a_line(&self) -> bool {
         if wrong!(AnObjectAsksAboutTheKernelsLock) {
             return Desk::<A>::here().cpu.ground.lock.has_a_line();
         }
-        self.lock().has_a_line()
+        match self.0.own() {
+            Some(own) => own.has_a_line(),
+            None => Desk::<A>::here().cpu.ground.lock.has_a_line(),
+        }
     }
 }
 
