@@ -12,6 +12,12 @@ use carrick_ladder::{
 use carrick_wire::Count;
 use std::{env, num::NonZeroUsize, time::{Duration, Instant}};
 
+/// What others took from this machine's CPUs so far, and all of their time.
+fn others() -> [u64; 2] {
+    let text = std::fs::read_to_string("/proc/stat").expect("Linux counts");
+    let all: Vec<u64> = text.lines().next().expect("a line").split_whitespace().skip(1).take(8).map(|n| n.parse().expect("a number")).collect();
+    [all[7], all.iter().sum()]
+}
 fn main() {
     let words: Vec<_> = env::args().skip(1).collect();
     let [turns, rows, files @ ..] = &words[..] else { panic!("TURNS ROWS NAME=FILE...") };
@@ -31,7 +37,10 @@ fn main() {
         let mut timed = *TIMED.iter().chain(MEASURED).find(|timed| timed.name == name).expect("a row");
         timed.rounds = rounds.or(timed.rounds);
         let mut took = vec![Vec::new(); files.len()];
+        let before = others();
+        let mut quiet = 0;
         for turn in 0..turns {
+            let start = others();
             for nth in 0..files.len() {
                 let which = (turn + nth) % files.len();
                 let machine = Machine::builder(files[which].1.clone()).cpus(8).memory(MEMORY);
@@ -42,14 +51,27 @@ fn main() {
                 took[which].push(start.elapsed().as_secs_f64());
                 assert_eq!(status(output.end), RecordStatus::Exited(0), "{name}");
                 if env::var_os("COUNTS").is_some() {
-                    let [idle, emptied, switches, pieces, frames] =
+                    let [first, second, switches, pieces, frames] =
                         [Count::LostTooMuch, Count::StaleRefusal, Count::Switch, Count::PieceOut, Count::FrameOut].map(|what| machine.count_so_far(what));
-                    println!("  {}: idle {idle}, emptied {emptied}, switches {switches}, pieces out {pieces}, frames out {frames}", files[which].0);
+                    println!("  {}: LostTooMuch {first}, StaleRefusal {second}, switches {switches}, pieces out {pieces}, frames out {frames}", files[which].0);
                 }
                 machine.shutdown(Duration::ZERO).expect("every CPU halts");
             }
+            // Said before the first look at a time: a turn counts if others had less than 5% of the CPUs in all of it.
+            let [taken, all] = [0, 1].map(|nth| others()[nth] - start[nth]);
+            if taken * 20 < all {
+                quiet += 1
+            } else {
+                took.iter_mut().for_each(|took| {
+                    took.pop();
+                })
+            }
         }
-        println!("\n{name} {:?}, {turns} turns", timed.rounds.map(|rounds| rounds.0));
+        let [taken, all] = [0, 1].map(|nth| others()[nth] - before[nth]);
+        println!("\n{name} {:?}, {quiet} quiet turns of {turns}, others had {:.1}% of the CPUs", timed.rounds.map(|rounds| rounds.0), 100.0 * taken as f64 / all as f64);
+        if quiet == 0 {
+            continue;
+        }
         let base = took[0].clone();
         for ((kernel, _), took) in files.iter().zip(&took) {
             let mut sorted = took.clone();

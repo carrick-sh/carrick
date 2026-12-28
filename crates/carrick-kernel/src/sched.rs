@@ -2887,7 +2887,7 @@ impl<A: Arch> Desk<A> {
                 continue;
             }
             if carrick_wire::trial(b'e') && self.cpu.ground.memory.empties_stashes(at) {
-                if carrick_wire::trial(b'c') {
+                if carrick_wire::trial(b'i') {
                     count::<Real<A>>(Count::StaleRefusal)
                 }
                 continue;
@@ -2940,7 +2940,7 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
-            if carrick_wire::trial(b'c') {
+            if carrick_wire::trial(b'i') {
                 count::<Real<A>>(Count::LostTooMuch)
             }
             trace::<Real<A>>(A::now(), Event::Idle, 0, 0);

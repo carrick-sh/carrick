@@ -31,7 +31,7 @@ struct Few {
     pieces: FreeList,
     many: usize,
 }
-const MOST: usize = 16;
+const MOST: usize = if carrick_wire::trial(b'8') { 8 } else { 16 };
 // SAFETY: each CPU uses only its own, and nothing takes a CPU away in the kernel.
 unsafe impl Sync for Stash {}
 impl Stash {
@@ -223,6 +223,9 @@ impl<S: Sys> Heap<S> {
             && let Some(few) = self.stash.mine::<S>(size)
         {
             if few.many == 0 {
+                if carrick_wire::trial(b'c') {
+                    S::count(Count::StaleRefusal)
+                }
                 self.spare(size).with(at, |spare, _| {
                     while few.many < MOST / 2
                         && let Some(piece) = spare.pieces.pop()
@@ -314,6 +317,9 @@ impl<S: Sys> Heap<S> {
     fn returns(&self, at: &mut At<'_, Drain>, few: &mut Few, size: Size, most: usize) {
         let frames = &S::memory().frames;
         let mut empty: [Option<NonNull<u8>>; MOST] = [None; MOST];
+        if carrick_wire::trial(b'c') {
+            S::count(Count::LostTooMuch)
+        }
         self.spare(size).with(at, |spare, _| {
             for gone in empty.iter_mut().take(most) {
                 let Some(piece) = few.pieces.pop() else { break };
