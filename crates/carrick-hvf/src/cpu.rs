@@ -52,6 +52,7 @@ impl HvfCpu {
             slots: Slots::default(),
         };
         cpu.set_registers(entry)?;
+        cpu.find_slots()?;
         cpu.vm.kick_of(cpu.seat.id()).listen(cpu.cpu).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -165,9 +166,9 @@ impl HvfCpu {
 /// For measuring only. `dtrace` reads both on each tick, so it sees where the guest is.
 #[derive(Default)]
 struct Slots {
-    looks: u32,
-    pc: Vec<usize>,
-    lr: Vec<usize>,
+    pc: Option<usize>,
+    right: u32,
+    wrong: u32,
 }
 /// `dtrace` has a probe on it. It runs on the CPU's own thread.
 #[unsafe(no_mangle)]
@@ -176,41 +177,42 @@ pub extern "C" fn carrick_cpu_page(pc: usize, lr: usize) {
     std::hint::black_box((pc, lr));
 }
 impl HvfCpu {
-    /// Looks beside the exit's reason for the words that always say what `hv_vcpu_get_reg` says.
-    fn look_for_slots(&mut self) {
-        const LOOKS: u32 = 12;
-        if self.slots.looks >= LOOKS {
-            return;
-        }
-        let (Ok(pc), Ok(lr)) = (self.get(PC), self.get(X30)) else {
-            return;
-        };
+    /// Which words beside the exit's reason change with a register, before the CPU has run.
+    fn find_slots(&mut self) -> io::Result<()> {
         let page = self.exit as usize & !0x3fff;
-        let has = |at: &usize, what: u64| {
+        let has = |at: usize, what: u64| {
             // SAFETY: the page has the exit's reason in it, so all of it can be read, and the CPU doesn't run.
-            unsafe { (*at as *const u64).read_volatile() == what }
+            unsafe { (at as *const u64).read_volatile() == what }
         };
-        if self.slots.looks == 0 {
-            let all = || (page..page + 0x4000).step_by(8);
-            self.slots.pc = all().filter(|at| has(at, pc)).collect();
-            self.slots.lr = all().filter(|at| has(at, lr)).collect();
-        } else {
-            self.slots.pc.retain(|at| has(at, pc));
-            self.slots.lr.retain(|at| has(at, lr));
-        }
-        self.slots.looks += 1;
-        if self.slots.looks == LOOKS {
-            let off = |all: &[usize]| all.iter().map(|at| at - page).collect::<Vec<_>>();
-            let exit = self.exit as usize - page;
-            eprintln!(
-                "cpu {}: exit at {exit:#x}, pc at {:x?}, lr at {:x?}",
-                self.seat.id().0,
-                off(&self.slots.pc),
-                off(&self.slots.lr)
-            );
-            if let (Some(pc), Some(lr)) = (self.slots.pc.first(), self.slots.lr.first()) {
-                carrick_cpu_page(*pc, *lr);
+        let find = |register| -> io::Result<Vec<usize>> {
+            let was = self.get(register)?;
+            let mut all: Vec<usize> = (page..page + 0x4000).step_by(8).collect();
+            for what in [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4320] {
+                self.set(register, what)?;
+                all.retain(|at| has(*at, what));
             }
+            self.set(register, was)?;
+            Ok(all)
+        };
+        let (pc, lr) = (find(PC)?, find(X30)?);
+        let off = |all: &[usize]| all.iter().map(|at| at - page).collect::<Vec<_>>();
+        eprintln!("pc at {:x?}, lr at {:x?}", off(&pc), off(&lr));
+        if let (Some(pc), Some(lr)) = (pc.first(), lr.first()) {
+            carrick_cpu_page(*pc, *lr);
+            self.slots.pc = Some(*pc);
+        }
+        Ok(())
+    }
+    /// Whether that word is right after a run too.
+    fn look_for_slots(&mut self) {
+        let (Some(at), Ok(pc)) = (self.slots.pc, self.get(PC)) else {
+            return;
+        };
+        // SAFETY: as above.
+        if unsafe { (at as *const u64).read_volatile() } == pc {
+            self.slots.right += 1;
+        } else {
+            self.slots.wrong += 1;
         }
     }
 }
@@ -263,6 +265,11 @@ impl Cpu for HvfCpu {
 }
 impl Drop for HvfCpu {
     fn drop(&mut self) {
+        eprintln!(
+            "after a run the word was right: {}, wrong: {}",
+            self.slots.right > 0,
+            self.slots.wrong > 0
+        );
         if self.listening {
             self.vm.kick_of(self.seat.id()).stop_listening();
         }
