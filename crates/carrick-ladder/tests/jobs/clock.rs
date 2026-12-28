@@ -15,7 +15,8 @@ const FIRST: CpuId = CpuId(0);
 /// So far behind may a CPU's counter be, and the kernel takes it for one. It's more than any host has shown.
 const BEHIND: Ticks = Ticks(900);
 
-/// With both of the toy's kinds, and the clock stands.
+/// With both of the toy's kinds, and the clock stands. In one of GitHub's jobs it runs until then (`CARRICK_FAKE_CLOCK`), so whoever wants to
+/// know where it stands asks [`Host::stop_the_clock`] once more.
 fn boot_with_a_clock(cpus: u32) -> Host {
     let mut host = boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
@@ -159,8 +160,9 @@ fn a_call_is_never_behind_the_page() {
 fn what_the_page_shows_has_come() {
     alone("clock::what_the_page_shows_has_come", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         host.time_passes(Ticks(MS));
-        let since = shown_at(1 + MS);
+        let since = shown_at(began + MS);
         let wall = FakeCpu::WALL.0.cast_unsigned() + since;
         let mut hears = |program: Notes, call, about| {
             host.hold(HERE);
@@ -192,8 +194,9 @@ fn what_the_page_shows_has_come() {
 fn a_time_that_has_come_is_in_the_page() {
     alone("clock::a_time_that_has_come_is_in_the_page", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         const OLD: &str = "the page is older than what a call has said";
-        let [then, later] = [2, 4].map(|n| shown_at(1 + n * MS / 5));
+        let [then, later] = [2, 4].map(|n| shown_at(began + n * MS / 5));
         let mut after = |program: Notes| {
             host.hold(HERE);
             starts(&mut host, &mut slow, 1, &program.code());
@@ -251,7 +254,8 @@ fn time_goes_on_while_a_program_computes() {
     const STEP: u64 = 4;
     alone("clock::time_goes_on_while_a_program_computes", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
-        let end = shown_at(1 + 100 * MS);
+        let Ticks(began) = host.stop_the_clock();
+        let end = shown_at(began + 100 * MS);
         let waits = [
             Step::Load(HERE),
             Step::Load(SINCE),
@@ -347,13 +351,14 @@ fn an_idle_machine_writes_no_page() {
 fn no_program_writes_the_page() {
     alone("clock::no_program_writes_the_page", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         // It has the kernel write 32 bytes there.
         let asks = notes().finds(Step::Call([COUNT, CLOCK, 32])).reads();
         starts(&mut host, &mut slow, 1, &asks.code());
         let refused = Refusal::BadAddress as u64;
         assert_eq!(
             found(&mut slow),
-            [refused, shown_at(1)],
+            [refused, shown_at(began)],
             "the kernel writes the page for a program"
         );
         let does = code(&[Step::Store(SINCE, 1), LEAVE]);
@@ -376,6 +381,7 @@ fn a_new_setting_is_in_the_page_at_once() {
     const HOUR: i64 = 3_600_000_000_000;
     alone("clock::a_new_setting_is_in_the_page_at_once", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         for by in [HOUR, -HOUR] {
             let program = notes().comes_to(HERE).step(Step::Call([NOW, 0, 0]));
             host.hold(HERE);
@@ -392,10 +398,10 @@ fn a_new_setting_is_in_the_page_at_once() {
             let found = found(&mut slow);
             assert_eq!(
                 wall_in(&found[..2]),
-                wall.0.cast_unsigned() + shown_at(1),
+                wall.0.cast_unsigned() + shown_at(began),
                 "the page shows the wall's time by an old setting"
             );
-            assert_eq!(found[2], shown_at(1), "how long the counter has run");
+            assert_eq!(found[2], shown_at(began), "how long the counter has run");
         }
         stop(host)
     })
@@ -406,6 +412,7 @@ fn a_new_setting_is_in_the_page_at_once() {
 fn whoever_comes_by_a_writer_goes_on() {
     alone("clock::whoever_comes_by_a_writer_goes_on", || {
         let (mut host, mut slow) = (boot_with_a_clock(2), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         // Both are there before anybody is held, because a CPU that is held hears no command.
         let writes = notes().sleeps(HALF_MS).comes_to(THERE);
         let writes = writes.step(Step::Call([NOW, 0, 0])).step(LEAVE);
@@ -444,7 +451,7 @@ fn whoever_comes_by_a_writer_goes_on() {
         assert!(found.is_sorted(), "the page goes back: {found:?}");
         assert_eq!(
             found[1],
-            shown_at(1 + MS / 2 + 1 + MS),
+            shown_at(began + MS / 2 + 1 + MS),
             "what the writer wrote"
         );
         stop(host)
@@ -457,6 +464,7 @@ fn a_child_has_the_page_too() {
     const LATER: u64 = MS / 10;
     alone("clock::a_child_has_the_page_too", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         let all = notes()
             .step(Step::Call([FORK, 0, 0]))
             .comes_to(HERE)
@@ -478,7 +486,7 @@ fn a_child_has_the_page_too() {
         }
         let found = found(&mut slow);
         assert_eq!(found.len(), 2, "both say what they find");
-        for (time, began) in found.iter().zip([1, 1 + LATER]) {
+        for (time, began) in found.iter().zip([began, began + LATER]) {
             assert!(*time >= shown_at(began) + HALF_MS, "{SHORT}: {found:?}")
         }
         stop(host)
@@ -489,6 +497,7 @@ fn a_child_has_the_page_too() {
 fn another_program_has_the_page_too() {
     alone("clock::another_program_has_the_page_too", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let Ticks(began) = host.stop_the_clock();
         let new = notes().reads().sleeps(HALF_MS).reads().code();
         // Its code lies behind the old program's one step.
         let exec = Step::Call([EXEC, CODE + size_of::<[u64; 3]>() as u64, new.len() as u64]);
@@ -499,7 +508,7 @@ fn another_program_has_the_page_too() {
         serve(&mut host, &mut slow);
         assert_eq!(slow.news[1..], [(1, EXITED)]);
         let found = found(&mut slow);
-        assert_eq!(found[0], shown_at(1), "what the new program finds");
+        assert_eq!(found[0], shown_at(began), "what the new program finds");
         assert!(found[1] >= found[0] + HALF_MS, "{SHORT}: {found:?}");
         stop(host)
     })
