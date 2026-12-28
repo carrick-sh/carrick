@@ -11,6 +11,10 @@ use std::sync::atomic::Ordering;
 fn queues() -> Ordering {
     carrick_wire::order!(Ordering::SeqCst, QueueCarriesNothing)
 }
+/// The one lock is there before any CPU starts.
+fn lock_comes_first() -> bool {
+    !crate::wrong!(TheFirstCpuMakesTheLock)
+}
 
 /// A test with many locks and one with one lock, for each scenario.
 macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $limit:expr;)*) => {

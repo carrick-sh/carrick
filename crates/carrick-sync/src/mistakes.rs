@@ -383,6 +383,9 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-sync model::objects::one::object_granted_once"
             says "a thread sleeps for ever"];
+    /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
+    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::one::written_before_the_first_hold"
+        says "it didn't stop"];
     // Objects.
     SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
         says "I2: somebody waits for what is there"];
