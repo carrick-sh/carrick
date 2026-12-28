@@ -10,7 +10,7 @@
 //! | `put:X,A`, `get:X` | puts the 8 bytes of A at X, or writes the 8 that are there as if a call had answered them |
 //! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
-//! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second. Then for the other one. Says what each status was, or what else the wait has answered |
+//! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second, and then only once both have ended. Then for the other one. Says what each status was, or what else the wait has answered |
 //! | `child:N` | forks. The child does what the next N arguments ask for, and ends with 0. The parent waits for it, says what its status was, and goes on behind them |
 //! | `again` | becomes itself with execve(2). The arguments behind this word are the new program's, and the environment stays. If it's still there afterwards, it says what the call has answered |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
@@ -259,12 +259,16 @@ const EXIT: u64 = 60;
 const WAIT4: u64 = 61;
 #[cfg(target_arch = "x86_64")]
 const FUTEX: u64 = 202;
+#[cfg(target_arch = "x86_64")]
+const WAITID: u64 = 247;
 #[cfg(target_arch = "aarch64")]
 const WRITE: u64 = 64;
 #[cfg(target_arch = "aarch64")]
 const EXIT: u64 = 93;
 #[cfg(target_arch = "aarch64")]
 const EXIT_GROUP: u64 = 94;
+#[cfg(target_arch = "aarch64")]
+const WAITID: u64 = 95;
 #[cfg(target_arch = "aarch64")]
 const FUTEX: u64 = 98;
 #[cfg(target_arch = "aarch64")]
@@ -425,12 +429,26 @@ fn hears_of(child: u64) -> bool {
     say(if there { (status & !CORE).into() } else { got });
     there
 }
+/// Sleeps until this child has ended, and leaves it there: waitid(2) with `WNOWAIT`.
+fn has_ended(child: u64) {
+    const P_PID: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 1 << 24;
+    let got = call([WAITID, P_PID, child, 0, WEXITED | WNOWAIT, 0, 0]);
+    if got != 0 {
+        say(got);
+        exit(1)
+    }
+}
 fn children([first, second, turned, ..]: Numbers) {
     let fork = |code| match fork() {
         0 => exit(code),
         child => child,
     };
     let both = [fork(first), fork(second)];
+    if turned != 0 {
+        both.map(has_ended);
+    }
     let order = if turned == 0 { [0, 1] } else { [1, 0] };
     for which in order {
         if !hears_of(both[which]) {
