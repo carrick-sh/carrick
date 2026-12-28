@@ -9,24 +9,18 @@
 //! - `futex_requeue processes` asks about sleepers of another process.
 //! - `futex_requeue stopped` stops a sleeper that was moved, and lets it go on.
 //!
-//! **A wait may begin again, whatever the program does.** Whoever stops a process from outside for a moment ends its waits, and each begins
-//! again with the address of its call. So a sleeper that was moved is back at its first number (#5379), and `stopped` makes that happen. The
-//! others say the same with it and without:
-//! - Whoever moves sleepers says first where they belong ([`Asleep::moves`]), and changes the number that they leave. A wait that begins
-//!   again there says EAGAIN, and the sleeper goes where it belongs by itself. Each user of a condition variable has such a loop.
-//! - Such a one sleeps nowhere for a moment. So [`Asleep::places`] waits until each is asleep or back, and a last wake is tried until all are.
-//!
-//! **One thing is left: what a single call answers that finds sleepers,** as in `moved 2`. It finds one fewer if one is on its way just then.
-//! With one stop in each run that was 30 in 25,227 runs of the threads. On GitHub's machines something stops a program about once in 500,000
-//! runs, so that is one in a few hundred million. If a record from Linux ever has such a number, this is why. Carrick has no such stop.
+//! On real Linux a moved sleeper may be back at its first number, whatever the program does. `shared_moved.rs` says when that is, how the
+//! others here don't depend on it, and which lines still may.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
 mod shared_futex;
+mod shared_moved;
 mod shared_signals;
 use shared::*;
-use shared_futex::{ALL, PRIVATE, Place, sleep_at, still_runs, wake};
+use shared_futex::*;
+use shared_moved::*;
 use shared_signals::*;
 
 const WAIT_BITSET: u64 = 9;
@@ -34,8 +28,6 @@ const REQUEUE: u64 = 3;
 const CMP_REQUEUE: u64 = 4;
 const WAKE_OP: u64 = 5;
 const WAKE_BITSET: u64 = 10;
-const EVERY_BIT: u64 = u32::MAX as u64;
-const FOR_EVER: u64 = 0;
 
 static FIRST: AtomicU32 = AtomicU32::new(0);
 static SECOND: AtomicU32 = AtomicU32::new(0);
@@ -43,173 +35,16 @@ static THIRD: AtomicU32 = AtomicU32::new(0);
 fn at(word: &AtomicU32) -> u64 {
     word.as_ptr() as u64
 }
-const EAGAIN: i64 = -11;
-/// The number at this address. It's there as long as the program runs.
-fn number_at(address: u64) -> &'static AtomicU32 {
-    // SAFETY: the page is there, the address is a multiple of 4, and everybody uses it as this number.
-    unsafe { &*(address as *const AtomicU32) }
+/// Threads that sleep at the first number.
+#[track_caller]
+fn asleep<const N: usize>(bits: [u64; N]) -> Movable<N> {
+    Movable::threads(at(&FIRST), PRIVATE, bits)
 }
-
-/// What a sleeper does. A thread and a child of its maker have the same pages behind each [`Place`].
-#[derive(Clone, Copy)]
-struct Sleeps {
-    first: u64,
-    private: u64,
-    bits: u64,
-    /// The address of the number where it belongs, once it has left the first one. 0 if nobody can sleep there yet.
-    belongs: Place,
-    /// What its call has said in the end, or one of the two below. No call says those.
-    said: Place,
-}
-impl Sleeps {
-    /// It doesn't know yet what to call.
-    const NOT_YET: usize = 1 << 33;
-    const STILL: usize = 1 << 32;
-    fn sleeps(self) {
-        self.said.is(Sleeps::STILL);
-        let (mut address, mut number) = (self.first, 0);
-        let answer = loop {
-            let does = WAIT_BITSET | self.private;
-            match call(FUTEX, [address, does, number, FOR_EVER, 0, self.bits]) {
-                EAGAIN => {}
-                answer => break answer,
-            }
-            // The number has changed, so it belongs elsewhere.
-            until(|| self.belongs.get() != 0);
-            address = self.belongs.get() as u64;
-            number = number_at(address).load(Ordering::SeqCst).into();
-        };
-        self.said.is(answer as usize)
-    }
-}
-enum Who {
-    Thread(Thread),
-    Child(u64),
-}
-/// So many who sleep at the first number, and later where they belong.
-struct Asleep<const N: usize> {
-    all: [(Who, Sleeps); N],
-    belongs: Place,
-    private: u64,
-}
-impl<const N: usize> Asleep<N> {
-    /// Each wants to hear of its bits. All are asleep when this comes back.
-    #[track_caller]
-    fn begin(first: u64, private: u64, bits: [u64; N], who: fn(&Sleeps) -> Who) -> Asleep<N> {
-        number_at(first).store(0, Ordering::SeqCst);
-        let belongs = Place::new();
-        let mut so_many = 0;
-        let all = bits.map(|bits| {
-            let said = Place::new();
-            said.is(Sleeps::NOT_YET);
-            let what = Sleeps {
-                first,
-                private,
-                bits,
-                belongs,
-                said,
-            };
-            let who = who(&what);
-            so_many += 1;
-            until(|| {
-                Sleeps::goes_on(&who, &what);
-                said.get() == Sleeps::STILL && sleep_at(first, private) == so_many
-            });
-            (who, what)
-        });
-        Asleep {
-            all,
-            belongs,
-            private,
-        }
-    }
-    /// Threads of this process, at its own first number.
-    #[track_caller]
-    fn threads(bits: [u64; N]) -> Asleep<N> {
-        extern "C" fn sleeps(this: u64) {
-            // SAFETY: whoever has made this thread waits until it says `STILL`, and this is copied before that.
-            let this = unsafe { *(this as *const Sleeps) };
-            this.sleeps()
-        }
-        Asleep::begin(at(&FIRST), PRIVATE, bits, |what| {
-            Who::Thread(Thread::new(sleeps, what as *const Sleeps as u64))
-        })
-    }
-    /// They belong at `to` from now on, and nobody who comes to `from` sleeps there any more. Then this moves so many, and says how many
-    /// that were.
-    fn moves(&self, from: u64, to: u64, so_many: u64) -> i64 {
-        self.belongs.is(to as usize);
-        if from != to {
-            number_at(from).fetch_add(1, Ordering::SeqCst);
-        }
-        call(FUTEX, [from, REQUEUE | self.private, 0, so_many, to])
-    }
-    /// So many calls have come back.
-    fn back(&self) -> i64 {
-        let is_back = |what: &Sleeps| ![Sleeps::NOT_YET, Sleeps::STILL].contains(&what.said.get());
-        self.all.iter().filter(|(_, what)| is_back(what)).count() as i64
-    }
-    /// Waits until each one sleeps at one of these or has come back, and says how many sleep at which.
-    #[track_caller]
-    fn places<const P: usize>(&self, at: [u64; P]) -> [i64; P] {
-        until_some(|| {
-            for (who, what) in &self.all {
-                Sleeps::goes_on(who, what)
-            }
-            let back = self.back();
-            let each = at.map(|at| must(sleep_at(at, self.private)) as i64);
-            (each.iter().sum::<i64>() + back == N as i64).then_some(each)
-        })
-    }
-    /// The same for threads: 100 for each at the first number, 10 for each at the second, and 1 for each at the third.
-    #[track_caller]
-    fn sleep(&self, words: &[u8]) {
-        let [first, second, third] = self.places([&FIRST, &SECOND, &THIRD].map(at));
-        say(words, 100 * first + 10 * second + third)
-    }
-    /// Wakes the last ones, wherever they are, and each says what its call has answered.
-    #[track_caller]
-    fn end(self, at: &[u64]) {
-        until(|| {
-            for at in at {
-                must(wake(*at, self.private, ALL));
-            }
-            self.back() == N as i64
-        });
-        for (who, what) in self.all {
-            match who {
-                Who::Thread(thread) => thread.join(),
-                Who::Child(child) => ended(child, 0),
-            }
-            say(b"    a sleeper's answer ", what.said.get() as i64)
-        }
-    }
-}
-impl Sleeps {
-    /// If its call has failed, or its process is gone, nobody will ever sleep there, and this program can't go on.
-    #[track_caller]
-    fn goes_on(who: &Who, what: &Sleeps) {
-        if (what.said.get() as i64) < 0 {
-            stop(
-                b"  it should sleep, and its call has said ",
-                what.said.get() as i64,
-            )
-        }
-        if let Who::Child(child) = who {
-            still_runs(*child)
-        }
-    }
-}
-/// Wakes again and again, until so many have been woken in all. Somebody may be on its way to where it belongs.
-fn until_woken(so_many: i64, wakes: impl Fn() -> i64) -> i64 {
-    let mut woken = 0;
-    while woken < so_many {
-        woken += must(wakes()) as i64;
-        if woken < so_many {
-            must(call(SCHED_YIELD, []));
-        }
-    }
-    woken
+/// Where they are now: 100 for each at the first number, 10 for each at the second, and 1 for each at the third.
+#[track_caller]
+fn say_where<const N: usize>(words: &[u8], all: &Movable<N>) {
+    let [first, second, third] = all.places(everywhere());
+    say(words, 100 * first + 10 * second + third)
 }
 /// Where threads may sleep.
 fn everywhere() -> [u64; 3] {
@@ -270,18 +105,18 @@ fn keeps_its_time() {
 fn threads() {
     let [first, second, third] = everywhere();
     title(b"two sleep with the bits 1 and 2, and are moved");
-    let two = Asleep::threads([1, 2]);
+    let two = asleep([1, 2]);
     say(b"  moved ", two.moves(first, second, ALL));
-    two.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &two);
     say(b"  wake the bit 4 there ", wake_bits(&SECOND, 4));
     say(b"  the bit 1 where they were ", wake_bits(&FIRST, 1));
     let woken = until_woken(1, || wake_bits(&SECOND, 1));
     say(b"  the bit 1 there ", woken);
-    two.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &two);
     two.end(&everywhere());
 
     title(b"one is moved again and again");
-    let one = Asleep::threads([EVERY_BIT]);
+    let one = asleep([EVERY_BIT]);
     for (words, from, to) in [
         (&b"  to the second "[..], first, second),
         (b"  from the first once more ", first, second),
@@ -290,15 +125,15 @@ fn threads() {
         (b"  to where it is ", first, first),
     ] {
         say(words, one.moves(from, to, 1));
-        one.sleep(b"    it sleeps ");
+        say_where(b"    it sleeps ", &one);
     }
     one.end(&everywhere());
 
     title(b"one is moved, and the numbers change. Nobody looks at them any more");
-    let one = Asleep::threads([EVERY_BIT]);
+    let one = asleep([EVERY_BIT]);
     say(b"  moved ", one.moves(first, second, 1));
     SECOND.fetch_add(1, Ordering::SeqCst);
-    one.sleep(b"  it sleeps ");
+    say_where(b"  it sleeps ", &one);
     one.end(&everywhere());
 
     title(b"one is moved to an address where nothing is, and then a page comes there");
@@ -313,8 +148,9 @@ fn threads() {
         ))
     };
     let nowhere = page(0, 0);
+    let one = asleep([EVERY_BIT]);
+    // Only now, for a new thread needs pages, and Linux would put one of them just there.
     must(call(MUNMAP, [nowhere, PAGE as u64]));
-    let one = Asleep::threads([EVERY_BIT]);
     // If it begins again, it has to wait until there is a number.
     FIRST.fetch_add(1, Ordering::SeqCst);
     let moves = [first, REQUEUE | PRIVATE, 0, 1, nowhere];
@@ -330,7 +166,7 @@ fn threads() {
     };
     let minus_one = -1i64 as u64;
     title(b"three sleep, and a call goes wrong");
-    let three = Asleep::threads([EVERY_BIT; 3]);
+    let three = asleep([EVERY_BIT; 3]);
     for (words, answer) in [
         (
             &b"  the second number is in the kernel's memory "[..],
@@ -349,30 +185,33 @@ fn threads() {
     ] {
         say(words, answer);
     }
-    three.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &three);
     title(b"  and then one goes right");
     say(
         b"  it wakes 0 and moves 0 ",
         does(CMP_REQUEUE, 0, 0, second, 0),
     );
-    three.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &three);
     say(
         b"  it wakes 1 and moves 1 ",
         does(CMP_REQUEUE, 1, 1, second, 0),
     );
     // Which of the two was moved, nobody knows. So the other one follows.
-    three.moves(first, second, ALL);
-    three.sleep(b"  the last one is moved too. They sleep ");
+    say(
+        b"  the last one is moved too ",
+        three.moves(first, second, ALL),
+    );
+    say_where(b"  they sleep ", &three);
     three.end(&everywhere());
 
     title(b"three sleep. FUTEX_REQUEUE wakes one and moves two, from there to there");
-    let three = Asleep::threads([EVERY_BIT; 3]);
+    let three = asleep([EVERY_BIT; 3]);
     say(b"  its answer ", requeue(&FIRST, &FIRST, 1, 2));
-    three.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &three);
     three.end(&everywhere());
 
     title(b"three sleep, and FUTEX_WAKE_OP has one number twice");
-    let three = Asleep::threads([EVERY_BIT; 3]);
+    let three = asleep([EVERY_BIT; 3]);
     // The number changes, and they still belong there.
     three.belongs.is(first as usize);
     // FUTEX_OP_ADD 1, and it wakes others if the number was 0.
@@ -385,7 +224,7 @@ fn threads() {
         b"    the number is now ",
         FIRST.load(Ordering::SeqCst).into(),
     );
-    three.sleep(b"  they sleep ");
+    say_where(b"  they sleep ", &three);
     three.end(&everywhere());
 }
 
@@ -394,23 +233,11 @@ fn threads() {
 fn two_pages() -> [u64; 2] {
     [(); 2].map(|()| Place::new().address())
 }
-/// A child sleeps at a number that both have.
-#[track_caller]
-fn child_at(first: u64) -> Asleep<1> {
-    Asleep::begin(first, 0, [EVERY_BIT], |what| {
-        let child = fork();
-        if child == 0 {
-            what.sleeps();
-            exit(0)
-        }
-        Who::Child(child)
-    })
-}
 /// A child sleeps, and its parent moves it.
 fn processes() {
     let [first, second] = two_pages();
     title(b"a child sleeps on a number that both have");
-    let child = child_at(first);
+    let child = Movable::<1>::children(first);
     let with_the_flag = [first, REQUEUE | PRIVATE, 0, ALL, second];
     say(
         b"  its parent moves it with FUTEX_PRIVATE_FLAG ",
@@ -427,14 +254,7 @@ fn processes() {
 
     // The child can't go to a number that only its parent has, so a thread of the parent sleeps here.
     title(b"a thread sleeps there, and is moved to a number that only its process has");
-    let thread = Asleep::begin(first, 0, [EVERY_BIT], |what| {
-        extern "C" fn sleeps(this: u64) {
-            // SAFETY: as in `threads`.
-            let this = unsafe { *(this as *const Sleeps) };
-            this.sleeps()
-        }
-        Who::Thread(Thread::new(sleeps, what as *const Sleeps as u64))
-    });
+    let thread = Movable::threads(first, 0, [EVERY_BIT]);
     let own = at(&THIRD);
     THIRD.store(1, Ordering::SeqCst);
     say(b"  moved ", thread.moves(first, own, ALL));
@@ -459,10 +279,8 @@ fn stopped() {
     const WUNTRACED: u64 = 2;
     let [first, second] = two_pages();
     let stops = || {
-        let one = child_at(first);
-        let Who::Child(child) = one.all[0].0 else {
-            stop(b"  it's a thread, and no child ", 0)
-        };
+        let one = Movable::<1>::children(first);
+        let child = one.child(0);
         // The first number stays as it is.
         let moves = [first, REQUEUE, 0, ALL, second];
         say(b"  it's moved ", call(FUTEX, moves));
@@ -474,7 +292,7 @@ fn stopped() {
         say(b"    at the second ", sleep_at(second, 0));
         (one, child)
     };
-    let looks = |one: &Asleep<1>| {
+    let looks = |one: &Movable<1>| {
         let [at_first, at_second] = one.places([first, second]);
         say(b"  it goes on. At the first ", at_first);
         say(b"    at the second ", at_second);
