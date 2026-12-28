@@ -161,6 +161,7 @@ fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
         member.thread_goes_alone(&mut cx.at.lend(), &other);
+        member.thread_has_gone(&mut cx.at.lend(), &other);
         join_all::<ONE>();
         let (new, _) = new.take().expect("there is memory");
         assert!(new.tid() >= old, "the next number that is free");
