@@ -251,7 +251,8 @@ impl<S: Sys> Kernel<S> {
         let kernel = Self::parts(at, kinds, sched, random, times)?;
         S::memory().keep(at, kernel)
     }
-    /// A function of its own, because both need much of the stack.
+    /// A function of its own, because both need much of the stack. Left to itself, the compiler makes one of them.
+    #[inline(never)]
     fn parts(
         at: &mut At<'_, Top>,
         kinds: Add<S>,
