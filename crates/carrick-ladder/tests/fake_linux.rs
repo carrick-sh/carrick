@@ -2968,6 +2968,92 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
+/// A parent hears that its child has ended, and writes to pages that both had. Nobody else has them any more, so they are its own, and
+/// nothing is copied (#5457).
+///
+/// The child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its
+/// CPU to somebody else. The child went on at another CPU, and ended there. How the first one is stopped is said at
+/// [`an_end_waits_for_a_cpu_that_has_the_space`].
+#[test]
+fn no_page_is_copied_for_a_child_that_has_ended() {
+    const YIELDS: u64 = SECOND;
+    const WRITES: u64 = SECOND + 8;
+    const WORD: u64 = WRITES + 8;
+    const PAGES: u32 = 6;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    let touches = |all: &mut Family| {
+        let steps = (0..PAGES).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let brother = all.here();
+    all.moves(READ, [3, 8], WORD, bytes(8));
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(YIELDS);
+    all.asks([SCHED_YIELD, 0, 0], ().into());
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, PAGES * LEN], 3, 0, true);
+    touches(&mut all);
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(brother, 2);
+    all.forks(child, 3);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.comes_to(WRITES);
+    touches(&mut all);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("no_page_is_copied_for_a_child_that_has_ended", || {
+        const CPUS: u32 = 4;
+        let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
+        [FIRST, YIELDS, WRITES].map(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let others = (0..CPUS).map(CpuId);
+        let others: Vec<_> = others
+            .filter(|cpu| held.iter().all(|(one, _)| one != cpu))
+            .collect();
+        assert_eq!(held.len(), 1, "only the child is on its CPU: {held:x?}");
+        others.iter().for_each(|cpu| host.hold_woken(*cpu));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let its = held.iter().find(|(_, at)| *at == YIELDS);
+        let (its, _) = *its.expect("the child is about to give way");
+        host.hold_waker(its);
+        host.let_go(YIELDS);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != YIELDS);
+        assert!(stops, "the child has given way: {held:x?}");
+        others.iter().for_each(|cpu| host.let_go_woken(*cpu));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let hears = held.iter().any(|(_, at)| *at == WRITES);
+        assert!(hears, "the parent has heard of both: {held:x?}");
+        let before = host.counts();
+        host.let_go(WRITES);
+        slow.serve(&mut host, |_, _| ());
+        let after = host.counts();
+        let did = [Count::PageCopied, Count::RightBack];
+        let did = did.map(|what| after[what as usize] - before[what as usize]);
+        host.let_go_waker(its);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        assert_eq!(
+            did,
+            [0, u64::from(PAGES)],
+            "copies, and rights that came back, after the child's end"
+        );
+        stop(host)
+    })
+}
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
 /// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
 /// wait for the frames of the stacks.
