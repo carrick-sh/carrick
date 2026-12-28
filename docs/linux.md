@@ -609,7 +609,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* With thousands of children nobody else could do anything meanwhile.
   If only a thread of the parent leaves, those get the signal that this thread has as children by then *(record: `parent_leaves`)*, 16 at a time too. A child that asks for the signal in the middle of that may get it or not. On Linux it's the same if it asks at the moment when the thread ends, but there that moment is shorter.
   If the whole process ends, a child gets the signal once. On Linux it's one for each thread that has it as its child on the way, and how many that are is open: 1 to 3 signals from a process with four threads (6.12, x86-64). Each thread of the child may ask for a signal of its own, and all of these come, here as there.
-  They come in the order of their numbers, and two threads that ask for the same one get it once. On Linux they come in the order of the threads. So if one thread asks for SIGTERM and a later one for SIGKILL, the process ends by SIGKILL here, and by SIGTERM there (6.12, x86-64).
+  They come in the order of their numbers, and if two threads ask for the same one, it comes once. On Linux they come in the order of the threads, and a real-time signal that two of them ask for waits twice (6.12, x86-64). So if one thread asks for SIGTERM and a later one for SIGKILL, the process ends by SIGKILL here, and by SIGTERM there (6.12, x86-64).
   *Why:* A process may have thousands of threads. Like this it gets each signal once at most, and nobody has to go through all threads again for each of them.
 
 - **A thread's children, once it has left.**
