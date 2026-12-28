@@ -4,7 +4,7 @@
 use super::{
     about::Memory,
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
-    machine::first_program,
+    machine::{first_program, starts_with},
     platform::top,
     signal::{Nth, To},
 };
@@ -133,8 +133,7 @@ pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoM
 /// The first process of a container of its own.
 pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Process<S>> {
     let at = &mut top();
-    let twice = first_program().set(program);
-    assert!(twice.is_ok(), "there is one launch in each order");
+    starts_with::<S>(program);
     let what = Launch {
         personality: KIN,
         payload: Bytes::new(at, &[])
@@ -188,31 +187,6 @@ impl<S: Sys> Its<S> {
         let roles = roles.expect("there is memory");
         let ready = cx
             .fork_with(roles, |_| Goes::Too, maker, |_, _| (), |_| ())
-            .ok();
-        let ready = ready.expect("there is memory");
-        Ready { ready, child }
-    }
-    /// As `vfork` asks.
-    pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        self.shares(cx, Maker::Waits, program)
-    }
-    /// The child is in this process's memory.
-    pub fn shares<'a>(
-        &self,
-        cx: &mut Cx<'a, S>,
-        maker: Maker,
-        program: Program<S>,
-    ) -> Ready<'a, S> {
-        let child = self.member.expects(
-            &mut cx.at,
-            Nth::FIRST,
-            Some(Signal::SIGCHLD),
-            Memory::Shared,
-        );
-        let child = child.ok().expect("there is memory");
-        let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx
-            .lend(roles.expect("there is memory"), maker, |_, _| ())
             .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
@@ -345,9 +319,8 @@ impl<S: Sys> Personality<S> for Kin<S> {
         KIN
     }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
-        let program = first_program().get().expect("`launch` set it");
         let member = self.families.first(at)?;
-        let roles = self.roles(at, member.clone(), *program)?;
+        let roles = self.roles(at, member.clone(), first_program::<S, Program<S>>())?;
         Member::begins(&member, at);
         Ok(roles)
     }

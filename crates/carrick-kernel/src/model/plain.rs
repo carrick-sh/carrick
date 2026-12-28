@@ -1,0 +1,279 @@
+//! A personality that has only what the core's own scenarios need. Its programs make a child, with a copy of the memory or in the same
+//! memory. They make threads, wait, and end. A program is a function here.
+//!
+//! It keeps one list of who lives, under a lock at the family's level. A child is committed and gets onto that list in one hold, as
+//! [`ForkReady::commit`] asks of every personality. There is no parent, no signal, no wait for a child's end and no number that a program
+//! could see: no scenario of the core needs one. What a personality makes of these is its own, and so are the scenarios about that.
+use super::{
+    machine::{first_program, starts_with},
+    platform::top,
+};
+use crate::*;
+use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{
+    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+};
+use carrick_wire::{End, How, PersonalityName, StartError};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+const PLAIN: PersonalityName = PersonalityName::of(b"plain");
+
+/// What a program does: its only call. It makes that again and again, until its process ends.
+pub type Program<S> = fn(&mut Cx<'_, S>, &Its<S>);
+/// One that has nothing left to do.
+pub fn leaves<S: Sys>(cx: &mut Cx<'_, S>, _: &Its<S>) {
+    cx.end_process(exited(0))
+}
+/// It has ended by itself, with this code.
+pub fn exited(code: u32) -> End {
+    End {
+        how: How::Exited,
+        code,
+    }
+}
+/// Somebody has ended this program's process, and it's still in its call.
+pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
+    let alive = cx.me.word().alive().is_ok();
+    assert!(
+        !alive,
+        "a process was ended, and its thread hasn't heard of it"
+    )
+}
+
+/// Which process it is, counted from the first one. Nobody gets a number twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nth(u32);
+impl Nth {
+    /// The one that was launched.
+    pub const FIRST: Nth = Nth(1);
+}
+/// Who lives. Whoever is committed is in here in the same hold, and goes only when its process has ended.
+struct Everybody<S: Sys>(Vec<(Nth, Ref<Process<S>>)>);
+impl<S: Sys> Everybody<S> {
+    fn comes(&mut self, nth: Nth, process: Ref<Process<S>>) {
+        self.0.push((nth, process))
+    }
+    fn goes(&mut self, nth: Nth) {
+        let place = self.0.iter().position(|(one, _)| *one == nth);
+        drop(self.0.remove(place.expect("whoever ends is on the list")))
+    }
+}
+impl<S: Sys> Law for Everybody<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// Nobody waits for it, but for whoever wants to sleep until a kill.
+struct Nothing;
+impl State for Nothing {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "what never comes";
+    fn ready(&self, _: &(), (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, _: &(), (): &()) {}
+}
+impl Law for Nothing {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+
+struct Plain<S: Sys> {
+    /// Whoever makes a child or a thread commits it under this.
+    lives: Locked<Everybody<S>, FamilyL, S>,
+    /// How many processes were to be. A child that nobody commits has its number too.
+    numbers: AtomicU32,
+    never: Gate<Nothing, ObjectL, S>,
+    roles: Pool<Its<S>>,
+}
+/// What the personality keeps for a process, and for each of its threads.
+pub struct Its<S: Sys> {
+    plain: &'static Plain<S>,
+    process: Nth,
+    program: Program<S>,
+}
+impl<S: Sys> Pooled for Its<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// A child with all that its commit needs.
+pub struct Ready<'a, S: Sys> {
+    ready: ForkReady<'a, S>,
+    child: Nth,
+}
+
+pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+    let plain = Plain {
+        lives: Locked::new(Everybody(Vec::new())),
+        numbers: AtomicU32::new(0),
+        never: Gate::new(Nothing),
+        roles: Pool::new::<S>(),
+    };
+    kinds.add(at, plain)
+}
+/// The first process of a container of its own.
+pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Process<S>> {
+    let at = &mut top();
+    starts_with::<S>(program);
+    let what = Launch {
+        personality: PLAIN,
+        payload: Bytes::new(at, &[])
+            .and_then(|payload| payload.share(at))
+            .expect("there is memory"),
+        stdio: [None, None, None],
+        image: None,
+    };
+    kernel.launch(at, what).expect("nobody stops it")
+}
+
+impl<S: Sys> Its<S> {
+    /// The child has a copy of the memory.
+    pub fn copies<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let (child, roles) = self.plain.process(&mut cx.at, program);
+        let roles = roles.expect("there is memory");
+        let ready = cx.fork_with(roles, |_| Goes::Too, maker, |_, _| (), |_| ());
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
+    /// The child is in this process's memory.
+    pub fn shares<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let (child, roles) = self.plain.process(&mut cx.at, program);
+        let ready = cx.lend(roles.expect("there is memory"), maker, |_, _| ());
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
+    /// This process waits until the child has let go of the memory.
+    pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
+        self.shares(cx, Maker::Waits, program)
+    }
+    /// The child is there, and on the list, or it never was.
+    pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Nth, Killed> {
+        let Ready { ready, child } = child;
+        self.plain.lives.with(at, |lives, at| {
+            let Forked { process, .. } = ready.commit(at, |_| Ok::<_, Killed>(()))?;
+            lives.comes(child, process);
+            Ok(child)
+        })
+    }
+    /// Another thread with all that its commit needs.
+    pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
+        let roles = self.plain.roles(&mut cx.at, self.process, program);
+        let ready = cx.sibling(roles.expect("there is memory").thread, |_, _| ());
+        ready.expect("there is memory")
+    }
+    pub fn adds(
+        &self,
+        cx: &mut Cx<'_, S>,
+        ready: SiblingReady<'_, S>,
+    ) -> Result<Ref<Thread<S>>, Killed> {
+        let lives = &self.plain.lives;
+        lives.with(&mut cx.at, |_, at| ready.commit(at, |_| Ok(())))
+    }
+    /// Both at once, for whoever is alone.
+    pub fn gets_a_sibling(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Ref<Thread<S>> {
+        let ready = self.sibling(cx, program);
+        self.adds(cx, ready).expect("nobody ends it")
+    }
+    /// Only a kill ends this.
+    pub fn sleeps(&self, cx: &mut Cx<'_, S>) {
+        let never = &self.plain.never;
+        let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
+        assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
+    }
+    /// The process with this number, which lives.
+    pub fn who_is(&self, at: &mut At<'_, Top>, nth: Nth) -> Ref<Process<S>> {
+        self.plain.lives.with(at, |lives, _| {
+            let its = lives.0.iter().find(|(one, _)| *one == nth);
+            its.expect("it lives").1.clone()
+        })
+    }
+}
+impl<S: Sys> Plain<S> {
+    fn process(
+        &'static self,
+        at: &mut At<'_, Top>,
+        program: Program<S>,
+    ) -> (Nth, Result<Roles<S>, NoMemory>) {
+        let nth = Nth(self.numbers.fetch_add(1, Relaxed) + 1);
+        (nth, self.roles(at, nth, program))
+    }
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        process: Nth,
+        program: Program<S>,
+    ) -> Result<Roles<S>, NoMemory> {
+        let its = Its {
+            plain: self,
+            process,
+            program,
+        };
+        let its = Ref::new(at, &self.roles, its)?;
+        Ok(Roles {
+            process: as_dyn!(its.clone(), dyn ProcessRole<S>),
+            thread: as_dyn!(its, dyn ThreadRole<S>),
+        })
+    }
+}
+
+impl<S: Sys> Personality<S> for Plain<S> {
+    fn name(&self) -> PersonalityName {
+        PLAIN
+    }
+    fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
+        let (nth, roles) = self.process(at, first_program::<S, Program<S>>());
+        assert_eq!(nth, Nth::FIRST, "there is one launch in each order");
+        Ok(roles?)
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        unreachable!("the idle check doesn't run here")
+    }
+}
+impl<S: Sys> ThreadRole<S> for Its<S> {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let process = cx.process().clone();
+        let lives = &self.plain.lives;
+        lives.with(&mut cx.at, |lives, _| lives.comes(self.process, process))
+    }
+    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        Ok(())
+    }
+    fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        let not_told = cx.process().not_told(&mut cx.at.lend());
+        assert!(not_told.is_none(), "a process ends, and its thread goes on");
+        (self.program)(cx, self)
+    }
+    fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {
+        unreachable!("no program here makes a mistake: {t:?}")
+    }
+    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
+        unreachable!("nobody here has news for a thread")
+    }
+    fn ending(&self, _: &mut Exiting<'_, S>) {}
+}
+impl<S: Sys> ProcessRole<S> for Its<S> {
+    fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
+        let lives = &self.plain.lives;
+        lives.with(&mut last.at(), |lives, _| lives.goes(self.process))
+    }
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
+        unreachable!("nobody here is asked")
+    }
+    fn oom_weight(&self) -> u8 {
+        unreachable!("memory doesn't run out here")
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        unreachable!("the idle check doesn't run here")
+    }
+    fn describe(&self, _: &mut StallReport) {
+        unreachable!("the idle check doesn't run here")
+    }
+}
