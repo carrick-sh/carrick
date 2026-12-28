@@ -1061,8 +1061,6 @@ impl<S: Sys> Frames<S> {
     }
     /// Gives every frame in this CPU's [`Pocket`] back and takes its bit back, all in one hold. Then no page gets in without the lock.
     /// Returns `true` if there were frames or the bit was set.
-    ///
-    /// Whoever empties it before this CPU sleeps drains first: a page that comes back later finds no bit, and would set it again.
     pub fn empty_pocket<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         let Some((many, was_marked)) = S::with_pocket(|its| (its.many, its.is_marked)) else {
             return false;
@@ -1125,7 +1123,9 @@ impl<S: Sys> Frames<S> {
     /// The same if that needs the lock. False if the page goes to all.
     ///
     /// 1. A full pocket gives half of itself back, and that serves the line as the hold ends. The bit stays, because the other half does.
-    /// 2. A CPU without a bit gets one, but whoever stands in line or looks for unused pages comes first.
+    /// 2. A CPU without a bit gets one, but whoever stands in line or looks for unused pages comes first. And while memory is short, the page
+    ///    goes to all, as a refill would take only one then ([`for_a_wish`](FreeFrames::for_a_wish)). Otherwise a program that needs the last
+    ///    page again and again would wake every CPU that has had one, each time.
     fn pockets_in_a_hold(&self, free: &mut FreeFrames<S>, page: Frame) -> bool {
         let (cpu, limit) = (S::A::cpu().id, self.pocket_limit());
         let is_marked = S::with_pocket(|its| its.is_marked);
@@ -1138,7 +1138,9 @@ impl<S: Sys> Frames<S> {
                 free.pockets.remove(cpu);
                 free.line.emptied_pocket(cpu)
             }
-        } else if free.may_fill_a_pocket() {
+        } else if free.may_fill_a_pocket()
+            && (free.for_a_wish(self.all()) > Pages(1) || wrong!(TheLastPageBeginsAPocket))
+        {
             free.pockets.insert(cpu);
             S::with_pocket(|its| its.is_marked = true);
         } else {
@@ -1162,24 +1164,17 @@ impl<S: Sys> Frames<S> {
     fn pocket_limit(&self) -> Pages {
         S::pocket_limit(self.all()).min(POCKET_CAP)
     }
+    /// Somebody in line has asked a CPU for its [`Pocket`], and that one hasn't answered yet. It will: it has been woken.
+    ///
+    /// Whoever asks has a spinlock of the kernel, and so has whoever asks for a pocket or answers. So the answer is as new as it can be.
+    pub fn a_question_is_out<L: Level>(&self, _: &At<'_, L>) -> bool {
+        self.asks_pocket.load(Relaxed) != 0
+    }
     /// Empties this CPU's [`Pocket`] only if another CPU asked for it. Intended for `catch_up`.
     pub fn empty_pocket_if_asked<H: Level>(&self, at: &mut At<'_, H>) {
         let cpu_bit = PocketCpus::of(S::A::cpu().id).0;
         if self.asks_pocket.load(Relaxed) & cpu_bit != 0 {
             self.empty_pocket(at);
-        }
-    }
-    /// Empties this CPU's [`Pocket`] before going idle so an idle CPU never holds free frames.
-    pub fn empty_pocket_before_sleep<H: Level>(&self, at: &mut At<'_, H>) {
-        if !wrong!(NobodyEmptiesPocketBeforeSleep) {
-            self.empty_pocket(at);
-        }
-    }
-    /// Checks only what this CPU itself decides: its pocket is empty before it sleeps.
-    pub fn check_pocket_is_empty(&self) {
-        if cfg!(debug_assertions) {
-            let empty = S::with_pocket(|p| p.is_empty()).unwrap_or(true);
-            check(empty, "PAGE: a CPU sleeps with pages in its pocket");
         }
     }
     /// Whether at least one thread stands in `free.line`.
@@ -1201,6 +1196,10 @@ impl<S: Sys> Frames<S> {
         self.asks_pocket.set_bits(to_wake.0, Relaxed);
         if !wrong!(NobodyWakesPocketHolder) {
             for cpu in to_wake.each() {
+                #[cfg(carrick_planted)]
+                if wrong!(OnlyABusyCpuIsWoken) && S::sleeps(cpu) {
+                    continue;
+                }
                 S::A::wake(cpu);
             }
         }
@@ -1572,6 +1571,13 @@ impl<S: Sys> Frames<S> {
     /// Every frame is free or out, and the table and the lists agree on which are free.
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         self.free.with(at, |free, _| {
+            // All CPUs sleep. One that has been asked is woken for that, and nobody else knows that somebody waits.
+            let not_asked = free.pockets.0 & !self.asks_pocket.load(Relaxed);
+            if free.line.long > 0 && not_asked != 0 {
+                return Err(
+                    "PAGE: somebody waits for memory, and nobody has asked a CPU for its pocket",
+                );
+            }
             let Table { runs, spare, out } = self.look_through(free.untouched)?;
             for (n, (list, runs)) in (0..).zip(free.runs.iter().zip(runs)) {
                 let listed = list.walk(|run| {

@@ -46,6 +46,14 @@ carrick_wire::mistakes! {
         "carrick-ladder a_time_that_is_taken_back_keeps_nobody"
             says "the machine was over, and stayed until a time that nobody waits for",
         "carrick-ladder a_machine_stops_before_an_old_alarm" says "how the CPUs halted"];
+    /// Somebody wants memory, asks a CPU for its pocket, and sleeps. That one sleeps too, or is about to, and the last of them says that the
+    /// machine is over.
+    TheLastOneForgetsTheQuestion => [
+        "carrick-kernel sched::tests::it_isnt_over_while_a_question_is_out" says "0 will answer",
+        "carrick-kernel model::pockets::many::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for",
+        "carrick-kernel model::pockets::ships::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for"];
     /// The last CPU goes to sleep, and looks only at its own clock. Somebody still waits for a time on another one, and the
     /// machine seems over.
     OnlyItsOwnClockCounts => [

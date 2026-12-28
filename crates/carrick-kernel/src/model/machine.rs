@@ -88,12 +88,17 @@ std::thread_local! {
 }
 /// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
 struct WakeLines {
+    /// These CPUs are in [`idle_until_wake`]. Not loom's: only a mistake asks.
+    #[cfg(carrick_planted)]
+    asleep: [Cell<bool>; CPUS],
     pending: [LoomBool; CPUS],
     threads: [std::sync::OnceLock<loom::thread::Thread>; CPUS],
 }
 impl WakeLines {
     fn new() -> Self {
         WakeLines {
+            #[cfg(carrick_planted)]
+            asleep: [const { Cell::new(false) }; CPUS],
             pending: [(); CPUS].map(|_| LoomBool::new(false)),
             threads: [(); CPUS].map(|_| std::sync::OnceLock::new()),
         }
@@ -343,6 +348,8 @@ pub fn take_wake() -> bool {
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+    #[cfg(carrick_planted)]
+    wakes.asleep[cpu].set(true);
     while !wakes
         .pending
         .get(cpu)
@@ -350,6 +357,8 @@ pub fn idle_until_wake() {
     {
         park();
     }
+    #[cfg(carrick_planted)]
+    wakes.asleep[cpu].set(false);
 }
 /// Sends a simulated `Arch::wake` to `cpu`.
 pub fn wake_cpu(cpu: usize) {
@@ -602,6 +611,11 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
         if let Some(f) = ON_CLAIM.with(Cell::get) {
             f()
         }
+    }
+    #[cfg(carrick_planted)]
+    fn sleeps(cpu: CpuId) -> bool {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.asleep[cpu.0 as usize].get()
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         let cpu = HERE.with(Cell::get);
