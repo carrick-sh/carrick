@@ -1225,7 +1225,7 @@ Two of these were predicted lower for two CPUs. A number is new before anybody i
 
 **Timed against Docker,** each at least a second there, ten runs that take turns, the median at most twice as long: `sort --parallel=4`; `contended`; `trees`. `touches` is reported and isn't judged, because no program only touches pages. `sort` is there as `debian-sort`: two sorts in each turn, each on a machine of its own. So each of carrick's sorts pays for the first read of the file, as somebody who starts a machine does. Docker's sorts don't, but for the first one: they share one host, and it keeps the file in its memory. That counts against us, and we leave it so. `contended` has a row for little work under the lock and one for much (`contended-long`). Each has four threads, on two CPUs too. A process with threads has children too: `forks-beside-maps`, `forks-beside-writes`, `vforks-beside-maps` and `vforks-beside-writes` count the time of the children, one after the other, while another thread maps memory or writes. They don't say how much that thread gets done meanwhile. `writes-beside-forks` does (#5243): its thread writes a fixed number of times, and a child comes each time that it has written so many times more. So both sides do the same work, and a kernel whose forks are slow doesn't look better.
 
-**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE):
+**The first numbers for `debian-sort`, and why it is so near the limit** (2026-12-27, x86-64, KVM in KVM, a machine too noisy for a judgement: each run ended with NO MEASURE; at the end of the slice the program was well under twice Docker's time, section 7):
 
 | CPUs | Times Docker's median | The same with the image in large pages, an experiment |
 |---|---|---|
@@ -1422,7 +1422,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 **Closed on 28 December 2026.** What showed it:
 
 - **The demonstration ran 1,000 times on each host,** at `754a02d933`: on KVM on x86-64, and on an M4 with macOS 27. Each time the output was right, and nothing was left behind. Half of the sorts had 2 CPUs and half had 4, half read a file and half their input, and half ran beside busy threads (#5146).
-- **`debian-sort`, `contended`, `contended-long` and `trees` take less than twice as long as in Docker,** on both hosts, with 2 and with 4 CPUs. The highest median is 1.63, for `trees` on the Mac with 2 CPUs. The tool gives no verdict on that one, nor on `contended` on the Mac, because Docker needed less than a second.
+- **`debian-sort`, `contended`, `contended-long` and `trees` take less than twice as long as in Docker,** on both hosts, with 2 and with 4 CPUs. The highest median is 1.63, for `trees` on the Mac with 2 CPUs.
 - **The limit is four times, and there are three exceptions,** which the owner allowed. All three run eight programs at once on 8 CPUs, and wait most of the time for the kernel's one lock (4.14):
 
   | x86-64, 8 CPUs | Times Docker's median | With the lock split, not on `main` yet | Allowed |
@@ -1431,7 +1431,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
   | `shells-8`: shells that start programs | 4.95 and 4.90 | 3.56 and 4.00 | 2026-12-28 |
   | `reads-8`: opens and reads small files | 4.82 and 4.94 | 3.54 and 3.52 | 2026-12-28 |
 
-  The last two were measured in two rounds of 10 turns each. The tool gave no verdict on one of these four turns with `main`'s kernel and on three of the four with the split, because others used the machine. **Slice 5 can't close before all three are under four times.** That is its first speed work.
+  The last two were measured in two rounds of 10 turns each. The tool gave no verdict on one of these four rounds with `main`'s kernel and on three of the four with the split, because others used the machine. **Slice 5 can't close before all three are under four times.** That is its first speed work.
 - **10,000 threads of each kind of end left nothing behind** on both hosts.
 
 **What a piece asked for, and nobody has run:**
@@ -1440,6 +1440,7 @@ New pairs, beside those of `SLICE2.md` 5.1. All go down the list, so the compile
 |---|---|---|
 | 4.3 | the toy personality with 1,000 threads that end in each way. There is no such test | Linux programs do it, with 10,000 threads |
 | 4.13 | `restarts` a thousand times on the soft Arm CPU | 50 rounds there, with 2 and with 4 CPUs. A thousand passed on KVM and on a Mac |
+| 4, question 6 | what a fork costs the other threads of a large program. Its program isn't written | `touches_beside`, which asks something else |
 | 4.14 | `storm`, and `bytes-8-alone` on a Mac | both moved to slice 5 (4.14) |
 
 **Run on the last day, on the M4, at `63ce51eab3`:** 100,000 times `execve` beside a crowd (4.9), 10,000 threads that end while they use `rseq` (4.16), and all programs of this slice beside a container that ends (4.16). All passed.
@@ -1454,8 +1455,8 @@ This is what it had to show. It closes when
 - the demonstration, `contended` and `trees` are compared with Docker. Twice Docker's time is the goal. One that takes between two and four times as long goes on the list with its number, and more than four times keeps the slice open (CHARTER.md, point 12),
 - every scenario of section 5 passes in every order, and each planted mistake is found by the test that it names,
 - 10,000 threads of each kind of end leave nothing behind,
-- no row of 3.4 is open,
-- 4.14's table is filled in, and the lock is split or the numbers say why not. **Met by an exception** (owner, 2026-12-27): the numbers say split, `bytes-8-alone` takes more than four times as long as in Docker, and this slice may close all the same. Of the runs that 4.14 asks for, `storm` and the Mac's row of `bytes-8-alone` come in slice 5, and bare KVM isn't needed, `shells-8` and `reads-8` are allowed too (owner, 2026-12-28).
+- no row of 3.4 is open, but for N1, which moved to slice 5 (#4980),
+- 4.14's table is filled in, and the lock is split or the numbers say why not. **Met by an exception** (owner, 2026-12-27): the numbers say split, `bytes-8-alone` takes more than four times as long as in Docker, and this slice may close all the same. Of the runs that 4.14 asks for, `storm` and the Mac's row of `bytes-8-alone` come in slice 5, and bare KVM isn't needed. `shells-8` and `reads-8` are allowed too (owner, 2026-12-28),
 - and `docs/linux.md` says what isn't written: `epoll` and so Go, what is missing of handlers and so `pthread_cancel`, mutexes with priorities, a wall clock that is set during a sleep, equal shares for everybody.
 
 **Stop and call the architect** if a wait is needed that `Gate` doesn't have; if telling threads in portions needs a second mechanism; if splitting a lock changes a caller outside `carrick-sync` and the scheduler; or if one touch of a page is still too slow after 4.11's three remedies.

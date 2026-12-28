@@ -973,7 +973,7 @@ Nobody has chosen these for good. Don't rely on them.
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
 
-- **Time.** A program can ask what time it is and sleep, but it can't ask how long it has worked. There
-  are no timers that send a signal.
+- **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no
+  timers that send a signal.
 
 - **The network, and terminals.**
