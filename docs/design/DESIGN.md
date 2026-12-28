@@ -69,7 +69,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 
 Other imports: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
-**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. **But for one thing:** no file of the core names a crate of Linux's, in its tests too, so each personality can be built, tested and left out on its own. The test `the_core_names_no_linux` holds that. What is left is on a list in `src/apart.rs` of `carrick-ladder`, which only shrinks (#5337). Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
+**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. **But for one thing:** no file of the core names a crate of Linux's, in its tests too, so each personality can be built, tested and left out on its own. The test `the_core_names_no_linux` holds that. The runner uses Linux, so only a list of mistakes may name it. What is left is on a list in `src/apart.rs` of `carrick-ladder` (#5337). It shows that the core names no Linux, and not that every mistake of the core is noticed without a Linux program. Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
 
 **Words.** *Space*: an address space. *Flush*: a TLB flush; for requests we *ring*. *Image*: a container image; the file we boot is the *kernel file*. *Scratch*: a container's writable layer, in RAM. *Stream*: the guest end of a host byte stream.
 
@@ -918,7 +918,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* the host side; `files`; Linux exec; Linux paths.
 - *Stop if* `files` needs something that only Linux wants.
 
-**Slice 4. Threads.**
+**Slice 4. Threads.** Closed on 28 December 2026: `SLICE4.md`, section 7.
 - *Built:* `clone`, futexes, timers, time slices, stealing, `exit_group`, exec beside siblings, vfork from one of several threads.
 - *Faked:* `kill` accepts only SIGKILL.
 - *Must pass:* rows 10 to 13 and 18 to 20; S2, S5, S6, S7; S8 with a pipe; S9 without signals; N3, N5, N7, N8.
@@ -926,7 +926,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
-**Slice 5. Signals.**
+**Slice 5. Signals.** This is the next one.
 - *Built:* the rest of handlers and restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
 - *Left over from slice 4* (#5247): `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. `clone parent` and `clone shares` ask for them.
@@ -1003,7 +1003,7 @@ A lane is work that goes on beside the others for good, with its own files, test
 | **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
 
 - **Why the others wait for slice 5:** until then each family still changes waiting, signals or threads. From slice 5 on `pipe`, `signal` and `family` can leave the core lane too.
-- **NT is no lane yet.** One builder works on it in NT's own repository, and changes nothing in the core before slice 4 has closed (charter). What it needs from the core after that goes through the core lane, and gets there without a word about NT.
+- **NT is no lane yet.** One builder works on it in NT's own repository, and changes nothing in the core before slice 4 has closed (charter; it did on 2026-12-28). What it needs from the core after that goes through the core lane, and gets there without a word about NT.
 - **The files lane works ahead.** Slices 4 and 5 have no work on files, so it goes on with slice 6's writable layer. What needs threads or signals there waits for slice 5.
 - **Why speed isn't called hardware virtualization:** `carrick-kvm` and `carrick-hvf` are thin. The time goes into exits, flushes and wakes that the shared kernel causes. So this lane overlaps the others most.
 - **Interfaces are settled before the work splits,** in a pull request of their own with signatures that compile, as F0 does for slice 2. The core lane's owner is their keeper.
@@ -1087,7 +1087,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** changes for NT in the core before slice 4 closes, but for the trial after slice 2 (#4699). One builder works on NT in its own repository until then, as the charter says. 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** changes for NT in the core before slice 4 closes (it did on 2026-12-28), but for the trial after slice 2 (#4699). One builder works on NT in its own repository until then, as the charter says. 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 

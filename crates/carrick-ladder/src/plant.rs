@@ -643,6 +643,32 @@ pub struct Report {
     pub took: Vec<Took>,
     /// Wall time for each execution phase.
     pub phases: PhaseTiming,
+    /// How many cases of new programs ran alone here, and in all parts of the run together.
+    pub new_cases: (usize, usize),
+}
+impl Report {
+    /// The last line of a run that has tried only so many of them. Whoever looks for a whole run mustn't take it for one.
+    pub fn of_a_part(&self, only: &str, tried: usize, whole: usize) -> String {
+        let (ours, of_all) = self.new_cases;
+        let new = match of_all {
+            0 => String::new(),
+            _ if wrong!(NobodyCountsTheNewCases) => String::new(),
+            _ if ours == of_all => {
+                format!(" It has also tried all {of_all} cases of new programs alone.")
+            }
+            _ => format!(
+                " It has also tried {ours} of {of_all} cases of new programs alone, and the other parts have the rest."
+            ),
+        };
+        format!(
+            "NOT A WHOLE RUN, only the {only}: {tried} of {whole} mistakes. {} noticed, {} left out for another CPU, {} wrong. The other {} belong to \
+             others, and a landing tries them.{new}",
+            self.noticed.len(),
+            self.left_out.len(),
+            self.errors.len(),
+            whole - tried,
+        )
+    }
 }
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -664,6 +690,8 @@ impl fmt::Display for Report {
 pub struct Schedule<'a> {
     pub cpu: &'a str,
     pub workers: usize,
+    /// Whether this is a machine of GitHub's: `directly::is_possible`.
+    pub on_github: bool,
     pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
 }
 
@@ -799,6 +827,7 @@ pub fn check(
         &Schedule {
             cpu,
             workers: 1,
+            on_github: crate::directly::is_possible(),
             is_vm: &|_| true,
         },
         run,
@@ -1008,6 +1037,7 @@ pub fn check_scheduled(
             let runs_here = match *only_on {
                 None => true,
                 Some("linux") => cfg!(target_os = "linux"),
+                Some("github") => schedule.on_github || wrong!(AnywhereIsGithub),
                 Some(only) => only == schedule.cpu,
             };
             if !runs_here {
