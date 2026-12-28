@@ -253,7 +253,7 @@ pub struct PieceKind {
     pub name: [AtomicU8; 232],
 }
 /// So many types can be told apart.
-pub const PIECE_KINDS: usize = 96;
+pub const PIECE_KINDS: usize = 512;
 
 /// One CPU's latest events. Interrupt handlers don't trace, so it has one writer.
 #[repr(C, align(128))]

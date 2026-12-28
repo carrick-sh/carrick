@@ -52,13 +52,24 @@ pub(crate) fn record_lock<S: Sys>(rank: u8, shared: bool, wait: u64, hold: u64) 
 }
 /// Only on this measuring branch.
 pub(crate) fn record_piece<S: Sys>(name: &'static str, bytes: usize) {
+    note::<S>(name.as_ptr() as u64, name.bytes(), bytes as u64, 0)
+}
+pub(crate) fn record_site<S: Sys>(rank: u8, site: &'static core::panic::Location<'static>, wait: u64) {
+    let n = |by: u32| b'0' + (u32::from(rank) / by % 10) as u8;
+    let line = |by: u32| b'0' + (site.line() / by % 10) as u8;
+    let name = [b'L', n(100), n(10), n(1), b' '].into_iter();
+    let name = name.chain(site.file().bytes());
+    let name = name.chain([b':', line(1000), line(100), line(10), line(1)]);
+    note::<S>(core::ptr::from_ref(site) as u64, name, 0, wait)
+}
+fn note<S: Sys>(key: u64, name: impl Iterator<Item = u8>, bytes: u64, wait: u64) {
     use core::sync::atomic::Ordering::AcqRel;
-    let key = name.as_ptr() as u64;
+    let mut name = Some(name);
     for kind in &ring(ThisCpu::<S>::mine()).kinds {
         let old = match kind.key.compare_exchange(0, key, AcqRel, Relaxed) {
             Ok(_) => {
-                kind.each.store(bytes as u64, Relaxed);
-                for (to, from) in kind.name.iter().zip(name.bytes()) {
+                kind.each.store(bytes, Relaxed);
+                for (to, from) in kind.name.iter().zip(name.take().into_iter().flatten()) {
                     to.store(from, Relaxed)
                 }
                 key
@@ -67,6 +78,7 @@ pub(crate) fn record_piece<S: Sys>(name: &'static str, bytes: usize) {
         };
         if old == key {
             kind.taken.fetch_add(1, Relaxed);
+            kind.each.fetch_add(wait, Relaxed);
             return;
         }
     }

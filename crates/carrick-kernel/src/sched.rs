@@ -412,6 +412,9 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn now_ticks() -> u64 {
         A::now().0
     }
+    fn record_site(rank: u8, site: &'static core::panic::Location<'static>, wait: u64) {
+        crate::trace::record_site::<Self>(rank, site, wait)
+    }
     fn record_lock(rank: u8, shared: bool, wait: u64, hold: u64) {
         crate::trace::record_lock::<Self>(rank, shared, wait, hold)
     }

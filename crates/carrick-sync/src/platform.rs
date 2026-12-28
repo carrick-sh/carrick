@@ -78,6 +78,7 @@ pub unsafe trait Platform: Sized + 'static {
         0
     }
     /// Records one lock acquire/release on this CPU's lock-free stats block.
+    fn record_site(_rank: u8, _site: &'static core::panic::Location<'static>, _wait: u64) {}
     fn record_lock(_rank: u8, _shared: bool, _wait: u64, _hold: u64) {}
     /// Does this happen here, because a test wants it? Every call is one of the places that the test tries. Only a machine
     /// with planted mistakes ever says yes.

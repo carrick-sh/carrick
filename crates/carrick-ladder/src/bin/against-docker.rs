@@ -402,9 +402,15 @@ fn once_on_carrick(
     drop(row);
     let kinds = machine.piece_kinds();
     let kinds = kinds.iter().map(|(name, (taken, each))| {
-        (taken - kinds_before.get(name).map_or(0, |old| old.0), *each, name)
+        let old = kinds_before.get(name).copied().unwrap_or_default();
+        let site = name.contains(".rs:");
+        (taken - old.0, if site { each - old.1 } else { *each }, name)
     });
-    let mut kinds: Vec<_> = kinds.collect();
+    let (mut sites, mut kinds): (Vec<_>, Vec<_>) = kinds.partition(|kind| kind.2.contains(".rs:"));
+    sites.sort_by(|a, b| b.cmp(a));
+    for (taken, wait, name) in sites.iter().filter(|site| site.0 > 0) {
+        println!("  SITES {:<12} {taken:>8} holds, waits {wait:>12} ticks  {name}", timed.name);
+    }
     kinds.sort_by(|a, b| b.cmp(a));
     let all: u64 = kinds.iter().map(|kind| kind.0).sum();
     println!("  PIECES {}: {all} taken in {} calls", timed.name, calls.0);

@@ -40,6 +40,7 @@ unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
 impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -64,6 +65,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         }
     }
     /// `with`, for this crate's own values, which keep their law themselves.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -77,6 +79,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ///
     /// # Safety
     /// `this` is valid until the lock opens.
+    #[track_caller]
     pub(crate) unsafe fn hold_and_part<H: Level, R>(
         this: *const Self,
         at: &mut At<'_, H>,
@@ -99,6 +102,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     /// a scenario to make the same choices, and addresses can shift between replays while other
     /// tests allocate beside them. Shipping code keeps ordering by address, where a gate cannot
     /// move while its lock is held.
+    #[track_caller]
     pub(crate) fn hold_pair<H: Level, R>(
         &self,
         other: &Self,
@@ -171,6 +175,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
+#[track_caller]
 fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, mine: &SpinLock<P>, f: impl FnOnce() -> R) -> R {
     if P::Lock::ONE && own::<L>() {
         // SAFETY: the callers' tokens allow this lock.
@@ -183,6 +188,7 @@ fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, mine: &SpinLock<P>, f:
             return f();
         }
         let begin = P::now_ticks();
+        P::record_site(L::RANK, core::panic::Location::caller(), 0);
         let r = f();
         P::record_lock(L::RANK, true, 0, P::now_ticks().saturating_sub(begin));
         r
@@ -198,6 +204,7 @@ fn shut<H: Level, L: Spin, P: Platform, R>(raw: &P::Lock, mine: &SpinLock<P>, f:
                 (r, P::now_ticks())
             })
         };
+        P::record_site(L::RANK, core::panic::Location::caller(), got.saturating_sub(asked));
         P::record_lock(L::RANK, false, got.saturating_sub(asked), done.saturating_sub(got));
         r
     }
@@ -222,6 +229,7 @@ impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
             level: PhantomData,
         }
     }
+    #[track_caller]
     pub fn with<H: MayWaitForever, R>(
         &self,
         at: &mut At<'_, H>,

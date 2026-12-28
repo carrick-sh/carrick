@@ -372,6 +372,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     ///
     /// # Safety
     /// `place` is in this queue.
+    #[track_caller]
     pub(crate) unsafe fn look(
         &self,
         shared: &T::Shared,
@@ -503,6 +504,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         &self.shared
     }
     /// Takes the lock for `f`, and then restores the law.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -517,6 +519,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// The same, but `f` calls `settle` itself, and only if it can have let somebody go. A test build
     /// looks whether that was right. Everybody who changes something takes the lock through here,
     /// except for a requeue, which takes two.
+    #[track_caller]
     pub(crate) fn hold_raw<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -549,6 +552,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
 
     /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -1107,6 +1111,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// After a `None`, one last `granted` may still be on its way on another CPU, even once the node
     /// has been enrolled again. So an object that enrols again must be able to tell which wait a
     /// call belongs to: by its `Got`, or, for a timer, by looking at the time.
+    #[track_caller]
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }
@@ -1132,6 +1137,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// # Safety
     /// `place` is in this queue.
+    #[track_caller]
     pub(crate) unsafe fn look(
         &self,
         place: &Place<T, L, P>,
