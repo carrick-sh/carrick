@@ -71,7 +71,7 @@ impl HvfCpu {
         // SAFETY: only this field is read, and it holds only `u64` fields.
         unsafe { (*self.exit).exception }
     }
-    fn get(&self, register: hv_reg_t) -> io::Result<u64> {
+    pub(crate) fn get(&self, register: hv_reg_t) -> io::Result<u64> {
         let mut value = 0;
         // SAFETY: this thread's own CPU, which isn't running.
         check(unsafe { hv_vcpu_get_reg(self.cpu, register, &mut value) })?;
@@ -81,7 +81,7 @@ impl HvfCpu {
         // SAFETY: as above.
         check(unsafe { hv_vcpu_set_reg(self.cpu, register, value) })
     }
-    fn get_special(&self, register: hv_sys_reg_t) -> io::Result<u64> {
+    pub(crate) fn get_special(&self, register: hv_sys_reg_t) -> io::Result<u64> {
         let mut value = 0;
         // SAFETY: as above.
         check(unsafe { hv_vcpu_get_sys_reg(self.cpu, register, &mut value) })?;
@@ -184,7 +184,13 @@ impl Cpu for HvfCpu {
             }
             self.vm.exits.fetch_add(1, Relaxed);
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
-                continue; // a kick, or the rest of one that was taken before it got here
+                // A look, a kick, both at once, or the rest of one that was taken before it got here. The answer comes first and leaves `wanted`
+                // alone, so a kick is found right after it. The other way round, a kick would take the look's only way out.
+                self.vm.lookout.answer(self.seat.id(), || self.sees());
+                if wrong!(ALookTakesTheKick) {
+                    self.vm.kick_of(self.seat.id()).wanted();
+                }
+                continue;
             }
             match self.left() {
                 // Straight back in, after the instruction.
