@@ -6,7 +6,7 @@ use super::{
     linux_family::{Got, Wants},
     machine::{beside, join_all, reach, run_the_last, wait_for},
     platform::{Loom, whole},
-    signal::{Next, Nth, TakenInfo, Then, To, WaitSignal, until_a_signal},
+    signal::{Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal},
 };
 use crate::Cx;
 use carrick_linux_abi::{
@@ -48,7 +48,7 @@ fn the_handler_begins<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>
     let Next::Runs(taken) = signals.takes(&mut cx.at, nth, &process) else {
         panic!("a handler was to run, and its signal is gone")
     };
-    let Got::Child(_, how) = has_ended(CHILD.get()) else {
+    let Got::Child(_, how, _) = has_ended(CHILD.get()) else {
         unreachable!()
     };
     let news = TakenInfo::Child(ChildNews::new(CHILD, Uid(0), how));
@@ -67,7 +67,15 @@ fn waits<const ONE: bool>(
     how: WaitOptions,
 ) -> Result<Got, Ended> {
     let whom = Whom::One(CHILD);
-    its.member().waits(&mut cx.at, &cx.me, Wants { whom, how })
+    its.member().waits(
+        &mut cx.at,
+        &cx.me,
+        Wants {
+            whom,
+            how,
+            by: Nth::FIRST,
+        },
+    )
 }
 /// Process 1 holds SIGCHLD back and sleeps as `rt_sigsuspend` does, which lets it through. Its child ends before that, in the middle of it, or
 /// once it sleeps. Each time the handler runs, and the child is there for whoever asks behind it.
@@ -178,7 +186,7 @@ fn two_wait_only_fatal_and_one_pauses<const ONE: bool>() {
         // Thread 1 enters OnlyFatal in one SignalsL hold (passing on SIGUSR1 if it arrived first).
         let _ = signals.takes_fatal_or_only_fatal(&mut cx.at, nth1, &process);
         join_all::<ONE>();
-        signals.thread_goes(&mut cx.at.lend(), nth3);
+        signals.thread_goes_alone(&mut cx.at.lend(), nth3, Numbered::ByItself);
         drop((sleeper, sender, process));
         leaves(cx, its)
     })

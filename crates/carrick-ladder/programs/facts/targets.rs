@@ -13,6 +13,7 @@ pub const PROGRAM: Program = Program::ours(
         stumbles: Stumbles::AtNight(
             "on 1 CPU its spinning children burn dozens of 3 ms slices (~0.6s/run), so stumbling all ~2000 places exceeds 960s",
         ),
+        container: Some(Container::Never("it sends signals to everybody")),
         ..Facts::of(Case::plain("targets"))
     }],
 );

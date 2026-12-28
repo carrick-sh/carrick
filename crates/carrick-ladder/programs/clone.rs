@@ -889,6 +889,36 @@ extern "C" fn looks(_: u64) {
     THREAD.store(must(call(GETTID, [])), Ordering::SeqCst);
     TLS.store(tls(), Ordering::SeqCst);
 }
+/// What a call has answered that may say no, but not for want of memory: then this program can't go on.
+#[track_caller]
+fn has_memory(answer: i64) -> i64 {
+    const EAGAIN: i64 = -11;
+    const ENOMEM: i64 = -12;
+    if [EAGAIN, ENOMEM].contains(&answer) {
+        must(answer);
+    }
+    answer
+}
+/// A process that ends with this code and this signal, or this program can't go on.
+#[track_caller]
+fn status(words: &[u8], (code, signal): (u32, u32), does: impl FnOnce()) {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(99)
+    }
+    let status = end_of(child);
+    // Whether there is a picture of its memory depends on the machine.
+    let end = (status >> 8, status & 0x7f);
+    say(words, end.0.into());
+    say(b"    signal ", end.1.into());
+    if end != (code, signal) {
+        stop(
+            b"  that isn't what it was to end with. Its status is ",
+            status.into(),
+        )
+    }
+}
 fn threads(path: &CStr) {
     let me = must(call(GETPID, []));
     title(b"a thread");
@@ -935,8 +965,12 @@ fn threads(path: &CStr) {
         (tls() != own).into(),
     );
     let id = begin(CLONE_SETTLS, KERNELS);
-    say(b"  an address that no program can have ", id.min(1));
+    say(
+        b"  an address that no program can have ",
+        has_memory(id).min(1),
+    );
     let thread = begin(SIGCHLD, 0);
+    must(thread);
     say(
         b"  one that says SIGCHLD has another process ",
         (get(&PROCESS) != me).into(),
@@ -1008,17 +1042,6 @@ fn threads(path: &CStr) {
     CHILD.store(0, Ordering::SeqCst);
     thread.join();
 
-    let status = |words: &[u8], does: &dyn Fn()| {
-        let child = fork();
-        if child == 0 {
-            does();
-            exit(99)
-        }
-        let status = end_of(child);
-        // Whether there is a picture of its memory depends on the machine.
-        say(words, (status >> 8).into());
-        say(b"    signal ", (status & 0x7f).into());
-    };
     let sleep = || loop {
         let word = AtomicU32::new(0);
         must(call(FUTEX, [&raw const word as u64]));
@@ -1030,19 +1053,27 @@ fn threads(path: &CStr) {
         }
     }
     title(b"how a process with threads ends, and its code");
-    status(b"  another thread says 7 with `exit_group` ", &|| {
-        extern "C" fn ends(_: u64) {
+    status(
+        b"  another thread says 7 with `exit_group` ",
+        (7, 0),
+        || {
+            extern "C" fn ends(_: u64) {
+                exit(7)
+            }
+            Thread::new(sleeps, 0);
+            Thread::new(ends, 0);
+            sleep()
+        },
+    );
+    status(
+        b"  the first one says it, and the others sleep ",
+        (7, 0),
+        || {
+            Thread::new(sleeps, 0);
+            Thread::new(sleeps, 0);
             exit(7)
-        }
-        Thread::new(sleeps, 0);
-        Thread::new(ends, 0);
-        sleep()
-    });
-    status(b"  the first one says it, and the others sleep ", &|| {
-        Thread::new(sleeps, 0);
-        Thread::new(sleeps, 0);
-        exit(7)
-    });
+        },
+    );
     // `Thread::new` gives it a page in which the kernel puts a 0 when it has gone. The first thread asks for the same.
     static FIRST: AtomicU32 = AtomicU32::new(1);
     static PIPES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1089,16 +1120,32 @@ fn threads(path: &CStr) {
         (status_of_both >> 8).into(),
     );
     say(b"    signal ", (status_of_both & 0x7f).into());
-    status(b"  another one writes nowhere ", &|| {
-        no_core_dumps();
-        extern "C" fn fails(_: u64) {
-            // SAFETY: it isn't. Nothing is there, and that is what this is for.
-            unsafe { (NOWHERE as *mut u64).write_volatile(0) }
-        }
-        Thread::new(sleeps, 0);
-        Thread::new(fails, 0);
-        sleep()
-    });
+    if status_of_both != 5 << 8 {
+        stop(
+            b"  that isn't what it was to end with. Its status is ",
+            status_of_both.into(),
+        )
+    }
+    let (hears, tells) = Pipe::ends();
+    PIPES[0].store(tells.descriptor(), Ordering::SeqCst);
+    status(
+        b"  another one writes nowhere ",
+        (0, SIGSEGV as u32),
+        || {
+            no_core_dumps();
+            extern "C" fn fails(_: u64) {
+                // It has come so far. If it fails before, that is something else.
+                Writer(PIPES[0].load(Ordering::SeqCst)).give(1);
+                // SAFETY: it isn't. Nothing is there, and that is what this is for.
+                unsafe { (NOWHERE as *mut u64).write_volatile(0) }
+            }
+            Thread::new(sleeps, 0);
+            Thread::new(fails, 0);
+            sleep()
+        },
+    );
+    tells.close();
+    hears.take();
 
     title(b"a thread runs another program");
     static PATH: AtomicU64 = AtomicU64::new(0);

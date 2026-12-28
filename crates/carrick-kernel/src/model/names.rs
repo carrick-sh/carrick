@@ -9,7 +9,7 @@ use super::{
     linux_family::{Begins, Called, Found, Member},
     machine::{beside, join_all, run_the_last},
     platform::{Loom, top, whole},
-    signal::{Budget, Nth, To},
+    signal::{Budget, Nth, Numbered, To},
 };
 use crate::Cx;
 use carrick_linux_abi::{ExitCode, Pid, SigAction, Signal, SignalSet, Status, Tid, Whom};
@@ -61,7 +61,7 @@ fn has_the_name_beside<const ONE: bool>(
     let tid = other.tid();
     let its_process = member.clone();
     beside::<ONE>(move || sends(&its_process, tid));
-    (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
+    (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
     let named = member.gives_its_name_unproven(&mut cx.at, &other);
     assert_eq!(named, Ok(()), "it's another thread of this process");
     join_all::<ONE>();
@@ -157,10 +157,11 @@ fn a_name_beside_a_fork_elsewhere<const ONE: bool>() {
             let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
             *has.borrow_mut() = expects.ok()
         });
-        (member.signals).thread_goes(&mut cx.at.lend(), Nth::FIRST);
+        (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
-        member.thread_goes(&mut cx.at.lend(), &other);
+        member.thread_goes_alone(&mut cx.at.lend(), &other);
+        member.thread_has_gone(&mut cx.at.lend(), &other);
         join_all::<ONE>();
         let (new, _) = new.take().expect("there is memory");
         assert!(new.tid() >= old, "the next number that is free");

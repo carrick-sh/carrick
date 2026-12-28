@@ -7,7 +7,7 @@
 //! [`Spot`].
 //!
 //! Without a mistake, such a test tries all of a case that is alone. A pull request that brings a program, or changes its facts, runs each
-//! of its cases alone too: [`alone_too`]. Else chance would say whether that one is red, or somebody else's a week later.
+//! of its cases alone too: [`new_cases`]. Else chance would say whether that one is red, or somebody else's a week later.
 use crate::{
     early::{Image, RUN_ALREADY, SLICES},
     facts::{self, Stumbles},
@@ -130,7 +130,10 @@ pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static C
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
         Stumbles::Nowhere(_) | Stumbles::AtNight(_) => true,
-        Stumbles::AsTimeAllows | Stumbles::Everywhere(_) | Stumbles::InParts(_) => false,
+        Stumbles::AsTimeAllows
+        | Stumbles::Everywhere(_)
+        | Stumbles::EachPlaceToo(_)
+        | Stumbles::InParts(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
@@ -178,7 +181,7 @@ pub fn have_to_pass(
 /// Bare: a count of cases.
 const TOO_MANY: usize = 30;
 /// The cases of these new programs that this test tries alone too, because it tries only some of each otherwise.
-pub fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
+fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
     let by = BY_CASE.iter().find(|by| by.test == test);
     let by = by.filter(|by| by.tries == Tries::Some && !wrong!(ChanceDecidesAboutNewOnes));
     let mut cases = by.map_or(Vec::new(), |by| (by.cases)(arch));
@@ -208,36 +211,58 @@ pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
     let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
     some.map(|by| by.test)
 }
+/// A case of a new program, and a test that tries it alone at each of its places.
+#[derive(Clone, Copy)]
+pub struct NewCase {
+    pub test: &'static str,
+    pub case: &'static str,
+}
+/// Those of these new programs that this part of a run tries with nothing planted. Together all parts try each of them once.
+///
+/// They have nothing to do with the mistakes that name these tests. Once each part that had such a mistake tried them all, and two parts of six ran
+/// into their limit: 7 minutes for one case, and that twice.
+pub fn new_cases(new: &[&str], arch: TargetArch, part: Part) -> Vec<NewCase> {
+    let each = who_tries_some().flat_map(|test| {
+        let cases = alone_too(test, new, arch).into_iter();
+        cases.map(move |case| NewCase {
+            test,
+            case: case.name,
+        })
+    });
+    if wrong!(EachPartTriesAllNewCases) {
+        return each.collect();
+    }
+    part.of(each)
+}
 /// Has a test that tries only some of each case the time for all of them? It has if this is the only one that runs.
 pub fn has_time_for_all(only: Option<&str>) -> bool {
     only.is_some() && !wrong!(ChanceDecidesAboutOneAlone)
 }
-/// Runs a test with nothing planted: all of its cases, and then each of these alone. The first run that doesn't pass is the last one.
-pub fn healthy(alone: &[&Case], run: impl Fn(Option<&str>) -> Ran) -> Ran {
-    let mut all = run(None);
-    for case in alone {
-        if all.how != How::Passed {
-            break;
-        }
-        let ran = run(Some(case.name));
+/// Runs each of these, and returns what is wrong. If one isn't right, the others still run.
+pub fn check_new_cases(cases: &[NewCase], run: impl Fn(&NewCase) -> Ran) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for new in cases {
+        let ran = run(new);
+        let NewCase { test, case } = new;
         println!(
-            "          {} alone  ({:.2}s)",
-            case.name,
+            "new case  {test}, {case} alone  ({:.2}s)",
             ran.took.as_secs_f64()
         );
         let left_out = ran.said.lines().filter(|line| line.starts_with(LEFT_OUT));
         left_out.for_each(|line| println!("{line}"));
-        all = Ran {
-            how: if wrong!(NobodyHearsOfARunAlone) {
-                all.how
-            } else {
+        if ran.how != How::Passed && !wrong!(NobodyHearsOfARunAlone) {
+            let said: String = ran
+                .said
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect();
+            wrong.push(format!(
+                "with nothing planted, `{test}` with `{case}` alone {}\n{said}",
                 ran.how
-            },
-            said: format!("{} alone:\n{}", case.name, ran.said),
-            took: all.took + ran.took,
+            ))
         }
     }
-    all
+    wrong
 }
 
 /// Where a mistake shows, as a list and the test's own words have it: `again at Clone`, or `again from Clone on` if it happens there and
@@ -447,7 +472,7 @@ pub fn never_run(all: &[Planted]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, time::Duration};
+    use std::{cell::Cell, time::Duration};
 
     const fn by(test: &'static str, says: &'static str) -> Witness {
         Witness {
@@ -511,6 +536,32 @@ mod tests {
     }
 
     #[test]
+    fn all_parts_together_try_each_new_case_once() {
+        let new = ["forks", "forks_like_glibc", "heirs"];
+        let of = |part| -> Vec<_> {
+            let its = new_cases(&new, TargetArch::X86_64, part);
+            its.iter().map(|new| (new.test, new.case)).collect()
+        };
+        let mut whole = of(Part::All);
+        let tests: Vec<_> = who_tries_some().collect();
+        for test in tests {
+            let its = whole.iter().filter(|(by, _)| *by == test);
+            let its: Vec<_> = its.map(|(_, case)| *case).collect();
+            let alone = alone_too(test, &new, TargetArch::X86_64);
+            let alone: Vec<_> = alone.iter().map(|case| case.name).collect();
+            assert!(!alone.is_empty(), "{test} has some");
+            assert_eq!(its, alone, "all of {test}'s")
+        }
+        whole.sort();
+        for many in [1, 4, 6, 100] {
+            let parts = (1..=many).map(|this| of(Part::OneOf { this, of: many }));
+            let mut all: Vec<_> = parts.flatten().collect();
+            all.sort();
+            assert_eq!(all, whole, "each new case runs once in {many} parts")
+        }
+    }
+
+    #[test]
     fn a_part_says_that_it_is_one() {
         let first = Part::OneOf { this: 1, of: 4 };
         for whole in [None, Some("yes"), Some("1")] {
@@ -554,14 +605,16 @@ mod tests {
 
     #[test]
     fn the_last_run_alone_can_be_the_bad_one() {
-        let alone = |name| slice_2(TargetArch::X86_64).find(|case| case.name == name);
-        let alone = ["forks", "heirs"].map(|name| alone(name).expect("a case"));
-        let runs = |bad: Option<&str>| {
-            let cases = RefCell::new(Vec::new());
-            let ran = healthy(&alone, |case| {
-                cases.borrow_mut().push(case.map(str::to_owned));
+        let cases = ["forks", "heirs"].map(|case| NewCase {
+            test: STUMBLES,
+            case,
+        });
+        let runs = |bad: &str| {
+            let count = Cell::new(0);
+            let wrong = check_new_cases(&cases, |new| {
+                count.set(count.get() + 1);
                 Ran {
-                    how: match case == bad {
+                    how: match new.case == bad {
                         true => How::Failed,
                         false => How::Passed,
                     },
@@ -569,19 +622,17 @@ mod tests {
                     took: Duration::from_secs(1),
                 }
             });
-            (ran, cases.into_inner().len())
+            (wrong, count.get())
         };
-        let (ran, count) = runs(Some("nobody"));
-        assert_eq!((ran.how, count), (How::Passed, 3));
-        assert_eq!(ran.took.as_secs(), 3);
-        let (ran, count) = runs(Some("heirs"));
-        assert_eq!((ran.how, count), (How::Failed, 3), "nobody hears of it");
-        assert_eq!(ran.said, "heirs alone:\nits words");
-        // Nobody can make it good again.
-        let (ran, count) = runs(None);
-        assert_eq!((ran.how, count), (How::Failed, 1));
-        let (ran, count) = runs(Some("forks"));
-        assert_eq!((ran.how, count), (How::Failed, 2))
+        assert_eq!(runs("nobody"), (vec![], 2));
+        // Whatever is wrong with one, the others run.
+        for bad in ["heirs", "forks"] {
+            let (wrong, count) = runs(bad);
+            assert_eq!((wrong.len(), count), (1, 2), "nobody hears of it");
+            let begins = format!("with nothing planted, `{STUMBLES}` with `{bad}` alone ");
+            assert!(wrong[0].starts_with(&begins), "{wrong:?}");
+            assert!(wrong[0].ends_with("\n    its words\n"), "{wrong:?}")
+        }
     }
 
     #[test]

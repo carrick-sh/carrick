@@ -110,8 +110,8 @@ fn every_case_is_on_a_list() {
         on_no_list([&no_such_slice, &known, &second_of_slice_1].into_iter()),
         ["epoll-new", "hello-new"]
     );
-    // Slice 4 has a list, but only slice 3 is tried as a whole.
-    let of_slice_4 = facts::cases().find(|facts| facts.due == Due::With(Slice(4)));
+    // Slice 4 has a list, and it isn't done.
+    let of_slice_4 = facts::cases().find(|facts| facts.due.slice() == Some(Slice(4)));
     let runs_already = Facts {
         due: Due::AlreadyIn(Slice(4)),
         ..*of_slice_4.expect("slice 4 has cases")
@@ -319,6 +319,18 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            asks_at_its_start: nothing,
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::Never("")),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::Otherwise("")),
+            ..PLAIN
+        },
+        Facts {
             otherwise_on_arm64: nothing,
             ..PLAIN
         },
@@ -365,6 +377,10 @@ fn a_file_says_why_and_is_about_its_program() {
         },
         Facts {
             stumbles: facts::Stumbles::Everywhere(""),
+            ..PLAIN
+        },
+        Facts {
+            stumbles: facts::Stumbles::EachPlaceToo(""),
             ..PLAIN
         },
         Facts {

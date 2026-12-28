@@ -846,9 +846,10 @@ fn an_images_code_runs() {
             for faults in 0..3 {
                 let (trap, regs) = space_tests::run(at);
                 match trap {
-                    Trap::PageFault { va, access } => space
-                        .resolve(&mut cx.at, &cx.me, va, access)
-                        .expect("it may be run"),
+                    Trap::PageFault { va, access } => {
+                        let done = space.resolve(&mut cx.at, &cx.me, va, access);
+                        done.expect("it may be run");
+                    }
                     Trap::Syscall { .. } => {
                         assert_eq!(regs.call[0], n as u64 + 1, "it runs other code");
                         return faults;
@@ -1036,7 +1037,7 @@ fn the_rest_of_the_last_page_is_zero() {
                     read(cx, &space, va(place(0))).expect("this page is whole");
                     let cost = costs(cx, |cx| {
                         let there = space.resolve(&mut cx.at, &cx.me, va(place(1)), access);
-                        there.expect("the file has this page")
+                        there.expect("the file has this page");
                     });
                     assert_eq!(cost, [1, 1, 0], "a copy, and nobody has to hear of it");
                     let mut was = vec![1; 2 * PAGE];

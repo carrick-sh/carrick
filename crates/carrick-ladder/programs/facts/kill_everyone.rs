@@ -9,6 +9,7 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",
             ),
+            container: Some(Container::Never("it sends signals to everybody")),
             ..Facts::of(Case::plain("kill_everyone"))
         },
         Facts {
@@ -17,6 +18,7 @@ pub const PROGRAM: Program = Program::manual(
                 &[exits(0), exits(1)],
                 "it says what each child has answered by its end, and goes on",
             ),
+            container: Some(Container::Never("it sends signals to number 1")),
             ..Facts::of(Case {
                 name: "kill_everyone-init",
                 args: &["init"],
@@ -25,6 +27,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            container: Some(Container::Never("it sends signals to everybody")),
             ..Facts::of(Case {
                 name: "kill_everyone-threads",
                 args: &["threads"],

@@ -7,8 +7,11 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, waits_as, who_is},
-    linux_family::{Got, Member, Stays},
+    family::{
+        Its, Leaves, Program, add, launch, leaves_with, put_off, used_by, waits_as, waits_by,
+        who_is,
+    },
+    linux_family::{Called, Got, Member, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
         run_the_last, start, wait_for,
@@ -16,18 +19,19 @@ use super::{
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::Cx;
+use crate::{Cx, Spent};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, Status, Tid,
-    ToGroup, WaitOptions, WaitidOptions, Whom,
+    AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
+    Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
-use std::any::Any;
+use std::{any::Any, cell::RefCell};
 
 scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, ONE>, Some(2), Some(2);
     a_wait_for_a_parent_and_then_its_child = a_parent_and_its_child::<ByNumber, ONE>, Some(2), Some(2);
     a_wait_beside_two_parents = two_parents::<ONE>, Some(2), Some(1);
+    two_wait_for_one = two_wait_for_one::<ONE>, Some(2), Some(2);
     a_fork_beside_orphans = a_fork_beside_orphans::<ONE>, Some(2), Some(2);
     what_one_has_seen_is_so_for_all = what_one_has_seen::<ONE>, Some(2), Some(2);
     an_exec_beside_the_parents_end = an_exec_beside_the_parents_end::<ONE>, None, None;
@@ -43,6 +47,12 @@ scenarios! {
     one_wishes_and_another_one_no_more = one_wishes_and_another_one_no_more::<ONE>, Some(2), Some(2);
     a_group_signal_beside_an_end = a_group_signal_beside_an_end::<ONE>, Some(2), Some(2);
     the_parent_and_the_heir_are_two_and_the_parent_waits = the_parent_and_the_heir_are_two::<true, ONE>, Some(2), Some(2);
+    two_threads_wait_beside_two_ends = two_threads_wait::<2, ONE>, Some(1), Some(1);
+    two_threads_wait_beside_one_end = two_threads_wait::<1, ONE>, Some(2), Some(2);
+    a_thread_waits_beside_anothers_end = a_thread_waits_beside_anothers_end::<true, ONE>, Some(2), Some(2);
+    the_oldest_waits_beside_anothers_end = a_thread_waits_beside_anothers_end::<false, ONE>, Some(2), Some(2);
+    a_thread_waits_beside_two_that_leave = a_thread_waits_beside_two_that_leave::<ONE>, Some(2), Some(2);
+    the_oldest_waits_beside_two_that_leave = the_oldest_waits_beside_two_that_leave::<ONE>, Some(1), Some(1);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, ONE>, Some(2), Some(2);
 }
 
@@ -53,7 +63,7 @@ fn pid(number: u32) -> Pid {
 /// Each ends with its own number.
 pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
-    Got::Child(pid(number), Status::Exited(code))
+    Got::Child(pid(number), Status::Exited(code), used_by(pid(number)))
 }
 /// As `wait4` waits without any options.
 pub fn usual() -> WaitOptions {
@@ -76,10 +86,15 @@ pub fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, s
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
     let got = its.waits(cx, Whom::Everybody, usual());
-    let Got::Child(who, _) = got else {
+    let Got::Child(who, how, spent) = got else {
         panic!("a child is there, and its parent hears of nobody")
     };
-    assert_eq!(got, has_ended(who.get()), "how it has ended");
+    let code = ExitCode::new(who.get()).expect("a code");
+    assert_eq!(how, Status::Exited(code), "how it has ended");
+    // It may have waited for children of its own, and those are in there too.
+    let has = |spent: Spent| spent.usage.faults.0;
+    let its_own = has(used_by(who));
+    assert_eq!(has(spent) & its_own, its_own, "what it has used");
     who.get()
 }
 fn everybody_was_heard_of<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) {
@@ -155,6 +170,51 @@ fn a_parent_and_its_child<W: Asks, const ONE: bool>() {
         W::hears_of_both(cx, its);
         everybody_was_heard_of(cx, its);
         drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// Two threads of process 1 wait for its child 2 at the same moment. One of them gets it, and what it has used counts once. A process has
+/// only one thread in this model, so the second one is child 3's, and waits for its parent. How it ends says what it got.
+fn two_wait_for_one<const ONE: bool>() {
+    const HAS_IT: u32 = 1;
+    const HAS_NOBODY: u32 = 0;
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        beside::<ONE>(run_all::<ONE>);
+        join_all::<ONE>();
+        its.forks(cx, |cx, its| {
+            let parent = who_is(its.member(), pid(1));
+            let got = waits_as(&parent, cx, Whom::One(pid(2)), at_once());
+            leaves_with(
+                cx,
+                if got == has_ended(2) {
+                    HAS_IT
+                } else {
+                    HAS_NOBODY
+                },
+            )
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        join_all::<ONE>();
+        let counts = its.member().waited_for(&mut cx.at);
+        assert_eq!(
+            counts,
+            used_by(pid(2)),
+            "what one child has used counts once"
+        );
+        let theirs = if got == has_ended(2) {
+            HAS_NOBODY
+        } else {
+            HAS_IT
+        };
+        let code = ExitCode::new(theirs).expect("a code");
+        assert_eq!(
+            its.waits(cx, Whom::Everybody, usual()),
+            Got::Child(pid(3), Status::Exited(code), used_by(pid(3))),
+            "one of the two gets it"
+        );
+        everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
 }
@@ -335,7 +395,7 @@ fn a_parent_and_its_living_child<const ONE: bool>(
     });
     let both = all_but_leave::<ONE>().try_into();
     let both = both.unwrap_or_else(|_| panic!("both have ended"));
-    child_3(its).hears_of_its_parent(&mut cx.at, wants);
+    child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, wants);
     both
 }
 fn child_3<const ONE: bool>(its: &Its<Loom<ONE>>) -> Ref<Member<Loom<ONE>>> {
@@ -438,7 +498,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
             ..SigAction::NONE
         };
         two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
-        three.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        three.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
         if !three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT) {
             join_all::<ONE>()
@@ -449,7 +509,7 @@ fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
         join_all::<ONE>();
         drop(rest);
         let mut all = vec![];
-        while let Got::Child(who, _) = its.waits(cx, Whom::Everybody, at_once()) {
+        while let Got::Child(who, ..) = its.waits(cx, Whom::Everybody, at_once()) {
             all.push(who.get())
         }
         let last = if KILLS { 4 } else { 3 };
@@ -466,7 +526,7 @@ fn a_child_that_asks<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(None));
         let rest = leaves_beside::<ONE>(parent);
-        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         join_all::<ONE>();
         let has_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
@@ -483,7 +543,7 @@ fn a_child_that_wants_none<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
         let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
-        child_3(its).hears_of_its_parent(&mut cx.at, AtItsParentsEnd(None));
+        child_3(its).hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(None));
         let had_it = child_3(its).signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         let is_there = child_3(its).parent(&mut cx.at) == Some(pid(2));
         assert!(
@@ -585,7 +645,7 @@ fn the_parent_and_the_heir_are_two<const THE_PARENT_WAITS: bool, const ONE: bool
         let all = all_but_leave::<ONE>().try_into();
         let [second, third, fourth, fifth]: [Leaves; 4] = all.unwrap_or_else(|_| panic!("four"));
         let [two, four] = [2, 4].map(|number| who_is(its.member(), pid(number)));
-        four.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
+        four.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(third);
         let has_it = four.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         if has_it && THE_PARENT_WAITS {
@@ -658,6 +718,132 @@ fn a_group_signal_beside_an_end<const ONE: bool>() {
         drop((two, three, rest));
         drop(children.pop().map(leaves));
         everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+
+/// Two threads of process 1 wait for anybody while its children end, two or one. Each child is heard of once. If there is only one, the
+/// other thread hears that nobody is left, whether it sleeps already or comes later. Each sleeper is asked only about who has just ended.
+fn two_threads_wait<const CHILDREN: u32, const ONE: bool>() {
+    std::thread_local! {
+        /// Whom each has heard of. A CPU's own is no use here: loom runs them all on one.
+        static HEARD: RefCell<Vec<Got>> = const { RefCell::new(Vec::new()) };
+    }
+    HEARD.take();
+    runs::<ONE>(|cx, its| {
+        let children: [Program<Loom<ONE>>; 2] =
+            [|cx, _| leaves_with(cx, 2), |cx, _| leaves_with(cx, 3)];
+        for child in &children[..CHILDREN as usize] {
+            its.forks(cx, *child);
+        }
+        let ends = all_but_leave::<ONE>();
+        its.gets_a_sibling(cx, |cx, its| {
+            let got = its.waits(cx, Whom::Everybody, usual());
+            HEARD.with_borrow_mut(|heard| heard.push(got));
+            cx.end_thread(Status::Exited(ExitCode::new(0).expect("a code")).into())
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        let rest: Vec<_> = ends.into_iter().map(leaves_beside::<ONE>).collect();
+        let got = its.waits(cx, Whom::Everybody, usual());
+        join_all::<ONE>();
+        let mut heard = HEARD.take();
+        heard.push(got);
+        let mut wanted: Vec<_> = (2..2 + CHILDREN).map(has_ended).collect();
+        wanted.resize_with(2, || Got::Nobody);
+        assert!(
+            heard == wanted || heard.iter().rev().eq(&wanted),
+            "what two threads hear: {heard:?}"
+        );
+        everybody_was_heard_of(cx, its);
+        drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// One of two threads waits with `__WNOTHREAD`, and has a child that lives. The other one leaves, and its child ends at the same moment. The first
+/// one hears of that child, whichever of the two comes first, and whether it sleeps already or not. If the oldest one leaves, the next one gets
+/// all that it had. If the other one does, its child has to be sorted into the oldest one's row.
+fn a_thread_waits_beside_anothers_end<const THE_OLDEST_LEAVES: bool, const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let own = || WaitOptions::from_arg(1 << 29).expect("a good one");
+        let second = (its.member().signals).adds_an_entry(&mut cx.at, SignalSet::EMPTY);
+        let (goes, waits) = if THE_OLDEST_LEAVES {
+            (Nth::FIRST, second)
+        } else {
+            (second, Nth::FIRST)
+        };
+        its.forks_as(cx, goes, |cx, _| leaves_with(cx, 2));
+        its.forks_as(cx, waits, |cx, _| leaves_with(cx, 3));
+        let mut ends = all_but_leave::<ONE>();
+        let lives = ends.pop().expect("two children");
+        let rest: Vec<_> = ends.into_iter().map(leaves_beside::<ONE>).collect();
+        thread_goes_beside(its, goes);
+        let got = waits_by(its.member(), cx, waits, Whom::Everybody, own());
+        assert_eq!(got, has_ended(2), "whom the thread hears of that is left");
+        join_all::<ONE>();
+        let rest = (rest, leaves(lives));
+        let got = waits_by(its.member(), cx, waits, Whom::Everybody, own());
+        assert_eq!(got, has_ended(3), "whom it hears of then");
+        drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// This thread of process 1 leaves on a CPU of its own.
+fn thread_goes_beside<const ONE: bool>(its: &Its<Loom<ONE>>, nth: Nth) {
+    let member = its.member().clone();
+    // The number isn't given back here, so any will do.
+    let called = Called::new(pid(50), nth);
+    beside::<ONE>(move || member.thread_goes_alone(&mut top().lend(), &called))
+}
+/// The second thread has made a child, and that has ended. It leaves, and the first one leaves at the same moment. The third thread finds the
+/// child, however far the two are.
+fn a_thread_waits_beside_two_that_leave<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let [second, third] =
+            [(); 2].map(|()| (its.member().signals).adds_an_entry(&mut cx.at, SignalSet::EMPTY));
+        its.forks_as(cx, second, |cx, _| leaves_with(cx, 2));
+        let rest: Vec<_> = all_but_leave::<ONE>().into_iter().map(leaves).collect();
+        for nth in [second, Nth::FIRST] {
+            thread_goes_beside(its, nth)
+        }
+        let got = waits_by(its.member(), cx, third, Whom::Everybody, usual());
+        assert_eq!(got, has_ended(2), "whom the thread hears of that is left");
+        join_all::<ONE>();
+        let got = waits_by(its.member(), cx, third, Whom::Everybody, usual());
+        assert_eq!(got, Got::Nobody, "nobody else is there");
+        drop(rest);
+        leaves_with(cx, 0)
+    })
+}
+/// Two threads have made a child each, and leave at the same moment. The second one to leave has to sort the first one's row to its end. The oldest one
+/// waits with `__WNOTHREAD`, and has a child of its own that lives. It hears of both, and of each once.
+///
+/// It tries all orders with one forced switch. With two it passed once, by hand.
+fn the_oldest_waits_beside_two_that_leave<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        let own = || WaitOptions::from_arg(1 << 29).expect("a good one");
+        let others =
+            [(); 2].map(|()| (its.member().signals).adds_an_entry(&mut cx.at, SignalSet::EMPTY));
+        let [one, other] = others;
+        its.forks_as(cx, one, |cx, _| leaves_with(cx, 2));
+        its.forks_as(cx, other, |cx, _| leaves_with(cx, 3));
+        its.forks(cx, |cx, _| leaves_with(cx, 4));
+        let mut ends = all_but_leave::<ONE>();
+        let lives = ends.pop().expect("three children");
+        let rest: Vec<_> = ends.into_iter().map(leaves).collect();
+        for nth in others {
+            thread_goes_beside(its, nth)
+        }
+        let got = [(); 2].map(|()| waits_by(its.member(), cx, Nth::FIRST, Whom::Everybody, own()));
+        let both = [has_ended(2), has_ended(3)];
+        assert!(
+            got == both || got.iter().rev().eq(&both),
+            "whom the oldest one hears of: {got:?}"
+        );
+        join_all::<ONE>();
+        let rest = (rest, leaves(lives));
+        let got = waits_by(its.member(), cx, Nth::FIRST, Whom::Everybody, own());
+        assert_eq!(got, has_ended(4), "whom it hears of then");
+        drop(rest);
         leaves_with(cx, 0)
     })
 }

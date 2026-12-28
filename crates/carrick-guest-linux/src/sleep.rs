@@ -75,7 +75,7 @@ pub(crate) fn clock_nanosleep<S: Sys>(
         | ClockId::MonotonicCoarse
         | ClockId::ThreadCpuTime => (By::SinceZero, false),
         // Something has to ring when a process has worked for so long. The timers of slice 5 need that too.
-        ClockId::ProcessCpuTime | ClockId::CpuTimeOfOne => return Err(Early::Unwritten),
+        ClockId::ProcessCpuTime | ClockId::CpuTimeOfOne(_) => return Err(Early::Unwritten),
     };
     let time = asked(cx, args.time.read())?;
     // Whoever wants to wake a machine that sleeps needs CAP_WAKE_ALARM, and a container's root hasn't got that: capabilities(7).

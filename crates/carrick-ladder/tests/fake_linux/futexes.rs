@@ -74,6 +74,48 @@ fn a_sleep_with_a_time_doesnt_begin_again() {
     })
 }
 
+/// Nobody interrupts it, so its call never comes back and never begins again. On real Linux somebody from outside may do that at any time.
+/// So `futex_requeue` takes both for right, and this test asks here, where nobody does it. `futex_requeue-stopped` does it on purpose.
+#[test]
+fn a_moved_sleeper_sleeps_on() {
+    const REQUEUE: u32 = 3;
+    const THERE: u32 = NUMBER + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.sleeps(0, ().into());
+    all.finds_at(THERE.into(), 1);
+    all.ends();
+    let begins = all.here();
+    all.shares_a_number();
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    let moves = |all: &mut Family, from, to, so_many| {
+        let how = with_a_fourth(REQUEUE, i32::MAX as u32);
+        let call = [with_a_fifth(FUTEX, to), with_a_third(from, 0), how];
+        all.asks(call, FutexFound(so_many).into())
+    };
+    moves(&mut all, NUMBER, THERE, 1);
+    // It has had the time to come back.
+    all.comes_to(SECOND);
+    moves(&mut all, NUMBER, NUMBER, 0);
+    moves(&mut all, THERE, THERE, 1);
+    all.0.push(Step::Store(THERE.into(), 1));
+    let how = with_a_fourth(WAKE, 0);
+    let wakes = [FUTEX, with_a_third(THERE, 1), how];
+    all.asks(wakes, FutexFound(1).into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+
+    alone("futexes::a_moved_sleeper_sleeps_on", || {
+        let mut one = OneByOne::new();
+        one.host.stop_the_clock();
+        let (end, gaps) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+        let why = "a moved sleeper sleeps on until somebody wakes it";
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE), "{why}");
+        stop(one.host)
+    })
+}
+
 /// Row 14 of `SLICE4.md` section 5: a futex word lives on a private page of its own that `fork`
 /// marked copy-on-write (separate from the thread-id word so `clone` does not copy it first).
 /// Thread 2 loads the page into its CPU's TLB, thread 1 stores a new value (COW copy plus TLB

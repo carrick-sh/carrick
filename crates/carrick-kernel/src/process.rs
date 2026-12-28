@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    ThisCpu, Thread, ThreadId,
+    Spent, ThisCpu, Thread, ThreadId, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -18,7 +18,7 @@ use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
 use carrick_sync::Prompt;
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
-use core::{convert::Infallible, marker::PhantomData, mem::ManuallyDrop};
+use core::{convert::Infallible, mem::ManuallyDrop};
 
 /// The core's own number for a process: that of its first thread, which nobody gets twice. It stays the process's when that thread
 /// has gone. A program never sees it.
@@ -90,13 +90,14 @@ impl<S: Sys> Pooled for Process<S> {
 }
 impl<S: Sys> Process<S> {
     /// One without a thread. The container doesn't know it yet. `load` is how the load went, if it's over. That of
-    /// a copy is: its program has been running.
+    /// a copy is: its program has been running. `most_before` is how much memory counts for it already.
     pub(crate) fn new(
         id: ProcessId,
         role: Ref<dyn ProcessRole<S>>,
         space: Ref<Space<S>>,
         container: Ref<Container<S>>,
         load: Option<Result<(), StartError>>,
+        most_before: Pages,
     ) -> Process<S> {
         Process {
             id,
@@ -110,7 +111,7 @@ impl<S: Sys> Process<S> {
             }),
             space: Locked::new(CurrentSpace {
                 space: Some(space),
-                most_before: Pages(0),
+                most_before,
             }),
             role,
             container,
@@ -232,6 +233,10 @@ impl<S: Sys> Process<S> {
     /// Whether it has another thread than this one.
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))
+    }
+    /// Somebody has ended it, or its last thread has.
+    pub(crate) fn is_ending(&self, at: &mut At<'_, Drain>) -> bool {
+        self.members.with(at, |members, _| !members.goes_on())
     }
     /// Nobody has ended it.
     pub(crate) fn is_open(&self, at: &mut At<'_, ContainerL>) -> bool {
@@ -375,7 +380,8 @@ impl<S: Sys> Process<S> {
         }
         let mut last = LastOut {
             at,
-            of: PhantomData,
+            of: self,
+            kernel: thread.kernel(),
         };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
@@ -514,6 +520,17 @@ fn never_ran(why: StartError) -> End {
 }
 
 impl<S: Sys> Kernel<S> {
+    /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
+    pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
+        (self.sched.usage)(&process.account, at)
+    }
+    /// All that this process has used, until now. It may have ended.
+    pub fn spent(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Spent {
+        Spent {
+            usage: self.used(process, at),
+            most: process.most_pages(at),
+        }
+    }
     /// The only way to start a program that no program of its own kind started. Returns before the
     /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
     /// hear of that, a moment before it is ended itself.
@@ -530,7 +547,14 @@ impl<S: Sys> Kernel<S> {
         let places = Places::new(at)?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
-        let process = Process::new(ProcessId::of(id), process, space, container.clone(), None);
+        let process = Process::new(
+            ProcessId::of(id),
+            process,
+            space,
+            container.clone(),
+            None,
+            Pages(0),
+        );
         let process = Ref::new(at, self.processes, process)?;
         let program = Program {
             process: process.clone(),
@@ -1026,12 +1050,20 @@ impl Prompt for Lent {}
 /// The last thread out, after the process has let go of its space.
 pub struct LastOut<'a, S: Sys> {
     at: At<'a, Top>,
-    of: PhantomData<&'a Process<S>>,
+    of: &'a Process<S>,
+    kernel: &'static Kernel<S>,
 }
 impl<S: Sys> LastOut<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// All that the process has used. What this thread still does after it counts for nobody, and the process's clock shows this from now on.
+    pub fn spent(&mut self) -> Spent {
+        Spent {
+            usage: (self.kernel.sched.last_usage)(&self.of.account, &mut self.at.lend()),
+            most: self.of.most_pages(&mut self.at),
+        }
     }
     /// For long loops: a drain point, a look at the clock, and if this CPU's slice ended, a turn for whoever waits (N21).
     /// No kill ends the loop, because the process is over already, and what is left of it has to go.

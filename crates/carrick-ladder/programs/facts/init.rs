@@ -10,6 +10,9 @@ pub const PROGRAM: Program = Program::ours(
         may_never_end: Some(
             "it waits for a word from each child, and has the pipe's other end itself",
         ),
+        container: Some(Container::Never(
+            "its children go on for ever, and only the end of process 1 ends them",
+        )),
         ..Facts::of(Case::plain("init"))
     }],
 );

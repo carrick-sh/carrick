@@ -21,7 +21,7 @@ pub use memory::{
     FakeFlush, FakePte, FakeRoot, at_a_roots_end, entry_becomes, frame_at, may_run,
     page_among_tables,
 };
-pub use programs::{FakeExtra, FakeRegs, Step};
+pub use programs::{FakeExtra, FakeRegs, Step, at_next_fault};
 
 use crate::{
     alone,
@@ -37,6 +37,7 @@ use carrick_sync::{At, Current, Level, Top, Word};
 use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, image::Soon, index, wrong};
 use std::{
     cell::Cell,
+    env,
     fs::File,
     mem,
     ops::Range,
@@ -89,12 +90,19 @@ pub struct Machine {
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
-    /// What time it is, once the [`Host`] has stopped the clock. Whoever looks at the clock has this lock from the first step to the last,
-    /// and so has the host while it stops it. Without that a CPU could look in between, and time would go back for it.
+    /// What time it is, while the clock stands still: `Some(Ticks(1))` from the start unless `CARRICK_FAKE_CLOCK=run`, or `None` while the clock runs.
+    /// Whoever looks at the clock has this lock from the first step to the last, and so has the host while it stops it.
+    /// Without that a CPU could look in between, and time would go back for it.
     stands: RwLock<Option<Ticks>>,
     /// The latest time that a CPU has seen. The thread that rings the alarms looks at the clock too, and that doesn't count.
     #[cfg(carrick_planted)]
     seen: AtomicU64,
+    /// Whether the clock started running because `CARRICK_FAKE_CLOCK=run` was set.
+    clock_from_env: bool,
+    /// Whether a clock thread rang an alarm while `clock_from_env` was set.
+    env_alarm_rang: AtomicBool,
+    /// Lifecycle of the clock threads; serializes starting and stopping the clock.
+    clock: Mutex<ClockState>,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -107,11 +115,21 @@ pub struct Machine {
     /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
     holds: AtomicBool,
 }
+/// Lifecycle of the fake CPU's clock threads, guarded by [`Machine::clock`].
+enum ClockState {
+    Standing,
+    Running,
+    Stopped,
+}
 struct One {
     head: CpuHead,
     user: Mutex<memory::User>,
     /// How often it was told to run a program.
     entered: AtomicUsize,
+    /// How often it has come back from one.
+    left: AtomicUsize,
+    /// Odd while a [`Host`] holds it, and once it has halted.
+    stops: AtomicUsize,
     /// What a trap doesn't save. It is relaxed, because it's a register and no memory.
     extra: AtomicU64,
     woken: Condvar,
@@ -125,7 +143,30 @@ struct One {
     /// There is a new alarm.
     clock: Condvar,
 }
+/// Where a CPU is: on its way through the kernel, in a program, asleep, or held by a test. It isn't the same if it has been somewhere else meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stay {
+    entered: usize,
+    left: usize,
+    naps: usize,
+    stops: usize,
+}
+impl Stay {
+    /// No test holds a CPU between two steps that belong together. So one that is held has done what it had begun.
+    fn is_in_the_kernel(self) -> bool {
+        self.entered == self.left && self.naps.is_multiple_of(2) && self.stops.is_multiple_of(2)
+    }
+}
 impl One {
+    /// It's relaxed, so it tells no CPU anything about what another one has done.
+    fn stay(&self) -> Stay {
+        Stay {
+            entered: self.entered.load(Relaxed),
+            left: self.left.load(Relaxed),
+            naps: self.naps.load(Relaxed),
+            stops: self.stops.load(Relaxed),
+        }
+    }
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
         self.alarm.lock().expect("a panic ends the process")
     }
@@ -202,14 +243,25 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
-            stands: RwLock::new(None),
+            stands: RwLock::new(
+                if env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run") {
+                    None
+                } else {
+                    Some(Ticks(1))
+                },
+            ),
             #[cfg(carrick_planted)]
             seen: AtomicU64::new(0),
+            clock_from_env: env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run"),
+            env_alarm_rang: AtomicBool::new(false),
+            clock: Mutex::new(ClockState::Standing),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
                     user: Mutex::default(),
                     entered: AtomicUsize::new(0),
+                    left: AtomicUsize::new(0),
+                    stops: AtomicUsize::new(0),
                     extra: AtomicU64::new(FakeExtra::LEFT_OVER),
                     woken: Condvar::new(),
                     #[cfg(carrick_planted)]
@@ -248,10 +300,41 @@ impl Machine {
                 process::exit(101)
             }
         }));
-        for one in &machine().cpus {
-            thread::spawn(|| machine().tick(one));
+        if machine().stands().is_none() {
+            machine().let_the_clock_run();
         }
         machine()
+    }
+    fn let_the_clock_run(&self) {
+        #[cfg(carrick_planted)]
+        let saw_standing_before_lock = wrong!(AClockStartsInTwoSteps) && self.stands().is_some();
+        #[cfg(carrick_planted)]
+        if saw_standing_before_lock {
+            static FIRST: AtomicBool = AtomicBool::new(false);
+            if !FIRST.swap(true, SeqCst) {
+                // Wait briefly for the other CPU to start the clock; go on if nobody comes.
+                let until = Instant::now() + Duration::from_secs(1);
+                while self.stands().is_some() && Instant::now() < until {
+                    thread::yield_now();
+                }
+            }
+        }
+        let mut state = self.clock.lock().expect("a panic ends the process");
+        #[cfg(carrick_planted)]
+        if saw_standing_before_lock && matches!(*state, ClockState::Running) {
+            panic!("a clock that was stopped cannot run again");
+        }
+        match *state {
+            ClockState::Running => {}
+            ClockState::Stopped => panic!("a clock that was stopped cannot run again"),
+            ClockState::Standing => {
+                *self.stands.write().expect("a panic ends the process") = None;
+                *state = ClockState::Running;
+                for one in &machine().cpus {
+                    thread::spawn(|| machine().tick(one));
+                }
+            }
+        }
     }
     /// For a test's host side.
     pub fn ram(&self) -> &GuestRam {
@@ -393,7 +476,7 @@ impl Machine {
     fn look_around(&self, power: &Power) {
         // The alarms come first. A clock takes its alarm away and says so in `pending` in one step, so
         // whoever finds no alarm here finds that there.
-        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        let alarm = self.stands().is_none() && self.cpus.iter().any(|one| one.alarm().is_some());
         if self.is_over(power) || self.hosted.get().is_some() {
             self.over.notify_one()
         } else if self.all_rest(power) {
@@ -537,6 +620,10 @@ impl Machine {
                     self.too_late()
                 }
                 self.ring(one, alarm);
+                if self.clock_from_env {
+                    self.env_alarm_rang.store(true, Relaxed);
+                    self.note_slice_ended();
+                }
                 alarm = one.alarm();
                 continue;
             }
@@ -548,6 +635,31 @@ impl Machine {
             });
             let next = one.clock.wait_timeout(alarm, wait);
             alarm = next.expect("a panic ends the process").0;
+        }
+    }
+}
+/// Records once per test process when a slice ends under `CARRICK_FAKE_CLOCK=run`, so
+/// `scripts/short-slices.sh` fails if no running clock ended a slice.
+impl Machine {
+    fn note_slice_ended(&self) {
+        static ENDED: AtomicBool = AtomicBool::new(false);
+        if !self.clock_from_env
+            || self.stands().is_some()
+            || !self.env_alarm_rang.load(Relaxed)
+            || ENDED.load(Relaxed)
+        {
+            return;
+        }
+        let Some(record) = self.hosted.get() else {
+            return;
+        };
+        if carrick_machine::counts(&self.ram, record)[carrick_wire::Count::SliceEnd as usize] == 0 {
+            return;
+        }
+        if !ENDED.swap(true, Relaxed)
+            && let Some(path) = env::var_os("CARRICK_FAKE_CLOCK_LOG")
+        {
+            let _written = std::fs::write(path, b"1").is_ok();
         }
     }
 }
@@ -755,6 +867,11 @@ impl FakeCpu {
     pub const HZ: u64 = 24_000_000;
     /// What the wall clock said when the counter was 0. It's always the same, so no test hangs on the host's clock.
     pub const WALL: WallTime = WallTime(1_600_000_000_123_456_789);
+    /// Lets the clock run on this machine, spawning per-CPU clock threads once.
+    /// By default the clock stands still on the fake CPU.
+    pub fn let_the_clock_run() {
+        machine().let_the_clock_run()
+    }
     /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
     /// an interrupt of the host may come there.
     pub fn dawdle() {
@@ -817,6 +934,8 @@ impl FakeCpu {
     }
 }
 /// The frames of the stack at each place, until a flush after its end is over.
+/// How often a CPU has taken the kernel's lock.
+static LOCKS: AtomicU64 = AtomicU64::new(0);
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
@@ -865,7 +984,9 @@ unsafe impl Arch for FakeCpu {
 
     fn enter_user(regs: &mut FakeRegs) -> Trap {
         memory::barrier();
-        programs::enter_user(regs)
+        let trap = programs::enter_user(regs);
+        machine().cpu(here()).left.fetch_add(1, Relaxed);
+        trap
     }
     fn save_extra(out: &mut FakeExtra) {
         programs::save_extra(out)
@@ -1047,6 +1168,9 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
+    fn has_the_lock() {
+        LOCKS.fetch_add(1, Relaxed);
+    }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)
     }
@@ -1058,6 +1182,9 @@ unsafe impl Arch for FakeCpu {
     }
     fn after_clear_tid() {
         machine().stop_if_held(Host::AFTER_CLEAR_TID, 1)
+    }
+    fn after_the_last_count() {
+        machine().stop_if_held(Host::AFTER_THE_LAST_COUNT, 1)
     }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)

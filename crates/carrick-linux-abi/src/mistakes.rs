@@ -85,14 +85,6 @@ carrick_wire::mistakes! {
     NobodyWantsAZero => [
         "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
         "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
-    /// A child gets a signal at its parent's end that only its parent has asked for.
-    AChildGetsItsParentsSignal => [
-        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's signal",
-        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
-    /// Whoever wants orphans has a child, and that wants them too.
-    AChildGetsOrphansToo => [
-        "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's orphans",
-        "carrick-ladder programs_from_the_manuals" says "more have stopped wanting orphans"];
     /// A child's timers may be as late as those of the first process, whatever its parent has said.
     AChildsTimersBeginAnew => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "a child's timers",
@@ -100,7 +92,7 @@ carrick_wire::mistakes! {
     /// After an `execve` a process has said nothing about itself.
     ANewProgramSaysNothing => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
-        "carrick-ladder programs_from_the_manuals" says "somebody still counts who wants orphans"];
+        "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];
     /// A process keeps its capabilities as another user, although only its last program wanted that.
     ANewProgramKeepsItsRights => [
         "carrick-linux-abi a_child_and_the_next_program_have_most_of_it" says "what the next program has",
@@ -362,4 +354,10 @@ carrick_wire::mistakes! {
     BitsDontMatter => ["carrick-linux-abi whoever_has_the_same_bit_meets" says "they have no bit together"];
     /// The two small numbers of `FUTEX_WAKE_OP` have 12 bits, and the highest one is taken for 2048.
     TwelveBitsHaveNoSign => ["carrick-linux-abi a_change_is_made_and_asks" says "-1"];
+    /// The most memory that a program had is in KiB, and it hears of bytes.
+    MemoryIsCountedInBytes => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
+    /// A program hears how often it has slept where it looks how often it gave way, and the other way round.
+    TheSwitchesAreMixedUp => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
+    /// Whoever asks for its children with the low half of -1, as a C library may, asks for nobody.
+    ChildrenAreAWholeRegister => ["carrick-linux-abi whose_usage_is_an_int" says "left == right"];
 }

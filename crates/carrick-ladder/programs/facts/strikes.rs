@@ -12,6 +12,7 @@ pub const PROGRAM: Program = Program::ours(
             "it says how each child has ended, and goes on",
         ),
         may_miss: &[PRCTL],
+        container: Some(Container::Never("it sends signals to everybody")),
         ..Facts::of(Case::plain("strikes"))
     }],
 );

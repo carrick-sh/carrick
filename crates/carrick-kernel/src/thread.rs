@@ -1,17 +1,15 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Process, ThisCpu, ThreadRole,
-    Trouble, WallWaiters,
-    drain::catch_up,
-    drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
+    Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
-    worked::{Share, Used},
+    worked::{Share, Usage},
 };
 use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Space, SpaceNr, Staying, Sys, TouchError, Transfer,
-    UserRange, Whose,
+    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
+    Transfer, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -198,6 +196,9 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
+    pub(crate) fn kernel(&self) -> &'static Kernel<S> {
+        self.kernel
+    }
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
@@ -216,13 +217,29 @@ impl<S: Sys> Thread<S> {
         (self.kernel.sched.runs_here)()
     }
     /// Which CPUs this thread may run on.
-    pub fn allowed<H: Level>(&self, at: &mut At<'_, H>) -> CpuSet {
-        (self.kernel.sched.allowed)(self.seat(), &mut at.lend())
+    pub fn allowed(&self, at: &mut At<'_, MembersL>) -> CpuSet {
+        (self.kernel.sched.allowed)(self.seat(), at)
     }
-    /// Limits which CPUs this thread may run on. Returns `false` if none of the machine's CPUs are in `set`.
-    /// If this is the running thread and its current CPU is no longer allowed, it leaves it before returning.
-    pub fn restrict(&self, at: &mut At<'_, Top>, set: CpuSet) -> bool {
+    /// How long it has had a CPU, until now, and what else is counted of it.
+    pub fn used<H: Level>(&self, at: &mut At<'_, H>) -> Usage {
+        (self.kernel.sched.usage_of)(self.seat(), &mut at.lend())
+    }
+    /// Limits which CPUs this thread may run on. Returns `None`, and changes nothing, if none of the machine's CPUs are in `set`.
+    ///
+    /// It may still be on another one then. [`leaves`](Self::leaves) comes next, once the caller holds no lock.
+    pub fn restrict(&self, at: &mut At<'_, MembersL>, set: CpuSet) -> Option<Moved> {
         (self.kernel.sched.restrict)(self.seat(), set, at)
+    }
+    /// Returns once this thread isn't on the CPU any more that [`restrict`](Self::restrict) has forbidden, or once the caller is
+    /// killed. The caller itself has [a way of its own](Cx::may_run_on).
+    ///
+    /// If this thread has just let go of its CPU to sleep, and then needn't, it goes on with its own call there until its next look. Its
+    /// program doesn't.
+    ///
+    /// It waits for a call of this thread only until that looks at its CPU again, and never for the end of the call. The caller has a
+    /// turn or a loan of nothing.
+    pub fn leaves(&self, at: &mut At<'_, Top>, moved: Moved) {
+        (self.kernel.sched.leaves)(self.seat(), moved, at)
     }
     /// Killed threads and the kernel's own go first in the common line regardless of affinity mask (point 7).
     pub(crate) fn is_prompt_common(&self) -> bool {
@@ -407,18 +424,23 @@ impl<'a, S: Sys> Cx<'a, S> {
         cpu.voluntary_yield.set(true);
         (self.kernel().sched.give_way)(&mut self.at.lend())
     }
+    /// This thread may run on these CPUs from now on, and is on one of them when this returns. It says no, and changes nothing, if the
+    /// machine has none of them.
+    pub fn may_run_on(&mut self, set: CpuSet) -> bool {
+        (self.kernel().sched.restrict_me)(set, &mut self.at)
+    }
     /// The CPU that runs this thread just now.
     pub fn cpu(&self) -> CpuId {
         ThisCpu::<S>::mine().id()
     }
-    /// How long this thread has had a CPU, until now.
-    pub fn used_by_the_thread(&self) -> Used {
-        (self.kernel().sched.used_here)()
+    /// How long this thread has had a CPU, until now, and what else is counted of it.
+    /// Nobody waits for that: it's read without the queue's lock.
+    pub fn used_by_the_thread(&self) -> Usage {
+        (self.kernel().sched.usage_here)()
     }
     /// The same for all threads of this process together, and those that have gone.
-    pub fn used_by_the_process(&mut self) -> Used {
-        let used = self.kernel().sched.used;
-        used(&self.program.process.account, &mut self.at.lend())
+    pub fn used_by_the_process(&mut self) -> Usage {
+        self.kernel().used(self.process(), &mut self.at.lend())
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
@@ -558,11 +580,15 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             let now = S::A::now();
             trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
-            self.thread.share.goes_in(now);
+            if !wrong!(NobodySaysThatItGoesIn) {
+                self.thread.share.goes_in(now)
+            }
             let trap = S::A::enter_user(self.regs);
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
-            self.thread.share.comes_out(now);
+            if !wrong!(NobodySaysThatItComesOut) {
+                self.thread.share.comes_out(now)
+            }
             left_at = LeftAt::of(&trap);
             self.see_to(trap)
         }
@@ -631,7 +657,18 @@ impl<'a, S: Sys> Cx<'a, S> {
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
-                    Ok(()) => {}
+                    Ok(refusal) => {
+                        let is_forgotten = match refusal {
+                            Refusal::Repaired => false,
+                            Refusal::OldEntry => {
+                                count::<S>(Count::StaleRefusal);
+                                wrong!(AnOldEntryIsNoFault)
+                            }
+                        };
+                        if !is_forgotten && !wrong!(AFaultIsntCounted) {
+                            self.thread.share.has_got_a_page()
+                        }
+                    }
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
                         role.trouble(self, Trouble::PastTheEnd { va, access })
                     }
@@ -758,6 +795,11 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
+    /// others go.
+    pub fn its_process_ends(&mut self) -> bool {
+        self.process.is_ending(&mut self.at.lend())
+    }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.
     ///
@@ -815,9 +857,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn whose(&mut self, at: UserVa) -> Option<(Whose, Rights)> {
         self.space.whose(&mut self.at, &self.me, at)
     }
-    /// For long loops (such as walking a robust list): a drain point and a look at the clock.
+    /// For long loops (such as walking a robust list): a drain point, a look at the clock, and if this CPU's slice ended, a turn for
+    /// whoever waits. No kill ends the loop, because the thread is on its way out already.
     pub fn pauses(&mut self) {
-        catch_up::<S>(&mut self.at)
+        S::pauses(&mut self.at.lend())
     }
     /// There was no memory for something that others may wait for. So the process ends, as one that can't have a page.
     pub fn has_no_memory(&mut self) {

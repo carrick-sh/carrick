@@ -12,7 +12,7 @@ use crate::{
     Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId, ThreadRole, container::Places,
     process::ProcessId,
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Pages};
 use carrick_mem::{Goes, NoFork, NoMemory, Part, Ref, Space, Sys, Vacant};
 use carrick_sync::{At, Drain, Killed, Spin};
 use carrick_wire::{must, wrong};
@@ -142,7 +142,23 @@ impl<'a, S: Sys> Cx<'a, S> {
             Some(Ok(()))
         };
         let id = kernel.next_id(&mut self.at);
-        let process = Process::new(ProcessId::of(id), child.process, space, container, loaded);
+        // A copy brings its pages as its program touches them, but all of them are the child's.
+        let mut has = if !wrong!(AChildBeginsWithItsParentsMost) {
+            self.space.pages_now()
+        } else {
+            self.process().most_pages(&mut self.at)
+        };
+        if wrong!(AChildBeginsWithNothing) {
+            has = Pages(0)
+        }
+        let process = Process::new(
+            ProcessId::of(id),
+            child.process,
+            space,
+            container,
+            loaded,
+            has,
+        );
         let program = Program {
             process: Ref::new(&mut self.at, kernel.processes, process)?,
             role: child.thread,
@@ -154,8 +170,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         let begin = Begin::Copy(regs, copied);
         let child = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
         // Copy the maker's affinity mask BEFORE the child can be found or started (review point 2).
-        let allowed = self.thread().allowed(&mut self.at);
-        child.restrict(&mut self.at, allowed);
+        (kernel.sched.inherits)(child.seat(), self.thread().seat(), &mut self.at.lend());
         Ok(ForkReady {
             parent: self.thread(),
             child,
@@ -191,8 +206,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         };
         // Copy the maker's affinity mask BEFORE the thread can be found or started (review point 2).
-        let allowed = self.thread().allowed(&mut self.at);
-        thread.restrict(&mut self.at, allowed);
+        (kernel.sched.inherits)(thread.seat(), self.thread().seat(), &mut self.at.lend());
         if !wrong!(ASiblingIsAChilds) {
             thread.errand.is_beside(&self.thread().errand)
         }

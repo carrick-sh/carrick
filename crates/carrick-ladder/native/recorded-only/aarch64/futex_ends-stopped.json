@@ -1,7 +1,7 @@
 {
   "program": "futex_ends",
   "arch": "aarch64",
-  "program_sha256": "adccd78c5e5230e76e2bd978de689dc72764ad04b74ffa906e00f06fccd5804a",
+  "program_sha256": "c2abfd861608191c66f0e6482da0c6965133697aaf9f50eb616a27a29335b785",
   "args": [
     "stopped"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "6271445724a345df9f249f7ac58f8b1ea65440b5c659958312eb948ddc41c5cb",
+    "by_sha256": "b6a02d301aa6ae45bb32793f900fa46a600d435c344eedb3971bedd888312fc8",
     "noticed": [
       64,
       98,

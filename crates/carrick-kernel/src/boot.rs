@@ -10,11 +10,12 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, Lengths, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way, hurry,
-        may_run, out_if_alone, prepare, restrict, runs_here, used, used_here,
+        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
+        hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
+        runs_here, usage, usage_here, usage_of,
     },
     time::Times,
-    worked::{Account, Used},
+    worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -162,10 +163,16 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, ChangeL>),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
-    pub(crate) allowed: fn(&S::Seat, &mut At<'_, Drain>) -> CpuSet,
-    pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, Top>) -> bool,
-    pub(crate) used: fn(&Account, &mut At<'_, Drain>) -> Used,
-    pub(crate) used_here: fn() -> Used,
+    /// A new thread, that nobody can see yet, may run where its maker may.
+    pub(crate) inherits: fn(&S::Seat, &S::Seat, &mut At<'_, Drain>),
+    pub(crate) allowed: fn(&S::Seat, &mut At<'_, MembersL>) -> CpuSet,
+    pub(crate) restrict: fn(&S::Seat, CpuSet, &mut At<'_, MembersL>) -> Option<Moved>,
+    pub(crate) leaves: fn(&S::Seat, Moved, &mut At<'_, Top>),
+    pub(crate) restrict_me: fn(CpuSet, &mut At<'_, Top>) -> bool,
+    pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
+    pub(crate) usage_here: fn() -> Usage,
+    pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -204,10 +211,15 @@ impl<A: Arch> Real<A> {
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
         cpus: cpus::<A>,
+        inherits: inherits::<A>,
         allowed: allowed::<A>,
-        restrict: restrict::<A>,
-        used: used::<A>,
-        used_here: used_here::<A>,
+        restrict: restrict::<A, MembersL>,
+        restrict_me: restrict_me::<A>,
+        leaves: leaves::<A>,
+        usage: usage::<A>,
+        usage_of: usage_of::<A>,
+        usage_here: usage_here::<A>,
+        last_usage: last_usage::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -280,12 +292,15 @@ impl<S: Sys> Kernel<S> {
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
     }
-    /// How many processes run, in all containers and of every kind. One that has ended counts no more, though its parent may not have
-    /// waited for it. It's exact once all CPUs are idle.
+    /// How many user threads run, in all containers and of every kind (excluding the kernel's
+    /// control thread). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
     ///
-    /// Bare: a count of processes.
-    pub fn processes_now(&self) -> usize {
-        self.processes.live()
+    /// Bare: a count of threads.
+    pub fn threads_now(&self) -> usize {
+        if wrong!(OnlyProcessesCount) {
+            return self.processes.live();
+        }
+        self.threads.live().saturating_sub(1)
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
@@ -299,13 +314,14 @@ impl<S: Sys> Kernel<S> {
         program: Option<Program<S>>,
         begin: Begin<S>,
     ) -> Result<Ref<Thread<S>>, NoMemory> {
-        let thread = Thread::new(self, id, (self.sched.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        let thread = Ref::new(at, self.threads, thread)?;
+        // It's large, so it's made where it stays.
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
+        let thread = Ref::made(at, self.threads, thread, |_| ())?;
         // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,

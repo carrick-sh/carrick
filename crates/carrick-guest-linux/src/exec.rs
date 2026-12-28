@@ -220,7 +220,7 @@ where
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     if wrong!(ANameComesTooEarly) {
-        me.about().is_called(&mut by.cx.at, chain.name)
+        me.about_thread().is_called(&mut by.cx.at, chain.name)
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;

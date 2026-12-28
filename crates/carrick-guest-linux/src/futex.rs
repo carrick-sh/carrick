@@ -485,7 +485,16 @@ fn requeue<S: Sys>(
             },
         };
         match me.futexes().0.requeue(&mut cx.at, &cx.me, how, look) {
-            Ok(found) => return Ok(FutexFound(found)),
+            Ok(found) => {
+                if wrong!(AMovedOneIsLetGo) {
+                    let whom = Want {
+                        key: how.to,
+                        bits: FutexBits::ANY,
+                    };
+                    me.futexes().0.wake(&mut cx.at, &cx.me, whom, u32::MAX);
+                }
+                return Ok(FutexFound(found));
+            }
             Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
             Err(Awake::Refused) => {
                 let (at, _) = must(expected, "only whoever looks is refused");
@@ -512,6 +521,7 @@ fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), 
     if wrong!(ARefusedLookIsAFault) {
         return Err(Errno::EFAULT.into());
     }
+    // Nobody has counted a fault for this look. So whether the entry was right already isn't counted either.
     let done = cx.space.resolve(&mut cx.at, &cx.me, at, access);
     done.map_err(|why| {
         let why = match why {

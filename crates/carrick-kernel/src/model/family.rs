@@ -9,12 +9,13 @@ use super::{
     signal::{Nth, To},
 };
 use crate::*;
+use carrick_arch::Pages;
 use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, PersonalityName, StartError};
+use carrick_wire::{End, PersonalityName, StartError, Ticks};
 use std::{any::Any, cell::RefCell};
 
 const KIN: PersonalityName = PersonalityName::of(b"kin");
@@ -30,6 +31,24 @@ pub fn leaves_with<S: Sys>(cx: &mut Cx<'_, S>, code: u32) {
     cx.end_process(Status::Exited(ExitCode::new(code).expect("a small one")).into())
 }
 
+/// Each has used something else, so that a sum says who is in it, and how often.
+pub fn used_by(who: Pid) -> Spent {
+    let never = HowOften(0);
+    Spent {
+        usage: Usage {
+            time: Used {
+                program: Ticks(0),
+                kernel: Ticks(0),
+            },
+            faults: HowOften(1 << who.get()),
+            switches: Switches {
+                slept: never,
+                gave_way: never,
+            },
+        },
+        most: Pages(0),
+    }
+}
 /// Somebody has ended this program's process, and it's still in its call.
 pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
     let alive = cx.me.word().alive().is_ok();
@@ -140,6 +159,12 @@ impl<S: Sys> Its<S> {
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
         self.copies(cx, Maker::GoesOn, program)
     }
+    /// The same as another thread of this process does, at once.
+    pub fn forks_as(&self, cx: &mut Cx<'_, S>, by: Nth, program: Program<S>) -> Pid {
+        let Ready { ready, child } = self.copies_as(cx, by, Maker::GoesOn, program);
+        let child = self.member.commit(&mut cx.at, ready, child, by);
+        child.expect("nobody ends it")
+    }
     /// The child has a copy of the memory.
     pub fn copies<'a>(
         &self,
@@ -147,12 +172,17 @@ impl<S: Sys> Its<S> {
         maker: Maker,
         program: Program<S>,
     ) -> Ready<'a, S> {
-        let child = self.member.expects(
-            &mut cx.at,
-            Nth::FIRST,
-            Some(Signal::SIGCHLD),
-            Memory::Copied,
-        );
+        self.copies_as(cx, Nth::FIRST, maker, program)
+    }
+    fn copies_as<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        by: Nth,
+        maker: Maker,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let sends = Some(Signal::SIGCHLD);
+        let child = (self.member).expects(&mut cx.at, by, sends, Memory::Copied);
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
         let roles = roles.expect("there is memory");
@@ -189,7 +219,7 @@ impl<S: Sys> Its<S> {
     }
     pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
-        self.member.commit(at, ready, child)
+        self.member.commit(at, ready, child, Nth::FIRST)
     }
     /// Both at once, for whoever is alone.
     pub fn forks(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Pid {
@@ -229,7 +259,17 @@ impl<S: Sys> Its<S> {
 }
 /// The same for another process of the family. The thread that asks does it for that one.
 pub fn waits_as<S: Sys>(who: &Member<S>, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
-    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how });
+    waits_by(who, cx, Nth::FIRST, whom, how)
+}
+/// And for this thread of it.
+pub fn waits_by<S: Sys>(
+    who: &Member<S>,
+    cx: &mut Cx<'_, S>,
+    by: Nth,
+    whom: Whom,
+    how: WaitOptions,
+) -> Got {
+    let got = who.waits(&mut cx.at, &cx.me, Wants { whom, how, by });
     got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
 }
 /// Kills everybody in the family that `member` is in, in one hold.
@@ -341,6 +381,8 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
 impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
         let how = Status::try_from(end).expect("it ends as a Linux process does");
+        self.member
+            .has_used(&mut last.at(), used_by(self.member.pid()));
         let member = self.member.clone();
         let leaves = move |at: &mut At<'_, Drain>| while !member.leaves(at, how) {};
         let now = PUT_OFF.with_borrow_mut(|all| match all {

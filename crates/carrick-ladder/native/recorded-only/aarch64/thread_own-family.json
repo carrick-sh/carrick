@@ -1,7 +1,7 @@
 {
   "program": "thread_own",
   "arch": "aarch64",
-  "program_sha256": "62466deee09367f4c0791da2db3a0098dd270705a2507d710340b8ddc28907b0",
+  "program_sha256": "a7a44e6951935e0da85d53c5aefb7df6ebec1574f0806b2f7896e8cb08295e6c",
   "args": [
     "family"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9749c06cdadd8e2d14953087126433f3e6b96f11db0d74b5046cd06aa14df2a2",
+    "by_sha256": "70df5056dc31bd33a9c3012b156429987a484b8fda3f70cef8c7ba282bd664ee",
     "noticed": [
       57,
       59,

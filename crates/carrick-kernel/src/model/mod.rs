@@ -100,6 +100,7 @@ mod signal;
 mod sleeps;
 mod threads;
 mod turns;
+mod visits;
 mod wall;
 mod worked;
 use linux_family::Remains;

@@ -55,6 +55,7 @@ struct Test {
     trouble: fn(&mut Cx<'_, Machine>, Trouble),
     audit: fn(),
     cpus: u32,
+    runs_clock: bool,
 }
 /// What most tests have in common.
 const PLAIN: Test = Test {
@@ -66,6 +67,7 @@ const PLAIN: Test = Test {
     trouble: |_, _| unreachable!("no program makes a mistake"),
     audit: || {},
     cpus: 2,
+    runs_clock: false,
 };
 static TEST: OnceLock<Test> = OnceLock::new();
 fn test() -> &'static Test {
@@ -108,6 +110,9 @@ fn runs(name: &str, it: Test) {
             drain: |_| unreachable!("the kernel has its own"),
         };
         let (code, _) = FakeCpu::boot(setup, |record, cpu| {
+            if cpu == CpuId(0) && test().runs_clock {
+                FakeCpu::let_the_clock_run()
+            }
             RECORD.get_or_init(|| record);
             run_with::<FakeCpu>(record, cpu, add, first, quiet)
         });
@@ -324,10 +329,7 @@ fn a_look_on_another_cpu_doesnt_count() {
             // Behind the first call its code is there. Before that, the fault for it brings a look too.
             if IS_CALLED.load(Relaxed) && !HAS_MOVED.swap(true, Relaxed) {
                 let other = CpuId(1 - here.0);
-                assert!(
-                    cx.thread()
-                        .restrict(&mut cx.at, [other].into_iter().collect())
-                );
+                assert!(cx.may_run_on([other].into_iter().collect()));
                 assert_eq!(cx.cpu(), other, "it has gone to the other one")
             }
             true
@@ -344,10 +346,7 @@ fn a_look_on_another_cpu_doesnt_count() {
             }
             // It loses its CPU, so somebody looks before it goes on.
             let other = CpuId(1 - cx.cpu().0);
-            assert!(
-                cx.thread()
-                    .restrict(&mut cx.at, [other].into_iter().collect())
-            )
+            assert!(cx.may_run_on([other].into_iter().collect()))
         },
         ..PLAIN
     };
@@ -369,10 +368,7 @@ fn a_fault_that_takes_the_cpu_is_no_call() {
     fn goes_to_the_other_cpu(cx: &mut Cx<'_, Machine>) {
         LEFT_AT.lock().expect("a panic ends the process").clear();
         let other = CpuId(1 - cx.cpu().0);
-        assert!(
-            cx.thread()
-                .restrict(&mut cx.at, [other].into_iter().collect())
-        )
+        assert!(cx.may_run_on([other].into_iter().collect()))
     }
     fn has_left_at() -> Option<LeftAt> {
         let all = LEFT_AT.lock().expect("a panic ends the process");
@@ -545,6 +541,7 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
             MET.fetch_add(1, Relaxed);
             LOOKING.store(false, Release)
         },
+        runs_clock: true,
         ..PLAIN
     };
     runs("a_cpu_that_wakes_waits_for_the_one_that_looks", it)
@@ -649,6 +646,7 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
                 LOOKING.store(false, Release)
             }
         },
+        runs_clock: true,
         ..PLAIN
     };
     runs("a_cpu_wakes_just_as_the_last_one_goes_to_sleep", it)

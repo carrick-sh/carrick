@@ -42,16 +42,18 @@ pub(crate) fn prctl<S: Sys>(
     } = args;
     // What each of these is depends on the operation, so none of them can be wrong before that.
     let [value, third, fourth, fifth] = [value, third, fourth, fifth].map(|arg| arg.read());
+    let own = me.about_thread();
     let about = me.about();
+    let nth = me.family.called.nth();
     let at = &mut cx.at;
     let answer = match operation.read() {
         Prctl::SetAtItsParentsEnd => {
             let member = &me.process.family.member;
-            member.hears_of_its_parent(at, one_of(value)?);
+            member.hears_of_its_parent(at, nth, one_of(value)?);
             done()
         }
         Prctl::AtItsParentsEnd => {
-            let signal = about.itself(at, |itself| itself.at_its_parents_end);
+            let signal = me.process.family.member.signals.at_its_parents_end(at, nth);
             value.place::<InAnInt>().put(cx, signal.into())?;
             done()
         }
@@ -61,7 +63,7 @@ pub(crate) fn prctl<S: Sys>(
             done()
         }
         Prctl::Orphans => {
-            let orphans = about.itself(at, |itself| itself.orphans);
+            let orphans = about.orphans(at);
             value.place::<InAnInt>().put(cx, orphans.into())?;
             done()
         }
@@ -80,20 +82,20 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::Name => return name(cx, me, value),
         Prctl::SetKeepsRights => {
             let keeps: KeepsRights = one_of(value)?;
-            about.itself(at, |itself| itself.keeps_rights = keeps);
+            own.itself(at, |itself| itself.keeps_rights = keeps);
             done()
         }
-        Prctl::KeepsRights => about.itself(at, |itself| itself.keeps_rights).into(),
-        Prctl::SecureBits => about.itself(at, |itself| itself.secure_bits()).into(),
+        Prctl::KeepsRights => own.itself(at, |itself| itself.keeps_rights).into(),
+        Prctl::SecureBits => own.itself(at, |itself| itself.secure_bits()).into(),
         Prctl::SetNoNewPrivs => {
             let more: MoreRights = one_of(value)?;
             zeros([third, fourth, fifth])?;
-            about.sets_more_rights(at, more);
+            own.sets_more_rights(at, more);
             done()
         }
         Prctl::NoNewPrivs => {
             zeros([value, third, fourth, fifth])?;
-            about.more_rights(at).into()
+            own.more_rights(at).into()
         }
         Prctl::MayEverHave => Capabilities::OF_A_CONTAINER.has(one_of(value)?).into(),
         Prctl::Ambient => ambient(value, third, [fourth, fifth])?,
@@ -105,18 +107,18 @@ pub(crate) fn prctl<S: Sys>(
         Prctl::Timing => done(),
         Prctl::SetTimerSlack => {
             let late = value.any();
-            about.itself(at, |itself| itself.may_be_late(late));
+            own.itself(at, |itself| itself.may_be_late(late));
             done()
         }
-        Prctl::TimerSlack => about.itself(at, |itself| itself.late()).into(),
+        Prctl::TimerSlack => own.itself(at, |itself| itself.late()).into(),
         Prctl::SetBrokenMemory => {
             let hears = broken_memory(value, third, [fourth, fifth])?;
-            about.itself(at, |itself| itself.broken_memory = hears);
+            own.itself(at, |itself| itself.broken_memory = hears);
             done()
         }
         Prctl::BrokenMemory => {
             zeros([value, third, fourth, fifth])?;
-            about.itself(at, |itself| itself.broken_memory).into()
+            own.itself(at, |itself| itself.broken_memory).into()
         }
         Prctl::SetHugePages => {
             zeros([fourth, fifth])?;
@@ -163,12 +165,12 @@ fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
 /// PR_SET_NAME(2const). Neither this nor [`name`] is an arm above: they would be too much for its stack.
 fn sets_name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, at: Arg) -> Result<Answer, Early> {
     let name = name_at(cx, at.text())?;
-    me.about().is_called(&mut cx.at, name);
+    me.about_thread().is_called(&mut cx.at, name);
     Ok(done())
 }
 /// PR_GET_NAME(2const).
 fn name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: Arg) -> Result<Answer, Early> {
-    let name = me.about().name(&mut cx.at);
+    let name = me.about_thread().name(&mut cx.at);
     to.place().put(cx, name)?;
     Ok(done())
 }

@@ -18,7 +18,7 @@ use std::{
     ops::Range,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -107,8 +107,10 @@ impl Host {
     pub const IN_FORK: u64 = Host::AFTER_COPY + 1;
     /// Where a leaving thread is inside `clear_tid`, right after waking a joiner and before exiting.
     pub const AFTER_CLEAR_TID: u64 = Host::IN_FORK + 1;
+    /// Once a process has said what it has used, before its last thread leaves its family.
+    pub const AFTER_THE_LAST_COUNT: u64 = Host::AFTER_CLEAR_TID + 1;
     /// The same for a CPU that has just refused a number of the program's to its kernel, and this for each CPU.
-    pub(super) const REFUSES: u64 = Host::AFTER_CLEAR_TID + 1;
+    pub(super) const REFUSES: u64 = Host::AFTER_THE_LAST_COUNT + 1;
     /// From here on the places are a test's own, for [`stops_at`].
     pub const A_TESTS_OWN: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
@@ -274,6 +276,8 @@ impl Host {
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
     /// only goes on if the test does something. Says where it stands.
     pub fn stop_the_clock(&mut self) -> Ticks {
+        self.machine.note_slice_ended();
+        let mut state = self.machine.clock.lock().expect("a panic ends the process");
         let mut stands = self.machine.stands.write().expect("nobody panics here");
         let now = stands.unwrap_or_else(|| self.machine.runs());
         #[cfg(carrick_planted)]
@@ -288,7 +292,12 @@ impl Host {
             stands = self.machine.stands.write().expect("nobody panics here");
         }
         *stands = Some(now);
+        *state = super::ClockState::Stopped;
         now
+    }
+    /// Lets the clock run (spawning per-CPU clock threads once). By default the clock stands still.
+    pub fn let_the_clock_run(&mut self) {
+        self.machine.let_the_clock_run()
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
@@ -407,6 +416,12 @@ impl Host {
     pub fn told_in_holds(&self) -> Vec<usize> {
         self.machine.power().told_in_holds.clone()
     }
+    /// How often the CPUs have taken the kernel's lock. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of locks.
+    pub fn locks(&self) -> u64 {
+        super::LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
@@ -422,6 +437,7 @@ impl Host {
         let power = self
             .machine
             .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
+        self.machine.note_slice_ended();
         self.has_not_given_up(&power);
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
@@ -491,9 +507,11 @@ impl Machine {
         };
         power.held[me] = Some(hold);
         self.over.notify_one();
+        one.stops.fetch_add(1, Relaxed);
         let held = |power: &mut Power| power.held[me].is_some();
         let power = one.woken.wait_while(power, held);
-        drop(power.expect("a panic ends the process"))
+        drop(power.expect("a panic ends the process"));
+        one.stops.fetch_add(1, Relaxed);
     }
     fn record(&self) -> &'static BootRecord {
         self.hosted.get().expect("this kernel has no host")

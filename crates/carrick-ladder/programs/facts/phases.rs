@@ -7,14 +7,14 @@ pub const PROGRAM: Program = Program::manual(
     "phases",
     &[
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 args: &["100 20"],
                 ..Case::plain("phases")
             })
         },
         Facts {
-            due: Due::With(Slice(4)),
+            due: Due::AlreadyIn(Slice(4)),
             ..Facts::of(Case {
                 name: "phases-change",
                 args: &["20 20 after-two-short"],

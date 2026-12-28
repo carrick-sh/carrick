@@ -6,6 +6,9 @@ carrick_wire::mistakes! {
     /// A call finds no memory, and the program is ended for it. Only one that needs a page of its own can't go on.
     NoMemoryEndsWhoeverAsks => ["carrick-ladder memory_may_run_out_anywhere"
         says "again from Clone on: a process was ended, and no page of it was missing"];
+    /// A call lacks memory, and before it can say so, somebody else has ended its process. Nobody notes that.
+    NobodySaysThatACallDied => ["carrick-ladder a_fork_without_memory_may_die_before_its_answer"
+        says "nobody has said that this may come of it: 0 pages missing, 0 processes ended: Stumbled"];
     /// A call that somebody has written is gone again. It's counted, but who looks?
     ACallGetsLost => ["carrick-ladder every_form_of_every_program::as_process_1" says "unwritten calls, and not on `UNFINISHED`"];
     /// A handler cuts a call short, and the program goes on behind it. It takes the call's own number for its answer.

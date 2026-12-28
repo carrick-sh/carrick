@@ -5,6 +5,7 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says who has gone on and how each child has ended, and goes on",
@@ -13,6 +14,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "lent-numbers",
                 args: &["numbers"],
@@ -21,6 +23,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             otherwise_on_arm64: Some(
                 "a thread pointer may be any number there, and on x86-64 it has to be an address that a program can have",
             ),
@@ -36,6 +39,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             ..Facts::of(Case {
                 name: "lent-wakes",
                 args: &["wakes"],
@@ -68,6 +72,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(4)),
+            stumbles: OF_THREADS,
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says what is in the child's place, and a child that has lost something leaves a 0 there too",

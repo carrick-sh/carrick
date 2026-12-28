@@ -1,0 +1,36 @@
+{
+  "program": "futex_requeue",
+  "arch": "aarch64",
+  "program_sha256": "5b46ba6151df784bb26e8030cdc7b9c966eb1367cda8962fe81e1143a33f8d0f",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 482,
+  "stdout_sha256": "08141b42cf85b1eb9b144259afaba72560b00cf0caa5d5580c0b998b65de085c",
+  "stdout": "a sleeper is moved, is stopped, and goes on\n  it's moved 1\n  and stopped. Its status 4991\n    so many sleep at the first 0\n    at the second 0\n  it goes on. At the first 1\n    at the second 0\n    a sleeper's answer 0\nthe same, and the first number changes while it is stopped. It goes to the second by itself\n  it's moved 1\n  and stopped. Its status 4991\n    so many sleep at the first 0\n    at the second 0\n  it goes on. At the first 0\n    at the second 1\n    a sleeper's answer 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "628e2df296b9ad230ba05ef3d27ee040a994f0972d0118d59a9d9bfc171fa93f",
+    "noticed": [
+      64,
+      98,
+      124,
+      129,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

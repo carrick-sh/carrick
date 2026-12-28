@@ -205,6 +205,10 @@ fn without_a_child() {
         b"waitid, no options, nowhere to tell ",
         call(WAITID, [ALL, 0, NOWHERE, 0, 0]),
     );
+    say(
+        b"waitid, nobody, nowhere for its use ",
+        call(WAITID, [PID, 77, 0, WEXITED, NOWHERE]),
+    );
     say(b"wait4, any child ", wait4(MINUS_1, 0));
     say(b"wait4, WEXITED ", wait4(MINUS_1, WEXITED));
     say(b"wait4, WNOWAIT ", wait4(MINUS_1, WNOWAIT));
@@ -269,6 +273,10 @@ fn with_a_child_that_ended() {
     still_there(child);
     let child = ended();
     say(
+        b"waitid, a look, nowhere for its use ",
+        call(WAITID, [PID, child, 0, WEXITED | WNOWAIT, NOWHERE]),
+    );
+    say(
         b"waitid, nowhere for its use ",
         call(WAITID, [PID, child, 0, WEXITED, NOWHERE]),
     );
@@ -314,6 +322,10 @@ fn with_a_child_that_lives() {
     say(
         b"waitid, not yet, nowhere to tell ",
         call(WAITID, [PID, child, NOWHERE, WEXITED | WNOHANG, 0]),
+    );
+    say(
+        b"waitid, not yet, nowhere for its use ",
+        call(WAITID, [PID, child, 0, WEXITED | WNOHANG, NOWHERE]),
     );
     let mut status = 7u32;
     say(

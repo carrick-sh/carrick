@@ -149,36 +149,89 @@ fn check_before_dash(asked: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The parts, with two halves of one made whole again: they ask cargo for the same, one leaves out all tests with a word in their
-/// names (`-- --skip WORD`), and the other has only these (`-- WORD`). Whoever else chooses among tests loses some, and that's the
-/// error.
-pub fn halves_joined(parts: Vec<Vec<String>>) -> Result<Vec<Vec<String>>, String> {
-    let (mut whole, mut without, mut only) = (Vec::new(), Vec::new(), Vec::new());
-    for mut asked in parts {
+/// The tests that one part asks for of what cargo would run, by words in their names.
+struct Chosen {
+    asked: Vec<String>,
+    /// Each with whether these tests have it.
+    ///
+    /// Bare: cargo knows only words.
+    words: BTreeMap<String, bool>,
+}
+impl Chosen {
+    /// `-- --skip WORD` as often as it likes, and one `WORD` at most: cargo runs whatever has any of several.
+    fn of(mut asked: Vec<String>) -> Result<Chosen, String> {
+        let mut words = BTreeMap::new();
         let Some(at) = asked.iter().position(|word| word == "--") else {
             check_before_dash(&asked)?;
-            whole.push(asked);
-            continue;
+            return Ok(Chosen { asked, words });
         };
         let chosen = asked.split_off(at);
         check_before_dash(&asked)?;
-        match chosen.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [_, "--skip", word] => without.push((asked, word.to_owned())),
-            [_, word] if !word.starts_with('-') => only.push((asked, word.to_owned())),
-            _ => return Err(format!("{asked:?} chooses by {chosen:?}")),
+        let refused = || format!("{asked:?} chooses by {chosen:?}");
+        let mut rest = chosen[1..].iter();
+        while let Some(word) = rest.next() {
+            let has = word != "--skip";
+            let word = if has { Some(word) } else { rest.next() };
+            let word = word
+                .filter(|word| !word.starts_with('-'))
+                .ok_or_else(refused)?;
+            let second = has && words.values().any(|has| *has);
+            if second || words.insert(word.clone(), has).is_some() {
+                return Err(refused());
+            }
+        }
+        if words.is_empty() {
+            return Err(refused());
+        }
+        Ok(Chosen { asked, words })
+    }
+    /// The word that these are the two halves by: one has all tests with it, and the other all without it.
+    fn other_half(&self, other: &Chosen) -> Option<String> {
+        if self.asked != other.asked || !self.words.keys().eq(other.words.keys()) {
+            return None;
+        }
+        let mut differ = self
+            .words
+            .iter()
+            .filter(|(word, has)| other.words[*word] != **has);
+        let (word, _) = differ.next()?;
+        differ.next().is_none().then(|| word.clone())
+    }
+}
+/// The parts, with the halves of one made whole again: two that ask cargo for the same, one leaves out all tests with a word in their
+/// names (`-- --skip WORD`), and the other has only these (`-- WORD`). A half may be in halves itself, by another word. Whoever else
+/// chooses among tests loses some, and that's the error.
+pub fn halves_joined(parts: Vec<Vec<String>>) -> Result<Vec<Vec<String>>, String> {
+    let (mut whole, mut open) = (Vec::new(), Vec::new());
+    for asked in parts {
+        let mut one = Chosen::of(asked)?;
+        // Each time it finds its other half it has a word less, and may be the half of something larger.
+        let halves = |one: &Chosen, open: &[Chosen]| {
+            let mut all = open.iter().enumerate();
+            all.find_map(|(at, other)| Some((at, one.other_half(other)?)))
+        };
+        while let Some((at, word)) = halves(&one, &open) {
+            open.remove(at);
+            one.words.remove(&word);
+        }
+        if one.words.is_empty() {
+            whole.push(one.asked)
+        } else {
+            open.push(one)
         }
     }
-    for half in without {
-        match only.iter().position(|other| *other == half) {
-            Some(at) => drop(only.remove(at)),
-            None if wrong!(AHalfIsAWhole) => {}
-            None => return Err(format!("nobody has the tests with {:?}", half.1)),
+    match open.first() {
+        Some(half) if !wrong!(AHalfIsAWhole) => {
+            let has = |(word, has): (&String, &bool)| {
+                format!("{} {word:?}", if *has { "with" } else { "without" })
+            };
+            let words: Vec<_> = half.words.iter().map(has).collect();
+            Err(format!(
+                "only the tests {} are there, and nobody has the others",
+                words.join(" and ")
+            ))
         }
-        whole.push(half.0);
-    }
-    match only.first() {
-        None => Ok(whole),
-        Some((_, word)) => Err(format!("nobody has the tests without {word:?}")),
+        _ => Ok(whole),
     }
 }
 

@@ -116,7 +116,7 @@ carrick_wire::mistakes! {
     /// `setpgid` for somebody who is no child of the caller says EPERM, as if the group were wrong. Linux says ESRCH.
     AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];
     /// `waitid` finds no child, and leaves the place for its news as it was. Linux writes zeros there.
-    NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
+    NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "waits: not as on Linux"];
     /// A child has ended, and that ends its parent's wait. A signal has come to the parent just then, and nobody ever looks at it.
     AWaitForgetsTheSignal => ["carrick-ladder a_signal_comes_just_after_a_wait" says "how the parent ended"];
     /// `clone` has no memory for `CLONE_PARENT_SETTID`, ends its caller, and still answers the call.

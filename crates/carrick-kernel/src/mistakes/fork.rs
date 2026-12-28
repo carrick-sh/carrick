@@ -1,5 +1,9 @@
 //! What can go wrong in `fork.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A parent has much memory. A new child asks for the most that it has had, and hears of next to nothing.
+    AChildBeginsWithNothing => ["carrick-ladder cases_that_run_already" says "usages: not as on Linux"];
+    /// A parent has had much memory, and has given it back. Its new child hears that it has had as much.
+    AChildBeginsWithItsParentsMost => ["carrick-ladder cases_that_run_already" says "usages: not as on Linux"];
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => [
         "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended",
@@ -63,7 +67,8 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread's record, and the place that it already had among the threads of its process never goes back.
     AThreadsPlaceStays => [
         "carrick-ladder threads::a_clone_without_memory_is_refused" says "are out after a fork has failed",
-        "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 2 pieces of the heap are out"];
+        "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 2 pieces of the heap are out",
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 2 pieces of the heap are out"];
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
     ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];

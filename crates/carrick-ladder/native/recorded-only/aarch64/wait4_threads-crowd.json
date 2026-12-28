@@ -1,7 +1,7 @@
 {
   "program": "wait4_threads",
   "arch": "aarch64",
-  "program_sha256": "4ce8d7177701d4de123d705b746208cc7afcd6ea39f70ef4f5abecf70565851c",
+  "program_sha256": "ab42ba2871247d2dba66a94d8a68d5ad3adaddba56ef26128f79fffeec45b70d",
   "args": [
     "crowd"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9bef85ebe8c3f4f386030b8131fc59144813afa09c481263b3637fb93fb49b5e",
+    "by_sha256": "148e2e208fed881db42b1a90b86e93d30f825305dca8d032c56b35f0233a94a9",
     "noticed": [
       57,
       59,

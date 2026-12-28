@@ -69,6 +69,7 @@ mod sleep;
 mod sockets;
 mod start;
 mod turns;
+mod usage;
 mod users;
 mod write;
 

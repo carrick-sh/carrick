@@ -10,8 +10,10 @@
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
-//! **Threads have brought new places.** [`EACH_KIND`] has the programs for them. Of each kind of place in these, the first one is a must,
-//! whatever the budget says. The test lists the kinds by itself, and names any that no run has tried alone.
+//! **Threads have brought new places.** The facts of the programs for them say [`EachPlaceToo`](facts::Stumbles::EachPlaceToo). On one
+//! CPU these stumble at every place, in two tests that do nothing else. No time slice ends there, so a program runs the same way each time,
+//! and a run that misses its place is a mistake. What this can't see is a place that comes up only with two CPUs, or only in some orders:
+//! it's on no list. There the tests with two CPUs find what chance finds.
 //!
 //! **A program that runs alone stumbles at every place of its list too.** So does each case of a new one in the pull request that brings it, or that
 //! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
@@ -128,6 +130,7 @@ static NOT_HERE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
         facts::Stumbles::Nowhere(why) => Some(why),
         facts::Stumbles::AsTimeAllows
         | facts::Stumbles::Everywhere(_)
+        | facts::Stumbles::EachPlaceToo(_)
         | facts::Stumbles::AtNight(_)
         | facts::Stumbles::InParts(_) => None,
     })
@@ -138,9 +141,9 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take.
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
-/// The programs that brought the places of threads. A run without memory, or with a wait that takes a while, goes to each kind of place
-/// in them, and nothing happens to it anywhere else. The cases of a program share this: a kind that one of them has tried is done.
-const EACH_KIND: [&str; 4] = ["first_thread", "first_mutex", "lent", "execve_threads"];
+/// The programs that came with the places of threads.
+static OF_THREADS: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::EachPlaceToo(_))));
 /// Two of slice 3's programs. `paths` makes every mistake that a path can have.
 const FROM_AN_IMAGE: [&str; 2] = ["first_file", "paths"];
 /// Programs of Debian and Alpine. The last four are shells. Two start one program after another, with `vfork`, and two start three that write
@@ -169,8 +172,6 @@ static NOT_YET: LazyLock<Vec<&str>> = LazyLock::new(|| unfinished(host(), Form::
 /// A program, and all that each run of it needs.
 struct Program {
     name: &'static str,
-    /// Whose case this is.
-    of: &'static str,
     has_a_library: bool,
     launch: LaunchSpec,
     linux: NativeRecord,
@@ -179,7 +180,6 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
-            of: case.program,
             has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             // Its image is an open file, and there are more programs than a Mac lets a process have files.
             launch: launch_case_once(case),
@@ -202,7 +202,6 @@ impl Program {
             all.extend(its.into_iter().map(|case| {
                 Who::InAnImage(Box::new(Program {
                     name: case.name,
-                    of: case.program,
                     has_a_library: false,
                     launch: image.launch(case),
                     linux: early_record_of(case, host(), &now).expect("its record"),
@@ -270,6 +269,8 @@ struct Stumbles {
     is_wrong: Arc<AtomicBool>,
     /// What the thread was about that has stumbled first in the last [`run`](Stumbles::run). `None` if none has.
     about: Option<Doing>,
+    /// All places that the program came to in that run. `None` if it's too many.
+    went: Option<Vec<Place>>,
     /// Whoever has more places than this gets no list of them.
     ///
     /// Bare: a count of places.
@@ -304,6 +305,7 @@ impl Stumbles {
             hello: Program::new(&Case::plain("hello")),
             is_wrong: Arc::default(),
             about: None,
+            went: None,
             most: Self::SOME,
         };
         new.greets(Stumble::NoMemory)
@@ -350,6 +352,7 @@ impl Stumbles {
         // Also if it has never ended.
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
+        self.went = self.test().list().map(Iterator::collect);
         Ok(Ran {
             unused: self.unused() - before,
             ..ran?
@@ -372,18 +375,22 @@ impl Stumbles {
     }
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
-        self.test().begin(Stumble::WaitOnce, Spots::Late(place));
+        let ran = self.killed_at(program, Stumble::WaitOnce, place)?;
+        match ran.end {
+            Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
+            end => Err(format!("it was killed there, and its end is {end:?}")),
+        }
+    }
+    /// Kills it once a thread has come to that place.
+    fn killed_at(&mut self, program: &Program, what: Stumble, place: Place) -> Result<Ran, String> {
+        self.test().begin(what, Spots::Late(place));
         let running = program.runs_in(&self.machine).map_err(last_words)?;
         let mut machine = self.gets_on();
         let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
         running.kill().map_err(last_words)?;
-        let ran = self.ends(Ok(running), false)?;
-        match ran.end {
-            Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
-            end => Err(format!("it was killed there, and its end is {end:?}")),
-        }
+        self.ends(Ok(running), false)
     }
     /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
     /// if a multi-process race ended before reaching `place`. Returns `Ok(true)` if killed there.
@@ -589,16 +596,26 @@ static AFTER: LazyLock<Vec<(&str, &[End])>> =
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
+        let came = self.came(place)?;
+        let whose = self
+            .notes
+            .first()
+            .map_or(Whose::TheProgram, |note| note.whose);
+        self.ends_after(program, whose, came)
+            .map_err(|why| format!("{why}: {self}"))?;
+        Ok(came)
+    }
+    /// What has come of it, as the kernel says. Whatever that is, somebody has to have said that it may.
+    fn came(&self, place: Place) -> Result<Came, String> {
         let Some((first, came)) = self.notes.split_first() else {
             return Err("nothing has happened".into());
         };
-        let Note {
-            who, whose, doing, ..
-        } = *first;
+        let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
-        // Without the last word, a program goes on without its page.
-        let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
+        // Without the last word, a program goes on without its page. A call that lacks something else never answers.
+        let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)]
+            || matches!(doing, Doing::Call(_)) && came == [same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
@@ -652,8 +669,6 @@ impl Ran {
                 "{step} things had come for a page, and {unused} frames went back unused: {self}"
             ));
         }
-        self.ends_after(program, whose, came)
-            .map_err(|why| format!("{why}: {self}"))?;
         Ok(came)
     }
     /// Is this how the program ends after that?
@@ -911,25 +926,29 @@ struct Went {
     tried: u32,
     missed: u32,
 }
-/// A kind of place that some case of a program has. Has a run been sent to one of them, and nowhere else?
-struct Known {
-    of: &'static str,
-    kind: Kind,
-    is_tried: bool,
+/// Where the programs of a test stumble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Goes {
+    /// At a few places, and at as many more as there is time for.
+    #[default]
+    AsTimeAllows,
+    /// At each place once, on one CPU, and no time slice ends. So the program runs the same way each time, and a run gets to its place. With
+    /// two CPUs, half of the runs of `execve_threads` missed theirs.
+    ToEachPlace,
 }
 /// What all programs of a test have in common.
 #[derive(Default)]
 struct Together {
     /// Only this case runs, and the test has time for all of its places.
     only: Option<String>,
+    /// Where its programs go.
+    goes: Goes,
     /// Which places this run takes.
     part: Part,
     /// Some program has gone wrong.
     is_wrong: Arc<AtomicBool>,
     /// One for each number of CPUs. On one CPU hardly any run misses its place, and that would hide it if on two all of them did.
     went: Mutex<BTreeMap<u32, Went>>,
-    /// Of the programs in [`EACH_KIND`].
-    kinds: Mutex<Vec<Known>>,
     /// How deep any thread went on its stack, and in the machine of which program.
     ///
     /// Bare: a count of bytes.
@@ -975,37 +994,6 @@ impl Together {
         if deepest > most.0 {
             *most = (deepest, who())
         }
-    }
-    /// A case of this program has these kinds of places.
-    fn knows(&self, of: &'static str, its: &Places) {
-        let mut kinds = self.kinds.lock().expect("nobody panics with it");
-        for Turns { kind, .. } in &its.kinds {
-            if !kinds.iter().any(|it| (it.of, it.kind) == (of, *kind)) {
-                kinds.push(Known {
-                    of,
-                    kind: *kind,
-                    is_tried: false,
-                })
-            }
-        }
-    }
-    /// Whoever hears yes goes there. All others hear no.
-    fn is_mine(&self, of: &'static str, kind: Kind) -> bool {
-        let mut kinds = self.kinds.lock().expect("nobody panics with it");
-        let mut its = kinds.iter_mut();
-        let its = its.find(|it| (it.of, it.kind) == (of, kind));
-        its.is_some_and(|it| !std::mem::replace(&mut it.is_tried, true))
-    }
-    /// The kinds that no run was sent to, each with its name.
-    fn leaves_out(&self) -> Vec<String> {
-        let kinds = self.kinds.lock().expect("nobody panics with it");
-        let left = (kinds.iter()).filter(|it| !it.is_tried && !wrong!(NobodyMissesAKind));
-        let name = |Known { of, kind, .. }: &Known| {
-            let Kind { who, doing, step } = kind;
-            let doing = named(*doing);
-            format!("{of} at {doing}: no run has tried step {step} of thread {who} alone")
-        };
-        left.map(name).collect()
     }
     fn has_tried(&self, cpus: u32, came: Came) -> Result<(), String> {
         let mut went = self.went.lock().expect("nobody panics with it");
@@ -1070,6 +1058,8 @@ struct Trial<'a> {
     program: &'a Program,
     what: Stumble,
     cpus: u32,
+    /// Whether a thread that computes gives way to the others at some time. If not, no run may miss its place.
+    slices_end: bool,
     /// Its machine is made when it's needed. After an error the old one goes first, because a Mac's process has one at a time.
     test: Option<Stumbles>,
     budget: Budget,
@@ -1094,6 +1084,7 @@ impl<'a> Trial<'a> {
             program,
             what,
             cpus,
+            slices_end: together.goes == Goes::AsTimeAllows,
             test: None,
             budget,
             chance,
@@ -1155,9 +1146,6 @@ impl<'a> Trial<'a> {
         }
         let alone = has_time_for_all(self.together.only.as_deref());
         let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
-        if !must {
-            self.goes_to_each_kind(its)?
-        }
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
         loop {
@@ -1181,22 +1169,22 @@ impl<'a> Trial<'a> {
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
     }
-    /// To the first place of each kind that no other case of its program has tried, if it's one of [`EACH_KIND`].
-    ///
-    /// Only on one CPU. There a run gets to its place, unless a time slice ends somewhere else than when the places were listed: on KVM 8 of
-    /// 1,308 runs of all programs didn't. With two CPUs the threads come in another order more often, and half of the runs of
-    /// `execve_threads` missed theirs. A run that never got there counts as one that was sent, or luck would decide whether this test is
-    /// green. [`ONE_IN`](Together::ONE_IN) says how many these may be.
-    fn goes_to_each_kind(&mut self, its: &Places) -> ControlFlow<()> {
-        let of = self.program.of;
-        if self.cpus != 1 || !EACH_KIND.contains(&of) {
-            return ControlFlow::Continue(());
-        }
-        self.together.knows(of, its);
-        for Turns { kind, first, .. } in &its.kinds {
-            let has_room = self.budget.has_room() || !wrong!(AKindIsLeftToChance);
-            if has_room && self.together.is_mine(of, *kind) {
-                self.stumbles(its, Spots::At(*first))?
+    /// To each of its places, whatever the budget says. No time slice ends, so it runs the same way each time, and each run has to get there.
+    fn goes_to_each(&mut self, its: &Places) -> ControlFlow<()> {
+        let Some(list) = &its.list else {
+            let why = format!("its {} places are too many for a list", its.all);
+            self.goes_wrong(&self.who(), &why);
+            return ControlFlow::Break(());
+        };
+        for &place in list {
+            if wrong!(APlaceIsLeftToChance) && !self.budget.has_room() {
+                break;
+            }
+            self.stumbles(its, Spots::At(place))?;
+            if self.missed.contains(&place) && !wrong!(AnyRunMayMiss) {
+                let there = format!("{} at {}", self.program.name, its.name(Spots::At(place)));
+                self.goes_wrong(&there, "the run never got there, and no slice has ended");
+                return ControlFlow::Break(());
             }
         }
         ControlFlow::Continue(())
@@ -1220,6 +1208,9 @@ impl<'a> Trial<'a> {
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
+        if !self.slices_end {
+            test.test().no_slice_ends()
+        }
         match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
@@ -1235,6 +1226,9 @@ impl<'a> Trial<'a> {
             return ControlFlow::Break(());
         }
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
+        if !self.slices_end {
+            test.test().no_slice_ends()
+        }
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
         let (deepest, about) = (test.test().deepest(), test.about);
         self.together.went(deepest, || self.who());
@@ -1310,7 +1304,12 @@ fn stumbles(
             return trial.wrong;
         }
         // Either way it has said what is wrong.
-        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes(&its, spot);
+        // Whoever names a place wants to go there and nowhere else.
+        let goes = spot.map_or(together.goes, |_| Goes::AsTimeAllows);
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = match goes {
+            Goes::AsTimeAllows => trial.goes(&its, spot),
+            Goes::ToEachPlace => trial.goes_to_each(&its),
+        };
         println!(
             "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
             its.all,
@@ -1318,7 +1317,7 @@ fn stumbles(
             trial.all,
             begin.elapsed()
         );
-        if has_time_for_all(together.only.as_deref()) {
+        if goes == Goes::AsTimeAllows && has_time_for_all(together.only.as_deref()) {
             let left = trial.leaves_out(&its);
             let Left { out, of } = left;
             let way = match what {
@@ -1344,17 +1343,36 @@ fn stumbles(
 }
 /// All that slice 2 has and carrick can run.
 fn everywhere(what: Stumble) {
-    each_stumbles(what, || {
+    each_stumbles(what, Goes::AsTimeAllows, || {
         let is_night = times() > 1;
         let mut cases =
             cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
         // This one knows best what is wrong.
         cases.sort_by_key(|case| case.name != AGAIN);
-        for name in EACH_KIND {
-            let is_here = cases.iter().any(|case| case.program == name);
-            assert!(is_here, "no case of {name} stumbles")
-        }
         cases.into_iter().map(Who::Ours).collect()
+    })
+}
+/// The programs that came with the places of threads, at each of these.
+fn at_each_place_of_threads(what: Stumble) {
+    each_stumbles(what, Goes::ToEachPlace, || {
+        let its = cases(|name| {
+            let has_lost_it =
+                name == "execve_threads-fails-in-turns" && wrong!(AProgramLosesItsMark);
+            OF_THREADS.contains(&name) && !NOT_YET.contains(&name) && !has_lost_it
+        });
+        // Or chance decides about all of its places, and nobody would notice. The last two stand for the cases without `turns`, which
+        // compute for too long.
+        for name in [
+            "first_thread",
+            "first_mutex-briefly",
+            "lent",
+            "execve_threads-takes-turns",
+            "execve_threads-fails-in-turns",
+        ] {
+            let is_there = its.iter().any(|case| case.name == name);
+            assert!(is_there, "{name} doesn't go to each place")
+        }
+        its.into_iter().map(Who::Ours).collect()
     })
 }
 /// Who stumbles.
@@ -1378,7 +1396,7 @@ impl Who {
     }
 }
 /// Each program stumbles on one CPU and on two, or only on as many as it can run on.
-fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
+fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
     // All places of one program take as long as they take. If one of its runs hangs, `HANGS` ends that long before.
     let as_long_as = if env::var_os(ALONE).is_some() { 4 } else { 1 };
     carrick_bare::alone(LIMIT * times() * as_long_as, move || {
@@ -1390,12 +1408,13 @@ fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static)
             .flat_map(|who| [(who, 1), (who, 2)])
             .filter(|(who, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
-                !not_on.contains(&who.name())
+                !not_on.contains(&who.name()) && (*cpus == 1 || goes == Goes::AsTimeAllows)
             })
             .collect();
         let (only, spot) = asked_spot();
         let together = Together {
             only,
+            goes,
             part: asked_part(),
             ..Together::default()
         };
@@ -1436,8 +1455,7 @@ fn each_stumbles(what: Stumble, all: impl FnOnce() -> Vec<Who> + Send + 'static)
         let mut wrong = wrong.concat();
         // If somebody has gone wrong, the others have stopped, and then these aren't all.
         if wrong.is_empty() {
-            wrong.extend(together.says_of_all().err());
-            wrong.extend(together.leaves_out())
+            wrong.extend(together.says_of_all().err())
         }
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
         let part = together.only.as_deref();
@@ -1483,6 +1501,24 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
 }
+/// The same at each place of the programs that came with the places of threads.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn each_place_of_threads_may_lack_memory() {
+    at_each_place_of_threads(Stumble::NoMemory)
+}
+/// The same for a wait that takes a while: [`every_wait_may_take_a_while`].
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn each_wait_of_threads_may_take_a_while() {
+    at_each_place_of_threads(Stumble::WaitOnce)
+}
 /// A path wants a place, and so does each link, an open file, its number, and every part of a program that comes from a file.
 #[test]
 #[cfg_attr(
@@ -1491,7 +1527,9 @@ fn memory_may_run_out_anywhere() {
 )]
 fn a_program_from_an_image_stumbles() {
     for what in [Stumble::NoMemory, Stumble::WaitOnce] {
-        each_stumbles(what, || Program::in_their_images(&FROM_AN_IMAGE))
+        each_stumbles(what, Goes::AsTimeAllows, || {
+            Program::in_their_images(&FROM_AN_IMAGE)
+        })
     }
 }
 /// It needs a build with planted mistakes too.
@@ -1499,7 +1537,9 @@ fn a_program_from_an_image_stumbles() {
 #[ignore = "it may ask a registry on the internet"]
 fn a_program_of_an_official_image_stumbles() {
     for what in [Stumble::NoMemory, Stumble::WaitOnce] {
-        each_stumbles(what, || Program::in_their_images(&SOMEBODY_ELSES))
+        each_stumbles(what, Goes::AsTimeAllows, || {
+            Program::in_their_images(&SOMEBODY_ELSES)
+        })
     }
 }
 /// The test above only runs if somebody asks for it. So this one says if a demonstration is missing there.
@@ -1532,6 +1572,7 @@ fn a_named_place_is_the_only_one() {
                 program: &program,
                 what: Stumble::NoMemory,
                 cpus: 1,
+                slices_end: true,
                 test: None,
                 budget: Budget::of_one_in(1),
                 chance: Chance(seed),
@@ -1569,32 +1610,45 @@ fn a_named_place_is_the_only_one() {
         assert_eq!(wrong, ["again at RtSigsuspend: it never comes there"])
     })
 }
-/// The programs of threads have more kinds of places than their budget has room for. Each is tried all the same, and if one weren't, the
-/// test would say which.
+/// Each place is gone to, also if the program's budget is gone. And if a run never gets to its place, that is wrong.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
     ignore = "only a build with planted mistakes has these places"
 )]
-fn no_kind_of_place_is_left_to_chance() {
+fn whoever_misses_a_place_of_threads_is_wrong() {
     carrick_bare::alone(LIMIT, || {
         let one = cases(|name| name == "lent-wakes");
         let program = Program::new(one.first().expect("there is one"));
         for what in [Stumble::NoMemory, Stumble::WaitOnce] {
-            let together = Together::default();
-            let nothing = Budget(0);
-            let mut trial = Trial::new(&program, what, 1, nothing, Chance(0), &together);
-            let ControlFlow::Continue(its) = trial.looks() else {
+            let together = Together {
+                goes: Goes::ToEachPlace,
+                ..Together::default()
+            };
+            let nothing = || Budget(0);
+            let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
+            let ControlFlow::Continue(mut its) = trial.looks() else {
                 panic!("nothing happens to it: {:?}", trial.wrong)
             };
-            together.knows(program.of, &its);
-            let left = together.leaves_out();
-            assert_eq!(left.len(), its.kinds.len(), "nobody hears of a kind");
-            let is_named = |line: &String| line.starts_with("lent at ") && line.contains("alone");
-            assert!(left.iter().all(is_named), "{left:#?}");
-            let is_on = trial.goes(&its, None).is_continue();
-            assert!(is_on && trial.wrong.is_empty(), "{:?}", trial.wrong);
-            assert_eq!(together.leaves_out(), [""; 0], "chance decides about these")
+            let went = trial.goes_to_each(&its);
+            assert!(went.is_continue(), "{:?}", trial.wrong);
+            let list = its.list.as_ref().expect("it has few places");
+            let left: Vec<_> = (list.iter())
+                .filter(|place| !trial.got_to.contains(place))
+                .collect();
+            assert!(left.is_empty(), "chance decides about {left:?}");
+            // The program has far fewer threads.
+            its.list = Some(vec![Place {
+                who: 1_000,
+                errand: 1,
+                step: 0,
+            }]);
+            // Its machine goes with it. A process on a Mac has only one.
+            drop(trial);
+            let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
+            let went = trial.goes_to_each(&its);
+            assert!(went.is_break(), "nobody minds that no run got there");
+            assert_eq!(trial.wrong.len(), 1, "{:?}", trial.wrong)
         }
     })
 }
@@ -1676,6 +1730,51 @@ fn a_signal_may_come_before_the_end() {
             assert!(came_first, "{signal} never came first: {in_vain:?}");
             println!("{signal} came first, and before that {in_vain:?}")
         }
+    })
+}
+/// There is no memory for a part of a fork, and before the fork can say so, somebody else ends its process: a kill, or the `execve` of
+/// another thread. So the call never answers. That happens by chance too, and then the kernel has to say that this may come of it.
+///
+/// The fork stays at the place where it lacks something until the kill has come, so no time decides about that. Where it makes its own
+/// things, before and after it copies the memory, it doesn't stay, and says ENOMEM as always.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_fork_without_memory_may_die_before_its_answer() {
+    /// No page takes as many steps, and every fork takes more.
+    const A_PAGE: u32 = 12;
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == AGAIN);
+        let [program] = &all[..] else {
+            panic!("there is one `{AGAIN}`")
+        };
+        let mut test = Stumbles::new(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let list = its.list.as_ref().expect("it has few places");
+        let fork = list
+            .iter()
+            .find(|place| !place.is_of_a_launch() && place.step > A_PAGE);
+        let fork = *fork.expect("it forks");
+        let its_places =
+            (list.iter()).filter(|place| (place.who, place.errand) == (fork.who, fork.errand));
+        let mut all = BTreeMap::new();
+        for &place in its_places {
+            let ran = test.killed_at(program, Stumble::NoMemory, place);
+            let came = ran.and_then(|ran| {
+                test.leaves_nothing()?;
+                ran.came(place)
+            });
+            let came = came.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::Late(place))));
+            *all.entry(came).or_insert(0) += 1
+        }
+        println!("what came of it: {all:?}");
+        assert!(
+            all.contains_key(&Came::EndedBefore),
+            "no fork has died before its answer: {all:?}"
+        )
     })
 }
 /// `clone` writes the child's number into its caller's memory once it has a child (`CLONE_PARENT_SETTID`), and there may be no memory for
@@ -1996,6 +2095,66 @@ fn a_kill_ends_an_exec_at_each_wait() {
         }
         println!("it was killed at {kills} places");
         assert!(kills > 1, "an `execve` waits for more than its `narrow`")
+    })
+}
+/// A thread calls `execve`, and each wait in there lets another thread go on, which kills the process or ends it. So either the old program
+/// ends in the middle of its `execve`, or the new one is there and the other thread is gone. The program can't tell which, and says the same.
+/// The kernel's list of places does: the new program comes to some of its own.
+///
+/// With one CPU and no slices, only a wait lets the other thread go on. So no time decides about that.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn another_thread_ends_an_exec_at_its_waits() {
+    /// The first thread of the program's child calls `execve`.
+    const WHO: u32 = 2;
+    carrick_bare::alone(LIMIT, || {
+        for name in ["execve_threads-pair-kills", "execve_threads-pair-ends-all"] {
+            let all = Program::all(|one| one == name);
+            let [program] = &all[..] else {
+                panic!("there is one `{name}`")
+            };
+            let mut test = Stumbles::new(1);
+            test.test().no_slice_ends();
+            let its = test.looks_at(program, Stumble::WaitOnce, 0);
+            let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+            let mut kinds = its.kinds.iter();
+            let exec = kinds.find(|turns| turns.first.who == WHO && is_an_execve(turns.kind.doing));
+            let exec = exec
+                .unwrap_or_else(|| panic!("{name}: no `execve` begins"))
+                .first
+                .errand;
+            let list = its.list.as_ref().expect("it has few places");
+            // What it's about after its `execve`, and it leaves once, however it ends.
+            let new_ones = |list: &[Place]| {
+                let after = list.iter().filter(|it| it.who == WHO && it.errand > exec);
+                after.map(|it| it.errand).collect::<BTreeSet<_>>().len()
+            };
+            assert!(new_ones(list) > 1, "{name}: there is no new program");
+            let mut late = Vec::new();
+            for &place in list
+                .iter()
+                .filter(|place| (place.who, place.errand) == (WHO, exec))
+            {
+                let budget = &mut Budget::of_one_in(1);
+                let came = test.stumble(program, Stumble::WaitOnce, Spots::At(place), budget);
+                let came = came.unwrap_or_else(|why| panic!("{name}, {place}: {why}"));
+                assert_ne!(came, Came::Missed, "{name}, {place}");
+                let went = test.went.as_ref().expect("it has few places");
+                late.push(new_ones(went) > 1)
+            }
+            println!("{name}: {} waits of its `execve`", late.len());
+            // At the last one the new program is complete. At each other one the old program ends in the middle.
+            let first_late = late.iter().position(|is_late| *is_late);
+            assert_eq!(
+                first_late.map(|n| n + 1),
+                Some(late.len()),
+                "{name}: the first wait that is too late, and how many there are"
+            );
+            assert!(late.len() > 1, "{name}: an `execve` waits more than once")
+        }
     })
 }
 /// Kills each program once at the first wait of every non-launch wait kind (`Spots::Late`),
