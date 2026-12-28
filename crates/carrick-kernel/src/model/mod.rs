@@ -100,6 +100,7 @@ mod memory;
 mod names;
 mod open_files;
 mod picks;
+mod pieces;
 mod plain;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(dead_code, reason = "`carrick-sync`'s own scenarios use more of it")]

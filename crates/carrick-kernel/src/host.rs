@@ -9,7 +9,7 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, CpuId};
-use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
+use carrick_mem::{Memory, NoMemory, PocketSize, Pool, Ref, Sys};
 use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
 use carrick_wire::{
     Count, CpuRings, Event, News, Reply, Request, SLOTS, Slot, SlotId, SlotTable, Span, StreamId,
@@ -32,6 +32,8 @@ pub struct Ground<S: Sys> {
     pub requests: &'static Requests<S>,
     /// The first CPU's. The others' follow it, one for each CPU.
     pub rings: NonNull<TraceRing>,
+    /// How much free memory a CPU may keep for itself.
+    pub pocket: PocketSize,
 }
 impl<S: Sys> Clone for Ground<S> {
     fn clone(&self) -> Self {

@@ -18,7 +18,7 @@ use crate::{
     worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
-use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_mem::{Memory, NoMemory, PocketSize, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
     At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
@@ -449,6 +449,11 @@ impl<A: Arch> Home<A> {
                 lock: &(*home).lock,
                 requests: &(*home).requests,
                 rings: seen::<A>(record.trace).cast(),
+                pocket: if A::may_have_pockets() {
+                    PocketSize::of((*home).memory.frames.all(), record.cpus)
+                } else {
+                    PocketSize::NONE
+                },
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);

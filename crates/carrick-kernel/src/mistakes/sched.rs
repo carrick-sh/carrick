@@ -129,6 +129,10 @@ carrick_wire::mistakes! {
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder an_answer_as_its_cpu_rings_is_heard" says "nobody has heard the answer"];
+    /// A CPU looks whether somebody wants its pocket, and only then clears the note that brought it there.
+    AnswersThenClears => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle" says "a thread sleeps for ever"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => [
         "carrick-ladder a_command_gets_a_cpu"
