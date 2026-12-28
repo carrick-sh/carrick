@@ -277,6 +277,10 @@ carrick_wire::mistakes! {
     /// `setpgid` moves a process that isn't a child of the caller.
     AnybodyMovesAnybody => ["carrick-guest-linux family::tests::groups_and_sessions"
         says "what setpgid says"];
+    /// One thread moves a child that has ended to another group, and finds it. Before it moves the child, another thread waits for it and takes it.
+    AMoveLooksInAHoldOfItsOwn => [
+        "carrick-kernel model::exits::many::a_move_beside_a_wait" says "a child moves that isn't its parent's",
+        "carrick-kernel model::exits::ships::a_move_beside_a_wait" says "a child moves that isn't its parent's"];
     /// A child has begun a session, and its parent still moves it.
     AChildIsFetchedFromItsSession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
     /// A child has become another program, and its parent still moves it to another group.

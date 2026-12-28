@@ -828,7 +828,7 @@ impl<P: Platform> SpinLock<P> {
     /// Somebody in line has said its number. For whoever holds the lock: once that one lets go, somebody else goes
     /// first, even if it wants the lock again at once.
     pub fn has_a_line(&self) -> bool {
-        self.next.load(Relaxed) != 0
+        self.next.load(Relaxed) != 0 || wrong!(AHolderIsALine)
     }
     /// Nobody is inside, and no number is left behind.
     #[cfg(test)]
