@@ -39,6 +39,10 @@ carrick_wire::mistakes! {
         "carrick-ladder cases_that_run_already" says "getrusage-children: not as on Linux"];
     /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
     AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
+    /// A process has said what it has used, and its last thread still runs. Its clock goes on, and goes back once that thread has left.
+    AClockGoesOnAfterTheLastCount => [
+        "carrick-kernel worked::tests::nothing_counts_after_the_last_count" says "while its last thread still runs",
+        "carrick-ladder a_clock_never_goes_back_at_the_end" says "where the two are"];
     /// Two CPUs say at one moment how long a thread has worked. The one that is behind has the last word, and the next answer is less.
     TheLastAnswerCounts => ["carrick-kernel model::worked::two_answers_at_one_moment" says "the sum went back"];
     /// A program goes on, and its thread doesn't say so. All its time seems to be the kernel's.

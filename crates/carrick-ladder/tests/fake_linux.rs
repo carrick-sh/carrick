@@ -2327,6 +2327,57 @@ fn only_a_cpu_makes_time() {
         stop(host)
     })
 }
+/// A child works for a second and ends. It has said what it has used, and is still on its CPU for two more. Its parent looks at the child's
+/// clock then, and again once the child has left.
+#[test]
+fn a_clock_never_goes_back_at_the_end() {
+    /// clock_getcpuclockid(3).
+    const OF_PROCESS_2: u64 = (!2u32 << 3 | 2) as u64;
+    const THIRD: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.sees(OF_PROCESS_2, [1, 0]);
+    all.comes_to(THIRD);
+    all.sees(OF_PROCESS_2, [1, 0]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_clock_never_goes_back_at_the_end", || {
+        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
+        for at in [FIRST, SECOND, THIRD, Host::AFTER_THE_LAST_COUNT] {
+            host.hold(at)
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let both_at = |host: &Host, want: [u64; 2]| {
+            let mut held: Vec<_> = host.held().iter().map(|&(_, at)| at).collect();
+            held.sort_unstable();
+            let mut want = Vec::from(want);
+            want.sort_unstable();
+            assert_eq!(held, want, "where the two are")
+        };
+        both_at(&host, [FIRST, SECOND]);
+        host.time_passes(Ticks(FakeCpu::HZ));
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        both_at(&host, [FIRST, Host::AFTER_THE_LAST_COUNT]);
+        host.time_passes(Ticks(2 * FakeCpu::HZ));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        both_at(&host, [THIRD, Host::AFTER_THE_LAST_COUNT]);
+        host.let_go(Host::AFTER_THE_LAST_COUNT);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 /// A parent sleeps until its child has worked for a second, on another CPU.
 #[test]
 fn a_sleep_makes_no_time() {

@@ -112,6 +112,8 @@ pub trait Sys: Platform {
     /// Called inside `clear_tid` right after waking a joiner, before the leaving thread exits, so
     /// tests on a fake CPU can unmap and reuse the stack while the leaving thread is still there.
     fn after_clear_tid() {}
+    /// See `Arch::after_the_last_count`.
+    fn after_the_last_count() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`,
     /// so tests on a fake CPU can assert portion sizes.
     ///

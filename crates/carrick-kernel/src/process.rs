@@ -1054,9 +1054,12 @@ impl<S: Sys> LastOut<'_, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
-    /// All that the process has used, until now. What this thread still does after it counts for nobody.
+    /// All that the process has used. What this thread still does after it counts for nobody, and the process's clock shows this from now on.
     pub fn spent(&mut self) -> Spent {
-        self.kernel.spent(self.of, &mut self.at.lend())
+        Spent {
+            usage: (self.kernel.sched.last_usage)(&self.of.account, &mut self.at.lend()),
+            most: self.of.most_pages(&mut self.at),
+        }
     }
     /// For long loops: a drain point, a look at the clock, and if this CPU's slice ended, a turn for whoever waits (N21).
     /// No kill ends the loop, because the process is over already, and what is left of it has to go.

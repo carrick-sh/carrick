@@ -431,6 +431,10 @@ impl<A: Arch> Sys for Real<A> {
     fn after_clear_tid() {
         A::after_clear_tid()
     }
+    #[inline]
+    fn after_the_last_count() {
+        A::after_the_last_count()
+    }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
     }
@@ -1649,6 +1653,12 @@ impl RunQueue {
         });
         account.usage(runs, clock)
     }
+    /// What it has used in the end. Whatever its last thread still does counts for nobody.
+    pub(crate) fn closes(&self, account: &Account, clock: impl Fn() -> Ticks) -> Usage {
+        let last = self.usage(account, clock);
+        account.closes(last);
+        last
+    }
     pub(crate) fn may_run_on(&self, seat: &Seat, cpu: CpuId) -> bool {
         (seat.allowed.get().0 & self.all) & bit(cpu) != 0
     }
@@ -2087,6 +2097,10 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> CpuSet {
 /// What a process has used.
 pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
     (Desk::<A>::here().queue).with(at, |queue, _| queue.usage(account, A::now))
+}
+/// See [`LastOut::spent`](crate::LastOut::spent).
+pub(crate) fn last_usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
+    (Desk::<A>::here().queue).with(at, |queue, _| queue.closes(account, A::now))
 }
 /// See [`Thread::used`](crate::Thread::used).
 pub(crate) fn usage_of<A: Arch>(seat: &Seat, at: &mut At<'_, Drain>) -> Usage {

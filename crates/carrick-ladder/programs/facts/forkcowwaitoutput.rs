@@ -3,8 +3,6 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::old(
     "std-slice4",
     "forkcowwaitoutput",
-    // It asks `wait4` for the usage, which is ENOSYS until #5316 brings that. All else in it says the same as on Linux already.
-    // So #5316 switches it on.
     &[Facts {
         due: Due::AlreadyIn(Slice(5)),
         after: After::ends(

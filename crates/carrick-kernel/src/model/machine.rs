@@ -218,6 +218,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             restrict: |_, set, _| !set.is_empty(),
             usage: |_, _| unreachable!("nobody here asks for the time"),
             usage_of: |_, _| unreachable!("nobody here asks for the time"),
+            last_usage: |_, _| unreachable!("nobody here asks for the time"),
             usage_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
