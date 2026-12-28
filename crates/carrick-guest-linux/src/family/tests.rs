@@ -3894,6 +3894,35 @@ fn each_thread_of_a_child_may_ask_for_a_signal() {
         })
     })
 }
+/// A thread leaves, and then the oldest one, before anybody has sorted a single child of the first. By then they are the oldest one's, so they hear
+/// of both ends. For that the oldest one does the other row first.
+#[test]
+fn an_unsorted_row_hears_of_the_next_end_too() {
+    alone("family::tests::an_unsorted_row_hears_of_the_next_end_too", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let [second, _] = [(); 2].map(|()| parent.signals.adds_an_entry(at, SignalSet::EMPTY));
+            let children = [(); 3].map(|()| has_one_that_wants(at, &parent, second, CHLD));
+            let its = Called::new(pid(50), second);
+            let oldest = Called::as_the_first(parent.pid);
+            assert_eq!(parent.thread_goes(&mut at.lend(), &its, Goes::ItAlone), Ok(()));
+            let mut ends = 0;
+            while let Err(row) = parent.thread_goes(&mut at.lend(), &oldest, Goes::ItAlone) {
+                while !parent.sorts(&mut at.lend(), row) {}
+                ends += usize::from(who_has_heard(at, &children) == [true; 3])
+            }
+            while !parent.sorts(&mut at.lend(), its.row()) {}
+            while !parent.sorts(&mut at.lend(), oldest.row()) {}
+            ends += usize::from(who_has_heard(at, &children) == [true; 3]);
+            for one in children.iter().chain([&parent]) {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
+            gets_all(at, first, &all);
+            assert_eq!(ends, 2, "of how many ends they have all heard")
+        })
+    })
+}
 /// The same when only one of the parent's threads leaves. Each child has just as many threads as one hold can ask and tell for a single one.
 #[test]
 fn a_threads_end_is_told_in_short_holds() {

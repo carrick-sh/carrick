@@ -2853,7 +2853,7 @@ impl<S: Sys> Children<S> {
     ///
     /// Each child that it has wants to hear of this, if it has asked for a signal then: PR_SET_PDEATHSIG(2const). If this one is the oldest, that is
     /// also so for all that it has from others, and for orphans *(record: `parent_leaves`)*. So these too have to be gone through before the next one
-    /// leaves. If the process ends with it, all of them hear of that instead.
+    /// leaves. That includes those of the one that left before it, if they aren't sorted yet: their row is done first. If the process ends with it, all of them hear of that instead.
     ///
     /// Its row comes behind all that the oldest one has. If the one that goes was the oldest itself, it has others besides, from threads that went
     /// before it. Its own come before these, for every wait and also for whoever gets them all: that is their order on real Linux *(record:
@@ -2877,8 +2877,11 @@ impl<S: Sys> Children<S> {
             sort: Sort::Ordinary,
         };
         let tells = self.oldest == nth && self.may_want != 0 && who == Goes::ItAlone;
-        let had = Some(all_it_had)
-            .filter(|had| tells && self.next_of(had).is_some() && !wrong!(OnlyItsOwnHear));
+        // A row that is still being sorted is this one's too by now, and none of those in it has a place among the others yet.
+        let has_a_row = self.left.is_some() && !wrong!(ARowIsMissedAtTheNextEnd);
+        let had = Some(all_it_had).filter(|had| {
+            tells && (has_a_row || self.next_of(had).is_some()) && !wrong!(OnlyItsOwnHear)
+        });
         if self.first_in(its).is_some() || had.is_some() {
             if let Some(before) = self.left
                 && !wrong!(ARowIsntDoneFirst)

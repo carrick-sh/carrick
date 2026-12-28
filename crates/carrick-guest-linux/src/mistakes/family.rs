@@ -488,7 +488,12 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::whoever_leaves_tells_the_children_that_it_has"
             says "the oldest one leaves",
         "carrick-ladder cases_that_run_already" says "parent_leaves: not as on Linux"];
-    /// The same, and they hear of it by their sort: first all that send SIGCHLD, and then the others. One that calls execve in the middle goes
+    /// A thread leaves, and the oldest one right after it, before anybody has sorted the first one's children. These are the oldest one's by then, and
+    /// don't hear that it leaves too.
+    ARowIsMissedAtTheNextEnd => [
+        "carrick-guest-linux family::tests::an_unsorted_row_hears_of_the_next_end_too"
+            says "of how many ends they have all heard"];
+    /// The oldest thread leaves, and its children hear of it by their sort: first all that send SIGCHLD, and then the others. One that calls execve in the middle goes
     /// from these to those, and nobody comes back for it.
     FirstOneSortAndThenTheOther => [
         "carrick-guest-linux family::tests::a_child_changes_while_its_parents_thread_leaves"
