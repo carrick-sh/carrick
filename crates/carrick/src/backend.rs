@@ -36,7 +36,9 @@ mod here {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod here {
     pub(crate) use carrick_hvf::Hvf as Vm;
-    use carrick_machine::{Backend, Bell, CreateError, HostFacts, VmConfig};
+    use carrick_machine::{
+        Backend, Bell, CpuId, CreateError, HostFacts, LooksAtCpus, Sees, VmConfig,
+    };
     use std::sync::Arc;
 
     /// It stops a CPU without a signal.
@@ -46,6 +48,15 @@ mod here {
         bell: Arc<dyn Bell>,
     ) -> Result<(Vm, HostFacts), CreateError> {
         Vm::create(cfg, (), bell)
+    }
+    /// Asks this CPU where it is. `false` if a CPU of this backend can't be asked.
+    pub(crate) fn ask(vm: &Vm, cpu: CpuId, to: &Arc<dyn Sees>) -> bool {
+        vm.ask(cpu, to);
+        true
+    }
+    /// Whatever hasn't been answered yet was too late.
+    pub(crate) fn asks_no_more(vm: &Vm) {
+        vm.lookout().close()
     }
 }
 /// Nothing that we know. x86-64's soft CPU isn't a backend yet.
@@ -124,3 +135,20 @@ mod here {
     }
 }
 pub(crate) use here::{Vm, create};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use here::{ask, asks_no_more};
+
+/// Only a Mac's CPUs can be asked as yet.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod nobody {
+    use super::Vm;
+    use carrick_machine::{CpuId, Sees};
+    use std::sync::Arc;
+
+    pub(crate) fn ask(_: &Vm, _: CpuId, _: &Arc<dyn Sees>) -> bool {
+        false
+    }
+    pub(crate) fn asks_no_more(_: &Vm) {}
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use nobody::{ask, asks_no_more};

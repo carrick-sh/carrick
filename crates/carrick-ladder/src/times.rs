@@ -9,6 +9,7 @@ use std::{
     array, fmt,
     fs::{File, TryLockError},
     io,
+    num::NonZeroU32,
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, ExitStatus},
@@ -710,6 +711,41 @@ impl Alone {
             Err(TryLockError::Error(why)) => Err(why),
         }
     }
+}
+
+/// `forks`, or `forks=90000`.
+pub fn timed(word: &str) -> Result<Timed, String> {
+    let (name, rounds) = match word.split_once('=') {
+        Some((name, rounds)) => (name, Some(rounds)),
+        None => (word, None),
+    };
+    let all = || TIMED.iter().chain(MEASURED);
+    let Some(&timed) = all().find(|timed| timed.name == name) else {
+        let all: Vec<_> = all().map(|timed| timed.name).collect();
+        return Err(format!("{name} isn't one of the timed programs: {all:?}"));
+    };
+    let Some(rounds) = rounds else {
+        return Ok(timed);
+    };
+    if timed.rounds.is_none() {
+        return Err(format!("{name} always does the same, and takes no number"));
+    }
+    let rounds: NonZeroU32 = rounds.parse().map_err(|why| format!("{word}: {why}"))?;
+    Ok(Timed {
+        rounds: Some(Rounds(rounds.get())),
+        ..timed
+    })
+}
+/// How long this process has had a CPU, with all its threads and the machine's CPUs.
+pub fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes one `timespec`, and that's ours.
+    let done = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// Which carrick this is: the commit of the tree at `root`, and whether anything there isn't as in that commit.
