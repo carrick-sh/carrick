@@ -88,7 +88,8 @@ commit.
     and neither of them names the other. Today the core's own tests still use
     Linux's crates. Personalities are linked in when a kernel file is built,
     never loaded later, and the kernel file that you get by default has only
-    Linux in it. Nothing moves before slice 4 has closed. Linux moves out last,
+    Linux in it. Nothing moves before slice 4 has closed, which it did on
+    2026-12-28. Linux moves out last,
     once few changes touch both it and the core.
     (Owner, 2026-12-27, #5337)
 
@@ -150,7 +151,7 @@ straight after the proof.
   comes right after slice 2: a Windows program that prints a line and ends, next
   to a Linux one (#4699). It is there to find where the core is shaped like Linux
   by accident. Real work on NT needn't wait for the end of slice 4. It has one
-  builder. Until slice 4 has closed it stays in its own
+  builder. Until slice 4 has closed (it did on 2026-12-28) it stays in its own
   repository and changes nothing in the core. If it slows the Linux slices down,
   it gives way (owner, 2026-12-27). The trial and the real work both stand on
   Windows libraries that we write ourselves (owner, 2026-12-24).

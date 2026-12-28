@@ -1822,3 +1822,7 @@ Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Eve
 **One case is unfinished:** `clones` needs flags of `clone` that a fork doesn't use, and they come with slice 4.
 
 **What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).
+
+## The end of slices 3 and 4
+
+**Slice 3 was closed on 26 December 2026, and slice 4 on 28 December 2026.** Section 7 of `SLICE3.md` and section 7 of `SLICE4.md` say what showed it, and the second one also what nobody has run. Slice 5 is next.
