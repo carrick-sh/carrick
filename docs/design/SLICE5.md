@@ -323,7 +323,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 | | Layer | Red first |
 |---|---|---|
 | **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
-| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and that the handler runs was asked once | each |
+| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and `no_zombies` asks what its handler hears | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
@@ -664,8 +664,8 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | A handler that a call's own mask blocks runs during a stop, and the call waits on | 5.5 | `stopmatrix edges` |
 | A parent in `vfork` stops only when its child has let go | 5.5 | 5.0, first |
 | Every line of 5.2's table; that a fault with a held back or ignored signal ends the process; that it comes before a sent one | 5.2 | `faults`, to be written |
-| `tkill` to the first thread after its end answers 0 | 5.3 | nobody yet |
-| `SA_NOCLDWAIT` with a handler | 5.3 | nobody yet |
+| `tkill` to the first thread after its end answers 0 | 5.3 | `first_thread signals`, with `tgkill` |
+| `SA_NOCLDWAIT` with a handler | 5.3 | `no_zombies` |
 | A fork under a 1 ms timer goes on, and its handler runs first | 5.3, 5.8 | `forks_under_a_timer`, to be written |
 | `rt_sigtimedwait` loses against a thread that has the signal open | 5.4 | 5.0, first |
 | A closed file stays in a set while a `read` blocks in it | 5.7 | 5.0, first |
