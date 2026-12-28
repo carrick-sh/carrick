@@ -69,10 +69,14 @@ carrick_wire::mistakes! {
         says "a call that this CPU hasn't got"];
     /// The list names the place, and the test goes wherever chance wants all the same.
     ChanceFindsThePlace => ["carrick-ladder a_named_place_is_the_only_one" says "it went elsewhere"];
-    /// The budget of a program ends before all kinds of its places have had their turn, and chance decides which ones have.
-    AKindIsLeftToChance => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "chance decides about these"];
-    /// No run was sent to some kind of place, and the test is green.
-    NobodyMissesAKind => ["carrick-ladder no_kind_of_place_is_left_to_chance" says "nobody hears of a kind"];
+    /// The budget of a program ends before all of its places have had their turn, and chance decides which ones have.
+    APlaceIsLeftToChance => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "chance decides about"];
+    /// A run doesn't get to its place, and nobody finds that odd.
+    AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
+    /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
+    AProgramLosesItsMark => [
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "no case of first_thread goes to each place",
+        "carrick-ladder each_wait_of_threads_may_take_a_while" says "no case of first_thread goes to each place"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
