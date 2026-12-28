@@ -137,8 +137,6 @@ struct Home<S: Sys> {
     lock: SpinLock<S>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
-    /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
-    pockets: [UnsafeCell<Pocket<S>>; CPUS],
     pocket_limit: Cell<Pages>,
     kernel: OnceCell<&'static Kernel<S>>,
     program: OnceCell<Program<S>>,
@@ -197,7 +195,6 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
         // SAFETY: zeros are what `Owners` begins with.
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
         cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
-        pockets: [(); CPUS].map(|_| UnsafeCell::new(Pocket::empty())),
         pocket_limit: Cell::new(Pages(0)),
         kernel: OnceCell::new(),
         program: OnceCell::new(),
@@ -258,6 +255,7 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
         lock: &home.lock,
         requests: &home.requests,
         rings: RINGS.at().cast(),
+        pocket: Pages(0), // `Loom::pocket_limit` says it, because a scenario begins without one
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
     // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
@@ -306,16 +304,11 @@ pub fn register_wake() {
         let _ = slot.set(current());
     }
 }
-/// Clears and returns this CPU's simulated wake bit (`CpuHead::pending.swap(0, SeqCst)`).
-pub fn take_wake() -> bool {
-    let cpu = HERE.with(Cell::get);
-    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-    wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
+/// The real [`ThisCpu::catch_up`] on this CPU.
+pub fn catches_up<const SHIPS: bool>() {
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
 }
-/// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`).
+/// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`). It stays set, for [`catches_up`].
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
@@ -570,12 +563,17 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
         wakes.asleep[cpu.0 as usize].get()
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
-        let cpu = HERE.with(Cell::get);
-        let pocket = home::<Self>().pockets.get(cpu)?;
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps.
-        Some(f(unsafe { &mut *pocket.get() }))
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
-    fn pocket_limit(_all: Pages) -> Pages {
+    /// Of loom's own, so it tries what may come in between.
+    fn take_pending() -> u32 {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.pending[HERE.with(Cell::get)]
+            .swap(false, SeqCst)
+            .into()
+    }
+    fn pocket_limit() -> Pages {
         home::<Self>().pocket_limit.get()
     }
     fn before_pocket_fill() {

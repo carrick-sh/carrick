@@ -931,6 +931,16 @@ impl<S: Sys> Frames<S> {
         let out = self.free.with(at, |free, _| index(free.out));
         Pages(self.table.len() - out)
     }
+    /// The same, once no CPU has a page in its [`Pocket`]. `None` if one still has, and then it has been asked. So whoever compares two
+    /// counts asks again.
+    pub fn free_without_pockets(&self, at: &mut At<'_, Drain>) -> Option<Pages> {
+        self.empty_pocket(at);
+        self.free.with(at, |free, _| {
+            self.ask_pockets(free);
+            let is_all = free.pockets.is_empty() || wrong!(CountsBesidePockets);
+            is_all.then(|| Pages(self.table.len() - index(free.out)))
+        })
+    }
     /// For a test build, wherever this CPU goes on to another thread, to a program, or to sleep: others may wait for all that it
     /// has on its way, so it has nothing there.
     pub fn check_all_is_back(&self) {
@@ -1162,7 +1172,7 @@ impl<S: Sys> Frames<S> {
         S::with_pocket(|its| its.put(page, contents));
     }
     fn pocket_limit(&self) -> Pages {
-        S::pocket_limit(self.all()).min(POCKET_CAP)
+        S::pocket_limit().min(POCKET_CAP)
     }
     /// Somebody in line has asked a CPU for its [`Pocket`], and that one hasn't answered yet. It will: it has been woken.
     ///
@@ -1824,6 +1834,18 @@ impl<S: Sys> Drop for Singles<S> {
 
 /// So many pages a [`Pocket`] holds at most.
 pub const POCKET_CAP: Pages = Pages(32);
+/// So many pages the [`Pocket`] of each CPU may have in a machine with so many in `all`. All pockets together have at most a sixteenth of
+/// the memory. Fewer than 8 pages aren't worth a pocket.
+///
+/// Bare: a count of CPUs.
+pub fn pocket_for(all: Pages, cpus: u32) -> Pages {
+    let share = all.0 / 16 / cpus.max(1) as usize;
+    if share < 8 && !wrong!(ASmallMachineHasPockets) {
+        Pages(0)
+    } else {
+        Pages(share).min(POCKET_CAP)
+    }
+}
 /// Whether a frame in a [`Pocket`] may hold previous bytes and must be poison-checked and cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Contents {

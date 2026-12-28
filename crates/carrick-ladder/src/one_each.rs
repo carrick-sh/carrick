@@ -385,7 +385,7 @@ impl Sys for OneEach {
         Some(f(unsafe { &mut *here().pocket.get() }))
     }
     #[cfg(not(target_os = "none"))]
-    fn pocket_limit(_all: Pages) -> Pages {
+    fn pocket_limit() -> Pages {
         Pages(POCKET_LIMIT.load(Relaxed))
     }
 }

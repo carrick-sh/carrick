@@ -8,7 +8,7 @@ use crate::{
     Channel, Stream, ThisCpu,
     trace::{count, trace},
 };
-use carrick_arch::{Arch, CpuId};
+use carrick_arch::{Arch, CpuId, Pages};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
 use carrick_wire::{
@@ -32,6 +32,8 @@ pub struct Ground<S: Sys> {
     pub requests: &'static Requests<S>,
     /// The first CPU's. The others' follow it, one for each CPU.
     pub rings: NonNull<TraceRing>,
+    /// So many free pages a CPU may keep for itself ([`pocket_for`](carrick_mem::pocket_for)).
+    pub pocket: Pages,
 }
 impl<S: Sys> Clone for Ground<S> {
     fn clone(&self) -> Self {

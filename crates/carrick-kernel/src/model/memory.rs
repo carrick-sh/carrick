@@ -4,9 +4,9 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, enable_pockets, faults, have_pages, idle_until_wake, join_all, nothing_is_left,
+        beside, catches_up, enable_pockets, faults, have_pages, idle_until_wake, join_all, nothing_is_left,
         on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause, reach, register_wake,
-        runs, start_with, take_wake, wait_for, wake_cpu,
+        runs, start_with, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
@@ -844,10 +844,7 @@ fn pocket_holder_idle<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -886,7 +883,7 @@ fn pocket_holder_computes<const SHIPS: bool>() {
         // One computing check before entering the idle-safe wake loop.
         frames.empty_pocket_if_asked(&mut top());
         loop {
-            let _ = take_wake();
+            catches_up::<SHIPS>();
             frames.empty_pocket_if_asked(&mut top());
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -936,10 +933,7 @@ fn pocket_refill_in_middle<const SHIPS: bool>() {
         let first = take::<SHIPS>().expect("refills pocket of 4");
         on_before_pocket_fill(None);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -979,10 +973,7 @@ fn pocket_holder_last_page<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1016,10 +1007,7 @@ fn pocket_two_in_line<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1124,10 +1112,7 @@ fn pocket_long_run<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1162,10 +1147,7 @@ fn pocket_program_ends<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1231,10 +1213,7 @@ fn pocket_two_in_line_one_page<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1287,10 +1266,7 @@ fn pocket_two_rounds<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if round1_done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -1301,7 +1277,7 @@ fn pocket_two_rounds<const SHIPS: bool>() {
         Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
         // Wait until CPU 0's round-1 wake has been sent, then consume it so round 2 starts idle.
         wait_for::<SHIPS>(3);
-        let _ = take_wake();
+        catches_up::<SHIPS>();
         // Round 2.
         let f2 = take::<SHIPS>().expect("round 2 refills pocket of 4");
         reach::<SHIPS>(4);
@@ -1398,10 +1374,7 @@ fn pocket_before_unused<const SHIPS: bool>() {
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
         loop {
-            let _ = take_wake();
-            Loom::<SHIPS>::memory()
-                .frames
-                .empty_pocket_if_asked(&mut top());
+            catches_up::<SHIPS>();
             if done1.load(loom::sync::atomic::Ordering::SeqCst) {
                 break;
             }

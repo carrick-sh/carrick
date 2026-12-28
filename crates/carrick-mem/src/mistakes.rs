@@ -1194,6 +1194,10 @@ carrick_wire::mistakes! {
     /// Memory is short, and a page that comes back stays with its CPU all the same. Whoever wants it has to wake that CPU, each time.
     TheLastPageBeginsAPocket => ["carrick-ladder a_page_begins_no_pocket_while_memory_is_short"
         says "a CPU keeps one of the last pages"];
+    /// Each CPU has a pocket, however little memory there is. So most of a small machine's memory may lie in pockets.
+    ASmallMachineHasPockets => ["carrick-ladder a_pocket_is_a_small_part_of_the_memory" says "a machine with"];
+    /// Whoever counts what is free doesn't wait for the CPUs that have some in their pockets.
+    CountsBesidePockets => ["carrick-ladder what_is_in_a_pocket_counts_as_free" says "a page in a pocket isn't counted"];
     /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
     RefillWhileLineWaits => [
         "carrick-kernel model::memory::many::a_refill_beside_a_line"
