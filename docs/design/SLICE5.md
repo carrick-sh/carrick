@@ -629,7 +629,7 @@ impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(t
 
 The handler runs on the way out each time, also where the call says that the time is over. A second person has asked the same in the same way, with the program stopped at the call's start, and got the same answers. A program by itself can't make sure that a signal comes just there. So this is no record, and stands only here.
 
-One case it can make sure of: `ppoll` for no time, whose mask lets a signal through that waits already. With nothing ready it says EINTR, and the handler runs. With something ready it says 1, and **no** handler runs, because the old mask is back before anybody looks. That becomes a program with a record.
+One case it can make sure of: `ppoll` for no time, whose mask lets a signal through that waits already. With nothing ready it says EINTR, and the handler runs. With something ready it says 1, and **no** handler runs, and the signal waits on. Real Linux has said both on both CPUs *(record: `poll-signals`)*. There the second one is asked with no end to its time, and not with no time.
 
 So a moment that is over is looked at before a signal, as every gate is here, and after the number. The wall clock's alarm in the set does that by itself. **On the monotonic clock carrick says EINTR today** *(code: `futex.rs`, `FutexTime::Moment`)*: layer 2 looks at that time too, in the hold in which it looks at the number. For how long somebody waits is another matter: that time is never over as the call begins, and `EINTR` is right.
 
