@@ -597,6 +597,7 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
 /// It knows no user address. Whoever enters user mode here is back at once, with a call.
 pub struct Cpu;
 #[derive(Clone)]
+#[derive(Debug)]
 pub struct Regs;
 impl UserRegs for Regs {
     fn start(_: UserVa, _: UserVa) -> Self {
