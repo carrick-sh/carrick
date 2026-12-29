@@ -1,0 +1,40 @@
+{
+  "program": "told_with_signals",
+  "arch": "aarch64",
+  "program_sha256": "2e7569c370a34ed288b1734eec6aba0f896b285f75e4307db2ef70b6e39e353a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2149,
+  "stdout_sha256": "e33611a3358b6a235ad5e62fa6e2c17edd73ec0d4c72bfecf0dc51b68058f158",
+  "stdout": "the first 48 bytes are told, and the others are 0\n  the call 0\n  bytes that have come otherwise 0\nall 128 bytes are told\n  from the code on -70\n    the call says -7\n    so many bytes come 0\n  from the code on -60\n    the call says 0\n    so many bytes come 48\n  from the code on -59\n    the call says -7\n    so many bytes come 0\n  from the code on -7\n    the call says 0\n    so many bytes come 48\n  from the code on 7\n    the call says -7\n    so many bytes come 0\n  from the code on 128\n    the call says 0\n    so many bytes come 48\n  from the code on 129\n    the call says -7\n    so many bytes come 0\n  the code -2147483648\n    the call says -7\n  the code -1000\n    the call says -7\n  the code 1000\n    the call says -7\n  the code 2147483647\n    the call says -7\n  one byte more than that\n    code 1000, and 48 bytes 0\n    and 49 -7\na second thread tells something\n  code 0\n    to its process -1\n    to its own number 0\n    to the first thread -1\n    to itself in its process 0\n  code -6\n    to its process -1\n    to its own number 0\n    to the first thread -1\n    to itself in its process 0\n  code -1\n    to its process 0\n    to its own number 0\n    to the first thread 0\n    to itself in its process 0\n  40 to its own number, with rt_sigqueueinfo\n    waiting for this thread or its process 2\n      10\n      40\n  waiting for the first one or its process 2\n      10\n      40\n      it comes: 10\n        code -1\n        tells who has sent it 0\n        with 2314601843866147353\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 2314601843866147353\n      it comes: 40\n        code -1\n        tells who has sent it 0\n        with 2314601843866147353\nthree of 40 wait, one for the thread alone, and SIGUSR1\n  execve\n      it comes: 41\n        code -6\n        tells who has sent it 1\n        with 0\n      it comes: 10\n        code -1\n        tells who has sent it 1\n        with 4\n      it comes: 40\n        code -1\n        tells who has sent it 1\n        with 1\n      it comes: 40\n        code -1\n        tells who has sent it 1\n        with 2\n      it comes: 40\n        code -1\n        tells who has sent it 1\n        with 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2c3fd70f41d6b091029d6ec062a3cd3d091562829a90c4e79e72e66097dce6f7",
+    "noticed": [
+      64,
+      98,
+      130,
+      135,
+      136,
+      137,
+      138,
+      172,
+      174,
+      178,
+      220,
+      221,
+      222,
+      240
+    ],
+    "unnoticed": []
+  }
+}

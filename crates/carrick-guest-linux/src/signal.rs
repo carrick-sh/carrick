@@ -386,7 +386,7 @@ impl<'a, S: Sys> Writer<'a, S> {
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
-    pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
+    pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) {
         if !wrong!(NobodyHearsOfABrokenPipe) {
             // It has sent this itself, as far as anybody hears *(record: `who_sent`)*.
             let message = Message {
@@ -396,7 +396,6 @@ impl<'a, S: Sys> Writer<'a, S> {
             };
             (self.signals).gets(at, self.process, message)
         }
-        Errno::EPIPE
     }
 }
 
