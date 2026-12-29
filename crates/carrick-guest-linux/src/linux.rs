@@ -369,14 +369,14 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
+    /// Each is a signal, which the thread takes at once. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+        if let Trouble::Cpu(UserFault::ReadsId(asks), _) = t
             && cx.regs().hears(asks) == Heard::Answer
         {
             return;
         }
-        signal::by_mistake(cx, self, signal(t))
+        signal::by_mistake(cx, self, t)
     }
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
         if bits.has(BEGINS) {
@@ -387,7 +387,8 @@ where
     fn comes_back(&self, cx: &mut Cx<'_, S>, left_at: LeftAt) -> bool {
         rseq::comes_back(cx, self, left_at)
     }
-    /// Its number goes last. Whoever got it before would seem to be this one, for all who still find it in the memory.
+    /// Its number goes after its farewell, with the thread itself. Whoever got it before would seem to be this one, for all who still find it in the
+    /// memory. If one of its children wants a signal then, both go only after that one has it.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {
         let member = &self.process.family.member;
         let called = &self.family.called;
@@ -415,16 +416,17 @@ where
             while let Err(before) = member.thread_goes(&mut exiting.at(), called, who) {
                 sorts(exiting, before)
             }
-            sorts(exiting, called.row())
+            sorts(exiting, called.row());
+            if wrong!(ANumberOutlivesItsThread) {
+                member.forgets_its_number_late(&mut exiting.at(), called)
+            }
         };
         if wrong!(TheNumberGoesFirst) {
-            leaves_its_children(exiting);
-            member.thread_has_gone(&mut exiting.at(), called)
+            leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
         if !wrong!(TheNumberGoesFirst) {
-            leaves_its_children(exiting);
-            member.thread_has_gone(&mut exiting.at(), called)
+            leaves_its_children(exiting)
         }
     }
     #[cfg(carrick_planted)]
@@ -444,22 +446,6 @@ where
         self.signals().leave_only_fatal(at, thread);
     }
 }
-/// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
-fn signal(t: Trouble) -> Signal {
-    match t {
-        Trouble::Memory { .. } => Signal::SIGSEGV,
-        // mmap(2), "SIGBUS".
-        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
-        Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
-            UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
-            UserFault::Divide | UserFault::Float => Signal::SIGFPE,
-            UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
-            UserFault::Stack | UserFault::Unaligned { .. } => Signal::SIGBUS,
-        },
-    }
-}
-
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,

@@ -609,14 +609,19 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
-  If only a thread of the parent leaves, those get the signal that this thread has as children by then *(record: `parent_leaves`)*, 16 at a time too. A child that asks for the signal in the middle of that may get it or not. On Linux it's the same if it asks at the moment when the thread ends, but there that moment is shorter.
+  If only a thread of the parent leaves, those get the signal that this thread has as children by then *(record: `parent_leaves`)*, 16 at a time too. A child that asks for the signal in the middle of that may get it or not. On Linux it's the same if it asks at the moment when the thread ends, but there that moment is shorter. Whoever finds the thread's number gone has its signal, here as there *(record: `parent_leaves-number`)*, but for a child with more than 64 threads if two threads of its parent leave at the same moment. Then the number can go first, and the signals come a moment later. Linux never showed that in 400 rounds with one thread that left (7.0, x86-64). The other way round, a child with its signal may still find the thread for a moment, on Linux too (6.12, x86-64).
   If the whole process ends, a child gets the signal once. On Linux it's one for each thread that has it as its child on the way, and how many that are is open: 1 to 3 signals from a process with four threads (6.12, x86-64). Each thread of the child may ask for a signal of its own, and all of these come, here as there.
+  The numbers of the process's other threads go before that. So a child can find one of them gone and have no signal yet. It always comes, as soon as the process has ended. On Linux it was always there, in 3,000 kills (7.0, x86-64).
   They come in the order of their numbers, and if two threads ask for the same one, it comes once. On Linux they come in the order of the threads, and a real-time signal that two of them ask for waits twice (6.12, x86-64). So if one thread asks for SIGTERM and a later one for SIGKILL, the process ends by SIGKILL here, and by SIGTERM there (6.12, x86-64).
-  *Why:* A process may have thousands of threads. Like this it gets each signal once at most, and nobody has to go through all threads again for each of them.
+  *Why:* A process may have thousands of threads. Like this it gets each signal once at most, and nobody has to go through all threads again for each of them. A number that goes too early has no reason but that nobody has mended it yet ([#5424](https://github.com/carrick-sh/carrick/issues/5424)): no program that we know looks for it.
 
 - **A thread's children, once it has left.**
   The oldest thread that is left gets them. If that one sleeps in a wait with `__WNOTHREAD`, and one of them has ended already, it wakes and has it. On Linux it sleeps on until something else wakes it, although the same call made anew would find that child at once (6.12, x86-64).
   *Why:* No wait here sleeps beside what it waits for. A program that relies on the longer sleep would have to know that no other child ends.
+
+- **An ended child right after a wait takes it.**
+  Between the lock hold in which `wait4` or `waitid` takes an ended child and the next hold that frees its number, no wait finds the child and nobody new gets its number. From reading the code (`crates/carrick-guest-linux/src/family.rs`), `Found::Over` is still returned by `found_one` and counts as found for `kill` (so signal 0 answers 0 instead of ESRCH), and `belongs` still returns the child's group (so `getpgid` returns it). Ours shows this moment; whether Linux has one that a program can see, nobody has asked, because no test can make it happen for certain.
+  *Why:* Freeing the number in the next hold keeps the wait's lock hold bounded, and the parent still frees it before exiting.
 
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.
@@ -813,7 +818,11 @@ Nobody has chosen these for good. Don't rely on them.
   The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. A thread that ends while others of its process go on needs that page too. If there is no memory for it, SIGKILL ends the whole process, because whoever waits for that 0 would wait for ever. Nobody has asked Linux what comes in either case. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone. When memory is full and a program with several threads is ended for it, another one may be ended too, although memory is on its way back.
 
 - **A signal with a handler.**
-  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. A handler for a program's own mistake runs too, and finds the CPU's own words for it in its context, as on Linux *(record: `faults`, `faults-instructions`, `after_a_fault`)*. Still missing for now: real-time signal queues.
+
+- **How far an arm64 CPU has come in the page tables.**
+  After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
+  *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -903,11 +912,11 @@ Nobody has chosen these for good. Don't rely on them.
 - **More that `CPUID` hides.**
   RDRAND, RDTSCP, the CPU's name and the sizes of its caches, on every host ([#4715](https://github.com/carrick-sh/carrick/issues/4715)).
 
+- **`int1` and `int 4` on x86-64.**
+  Both are left from debuggers and old compilers. After `int1` a handler for SIGTRAP hears the code 2, as after a single step. Linux says 1. `int 4` ends in SIGSEGV as on Linux, but the context has trap 13 and an error code instead of trap 4 and 0. Our CPU layer can't tell them from their neighbours, and no program that we know asks. *(Asked by hand on Linux 6.12. There is no record.)*
+
 - **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64.**
   If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers.
-
-- **Alignment checks on x86-64.**
-  A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address.
 
 - **What a program can ask about its start.**
   The auxiliary vector has nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
@@ -971,7 +980,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
   Its handler hears who has sent it. If that is whoever started the container (`Running::ask`), it's process 0 and user 0,
-  as with `docker kill` on Linux 6.12 (x86-64, by hand). Handlers for faults, stopping and real-time queues are not there yet. How long a
+  as with `docker kill` on Linux 6.12 (x86-64, by hand). Stopping and real-time queues are not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no

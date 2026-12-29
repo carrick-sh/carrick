@@ -120,8 +120,8 @@ fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, NoMemory>
 pub(crate) struct Futexes<S: Sys>(Table<Key, S>);
 impl<S: Sys> Futexes<S> {
     pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let table = Table::new([0; 2], || rack(at))?;
-        Ok(Futexes(table.with_secret(kinds.random(at))))
+        let secret = kinds.random(at);
+        Table::new(secret, || rack(at)).map(Futexes)
     }
     /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
     pub(crate) fn wake<H: Level>(
@@ -527,7 +527,7 @@ fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), 
         let why = match why {
             TouchError::Killed(why) => AccessError::Killed(why),
             TouchError::NoMemory => AccessError::NoMemory,
-            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+            TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
         };
         crate::args::not_copied(cx, why)
     })?;

@@ -2443,20 +2443,60 @@ fn an_ending_process_gives_way_to_a_waiter() {
 }
 
 /// One CPU, clock stopped: a thread with 40 children goes after its slice is over, while the first thread waits for the CPU. All of them get
-/// another thread, 16 in one hold. The first thread runs before that is over, so the other one's number is still there.
+/// another thread, 16 in one hold. The first thread runs before that is over.
+///
+/// The last child shows it. Its parent's end kills it, and whoever is killed has the CPU before all others, to end at once. The first thread finds it
+/// alive.
 #[test]
 fn a_thread_with_many_children_gives_way() {
+    let sees = |_: &mut Family| ();
+    let sorted = "how the other thread ended, which has the CPU before all of them are its own";
+    alone("threads::a_thread_with_many_children_gives_way", || {
+        while_children_are_sorted(sees, sorted)
+    })
+}
+/// While a leaving thread's children get another parent, and one of them hasn't got its signal yet, everybody finds that thread, whichever way they
+/// ask: by a signal, by where it may run, or by its clock. Its number and the thread go at once, after that signal.
+#[test]
+fn a_leaving_threads_number_goes_for_all_at_once() {
+    const LEN: u64 = 8;
+    let sees = |all: &mut Family| {
+        let its = with_a_third(2, GIVES);
+        all.asks([TGKILL, with_a_third(1, 0), 2], ().into());
+        all.asks(
+            [SCHED_GETAFFINITY, its, LEN],
+            ByteCount::capped(LEN as usize).into(),
+        );
+        all.asks([SCHED_SETAFFINITY, its, LEN], ().into());
+        all.asks([CLOCK_GETTIME, clock_of(2), GIVES.into()], ().into())
+    };
+    alone(
+        "threads::a_leaving_threads_number_goes_for_all_at_once",
+        || while_children_are_sorted(sees, "who finds the thread's number"),
+    )
+}
+/// The second thread leaves its children, and the first one does this in the middle of it. Then it looks whether that was so.
+fn while_children_are_sorted(sees: impl FnOnce(&mut Family), ends_well: &str) {
     const SLICE: u64 = 3 * FakeCpu::HZ / 1000;
     const CHILDREN: u32 = 40;
+    const LAST: u32 = 3 + CHILDREN;
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const WNOHANG: u32 = 1;
     let mut all = Family::new();
     let child = all.here();
     all.asks([CLOSE, 6, 0], ().into());
     all.moves(READ, [5, 1], OWN, bytes(0));
     all.ends();
+    let last = all.here();
+    all.asks([CLOSE, 6, 0], ().into());
+    all.asks([PRCTL, PR_SET_PDEATHSIG, SIGKILL], ().into());
+    all.moves(READ, [5, 1], OWN, bytes(0));
+    all.ends();
     let second = all.here();
-    for n in 0..CHILDREN {
-        all.forks(child, 3 + n)
+    for n in 3..LAST {
+        all.forks(child, n)
     }
+    all.forks(last, LAST);
     // The forks have made this page common, and the kernel clears the thread's number in it. It's its own again before the test holds the
     // thread at `THIRD`, so that no fault gives way before the children go.
     all.0.push(Step::Store(THIRD + 16, 0));
@@ -2473,28 +2513,25 @@ fn a_thread_with_many_children_gives_way() {
     all.pipes(OWN, 0, [5, 6]);
     all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
     all.moves(READ, [3, 1], OWN, bytes(1));
-    all.asks([TGKILL, with_a_third(1, 0), 2], ().into());
+    sees(&mut all);
+    // If the sorting were over, that child would have been killed, and have ended before this thread had the CPU.
+    all.asks([WAIT4, with_a_third(LAST, WNOHANG), 0], ().into());
+    all.waits_for_one_that(LAST, SIGKILL);
     all.ends();
-    alone("threads::a_thread_with_many_children_gives_way", || {
-        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
-        host.hold(FIRST);
-        host.hold(THIRD);
-        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, FIRST);
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, THIRD);
-        host.time_passes(Ticks(SLICE));
-        host.let_go(THIRD);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(
-            slow.news.last(),
-            Some(&(1, EXITED)),
-            "how the other thread ended, which has the CPU before all of them are its own"
-        );
-        stop(host)
-    })
+    let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+    host.hold(FIRST);
+    host.hold(THIRD);
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, FIRST);
+    host.let_go(FIRST);
+    slow.serve(&mut host, |_, _| ());
+    only_one_is_at(&host, THIRD);
+    host.time_passes(Ticks(SLICE));
+    host.let_go(THIRD);
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{ends_well}");
+    stop(host)
 }
 
 /// `tgkill` straight behind `clone`, five times, to a thread that computes and makes no call. Its number is good from the moment when
@@ -2669,11 +2706,12 @@ fn a_child_that_has_ended_comes_into_a_group() {
 }
 
 /// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
-/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// (`TOLD_AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
 /// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
 /// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
 /// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
-/// Also asserts more than one portion ran and no single hold told more than 16 threads.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads,
+/// and that one told as many.
 #[test]
 fn each_one_is_told() {
     const WORKERS: u32 = 33;
@@ -2719,6 +2757,12 @@ fn each_one_is_told() {
         assert!(
             holds.iter().all(|&n| n <= AT_MOST),
             "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
+        // As in the kernel that ships, whatever cargo builds beside this one (#5442).
+        assert_eq!(
+            holds.iter().max(),
+            Some(&AT_MOST),
+            "so many hear in one hold: {holds:?}"
         );
         stop(one.host)
     })

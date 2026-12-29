@@ -38,7 +38,7 @@ carrick_wire::mistakes! {
     /// A launch whose `load` fails reports `NotStarted` before its process has left and closed its streams.
     FailedLoadReportsEarly => [
         "carrick-kernel model::launches::many::load_fails_input" says "Report arrived too early",
-        "carrick-kernel model::launches::one::load_fails_input" says "Report arrived too early",
+        "carrick-kernel model::launches::ships::load_fails_input" says "Report arrived too early",
         "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_one_cpu"
             says "arrived before Close was answered",
         "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_two_cpus"
@@ -47,7 +47,7 @@ carrick_wire::mistakes! {
     FollowDoesntDrain => [
         "carrick-kernel model::launches::many::launch_fails_after_admit_input"
             says "Report arrived too early",
-        "carrick-kernel model::launches::one::launch_fails_after_admit_input"
+        "carrick-kernel model::launches::ships::launch_fails_after_admit_input"
             says "Report arrived too early",
         "carrick-ladder a_failed_launch_closes_its_streams_before_reporting_on_one_cpu"
             says "arrived before Close was answered",
@@ -57,14 +57,14 @@ carrick_wire::mistakes! {
     JobKeepsStreamsUntilReported => [
         "carrick-kernel model::launches::many::load_fails_input"
             says "channel still alive when NotStarted arrived",
-        "carrick-kernel model::launches::one::load_fails_input"
+        "carrick-kernel model::launches::ships::load_fails_input"
             says "channel still alive when NotStarted arrived",
         "carrick-kernel model::launches::many::load_fails_output"
             says "channel still alive when NotStarted arrived",
-        "carrick-kernel model::launches::one::load_fails_output"
+        "carrick-kernel model::launches::ships::load_fails_output"
             says "channel still alive when NotStarted arrived",
         "carrick-kernel model::launches::many::open_refused_input"
             says "channel still alive when NotStarted arrived",
-        "carrick-kernel model::launches::one::open_refused_input"
+        "carrick-kernel model::launches::ships::open_refused_input"
             says "channel still alive when NotStarted arrived"];
 }

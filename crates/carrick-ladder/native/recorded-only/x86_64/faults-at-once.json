@@ -1,0 +1,38 @@
+{
+  "program": "faults",
+  "arch": "x86_64",
+  "program_sha256": "2757b1af5f24b8502212d8ec1dc34cea4d55e071e53fb622228f170ce738128f",
+  "args": [
+    "at-once"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1029,
+  "stdout_sha256": "0e2554767877c0c4503a4f346c566cdb91b80ebd869078efae139e35a67cd11c",
+  "stdout": "SIGUSR1 and SIGSEGV come at once. The program has sent both to itself\n  SIGSEGV has the code of a sent one\n    a handler can be interrupted\n    a handler begins. Its signal is 10\n      it interrupts another handler 1\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n    a handler can't be interrupted\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    a handler begins. Its signal is 10\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n  SIGSEGV has the code of a fault\n    a handler can be interrupted\n    a handler begins. Its signal is 10\n      it interrupts another handler 1\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n    a handler can't be interrupted\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    a handler begins. Its signal is 10\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ada2d1d78606155f54198c3957fca2ed4b5e4df68db84bd6bf49846bff78d51b",
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      157,
+      186,
+      297
+    ],
+    "unnoticed": []
+  }
+}

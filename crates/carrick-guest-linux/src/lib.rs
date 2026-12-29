@@ -26,6 +26,8 @@ mod beside {
     }
     pub(crate) use {fewer_in_the_model, tests_beside};
 }
+#[cfg(carrick_planted)]
+use carrick_files::Attr;
 use {
     beside::{fewer_in_the_model, tests_beside},
     carrick_wire::wrong,
@@ -40,6 +42,8 @@ mod chain;
 mod clock;
 mod descriptors;
 mod door;
+mod epoll;
+mod eventfd;
 mod exec;
 mod family;
 mod farewell;
@@ -52,12 +56,14 @@ mod linux;
 mod load;
 mod long_list;
 mod machine;
+mod marks;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod node;
 mod open;
 mod paths;
+mod pidfd;
 mod pipe;
 mod prctl;
 mod process;
@@ -65,9 +71,11 @@ mod read;
 mod regs;
 mod rseq;
 mod signal;
+mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod timers;
 mod turns;
 mod usage;
 mod users;
@@ -88,6 +96,6 @@ pub use load::{Brought, Loader, Opened, STACK, Start, Strings, place};
 pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{
-    Base, Begins, FrameInputs, Heard, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnRead,
-    SigreturnReady, SigreturnStage, SigreturnStep,
+    Base, Begins, FrameInputs, Heard, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };

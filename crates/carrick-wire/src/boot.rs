@@ -15,8 +15,10 @@ use core::{
 /// image is (#4838). It is 7 because a `Recv` names its stream's ring, a `Close` says what came before it, and the
 /// record has the wall clock (#4862). It is 9 because the wall clock has a place of its own, where the host sets it (#5146).
 /// It is 10 because a test may say that no time slice ends (#5280). 11 was taken while this was written (#5295). It is 12 because the
-/// list of places where a program may stumble is longer (#5245).
-pub const PROTOCOL: u32 = 13;
+/// list of places where a program may stumble is longer (#5245). 13 was taken while this was written (#5428). It is 14 because nobody counts
+/// handlers that should have run any more, so all counters behind that one have moved (#5400, 5.2).
+/// It is 15 because an embedder may ask a program to stop or to end (#4825).
+pub const PROTOCOL: u32 = 15;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
 /// So many personalities may be in one kernel file.
@@ -91,7 +93,7 @@ impl BootRecord {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<BootRecord>() == 144 && PROTOCOL == 13);
+    laid_out(size_of::<BootRecord>() == 144 && PROTOCOL == 15);
     laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
     laid_out(offset_of!(BootRecord, cpus) == 8);
     laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
@@ -109,7 +111,7 @@ const _: () = {
 /// it for as long as the machine runs, and whoever knows the seed knows every random number.
 #[repr(transparent)]
 pub struct Seed([AtomicU32; 8]);
-const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 13);
+const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 15);
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Seed {}
 impl Seed {
@@ -139,7 +141,7 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 13);
+    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 15);
     laid_out(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
     laid_out(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
     laid_out(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
@@ -170,7 +172,7 @@ impl ElfNote {
 }
 const NOTE_LEN: u32 = 264;
 const _: () = laid_out(size_of::<KernelNote>() == NOTE_LEN as usize);
-const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 13);
+const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 15);
 
 record! {
     /// A register's number means something only to a leaf and to the adapters for the same CPU.

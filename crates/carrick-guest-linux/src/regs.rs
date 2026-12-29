@@ -4,13 +4,15 @@
 //! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
 //! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
-use carrick_arch::{Arch, ReadsId, UserRegs, UserVa};
+use carrick_arch::{Arch, Cause, ReadsId, UserFault, UserRegs, UserVa};
 use carrick_elf::Machine;
+use carrick_kernel::Trouble;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, Cpu, CpuCan, Errno, Feature, FpsimdOffset, FrameBuf,
-    FramePlaces, FrameView, RegVal, SegmentBase, SigInfo, SigStack, Signal, SignalSet, Word,
+    FramePlaces, FrameView, LastFault, RegVal, SegmentBase, SigCode, SigInfo, SigStack, Signal,
+    SignalSet, Word,
 };
-use carrick_mem::Sys;
+use carrick_mem::{NoAccess, Sys};
 use carrick_wire::{low_half, wrong};
 use core::ffi::CStr;
 
@@ -30,6 +32,50 @@ pub struct FrameInputs<'a> {
     pub stack: SigStack,
     pub mask: SignalSet,
     pub info: &'a SigInfo,
+    pub fault: LastFault,
+}
+
+/// A program's own mistake, as Linux tells the program of it: `si_signo`, `si_code` and `si_addr` of sigaction(2), and what the CPU says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mistake {
+    pub signal: Signal,
+    pub code: SigCode,
+    pub address: Word,
+    /// What this frame shows, and each later one until the next mistake.
+    pub shows: LastFault,
+}
+impl Mistake {
+    /// Bare: `va` can be an address that no [`UserVa`] can hold.
+    fn about(signal: Signal, code: SigCode, va: u64, cause: Cause) -> Mistake {
+        let address = Word::from(if wrong!(TheAddressIsThePages) {
+            va & !0xfff
+        } else {
+            va
+        });
+        Mistake {
+            signal,
+            code,
+            address,
+            shows: LastFault { cause, address },
+        }
+    }
+    fn of_memory(va: UserVa, why: NoAccess, cause: Cause) -> Mistake {
+        let code = match why {
+            NoAccess::NothingThere => SigCode::SEGV_MAPERR,
+            NoAccess::NotAllowed | NoAccess::PageNotAllowed | NoAccess::OnlyData => {
+                SigCode::SEGV_ACCERR
+            }
+        };
+        Mistake::about(Signal::SIGSEGV, code, va.get(), cause)
+    }
+    /// mmap(2), "SIGBUS".
+    fn past_the_end(va: UserVa, cause: Cause) -> Mistake {
+        Mistake::about(Signal::SIGBUS, SigCode::BUS_ADRERR, va.get(), cause)
+    }
+    /// Bare: `va` is an address that no [`UserVa`] can hold.
+    fn out_of_reach(va: u64, cause: Cause) -> Mistake {
+        Mistake::about(Signal::SIGSEGV, SigCode::SEGV_MAPERR, va, cause)
+    }
 }
 
 /// Which stage of the single-copy `rt_sigreturn` read loop is being validated.
@@ -151,6 +197,9 @@ pub trait LinuxRegs: UserRegs + Clone {
     /// The program goes on there, with all else as it is.
     fn goes_on_at(&mut self, at: UserVa);
 
+    /// What Linux makes of this mistake. The program is still where it has made it, and `extra` is as the CPU has just saved it. `before` is
+    /// what the thread's last mistake has shown.
+    fn mistake(&self, trouble: Trouble, extra: &Self::Extra, before: LastFault) -> Mistake;
     /// Computes where a signal frame sits below `chosen.top`. `None` if no room in user space or bounds fail.
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces>;
     /// Serializes a complete signal frame into `into` (backed by the thread's heap frame buffer).
@@ -205,7 +254,100 @@ pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
 mod x86_impl {
     use super::*;
     use carrick_linux_abi::{X86_64, frame::x86_64 as abi};
-    use carrick_wire::{must, x86::MxcsrBits};
+    use carrick_wire::{
+        must,
+        x86::{MxcsrBits, XSave},
+    };
+
+    /// The first of these that isn't masked decides. The bits are in the same order in the x87's status word and in `MXCSR`.
+    fn code_of_a_float(noted: u32, masked: u32) -> SigCode {
+        const INVALID: u32 = 1;
+        const DENORMAL: u32 = 1 << 1;
+        const DIVISION: u32 = 1 << 2;
+        const TOO_LARGE: u32 = 1 << 3;
+        const TOO_SMALL: u32 = 1 << 4;
+        const NOT_EXACT: u32 = 1 << 5;
+        let codes = [
+            (INVALID, SigCode::FPE_FLTINV),
+            (DIVISION, SigCode::FPE_FLTDIV),
+            (TOO_LARGE, SigCode::FPE_FLTOVF),
+            (TOO_SMALL | DENORMAL, SigCode::FPE_FLTUND),
+            (NOT_EXACT, SigCode::FPE_FLTRES),
+        ];
+        let open = if wrong!(MaskedMistakesCount) {
+            noted
+        } else {
+            noted & !masked
+        };
+        let found = codes.into_iter().find(|(bits, _)| open & bits != 0);
+        found.map_or(SigCode::KERNEL, |(_, code)| code)
+    }
+    /// Which signal a mistake is on x86-64, and what is behind it: see [`LinuxRegs::mistake`]. `at` is where the program is.
+    pub(super) fn mistake(
+        at: Word,
+        trouble: Trouble,
+        vectors: &XSave,
+        before: LastFault,
+    ) -> Mistake {
+        const SSE: u32 = 19;
+        /// The bit of a page fault's error code that says so.
+        const IS_THERE: u64 = 1;
+        // CR2 stays as it was after the last page fault that was a mistake.
+        let with = |signal, code, address, cause| Mistake {
+            signal,
+            code,
+            address,
+            shows: LastFault {
+                cause,
+                address: before.address,
+            },
+        };
+        match trouble {
+            // Linux brings a page that may be read before it says that nobody may run it. So it's always there *(record: `faults`)*.
+            Trouble::Memory { va, why, cause, .. }
+                if why == NoAccess::PageNotAllowed
+                    || why == NoAccess::OnlyData && !wrong!(DataIsNeverThere) =>
+            {
+                Mistake::of_memory(va, why, Cause(cause.0 | IS_THERE))
+            }
+            Trouble::Memory { va, why, cause, .. } => Mistake::of_memory(va, why, cause),
+            Trouble::PastTheEnd { va, cause, .. } => Mistake::past_the_end(va, cause),
+            Trouble::Cpu(fault, cause) => match fault {
+                UserFault::OutOfReach { va, .. } => {
+                    // The kernel's half always counts as there, whatever our own tables say.
+                    let cause = if wrong!(TheKernelsHalfIsEmpty) {
+                        cause
+                    } else {
+                        Cause(cause.0 | IS_THERE)
+                    };
+                    Mistake::out_of_reach(va, cause)
+                }
+                UserFault::Undefined | UserFault::ReadsId(_) => {
+                    with(Signal::SIGILL, SigCode::ILL_ILLOPN, at, cause)
+                }
+                UserFault::Breakpoint => with(Signal::SIGTRAP, SigCode::KERNEL, Word::ZERO, cause),
+                UserFault::Step => with(Signal::SIGTRAP, SigCode::TRAP_TRACE, at, cause),
+                UserFault::Divide => with(Signal::SIGFPE, SigCode::FPE_INTDIV, at, cause),
+                UserFault::Float => {
+                    let (noted, masked) = if cause.0 >> 32 == u64::from(SSE) {
+                        (vectors.mxcsr, vectors.mxcsr >> 7)
+                    } else {
+                        (vectors.fsw.into(), vectors.fcw.into())
+                    };
+                    let code = code_of_a_float(noted, masked);
+                    with(Signal::SIGFPE, code, at, cause)
+                }
+                UserFault::GeneralProtection => {
+                    with(Signal::SIGSEGV, SigCode::KERNEL, Word::ZERO, cause)
+                }
+                UserFault::Stack => with(Signal::SIGBUS, SigCode::KERNEL, Word::ZERO, cause),
+                UserFault::Unaligned { va } => {
+                    let its = va.map_or(Word::ZERO, Word::from);
+                    with(Signal::SIGBUS, SigCode::BUS_ADRALN, its, cause)
+                }
+            },
+        }
+    }
 
     fn save_regs(regs: &carrick_cpu_x86::Regs) -> abi::RegsImage {
         abi::RegsImage {
@@ -351,6 +493,9 @@ mod x86_impl {
         fn goes_on_at(&mut self, at: UserVa) {
             self.rip = at.get()
         }
+        fn mistake(&self, trouble: Trouble, extra: &Self::Extra, before: LastFault) -> Mistake {
+            mistake(self.rip.into(), trouble, extra.vectors(), before)
+        }
         fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
             abi::frame_below(chosen)
         }
@@ -370,6 +515,7 @@ mod x86_impl {
                     stack: inputs.stack,
                     mask: inputs.mask,
                     info: inputs.info,
+                    fault: inputs.fault,
                     vectors: extra.vectors(),
                 },
             )
@@ -457,6 +603,104 @@ mod arm64_impl {
     use carrick_linux_abi::{Aarch64, frame::aarch64 as abi};
     use carrick_wire::must;
 
+    /// The class of a syndrome: DDI 0601, `ESR_EL1`.
+    const fn class(syndrome: u64) -> u64 {
+        syndrome >> 26 & 0x3f
+    }
+    /// The bits of a floating-point mistake are in the same places as in `FPSR`: DDI 0601, `ESR_EL1`, "ISS encoding for an exception from a
+    /// trapped floating-point exception". *(Not asked: this needs a CPU that can do it, and most can't.)*
+    fn code_of_a_float(syndrome: u64) -> SigCode {
+        let codes = [
+            (1, SigCode::FPE_FLTINV),
+            (1 << 1, SigCode::FPE_FLTDIV),
+            (1 << 2, SigCode::FPE_FLTOVF),
+            (1 << 3 | 1 << 7, SigCode::FPE_FLTUND),
+            (1 << 4, SigCode::FPE_FLTRES),
+        ];
+        let found = codes.into_iter().find(|(bits, _)| syndrome & bits != 0);
+        found.map_or(SigCode::KERNEL, |(_, code)| code)
+    }
+    /// Which signal a mistake is on arm64, and what is behind it: see [`LinuxRegs::mistake`]. `at` is where the program is.
+    ///
+    /// A frame has a syndrome only if the mistake is about memory or alignment. After a breakpoint it still has the last one, and after any
+    /// other mistake none *(record: `after_a_fault`)*.
+    pub(super) fn mistake(at: Word, trouble: Trouble, before: LastFault) -> Mistake {
+        let says_nothing = |signal, code, cause| Mistake {
+            signal,
+            code,
+            address: at,
+            shows: if wrong!(EachMistakeHasASyndrome) {
+                LastFault {
+                    cause,
+                    address: Word::ZERO,
+                }
+            } else {
+                LastFault::NONE
+            },
+        };
+        /// What a syndrome says of an address outside of the program's half: nothing is there, at level 0 *(record: `after_a_fault`)*.
+        const OUTSIDE: u64 = 0b00_0100;
+        const NOT_ALLOWED: u64 = 0b0011;
+        let because = |cause: Cause, why| Cause(cause.0 & !(0b1111 << 2) | why << 2);
+        match trouble {
+            Trouble::Memory { va, why, cause, .. } => {
+                // Our tables may not have the page yet.
+                let cause = if why == NoAccess::PageNotAllowed {
+                    because(cause, NOT_ALLOWED)
+                } else {
+                    cause
+                };
+                Mistake::of_memory(va, why, cause)
+            }
+            Trouble::PastTheEnd { va, cause, .. } => Mistake::past_the_end(va, cause),
+            Trouble::Cpu(fault, cause) => match fault {
+                // One fixed level for an address outside of the program's half, as Linux has it.
+                UserFault::OutOfReach { va, .. } => {
+                    let changed = if wrong!(AnotherLevelOutside) {
+                        0b11_1100
+                    } else {
+                        0b11_1111
+                    };
+                    Mistake::out_of_reach(va, Cause(cause.0 & !changed | OUTSIDE))
+                }
+                UserFault::Unaligned { va } => {
+                    /// Memory that the program reads or writes. The others are the stack pointer and the program counter.
+                    const DATA: u64 = 0x24;
+                    let its = va.map_or(Word::ZERO, Word::from);
+                    Mistake {
+                        signal: Signal::SIGBUS,
+                        code: SigCode::BUS_ADRALN,
+                        address: its,
+                        shows: LastFault {
+                            cause,
+                            address: if class(cause.0) == DATA {
+                                its
+                            } else {
+                                Word::ZERO
+                            },
+                        },
+                    }
+                }
+                UserFault::Breakpoint => Mistake {
+                    shows: if wrong!(ABreakpointIsTheLastFault) {
+                        LastFault::NONE
+                    } else {
+                        before
+                    },
+                    ..says_nothing(Signal::SIGTRAP, SigCode::TRAP_BRKPT, cause)
+                },
+                UserFault::Step => says_nothing(Signal::SIGTRAP, SigCode::TRAP_TRACE, cause),
+                UserFault::Float => says_nothing(Signal::SIGFPE, code_of_a_float(cause.0), cause),
+                // The last three are x86-64's.
+                UserFault::Undefined
+                | UserFault::ReadsId(_)
+                | UserFault::Divide
+                | UserFault::GeneralProtection
+                | UserFault::Stack => says_nothing(Signal::SIGILL, SigCode::ILL_ILLOPC, cause),
+            },
+        }
+    }
+
     impl LinuxRegs for carrick_cpu_arm64::Regs {
         type Cpu = Aarch64;
         type Extra = carrick_cpu_arm64::Extra;
@@ -519,6 +763,9 @@ mod arm64_impl {
         fn goes_on_at(&mut self, at: UserVa) {
             self.pc = at.get()
         }
+        fn mistake(&self, trouble: Trouble, _: &Self::Extra, before: LastFault) -> Mistake {
+            mistake(self.pc.into(), trouble, before)
+        }
         fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
             abi::frame_below(chosen)
         }
@@ -541,6 +788,7 @@ mod arm64_impl {
                     stack: inputs.stack,
                     mask: inputs.mask,
                     info: inputs.info,
+                    fault: inputs.fault,
                     vectors: &extra.vectors,
                     fpcr: RegVal::new(extra.fpcr),
                     fpsr: RegVal::new(extra.fpsr),
@@ -617,3 +865,6 @@ mod arm64_impl {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -22,17 +22,17 @@ use carrick_wire::{
 use std::mem::take;
 
 scenarios! {
-    load_fails_input = load_fails::<true, false, ONE>, Some(2);
-    load_fails_output = load_fails::<false, false, ONE>, Some(2);
-    open_refused_input = load_fails::<true, true, ONE>, Some(2);
-    open_refused_output = load_fails::<false, true, ONE>, Some(2);
-    load_fails_two_streams = load_fails_two::<ONE>, Some(2);
-    kill_during_load_wait = kill_in_load::<ONE>, Some(2);
-    refused_open_frees_stream_before_report = refused_open_immediate_check::<ONE>, Some(3);
-    admit_fails_input = follow_fails::<true, false, ONE>, None;
-    admit_fails_output = follow_fails::<false, false, ONE>, None;
-    launch_fails_after_admit_input = follow_fails::<true, true, ONE>, None;
-    launch_fails_after_admit_output = follow_fails::<false, true, ONE>, None;
+    load_fails_input = load_fails::<true, false, SHIPS>, Some(3), Some(3);
+    load_fails_output = load_fails::<false, false, SHIPS>, Some(3), Some(3);
+    open_refused_input = load_fails::<true, true, SHIPS>, Some(3), Some(3);
+    open_refused_output = load_fails::<false, true, SHIPS>, Some(3), Some(3);
+    load_fails_two_streams = load_fails_two::<SHIPS>, Some(3), Some(3);
+    kill_during_load_wait = kill_in_load::<SHIPS>, Some(3), Some(3);
+    refused_open_frees_stream_before_report = refused_open_immediate_check::<SHIPS>, Some(3), Some(3);
+    admit_fails_input = follow_fails::<true, false, SHIPS>, None, None;
+    admit_fails_output = follow_fails::<false, false, SHIPS>, None, None;
+    launch_fails_after_admit_input = follow_fails::<true, true, SHIPS>, None, None;
+    launch_fails_after_admit_output = follow_fails::<false, true, SHIPS>, None, None;
 }
 
 const PROBE: PersonalityName = PersonalityName::of(b"probe");
@@ -149,9 +149,9 @@ fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemor
         },
     )
 }
-fn open_one<const INPUT: bool, const ONE: bool>(
-    kernel: &'static Kernel<Loom<ONE>>,
-) -> Stdio<Loom<ONE>> {
+fn open_one<const INPUT: bool, const SHIPS: bool>(
+    kernel: &'static Kernel<Loom<SHIPS>>,
+) -> Stdio<Loom<SHIPS>> {
     let way = if INPUT { Way::In } else { Way::Out };
     let stream = Stream::open(&mut top(), kernel, Offer(1), way).expect("a stream");
     if INPUT {
@@ -160,7 +160,7 @@ fn open_one<const INPUT: bool, const ONE: bool>(
         [None, Some(stream), None]
     }
 }
-fn payload<const ONE: bool>(kind: u8) -> Ref<Bytes<Loom<ONE>>> {
+fn payload<const SHIPS: bool>(kind: u8) -> Ref<Bytes<Loom<SHIPS>>> {
     let at = &mut top();
     Bytes::new(at, &[kind])
         .and_then(|bytes| bytes.share(at))
@@ -170,13 +170,13 @@ fn payload<const ONE: bool>(kind: u8) -> Ref<Bytes<Loom<ONE>>> {
 /// `Job::follow` and the host's answer to `Open` meet the loading thread failing `load` on another CPU.
 /// The host must see `Open`, then `Close`, then `Report(NotStarted)` (or `Open`, then `Report` if `Open` was refused),
 /// with all streams and channels already gone before `Report` is answered.
-fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
-    start::<ONE>(add);
+fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const SHIPS: bool>() {
+    start::<SHIPS>(add);
     use_host();
-    let kernel = kernel::<ONE>();
+    let kernel = kernel::<SHIPS>();
     let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
-    let stdio = open_one::<INPUT, ONE>(kernel);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    let stdio = open_one::<INPUT, SHIPS>(kernel);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     let opened = take_requests();
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, open_req) = opened[0];
@@ -192,43 +192,35 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
     );
     let what = Launch {
         personality: PROBE,
-        payload: payload::<ONE>(LOAD_FAILS),
+        payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
     let process = kernel.launch(&mut top(), what).expect("launch starts");
 
-    beside::<ONE>(|| {
-        run_the_first::<ONE>();
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        reach::<ONE>(3);
-        wait_for::<ONE>(4);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+    beside::<SHIPS>(|| {
+        run_the_first::<SHIPS>();
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        reach::<SHIPS>(3);
+        wait_for::<SHIPS>(4);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
     Job::follow(&job, &mut top(), stdio, Ok(process));
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    // In `many` mode (`!ONE`), `carrick-mem::Ref`'s non-loom atomics aren't visible to Loom's vector clock when
-    // `Channel::asking` runs on one CPU and `Channel::drop` (`Node::drop -> last_look`) runs on the other (see
-    // `model/mod.rs` and `machine.rs::unused_stack`). In `one` mode (`ONE`, matching the kernel that ships), we race
-    // `reply(REFUSED)` directly against `load` failing on CPU 1; in `many` mode we let CPU 1 finish `run_the_first`
-    // first so `Channel::asking` and `Channel::drop` meet on CPU 0.
-    if !REFUSE_OPEN || ONE {
-        reply(
-            open_cpu,
-            open_slot,
-            if REFUSE_OPEN { REFUSED } else { DONE },
-        );
-        drain_here::<Loom<ONE>>(&mut top().lend());
-    }
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    // While the load fails on CPU 1. If the host refuses, the channel may lose its last [`Ref`] on either of the two. That count isn't loom's,
+    // so this shows no order that only the count gives. What both sides look at is under the channel's gate, and loom sees that.
+    reply(
+        open_cpu,
+        open_slot,
+        if REFUSE_OPEN { REFUSED } else { DONE },
+    );
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
-    wait_for::<ONE>(1);
-    if REFUSE_OPEN && !ONE {
-        reply(open_cpu, open_slot, REFUSED);
-    }
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    wait_for::<SHIPS>(1);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let after_open = take_requests();
     if REFUSE_OPEN {
@@ -256,10 +248,10 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
             "channel still alive when NotStarted arrived"
         );
         reply(rep_cpu, rep_slot, DONE);
-        reach::<ONE>(2);
-        wait_for::<ONE>(3);
-        reach::<ONE>(4);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<SHIPS>(2);
+        wait_for::<SHIPS>(3);
+        reach::<SHIPS>(4);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     } else {
         assert_eq!(
             after_open.len(),
@@ -272,10 +264,10 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
             "expected Close before Report, got {close_req:?}"
         );
         reply(close_cpu, close_slot, DONE);
-        reach::<ONE>(2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        wait_for::<ONE>(3);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<SHIPS>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        wait_for::<SHIPS>(3);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
 
         let after_close = take_requests();
         assert_eq!(
@@ -302,54 +294,54 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const ONE: bool>() {
             "channel still alive when NotStarted arrived"
         );
         reply(rep_cpu, rep_slot, DONE);
-        reach::<ONE>(4);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<SHIPS>(4);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     }
-    join_all::<ONE>();
+    join_all::<SHIPS>();
     drop(job);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// Two streams (input and output) on a failing launch: `Report(NotStarted)` must wait until both
 /// `Close`s have been sent and answered, even while one `Close` is answered and the other isn't.
-fn load_fails_two<const ONE: bool>() {
-    start::<ONE>(add);
+fn load_fails_two<const SHIPS: bool>() {
+    start::<SHIPS>(add);
     use_host();
-    let kernel = kernel::<ONE>();
+    let kernel = kernel::<SHIPS>();
     let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
     let stdin = Stream::open(&mut top(), kernel, Offer(1), Way::In).expect("stdin");
     let stdout = Stream::open(&mut top(), kernel, Offer(2), Way::Out).expect("stdout");
     let stdio = [Some(stdin), Some(stdout), None];
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     let opened = take_requests();
     assert_eq!(opened.len(), 2, "two Opens: {opened:?}");
     let what = Launch {
         personality: PROBE,
-        payload: payload::<ONE>(LOAD_FAILS),
+        payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
     let process = kernel.launch(&mut top(), what).expect("launch starts");
 
-    beside::<ONE>(|| {
-        run_the_first::<ONE>();
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        reach::<ONE>(3);
-        wait_for::<ONE>(4);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+    beside::<SHIPS>(|| {
+        run_the_first::<SHIPS>();
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        reach::<SHIPS>(3);
+        wait_for::<SHIPS>(4);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
     Job::follow(&job, &mut top(), stdio, Ok(process));
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     for (cpu, slot, req) in opened {
         assert!(matches!(req, Request::Open { .. }), "got {req:?}");
         reply(cpu, slot, DONE);
     }
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    wait_for::<ONE>(1);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    wait_for::<SHIPS>(1);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let closes = take_requests();
     assert_eq!(
@@ -364,7 +356,7 @@ fn load_fails_two<const ONE: bool>() {
     let (c0, s0, _) = closes[0];
     let (c1, s1, _) = closes[1];
     reply(c0, s0, DONE);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     assert_eq!(
         take_requests(),
         [],
@@ -372,10 +364,10 @@ fn load_fails_two<const ONE: bool>() {
     );
 
     reply(c1, s1, DONE);
-    reach::<ONE>(2);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    wait_for::<ONE>(3);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    reach::<SHIPS>(2);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    wait_for::<SHIPS>(3);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let reported = take_requests();
     assert_eq!(reported.len(), 1, "expected Report: {reported:?}");
@@ -390,51 +382,51 @@ fn load_fails_two<const ONE: bool>() {
     assert_eq!(kernel.requests.streams.live(), 0);
     assert_eq!(kernel.channels.live(), 0);
     reply(rep_cpu, rep_slot, DONE);
-    reach::<ONE>(4);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    join_all::<ONE>();
+    reach::<SHIPS>(4);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
     drop(job);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// A launch waiting in `load` is killed from another CPU: its output stream must close and be
 /// answered before `Report(NotStarted(Killed))` goes out.
-fn kill_in_load<const ONE: bool>() {
-    start::<ONE>(add);
+fn kill_in_load<const SHIPS: bool>() {
+    start::<SHIPS>(add);
     use_host();
-    let kernel = kernel::<ONE>();
+    let kernel = kernel::<SHIPS>();
     let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
-    let stdio = open_one::<false, ONE>(kernel);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    let stdio = open_one::<false, SHIPS>(kernel);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     let opened = take_requests();
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, _) = opened[0];
     let what = Launch {
         personality: PROBE,
-        payload: payload::<ONE>(WAIT_IN_LOAD),
+        payload: payload::<SHIPS>(WAIT_IN_LOAD),
         stdio: stdio.clone(),
         image: None,
     };
     let process = kernel.launch(&mut top(), what).expect("launch starts");
 
-    beside::<ONE>(|| {
-        run_the_first::<ONE>();
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
-        reach::<ONE>(3);
-        wait_for::<ONE>(4);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+    beside::<SHIPS>(|| {
+        run_the_first::<SHIPS>();
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+        reach::<SHIPS>(3);
+        wait_for::<SHIPS>(4);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
     Job::follow(&job, &mut top(), stdio, Ok(process));
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     reply(open_cpu, open_slot, DONE);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     Job::kill(&mut top(), kernel, JobId(1));
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    wait_for::<ONE>(1);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    wait_for::<SHIPS>(1);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let closes = take_requests();
     assert_eq!(
@@ -448,10 +440,10 @@ fn kill_in_load<const ONE: bool>() {
         "expected Close, got {close_req:?}"
     );
     reply(close_cpu, close_slot, DONE);
-    reach::<ONE>(2);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    wait_for::<ONE>(3);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    reach::<SHIPS>(2);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    wait_for::<SHIPS>(3);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let reported = take_requests();
     assert_eq!(reported.len(), 1, "expected Report: {reported:?}");
@@ -466,43 +458,41 @@ fn kill_in_load<const ONE: bool>() {
     assert_eq!(kernel.requests.streams.live(), 0);
     assert_eq!(kernel.channels.live(), 0);
     reply(rep_cpu, rep_slot, DONE);
-    reach::<ONE>(4);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    join_all::<ONE>();
+    reach::<SHIPS>(4);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
     drop(job);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// On two CPUs, CPU 0 handles a refused `Open` while CPU 1 runs `Job::follow` for a failed launch
 /// and inspects requests directly without waiting for CPU 0 to finish draining. As soon as
 /// `Report(NotStarted)` is visible, stream 0's number must already be free so a relaunch at the
 /// stream limit succeeds.
-fn refused_open_immediate_check<const ONE: bool>() {
-    start::<ONE>(add);
+fn refused_open_immediate_check<const SHIPS: bool>() {
+    start::<SHIPS>(add);
     use_host();
-    let kernel = kernel::<ONE>();
+    let kernel = kernel::<SHIPS>();
     let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
-    let stdio = open_one::<false, ONE>(kernel);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    let stdio = open_one::<false, SHIPS>(kernel);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     let opened = take_requests();
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, _) = opened[0];
     let what = Launch {
         personality: PROBE,
-        payload: payload::<ONE>(ADMIT_FAILS),
+        payload: payload::<SHIPS>(ADMIT_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
     let started = kernel.launch(&mut top(), what);
     assert_eq!(started.as_ref().err(), Some(&StartError::BadProgram));
-    if ONE {
-        reply(open_cpu, open_slot, REFUSED);
-    }
+    reply(open_cpu, open_slot, REFUSED);
 
     let other_job = job.clone();
-    beside::<ONE>(move || {
+    beside::<SHIPS>(move || {
         Job::follow(&other_job, &mut top(), stdio, started);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
         let seen = take_requests();
         for (rep_cpu, rep_slot, req) in seen {
             assert_eq!(
@@ -524,19 +514,14 @@ fn refused_open_immediate_check<const ONE: bool>() {
             kernel.requests.give_stream(&mut top(), id);
             reply(rep_cpu, rep_slot, DONE);
         }
-        reach::<ONE>(1);
-        wait_for::<ONE>(2);
-        drain_here::<Loom<ONE>>(&mut top().lend());
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
     });
 
-    if ONE {
-        drain_here::<Loom<ONE>>(&mut top().lend());
-    }
-    wait_for::<ONE>(1);
-    if !ONE {
-        reply(open_cpu, open_slot, REFUSED);
-    }
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    wait_for::<SHIPS>(1);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     for (rep_cpu, rep_slot, req) in take_requests() {
         assert_eq!(
             req,
@@ -557,22 +542,22 @@ fn refused_open_immediate_check<const ONE: bool>() {
         kernel.requests.give_stream(&mut top(), id);
         reply(rep_cpu, rep_slot, DONE);
     }
-    reach::<ONE>(2);
-    drain_here::<Loom<ONE>>(&mut top().lend());
-    join_all::<ONE>();
+    reach::<SHIPS>(2);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
     drop(job);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }
 
 /// `admit` fails (`AFTER_ADMIT == false`) or `Kernel::launch` fails after `admit` cloned `stdio` into `Roles`
 /// (`AFTER_ADMIT == true`, via `end_all`), with `Open` already answered before `Job::follow`.
-fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const ONE: bool>() {
-    start::<ONE>(add);
+fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const SHIPS: bool>() {
+    start::<SHIPS>(add);
     use_host();
-    let kernel = kernel::<ONE>();
+    let kernel = kernel::<SHIPS>();
     let job = Job::new(&mut top(), kernel, JobId(1)).expect("a job");
-    let stdio = open_one::<INPUT, ONE>(kernel);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    let stdio = open_one::<INPUT, SHIPS>(kernel);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
     let opened = take_requests();
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, open_req) = opened[0];
@@ -584,14 +569,14 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const ONE: bool>() {
         }
     ));
     reply(open_cpu, open_slot, DONE);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     if AFTER_ADMIT {
         kernel.end_all(&mut top());
     }
     let what = Launch {
         personality: PROBE,
-        payload: payload::<ONE>(if AFTER_ADMIT { LOAD_FAILS } else { ADMIT_FAILS }),
+        payload: payload::<SHIPS>(if AFTER_ADMIT { LOAD_FAILS } else { ADMIT_FAILS }),
         stdio: stdio.clone(),
         image: None,
     };
@@ -604,7 +589,7 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const ONE: bool>() {
     assert_eq!(started.as_ref().err(), Some(&expected));
 
     Job::follow(&job, &mut top(), stdio, started);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let after_follow = take_requests();
     assert_eq!(
@@ -618,7 +603,7 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const ONE: bool>() {
         "expected Close before Report, got {close_req:?}"
     );
     reply(close_cpu, close_slot, DONE);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     let after_close = take_requests();
     assert_eq!(
@@ -645,8 +630,8 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const ONE: bool>() {
         "channel still alive when NotStarted arrived"
     );
     reply(rep_cpu, rep_slot, DONE);
-    drain_here::<Loom<ONE>>(&mut top().lend());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
 
     drop(job);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }

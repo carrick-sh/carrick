@@ -318,7 +318,7 @@ fn an_object_page_waits_without_the_layout() {
                         || space.resolve(&mut cx.at, &cx.me, img_unmap.start, Access::Read),
                     );
                     assert!(
-                        matches!(got, Err(TouchError::Fault)),
+                        matches!(got, Err(TouchError::Fault(_))),
                         "unmapped during image wait: {got:?}"
                     );
 
@@ -330,7 +330,7 @@ fn an_object_page_waits_without_the_layout() {
                         || space.resolve(&mut cx.at, &cx.me, img_prot.start, Access::Write),
                     );
                     assert!(
-                        matches!(got, Err(TouchError::Fault)),
+                        matches!(got, Err(TouchError::Fault(_))),
                         "protected read-only during COW wait: {got:?}"
                     );
 
@@ -342,7 +342,7 @@ fn an_object_page_waits_without_the_layout() {
                         || space.resolve(&mut cx.at, &cx.me, zeros_unmap.start, Access::Write),
                     );
                     assert!(
-                        matches!(got, Err(TouchError::Fault)),
+                        matches!(got, Err(TouchError::Fault(_))),
                         "unmapped during zeros wait: {got:?}"
                     );
 

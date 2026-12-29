@@ -6,7 +6,7 @@
 use super::{
     about::{About, Memory, OfTheMemory},
     fewer_in_the_model,
-    signal::{self, FromAChild, Message, Nth, Numbered, Sender, Sent},
+    signal::{self, FromAChild, ItsPlace, Message, Nth, Numbered, Sender, Sent},
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
@@ -61,6 +61,8 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
+    // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
+    #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
@@ -422,6 +424,23 @@ impl<S: Sys> Known<S> {
             nth,
         })
     }
+    /// Whether this thread of `of` leaves with this number, so that it's free then. The number of its process stays with that, whichever thread has it.
+    /// Nobody gives back what is somebody else's by now. Some tests have threads without any number.
+    fn leaves_with(&self, number: Pid, of: Pid, nth: Nth) -> bool {
+        if wrong!(TheProcessesNumberGoesToo) {
+            return true;
+        }
+        let person = self.people.get(&number).map(|number| &number.person);
+        let Some(person) = person.filter(|_| number != of) else {
+            return false;
+        };
+        let is_its_own = matches!(person, Person::Thread { of: its, nth: its_nth, .. } if (*its, *its_nth) == (of, nth));
+        check(
+            is_its_own,
+            "a thread leaves, and its number is somebody else's",
+        );
+        true
+    }
     /// Moves the robust list head from a thread entry (`from`) to the process's own entry (`to`)
     /// when that thread takes over the process's number during `execve` (slice 4, 4.9).
     fn moves_robust_list(&mut self, from: Pid, to: Pid) {
@@ -542,8 +561,52 @@ impl<S: Sys> Known<S> {
         }
         self.forgets(pid)
     }
+    /// Whether `mover` may move `who` to this group, or to one of its own if there is none, and where that one belongs then. If they are two,
+    /// `child` is what the mover's children say of it: see [`Member::moves`].
+    fn may_move(
+        &self,
+        mover: Pid,
+        who: Pid,
+        child: Option<Child>,
+        group: Option<Group>,
+    ) -> Result<Belongs, Stays> {
+        let mine = must(self.belongs(mover), ASKS);
+        let its = must(self.belongs(who), "a child that nobody knows");
+        let one_session = its.session == mine.session || wrong!(AChildIsFetchedFromItsSession);
+        let leads = its.session.maker() == who && !wrong!(ALeaderLeavesItsGroup);
+        let group = group.unwrap_or(Group::made_by(who));
+        let there = self.session_of(group);
+        let is_there = group.maker() == who
+            || there == Some(mine.session)
+            || there.is_some() && wrong!(AGroupOfAnySessionWillDo);
+        let is_another =
+            child.is_some_and(|child| child.is_another) && !wrong!(AnotherProgramIsMoved);
+        if is_another && wrong!(TheProgramBeforeItsSession) {
+            return Err(Stays::IsAnother);
+        }
+        if !one_session || !is_there && wrong!(TheGroupBeforeTheProgram) {
+            return Err(Stays::NotAllowed);
+        }
+        if is_another {
+            return Err(Stays::IsAnother);
+        }
+        if leads || !is_there {
+            return Err(Stays::NotAllowed);
+        }
+        Ok(Belongs { group, ..its })
+    }
     /// Its parent waits by groups, and a wait knows only what is in its own gate. So that one hears of it in this same hold.
     fn moves(&mut self, at: &mut At<'_, FamilyL>, who: Pid, parent: Option<Pid>, to: Belongs) {
+        self.is_in_another_group(who, to);
+        if let Some(parent) = parent.and_then(|parent| self.living(parent))
+            && !wrong!(AParentKnowsTheOldGroup)
+        {
+            let moves = |all: &mut Children<S>| all.moves(who, to.group);
+            (parent.children).pulse(at, moves, Children::all_is_told)
+        }
+    }
+    /// The first half of that: what the family knows.
+    fn is_in_another_group(&mut self, who: Pid, to: Belongs) {
         let person = self.people.get_mut(&who).map(|number| &mut number.person);
         let before = match person {
             Some(Person::Lives { belongs, .. } | Person::Left { belongs, .. }) => {
@@ -555,13 +618,7 @@ impl<S: Sys> Known<S> {
         };
         // In this order, or a group could be gone in between that it stays in.
         self.one_more(to);
-        self.one_less(before);
-        if let Some(parent) = parent.and_then(|parent| self.living(parent))
-            && !wrong!(AParentKnowsTheOldGroup)
-        {
-            let moves = |all: &mut Children<S>| all.moves(who, to.group);
-            (parent.children).pulse(at, moves, Children::all_is_told)
-        }
+        self.one_less(before)
     }
     /// All whose numbers are from `first` to `last`, by their numbers.
     fn between(&self, first: Pid, last: Pid) -> impl Iterator<Item = (Pid, &Person<S>)> {
@@ -1545,42 +1602,39 @@ impl<S: Sys> Member<S> {
                     found.process
                 }
             };
-            let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.is_there(who).copied();
-            let child = self.children.with(at, child);
-            let parent = if who == self.pid {
-                known.stands_with(who).map(|parent| parent.pid)
-            } else if child.is_some() || wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some()
-            {
-                Some(self.pid)
-            } else {
-                return Err(Stays::NotMine);
+            if who == self.pid {
+                // It runs, so nobody can have waited for it.
+                let to = known.may_move(self.pid, who, None, to.group)?;
+                let parent = known.stands_with(who).map(|parent| parent.pid);
+                known.moves(at, who, parent, to);
+                return Ok(());
+            }
+            #[cfg(carrick_planted)]
+            if wrong!(AMoveLooksInAHoldOfItsOwn) {
+                let child = |all: &mut Children<S>, _: &mut At<'_, _>| all.is_there(who).copied();
+                let child = self.children.with(at, child).ok_or(Stays::NotMine)?;
+                let to = known.may_move(self.pid, who, Some(child), to.group)?;
+                known.moves(at, who, Some(self.pid), to);
+                return Ok(());
+            }
+            // A wait of another thread takes a child that has ended, and needs only this lock for that. So the look and the move are
+            // one hold of it.
+            let mut said = Ok(());
+            let looks_and_moves = |all: &mut Children<S>| {
+                let child = all.is_there(who).copied();
+                if child.is_none() && !(wrong!(AnybodyMovesAnybody) && known.belongs(who).is_some())
+                {
+                    return said = Err(Stays::NotMine);
+                }
+                said = known.may_move(self.pid, who, child, to.group).map(|to| {
+                    known.is_in_another_group(who, to);
+                    if !wrong!(AParentKnowsTheOldGroup) {
+                        all.moves(who, to.group)
+                    }
+                })
             };
-            let mine = must(known.belongs(self.pid), ASKS);
-            let its = must(known.belongs(who), "a child that nobody knows");
-            let one_session = its.session == mine.session || wrong!(AChildIsFetchedFromItsSession);
-            let leads = its.session.maker() == who && !wrong!(ALeaderLeavesItsGroup);
-            let group = to.group.unwrap_or(Group::made_by(who));
-            let there = known.session_of(group);
-            let is_there = group.maker() == who
-                || there == Some(mine.session)
-                || there.is_some() && wrong!(AGroupOfAnySessionWillDo);
-            let is_another = who != self.pid
-                && child.is_some_and(|child| child.is_another)
-                && !wrong!(AnotherProgramIsMoved);
-            if is_another && wrong!(TheProgramBeforeItsSession) {
-                return Err(Stays::IsAnother);
-            }
-            if !one_session || !is_there && wrong!(TheGroupBeforeTheProgram) {
-                return Err(Stays::NotAllowed);
-            }
-            if is_another {
-                return Err(Stays::IsAnother);
-            }
-            if leads || !is_there {
-                return Err(Stays::NotAllowed);
-            }
-            known.moves(at, who, parent, Belongs { group, ..its });
-            Ok(())
+            (self.children).pulse(at, looks_and_moves, Children::all_is_told);
+            said
         })
     }
     /// It runs another program from now on: execve(2). So its parent can't move it to another group any more: setpgid(2). And when
@@ -1960,8 +2014,14 @@ impl<S: Sys> Member<S> {
             });
             return Ok(pid);
         }
+        #[cfg(carrick_planted)]
+        let mut its_process = None;
         let done = self.family.known.with(at, |known, at| {
             let forked = ready.commit(at, look)?;
+            #[cfg(carrick_planted)]
+            {
+                its_process = Some(forked.process.clone())
+            }
             if has_to_begin && !wrong!(TheChildWritesTooLate) {
                 forked.thread.post(at, BEGINS)
             }
@@ -1971,6 +2031,10 @@ impl<S: Sys> Member<S> {
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));
             Ok::<_, NotNow>(())
         });
+        #[cfg(carrick_planted)]
+        if let Some(process) = its_process {
+            process.is_counted_too_late(at)
+        }
         if done.is_err() && !wrong!(KilledForkKeepsTheNumber) {
             self.forgets(at, pid)
         }
@@ -2167,7 +2231,7 @@ impl<S: Sys> Member<S> {
     /// signals of the thread stay where they are; its robust list moves with it via [`Known::moves_robust_list`].
     ///
     /// Only another thread of this process can get the name. If `its` is any other, nothing changes. The models show that a signal may come
-    /// beside it (`model/names.rs`).
+    /// beside it (`tests/model/names.rs`).
     ///
     /// The proof says that the caller is the only thread left, so the first one has gone and nobody else can want the name.
     pub(crate) fn gives_its_name_to(
@@ -2230,6 +2294,13 @@ impl<S: Sys> Member<S> {
     /// It's on its way out, and nobody finds it any more. Its signal state goes, so it isn't one of this
     /// process's threads any more. In the same hold its children become the oldest thread's that is left: see [`Children::thread_goes`].
     ///
+    /// Its number is free again in the hold of the family's lock in which its signal state goes. So whoever asks for it finds number and thread, or
+    /// neither. A thread comes like that too: see [`Member::has_a_thread`]. The first thread's number stays with the process, also if another one has it
+    /// by now.
+    ///
+    /// That is this hold, unless one of its children may want a signal at its end. Then both stay until all of those have it, and go in the hold in
+    /// which its row is [done](Member::sorts). So whoever finds the number gone has the signal, as on Linux *(record: `parent_leaves-number`)*.
+    ///
     /// `Err` if it hasn't left, because it has children and another row is still being [sorted](Member::sorts). Then it finishes that one
     /// first, and asks again. Threads that are always new and always have children could overtake it again and again. Each of them
     /// has left by then, so somebody always gets on.
@@ -2239,41 +2310,72 @@ impl<S: Sys> Member<S> {
         its: &Called<S>,
         who: Goes,
     ) -> Result<(), RowOf> {
-        let numbered = if its.number() == self.pid {
+        let number = its.number();
+        let gone = (self.family.known).with(at, |known, at| {
+            self.signals
+                .hands_over(at, its.nth, |at, oldest| {
+                    if wrong!(AThreadKeepsItsChildren) {
+                        return Ok(ItsPlace::Goes);
+                    }
+                    let mut goes = Ok(ItsPlace::Goes);
+                    let leaves = |all: &mut Children<S>| {
+                        goes = all.thread_goes((its.nth, number), oldest, who)
+                    };
+                    (self.children).pulse(at, leaves, Children::all_is_told);
+                    goes
+                })
+                .map(|its_place| match its_place {
+                    ItsPlace::Goes => self.goes_with_its_number(known, at, (its.nth, number)),
+                    ItsPlace::Stays => None,
+                })
+        })?;
+        drop(gone);
+        Ok(())
+    }
+    /// The last of a thread: its signal state and its number, in one hold of the family's lock. Whoever has that drops what comes back afterwards.
+    fn goes_with_its_number(
+        &self,
+        known: &mut Known<S>,
+        at: &mut At<'_, FamilyL>,
+        (nth, number): (Nth, Pid),
+    ) -> Option<Person<S>> {
+        let numbered = if number == self.pid {
             Numbered::AsItsProcess
         } else {
             Numbered::ByItself
         };
-        self.signals
-            .thread_goes(at, its.nth, numbered, |at, oldest| {
-                if wrong!(AThreadKeepsItsChildren) {
-                    return Ok(());
-                }
-                let mut goes = Ok(());
-                let leaves = |all: &mut Children<S>| goes = all.thread_goes(its.nth, oldest, who);
-                (self.children).pulse(at, leaves, Children::all_is_told);
-                goes
-            })
+        self.signals.thread_goes(at, nth, numbered);
+        let stays = wrong!(AThreadsNumberStaysTaken);
+        let is_its_own = known.leaves_with(number, self.pid, nth);
+        let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
+        is_free.then(|| known.forgets(number)).flatten()
     }
     /// Sorts some of the children in this row into the oldest thread's, and tells those of them that want a signal then. This is one hold.
     /// Returns whether the row is done, whoever has done it. If not, the caller has to pause before the next one. Nobody can see how far it
     /// is: no wait gets another answer by it.
     ///
-    /// It needs the family's lock only if somebody may want a signal. All who get one in this hold share its [`signal::Budget`]. It ends with
+    /// If the thread of this row is [still there](Left::still_there), it goes in the hold in which the row is done, whoever does that. It does nothing
+    /// more itself then, but to find out that this is so.
+    ///
+    /// It needs the family's lock only if somebody may want a signal, or for that. All who get one in this hold share its [`signal::Budget`]. It ends with
     /// the first whose signal isn't finished. That one is finished here, before anybody goes on, whoever's row this is.
     #[must_use = "until this says so, it still has some"]
     pub(crate) fn sorts(&self, at: &mut At<'_, Drain>, row: RowOf) -> bool {
         let quietly = |all: &mut Children<S>, _: &mut At<'_, _>| {
-            all.nobody_hears_of(row).then(|| all.sorts(row))
+            let is_quiet = all.nobody_hears_of(row) && !all.is_still_there(row);
+            is_quiet.then(|| all.sorts(row))
         };
         if let Some(is_done) = self.children.with(at, quietly) {
             return is_done;
         }
-        let (is_done, unfinished) = (self.family.known).with(at, |known, at| {
+        let (is_done, unfinished, gone) = (self.family.known).with(at, |known, at| {
             let mut budget = signal::Budget::of_one_hold();
             for _ in 0..AT_ONCE {
                 match self.children.with(at, |all, _| all.sorts_one(row)) {
-                    Sorted::All => return (true, None),
+                    Sorted::All(goes) => {
+                        let gone = goes.and_then(|who| self.goes_with_its_number(known, at, who));
+                        return (true, None, gone);
+                    }
                     Sorted::One(None) => {}
                     Sorted::One(Some(child)) => {
                         if wrong!(EachHasItsOwnBudget) {
@@ -2281,13 +2383,14 @@ impl<S: Sys> Member<S> {
                         }
                         let told = known.hears_of_its_parents_end(at, child, self.pid, &mut budget);
                         if told.is_some() {
-                            return (false, told);
+                            return (false, told, None);
                         }
                     }
                 }
             }
-            (false, None)
+            (false, None, None)
         });
+        drop(gone);
         finishes(at, unfinished, signal::goes_on_at_once);
         is_done
     }
@@ -2299,14 +2402,24 @@ impl<S: Sys> Member<S> {
             while !self.sorts(at, row) {}
         }
         while !self.sorts(at, its.row()) {}
+        self.forgets_its_number_late(at, its)
     }
-    /// The last of a thread that goes: its number is free again. The first thread's number stays with the process.
-    pub(crate) fn thread_has_gone(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
+    /// The planted mistake [`ANumberOutlivesItsThread`]: the thread has gone, its children have got another parent, and only now does its number go.
+    /// Without that mistake it does nothing.
+    pub(crate) fn forgets_its_number_late(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
         let number = its.number();
-        if number == self.pid || wrong!(AThreadsNumberStaysTaken) {
-            return;
+        if wrong!(ANumberOutlivesItsThread) && number != self.pid {
+            drop((self.family.known).with(at, |known, _| known.forgets(number)))
         }
-        drop((self.family.known).with(at, |known, _| known.forgets(number)))
+    }
+    /// Whether this number names somebody, and whether that thread is there, in one hold (used by the loom model).
+    #[cfg(test)]
+    pub(crate) fn finds_it_both_ways(&self, at: &mut At<'_, Top>, who: Tid) -> [bool; 2] {
+        (self.family.known).with(at, |known, at| {
+            let nth = known.find(who).and_then(|found| found.nth);
+            let is_there = nth.is_some_and(|nth| self.signals.has_an_entry(at, nth));
+            [nth.is_some(), is_there]
+        })
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
     ///
@@ -2357,7 +2470,9 @@ impl<S: Sys> Member<S> {
                 Says::ItsParent(by, signal) => {
                     self.signals.wants_at_its_parents_end(at, by, signal);
                     let parent = known.stands_with(self.pid).filter(|_| signal.0.is_some());
-                    if let Some(parent) = parent {
+                    if let Some(parent) = parent
+                        && !wrong!(ItsParentIsntToldOfAWish)
+                    {
                         (parent.children).with(at, |all, _| all.one_may_want(self.pid))
                     }
                 }
@@ -2579,6 +2694,8 @@ struct Left {
     who: Goes,
     /// If it was the oldest one, it had others besides, which stay where they are. These haven't heard of it yet.
     had: Option<Had>,
+    /// Its number, if one of its children may want to hear of its end. So long it can still be found: see [`Member::thread_goes`].
+    still_there: Option<Pid>,
 }
 /// The children that the oldest thread had when it left, from `next` on, in the order of their turns.
 ///
@@ -2595,8 +2712,8 @@ struct Had {
 }
 /// What [`Children::sorts_one`] has done.
 enum Sorted {
-    /// This row is done.
-    All,
+    /// This row is done. If its thread was [still there](Left::still_there), this is that one and its number, and now both have to go.
+    All(Option<(Nth, Pid)>),
     /// It has come to one child, and this is it if it may want a signal.
     One(Option<Pid>),
 }
@@ -3062,7 +3179,14 @@ impl<S: Sys> Children<S> {
     /// `wait4_threads-order`)*. So then its row comes to the front. If nobody is left, the process ends, and they go to its heir in this order.
     ///
     /// Nobody hears of it. A thread that sleeps in a wait with `__WNOTHREAD` looks again all the same, and may find one that has ended.
-    fn thread_goes(&mut self, nth: Nth, oldest: Option<Nth>, who: Goes) -> Result<(), RowOf> {
+    ///
+    /// Says whether the thread and its number go in this hold. They stay as long as one of its children may still have to hear of its end.
+    fn thread_goes(
+        &mut self,
+        (nth, number): (Nth, Pid),
+        oldest: Option<Nth>,
+        who: Goes,
+    ) -> Result<ItsPlace, RowOf> {
         let its = Of::Thread(nth);
         let who = match oldest {
             None if !wrong!(AProcessEndsTwiceForItsChildren) => Goes::ItsProcess,
@@ -3084,6 +3208,7 @@ impl<S: Sys> Children<S> {
         let had = Some(all_it_had).filter(|had| {
             tells && (has_a_row || self.next_of(had).is_some()) && !wrong!(OnlyItsOwnHear)
         });
+        let mut its_place = ItsPlace::Goes;
         if self.first_in(its).is_some() || had.is_some() {
             if let Some(before) = self.left
                 && !wrong!(ARowIsntDoneFirst)
@@ -3101,7 +3226,16 @@ impl<S: Sys> Children<S> {
                 comes_to,
                 who,
                 had,
-            })
+                still_there: None,
+            });
+            let somebody_hears = !self.nobody_hears_of(row) && !wrong!(ANumberOutlivesItsThread);
+            let left = self.left.as_mut().filter(|_| somebody_hears);
+            if let Some(left) = left
+                && !wrong!(TheNumberGoesBeforeTheSignals)
+            {
+                left.still_there = Some(number);
+                its_place = ItsPlace::Stays
+            }
         }
         let has_ended = |of| {
             let mut sorts = [Sort::Ordinary, Sort::Clone].into_iter();
@@ -3121,7 +3255,7 @@ impl<S: Sys> Children<S> {
         if !wrong!(NobodyIsTheOldestAfterwards) {
             self.oldest = oldest.unwrap_or(nth)
         }
-        Ok(())
+        Ok(its_place)
     }
     /// So many children of this row come into the oldest thread's, each to its place there. Says whether the row is done, whoever has done it: it
     /// never goes on with the next one's.
@@ -3136,11 +3270,16 @@ impl<S: Sys> Children<S> {
             AT_ONCE
         };
         for _ in 0..at_once {
-            if let Sorted::All = self.sorts_one(row) {
+            if let Sorted::All(_) = self.sorts_one(row) {
                 return true;
             }
         }
         false
+    }
+    /// Whether this row's thread can still be found.
+    fn is_still_there(&self, row: RowOf) -> bool {
+        let its = self.left.filter(|left| left.row == row);
+        its.is_some_and(|left| left.still_there.is_some())
     }
     /// Whether no child in this row could hear that its thread has left.
     fn nobody_hears_of(&self, row: RowOf) -> bool {
@@ -3151,10 +3290,10 @@ impl<S: Sys> Children<S> {
     /// The next child in this row comes to its place. If there is none any more, the next one comes that the thread had besides, and stays where it is.
     fn sorts_one(&mut self, row: RowOf) -> Sorted {
         let Some(left) = &mut self.left else {
-            return Sorted::All;
+            return Sorted::All(None);
         };
         if left.row != row && !wrong!(WhoeverSortsGoesOn) {
-            return Sorted::All;
+            return Sorted::All(None);
         }
         let left = *left;
         let RowOf(nth) = left.row;
@@ -3175,7 +3314,7 @@ impl<S: Sys> Children<S> {
         let had = left.had.filter(|_| self.may_want != 0);
         let Some((had, pid)) = had.and_then(|had| self.next_of(&had)) else {
             self.left = None;
-            return Sorted::All;
+            return Sorted::All(left.still_there.map(|number| (nth, number)));
         };
         self.left = Some(Left {
             had: Some(had),

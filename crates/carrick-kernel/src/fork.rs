@@ -56,6 +56,16 @@ pub struct Forked<S: Sys> {
     pub thread: Ref<Thread<S>>,
 }
 
+#[cfg(carrick_planted)]
+impl<S: Sys> Process<S> {
+    /// For whoever has committed this child, and holds nothing any more.
+    pub fn is_counted_too_late(&self, at: &mut At<'_, carrick_sync::Top>) {
+        if wrong!(ASpaceIsCountedTooLate) {
+            self.current_space(at).is_for_one_more(at)
+        }
+    }
+}
+
 impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
@@ -299,6 +309,10 @@ impl<S: Sys> ForkReady<'_, S> {
                 child.borrows(at, parent)
             }
             census.add(at, places, &child);
+            #[cfg(carrick_planted)]
+            if wrong!(ASpaceIsCountedTooLate) {
+                process.current_space(at).lets_go(at, None)
+            }
             Ok(())
         })?;
         Ok(Forked {

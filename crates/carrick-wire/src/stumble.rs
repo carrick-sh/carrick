@@ -437,9 +437,9 @@ struct Row {
     first: AtomicU64,
     any: AtomicU64,
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 13);
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 15);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 13,
+    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 15,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}

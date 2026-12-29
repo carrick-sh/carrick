@@ -1579,6 +1579,11 @@ impl<S: Sys> Frames<S> {
         if old.0 == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
+        // Only after this does the CPU say that a frame is on its way. Whoever has the object's lock should be quick between the two.
+        check(
+            !cfg!(debug_assertions) || old.0 != 1 || !S::has_an_object(),
+            "PAGE: its last count goes while an object is locked",
+        );
         old.0 == 1
     }
     /// Marks a shared list frame as having left-behind pages. Returns [`Marked::Alone`] if the other owner dropped

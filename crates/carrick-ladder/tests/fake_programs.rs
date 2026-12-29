@@ -110,7 +110,7 @@ fn load(at: UserVa) -> Result<u32, Refused> {
 /// As a kernel does it: whoever comes back for nothing goes in again.
 fn enter(regs: &mut FakeRegs) -> Trap {
     loop {
-        let why = FakeCpu::enter_user(regs);
+        let why = FakeCpu::enter_user(regs).trap;
         if why != Trap::Pending || FakeCpu::cpu().pending.load(SeqCst) != 0 {
             return why;
         }
@@ -930,7 +930,7 @@ fn a_page_that_may_not_run_faults() {
                         access,
                     },
                 ),
-                (0x1004, UserFault::Unaligned { va: 0x1004 }),
+                (0x1004, UserFault::Unaligned { va: Some(0x1004) }),
             ] {
                 assert_eq!(run(at).0, Trap::Fault(why))
             }
@@ -952,7 +952,7 @@ fn a_program_may_come_back_for_nothing() {
             let mut calls = 0;
             for _ in 0..4 {
                 let mut regs = FakeRegs::start(code, va(0));
-                let why = FakeCpu::enter_user(&mut regs);
+                let why = FakeCpu::enter_user(&mut regs).trap;
                 if why == (Trap::Syscall { imm: 0 }) {
                     calls += 1
                 } else {

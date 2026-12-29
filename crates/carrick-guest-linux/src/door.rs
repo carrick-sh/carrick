@@ -5,10 +5,10 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, clock, exec, file_systems, files, folders, futex,
+    attributes, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pipe, prctl, process, read, rseq, signal, sleep, sockets, start, turns,
-    usage, users, write,
+    machine, memory, open, pidfd, pipe, prctl, process, read, rseq, signal, signalfd, sleep,
+    sockets, start, timers, turns, usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -160,6 +160,24 @@ where
         Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
+        Call::RtSigtimedwait => passed.to(|args| signal::queue::rt_sigtimedwait(cx, me, args)),
+        Call::RtSigqueueinfo => passed.to(|args| signal::queue::rt_sigqueueinfo(cx, me, args)),
+        Call::RtTgsigqueueinfo => passed.to(|args| signal::queue::rt_tgsigqueueinfo(cx, me, args)),
+        Call::Select
+        | Call::Pselect6
+        | Call::Eventfd
+        | Call::Eventfd2
+        | Call::EpollCreate
+        | Call::EpollCreate1
+        | Call::EpollCtl
+        | Call::EpollWait
+        | Call::EpollPwait
+        | Call::EpollPwait2
+        | Call::Signalfd
+        | Call::Signalfd4
+        | Call::PidfdOpen
+        | Call::PidfdSendSignal => to_wait_for(cx, me, call, passed),
+
         Call::ArchPrctl
         | Call::Prctl
         | Call::SetTidAddress
@@ -191,14 +209,21 @@ where
         | Call::Time
         | Call::Nanosleep
         | Call::ClockNanosleep
-        | Call::RestartSyscall => about_time(cx, me, call, passed),
+        | Call::RestartSyscall
+        | Call::Alarm
+        | Call::Setitimer
+        | Call::Getitimer
+        | Call::TimerfdCreate
+        | Call::TimerfdSettime
+        | Call::TimerfdGettime
+        | Call::Times => about_time(cx, me, call, passed),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
-/// The calls of `clock.rs` and `sleep.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test
+/// The calls of `clock.rs`, `sleep.rs` and `timers.rs`, and one of `usage.rs`. They aren't in [`go`] for the same reason as those of [`before_main`], and the same test
 /// notices one that is missing.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -221,6 +246,43 @@ where
         Call::Nanosleep => passed.to(|args| sleep::nanosleep(cx, me, args)),
         Call::ClockNanosleep => passed.to(|args| sleep::clock_nanosleep(cx, me, args)),
         Call::RestartSyscall => answer(sleep::restart_syscall()),
+        Call::Alarm => passed.to(|args| timers::alarm(cx, me, args)),
+        Call::Setitimer => passed.to(|args| timers::setitimer(cx, me, args)),
+        Call::Getitimer => passed.to(|args| timers::getitimer(cx, me, args)),
+        Call::TimerfdCreate => passed.to(|args| timers::timerfd_create(cx, me, args)),
+        Call::TimerfdSettime => passed.to(|args| timers::timerfd_settime(cx, me, args)),
+        Call::TimerfdGettime => passed.to(|args| timers::timerfd_gettime(cx, me, args)),
+        Call::Times => passed.to(|args| usage::times(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `eventfd.rs`, `epoll.rs`, `signalfd.rs` and `pidfd.rs`, and two of `files.rs`: waiting for many descriptors, and what
+/// can be waited for beside a pipe.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn to_wait_for<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early> {
+    match call {
+        Call::Select => passed.to(|args| files::select(cx, me, args)),
+        Call::Pselect6 => passed.to(|args| files::pselect6(cx, me, args)),
+        Call::Eventfd => passed.to(|args| eventfd::eventfd(cx, me, args)),
+        Call::Eventfd2 => passed.to(|args| eventfd::eventfd2(cx, me, args)),
+        Call::EpollCreate => passed.to(|args| epoll::epoll_create(cx, me, args)),
+        Call::EpollCreate1 => passed.to(|args| epoll::epoll_create1(cx, me, args)),
+        Call::EpollCtl => passed.to(|args| epoll::epoll_ctl(cx, me, args)),
+        Call::EpollWait => passed.to(|args| epoll::epoll_wait(cx, me, args)),
+        Call::EpollPwait => passed.to(|args| epoll::epoll_pwait(cx, me, args)),
+        Call::EpollPwait2 => passed.to(|args| epoll::epoll_pwait2(cx, me, args)),
+        Call::Signalfd => passed.to(|args| signalfd::signalfd(cx, me, args)),
+        Call::Signalfd4 => passed.to(|args| signalfd::signalfd4(cx, me, args)),
+        Call::PidfdOpen => passed.to(|args| pidfd::pidfd_open(cx, me, args)),
+        Call::PidfdSendSignal => passed.to(|args| pidfd::pidfd_send_signal(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

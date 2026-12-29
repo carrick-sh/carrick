@@ -659,11 +659,11 @@ fn thousand() {
     })
 }
 fn has_all_its_calls(counts: &Counts) {
-    assert_eq!(gaps(counts), [0, 0], "it asks for what nobody has written")
+    assert_eq!(gaps(counts), 0, "it asks for what nobody has written")
 }
-/// Calls that aren't written, and handlers that should have run.
-fn gaps(counts: &Counts) -> [u64; 2] {
-    [Count::UnknownCall, Count::HandlerMissed].map(|what| counts.kernel[what as usize])
+/// Calls that aren't written.
+fn gaps(counts: &Counts) -> u64 {
+    counts.kernel[Count::UnknownCall as usize]
 }
 
 /// Where the program has its calls. It says so itself.
@@ -793,7 +793,7 @@ fn programs_from_the_manuals() {
             for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
-                assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
+                assert_eq!(gaps(&counts), without, "what {name} does without")
             }
         }
     })
@@ -2015,9 +2015,8 @@ impl Rounds {
 /// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
 /// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
 /// one.
-const NEVER: [(Count, i64); 5] = [
+const NEVER: [(Count, i64); 4] = [
     (Count::UnknownCall, 0),
-    (Count::HandlerMissed, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),
@@ -2436,8 +2435,8 @@ fn a_threads_life_costs_exactly_this() {
     const CALLS: i64 = 3;
     /// The last line, and the end.
     const ONCE: i64 = 2;
-    /// The thread, its role, and what its process and its family know of it.
-    const PIECES: i64 = 6;
+    /// The thread, its role, what its process and its family know of it, and the list of who has sent the signals that wait for it alone.
+    const PIECES: i64 = 7;
     // It begins, and whoever waits for it is woken. None of them waits for the kernel: each lock that one could sleep for is only read
     // here.
     const TURNS: Turns = Turns {

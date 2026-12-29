@@ -27,6 +27,9 @@ pub trait Observer<T: State>: Send + Sync + Sized + 'static {
     /// Two calls for one object may overlap: once it has enrolled again, another CPU may grant it
     /// and make the next call before this one has returned. So enrol last.
     ///
+    /// **If the gate's `take` has only looked, what `got` says may be over by now,** because no lock is held here. Whoever goes by it takes
+    /// its own lock first and looks again. What `take` has handed over, such as a slot, belongs to this object, and needs no second look.
+    ///
     /// [`crate::DrainList::run`] may never end if an object enrols again at a gate that stays ready.
     fn granted(this: &Self::Ref, at: &mut At<'_, Drain>, got: T::Got);
 }

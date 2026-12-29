@@ -2,10 +2,10 @@
 //! look for undefined behaviour. `src/mistakes.rs` says what the storm must catch.
 mod run;
 
-fn weather<const ONE: bool>(seed: u64) {
+fn weather<const SHIPS: bool>(seed: u64) {
     let secs = std::env::var("STORM_SECS").map_or(5, |s| s.parse().unwrap());
-    let counts = run::storm::<ONE>(std::time::Duration::from_secs(secs), seed).unwrap();
-    println!("one lock: {ONE}, seed {seed}, {counts:?}");
+    let counts = run::storm::<SHIPS>(std::time::Duration::from_secs(secs), seed).unwrap();
+    println!("as it ships: {SHIPS}, seed {seed}, {counts:?}");
     // Miri is too slow for the rare ones.
     if !cfg!(miri) {
         for (what, n) in counts {
@@ -18,6 +18,6 @@ fn many_locks() {
     weather::<false>(1)
 }
 #[test]
-fn one_lock() {
+fn the_locks_that_ship() {
     weather::<true>(2)
 }

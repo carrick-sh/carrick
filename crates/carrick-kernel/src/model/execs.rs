@@ -3,8 +3,8 @@
 //!
 //! The new space is there before the second CPU starts, as in a real exec: all that can fail comes first.
 use super::{
-    family::{add, knows_of_its_end, launch, leaves},
     machine::{beside, join_all, kernel, nothing_is_left, run_all, start},
+    plain::{add, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
 };
 use crate::{
@@ -21,9 +21,9 @@ use loom::sync::atomic::{
 use std::{cell::Cell, ptr, sync::Arc};
 
 scenarios! {
-    a_kill = an_exec_beside::<Killed, true, ONE>, None;
-    a_kill_at_any_time = an_exec_beside::<Killed, false, ONE>, None;
-    the_end_of_the_container = an_exec_beside::<Container, true, ONE>, None;
+    a_kill = an_exec_beside::<Killed, true, SHIPS>, None;
+    a_kill_at_any_time = an_exec_beside::<Killed, false, SHIPS>, None;
+    the_end_of_the_container = an_exec_beside::<Container, true, SHIPS>, None;
 }
 
 std::thread_local! {
@@ -32,28 +32,28 @@ std::thread_local! {
 }
 /// Who ends the process.
 trait Ends {
-    fn end<const ONE: bool>(process: &Process<Loom<ONE>>, at: &mut At<'_, Top>);
+    fn end<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, at: &mut At<'_, Top>);
 }
 /// Somebody who has a `Ref` to it.
 struct Killed;
 impl Ends for Killed {
-    fn end<const ONE: bool>(process: &Process<Loom<ONE>>, at: &mut At<'_, Top>) {
+    fn end<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, at: &mut At<'_, Top>) {
         process.end(at, Kill::Asked)
     }
 }
 /// The embedder, or the machine's stop.
 struct Container;
 impl Ends for Container {
-    fn end<const ONE: bool>(process: &Process<Loom<ONE>>, at: &mut At<'_, Top>) {
+    fn end<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, at: &mut At<'_, Top>) {
         process.container().end(at, Kill::Asked)
     }
 }
 
 /// With `STAYS` the call returns only after the other CPU is done. So the new program never makes a step.
-fn an_exec_beside<W: Ends, const STAYS: bool, const ONE: bool>() {
+fn an_exec_beside<W: Ends, const STAYS: bool, const SHIPS: bool>() {
     NEW.take();
-    start::<ONE>(add);
-    let process = launch(kernel::<ONE>(), |cx, its| {
+    start::<SHIPS>(add);
+    let process = launch(kernel::<SHIPS>(), |cx, its| {
         if let [true, _] = NEW.get() {
             NEW.set([true, true]);
             return leaves(cx, its);
@@ -62,7 +62,7 @@ fn an_exec_beside<W: Ends, const STAYS: bool, const ONE: bool>() {
         let [old_one, new_one] = [&*cx.space, &*new].map(ptr::from_ref);
         let ended = Arc::new(AtomicBool::new(false));
         let (process, says) = (cx.process().clone(), ended.clone());
-        beside::<ONE>(move || {
+        beside::<SHIPS>(move || {
             W::end(&process, &mut top());
             says.store(true, Release)
         });
@@ -83,12 +83,12 @@ fn an_exec_beside<W: Ends, const STAYS: bool, const ONE: bool>() {
         };
         assert!(ptr::eq(&*cx.space, has), "whose space it dies with");
         if STAYS {
-            join_all::<ONE>();
+            join_all::<SHIPS>();
             knows_of_its_end(cx)
         }
     });
-    run_all::<ONE>();
-    join_all::<ONE>();
+    run_all::<SHIPS>();
+    join_all::<SHIPS>();
     let Some(Got::Closed(end)) = process.members.try_now(&mut top(), &Want::Closed) else {
         panic!("the process hasn't ended")
     };
@@ -99,5 +99,5 @@ fn an_exec_beside<W: Ends, const STAYS: bool, const ONE: bool>() {
         "nobody ended it: {end:?}"
     );
     drop(process);
-    nothing_is_left::<ONE>()
+    nothing_is_left::<SHIPS>()
 }

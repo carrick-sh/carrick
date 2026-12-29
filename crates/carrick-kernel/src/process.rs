@@ -143,18 +143,17 @@ impl<S: Sys> Process<S> {
         place: Vacant<ThreadId, Ref<Thread<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
-        self.space.with(at, |now, at| {
-            let space = must(now.space.as_ref(), HAS_A_SPACE);
-            space.is_for_one_more(at);
-            // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
-            let isnt_counted = [
-                wrong!(ABorrowerIsntCounted),
-                wrong!(ABorrowerCountsTooEarly),
-            ];
-            if isnt_counted.contains(&true) && space.others_have_it(at) {
-                space.lets_go(at, None)
-            }
-        });
+        // Nobody takes the space away in between: only a thread of the process does that, and it has none yet.
+        let space = must(self.space.with(at, |now, _| now.space.clone()), HAS_A_SPACE);
+        space.is_for_one_more(at);
+        // Of these two, only a child in its maker's space isn't counted here. A loan says nothing about whose space it is.
+        let isnt_counted = [
+            wrong!(ABorrowerIsntCounted),
+            wrong!(ABorrowerCountsTooEarly),
+        ];
+        if isnt_counted.contains(&true) && space.others_have_it(at) {
+            space.lets_go(at, None)
+        }
         self.members.with(at, |members, _| {
             check(
                 members.phase == Phase::Open,
@@ -284,7 +283,7 @@ impl<S: Sys> Process<S> {
         self.members
             .with(at, |members, _| members.all.get(&thread).is_some())
     }
-    pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
+    pub(crate) fn current_space<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Space<S>> {
         let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }
@@ -611,15 +610,10 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-/// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
-///
-/// The model has only a few threads.
-pub(crate) const AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
-
 /// Who is in a process, and how far it has come.
 ///
 /// **Who hears of an end.** Somebody marks the end, often under locks of others, so it can't open its own in between. It tells
-/// [a few](AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
+/// [a few](Sys::TOLD_AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
 /// somebody hasn't heard, somebody is there who has and hasn't left. And each of those leaves: a kill ends every wait but the short ones,
 /// and nobody goes back to its program after it. The same goes if one of them wants to be alone.
 ///
@@ -723,10 +717,15 @@ impl<S: Sys> Members<S> {
             Phase::Ending(_) => None,
             Phase::Open | Phase::Closed(_) => return 0,
         };
+        let a_few = if wrong!(OneHearsInEachHold) {
+            1
+        } else {
+            S::TOLD_AT_ONCE
+        };
         let so_many = if wrong!(AllHearInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            a_few
         };
         let (mut told, mut left) = (0, so_many);
         while left > 0

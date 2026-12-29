@@ -5,6 +5,8 @@
 #[cfg(not(target_os = "none"))]
 pub mod alone;
 #[cfg(not(target_os = "none"))]
+pub mod apart;
+#[cfg(not(target_os = "none"))]
 pub mod ask;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]
@@ -124,8 +126,8 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     pages.with(at, |_, at| object.with(at, |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(at, |_, at| members.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
@@ -133,12 +135,50 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     members.with(at, |_, at| pages.with(at, |_, _| ()))
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod lock_out_of_order {}
+
+    /// The pages come after an object in the order. But they're under the kernel's one lock, and an object is to have its own.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
     /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
     ///     object.with(at, |_, at| pages.with(at, |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
-    pub mod lock_out_of_order {}
+    /// One after the other:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     object.with(at, |_, _| ());
+    ///     pages.with(at, |_, _| ())
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>) = f;
+    /// ```
+    pub mod the_kernels_lock_after_an_objects {}
+
+    /// ```compile_fail,E0080
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<ObjectL>) {
+    ///     let _: At<PagesL> = at.lend();
+    /// }
+    /// let _: fn(&mut At<ObjectL>) = f;
+    /// ```
+    /// From another level of the kernel's lock:
+    /// ```
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<MembersL>) {
+    ///     let _: At<PagesL> = at.lend();
+    /// }
+    /// let _: fn(&mut At<MembersL>) = f;
+    /// ```
+    pub mod an_objects_token_for_the_kernels_lock {}
 
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;
@@ -288,8 +328,8 @@ pub mod must_not_compile {
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     pages.with(at, |_, at| object.with(&mut at.lend::<Drain>(), |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     pages.with(at, |_, at| members.with(&mut at.lend::<Drain>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
@@ -297,8 +337,8 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     object.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
+    /// fn f(members: &Gate<Clock, MembersL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
+    ///     members.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```
@@ -468,7 +508,7 @@ pub mod must_not_compile {
     /// use carrick_mem::Sys;
     /// use carrick_sync::*;
     /// fn f<S: Sys>() {
-    ///     S::Lock::new().hold(|| ())
+    ///     S::Lock::<HeapL>::new().hold(|| ())
     /// }
     /// ```
     /// To take any spinlock with no token:
@@ -490,7 +530,7 @@ pub mod must_not_compile {
     ///         S::switch_away(cx.me.word().seat(), &mut cx.at, || true);
     ///         S::queue(cx.me.word().seat(), &mut cx.at.lend());
     ///         S::drain_list(|list| list.run(&mut cx.at.lend()));
-    ///         S::Lock::new().hold(|| ());
+    ///         S::Lock::<HeapL>::new().hold(|| ());
     ///         lock.hold_with(|_| (), || ())
     ///     }
     /// }
