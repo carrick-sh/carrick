@@ -22,7 +22,7 @@ carrick_wire::mistakes! {
             says "files that nobody has",
         "carrick-guest-linux read::tests::a_close_beside_a_read"
             says "frames, pieces of the heap and kernel stacks never came back",
-        "carrick-kernel model::open_files::ships::a_close_beside_a_read_and_a_fork"
+        "carrick-guest-linux open_files::ships::a_close_beside_a_read_and_a_fork"
             says "a file that nobody has is open"];
     /// `dup2` looks up the old number, and puts it over the new one some time later.
     DupOverInTwoSteps => ["carrick-guest-linux descriptors::tests::two_that_dup_crosswise"
@@ -66,13 +66,13 @@ carrick_wire::mistakes! {
     CopyInSteps => [
         "carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy" says "a child has lost a file",
         "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment" says "the child's",
-        "carrick-kernel model::open_files::ships::a_close_beside_a_read_and_a_fork"
+        "carrick-guest-linux open_files::ships::a_close_beside_a_read_and_a_fork"
             says "the child has what was closed first, and not what was closed after it"];
     /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.
     ACopyKeepsWhatWasClosed => [
         "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
             says "the child's",
-        "carrick-kernel model::open_files::ships::a_close_beside_a_read_and_a_fork"
+        "carrick-guest-linux open_files::ships::a_close_beside_a_read_and_a_fork"
             says "the child has what was closed first, and not what was closed after it"];
     /// The same, if somebody only changes whether it closes on exec.
     ACopyMissesTheMark => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"

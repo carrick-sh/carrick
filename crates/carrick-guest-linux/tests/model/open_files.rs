@@ -1,6 +1,6 @@
 //! One table of descriptors, and several threads of its process (`SLICE4.md` 4.14).
 //!
-//! **It runs Linux's own table,** `descriptors.rs`, compiled in here by its path. A fork copies one number in each hold, so that others come
+//! **It runs the library's own table,** `descriptors.rs`, compiled in here by its path. A fork copies one number in each hold, so that others come
 //! in between. The files are the model's: such a file only notes that it's closed.
 use super::{
     fewer_in_the_model,
@@ -8,14 +8,14 @@ use super::{
     platform::{Loom, Seat, top, whole},
     tests_beside, wrong,
 };
-use crate::drain_here;
+use carrick_kernel::drain_here;
 use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
 use carrick_mem::{Pool, Ref};
 use carrick_sync::{Current, Until, Word};
 use descriptors::{Copying, Files, Numbers, OpenFile, What};
 use std::{boxed::Box, cell::Cell};
 
-#[path = "../../../carrick-guest-linux/src/descriptors.rs"]
+#[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
 use around::{linux, node, pipe, signal};
@@ -112,7 +112,7 @@ mod around {
     }
 }
 
-scenarios! {
+carrick_kernel::scenarios! {
     a_close_beside_a_read_and_a_fork = a_close_beside_a_read_and_a_fork::<SHIPS>, Some(2);
 }
 

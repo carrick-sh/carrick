@@ -1,0 +1,40 @@
+{
+  "program": "stop_threads",
+  "arch": "aarch64",
+  "program_sha256": "10a1b74e80aa72fd4e844cbd3dfe48cf252cab19ef4fdc6169dff916614b2609",
+  "args": [
+    "vfork"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 574,
+  "stdout_sha256": "3436b0126d151105b15b94e3123ca04ae5765b1d044c2402a76a09baabc697d4",
+  "stdout": "a process waits in vfork\n  it gets SIGSTOP\n    a wait for it has something to tell 0\n    it has stopped 0\n    it is behind its vfork 0\n  its child ends\n    its parent hears of a stop 1\n    it has stopped 1\n    it is behind its vfork 0\n  it gets SIGCONT, and ends with 1536\nanother one waits in vfork\n  it gets SIGSTOP\n    a wait for it has something to tell 0\n    it has stopped 0\n    it is behind its vfork 0\n  it gets SIGCONT\n    a wait for it has something to tell 0\n    it has stopped 0\n    it is behind its vfork 0\n  its child ends. The next that its parent hears 1536\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4b633e10ea99d40e8a44dc37aaa3658745f8a02ce8e3171ff857da5e56c56bbb",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      95,
+      101,
+      129,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

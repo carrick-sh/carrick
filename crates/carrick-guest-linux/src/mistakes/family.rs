@@ -458,15 +458,15 @@ carrick_wire::mistakes! {
     AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// SIGQUIT comes to a whole group while one of them forks. The process takes it, and its new child never hears of it.
     GroupMissesTheNewChild => [
-        "carrick-kernel model::groups::many::a_signal_to_a_group" says "how each of the group has ended",
-        "carrick-kernel model::groups::ships::a_signal_to_a_group" says "how each of the group has ended",
+        "carrick-guest-linux groups::many::a_signal_to_a_group" says "how each of the group has ended",
+        "carrick-guest-linux groups::ships::a_signal_to_a_group" says "how each of the group has ended",
         "carrick-ladder a_signal_to_everybody_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
     /// A child is there, and its family hears of it only in the next hold of its lock.
     FamilyHearsLater => [
-        "carrick-kernel model::groups::many::a_kill_of_everybody"
+        "carrick-guest-linux groups::many::a_kill_of_everybody"
             says "1 children, and so many made a step",
-        "carrick-kernel model::groups::ships::a_kill_of_everybody"
+        "carrick-guest-linux groups::ships::a_kill_of_everybody"
             says "1 children, and so many made a step"];
     /// A program asks for its child's limits, or sets them, and it's its own that it reads and changes.
     EverybodyIsTheCaller => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
@@ -504,9 +504,9 @@ carrick_wire::mistakes! {
     ANumberOutlivesItsThread => [
         "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"
             says "who finds the thread's number",
-        "carrick-kernel model::names::many::a_number_goes_with_its_thread"
+        "carrick-guest-linux names::many::a_number_goes_with_its_thread"
             says "there is a number, and nobody has it",
-        "carrick-kernel model::names::ships::a_number_goes_with_its_thread"
+        "carrick-guest-linux names::ships::a_number_goes_with_its_thread"
             says "there is a number, and nobody has it"];
     /// A thread and its number go before its children have heard of that. So whoever finds the number gone may have no signal yet.
     TheNumberGoesBeforeTheSignals => [
@@ -514,9 +514,9 @@ carrick_wire::mistakes! {
             says "the number has gone, and a child has no signal yet",
         "carrick-ladder threads::a_leaving_threads_number_goes_for_all_at_once"
             says "who finds the thread's number",
-        "carrick-kernel model::names::many::a_number_goes_after_the_signals"
+        "carrick-guest-linux names::many::a_number_goes_after_the_signals"
             says "the number has gone, and its child has no signal yet",
-        "carrick-kernel model::names::ships::a_number_goes_after_the_signals"
+        "carrick-guest-linux names::ships::a_number_goes_after_the_signals"
             says "the number has gone, and its child has no signal yet"];
     /// A thread that has given its children away, and is here only until they have heard of it, gets those of the next one that leaves.
     WhoeverHasLeftIsAnHeir => ["carrick-guest-linux family::tests::a_thread_goes_after_its_childrens_signals"

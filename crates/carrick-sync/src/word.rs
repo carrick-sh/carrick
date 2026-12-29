@@ -17,7 +17,7 @@ use core::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alert(u8);
 impl Alert {
-    /// 1 to 7. The eighth is the kill, which only [`Word::kill`] posts.
+    /// 1 to 7. The other two are the kill's, which only [`Word::kill`] and [`Word::kill_at_once`] post.
     pub const fn new(n: u8) -> Alert {
         check(n >= 1 && n <= 7, "an alert is 1 to 7");
         Alert(1 << n)
@@ -25,18 +25,22 @@ impl Alert {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Alerts(u8);
+pub struct Alerts(u16);
 impl Alerts {
     pub const NONE: Alerts = Alerts(0);
     pub(crate) const KILL: Alerts = Alerts(1);
+    /// It doesn't even stay for what a killed thread still does: [`Word::kill_at_once`].
+    pub(crate) const AT_ONCE: Alerts = Alerts(1 << 8);
+    /// These two mean that the thread must end.
+    const KILLS: Alerts = Self::KILL.or(Self::AT_ONCE);
     pub const fn with(self, a: Alert) -> Alerts {
-        Alerts(self.0 | a.0)
+        Alerts(self.0 | a.0 as u16)
     }
     pub const fn without(self, a: Alert) -> Alerts {
-        Alerts(self.0 & !a.0)
+        Alerts(self.0 & !(a.0 as u16))
     }
     pub const fn has(self, a: Alert) -> bool {
-        self.0 & a.0 != 0
+        self.0 & a.0 as u16 != 0
     }
     pub(crate) const fn or(self, other: Alerts) -> Alerts {
         Alerts(self.0 | other.0)
@@ -80,11 +84,11 @@ pub enum Ended {
 impl Ended {
     /// By these alerts. A kill comes first.
     pub(crate) fn by(alerts: Alerts) -> Ended {
-        let attention = Alerts(alerts.0 & !Alerts::KILL.0);
+        let attention = Alerts(alerts.0 & !Alerts::KILLS.0);
         if wrong!(AttentionBeforeKill) && attention.any() {
             return Ended::Attention(Attention(attention));
         }
-        if alerts.both(Alerts::KILL).any() {
+        if alerts.both(Alerts::KILLS).any() {
             Ended::Killed(Killed(()))
         } else {
             Ended::Attention(Attention(alerts))
@@ -123,7 +127,7 @@ pub(crate) enum Source {
     Alert,
 }
 
-/// The phase (2 bits), the source (2), 4 unused, the alerts (8), and those that this wait accepts (8).
+/// The phase (2 bits), the source (2), 4 unused, the alerts (16), and those that this wait accepts (16).
 #[derive(Clone, Copy)]
 struct Bits(u64);
 impl Bits {
@@ -143,10 +147,10 @@ impl Bits {
         }
     }
     fn alerts(self) -> Alerts {
-        Alerts((self.0 >> 8 & 0xff) as u8)
+        Alerts((self.0 >> 8 & 0xffff) as u16)
     }
     fn accept(self) -> Alerts {
-        Alerts((self.0 >> 16 & 0xff) as u8)
+        Alerts((self.0 >> 24 & 0xffff) as u16)
     }
     /// Posted, and accepted.
     fn due(self) -> Alerts {
@@ -217,11 +221,23 @@ impl<P: Platform> Word<P> {
     /// Ends the thread's wait if it accepts this, and otherwise interrupts its CPU. The caller has
     /// nothing left to do. Whoever sees the alert sees what the caller did before.
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, alert: Alert) {
-        self.tell(at, Alerts(alert.0))
+        self.tell(at, Alerts::NONE.with(alert))
     }
     /// Never taken back: the thread can't return to user mode.
     pub fn kill<H: Level>(&self, at: &mut At<'_, H>) {
         self.tell(at, Alerts::KILL)
+    }
+    /// The same, and it doesn't stay for anything either. A thread that somebody has killed may still wait for what its end needs, and
+    /// hears no second kill there. This ends such a wait too: [`Hears::OnlyAtOnce`](crate::Hears::OnlyAtOnce).
+    pub fn kill_at_once<H: Level>(&self, at: &mut At<'_, H>) {
+        self.tell(
+            at,
+            if wrong!(AtOnceIsOnlyAKill) {
+                Alerts::KILL
+            } else {
+                Alerts::KILLS
+            },
+        )
     }
     pub fn alive(&self) -> Result<(), Killed> {
         let alerts = Bits(self.word.load(order!(Acquire, AliveRelaxed))).alerts();
@@ -239,7 +255,7 @@ impl<P: Platform> Word<P> {
         let (Ok(old) | Err(old)) = Self::update(&self.word, order, |b| {
             (b.0 & ALL != 0).then_some(Bits(b.0 & !ALL))
         });
-        Alerts(old.alerts().0 & !Alerts::KILL.0)
+        Alerts(old.alerts().0 & !Alerts::KILLS.0)
     }
     /// Clears one alert bit (leaving all other alerts untouched) and returns whether it was set.
     pub fn take_alert(&self, alert: Alert) -> bool {
@@ -318,7 +334,7 @@ impl<P: Platform> Word<P> {
                 "I6: a thread began a wait inside another",
             );
             let refused = b.alerts().both(accept).any() && !wrong!(ArmChecksFirst);
-            let accepts = Bits(b.0 & !(0xff << 16) | (accept.0 as u64) << 16);
+            let accepts = Bits(b.0 & !(0xffff << 24) | (accept.0 as u64) << 24);
             (!refused).then(|| accepts.to(Phase::Arming))
         });
         note!("arms");
@@ -335,7 +351,7 @@ impl<P: Platform> Word<P> {
     #[cfg(carrick_planted)]
     pub(crate) fn accept_too(&self, accept: Alerts) {
         let (Ok(_) | Err(_)) = Self::update(&self.word, Acquire, |b| {
-            let more = Bits(b.0 | (accept.0 as u64) << 16);
+            let more = Bits(b.0 | (accept.0 as u64) << 24);
             (b.phase() == Phase::Arming).then(|| {
                 if more.due().any() {
                     more.woken(Source::Alert)

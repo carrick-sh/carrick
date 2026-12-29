@@ -1352,13 +1352,16 @@ impl SigInfo {
         }
     }
 }
-impl From<ChildNews> for SigInfo {
-    /// What a handler for SIGCHLD hears: the same as `waitid` says of that child. sigaction(2) has two more numbers behind it, for how long
-    /// the child has run. Nobody counts that yet, so they are 0.
-    fn from(news: ChildNews) -> SigInfo {
+impl SigInfo {
+    /// What a handler for SIGCHLD hears, or for the signal that `clone` has asked for instead: the same as `waitid` says of that child, with this
+    /// signal's number. sigaction(2) has two more numbers behind it, for how long the child has run. Nobody has written that yet, so they are 0.
+    pub const fn of_a_child(signal: Signal, news: ChildNews) -> SigInfo {
         let ChildNews { what, child } = news;
         SigInfo {
-            what,
+            what: SigWhat {
+                signal: signal.get() as u32,
+                ..what
+            },
             child,
             ..SigInfo::EMPTY
         }

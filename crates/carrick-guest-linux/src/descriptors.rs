@@ -3,7 +3,7 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 //!
-//! `carrick-kernel`'s loom model compiles this file too, by its path (`model/open_files.rs`). So whatever is from its own crate comes
+//! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
     fewer_in_the_model,
