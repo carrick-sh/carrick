@@ -403,6 +403,8 @@ carrick_wire::mistakes! {
     FullSetCountsForReady => ["carrick-ladder ready::tests::github_checks_only_lints_and_quick_set_count" says "only lints and quick set"];
     /// `ready` reports green even when GitHub's lint jobs have not both passed.
     MissingLintIsGreen => ["carrick-ladder ready::tests::github_checks_requires_lints" says "lints required"];
+    /// `ready` reports green even when GitHub's `limits` job has not passed (so other checks may still be pending or failed).
+    MissingLimitsIsGreen => ["carrick-ladder ready::tests::github_checks_requires_limits" says "limits required"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];

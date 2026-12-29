@@ -275,6 +275,9 @@ fn is_ready() -> Result<bool, String> {
     report.asks("nothing has changed while this ran", || {
         or_why(since_then(&root, &head))
     });
+    if report.github_not_checked() {
+        report.asks_github_again(&root);
+    }
     report.not_checked.append(&mut not_checked);
     println!("\n{report}");
     Ok(report.is_right())
