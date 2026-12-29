@@ -1,16 +1,20 @@
-//! Execution engine for carrick's D subset over a [`carrick_look::Looks`] list and
+//! Execution engine for carrick's D subset over [`carrick_look::Looks`] and
 //! [`carrick_inspect::Names`].
 use crate::ast::{
-    AggName, BinOp, ByteLimit, Clause, DurationNs, Expr, Line, ParseError, ProbeSpec, RateHz,
-    RowLimit, Script, Stmt, UnaryOp, Var,
+    AggName, BinOp, ByteLimit, Clause, DurationNs, Expr, Line, LooksFacts, ParseError, ProbeSpec,
+    RateHz, RowLimit, Script, Stmt, UnaryOp, Var,
 };
-use crate::check::{PrintfChunk, check_for_run, parse_printf_format};
+use crate::check::{NamesAvailability, PrintfChunk, check_for_run, parse_printf_format};
+use crate::symbols::{KernelSymbols, format_named};
 use carrick_inspect::{Call, Cut, KernelId, Names, StackEnd};
-use carrick_look::{Look, Looks, State, Why};
+use carrick_look::{Look, Looks, State, Why, waiters};
 use carrick_machine::{KernelVa, Missed, Ticks};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
+
+/// Maximum caller frames requested from [`carrick_look::waiters`] for `lock:::waits`.
+const MAX_LOCK_CALLERS: usize = 32;
 
 /// Configuration for running a D script over [`Looks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,9 +25,8 @@ pub struct RunConfig {
     pub default_timeout: DurationNs,
     /// Maximum total bytes emitted by `printf()` before output is truncated (default 1 MiB).
     pub max_output_bytes: ByteLimit,
-    /// Sampling rate at which [`Looks`] was collected (default `99 Hz`). Any script asking for a
-    /// different specific rate is refused before running.
-    pub sampled_rate: Option<RateHz>,
+    /// Facts about the [`Looks`] capture (rate asked/reached, begin/end ticks). None are assumed.
+    pub facts: LooksFacts,
     /// Optional list of leading function names to strip from `stack()` output (shown in the answer).
     pub strip_leading_frames: Vec<String>,
 }
@@ -34,7 +37,7 @@ impl Default for RunConfig {
             max_table_rows: RowLimit(4096),
             default_timeout: DurationNs::from_secs(60),
             max_output_bytes: ByteLimit(1024 * 1024),
-            sampled_rate: RateHz::new(99),
+            facts: LooksFacts::default(),
             strip_leading_frames: Vec::new(),
         }
     }
@@ -71,9 +74,11 @@ pub enum KeyPart {
     Int(i64),
     /// Unsigned 64-bit integer key.
     Uint(u64),
+    /// Unknown `arg0` on an idle CPU (renders as `<idle>`).
+    Idle,
     /// String key (with guest control characters escaped when rendered).
     Str(String),
-    /// Resolved kernel stack frames (innermost first), by function name.
+    /// Resolved kernel stack frames (innermost first), in canonical `<file>:<fn>` or full-symbol form.
     Stack(Vec<String>),
 }
 
@@ -81,28 +86,11 @@ pub enum KeyPart {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AggKey(pub Vec<KeyPart>);
 
-/// Which sample stream feeds an aggregation table, used as the denominator in before/after diffs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TableKind {
-    /// Fed by `profile:::profile-*` CPU samples.
-    Profile,
-    /// Fed by `threads:::waits-*` sleeping thread samples.
-    Waits,
-    /// Fed by `threads:::ready-*` runnable thread samples.
-    Ready,
-    /// Fed by custom provider events.
-    Custom,
-    /// Fed by `BEGIN`, `END`, `tick-*`, or a mix of streams (uses table sum as denominator).
-    Other,
-}
-
 /// One aggregation table after a script finishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggTable {
     /// Name of the aggregation (`""` for anonymous `@`).
     pub name: AggName,
-    /// Sample stream feeding this table.
-    pub kind: TableKind,
     /// Counts by key.
     pub rows: BTreeMap<AggKey, u64>,
     /// Number of updates dropped because the table reached `max_table_rows`.
@@ -120,15 +108,19 @@ pub struct SampleCounts {
     pub waits: usize,
     /// `threads:::ready-*` samples (`Ready`).
     pub ready: usize,
+    /// `lock:::waits` samples caught waiting on a spinlock.
+    pub lock_waits: usize,
     /// Custom provider events processed.
     pub custom: usize,
 }
 
-/// Breakdown of [`carrick_look::Looks::lost`] entries seen during the run, keeping late CPUs
+/// Breakdown of [`carrick_look::Looks::lost`] entries up to the script's end, keeping late CPUs
 /// distinct from CPUs that were not running.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LostSummary {
-    /// Total number of lost entries.
+    /// Total number of known-count lost entries (`cpu_*` + `moved`).
+    pub known_total: usize,
+    /// Total number of `Lost` entries in scope (including unknown-count `list_changed` / `too_many_threads`).
     pub total: usize,
     /// CPUs that answered late.
     pub cpu_late: usize,
@@ -138,10 +130,18 @@ pub struct LostSummary {
     pub cpu_refused: usize,
     /// Threads that moved or exited while their stack was being read.
     pub moved: usize,
-    /// Times the kernel thread list changed mid-walk.
+    /// Times the kernel thread list changed mid-walk (unknown number of threads missed).
     pub list_changed: usize,
-    /// Times there were more threads than one look visits.
+    /// Times there were more threads than one look visits (unknown number of threads missed).
     pub too_many_threads: usize,
+}
+
+impl LostSummary {
+    /// True if any loss event missed an unknown number of threads, so a lost percentage cannot be
+    /// computed honestly.
+    pub const fn has_unknown_count(&self) -> bool {
+        self.list_changed > 0 || self.too_many_threads > 0
+    }
 }
 
 /// Complete typed result of running a D script over [`Looks`], with full provenance.
@@ -151,20 +151,26 @@ pub struct RunOutput {
     pub kernel: KernelId,
     /// Samples processed, by kind.
     pub samples: SampleCounts,
-    /// Span of the processed trace from first to last sample.
-    pub duration: DurationNs,
-    /// Sampling rate configured for the run.
-    pub sampled_rate: Option<RateHz>,
+    /// Capture duration when both `LooksFacts::began` and `ended` were given; `None` if unknown.
+    pub duration: Option<DurationNs>,
+    /// Sampling rate asked for, if recorded in `LooksFacts`.
+    pub asked_rate: Option<RateHz>,
+    /// Sampling rate actually reached, if recorded in `LooksFacts`.
+    pub reached_rate: Option<RateHz>,
+    /// Warning when `reached_rate` is more than 5% below `asked_rate`.
+    pub rate_shortfall: Option<String>,
     /// Number of processed samples whose kernel stack was cut (`StackEnd::Cut`).
     pub cut_stacks: usize,
     /// Formatted strings produced by `printf()` statements in firing order.
     pub prints: Vec<String>,
     /// True if `printf()` output reached `max_output_bytes` and later writes were truncated.
     pub output_truncated: bool,
-    /// Per-clause runtime errors (such as divide-by-zero or `caller` on a cut stack).
+    /// Per-clause runtime errors (such as divide-by-zero, `caller` on a cut stack, or arithmetic on idle `arg0`).
     pub errors: Vec<String>,
     /// Aggregation tables in order of first insertion.
     pub tables: Vec<AggTable>,
+    /// Explanation when all tables are empty and nothing was printed.
+    pub empty_reason: Option<String>,
     /// Exit status passed to `exit()`, if `exit()` fired.
     pub exit_code: Option<i64>,
     /// True if the run stopped at `default_timeout` without an `exit()`.
@@ -175,7 +181,7 @@ pub struct RunOutput {
     pub timeout: DurationNs,
     /// Leading frame names stripped from `stack()` output, if configured.
     pub stripped_frames: Vec<String>,
-    /// Summary of lost samples from [`Looks::lost`].
+    /// Summary of lost samples up to the script's end.
     pub lost: LostSummary,
 }
 
@@ -183,7 +189,7 @@ pub struct RunOutput {
 /// unrecoverable runtime error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
-    /// Refused before any sample was processed (for example wrong rate or unsupported custom probe).
+    /// Refused before any sample was processed.
     Refused(ParseError),
     /// Runtime evaluation error on a specific line.
     Eval {
@@ -208,6 +214,7 @@ impl RuntimeError {
                 message == "division by zero"
                     || message == "modulo by zero"
                     || message.starts_with("caller unknown:")
+                    || message == "arg0 is unknown on an idle CPU"
             }
             RuntimeError::Refused(_) => false,
         }
@@ -225,50 +232,97 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Runs a parsed [`Script`] over `looks` using `carrick_inspect::Names` (if available) to resolve
-/// kernel addresses.
+/// Runs a parsed [`Script`] over `looks` using [`carrick_inspect::Names`] (if available).
 pub fn run(
     script: &Script,
     looks: &Looks,
     names: Option<&Names>,
     config: &RunConfig,
 ) -> Result<RunOutput, RuntimeError> {
-    run_with_custom_events(script, looks, names, &[], config)
+    run_full(script, looks, names, None, &[], config)
 }
 
-/// Runs a parsed [`Script`] over `looks` plus any [`CustomEvent`]s from additional providers
-/// registered in [`crate::Catalog`].
-pub fn run_with_custom_events(
+/// Runs a parsed [`Script`] over `looks` with optional [`KernelSymbols`] (for upfront name
+/// validation, suggestions, and line-presence checks) and optional [`CustomEvent`]s.
+pub fn run_full(
     script: &Script,
     looks: &Looks,
     names: Option<&Names>,
+    symbols: Option<&KernelSymbols>,
     custom_events: &[CustomEvent],
     config: &RunConfig,
 ) -> Result<RunOutput, RuntimeError> {
     let custom_providers: BTreeSet<String> =
         custom_events.iter().map(|e| e.provider.clone()).collect();
-    check_for_run(script, config.sampled_rate, &custom_providers).map_err(RuntimeError::Refused)?;
+    let names_avail = if names.is_some() {
+        NamesAvailability::Present
+    } else {
+        NamesAvailability::Missing
+    };
+    check_for_run(
+        script,
+        config.facts.asked_rate,
+        names_avail,
+        symbols,
+        &custom_providers,
+    )
+    .map_err(RuntimeError::Refused)?;
 
-    let mut state = ExecState::new(looks.kernel, config, summarize_lost(looks));
+    let lock_waits_usage = if script
+        .clauses
+        .iter()
+        .any(|c| c.probes.iter().any(|p| matches!(p, ProbeSpec::LockWaits)))
+    {
+        LockWaitsUsage::Used
+    } else {
+        LockWaitsUsage::Unused
+    };
+    let uses_lock_waits = matches!(lock_waits_usage, LockWaitsUsage::Used);
+
+    // If `lock:::waits` is used without an explicit `KernelSymbols`, verify from the samples
+    // themselves that `Names` actually has DWARF lines before returning an empty table.
+    if uses_lock_waits
+        && symbols.is_none()
+        && let Some(names) = names
+    {
+        let mut saw_any_resolved = false;
+        let mut saw_any_line = false;
+        for look in &looks.seen {
+            for call in &look.stack.calls {
+                for named in names.at(*call) {
+                    saw_any_resolved = true;
+                    if named.line.is_some() {
+                        saw_any_line = true;
+                    }
+                }
+            }
+        }
+        if saw_any_resolved && !saw_any_line {
+            return Err(RuntimeError::Refused(ParseError::unavailable(
+                Line(1),
+                "lock:::waits",
+                "kernel file has no DWARF lines (build with build_kernel_with_names)",
+            )));
+        }
+    }
+
+    let rate_shortfall = check_rate_shortfall(config.facts.asked_rate, config.facts.reached_rate);
+    let mut state = ExecState::new(looks.kernel, config, rate_shortfall);
 
     // Collect tick timers. Deduplicate by interval unless the planted mistake is active.
-    let mut tick_timers: Vec<(u64, String)> = Vec::new();
+    let mut tick_intervals: Vec<u64> = Vec::new();
     let mut seen_intervals: BTreeSet<u64> = BTreeSet::new();
     for clause in &script.clauses {
         for probe in &clause.probes {
-            if let ProbeSpec::Tick {
-                interval,
-                probename,
-            } = probe
-            {
+            if let ProbeSpec::Tick { interval, .. } = probe {
                 let ns = interval.as_nanos();
                 if carrick_wire::wrong!(TwoTicksFireTwice) || seen_intervals.insert(ns) {
-                    tick_timers.push((ns, probename.clone()));
+                    tick_intervals.push(ns);
                 }
             }
         }
     }
-    let mut next_tick: Vec<u64> = tick_timers.iter().map(|(ns, _)| *ns).collect();
+    let mut next_tick: Vec<u64> = tick_intervals.clone();
 
     // Sort looks stably by `asked` timestamp (unless planted mistake skips sorting).
     let mut ordered: Vec<&Look> = looks.seen.iter().collect();
@@ -276,32 +330,23 @@ pub fn run_with_custom_events(
         ordered.sort_by_key(|look| look.asked);
     }
 
-    let base_ns = ordered
-        .first()
-        .map(|first| ticks_to_ns(first.asked, looks.counter_hz))
+    let base_ticks = config
+        .facts
+        .began
+        .or_else(|| ordered.first().map(|first| first.asked));
+    let base_ns = base_ticks
+        .map(|t| ticks_to_ns(t, looks.counter_hz))
         .or_else(|| custom_events.first().map(|e| e.timestamp.as_nanos()))
         .unwrap_or(0);
     let mut last_ns = base_ns;
+    let mut script_end_ticks: Option<Ticks> = config.facts.ended;
 
     // 1. Fire BEGIN on the unified clock.
-    let begin_ctx = EventCtx {
-        probe: FiredProbe::Begin,
-        cpu: 0,
-        tid: 0,
-        idle: 0,
-        probefunc: String::new(),
-        probeprov: "dtrace".to_owned(),
-        probemod: String::new(),
-        probename: "BEGIN".to_owned(),
-        arg0: 0,
-        arg1: 0,
-        caller: 0,
-        caller_cut: None,
-        timestamp: base_ns,
-        stack: Vec::new(),
-        custom_fields: BTreeMap::new(),
-    };
-    state.fire_clauses(script, &begin_ctx, names)?;
+    let begin_ctx = EventCtx::lifecycle(FiredProbe::Begin, "dtrace", "BEGIN", base_ns);
+    state.fire_clauses(script, &begin_ctx, names, symbols)?;
+    if state.exit_code.is_some() {
+        script_end_ticks = base_ticks.or(Some(Ticks(0)));
+    }
 
     // 2. Process Looks samples in time order, interleaving due tick-* probes.
     if state.exit_code.is_none() {
@@ -310,22 +355,26 @@ pub fn run_with_custom_events(
             let rel_ns = abs_ns.saturating_sub(base_ns);
             let tick_cap = rel_ns.min(config.default_timeout.as_nanos());
 
-            fire_due_ticks(
+            if let Some(exited_at_ns) = fire_due_ticks(
                 script,
                 &mut state,
-                &tick_timers,
+                &tick_intervals,
                 &mut next_tick,
                 base_ns,
                 tick_cap,
                 names,
-            )?;
-            if state.exit_code.is_some() {
+                symbols,
+            )? {
+                last_ns = last_ns.max(exited_at_ns);
+                script_end_ticks = Some(ns_to_ticks(exited_at_ns, looks.counter_hz));
                 break;
             }
 
             if rel_ns > config.default_timeout.as_nanos() {
                 state.timed_out = true;
-                last_ns = base_ns.saturating_add(config.default_timeout.as_nanos());
+                let end_ns = base_ns.saturating_add(config.default_timeout.as_nanos());
+                last_ns = last_ns.max(end_ns);
+                script_end_ticks = Some(ns_to_ticks(end_ns, looks.counter_hz));
                 break;
             }
 
@@ -349,13 +398,37 @@ pub fn run_with_custom_events(
             let ctx = look_to_ctx(
                 look,
                 abs_ns,
-                config.sampled_rate,
+                config.facts.asked_rate,
                 names,
+                symbols,
                 &config.strip_leading_frames,
             );
-            state.fire_clauses(script, &ctx, names)?;
+            state.fire_clauses(script, &ctx, names, symbols)?;
             if state.exit_code.is_some() {
+                script_end_ticks = Some(look.asked);
                 break;
+            }
+
+            // Fire `lock:::waits` by calling `carrick_look::waiters` directly (no second walk).
+            if uses_lock_waits
+                && look.cpu.is_some()
+                && look.state == State::InTheKernel
+                && let Some(names) = names
+                && let Some(lock_ctx) = lock_waits_ctx(
+                    looks,
+                    look,
+                    abs_ns,
+                    names,
+                    symbols,
+                    &config.strip_leading_frames,
+                )
+            {
+                state.samples.lock_waits = state.samples.lock_waits.saturating_add(1);
+                state.fire_clauses(script, &lock_ctx, Some(names), symbols)?;
+                if state.exit_code.is_some() {
+                    script_end_ticks = Some(look.asked);
+                    break;
+                }
             }
         }
     }
@@ -368,16 +441,17 @@ pub fn run_with_custom_events(
             let abs_ns = ev.timestamp.as_nanos();
             let rel_ns = abs_ns.saturating_sub(base_ns);
             let tick_cap = rel_ns.min(config.default_timeout.as_nanos());
-            fire_due_ticks(
+            if let Some(exited_at_ns) = fire_due_ticks(
                 script,
                 &mut state,
-                &tick_timers,
+                &tick_intervals,
                 &mut next_tick,
                 base_ns,
                 tick_cap,
                 names,
-            )?;
-            if state.exit_code.is_some() {
+                symbols,
+            )? {
+                last_ns = last_ns.max(exited_at_ns);
                 break;
             }
             if rel_ns > config.default_timeout.as_nanos() {
@@ -401,57 +475,161 @@ pub fn run_with_custom_events(
                 probeprov: ev.provider.clone(),
                 probemod: String::new(),
                 probename: ev.place.clone(),
-                arg0: 0,
-                arg1: 0,
+                arg0: Arg0Val::Known(0),
+                lock_name: String::new(),
+                caller_place: String::new(),
                 caller: 0,
                 caller_cut: None,
                 timestamp: abs_ns,
                 stack: Vec::new(),
                 custom_fields: ev.fields.clone(),
             };
-            state.fire_clauses(script, &ctx, names)?;
+            state.fire_clauses(script, &ctx, names, symbols)?;
             if state.exit_code.is_some() {
                 break;
             }
         }
     }
 
-    state.duration = DurationNs(last_ns.saturating_sub(base_ns));
+    // Duration is only known when both `began` and `ended` were provided in `LooksFacts`.
+    state.duration = match (config.facts.began, config.facts.ended) {
+        (Some(began), Some(ended)) => {
+            let eff_end = script_end_ticks.map_or(ended, |s| s.min(ended));
+            let b_ns = ticks_to_ns(began, looks.counter_hz);
+            let e_ns = ticks_to_ns(eff_end, looks.counter_hz);
+            Some(DurationNs(e_ns.saturating_sub(b_ns)))
+        }
+        _ => None,
+    };
+
+    // Scope `Looks::lost` to entries at or before the script ended (unless planted mistake counts all).
+    let loss_cutoff = if carrick_wire::wrong!(LossesAfterExitCount) {
+        None
+    } else {
+        script_end_ticks
+    };
+    state.lost = summarize_lost(looks, loss_cutoff);
 
     // 4. Fire END once on the same unified clock.
-    let end_ctx = EventCtx {
-        probe: FiredProbe::End,
-        cpu: 0,
-        tid: 0,
-        idle: 0,
-        probefunc: String::new(),
-        probeprov: "dtrace".to_owned(),
-        probemod: String::new(),
-        probename: "END".to_owned(),
-        arg0: 0,
-        arg1: 0,
-        caller: 0,
-        caller_cut: None,
-        timestamp: last_ns,
-        stack: Vec::new(),
-        custom_fields: BTreeMap::new(),
-    };
-    state.fire_end(script, &end_ctx, names)?;
+    let end_ctx = EventCtx::lifecycle(FiredProbe::End, "dtrace", "END", last_ns);
+    state.fire_end(script, &end_ctx, names, symbols)?;
 
-    Ok(state.into_output())
+    Ok(state.into_output(lock_waits_usage))
 }
 
+fn check_rate_shortfall(asked: Option<RateHz>, reached: Option<RateHz>) -> Option<String> {
+    let (Some(a), Some(r)) = (asked, reached) else {
+        return None;
+    };
+    let lhs = u128::from(r.get()).saturating_mul(100);
+    let rhs = u128::from(a.get()).saturating_mul(95);
+    if lhs < rhs {
+        Some(format!(
+            "reached rate {r} is more than 5% below asked rate {a}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Calls `carrick_look::waiters` on a single CPU sample so `lock:::waits` uses the exact same
+/// whole-stack walk as `carrick-look` (no second walk).
+fn lock_waits_ctx(
+    parent_looks: &Looks,
+    look: &Look,
+    timestamp_ns: u64,
+    names: &Names,
+    symbols: Option<&KernelSymbols>,
+    strip_leading_frames: &[String],
+) -> Option<EventCtx> {
+    if carrick_wire::wrong!(LockWaitsChecksOnlyInnermost) {
+        let first = look.stack.calls.first()?;
+        let named = names.at(*first);
+        let innermost = named.first()?;
+        if !(innermost.is_in("carrick-sync/src/lock.rs") && innermost.short() == "wait") {
+            return None;
+        }
+    }
+
+    let mut one = Looks::new(parent_looks.kernel, parent_looks.counter_hz);
+    one.seen.push(look.clone());
+    let w = waiters(&one, names, MAX_LOCK_CALLERS);
+    if w.waited == 0 {
+        return None;
+    }
+
+    let above_named = w.by.into_keys().next().unwrap_or_default();
+    let mut stack: Vec<String> = above_named.iter().map(|n| format_named(n, None)).collect();
+    if !strip_leading_frames.is_empty() {
+        let drop_count = stack
+            .iter()
+            .take_while(|frame| strip_leading_frames.iter().any(|s| s == *frame))
+            .count();
+        if drop_count > 0 {
+            stack.drain(0..drop_count);
+        }
+    }
+    if let StackEnd::Cut(cut) = look.stack.end {
+        stack.push(format!("<cut: {}>", cut_label(cut)));
+    }
+
+    let caller_place = stack
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "<unknown>".to_owned());
+
+    // Identify whether the lock is the kernel's own (`carrick-kernel/src/sched.rs:hold`) or
+    // another lock ("not the kernel's own (<caller_place>)").
+    let is_kernel_lock = look
+        .stack
+        .calls
+        .iter()
+        .flat_map(|c| names.at(*c))
+        .any(|n| n.is_in("carrick-kernel/src/sched.rs") && n.short() == "hold");
+    let lock_name = if is_kernel_lock {
+        "kernel".to_owned()
+    } else {
+        format!("not the kernel's own ({caller_place})")
+    };
+
+    let cpu = look.cpu.map_or(-1, |c| i64::from(c.0));
+    let tid = look.thread.map_or(0, |t| t.0);
+    let _ = symbols;
+    let (caller, caller_cut) = extract_caller(look);
+
+    Some(EventCtx {
+        probe: FiredProbe::LockWaits,
+        cpu,
+        tid,
+        idle: 0,
+        probefunc: String::new(),
+        probeprov: "lock".to_owned(),
+        probemod: String::new(),
+        probename: "waits".to_owned(),
+        arg0: Arg0Val::Known(look.stack.calls.first().map_or(0, |c| c.place().0)),
+        lock_name,
+        caller_place,
+        caller,
+        caller_cut,
+        timestamp: timestamp_ns,
+        stack,
+        custom_fields: BTreeMap::new(),
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal tick scheduler helper")]
 fn fire_due_ticks(
     script: &Script,
     state: &mut ExecState,
-    timers: &[(u64, String)],
+    intervals: &[u64],
     next_tick: &mut [u64],
     base_ns: u64,
     up_to_ns: u64,
     names: Option<&Names>,
-) -> Result<(), RuntimeError> {
-    if timers.is_empty() {
-        return Ok(());
+    symbols: Option<&KernelSymbols>,
+) -> Result<Option<u64>, RuntimeError> {
+    if intervals.is_empty() {
+        return Ok(None);
     }
     loop {
         let mut earliest: Option<(usize, u64)> = None;
@@ -467,37 +645,25 @@ fn fire_due_ticks(
         let Some((idx, due)) = earliest else {
             break;
         };
-        let Some((interval, probename)) = timers.get(idx) else {
+        let Some(&interval) = intervals.get(idx) else {
             break;
         };
         if let Some(slot) = next_tick.get_mut(idx) {
-            *slot = due.saturating_add(*interval);
+            *slot = due.saturating_add(interval);
         }
-        let ctx = EventCtx {
-            probe: FiredProbe::Tick {
-                interval_ns: *interval,
-            },
-            cpu: 0,
-            tid: 0,
-            idle: 0,
-            probefunc: String::new(),
-            probeprov: "profile".to_owned(),
-            probemod: String::new(),
-            probename: probename.clone(),
-            arg0: 0,
-            arg1: 0,
-            caller: 0,
-            caller_cut: None,
-            timestamp: base_ns.saturating_add(due),
-            stack: Vec::new(),
-            custom_fields: BTreeMap::new(),
-        };
-        state.fire_clauses(script, &ctx, names)?;
+        let ts = base_ns.saturating_add(due);
+        state.fire_tick_clauses(script, interval, ts, names, symbols)?;
         if state.exit_code.is_some() {
-            break;
+            return Ok(Some(ts));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum LockWaitsUsage {
+    Used,
+    Unused,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -508,19 +674,8 @@ enum FiredProbe {
     Tick { interval_ns: u64 },
     ThreadsWaits,
     ThreadsReady,
+    LockWaits,
     Custom { provider: String, place: String },
-}
-
-impl FiredProbe {
-    fn table_kind(&self) -> TableKind {
-        match self {
-            FiredProbe::Profile => TableKind::Profile,
-            FiredProbe::ThreadsWaits => TableKind::Waits,
-            FiredProbe::ThreadsReady => TableKind::Ready,
-            FiredProbe::Custom { .. } => TableKind::Custom,
-            FiredProbe::Begin | FiredProbe::End | FiredProbe::Tick { .. } => TableKind::Other,
-        }
-    }
 }
 
 fn probe_matches(spec: &ProbeSpec, fired: &FiredProbe) -> bool {
@@ -533,6 +688,7 @@ fn probe_matches(spec: &ProbeSpec, fired: &FiredProbe) -> bool {
         }
         (ProbeSpec::ThreadsWaits { .. } | ProbeSpec::ThreadsAll, FiredProbe::ThreadsWaits) => true,
         (ProbeSpec::ThreadsReady { .. } | ProbeSpec::ThreadsAll, FiredProbe::ThreadsReady) => true,
+        (ProbeSpec::LockWaits, FiredProbe::LockWaits) => true,
         (
             ProbeSpec::Custom { provider: sp, name },
             FiredProbe::Custom {
@@ -548,10 +704,17 @@ fn probe_matches(spec: &ProbeSpec, fired: &FiredProbe) -> bool {
             | ProbeSpec::ThreadsWaits { .. }
             | ProbeSpec::ThreadsReady { .. }
             | ProbeSpec::ThreadsAll
+            | ProbeSpec::LockWaits
             | ProbeSpec::Custom { .. },
             _,
         ) => false,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arg0Val {
+    Known(u64),
+    IdleUnknown,
 }
 
 struct EventCtx {
@@ -563,13 +726,37 @@ struct EventCtx {
     probeprov: String,
     probemod: String,
     probename: String,
-    arg0: u64,
-    arg1: u64,
+    arg0: Arg0Val,
+    lock_name: String,
+    caller_place: String,
     caller: u64,
     caller_cut: Option<Cut>,
     timestamp: u64,
     stack: Vec<String>,
     custom_fields: BTreeMap<String, FieldValue>,
+}
+
+impl EventCtx {
+    fn lifecycle(probe: FiredProbe, prov: &str, name: &str, timestamp: u64) -> Self {
+        Self {
+            probe,
+            cpu: 0,
+            tid: 0,
+            idle: 0,
+            probefunc: String::new(),
+            probeprov: prov.to_owned(),
+            probemod: String::new(),
+            probename: name.to_owned(),
+            arg0: Arg0Val::Known(0),
+            lock_name: String::new(),
+            caller_place: String::new(),
+            caller: 0,
+            caller_cut: None,
+            timestamp,
+            stack: Vec::new(),
+            custom_fields: BTreeMap::new(),
+        }
+    }
 }
 
 fn cut_label(cut: Cut) -> &'static str {
@@ -582,34 +769,58 @@ fn cut_label(cut: Cut) -> &'static str {
     }
 }
 
-fn resolve_call_name(call: Call, names: Option<&Names>) -> Vec<String> {
+fn resolve_call_frames(
+    call: Call,
+    names: Option<&Names>,
+    symbols: Option<&KernelSymbols>,
+) -> Vec<String> {
     if let Some(names) = names {
         let found = names.at(call);
         if !found.is_empty() {
-            return found.into_iter().map(|n| n.short().to_owned()).collect();
+            let raw = symbols.and_then(|s| s.raw_at(call.place()));
+            return found.into_iter().map(|n| format_named(&n, raw)).collect();
         }
     }
     vec!["<unresolved>".to_owned()]
 }
 
-fn resolve_va_name(va: KernelVa, names: Option<&Names>) -> String {
+fn resolve_va_name(va: KernelVa, names: Option<&Names>, symbols: Option<&KernelSymbols>) -> String {
     if va.0 == 0 {
         return "<none>".to_owned();
     }
     if let Some(names) = names {
         let found = names.at(Call::At(va));
         if let Some(first) = found.first() {
-            return first.short().to_owned();
+            let raw = symbols.and_then(|s| s.raw_at(va));
+            return format_named(first, raw);
         }
     }
     "<unresolved>".to_owned()
 }
 
+fn extract_caller(look: &Look) -> (u64, Option<Cut>) {
+    if let Some(&call) = look.stack.calls.get(1) {
+        let addr = if carrick_wire::wrong!(CallerIsOneByteOff) {
+            match call {
+                Call::At(va) | Call::BackTo(va) => va.0,
+            }
+        } else {
+            call.place().0
+        };
+        (addr, None)
+    } else if let StackEnd::Cut(cut) = look.stack.end {
+        (0, Some(cut))
+    } else {
+        (0, None)
+    }
+}
+
 fn look_to_ctx(
     look: &Look,
     timestamp_ns: u64,
-    sampled_rate: Option<RateHz>,
+    asked_rate: Option<RateHz>,
     names: Option<&Names>,
+    symbols: Option<&KernelSymbols>,
     strip_leading_frames: &[String],
 ) -> EventCtx {
     let cpu = look.cpu.map_or(-1, |c| i64::from(c.0));
@@ -619,7 +830,7 @@ fn look_to_ctx(
         .stack
         .calls
         .iter()
-        .flat_map(|call| resolve_call_name(*call, names))
+        .flat_map(|call| resolve_call_frames(*call, names, symbols))
         .collect();
     if !strip_leading_frames.is_empty() {
         let drop_count = stack
@@ -635,60 +846,56 @@ fn look_to_ctx(
     }
 
     let innermost_va = look.stack.calls.first().map_or(0, |c| c.place().0);
-    let (caller, caller_cut) = if let Some(c) = look.stack.calls.get(1) {
-        (c.place().0, None)
-    } else if let StackEnd::Cut(cut) = look.stack.end {
-        (0, Some(cut))
-    } else {
-        (0, None)
-    };
+    let (caller, caller_cut) = extract_caller(look);
 
-    let rate_suffix = sampled_rate.map_or_else(|| "*".to_owned(), |r| r.get().to_string());
-    let (probe, probeprov, probename, idle, arg0, arg1) = match look.state {
-        State::Idle => (
-            FiredProbe::Profile,
-            "profile",
-            format!("profile-{rate_suffix}"),
-            1,
-            0,
-            0,
-        ),
+    let rate_suffix = asked_rate.map_or_else(|| "*".to_owned(), |r| r.get().to_string());
+    let (probe, probeprov, probename, idle, arg0) = match look.state {
+        State::Idle => {
+            let idle_arg0 = if let Some(first) = look.stack.calls.first() {
+                Arg0Val::Known(first.place().0)
+            } else if carrick_wire::wrong!(IdleHasZeroArg0) {
+                Arg0Val::Known(0)
+            } else {
+                Arg0Val::IdleUnknown
+            };
+            (
+                FiredProbe::Profile,
+                "profile",
+                format!("profile-{rate_suffix}"),
+                1,
+                idle_arg0,
+            )
+        }
         State::InAProgram => (
             FiredProbe::Profile,
             "profile",
             format!("profile-{rate_suffix}"),
             0,
-            0,
-            1,
+            Arg0Val::Known(0),
         ),
         State::InTheKernel => (
             FiredProbe::Profile,
             "profile",
             format!("profile-{rate_suffix}"),
             0,
-            innermost_va,
-            0,
+            Arg0Val::Known(innermost_va),
         ),
         State::Sleeps => (
             FiredProbe::ThreadsWaits,
             "threads",
             format!("waits-{rate_suffix}"),
             0,
-            innermost_va,
-            0,
+            Arg0Val::Known(innermost_va),
         ),
         State::Ready => (
             FiredProbe::ThreadsReady,
             "threads",
             format!("ready-{rate_suffix}"),
             0,
-            innermost_va,
-            0,
+            Arg0Val::Known(innermost_va),
         ),
     };
 
-    // In DTrace, `probefunc` and `probemod` are empty for `profile:::` (and `threads:::`) probes;
-    // scripts resolve addresses with `func(arg0)` or `stack()`.
     EventCtx {
         probe,
         cpu,
@@ -699,7 +906,8 @@ fn look_to_ctx(
         probemod: String::new(),
         probename,
         arg0,
-        arg1,
+        lock_name: String::new(),
+        caller_place: String::new(),
         caller,
         caller_cut,
         timestamp: timestamp_ns,
@@ -712,6 +920,7 @@ fn look_to_ctx(
 enum Value {
     Int(i64),
     Uint(u64),
+    IdleUnknown,
     Str(String),
     Stack(Vec<String>),
 }
@@ -721,6 +930,7 @@ impl Value {
         match self {
             Value::Int(n) => Ok(*n != 0),
             Value::Uint(u) => Ok(*u != 0),
+            Value::IdleUnknown => Ok(false),
             Value::Str(s) => Ok(!s.is_empty()),
             Value::Stack(_) => Err(RuntimeError::eval(
                 line,
@@ -733,6 +943,7 @@ impl Value {
         match self {
             Value::Int(n) => Ok(*n),
             Value::Uint(u) => Ok(u64_to_i64_wrapping(*u)),
+            Value::IdleUnknown => Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU")),
             Value::Str(_) | Value::Stack(_) => {
                 Err(RuntimeError::eval(line, "expected an integer value"))
             }
@@ -743,6 +954,7 @@ impl Value {
         match self {
             Value::Int(n) => Ok(i64_to_u64_wrapping(*n)),
             Value::Uint(u) => Ok(*u),
+            Value::IdleUnknown => Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU")),
             Value::Str(_) | Value::Stack(_) => {
                 Err(RuntimeError::eval(line, "expected an integer value"))
             }
@@ -753,6 +965,7 @@ impl Value {
         match self {
             Value::Int(n) => KeyPart::Int(n),
             Value::Uint(u) => KeyPart::Uint(u),
+            Value::IdleUnknown => KeyPart::Idle,
             Value::Str(s) => KeyPart::Str(s),
             Value::Stack(frames) => KeyPart::Stack(frames),
         }
@@ -763,8 +976,11 @@ struct ExecState {
     kernel: KernelId,
     config: RunConfig,
     samples: SampleCounts,
-    duration: DurationNs,
+    duration: Option<DurationNs>,
+    rate_shortfall: Option<String>,
     cut_stacks: usize,
+    matched_events: usize,
+    filtered_events: usize,
     prints: Vec<String>,
     output_bytes: usize,
     output_truncated: bool,
@@ -777,13 +993,16 @@ struct ExecState {
 }
 
 impl ExecState {
-    fn new(kernel: KernelId, config: &RunConfig, lost: LostSummary) -> Self {
+    fn new(kernel: KernelId, config: &RunConfig, rate_shortfall: Option<String>) -> Self {
         Self {
             kernel,
             config: config.clone(),
             samples: SampleCounts::default(),
-            duration: DurationNs(0),
+            duration: None,
+            rate_shortfall,
             cut_stacks: 0,
+            matched_events: 0,
+            filtered_events: 0,
             prints: Vec::new(),
             output_bytes: 0,
             output_truncated: false,
@@ -792,7 +1011,7 @@ impl ExecState {
             tables: BTreeMap::new(),
             exit_code: None,
             timed_out: false,
-            lost,
+            lost: LostSummary::default(),
         }
     }
 
@@ -801,13 +1020,56 @@ impl ExecState {
         script: &Script,
         ctx: &EventCtx,
         names: Option<&Names>,
+        symbols: Option<&KernelSymbols>,
     ) -> Result<(), RuntimeError> {
         for clause in &script.clauses {
             if self.exit_code.is_some() {
                 break;
             }
             if clause.probes.iter().any(|p| probe_matches(p, &ctx.probe)) {
-                self.run_clause(clause, ctx, names)?;
+                self.run_clause(clause, ctx, names, symbols)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fires every clause matching `interval_ns`, giving each clause its OWN `probename` (so
+    /// `tick-1s` beside `tick-1000ms` both fire once per second and each sees its own name).
+    fn fire_tick_clauses(
+        &mut self,
+        script: &Script,
+        interval_ns: u64,
+        timestamp: u64,
+        names: Option<&Names>,
+        symbols: Option<&KernelSymbols>,
+    ) -> Result<(), RuntimeError> {
+        for clause in &script.clauses {
+            if self.exit_code.is_some() {
+                break;
+            }
+            let matched_name = clause.probes.iter().find_map(|p| match p {
+                ProbeSpec::Tick {
+                    interval,
+                    probename,
+                } if interval.as_nanos() == interval_ns => Some(probename.as_str()),
+                ProbeSpec::Begin
+                | ProbeSpec::End
+                | ProbeSpec::Profile { .. }
+                | ProbeSpec::Tick { .. }
+                | ProbeSpec::ThreadsWaits { .. }
+                | ProbeSpec::ThreadsReady { .. }
+                | ProbeSpec::ThreadsAll
+                | ProbeSpec::LockWaits
+                | ProbeSpec::Custom { .. } => None,
+            });
+            if let Some(probename) = matched_name {
+                let ctx = EventCtx::lifecycle(
+                    FiredProbe::Tick { interval_ns },
+                    "profile",
+                    probename,
+                    timestamp,
+                );
+                self.run_clause(clause, &ctx, names, symbols)?;
             }
         }
         Ok(())
@@ -818,10 +1080,11 @@ impl ExecState {
         script: &Script,
         ctx: &EventCtx,
         names: Option<&Names>,
+        symbols: Option<&KernelSymbols>,
     ) -> Result<(), RuntimeError> {
         for clause in &script.clauses {
             if clause.probes.iter().any(|p| probe_matches(p, &ctx.probe)) {
-                self.run_clause(clause, ctx, names)?;
+                self.run_clause(clause, ctx, names, symbols)?;
             }
         }
         Ok(())
@@ -832,32 +1095,35 @@ impl ExecState {
         clause: &Clause,
         ctx: &EventCtx,
         names: Option<&Names>,
+        symbols: Option<&KernelSymbols>,
     ) -> Result<(), RuntimeError> {
+        self.matched_events = self.matched_events.saturating_add(1);
         if let Some(pred) = &clause.predicate {
             let cond = if carrick_wire::wrong!(AConditionIsAlwaysTrue) {
                 true
             } else {
-                match eval_expr(pred, ctx, names, clause.line) {
+                match eval_expr(pred, ctx, names, symbols, clause.line) {
                     Ok(val) => val.as_truthy(clause.line)?,
                     Err(err) if err.is_clause_abort() => {
                         self.errors.push(err.to_string());
+                        self.filtered_events = self.filtered_events.saturating_add(1);
                         return Ok(());
                     }
                     Err(err) => return Err(err),
                 }
             };
             if !cond {
+                self.filtered_events = self.filtered_events.saturating_add(1);
                 return Ok(());
             }
         }
 
-        let kind = ctx.probe.table_kind();
         for stmt in &clause.body {
             match stmt {
                 Stmt::AggCount { name, keys, line } => {
                     let mut key_parts = Vec::with_capacity(keys.len());
                     for k in keys {
-                        match eval_expr(k, ctx, names, *line) {
+                        match eval_expr(k, ctx, names, symbols, *line) {
                             Ok(val) => key_parts.push(val.into_key_part()),
                             Err(err) if err.is_clause_abort() => {
                                 self.errors.push(err.to_string());
@@ -866,12 +1132,12 @@ impl ExecState {
                             Err(err) => return Err(err),
                         }
                     }
-                    self.record_count(name, kind, AggKey(key_parts));
+                    self.record_count(name, AggKey(key_parts));
                 }
                 Stmt::Printf { format, args, line } => {
                     let mut vals = Vec::with_capacity(args.len());
                     for a in args {
-                        match eval_expr(a, ctx, names, *line) {
+                        match eval_expr(a, ctx, names, symbols, *line) {
                             Ok(val) => vals.push(val),
                             Err(err) if err.is_clause_abort() => {
                                 self.errors.push(err.to_string());
@@ -890,7 +1156,7 @@ impl ExecState {
                     }
                 }
                 Stmt::Exit { code, line } => {
-                    let code = match eval_expr(code, ctx, names, *line) {
+                    let code = match eval_expr(code, ctx, names, symbols, *line) {
                         Ok(val) => val.as_int(*line)?,
                         Err(err) if err.is_clause_abort() => {
                             self.errors.push(err.to_string());
@@ -905,14 +1171,13 @@ impl ExecState {
         Ok(())
     }
 
-    fn record_count(&mut self, name: &AggName, kind: TableKind, key: AggKey) {
+    fn record_count(&mut self, name: &AggName, key: AggKey) {
         if !self.tables.contains_key(name) {
             self.table_order.push(name.clone());
             self.tables.insert(
                 name.clone(),
                 AggTable {
                     name: name.clone(),
-                    kind,
                     rows: BTreeMap::new(),
                     dropped: 0,
                 },
@@ -921,9 +1186,6 @@ impl ExecState {
         let Some(table) = self.tables.get_mut(name) else {
             return;
         };
-        if table.kind != kind {
-            table.kind = TableKind::Other;
-        }
         if let Some(count) = table.rows.get_mut(&key) {
             *count = count.saturating_add(1);
         } else if table.rows.len() < self.config.max_table_rows.0 {
@@ -933,23 +1195,51 @@ impl ExecState {
         }
     }
 
-    fn into_output(mut self) -> RunOutput {
+    fn into_output(mut self, lock_waits_usage: LockWaitsUsage) -> RunOutput {
+        let uses_lock_waits = matches!(lock_waits_usage, LockWaitsUsage::Used);
         let mut tables = Vec::with_capacity(self.table_order.len());
         for name in self.table_order {
             if let Some(table) = self.tables.remove(&name) {
                 tables.push(table);
             }
         }
+        let has_rows = tables.iter().any(|t| !t.rows.is_empty());
+        let empty_reason = if !has_rows && self.prints.is_empty() {
+            if uses_lock_waits && self.samples.lock_waits == 0 {
+                Some(format!(
+                    "0 of {} CPU samples were waiting on a spinlock",
+                    self.samples.profile
+                ))
+            } else if self.matched_events == 0 {
+                Some(format!(
+                    "0 of {} samples matched any probe in the script",
+                    self.samples.total
+                ))
+            } else if self.filtered_events == self.matched_events {
+                Some(format!(
+                    "all {} matched events were filtered out by predicates or errors",
+                    self.matched_events
+                ))
+            } else {
+                Some("no output or aggregation rows were produced".to_owned())
+            }
+        } else {
+            None
+        };
+
         RunOutput {
             kernel: self.kernel,
             samples: self.samples,
             duration: self.duration,
-            sampled_rate: self.config.sampled_rate,
+            asked_rate: self.config.facts.asked_rate,
+            reached_rate: self.config.facts.reached_rate,
+            rate_shortfall: self.rate_shortfall,
             cut_stacks: self.cut_stacks,
             prints: self.prints,
             output_truncated: self.output_truncated,
             errors: self.errors,
             tables,
+            empty_reason,
             exit_code: self.exit_code,
             timed_out: self.timed_out,
             max_table_rows: self.config.max_table_rows,
@@ -964,6 +1254,7 @@ fn eval_expr(
     expr: &Expr,
     ctx: &EventCtx,
     names: Option<&Names>,
+    symbols: Option<&KernelSymbols>,
     line: Line,
 ) -> Result<Value, RuntimeError> {
     match expr {
@@ -978,8 +1269,12 @@ fn eval_expr(
             Var::Probeprov => Ok(Value::Str(ctx.probeprov.clone())),
             Var::Probemod => Ok(Value::Str(ctx.probemod.clone())),
             Var::Probename => Ok(Value::Str(ctx.probename.clone())),
-            Var::Arg0 => Ok(Value::Uint(ctx.arg0)),
-            Var::Arg1 => Ok(Value::Uint(ctx.arg1)),
+            Var::Lock => Ok(Value::Str(ctx.lock_name.clone())),
+            Var::CallerPlace => Ok(Value::Str(ctx.caller_place.clone())),
+            Var::Arg0 => match ctx.arg0 {
+                Arg0Val::Known(v) => Ok(Value::Uint(v)),
+                Arg0Val::IdleUnknown => Ok(Value::IdleUnknown),
+            },
             Var::Caller => {
                 if let Some(cut) = ctx.caller_cut {
                     return Err(RuntimeError::eval(
@@ -999,8 +1294,8 @@ fn eval_expr(
             Ok(Value::Stack(frames))
         }
         Expr::Func(addr_expr) => {
-            let raw = eval_expr(addr_expr, ctx, names, line)?.as_u64(line)?;
-            Ok(Value::Str(resolve_va_name(KernelVa(raw), names)))
+            let raw = eval_expr(addr_expr, ctx, names, symbols, line)?.as_u64(line)?;
+            Ok(Value::Str(resolve_va_name(KernelVa(raw), names, symbols)))
         }
         Expr::Field(name) => match ctx.custom_fields.get(name) {
             Some(FieldValue::Int(n)) => Ok(Value::Int(*n)),
@@ -1012,44 +1307,66 @@ fn eval_expr(
             )),
         },
         Expr::Unary(op, inner) => {
-            let val = eval_expr(inner, ctx, names, line)?;
+            let val = eval_expr(inner, ctx, names, symbols, line)?;
             match op {
                 UnaryOp::Not => Ok(Value::Int(i64::from(!val.as_truthy(line)?))),
                 UnaryOp::Neg => match val {
                     Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
                     Value::Uint(u) => Ok(Value::Uint(u.wrapping_neg())),
+                    Value::IdleUnknown => {
+                        Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
+                    }
                     Value::Str(_) | Value::Stack(_) => {
                         Err(RuntimeError::eval(line, "expected an integer value"))
                     }
                 },
-                UnaryOp::Pos => Ok(val),
+                UnaryOp::Pos => match val {
+                    Value::IdleUnknown => {
+                        Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
+                    }
+                    other @ (Value::Int(_) | Value::Uint(_) | Value::Str(_) | Value::Stack(_)) => {
+                        Ok(other)
+                    }
+                },
             }
         }
         Expr::Binary(BinOp::And, lhs, rhs) => {
-            if !eval_expr(lhs, ctx, names, line)?.as_truthy(line)? {
+            if !eval_expr(lhs, ctx, names, symbols, line)?.as_truthy(line)? {
                 return Ok(Value::Int(0));
             }
             Ok(Value::Int(i64::from(
-                eval_expr(rhs, ctx, names, line)?.as_truthy(line)?,
+                eval_expr(rhs, ctx, names, symbols, line)?.as_truthy(line)?,
             )))
         }
         Expr::Binary(BinOp::Or, lhs, rhs) => {
-            if eval_expr(lhs, ctx, names, line)?.as_truthy(line)? {
+            if eval_expr(lhs, ctx, names, symbols, line)?.as_truthy(line)? {
                 return Ok(Value::Int(1));
             }
             Ok(Value::Int(i64::from(
-                eval_expr(rhs, ctx, names, line)?.as_truthy(line)?,
+                eval_expr(rhs, ctx, names, symbols, line)?.as_truthy(line)?,
             )))
         }
         Expr::Binary(op, lhs, rhs) => {
-            let left = eval_expr(lhs, ctx, names, line)?;
-            let right = eval_expr(rhs, ctx, names, line)?;
+            let left = eval_expr(lhs, ctx, names, symbols, line)?;
+            let right = eval_expr(rhs, ctx, names, symbols, line)?;
             eval_binary(*op, left, right, line)
         }
     }
 }
 
 fn eval_binary(op: BinOp, left: Value, right: Value, line: Line) -> Result<Value, RuntimeError> {
+    if matches!(left, Value::IdleUnknown) || matches!(right, Value::IdleUnknown) {
+        return match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                Ok(Value::Int(0))
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
+            }
+            BinOp::And | BinOp::Or => Err(RuntimeError::eval(line, "unexpected logical op")),
+        };
+    }
+
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => eval_signed(op, a, b, line),
         (Value::Uint(a), Value::Uint(b)) => eval_unsigned(op, a, b, line),
@@ -1160,6 +1477,9 @@ fn format_printf(format: &str, args: &[Value], line: Line) -> Result<String, Run
                     'd' | 'i' => match val {
                         Value::Int(n) => format!("{n}"),
                         Value::Uint(u) => format!("{u}"),
+                        Value::IdleUnknown => {
+                            return Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"));
+                        }
                         Value::Str(_) | Value::Stack(_) => {
                             return Err(RuntimeError::eval(
                                 line,
@@ -1178,7 +1498,7 @@ fn format_printf(format: &str, args: &[Value], line: Line) -> Result<String, Run
                     }
                     's' => match val {
                         Value::Str(s) => escape_guest_text(s),
-                        Value::Int(_) | Value::Uint(_) | Value::Stack(_) => {
+                        Value::Int(_) | Value::Uint(_) | Value::IdleUnknown | Value::Stack(_) => {
                             return Err(RuntimeError::eval(
                                 line,
                                 "printf '%s' requires a string argument",
@@ -1228,9 +1548,6 @@ fn format_unsigned_radix(
     radix: Radix,
     line: Line,
 ) -> Result<String, RuntimeError> {
-    // Real macOS dtrace (record 21): a 32-bit signed `int` like `-1` formats with `%u/%x/%X/%o`
-    // as 32-bit unsigned (`4294967295`, `ffffffff`, `FFFFFFFF`, `37777777777`). `uintptr_t`
-    // (`Value::Uint`) and `l`/`ll`-qualified values format as 64-bit unsigned.
     let v: u64 = match val {
         Value::Int(n) => match width {
             IntWidth::Default32 if i32::try_from(*n).is_ok() => {
@@ -1239,6 +1556,9 @@ fn format_unsigned_radix(
             IntWidth::Default32 | IntWidth::Long64 => i64_to_u64_wrapping(*n),
         },
         Value::Uint(u) => *u,
+        Value::IdleUnknown => {
+            return Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"));
+        }
         Value::Str(_) | Value::Stack(_) => {
             return Err(RuntimeError::eval(
                 line,
@@ -1323,22 +1643,35 @@ pub(crate) fn escape_guest_text(input: &str) -> String {
     out
 }
 
-fn summarize_lost(looks: &Looks) -> LostSummary {
-    let mut summary = LostSummary {
-        total: looks.lost.len(),
-        ..LostSummary::default()
-    };
+fn summarize_lost(looks: &Looks, cutoff: Option<Ticks>) -> LostSummary {
+    let mut summary = LostSummary::default();
     for entry in &looks.lost {
+        if let Some(end) = cutoff
+            && entry.asked > end
+        {
+            continue;
+        }
+        summary.total = summary.total.saturating_add(1);
         match &entry.why {
-            Why::Cpu(_, Missed::Late) => summary.cpu_late = summary.cpu_late.saturating_add(1),
+            Why::Cpu(_, Missed::Late) => {
+                summary.cpu_late = summary.cpu_late.saturating_add(1);
+                summary.known_total = summary.known_total.saturating_add(1);
+            }
             Why::Cpu(_, Missed::NotRunning) => {
                 summary.cpu_not_running = summary.cpu_not_running.saturating_add(1);
+                summary.known_total = summary.known_total.saturating_add(1);
             }
             Why::Cpu(_, Missed::Refused(_)) => {
                 summary.cpu_refused = summary.cpu_refused.saturating_add(1);
+                summary.known_total = summary.known_total.saturating_add(1);
             }
-            Why::Moved(_) => summary.moved = summary.moved.saturating_add(1),
-            Why::ListChanged => summary.list_changed = summary.list_changed.saturating_add(1),
+            Why::Moved(_) => {
+                summary.moved = summary.moved.saturating_add(1);
+                summary.known_total = summary.known_total.saturating_add(1);
+            }
+            Why::ListChanged => {
+                summary.list_changed = summary.list_changed.saturating_add(1);
+            }
             Why::TooManyThreads => {
                 summary.too_many_threads = summary.too_many_threads.saturating_add(1);
             }
@@ -1356,6 +1689,15 @@ fn ticks_to_ns(ticks: Ticks, hz: NonZeroU64) -> u64 {
         .and_then(|n| n.checked_div(u128::from(hz.get())))
         .and_then(|n| u64::try_from(n).ok())
         .unwrap_or(u64::MAX)
+}
+
+fn ns_to_ticks(ns: u64, hz: NonZeroU64) -> Ticks {
+    let t = u128::from(ns)
+        .checked_mul(u128::from(hz.get()))
+        .and_then(|n| n.checked_div(1_000_000_000))
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(u64::MAX);
+    Ticks(t)
 }
 
 fn u64_to_i64_wrapping(v: u64) -> i64 {
