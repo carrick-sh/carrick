@@ -1,7 +1,7 @@
 {
   "program": "mremapshrink",
   "arch": "aarch64",
-  "program_sha256": "cc134da2c1a147d9c32859a7133b546cecdef7f62e87b8b27c84644ad6e282de",
+  "program_sha256": "dd58520ebc58324f6e125e38994c113bf1c48b843b9dff036fee14693fe011d3",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "3a3f890d9244aca47da06df71df00dbf00eb21190aa2fc4a4e0923f9084d2ac3",
+    "by_sha256": "e3cc19f0a369cf82ba34b385623b05d6a8192d36d7fcc62ec6ffa757f218a28c",
     "noticed": [
       64,
       73,

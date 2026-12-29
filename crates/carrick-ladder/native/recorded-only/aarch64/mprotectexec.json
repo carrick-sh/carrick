@@ -1,7 +1,7 @@
 {
   "program": "mprotectexec",
   "arch": "aarch64",
-  "program_sha256": "a7b1aa6948ef920f916fe7f6757dbd11e396ebd180b6c6dc079275412c7f94a3",
+  "program_sha256": "27d72f35bcddbf030dd9dc2dc14d9e144163fa61ce69b52ac9c606663e3f2a83",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "cf3ff560afa6eb47db348c5eea912f6432be7aa1f8a2b1c62bb096de15840cb0",
+    "by_sha256": "14b268e276f4cc37a9602ab99ef3b2932dcb9c414bc83335332a820cfff9ec08",
     "noticed": [
       64,
       73,
