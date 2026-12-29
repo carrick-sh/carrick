@@ -6108,6 +6108,38 @@ fn a_page_comes_back_into_a_pocket() {
     })
 }
 
+/// A refill takes pages that somebody has had, side by side or not. Otherwise a machine whose free pages lie one by one goes on to new memory each
+/// time, and its host has to find memory for all of that.
+#[test]
+fn a_refill_takes_used_pages_first() {
+    alone("a_refill_takes_used_pages_first", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let take = |cx: &mut Cx| frames.take(&mut cx.at).expect("there is memory");
+            let mut pages: Vec<_> = (0..24).map(|_| Some(take(cx))).collect();
+            let gone: Vec<_> = pages
+                .iter_mut()
+                .step_by(2)
+                .filter_map(Option::take)
+                .collect();
+            let was: Vec<_> = gone.iter().map(|page| page.frame()).collect();
+            drop(gone);
+            cx.drain();
+            OneEach::set_pocket_limit(Pages(8));
+            let (eight, holds) = OneEach::holds_of(|| (0..8).map(|_| take(cx)).collect::<Vec<_>>());
+            let used = (eight.iter()).filter(|page| was.contains(&page.frame()));
+            assert_eq!(used.count(), 8, "pages that somebody has had");
+            assert_eq!(holds, 1, "holds for eight that aren't neighbours");
+            assert_eq!(finding(cx), Ok(()), "after such a refill");
+            drop((eight, pages));
+            cx.drain();
+            frames.empty_pocket(&mut cx.at.lend());
+            OneEach::set_pocket_limit(Pages(0));
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
 /// While memory is short, a page that comes back goes to all, and no CPU keeps it. So a program that takes the last page and gives it back, over
 /// and over, asks each CPU for its pocket once at most, and not each time. A CPU that has a pocket already keeps that until somebody asks.
 #[test]
