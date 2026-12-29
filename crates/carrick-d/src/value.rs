@@ -239,7 +239,12 @@ pub(crate) fn printed(format: &[PrintfChunk], args: &[Value]) -> Result<String, 
             ('o', _) => format!("{:o}", arg.bits()?),
             ('c', _) => {
                 let byte = arg.exact()?.rem_euclid(256);
-                char::from(u8::try_from(byte).map_err(|_| Stop::Types)?).to_string()
+                let one = char::from(u8::try_from(byte).map_err(|_| Stop::Types)?);
+                if wrong!(ANumberMakesAControlCharacter) {
+                    one.to_string()
+                } else {
+                    escaped(&one.to_string())
+                }
             }
             _ => return Err(Stop::Types),
         };

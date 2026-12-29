@@ -245,12 +245,11 @@ mod at_the_cpus {
     /// Two programs that want the kernel's lock at once: from now on, one has it for good, and the other waits.
     fn one_waits(all: &Watched) -> [impl Sized; 2] {
         let programs = [(); 2].map(|()| all.machine.run(jams()).expect("a launch"));
-        // Before both are there, nobody waits for longer than a moment.
+        // The second one goes to `wants_the_lock` only when the first one has the lock. Whoever is there and doesn't wait yet isn't enough.
         all.until(|| {
-            all.at_cpus().seen.iter().any(|look| {
-                let functions = functions(&all.names, look);
-                short(&functions).contains(&"wants_the_lock")
-            })
+            let found = waiters(&all.at_cpus(), &all.names, 1);
+            let mut by = found.by.keys();
+            by.any(|by| short(&by.callers) == ["wants_the_lock"])
         });
         programs
     }

@@ -111,4 +111,10 @@ carrick_wire::mistakes! {
     EndHasTheLastSamplesTime => ["carrick-d what_is_lost_after_the_end_doesnt_count" says "the time of END"];
     /// The end of a line, and a backslash with an n after it.
     TwoTextsLookTheSame => ["carrick-d a_text_does_nothing_to_a_terminal" says "two texts"];
+    /// `%c` with 27 begins an order to the terminal.
+    ANumberMakesAControlCharacter => ["carrick-d a_text_does_nothing_to_a_terminal" says "a number"];
+    /// A clause's turn would have come twice after the end, at one sample, and the answer says once.
+    OnlyOneTurnIsOver => ["carrick-ladder whoever_waits_counts_also_when_the_script_ends_there" says "both of its turns"];
+    /// The host's clock and the guest's counter differ a little, and a true number of rounds is refused.
+    TheTwoClocksAreOne => ["carrick-d a_faster_clock_is_no_wrong_number" says "two clocks"];
 }

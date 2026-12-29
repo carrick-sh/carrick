@@ -210,6 +210,12 @@ fn whoever_waits_counts_also_when_the_script_ends_there() {
         };
         assert_eq!(cpus.in_the_kernel, waited + not_known, "{script}");
     }
+    // One sample has two places of this clause, and the script is over before both.
+    let script = "profile-* { exit(0); }\nprofile-*, lock:::waits { @ = count(); }";
+    let says = asks(script, &ten, Some(&names)).unwrap().to_text();
+    let wanted =
+        "@ is empty: line 2: its place came 2 times, 2 times the script was over before its turn\n";
+    assert!(says.contains(wanted), "both of its turns: {says}");
     // The table has nothing, and says that its turn would have come.
     let script = "profile-* { exit(0); }\nlock:::waits { @ = count(); }";
     let says = asks(script, &ten, Some(&names)).unwrap().to_text();

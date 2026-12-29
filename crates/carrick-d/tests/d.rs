@@ -314,6 +314,14 @@ fn what_is_lost_after_the_end_doesnt_count() {
     assert_eq!(answer.run.length(), length, "the length until exit()");
     assert_eq!(answer.exit, Some(3));
     assert_eq!(answer.prints.concat(), "250", "the time of END");
+    // The limit ends it too, and that isn't the moment of any sample.
+    let limits = Limits {
+        time: DurationNs::from_millis(230),
+        ..Limits::default()
+    };
+    let ends = "END { printf(\"%d\", timestamp / 1000000); }";
+    let by_limit = runs(ends, &looks, threads(10, 9), &limits);
+    assert_eq!(by_limit.prints.concat(), "230", "the time of END");
     // In the middle of a round, the share is still that of the whole round: one of its three CPUs was lost.
     let first = runs(
         "profile-10 { exit(0); }",
@@ -642,6 +650,18 @@ fn looks_without_a_clock_say_what_isnt_known() {
         basis: length=not known (nobody looked by a clock), kernel=";
     let says = narrow(&answer.to_text());
     assert!(says.starts_with(wanted), "{says}");
+    // A CPU that was lost is said without a clock too. So is it if somebody had a clock and nobody knows how often they wanted to look.
+    looks.lost = vec![lost(100, Why::Cpu(CpuId(2), Missed::Late))];
+    let answer = runs("END { exit(0); }", &looks, rounds, &Limits::default());
+    let says = answer.to_text();
+    let missed = "missed: 1 of 7 CPU samples (14.3%): 1 late";
+    assert!(says.contains(missed), "lost without a clock: {says}");
+    looks.lost.clear();
+    let answer = runs("END { exit(0); }", &by_hand(), rounds, &Limits::default());
+    let says = answer.to_text();
+    let wanted =
+        "10.0 rounds a second, and how many were wanted isn't known (nobody looked by a clock)";
+    assert!(says.contains(wanted), "{says}");
     for text in [
         "BEGIN { printf(\"%d\", timestamp); }",
         "END { printf(\"%d\", timestamp); }",
@@ -1046,6 +1066,9 @@ fn a_text_does_nothing_to_a_terminal() {
         let says = narrow(&says);
         assert!(says.contains("a\\n 1\na\\\\n 1"), "two texts: {says}");
     }
+    let text = r#"BEGIN { printf("%c[31m %c %c%3c", 27, 10, 65, 92); }"#;
+    let of_numbers = runs(text, &by_hand(), threads(10, 3), &Limits::default());
+    assert_eq!(of_numbers.prints, [r"\x1b[31m \n A \\"], "a number");
     let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
     let rows = &json["tables"][0]["rows"];
     assert_eq!(
@@ -1249,6 +1272,20 @@ fn where_a_script_stops_is_where_its_run_ends() {
         assert_eq!(is, wanted, "what came until then: {text}");
     }
     // Rounds may have been left out before the first one, but none before anybody began.
+    // Somebody went to the threads between two rounds of the CPUs. That is no round of the CPUs.
+    looks.seen.push(on_no_cpu(150, 20, State::Sleeps));
+    let run = runs(
+        "END { exit(0); }",
+        &looks,
+        threads(20, 4),
+        &Limits::default(),
+    )
+    .run;
+    let Known::Is(cpus) = run.cpus() else {
+        panic!("somebody looked at CPUs")
+    };
+    assert_eq!(cpus.rounds_missed.of, Known::Is(3), "rounds of the CPUs");
+    looks.seen.pop();
     looks.lost = vec![lost(100, Why::LeftOut(4))];
     let says = runs(
         "BEGIN { exit(0); }",
@@ -1360,6 +1397,27 @@ fn rounds_of_threads_fit_the_looks() {
         says.contains("threads of 2 rounds"),
         "so many rounds: {says}"
     );
+}
+
+/// Whoever goes to the threads has the host's clock, and the looks have the guest's counter.
+#[test]
+fn a_faster_clock_is_no_wrong_number() {
+    let text = "BEGIN { exit(0); }";
+    // Ten seconds by one clock are 9.997 by the other. A tenth is the most that a host's clock is ever made faster.
+    for (ms, rounds, is_right) in [
+        (9997, 10_000, true),
+        (9997, 10_997, true),
+        (9997, 10_998, false),
+        (9997, 20_000, false),
+    ] {
+        let seen = Seen {
+            looks: &watched(ms, 10),
+            threads: threads(1000, rounds),
+            names: None,
+        };
+        let is = run(&parse(text).unwrap(), seen, &Limits::default());
+        assert_eq!(is.is_ok(), is_right, "two clocks: {rounds} in {ms} ms");
+    }
 }
 
 #[test]

@@ -145,13 +145,21 @@ fn fits(seen: Seen<'_>, clock: Clock) -> Result<(), Refused> {
     {
         // One more nanosecond, because the clock's ticks are rounded down.
         let time = u128::from(ended.saturating_sub(began)).saturating_add(1);
+        // Whoever goes to the threads does so by the host's clock, and this time is by the guest's counter. Nobody corrects the counter. The host's
+        // clock may be a tenth faster while somebody sets it right: `adjtimex` on Linux takes a tick of up to 1,100,000 / HZ microseconds, and
+        // chrony's manual gives the same limit, 100,000 ppm. macOS allows less. So more than this isn't a clock's doing.
+        let time = if wrong!(TheTwoClocksAreOne) {
+            time
+        } else {
+            time.saturating_add(time.div_ceil(10))
+        };
         let due = time.saturating_mul(u128::from(wanted.get()));
         let due = due.checked_div(1_000_000_000).unwrap_or(0);
         // The first one is due at once.
         let due = due.saturating_add(1);
         if rounds as u128 > due && !wrong!(AnyNumberOfRoundsWillDo) {
             return Err(Refused::looks(&format!(
-                "Somebody says that there were {rounds} rounds of threads, and {wanted} a second make no more than {due} in this time"
+                "Somebody says that there were {rounds} rounds of threads, and {wanted} a second make no more than {due} in this time, even by a clock that is a tenth faster"
             )));
         }
     }
@@ -613,7 +621,11 @@ impl<'a> Run<'a> {
             }
             more(&mut ready.tries.came);
             if self.exit.is_some() && !is_the_end {
-                more(&mut ready.tries.over);
+                if wrong!(OnlyOneTurnIsOver) {
+                    ready.tries.over = 1;
+                } else {
+                    more(&mut ready.tries.over);
+                }
                 if wrong!(WhoseTurnNeverCameIsntCounted) {
                     ready.tries = Tries::new(clause.line);
                 }

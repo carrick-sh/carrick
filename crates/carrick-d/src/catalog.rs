@@ -216,8 +216,9 @@ Numbers:
   dtrace shows its lower bits there, as if nothing were wrong
   Next to a number without a sign, a comparison takes the other one without a sign too, as in C: -1 < tid never holds
 Texts:
-  A control character in one is written as \\n, \\t or \\x1b, by %s and in a table's keys, and a backslash as two of them.
-  So no text does anything to a terminal, and two different ones never look the same. dtrace writes them as they are
+  A control character is written as \\n, \\t or \\x1b, by %s and %c and in a table's keys, and a backslash as two of them.
+  So nothing that a script finds does anything to a terminal. dtrace writes them as they are, and so do we what stands in printf's own format
+  Two different keys never look the same, but for spaces at the end of one. Those can be seen in JSON
 ";
 
 /// All of it, for people.
