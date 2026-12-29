@@ -3,15 +3,19 @@
 //! ```sh
 //! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4
 //! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4 --script=crates/carrick-d/scripts/thread-waits.d
-//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4 --kernel=FILE --cpus=8 --runs=5 --a-second=99 --callers=4
+//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4 --kernel=FILE --cpus=8 --runs=5 --a-second=99 --callers=4 --limit=60
+//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- --program=FILE ITS ARGUMENTS
 //! ```
+//!
+//! It takes one of the programs that `against-docker` times, by its name. With `--program=FILE` it takes any other one that needs no library, and then
+//! the words are its arguments. A program that still runs after `--limit` seconds is ended, and the answer is about the time until then.
 //!
 //! It builds this tree's kernel with its names, or takes the one in a file that `kernel-with-names` has made. A question of your own is a small script
 //! in D (`carrick-d`), and then each run shows the script's answer instead. It goes to the threads too if the script wants to know of them.
 //!
 //! Each run has a new machine. With `--a-second=0` nobody asks, and it only says how long each run took. So two kernels can be compared.
 //!
-//! **It says for how long, and never how often.** All CPUs are asked at once and each answers a little later than the
+//! **The looks say for how long, and never how often.** How often threads left their CPU is the kernel's own count, for all of the machine's life. All CPUs are asked at once and each answers a little later than the
 //! next, so nobody can say here who had the lock while another one waited. And one that stands for a look with the lock in its hands keeps the
 //! others waiting for as long.
 //!
@@ -25,7 +29,7 @@ use carrick_ladder::{
     look_cost::{Beat, Rate},
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
-    run::{launch_timed, status},
+    run::{launch_file, launch_timed, status},
     times::MEMORY,
 };
 use carrick_look::{
@@ -33,13 +37,15 @@ use carrick_look::{
 };
 use carrick_machine::Sees;
 use carrick_sync::has_locks_apart;
+use carrick_wire::Count;
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
     env,
     error::Error,
-    fs,
+    fs, io,
     num::{NonZeroU32, NonZeroUsize},
+    path::Path,
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, channel},
@@ -52,9 +58,37 @@ type Fails<T> = Result<T, Box<dyn Error>>;
 /// Whoever hasn't come up by then hangs.
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// What runs on the machine.
+enum Runs {
+    Timed(Timed),
+    File {
+        name: String,
+        bytes: Vec<u8>,
+        args: Vec<String>,
+    },
+}
+impl Runs {
+    fn name(&self) -> &str {
+        match self {
+            Runs::Timed(timed) => timed.name,
+            Runs::File { name, .. } => name,
+        }
+    }
+    fn launch(&self) -> io::Result<LaunchSpec> {
+        match self {
+            Runs::Timed(timed) => launch_timed(timed),
+            Runs::File { name, bytes, args } => {
+                let args: Vec<_> = args.iter().map(String::as_str).collect();
+                Ok(launch_file(bytes.clone(), name, &args))
+            }
+        }
+    }
+}
 struct Asked {
     kernel: Vec<u8>,
-    timed: Timed,
+    program: Runs,
+    /// Whoever still runs then is ended.
+    limit: Duration,
     cpus: u32,
     runs: u32,
     /// `None` if nobody asks.
@@ -64,8 +98,9 @@ struct Asked {
 }
 impl Asked {
     fn new() -> Fails<Asked> {
-        let (mut cpus, mut runs, mut callers) = (8, None, 4);
-        let (mut kernel, mut script) = (None, None);
+        let (mut cpus, mut runs, mut callers) = (8, None, None);
+        let (mut kernel, mut script, mut program) = (None, None, None);
+        let mut limit = 60;
         let mut a_second = NonZeroU32::new(99);
         let mut words = Vec::new();
         for word in env::args().skip(1) {
@@ -73,30 +108,69 @@ impl Asked {
                 Some(("--cpus", number)) => cpus = number.parse()?,
                 Some(("--runs", number)) => runs = Some(number.parse()?),
                 Some(("--a-second", number)) => a_second = NonZeroU32::new(number.parse()?),
-                Some(("--callers", number)) => callers = number.parse()?,
+                Some(("--callers", number)) => callers = Some(number.parse()?),
+                Some(("--limit", seconds)) => limit = seconds.parse()?,
+                Some(("--program", file)) => program = Some(file.to_owned()),
                 Some(("--kernel", file)) => kernel = Some(fs::read(file)?),
                 Some(("--script", file)) => script = Some(parse(&fs::read_to_string(file)?)?),
                 _ => words.push(word),
             }
         }
-        let [name] = &words[..] else {
-            return Err("this takes a program, and behind it what its first page says".into());
-        };
-        if script.is_some() && a_second.is_none() {
-            return Err("a script has nothing to say if nobody asks the CPUs".into());
+        // All that can't be is refused here, before anybody builds a kernel or waits for a program.
+        if runs == Some(0) {
+            return Err("with --runs=0 nothing would run".into());
         }
-        let mut all = TIMED.iter().chain(MEASURED);
-        let timed = all.find(|timed| timed.name == name);
-        let timed = *timed.ok_or_else(|| format!("{name} is none of the timed programs"))?;
+        if limit == 0 {
+            return Err("with --limit=0 no program would run".into());
+        }
+        if a_second.is_some_and(|rate| Rate(rate.get()) > Rate::MOST) {
+            return Err(format!("--a-second: at most {}", Rate::MOST.0).into());
+        }
+        if let Some(script) = &script {
+            let Some(a_second) = a_second else {
+                return Err("a script has nothing to say if nobody asks the CPUs".into());
+            };
+            script.fits(RoundsASecond(a_second))?;
+            if callers.is_some() {
+                return Err(
+                    "--callers is for the answer without a script. A script says `caller` itself"
+                        .into(),
+                );
+            }
+        }
+        let program = match (program, &words[..]) {
+            (Some(file), args) => Runs::File {
+                name: Path::new(&file)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("--program wants a file with a name")?
+                    .to_owned(),
+                bytes: fs::read(&file).map_err(|why| format!("{file}: {why}"))?,
+                args: args.to_vec(),
+            },
+            (None, [name]) => {
+                let mut all = TIMED.iter().chain(MEASURED);
+                let timed = all.find(|timed| timed.name == name);
+                Runs::Timed(*timed.ok_or_else(|| {
+                    format!(
+                        "{name} is none of the timed programs. --program=FILE takes any other one"
+                    )
+                })?)
+            }
+            (None, _) => {
+                return Err("this takes a program, and behind it what its first page says".into());
+            }
+        };
         let ours = "carrick-kernel-linux";
         Ok(Asked {
             kernel: kernel.unwrap_or_else(|| build_kernel_with_names("release", ours, ours)),
-            timed,
+            program,
+            limit: Duration::from_secs(limit),
             cpus,
             // A script answers for each run by itself.
             runs: runs.unwrap_or(if script.is_some() { 1 } else { 5 }),
             a_second,
-            callers,
+            callers: callers.unwrap_or(4),
             script,
         })
     }
@@ -221,9 +295,12 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
         .ok_or("it has started, and has no inside")?;
     let looker = Looker::new(image, inside.ram().clone(), *inside.record())?;
     let looker = Arc::new(looker);
+    // Nobody looks at what it writes, but for its last words if it fails. However much that is, it never waits for a reader.
+    let words = Stdio::Captured { most: 1 << 12 };
     let launch = LaunchSpec {
-        stdout: Stdio::Piped,
-        ..launch_timed(&asked.timed)?
+        stdout: words,
+        stderr: words,
+        ..asked.program.launch()?
     };
     let (over, is_over) = channel::<()>();
     let asks = asked.a_second.map(|a_second| {
@@ -232,27 +309,51 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
         thread::spawn(move || asks(&inside, to, a_second, threads, &is_over))
     });
     let start = Instant::now();
-    let output = machine.run(launch).and_then(Running::wait_with_output)?;
+    let running = machine.run(launch)?;
+    let was_ended = ended_after(&running, asked.limit)?;
     let took = start.elapsed();
     drop(over);
-    let (watch, threads) = match asks.map(thread::JoinHandle::join) {
-        Some(asked) => {
-            let (watch, threads) = asked.map_err(|_| "whoever asks has panicked")??;
-            (Some(watch), threads)
-        }
-        None => (None, ThreadRounds::None),
-    };
+    let output = running.wait_with_output()?;
+    let asks = asks.map(thread::JoinHandle::join).transpose();
+    let asked_them = asks.map_err(|_| "whoever asks has panicked")?.transpose()?;
     // Only then has every CPU answered that was in the middle of it.
-    machine.shutdown(Duration::ZERO)?;
+    let counts = machine.shutdown_counted(Duration::ZERO)?;
+    let name = asked.program.name();
     let end = status(output.end);
-    if end != RecordStatus::Exited(0) {
-        return Err(format!("the program ended with {end:?}").into());
+    // It may have ended by itself in the last moment.
+    let was_ended = was_ended && !matches!(end, RecordStatus::Exited(_));
+    if !was_ended && end != RecordStatus::Exited(0) {
+        let said = [output.stdout.bytes, output.stderr.bytes].concat();
+        let said = String::from_utf8_lossy(&said).escape_debug().to_string();
+        return Err(format!("{name} ended with {end:?} and said \"{said}\"").into());
     }
+    println!("{name} took {:.3} s", took.as_secs_f64());
+    if was_ended {
+        println!(
+            "  it still ran after {} s and was ended then. --limit=SECONDS gives it longer",
+            asked.limit.as_secs()
+        )
+    }
+    let count = |what: Count| counts.kernel[what as usize];
+    println!(
+        "  the kernel's own counts: a thread slept or ended {} times, gave way {}, had used up its time {}. A CPU was woken or interrupted for a thread {} times",
+        count(Count::Slept),
+        count(Count::GaveWay),
+        count(Count::SliceEnd),
+        count(Count::Wake),
+    );
     let mut looks = looker.taken();
-    looks.watch = watch;
-    println!("{} took {:.3} s", asked.timed.name, took.as_secs_f64());
-    if let (Some(watch), Some(reached)) = (&looks.watch, looks.reached()) {
-        println!("  {reached:.1} rounds a second of {}", watch.wanted.0)
+    let mut threads = ThreadRounds::None;
+    if let Some(asked) = asked_them {
+        looks.watch = Some(asked.watch);
+        threads = asked.threads;
+        if asked.only_after_the_end {
+            println!(
+                "  it was over before the first round. All that follows is one round after its end, and says nothing about it"
+            )
+        } else if let Some(reached) = looks.reached() {
+            println!("  {reached:.1} rounds a second of {}", asked.wanted.0)
+        }
     }
     if let Some(script) = &asked.script {
         let names = KernelNames::of(image)?;
@@ -297,6 +398,31 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     }
     Ok(sums)
 }
+/// Waits for the program's end. If it still runs after `limit`, it is ended here, and that's `true`.
+fn ended_after(running: &Running, limit: Duration) -> Result<bool, carrick::Error> {
+    let (over, is_over) = channel::<()>();
+    thread::scope(|scope| {
+        let ends = scope.spawn(move || {
+            let late = is_over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+            if late {
+                running.kill()?
+            }
+            Ok(late)
+        });
+        let ended = running.wait();
+        drop(over);
+        let was_ended = ends.join().expect("it only waits");
+        ended.and(was_ended)
+    })
+}
+/// What whoever asks knows of its rounds.
+struct Rounds {
+    watch: Watch,
+    wanted: RoundsASecond,
+    threads: ThreadRounds,
+    /// The program was so short that no round was due while it ran.
+    only_after_the_end: bool,
+}
 /// Asks every CPU so many times a second, until `is_over`, and goes to the other `threads` right before if somebody wants to know of them.
 fn asks(
     inside: &Inside,
@@ -304,7 +430,7 @@ fn asks(
     a_second: NonZeroU32,
     threads: bool,
     is_over: &Receiver<()>,
-) -> Result<(Watch, ThreadRounds), String> {
+) -> Result<Rounds, String> {
     let now = || {
         let gone = || "the machine is gone".to_owned();
         inside.now().ok_or_else(gone)
@@ -314,7 +440,7 @@ fn asks(
     let mut beat = beat.ok_or_else(|| format!("at most {} a second", Rate::MOST.0))?;
     let began = now()?;
     let mut rounds = 0usize;
-    let mut asked = false;
+    let (mut asked, mut only_after_the_end) = (false, false);
     loop {
         let (wait, missed) = beat.wait(Instant::now());
         if missed > 0 {
@@ -326,6 +452,7 @@ fn asks(
             break;
         }
         asked = true;
+        only_after_the_end = over;
         if threads {
             looker.at_threads(now()?);
             rounds = rounds.saturating_add(1)
@@ -344,5 +471,10 @@ fn asks(
         began,
         ended,
     };
-    Ok((watch, threads))
+    Ok(Rounds {
+        watch,
+        wanted,
+        threads,
+        only_after_the_end,
+    })
 }

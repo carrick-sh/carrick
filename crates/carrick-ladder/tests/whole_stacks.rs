@@ -391,21 +391,41 @@ mod at_the_cpus {
         let kernel = build_kernel_with_names("release", ours, ours);
         std::fs::write(&file, kernel).expect("the kernel's file");
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts");
-        let asks = |more: &str| {
+        let run = |words: &[&str]| {
             let mut asks = Command::new(env!("CARGO_BIN_EXE_where-it-waits"));
-            asks.args(["pairs-1", "--cpus=2", more])
+            asks.args(words)
+                .arg("--cpus=2")
                 .arg(format!("--kernel={}", file.display()));
             let said = asks.output().expect("it runs");
             let text = [said.stdout, said.stderr].map(|text| String::from_utf8(text).unwrap());
-            assert!(said.status.success(), "{more}: {text:?}");
+            (said.status.success(), text)
+        };
+        let asks = |words: &[&str]| {
+            let (well, text) = run(words);
+            assert!(well, "{words:?}: {text:?}");
             text[0].clone()
         };
-        let script = |name: &str| asks(&format!("--script={}", scripts.join(name).display()));
-        let threads = script("thread-waits.d");
-        for wanted in ["\n@sleeps", "\nbasis: thread samples: sleeping="] {
-            assert!(threads.contains(wanted), "{wanted:?}: {threads}");
-        }
-        let locks = script("lock-waiters.d");
+        let number = |text: &str, before: &str| {
+            let (_, rest) = text
+                .split_once(before)
+                .unwrap_or_else(|| panic!("{before:?}: {text}"));
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().expect("a number")
+        };
+        let by = |name: &str| format!("--script={}", scripts.join(name).display());
+        let threads = asks(&["pairs-1", &by("thread-waits.d")]);
+        // Two threads wake each other all the time, and the first one waits for both.
+        let sleeping = number(&threads, "\nbasis: thread samples: sleeping=");
+        assert!(sleeping > 0, "nobody was seen asleep: {threads}");
+        let (_, rows) = threads
+            .split_once("\n@sleeps\n")
+            .expect("a table with rows");
+        let row = rows.lines().next().expect("a row");
+        let count = row.split_whitespace().last().expect("its count");
+        assert!(count.parse::<u64>().is_ok_and(|n| n > 0), "{threads}");
+        let slept = number(&threads, "a thread slept or ended ");
+        assert!(slept > 3, "the kernel counts them itself: {threads}");
+        let locks = asks(&["pairs-1", &by("lock-waiters.d")]);
         for wanted in [
             "\n@waiters",
             "\nbasis: lock_waits=",
@@ -413,7 +433,46 @@ mod at_the_cpus {
         ] {
             assert!(locks.contains(wanted), "{wanted:?}: {locks}");
         }
-        let without = asks("--runs=1");
+        let without = asks(&["pairs-1", "--runs=1"]);
         assert!(without.contains("by who wanted it:"), "{without}");
+
+        // Any program will do, and one that would go on for hours is ended.
+        let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs");
+        let file = |name| format!("--program={}", programs.join(name).display());
+        let long = asks(&[
+            &file("bytes_alone.x86_64"),
+            "90000000000 1",
+            "--limit=1",
+            "--runs=1",
+        ]);
+        for wanted in [
+            "bytes_alone.x86_64 took ",
+            "it still ran after 1 s and was ended then",
+            "by who wanted it:",
+        ] {
+            assert!(long.contains(wanted), "{wanted:?}: {long}");
+        }
+        // This one ends at once, and the first round is due after a second.
+        let short = asks(&[&file("null.x86_64"), "--a-second=1", "--runs=1"]);
+        assert!(
+            short.contains("it was over before the first round"),
+            "{short}"
+        );
+        assert!(!short.contains("rounds a second of"), "{short}");
+
+        // What can't be is said before anything runs.
+        let waits = by("thread-waits.d");
+        for (words, wanted) in [
+            (&["pairs-1", "--runs=0"][..], "nothing would run"),
+            (&["pairs-1", "--limit=0"], "no program would run"),
+            (&["pairs-1", "--a-second=20000"], "at most 10000"),
+            (&["pairs-1", &waits, "--callers=2"], "without a script"),
+            (&["pairs-1", &waits, "--a-second=0"], "nobody asks the CPUs"),
+            (&["no-such"], "--program=FILE takes any other one"),
+        ] {
+            let (well, [out, err]) = run(words);
+            assert!(!well && err.contains(wanted), "{words:?}: {err}");
+            assert_eq!(out, "", "{words:?}: nothing has begun");
+        }
     }
 }

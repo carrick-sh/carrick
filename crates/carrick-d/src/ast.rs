@@ -1,5 +1,5 @@
 //! What a script says once it is read, the numbers it uses, and why it was refused.
-use crate::catalog::Place;
+use crate::{Known, catalog::Place, run::same_rate};
 use carrick_look::RoundsASecond;
 use std::fmt;
 
@@ -145,6 +145,21 @@ impl Script {
                     | ProbeSpec::ThreadsAll
             )
         })
+    }
+    /// Whether looks with this rate can answer it. If it names another one, [`run`](crate::run) would refuse it too, but only after the looks.
+    pub fn fits(&self, looks: RoundsASecond) -> Result<(), Refused> {
+        for clause in &self.clauses {
+            for probe in &clause.probes {
+                if let ProbeSpec::Profile { rate }
+                | ProbeSpec::ThreadsWaits { rate }
+                | ProbeSpec::ThreadsReady { rate } = probe
+                {
+                    let name = probe.to_string();
+                    same_rate(clause.line, &name, *rate, Known::Is(looks))?
+                }
+            }
+        }
+        Ok(())
     }
 }
 

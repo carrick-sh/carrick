@@ -124,7 +124,7 @@ fn whole(wanted: &str) -> String {
     format!(
         "{wanted}\n\
          basis: CPU samples=6, 10.0 rounds a second of 10\n\
-         basis: thread samples: sleeping=6, ready=3, on a CPU=0, 10.0 rounds a second of 10\n\
+         basis: thread samples: sleeping=6, ready=3, on a CPU or not started=0, 10.0 rounds a second of 10\n\
          basis: length=0.300s, kernel={zeros}"
     )
 }
@@ -439,7 +439,7 @@ fn whoever_has_a_cpu_is_only_counted() {
     let says = narrow(&answer.to_text());
     let rows = "@\nready-10 3\nwaits-10 6\nmissed: 1 of 12 thread samples (8.3%)";
     assert!(says.starts_with(rows), "threads on no CPU: {says}");
-    let counted = "sleeping=6, ready=3, on a CPU=2,";
+    let counted = "sleeping=6, ready=3, on a CPU or not started=2,";
     assert!(says.contains(counted), "who had a CPU: {says}");
     let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
     assert_eq!(json["threads"]["on_a_cpu"], 2);
@@ -594,7 +594,7 @@ fn each_rate_is_said() {
     // Three rounds in 0.3 s, and 40 a second were wanted. The threads had six, at a rate of their own.
     let cpus = "warning: more than 5% fewer rounds than wanted\nbasis: CPU samples=6, 10.0 rounds a second of 40";
     assert!(says.contains(cpus), "the rate that was reached: {says}");
-    let own = "basis: thread samples: sleeping=6, ready=3, on a CPU=0, 20.0 rounds a second of 20";
+    let own = "basis: thread samples: sleeping=6, ready=3, on a CPU or not started=0, 20.0 rounds a second of 20";
     assert!(says.contains(own), "the threads' own rate: {says}");
     let answer = runs(text, &looks, threads(20, 3), &Limits::default());
     let says = narrow(&answer.to_text());
@@ -684,7 +684,7 @@ fn looks_without_a_clock_say_what_isnt_known() {
     );
     let wanted = "@\n0 3\n1 3\n\
         basis: CPU samples=6, rounds a second not known (nobody looked by a clock)\n\
-        basis: thread samples: sleeping=6, ready=3, on a CPU=0, rounds a second not known (nobody looked by a clock)\n\
+        basis: thread samples: sleeping=6, ready=3, on a CPU or not started=0, rounds a second not known (nobody looked by a clock)\n\
         basis: length=not known (nobody looked by a clock), kernel=";
     let says = narrow(&answer.to_text());
     assert!(says.starts_with(wanted), "{says}");
@@ -720,6 +720,24 @@ fn looks_without_a_clock_say_what_isnt_known() {
     }
 }
 
+/// Whoever is about to look asks this first, so nobody waits for looks that can't answer.
+#[test]
+fn a_rate_that_wont_do_is_known_before_the_looks() {
+    let fits = |text: &str| {
+        let script = parse(text).expect("it can be read");
+        script.fits(a_second(10)).map_err(|why| why.to_string())
+    };
+    for place in ["profile", "threads:::waits", "threads:::ready"] {
+        for rate in ["10", "*"] {
+            assert_eq!(fits(&format!("{place}-{rate} {{ @ = count(); }}")), Ok(()));
+        }
+        let why = fits(&format!("BEGIN {{ }} {place}-99 {{ @ = count(); }}"));
+        let why = why.expect_err(place);
+        let wanted = "the script wants 99 a second, and these looks have 10";
+        assert!(why.contains(wanted), "{place}: {why}");
+    }
+    assert_eq!(fits("tick-1s { exit(0); } lock:::waits { }"), Ok(()));
+}
 #[test]
 fn looks_that_cant_answer_are_refused() {
     let looks = by_hand();
@@ -821,7 +839,7 @@ fn looks_that_cant_answer_are_refused() {
         "{says}"
     );
     assert!(
-        says.contains("sleeping=0, ready=0, on a CPU=0, 10.0 rounds a second of 10"),
+        says.contains("sleeping=0, ready=0, on a CPU or not started=0, 10.0 rounds a second of 10"),
         "{says}"
     );
 }

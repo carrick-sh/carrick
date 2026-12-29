@@ -242,7 +242,7 @@ fn somebody_looked(line: Line, name: &str, at: &str, rounds: usize) -> Result<()
         &format!("nobody looked at {at}"),
     ))
 }
-fn same_rate(
+pub(crate) fn same_rate(
     line: Line,
     name: &str,
     asked: Option<RoundsASecond>,

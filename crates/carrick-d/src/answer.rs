@@ -302,7 +302,7 @@ impl Answer {
                 let on_a_cpu = threads.on_a_cpu;
                 let rate = rate(&threads.rate);
                 format!(
-                    "thread samples: sleeping={sleeping}, ready={ready}, on a CPU={on_a_cpu}, {rate}"
+                    "thread samples: sleeping={sleeping}, ready={ready}, on a CPU or not started={on_a_cpu}, {rate}"
                 )
             }
             Known::Not(why) => format!("thread samples: {why}"),
