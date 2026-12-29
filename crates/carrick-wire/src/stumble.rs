@@ -449,6 +449,7 @@ impl Row {
         match (first == word, any == word) {
             (true, true) => return self.all.store(0, Relaxed),
             (true, false) => self.first.store(any, Relaxed),
+            (false, true) if crate::wrong!(AnyMayBeTakenBack) => {}
             (false, true) => self.any.store(first, Relaxed),
             (false, false) => {}
         }
@@ -586,7 +587,8 @@ impl Stumbling {
                     word == at && (place.is_of_a_launch() || !crate::wrong!(OnlyLaunchesStumble));
                 its && self.now_it_is(Spots::AT, Spots::NOWHERE)
             }
-            // Only the control thread comes to a place twice.
+            // The control thread comes to a place twice, and so does a thread whose CPU was refused by an old entry: its next errand has that
+            // name again. But whoever is late waits for its end, and has no next errand.
             Spots::LATE => word == at,
             Spots::FROM => word == at && self.now_it_is(Spots::FROM, Spots::often(NonZeroU32::MIN)),
             often => Spots::one_in(often).is_some_and(|all| is_one_of(all.into(), word, at)),
@@ -776,6 +778,9 @@ mod build {
             self.before.store(errand.saturating_sub(1), Relaxed);
             let (last, its_steps) = &self.last;
             self.doing.store(last.load(Relaxed), Relaxed);
+            if wrong!(ARefusalResetsTheSteps) {
+                return;
+            }
             for (steps, last) in self.steps.iter().zip(its_steps) {
                 steps.store(last.load(Relaxed), Relaxed)
             }

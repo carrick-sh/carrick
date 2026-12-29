@@ -476,7 +476,8 @@ fn an_old_entry_moves_no_name() {
     // Behind what `getrusage` writes, as above.
     const ITS_NUMBER: u32 = GIVES + 0x100;
     const BESIDE_IT: u32 = FAR as u32 + PAGE as u32;
-    const NEW: u32 = BESIDE_IT + PAGE as u32;
+    const ITS_OWN: u32 = BESIDE_IT + PAGE as u32;
+    const NEW: u32 = ITS_OWN + PAGE as u32;
     // The child is made before it.
     const ITS_TURN: u32 = 3;
     let mut all = Family::new();
@@ -485,15 +486,18 @@ fn an_old_entry_moves_no_name() {
     let second = all.here();
     all.0.push(Step::Load(FAR));
     all.comes_to(SECOND);
+    // A fault with places of its own comes right before the refusal, and is of the same kind.
+    all.0.push(Step::Store(ITS_OWN.into(), 1));
     all.0.push(Step::Store(FAR, 3));
     // It comes to no place in this call. So whatever the refusal came to would stand alone under this one's name.
     all.is_told(GETTID, 3);
     all.maps([NEW, PAGE as u32], 3, 0, true);
     all.0.push(Step::Store(NEW.into(), 1));
-    all.ends();
+    // The first one still sleeps then. If this ended the program, both would leave at once, and the last one comes to fewer places.
+    all.leaves();
     let [refuses, has_flushed] = [false, true].map(|flushes| {
         let begins = all.here();
-        all.maps([FAR as u32, 2 * PAGE as u32], 3, 0, true);
+        all.maps([FAR as u32, 3 * PAGE as u32], 3, 0, true);
         all.0.push(Step::Store(FAR, 1));
         all.0.push(Step::Store(BESIDE_IT.into(), 1));
         all.forks(child, 2);
@@ -506,6 +510,7 @@ fn an_old_entry_moves_no_name() {
         }
         all.0.push(Step::Store(FAR, 2));
         all.joins(3, ITS_NUMBER);
+        all.ends();
         begins
     });
     alone("threads::an_old_entry_moves_no_name", || {
@@ -534,21 +539,23 @@ fn an_old_entry_moves_no_name() {
             let kinds: Vec<_> = kinds.filter(|its| its.kind.who == ITS_TURN).collect();
             let has_fault = kinds.iter().any(|its| its.kind.doing == Doing::Fault);
             assert!(has_fault, "a fault that brings a page has lost its name");
-            for Turns { first, any, .. } in kinds {
-                let are_there = its.contains(&first) && its.contains(&any);
-                assert!(are_there, "a kind names a place that nobody has")
-            }
-            (refused(&host) - before, its)
+            let all_there = kinds.iter().all(|kind| its.contains(&kind.any));
+            assert!(all_there, "a kind names a place that nobody has");
+            // They are in no order.
+            let kind = |turns: Turns| format!("{}: {}, {}", turns.kind, turns.all, turns.first);
+            let kinds: BTreeSet<_> = kinds.into_iter().map(kind).collect();
+            (refused(&host) - before, its, kinds)
         };
         for (what, words) in [
             (Stumble::NoMemory, "without memory"),
             (Stumble::WaitOnce, "with waits"),
         ] {
-            let (refused, first) = run(what, refuses);
+            let (refused, first, kinds) = run(what, refuses);
             assert_eq!(refused, 1, "its CPU goes by the old entry");
-            let (refused, then) = run(what, has_flushed);
+            let (refused, then, its_kinds) = run(what, has_flushed);
             assert_eq!(refused, 0, "its CPU has flushed");
             assert_eq!(first, then, "the names of its places {words}");
+            assert_eq!(kinds, its_kinds, "the kinds of its places {words}");
             let names: BTreeSet<_> = first.iter().collect();
             assert_eq!(names.len(), first.len(), "two places have one name");
             println!("{} places {words}", first.len());
