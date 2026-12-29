@@ -209,6 +209,11 @@ fn our_own_list_leaves_out_what_is_sensitive() {
         "crates/carrick-guest-linux/src/files.rs",
         "crates/carrick-guest-linux/src/paths.rs",
         "crates/carrick-guest-linux/src/prctl.rs",
+        // Models of who waits for whom, which are tests here.
+        "crates/carrick-guest-linux/tests/model/family.rs",
+        "crates/carrick-guest-linux/tests/model/groups.rs",
+        "crates/carrick-guest-linux/tests/model/main.rs",
+        "crates/carrick-guest-linux/tests/model/names.rs",
         "crates/carrick-ladder/tests/limits.rs",
         "crates/carrick-ladder/tests/plant.rs",
         "crates/carrick-ladder/tests/tiers.rs",
