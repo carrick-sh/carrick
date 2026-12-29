@@ -13,8 +13,8 @@ use super::{
 use crate::*;
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
-    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, SignalsL, State,
-    Top, Until,
+    Alerts, At, Drain, Ended, FamilyL, Gate, Hears, Killed, Law, Level, Locked, ObjectL, SignalsL,
+    State, Top, UnlessKilled, Until,
 };
 use carrick_wire::{End, How, PersonalityName, StartError};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -76,6 +76,8 @@ impl State for Nothing {
     }
     fn take(&mut self, _: &(), (): &()) {}
 }
+/// A killed thread may stay here for its last word. Nobody has anything here that others need.
+impl UnlessKilled for Nothing {}
 impl Law for Nothing {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
@@ -196,6 +198,12 @@ impl<S: Sys> Its<S> {
         let never = &self.plain.never;
         let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
         assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
+    }
+    /// Its last word needs something that never comes, and a plain kill doesn't end this.
+    pub fn stays_for_its_last_word(&self, cx: &mut Cx<'_, S>) {
+        let never = &self.plain.never;
+        let heard = never.wait_unless_killed(&mut cx.at, &cx.me, (), Hears::OnlyAtOnce, |_| ());
+        assert!(heard.is_err(), "nothing comes")
     }
     pub fn house(&self) -> &'static Locked<House<S>, SignalsL, S> {
         &self.plain.house

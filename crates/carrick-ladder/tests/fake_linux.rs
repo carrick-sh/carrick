@@ -5887,10 +5887,11 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// So often does a fork of this program need memory: nine times for its family, what it wants done with its signals, who has sent
 /// what waits for it and for its first thread, what others may ask about it and what is said of its memory among them, five times for
 /// its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows
-/// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of those pages needs nothing,
-/// because the child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`]
-/// there would be one more.
-const PLACES: u32 = 33;
+/// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. One of its places is the count of who
+/// has the child's memory, and a `vfork` makes none, because it joins its parent's. The list of those pages needs nothing, because the
+/// child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be
+/// one more.
+const PLACES: u32 = 34;
 /// The first seventeen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
@@ -5898,7 +5899,7 @@ const PLACES_OF_A_VFORK: u32 = 22;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 18 | 0b11 << 27;
+const HAS_ITS_OWN: u64 = 0b11 << 18 | 0b11 << 28;
 /// The vector state, and the place in the container.
 const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 
@@ -6085,7 +6086,7 @@ impl ShortThread {
         };
         assert_eq!(
             places,
-            (1 << want) - 1 - own,
+            (1u64 << want) - 1 - own,
             "a fork finds no memory at these places: {places:b}"
         )
     }
@@ -7755,11 +7756,12 @@ fn image_operations_work_counts() {
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
         // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
         // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        // One of the pieces is the count of who has the new memory.
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
         assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+        assert_eq!(exec_delta, [17, 13, 11, 0, 0], "execve on image");
 
         stop(host)
     })

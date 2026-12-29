@@ -242,6 +242,11 @@ impl<S: Sys> Thread<S> {
         }
         is_news
     }
+    /// The same, and it doesn't stay for its last word either: the memory for which it would be ends as a whole.
+    pub(crate) fn hears_at_once(&self, at: &mut At<'_, MembersL>) {
+        self.word.kill_at_once(at);
+        (self.kernel.sched.hurry)(self.seat(), at)
+    }
     /// Which thread this CPU runs just now, whoever that is.
     pub(crate) fn runs_here(&self) -> Option<ThreadId> {
         (self.kernel.sched.runs_here)()

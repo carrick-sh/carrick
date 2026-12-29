@@ -16,6 +16,7 @@ mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod object;
+mod owners;
 mod ref_;
 mod soon;
 mod space;
@@ -29,6 +30,7 @@ pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
 pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use owners::*;
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;

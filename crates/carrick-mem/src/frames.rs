@@ -4,7 +4,7 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    Bytes, MemObject, Pool, Space, Stacks, Sys, Tally,
+    Bytes, MemObject, Owners, Pool, Ref, Space, Stacks, Sys, Tally,
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Few, Pieces},
     heap::{Heap, Room},
@@ -141,6 +141,7 @@ pub struct Memory<S: Sys> {
     all_spaces: Live<S>,
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
+    pub(crate) owners: Pool<Owners<S>>,
     pub(crate) tallies: Pool<Tally<S>>,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
@@ -175,6 +176,7 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Ends::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            owners: Pool::new::<S>(),
             tallies: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
             walks: AtomicU64::new(0),
@@ -545,7 +547,7 @@ impl Neighbours {
 
 /// Who has the frames of a run that goes out.
 #[derive(Clone, Copy, Debug)]
-enum Owners {
+enum Whom {
     /// One has them all, and they come back together.
     One,
     /// Each frame has an owner of its own, and comes back by itself. Only the first one is needed. So if there is little memory left,
@@ -705,7 +707,7 @@ struct FreeFrames<S: Sys> {
 /// word for that memory, and whoever sleeps there would sleep for ever without it.
 ///
 /// Whoever wants a long run may be refused while single frames are free. Those behind it wait for that, and then have the frames.
-struct Line {
+pub(crate) struct Line {
     /// Bare: a count of those who stand here.
     long: u32,
     /// A bit for each CPU that the first in line still waits for (`gives`).
@@ -719,6 +721,10 @@ struct Line {
     ///
     /// Bare: a count of notes, at most two.
     ends: u32,
+    /// So many memories end as a whole, and somebody of theirs hasn't closed yet: [`Owners`].
+    ///
+    /// Bare: a count of memories.
+    pub(crate) ending: u32,
 }
 impl Line {
     /// One more. If it's the first, it notes whose bits are set.
@@ -818,7 +824,7 @@ impl Wants {
 #[derive(Clone, Copy, Debug)]
 struct Wish {
     wants: Wants,
-    owners: Owners,
+    owners: Whom,
     /// It's for a program's page, and without it the program ends.
     or_ends: bool,
     /// True while waiting for other CPUs' pockets to empty before looking for unused pages.
@@ -933,7 +939,7 @@ impl<S: Sys> FreeFrames<S> {
         }
     }
     /// The same, but not if somebody stands in line for it.
-    fn there_now(&mut self, lengths: Lengths, owners: Owners) -> Option<Found<S>> {
+    fn there_now(&mut self, lengths: Lengths, owners: Whom) -> Option<Found<S>> {
         (self.line.long == 0 || wrong!(PassesTheLine))
             .then(|| self.longest(lengths, owners))
             .flatten()
@@ -952,18 +958,18 @@ impl<S: Sys> FreeFrames<S> {
             return None;
         }
         let n = low_byte(u64::from(most.0.max(1).ilog2())).min(LARGEST);
-        self.longest(Lengths([0, n]), Owners::Each)
+        self.longest(Lengths([0, n]), Whom::Each)
     }
     /// The longest of these that there is, which is out from now on. If each frame gets an owner of its own, only the shortest is
     /// needed, and [`for_a_wish`](FreeFrames::for_a_wish) says how much longer it may be.
-    fn longest(&mut self, Lengths([least, most]): Lengths, owners: Owners) -> Option<Found<S>> {
+    fn longest(&mut self, Lengths([least, most]): Lengths, owners: Whom) -> Option<Found<S>> {
         let frames = &S::memory().frames;
         let most = match owners {
-            Owners::Each => {
+            Whom::Each => {
                 let spare = low_byte(self.for_a_wish(frames.all()).0.ilog2().into());
                 most.min(spare).max(least)
             }
-            Owners::One => most,
+            Whom::One => most,
         };
         let (run, used) = (least..=most).rev().find_map(|n| {
             let (first, used) = frames.find(self, n)?;
@@ -972,10 +978,10 @@ impl<S: Sys> FreeFrames<S> {
         })?;
         self.out += 1 << run.n;
         self.runs_out += match owners {
-            Owners::Each if !wrong!(ARunIsCountedOnce) => 1 << run.n,
-            Owners::Each | Owners::One => 1,
+            Whom::Each if !wrong!(ARunIsCountedOnce) => 1 << run.n,
+            Whom::Each | Whom::One => 1,
         };
-        if matches!(owners, Owners::Each) {
+        if matches!(owners, Whom::Each) {
             let others = run.first.0 + 1..run.first.0 + (1 << run.n);
             others.for_each(|frame| frames.set(Frame(frame), Now::Out));
             if run.n > 0 && wrong!(PagesCountBeforeTheyAreThere) {
@@ -1044,6 +1050,7 @@ impl<S: Sys> Frames<S> {
                     waits_for: 0,
                     waits_pockets: PocketCpus::EMPTY,
                     ends: 0,
+                    ending: 0,
                 },
                 unused: CameAlong(0),
                 all_used: CameAlong(0),
@@ -1118,6 +1125,21 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn more_unused<H: MaySleep>(&self, at: &mut At<'_, H>) {
         self.free.with(at, |free, _| free.unused.0 += 1)
     }
+    /// Lends what the line knows, for counts that change together with it.
+    pub(crate) fn in_line<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut Line) -> R,
+    ) -> R {
+        self.free.with(at, |free, _| f(&mut free.line))
+    }
+    /// So many memories end just now, with all that have them: [`Owners`]. What such a memory had is on its way back once it isn't one of
+    /// these any more.
+    ///
+    /// Bare: a count of memories.
+    pub fn memories_that_end<H: Level>(&self, at: &mut At<'_, H>) -> u32 {
+        self.in_line(at, |line| line.ending)
+    }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
         self.take_as(at, Need::CanDoWithout)
@@ -1138,7 +1160,7 @@ impl<S: Sys> Frames<S> {
             PocketTry::NoPocket => None,
             PocketTry::Fallback(may) => Some(may),
         };
-        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may, need)?))
+        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Whom::One, may, need)?))
     }
     /// The same if one is there right now, for whoever has a space's list.
     pub(crate) fn take_at_once<H: MaySleep>(
@@ -1449,7 +1471,7 @@ impl<S: Sys> Frames<S> {
         n: u8,
         need: Need,
     ) -> Result<Run<S>, TakeError> {
-        self.take_longest_with(at, Lengths([n, n]), Owners::One, None, need)
+        self.take_longest_with(at, Lengths([n, n]), Whom::One, None, need)
     }
     /// New frames for one who needs one, and would like so `many` side by side. Each is counted by itself, and already zeroed. There are
     /// fewer if there aren't that many neighbours, or if little memory is left. Then it's a shorter run, down to one frame.
@@ -1471,7 +1493,7 @@ impl<S: Sys> Frames<S> {
         };
         let n = low_byte(u64::from(many.0.max(1).ilog2())).min(LARGEST);
         let least = if wrong!(NewPagesAreNeeded) { n } else { 0 };
-        let run = self.take_longest_with(at, Lengths([least, n]), Owners::Each, may, need)?;
+        let run = self.take_longest_with(at, Lengths([least, n]), Whom::Each, may, need)?;
         run.count(Count::FrameOut);
         Ok(Singles {
             left: run.frames(),
@@ -1483,7 +1505,7 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
     ) -> Result<Run<S>, TakeError> {
         self.take_longest_with(at, lengths, owners, None, Need::CanDoWithout)
     }
@@ -1491,7 +1513,7 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
         may: Option<MayAllocateNow>,
         need: Need,
     ) -> Result<Run<S>, TakeError> {
@@ -1507,14 +1529,14 @@ impl<S: Sys> Frames<S> {
         need: Need,
         instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, TakeError> {
-        self.take_or_with(at, Lengths([0, 0]), Owners::One, None, need, instead)
+        self.take_or_with(at, Lengths([0, 0]), Whom::One, None, need, instead)
     }
     /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks.
     pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
         if !S::may_allocate() {
             return Err(NoMemory.into());
         }
-        let found = (self.free).with(at, |free, _| free.there_now(Lengths([0, 0]), Owners::One));
+        let found = (self.free).with(at, |free, _| free.there_now(Lengths([0, 0]), Whom::One));
         found
             .map(|found| self.begins(found))
             .ok_or(NotAtOnce::FOR_NOW)
@@ -1529,7 +1551,7 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
         may: Option<MayAllocateNow>,
         need: Need,
         instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
@@ -1584,7 +1606,7 @@ impl<S: Sys> Frames<S> {
                 let wish = Wish {
                     wants: Wants::new(need, lengths),
                     owners: if wrong!(AWishInLineIsOneRun) {
-                        Owners::One
+                        Whom::One
                     } else {
                         owners
                     },
@@ -2202,7 +2224,7 @@ impl<S: Sys> Buffer<S> {
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, TakeError> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
         may_run_out::<S>()?;
-        let run = (S::memory().frames).take_longest(at, Lengths([least, n]), Owners::One)?;
+        let run = (S::memory().frames).take_longest(at, Lengths([least, n]), Whom::One)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
     }
@@ -2218,7 +2240,7 @@ impl<S: Sys> Buffer<S> {
         );
         let n = low_byte(u64::from(pages.0.ilog2()));
         may_run_out::<S>()?;
-        let run = (S::memory().frames).take_longest(at, Lengths([n, n]), Owners::One)?;
+        let run = (S::memory().frames).take_longest(at, Lengths([n, n]), Whom::One)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
     }
@@ -2408,8 +2430,7 @@ impl<S: Sys> Note<S> {
 }
 /// The last field of a [`Space`](crate::Space). When it goes, all else that the space had is on this CPU's list.
 pub(crate) struct Last<S: Sys> {
-    /// How many programs have the space. It changes only under the lock of the free frames.
-    programs: S::U64,
+    pub(crate) owners: Ref<Owners<S>>,
     note: Note<S>,
 }
 /// Which programs have a space after one has let go of it. A CPU may have it all the same.
@@ -2420,7 +2441,7 @@ pub enum StillHas {
 }
 impl StillHas {
     /// Bare: how many programs have it.
-    fn of(programs: u64) -> StillHas {
+    pub(crate) fn of(programs: u64) -> StillHas {
         match programs {
             0 => StillHas::Nobody,
             _ => StillHas::AProgram,
@@ -2428,61 +2449,27 @@ impl StillHas {
     }
 }
 impl<S: Sys> Last<S> {
-    pub(crate) fn new() -> Last<S> {
-        let programs = S::U64::new(0);
+    pub(crate) fn new(owners: Ref<Owners<S>>) -> Last<S> {
         let note = Note::of(Whose::ASpaces);
-        Last { programs, note }
+        Last { owners, note }
     }
-    pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        S::memory().frames.free.with(at, |_, _| {
-            let all = self.programs.load(Relaxed) + 1;
-            self.programs.store(all, Relaxed)
-        })
-    }
-    /// Bare: a count of programs.
-    pub(crate) fn programs<H: Level>(&self, at: &mut At<'_, H>) -> u64 {
-        (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed))
-    }
-    pub(crate) fn has_several<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.programs(at) > 1
-    }
-    /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
-    /// moment, exactly one of them was the last, and is told so.
-    pub(crate) fn one_less<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        note: Option<&Note<S>>,
-    ) -> StillHas {
-        #[cfg(carrick_planted)]
-        if wrong!(TwoHoldsForOneCount) {
-            let free = &S::memory().frames.free;
-            let all = free.with(at, |_, _| self.programs.load(Relaxed));
-            free.with(at, |_, _| self.programs.store(all - 1, Relaxed));
-            return StillHas::of(all - 1);
-        }
-        S::memory().frames.free.with(at, |free, _| {
-            let rest = self.programs.load(Relaxed).checked_sub(1);
-            let rest = must(rest, "a program lets go of a space twice");
-            self.programs.store(rest, Relaxed);
-            let is_the_last = rest == 0 && !wrong!(TheLastKeepsTheNote);
-            if let Some(note) = note.filter(|note| note.is_here())
-                && (is_the_last || wrong!(TheNoteWaitsForASharedSpace))
-            {
-                if wrong!(TheThreadPassesItsNoteOn) {
-                    note.is_here.store(0, Relaxed)
-                } else {
-                    free.line.ends += 1
-                }
-                self.note.is_here.store(1, Relaxed)
+    /// The last program lets go, and this is its note. The hold in which that is counted gives the space a note of its own. So if two let go
+    /// at the same moment, exactly one of them was the last.
+    pub(crate) fn gets_a_note(&self, line: &mut Line, note: Option<&Note<S>>) {
+        if let Some(note) = note.filter(|note| note.is_here()) {
+            if wrong!(TheThreadPassesItsNoteOn) {
+                note.is_here.store(0, Relaxed)
+            } else {
+                line.ends += 1
             }
-            StillHas::of(rest)
-        })
+            self.note.is_here.store(1, Relaxed)
+        }
     }
 }
 impl<S: Sys> Drop for Last<S> {
     fn drop(&mut self) {
         check(
-            self.programs.load(Relaxed) == 0,
+            !self.owners.somebody_has_it(),
             "LEAVE: a space goes, and a program still has it",
         );
         self.note.goes()
