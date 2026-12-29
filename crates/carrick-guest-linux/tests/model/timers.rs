@@ -16,6 +16,9 @@ use carrick_sync::{Platform, Ticks};
 use core::time::Duration;
 
 carrick_kernel::scenarios! {
+    a_late_ring_beside_a_taken_alarm = || with_clocks(beside_a_taken_one::<SHIPS>), None;
+    an_ignored_alarm_beside_its_ring = || with_clocks(ignored_beside_its_ring::<SHIPS>), None;
+    a_new_time_beside_a_taken_alarm = || with_clocks(set_beside_a_taken_one::<SHIPS>), None;
     a_late_ring_beside_a_new_time = || with_clocks(beside_a_new_time::<SHIPS>), None;
     a_ring_beside_a_later_time = || with_clocks(beside_a_later_time::<SHIPS>), None;
     a_taken_alarm_beside_its_end = || with_clocks(taken_beside_its_end::<SHIPS>), None;
@@ -199,5 +202,89 @@ fn beside_an_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
             drop(other)
         });
         leaves(cx, its)
+    })
+}
+
+/// The first CPU's call is late. The second one sets the timer anew, its clock rings, and a thread there takes the signal. That sets the timer again.
+fn beside_a_taken_one<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        let (other, process, kernel) = (who.clone(), cx.process().clone(), cx.kernel());
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            sets(&other, Some(1));
+            rings_at::<SHIPS>(6);
+            if let Next::Runs(_) =
+                ForThread::new(&other, Nth::FIRST).takes(&mut top(), &process, kernel)
+            {
+                assert!(
+                    asks(&other).left >= Duration::from_micros(1),
+                    "it was heard and stands still"
+                );
+            }
+            drop((other, process))
+        });
+        rings_at::<SHIPS>(5);
+        join_all::<SHIPS>();
+        sets(who, Some(1));
+        keeps_coming(cx, its)
+    })
+}
+/// The process ignores the signal for a moment, just as the timer rings. Whether that throws the signal away or not, a new time counts.
+fn ignored_beside_its_ring<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        let other = who.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            let ignores = SigAction {
+                handler: 1.into(),
+                ..SigAction::NONE
+            };
+            other.signals.wants(&mut top(), Signal::SIGALRM, ignores);
+            has_a_handler(&other);
+            drop(other)
+        });
+        rings_at::<SHIPS>(5);
+        join_all::<SHIPS>();
+        if !hears(cx, who) {
+            assert_eq!(
+                asks(who),
+                Interval {
+                    every: SECOND,
+                    left: Duration::ZERO
+                },
+                "it has rung and stands still"
+            );
+        }
+        sets(who, Some(1));
+        keeps_coming(cx, its)
+    })
+}
+/// It has rung, and its signal waits. A thread takes that at the second CPU, so the timer is set again there, and rings there too. Meanwhile the
+/// first CPU sets it to a new time.
+fn set_beside_a_taken_one<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        rings_at::<SHIPS>(5);
+        let (other, process, kernel) = (who.clone(), cx.process().clone(), cx.kernel());
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            let _ = ForThread::new(&other, Nth::FIRST).takes(&mut top(), &process, kernel);
+            rings_at::<SHIPS>(6);
+            drop((other, process))
+        });
+        sets(who, Some(1));
+        rings_at::<SHIPS>(7);
+        hears(cx, who);
+        join_all::<SHIPS>();
+        sets(who, Some(1));
+        keeps_coming(cx, its)
     })
 }
