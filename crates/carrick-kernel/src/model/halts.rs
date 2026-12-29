@@ -7,6 +7,8 @@
 //! changes the house does so in one hold, so what counts is who has the lock first. A scenario that wants one certain order makes it, by the
 //! steps. `two_halts_and_an_end_between` has a forced switch, because its question is what comes between a look and a sleep.
 //!
+//! There are never more than two threads, beside the keeper: with three, one scenario took more than 100 seconds.
+//!
 //! **What it can't see:** a thread that sleeps in a call's own wait as a halt begins. That is a wait like any other here: it ends with the
 //! alert.
 use super::{
@@ -17,11 +19,12 @@ use super::{
     plain::{Its, Program, add, exited, launch},
     platform::{Loom, top, whole},
 };
-use crate::{AllStand, Cx, Halt, Kill, SiblingReady, Stood, Thread, Was};
+use crate::{AllStand, Cx, Halt, Kill, SiblingReady, Stood, Thread, ThreadId, Was};
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{
     Alert, Alerts, At, Ended, Killed, Law, Level, Locked, SignalsL, Top, Until, wait_any,
 };
+use carrick_wire::wrong;
 
 scenarios! {
     two_halts_and_an_end_between = two_halts::<SHIPS>, Some(1);
@@ -59,6 +62,8 @@ pub struct House<S: Sys> {
     halts: u32,
     /// Each thread leaves once it hears this. One that stands doesn't hear it.
     is_over: bool,
+    /// The one that was told last, whoever has told it. Only a planted mistake asks.
+    told: Option<ThreadId>,
 }
 impl<S: Sys> Law for House<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -70,6 +75,7 @@ impl<S: Sys> House<S> {
             threads: Vec::new(),
             halts: 0,
             is_over: false,
+            told: None,
         }
     }
     fn comes(&mut self, thread: Ref<Thread<S>>) {
@@ -132,17 +138,31 @@ impl<S: Sys> House<S> {
 }
 /// Tells everybody to look, each in a hold of its own. Whoever comes meanwhile looks by itself.
 fn tells_everybody<const SHIPS: bool>(house: Lock<SHIPS>, at: &mut At<'_, Top>) {
-    let mut last = None;
-    loop {
+    tells_everybody_and(house, at, |_| ())
+}
+/// The same, and does `then` behind each of them. It says how many have been told.
+fn tells_everybody_and<const SHIPS: bool>(
+    house: Lock<SHIPS>,
+    at: &mut At<'_, Top>,
+    then: impl Fn(usize),
+) {
+    let mut last = if wrong!(ANewWalkBeginsWhereTheOldOneWas) {
+        house.with(at, |house, _| house.told)
+    } else {
+        None
+    };
+    for told in 1.. {
         last = house.with(at, |house, at| {
             let is_next = |(one, _): &&(Ref<Thread<_>>, _)| last.is_none_or(|last| one.id() > last);
             let (next, _) = house.threads.iter().find(is_next)?;
             next.post(at, NEWS);
-            Some(next.id())
+            house.told = Some(next.id());
+            house.told
         });
         if last.is_none() {
             return;
         }
+        then(told)
     }
 }
 fn begins<const SHIPS: bool>(house: Lock<SHIPS>, at: &mut At<'_, Top>) {
@@ -253,20 +273,30 @@ fn two_halts<const SHIPS: bool>() {
         })
     })
 }
-/// One of two threads begins the halt, as a program that stops itself. The keeper ends it while that one still tells the others, and tells
-/// everybody too. Whoever hears the old news last still finds what is true now.
+/// One of two threads begins the halt, as a program that stops itself. It has told both of them as the keeper ends it, and is still telling: its
+/// walk ends only after the keeper's. So the other one may stand already, and hears of the end only from the keeper.
 fn two_walks<const SHIPS: bool>() {
     runs::<SHIPS>(|cx, its| {
         if !is_new(cx, its) {
             return works(cx, its);
         }
         are_two(cx, its, works);
+        const TWO_ARE_TOLD: u32 = has_begun(2);
+        const IS_ENDED: u32 = TWO_ARE_TOLD + 1;
         keeper(its, |house, at| {
-            wait_for::<SHIPS>(has_begun(1));
+            wait_for::<SHIPS>(TWO_ARE_TOLD);
             house.with(at, |house, _| house.is_over = true);
-            ends(house, at)
+            ends(house, at);
+            reach::<SHIPS>(IS_ENDED)
         });
-        begins(its.house(), &mut cx.at)
+        let house = its.house();
+        house.with(&mut cx.at, |house, _| house.begins());
+        tells_everybody_and(house, &mut cx.at, |told| {
+            if told == 2 {
+                reach::<SHIPS>(TWO_ARE_TOLD);
+                wait_for::<SHIPS>(IS_ENDED)
+            }
+        })
     })
 }
 /// One thread goes for good as the other one stops them both. If it's to be `LAST`, that one stands already, and so the news is the leaver's

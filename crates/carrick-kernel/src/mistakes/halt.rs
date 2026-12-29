@@ -19,6 +19,12 @@ carrick_wire::mistakes! {
         "carrick-kernel halt::tests::whoever_stood_and_leaves_counts_no_more" says "one still runs"];
     /// All stand, one of them goes, and it's said again. Whoever counts the stops of a child would find two.
     AllStandTwice => ["carrick-kernel halt::tests::all_stand_only_once" says "that was no news any more"];
+    /// The only thread goes before it has stood, and it's said that all stand.
+    AnEmptyHouseStands => ["carrick-kernel halt::tests::if_nobody_is_left_nobody_stands" says "nobody is left"];
+    /// Two tell all threads to look at the same time, and the later one goes on where the earlier one was. Whoever had been told before that
+    /// never hears that it may go on.
+    ANewWalkBeginsWhereTheOldOneWas => ["carrick-kernel model::halts::ships::a_thread_begins_a_halt_beside_its_end"
+        says "a thread sleeps for ever"];
     /// Somebody drops the news that all stand, and no test build stops.
     NobodyMissesTheNews => ["carrick-kernel halt::tests::nobody_drops_the_news" says "test did not panic as expected"];
     /// A thread that stands hears only a kill, and never that it may go on.

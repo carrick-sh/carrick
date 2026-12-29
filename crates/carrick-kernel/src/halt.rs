@@ -112,6 +112,7 @@ impl Halt {
         self.is_on && its.0 == self.nr
     }
     /// This thread stands from now on: it does nothing more for its program before the halt has ended. It may say so more than once.
+    #[must_use = "if all stand, whoever waits for that has to be told"]
     pub fn stands(&mut self, its: &mut Stood) -> Option<AllStand> {
         check(self.is_on, "HALT: a thread stands, and needn't");
         if self.has_counted(its) {
@@ -133,6 +134,7 @@ impl Halt {
         self.all = self.all.one_more()
     }
     /// This thread leaves, and never stands or runs again.
+    #[must_use = "if all others stand, whoever waits for that has to be told"]
     pub fn one_less(&mut self, its: &Stood) -> Option<AllStand> {
         self.all = self.all.one_less();
         if self.has_counted(its) && !wrong!(WhoeverStoodStillCounts) {
@@ -145,7 +147,9 @@ impl Halt {
     }
     /// If nobody is left at all, nobody stands.
     fn all_stand(&mut self) -> Option<AllStand> {
-        let do_stand = self.is_on && self.stand == self.all && self.all != Threads(0);
+        let do_stand = self.is_on
+            && self.stand == self.all
+            && (self.all != Threads(0) || wrong!(AnEmptyHouseStands));
         if !do_stand || self.all_stood && !wrong!(AllStandTwice) {
             return None;
         }
@@ -279,6 +283,14 @@ mod tests {
         let mut late = Stood::default();
         halt.one_more();
         assert!(!is_news(halt.stands(&mut late)), "nor that")
+    }
+    /// The only thread goes as soon as the halt has begun.
+    #[test]
+    fn if_nobody_is_left_nobody_stands() {
+        let (mut halt, [one]) = with();
+        begins(&mut halt);
+        assert!(!is_news(halt.one_less(&one)), "nobody is left");
+        assert_eq!(halt.ends(), Was::AllRan, "none has stood")
     }
     /// It gets a halt with one thread first.
     #[test]

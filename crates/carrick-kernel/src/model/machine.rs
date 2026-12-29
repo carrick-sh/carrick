@@ -391,10 +391,10 @@ pub fn join_the_last<const SHIPS: bool>() {
 pub fn reach<const SHIPS: bool>(step: u32) {
     has_come_to::<Loom<SHIPS>>(step)
 }
-/// The same, for a personality.
+/// The same, for a personality. Whoever is late with an earlier step changes nothing.
 pub fn has_come_to<S: Sys>(step: u32) {
     let home = home::<S>();
-    home.step.store(step, Release);
+    home.step.fetch_max(step, Release);
     let others: Vec<_> = (home.others.borrow().iter())
         .map(|other| other.thread().clone())
         .collect();
