@@ -1,4 +1,5 @@
-//! How many pages of a space have an entry, and how many had one at most.
+//! How many pages of a space have an entry, how many had one at most, and how many frames are held for it: those that its lists name, the
+//! lists' own, and its page tables.
 //!
 //! This lies beside the list, so nobody has to wait for whoever has that: a program that ends asks too, and another one may still use its
 //! memory.
@@ -14,7 +15,7 @@ use core::{
     array,
     mem::offset_of,
     sync::atomic::{
-        AtomicU64,
+        AtomicU16, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -31,6 +32,11 @@ pub(crate) struct Counts<U: AtomU64> {
     /// The most that there were before some of them went. It's only brought up to date then: at no other moment, but for now, can
     /// there be more than ever.
     most: U,
+    /// So many frames are named by the space's lists, or are such a list, less all that came [beside](Counts::beside) others: each of those
+    /// has come into its list too. A page may have no entry, as in a new child, and is held all the same.
+    named: U,
+    /// So many frames are page tables, with the first one. Only whoever has the list alone makes one or takes one away.
+    tables: U,
 }
 impl<U: AtomU64> Counts<U> {
     pub(crate) fn new() -> Self {
@@ -38,7 +44,48 @@ impl<U: AtomU64> Counts<U> {
             beside: Beside::new(),
             alone: U::new(0),
             most: U::new(0),
+            named: U::new(0),
+            tables: U::new(1),
         }
+    }
+    /// Whoever has the list alone says what it knows, as it lets go of it.
+    pub(crate) fn names(&self, named: Named) {
+        self.named.store(named.0, Relaxed)
+    }
+    /// All frames that the space holds now: they come back once it has gone, but for those that others hold too.
+    pub(crate) fn held(&self) -> Pages {
+        let named = self.named.load(Relaxed).wrapping_add(self.beside.sum());
+        Pages(there(named).0.saturating_add(self.tables().0))
+    }
+    /// No list is left, and this is what the last one has left behind. For a test build.
+    pub(crate) fn check_names_nothing(&self, named: Named) {
+        check(
+            named.0.wrapping_add(self.beside.sum()) == 0,
+            "PAGE: a space holds other frames than it knows",
+        )
+    }
+    /// The frames that are page tables now.
+    pub(crate) fn tables(&self) -> Pages {
+        Pages(index(self.tables.load(Relaxed)))
+    }
+    /// Only whoever has the list alone calls these two, too.
+    pub(crate) fn has_more_tables(&self, Pages(n): Pages) {
+        if n != 0 && !wrong!(ATableIsntCounted) {
+            self.tables
+                .store(self.tables.load(Relaxed).wrapping_add(n as u64), Relaxed)
+        }
+    }
+    pub(crate) fn has_fewer_tables(&self, Pages(n): Pages) {
+        if n == 0 || wrong!(ATableThatWentCounts) {
+            return;
+        }
+        let left = self.tables.load(Relaxed).checked_sub(n as u64);
+        // The first one stays for as long as the space.
+        let left = must(
+            left.filter(|&left| left > 0),
+            "PAGE: more tables went than came",
+        );
+        self.tables.store(left, Relaxed)
     }
     /// If some come and go meanwhile, it may say less than there are, and never more. For that, the order of the looks is the other way
     /// round than whoever takes some out has written. And whoever sees a page that came later sees that another one has gone before.
@@ -77,6 +124,38 @@ impl<U: AtomU64> Counts<U> {
     pub(crate) fn has_one_beside(&self, cpu: CpuId) {
         if !wrong!(ASharedTouchIsntCounted) {
             self.beside.has_one_more(cpu)
+        }
+    }
+}
+/// How many frames a space's lists name and are, less those that came beside others. So it may be less than nothing. Whoever has the lists
+/// alone has it. The number wraps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Named(u64);
+impl Named {
+    pub(crate) const NOTHING: Named = Named(0);
+    pub(crate) fn more(&mut self, Pages(n): Pages) {
+        self.0 = self.0.wrapping_add(n as u64)
+    }
+    pub(crate) fn fewer(&mut self, Pages(n): Pages) {
+        self.0 = self.0.wrapping_sub(n as u64)
+    }
+}
+/// How many pages of RAM one list names, if somebody has counted them and none has come or gone since. Only whoever has the list alone
+/// writes a number. Whoever brings a page beside others makes it forget that.
+pub(crate) struct InAList(AtomicU16);
+impl InAList {
+    const NOBODY_KNOWS: u16 = u16::MAX;
+    pub(crate) fn has(n: Pages) -> InAList {
+        let n = u16::try_from(n.0).ok();
+        InAList(AtomicU16::new(must(n, "a list names 512 pages at most")))
+    }
+    pub(crate) fn known(&self) -> Option<Pages> {
+        let n = self.0.load(Relaxed);
+        (n != InAList::NOBODY_KNOWS).then_some(Pages(n.into()))
+    }
+    pub(crate) fn forgets(&self) {
+        if !wrong!(AListKnowsAnOldNumber) {
+            self.0.store(InAList::NOBODY_KNOWS, Relaxed)
         }
     }
 }
