@@ -13,12 +13,18 @@ use super::{
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Picked,
-    PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
+    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Owner,
+    Picked, PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
-use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
-use std::{iter, sync::Arc};
+use loom::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{AcqRel, Acquire, Release},
+};
+use std::{
+    iter, ptr,
+    sync::{Arc, Mutex},
+};
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
@@ -43,6 +49,11 @@ scenarios! {
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
     a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
     nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
+    a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
+    // `TheMarkForgetsWhoWent` takes two forced switches, and those take over a minute. So only one of these has them, with the kernel's one lock.
+    an_execve_ends_beside_the_choice = || moves_on::<SHIPS>(By::AnExecve, Picks::Once), Some(1), Some(2);
+    // This one is about how often the picker begins anew.
+    the_picker_comes_to_an_end = || moves_on::<SHIPS>(By::AFork, Picks::UntilTheNewOneEnds), Some(1), Some(1);
     a_touch_beside_a_fork = touches_beside_a_fork::<SHIPS>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<SHIPS, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<SHIPS, false>, Some(1), Some(1);
@@ -284,6 +295,110 @@ fn nobody_is_left<const SHIPS: bool>() {
     });
     let heard = frames.take_needed(&mut top()).err();
     assert_eq!(heard, Some(TakeError::NoMemory), "what it hears");
+    over(all)
+}
+/// How a program goes on in another memory than before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Its child does, and it ends itself.
+    AFork,
+    AnExecve,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picks {
+    Once,
+    UntilTheNewOneEnds,
+}
+/// The picker goes over all memories, from the newest to the oldest. It has passed the newest one, which no program has yet: a fork or an
+/// `execve` has begun and still makes it. Now that gets its program, and before the picker comes to the old one, that has gone. So it has
+/// met neither. But there was a program all the while, so nobody may hear that there is no memory, and what the old one had is enough.
+///
+/// If it goes on until the new one ends, somebody wants more frames after that, and the new memory is the only one that could end. The picker
+/// begins anew only as often as a memory has lost its last program or somebody has left the line, and it finds the new one in the end.
+fn moves_on<const SHIPS: bool>(by: By, picks: Picks) {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = || Space::<Loom<SHIPS>>::new(&mut top()).expect("two roots, and two to cut");
+    let old = space();
+    old.is_for_one_more(&mut top());
+    let new = space();
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    let is_over: &AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let left = Arc::new(Mutex::new(None));
+    let stays = left.clone();
+    let its = new.clone();
+    // Whoever drops the last count on a space sees all that the others did before that. Loom doesn't see that number: see `Has`.
+    let seen: &AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+    let sees = move || seen.fetch_add(1, AcqRel);
+    let ends = move |space: Ref<Space<Loom<SHIPS>>>| {
+        let owners = space.owners().clone();
+        owners.has_to_go(&mut top());
+        let _nobody_has_it = space.lets_go(&mut top());
+        sees();
+        drop(space);
+        owners.closes(&mut top())
+    };
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        its.is_for_one_more(&mut top());
+        sees();
+        drop(its);
+        match by {
+            By::AFork => ends(old),
+            By::AnExecve => {
+                let _nobody_has_it = (old.owners()).becomes_another(&mut top(), Owner::GoesOn);
+                sees();
+                drop(old)
+            }
+        }
+    });
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        // Bare: a count of rounds.
+        let mut again = 0;
+        let new_one_ends = loop {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            if again == 0 {
+                reach::<SHIPS>(1)
+            }
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            sees();
+            drain_here::<Loom<SHIPS>>(&mut top().lend());
+            match frames.marks(&mut top(), &me, turn, chosen) {
+                Picked::Ends(memory) if ptr::eq(&*memory, &**new.owners()) => break true,
+                // It hadn't gone yet, and does so by itself.
+                Picked::Ends(_) => (),
+                Picked::NobodyIsLeft => panic!("nobody is left, and a program lives"),
+                Picked::IsOld(chosen) => {
+                    drop(chosen);
+                    again += 1;
+                    assert!(again <= 2, "one memory has gone, and one frame has come")
+                }
+            }
+            if picks == Picks::Once {
+                break false;
+            }
+        };
+        is_over.store(true, Release);
+        if new_one_ends {
+            ends(new)
+        } else {
+            *stays.lock().expect("nobody panicked") = Some(new)
+        }
+    });
+    loop {
+        let frame = frames.take_needed(&mut top());
+        all.push(frame.expect("a program lived, or a memory was on its way"));
+        if picks == Picks::Once || is_over.load(Acquire) {
+            break;
+        }
+    }
+    join_all::<SHIPS>();
+    if let Some(new) = left.lock().expect("nobody panicked").take() {
+        ends(new)
+    }
     over(all)
 }
 

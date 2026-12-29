@@ -101,13 +101,12 @@ impl<S: Sys> Owners<S> {
             Self::line(at, |_| self.have_it.store(all - 1, Relaxed));
             return StillHas::of(all - 1);
         }
-        Self::line(at, |_| {
-            one_less(&self.have_it, TWICE);
+        Self::line(at, |line| {
             one_less(
                 &self.have_to_go,
                 "a program that never had to go lets go of its space",
             );
-            StillHas::of(self.have_it.load(Relaxed))
+            self.one_has_it_no_longer(line)
         })
     }
     /// A program lives on with another memory. This one has nothing to wait for from it any more, however long it lives.
@@ -115,15 +114,23 @@ impl<S: Sys> Owners<S> {
     /// `then` is how it stood with the program as it took the other memory. Says who has this one now.
     pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) -> StillHas {
         Self::line(at, |line| {
-            one_less(&self.have_it, TWICE);
             if then == Owner::HadToGo {
                 one_less(&self.have_to_go, TWICE)
             }
             if !wrong!(AnExecStaysOpenBehindIt) {
                 self.closed(line)
             }
-            StillHas::of(self.have_it.load(Relaxed))
+            self.one_has_it_no_longer(line)
         })
+    }
+    /// Says who has it now. If that is nobody, the picker looks once more: see [`Line`]'s fifth rule.
+    fn one_has_it_no_longer(&self, line: &mut Line) -> StillHas {
+        one_less(&self.have_it, TWICE);
+        let still = StillHas::of(self.have_it.load(Relaxed));
+        if still == StillHas::Nobody && !wrong!(TheMarkForgetsWhoWent) {
+            line.a_memory_goes()
+        }
+        still
     }
     /// The very last act of a program that has [let go](Owners::lets_go). All that it had is on its way back.
     pub fn closes<H: Level>(&self, at: &mut At<'_, H>) {

@@ -633,6 +633,13 @@ struct FreeFrames<S: Sys> {
 ///    same one is the first, whether the line is still dry, and whether that memory still has a program that could end. If not, the
 ///    picker begins anew.
 ///
+///    It goes from the newest memory to the oldest. A fork or an `execve` may give the newest one its program once the picker has passed it,
+///    and the old one may have gone before the picker is there. Then it has met neither, and there may be no
+///    bit yet for what the old one had: that comes a moment after its last count. So the picker looks again too if any memory has lost its
+///    last program since it found the line dry. That comes before the memory goes, and after the new one has its program, so the next look
+///    meets that one. No program can keep the picker looking like this: each such memory brings the line at least its root,
+///    and to make another one takes a frame, for which its maker stands in line too.
+///
 ///    If there is no memory to end, the first in line hears that there is none, and only that one. It's the same before the picker has come for
 ///    the first time.
 /// 6. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU and one end of a memory, times its place in line. An
@@ -666,7 +673,7 @@ pub(crate) struct Line {
     ///
     /// Bare: a count of memories.
     pub(crate) ending: u32,
-    /// How often somebody else has become the first.
+    /// How often somebody else has become the first, or a memory has lost its last program.
     turn: LineTurn,
     /// The picker has found nobody who could end. So the first in line hears that there is no memory, once.
     nobody_is_left: bool,
@@ -674,7 +681,7 @@ pub(crate) struct Line {
     /// none at all in a machine without a kernel. So whoever finds the line dry then hears at once that there is no memory.
     somebody_picks: bool,
 }
-/// Whoever looks at a dry line has found it so at this turn. If another one has come since, what it knows is old.
+/// The picker has found the line dry at this turn. If another one has come since, what it has chosen is old.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineTurn(u64);
 impl Line {
@@ -693,12 +700,19 @@ impl Line {
     /// Bare: a bit for each CPU.
     fn next(&mut self, gives: u64, pockets: PocketCpus) {
         self.one_less();
-        self.turn.0 = self.turn.0.wrapping_add(1);
+        self.another_turn();
         self.nobody_is_left = false;
         if !wrong!(TheNextOneIsRefusedToo) {
             self.waits_for = gives;
             self.waits_pockets = pockets;
         }
+    }
+    fn another_turn(&mut self) {
+        self.turn.0 = self.turn.0.wrapping_add(1)
+    }
+    /// A memory has lost its last program. The picker may have missed that one, and another that a program has got since.
+    pub(crate) fn a_memory_goes(&mut self) {
+        self.another_turn()
     }
     /// Somebody has gone. The first one is still the first.
     fn one_less(&mut self) {

@@ -1285,6 +1285,8 @@ carrick_wire::mistakes! {
     /// The picker has chosen, and goes by what the first in line noted before that. What came on its way since then isn't waited for.
     ThePickerGoesByOldNotes => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
         "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];
+    /// The picker has missed a memory whose program has just got it, and the one that this program had before has gone meanwhile. It doesn't look again.
+    TheMarkForgetsWhoWent => ["carrick-kernel model::memory::ships::an_execve_ends_beside_the_choice" says "nobody is left, and a program lives"];
     /// Whoever needs a page and finds none is told so, as before there was a picker. So its program ends, however small it is.
     WhoeverAsksEnds => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
         says "a child without memory is killed, and the first one hears so",
