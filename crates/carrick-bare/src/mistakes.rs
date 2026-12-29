@@ -34,4 +34,7 @@ carrick_wire::mistakes! {
         "carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
         "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
         "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
+    /// `build_kernel_as` treats an empty `CARRICK_MISTAKES_PREBUILT_READ` as set, taking a stale kernel without cargo or lock.
+    BareEmptyEnvCountsAsSet => ["carrick-bare host::tests::empty_env_counts_as_unset"
+        says "empty env var must count as unset"];
 }

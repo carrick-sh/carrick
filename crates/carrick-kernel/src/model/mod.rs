@@ -29,6 +29,7 @@
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | those who sleep by a key, and a wake or a move that looks at a few in each hold, before its code (#5337) | `sleepers.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
+//! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -80,6 +81,8 @@ mod exits;
 mod family;
 #[cfg(test)]
 mod forks;
+#[cfg(test)]
+mod halts;
 #[cfg(test)]
 mod heap;
 #[cfg(test)]

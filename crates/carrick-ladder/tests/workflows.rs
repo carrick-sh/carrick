@@ -275,3 +275,73 @@ fn one_script_runs_whatever_needs_an_official_image() {
         "scripts/official-images.sh doesn't run these"
     );
 }
+
+/// Checks workflow lines outside block scalars (`|` / `>`) for unquoted plain-value syntax traps:
+/// leading tab, a plain value beginning with `! & * % @ \` | > ] } ,`, or containing `": "` / ending
+/// with `':'`. This does not check full YAML validity (indentation, open quotes, or open brackets).
+fn plain_value_traps(workflow: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut block: Option<usize> = None;
+    for (idx, line) in workflow.lines().enumerate() {
+        let no = idx + 1;
+        if line.starts_with('\t') {
+            bad.push(format!("line {no}: leading tab"));
+            continue;
+        }
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if block.is_some_and(|b| indent > b) {
+            continue;
+        }
+        block = None;
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let value = match body.split_once(": ") {
+            Some((_, v)) => v.trim_start(),
+            None if body.ends_with(':') => continue,
+            None => body,
+        };
+        let value = value.split(" #").next().unwrap_or(value).trim_end();
+        if value.is_empty() || value.starts_with(['\'', '"', '[', '{', '#']) {
+            continue;
+        }
+        if value.starts_with(['|', '>'])
+            && value[1..]
+                .bytes()
+                .all(|b| matches!(b, b'-' | b'+' | b'1'..=b'9'))
+        {
+            block = Some(indent);
+            continue;
+        }
+        if value.starts_with(['!', '&', '*', '%', '@', '`', '|', '>', ']', '}', ',']) {
+            bad.push(format!(
+                "line {no}: plain value starts with special char: {value}"
+            ));
+        } else if value.contains(": ") || value.ends_with(':') {
+            bad.push(format!(
+                "line {no}: plain value contains unquoted colon: {value}"
+            ));
+        }
+    }
+    bad
+}
+
+#[test]
+fn workflow_values_avoid_plain_traps() {
+    for (name, text) in workflows() {
+        let traps = plain_value_traps(&text);
+        assert!(traps.is_empty(), "{name}: {}", traps.join("; "));
+    }
+    assert!(!plain_value_traps("jobs:\n  m:\n    if: !cancelled() && true\n").is_empty());
+    assert!(!plain_value_traps("jobs:\n  m:\n    name: *alias\n").is_empty());
+    assert!(!plain_value_traps("jobs:\n  m:\n    name: a: b\n").is_empty());
+    assert!(!plain_value_traps("\tjobs:\n").is_empty());
+    assert!(
+        plain_value_traps(
+            "jobs:\n  m:\n    if: needs.what.outputs.code == 'true' && !cancelled()\n    run: |\n      !ok: fine\n"
+        )
+        .is_empty()
+    );
+}

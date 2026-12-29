@@ -38,9 +38,9 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, PocketCpus, Pool, Pooled, Ref,
-    Source, Sys, TakeError, TouchError, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
+    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, PocketCpus, Pool,
+    Pooled, Ref, Rows, Source, Sys, TakeError, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -54,7 +54,7 @@ use space_tests::{
 use std::{
     array,
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     iter, mem,
     ops::{ControlFlow, Range},
     ptr::null_mut,
@@ -920,6 +920,127 @@ fn a_map_keeps_its_order() {
                 cx.drain();
             });
             nothing_is_out(cx, "all orders")
+        })
+    })
+}
+
+/// Every way to do some of these one after the other with three keys: one more at the end of a row, the first of a row goes, a whole row
+/// goes. After each step the rows have just what plain lists would have, and in their order. In the end all are dropped, once each.
+#[test]
+fn rows_are_what_a_plain_list_would_be() {
+    // Miri takes long for each step, and two keys have all neighbours but a middle one.
+    const KEYS: &[u8] = if cfg!(miri) { &[1, 2] } else { &[1, 2, 3] };
+    const STEPS: usize = if cfg!(miri) { 3 } else { 5 };
+    #[derive(Clone, Copy)]
+    enum Does {
+        Comes(u8),
+        First(u8),
+        Row(u8),
+    }
+    type Value = (u32, Rc<()>);
+    fn round(cx: &mut Cx, steps: &[Does]) {
+        let here = Rc::new(());
+        let (mut rows, mut gone) = (Rows::<u8, Value, Fake>::new(), Loose::new());
+        let (mut plain, mut plain_gone) = (BTreeMap::<u8, VecDeque<u32>>::new(), BTreeSet::new());
+        for (nr, does) in (0..).zip(steps) {
+            match *does {
+                Does::Comes(key) => {
+                    let new = Lone::new(&mut cx.at, (nr, here.clone())).expect("room");
+                    rows.adds(key, new);
+                    plain.entry(key).or_default().push_back(nr)
+                }
+                Does::First(key) => {
+                    let first = rows.takes(&key).map(|one| one.0);
+                    let right = plain.get_mut(&key).and_then(VecDeque::pop_front);
+                    assert_eq!(first, right, "a row isn't what it should be")
+                }
+                Does::Row(key) => {
+                    rows.loses(&key, &mut gone);
+                    plain_gone.extend(plain.remove(&key).unwrap_or_default())
+                }
+            }
+            for &key in KEYS {
+                let there = plain.get(&key).is_some_and(|row| !row.is_empty());
+                assert_eq!(rows.has(&key), there, "a row isn't what it should be")
+            }
+        }
+        // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
+        if steps.len() % 2 == 1 {
+            for &key in KEYS {
+                let row = iter::from_fn(|| rows.takes(&key).map(|one| one.0));
+                let right = plain.remove(&key).unwrap_or_default();
+                assert!(row.eq(right), "a row isn't what it should be")
+            }
+            assert_eq!(gone.is_empty(), plain_gone.is_empty());
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+        }
+        drop((rows, gone));
+        cx.drain();
+        assert_eq!(Rc::strong_count(&here), 1, "each is dropped once")
+    }
+    fn tries(cx: &mut Cx, steps: &mut Vec<Does>) {
+        round(cx, steps);
+        if steps.len() == STEPS {
+            return;
+        }
+        for does in [Does::Comes, Does::First, Does::Row] {
+            for &key in KEYS {
+                steps.push(does(key));
+                tries(cx, steps);
+                steps.pop();
+            }
+        }
+    }
+    alone("rows_are_what_a_plain_list_would_be", || {
+        once(SMALL, |cx| {
+            tries(cx, &mut Vec::new());
+            let mut gone = Loose::<u8, u32, Fake>::new();
+            for nr in 0..3 {
+                let mut one = Lone::new(&mut cx.at, 0).expect("room");
+                *one += nr;
+                gone.adds(one)
+            }
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| *one)).collect();
+            let all = BTreeSet::from([0, 1, 2]);
+            assert_eq!(went, all, "what goes isn't all on one heap");
+            cx.drain();
+            nothing_is_out(cx, "all rows")
+        })
+    })
+}
+/// A lock may be held for so many steps only, and then a check stops the kernel. So the way to a key counts, and so does each value that is
+/// dropped. One more, the first one out and a whole row out are none, however long the row is. The values are so many that they'd need
+/// more than the stack has, if each were dropped inside the one before it.
+#[test]
+fn rows_count_their_steps() {
+    const MANY: u64 = 30_000;
+    alone("rows_count_their_steps", || {
+        once(SMALL, |cx| {
+            let mut rows = Rows::<u8, u64, Fake>::new();
+            for nr in 0..MANY {
+                rows.adds(2, Lone::new(&mut cx.at, nr).expect("room"))
+            }
+            for key in [0, 1] {
+                rows.adds(key, Lone::new(&mut cx.at, 0).expect("room"))
+            }
+            let more = [2, 0].map(|key| (key, Lone::new(&mut cx.at, MANY).expect("room")));
+            for (key, one) in more {
+                let ((), steps) = OneEach::steps_of(|| rows.adds(key, one));
+                assert_eq!(steps, u64::from(key), "a step for each lower key")
+            }
+            let (first, steps) = OneEach::steps_of(|| rows.takes(&2));
+            assert_eq!((first.map(|one| *one), steps), (Some(0), 2));
+            let mut gone = Loose::new();
+            let ((), steps) = OneEach::steps_of(|| rows.loses(&2, &mut gone));
+            assert_eq!(steps, 2, "a whole row is as fast as one value");
+            let ((), steps) = OneEach::steps_of(|| drop(gone));
+            assert_eq!(steps, MANY, "a step for each that goes");
+            // Two of key 0 and one of key 1, and a step for each key.
+            let ((), steps) = OneEach::steps_of(|| drop(rows));
+            assert_eq!(steps, 3 + 2, "a step for each that goes");
+            cx.drain();
+            nothing_is_out(cx, "all rows")
         })
     })
 }
