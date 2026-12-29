@@ -291,6 +291,28 @@ impl<S: Sys> Stacks<S> {
         (this - first) / (second - first)
     }
 }
+/// Uses this thread's stack down to one depth, whatever the call has used so far. `tests/stumble.rs` allows 10 KiB and the kernel 12, and only
+/// the test should notice this one. It's a depth and no amount on top of the call's, because a call takes more on one CPU than on another: an
+/// amount that is enough on x86-64 is too much on arm64. It goes on until it's there, so the lower limit is certain, and 1.5 KiB stay for the
+/// last frame and an interrupt.
+///
+/// Apart, or its caller would need as much with nothing planted.
+#[cfg(carrick_planted)]
+#[inline(never)]
+pub(crate) fn needs_much_stack<S: Sys>() {
+    const DEPTH: usize = (10 << 10) + (1 << 9);
+    let part = core::hint::black_box([0_u64; 8]);
+    let here = NonNull::from(&part).cast::<u8>();
+    // A CPU's own stack lies below all of the threads', and nobody measures it here.
+    if here >= S::A::stack_at(0) {
+        let lowest = S::A::stack_at(Stacks::<S>::place_of(here));
+        let above = here.addr().get() - lowest.addr().get();
+        if KernelStack::LEN - above < DEPTH {
+            needs_much_stack::<S>()
+        }
+    }
+    core::hint::black_box(&part);
+}
 /// Before its first use, so that it shows how deep any later one went.
 fn fill(stack: &KernelStack) {
     // SAFETY: it is mapped and the caller's, and nothing runs on it yet.
