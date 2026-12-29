@@ -27,6 +27,7 @@
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
+//! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -76,6 +77,8 @@ mod family;
 mod forks;
 #[cfg(test)]
 mod futexes;
+#[cfg(test)]
+mod halts;
 #[cfg(test)]
 mod heap;
 #[cfg(test)]

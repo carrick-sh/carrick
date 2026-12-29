@@ -389,7 +389,11 @@ pub fn join_the_last<const SHIPS: bool>() {
 }
 /// The scenario has come so far.
 pub fn reach<const SHIPS: bool>(step: u32) {
-    let home = home::<Loom<SHIPS>>();
+    has_come_to::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality.
+pub fn has_come_to<S: Sys>(step: u32) {
+    let home = home::<S>();
     home.step.store(step, Release);
     let others: Vec<_> = (home.others.borrow().iter())
         .map(|other| other.thread().clone())
