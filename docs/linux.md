@@ -7,7 +7,8 @@ on purpose, and what is missing.
 Carrick is an experiment. Most of Linux isn't there yet, and nobody has reviewed
 its security. **Never run untrusted code in it.**
 
-Containers in one machine share one kernel. Nothing keeps them apart against side
+Containers in one machine share one kernel, and trust each other. By default nothing limits
+how much of the machine one of them uses. Nothing keeps them apart against side
 channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
 another container's memory, or in that of the process that runs the machine. **Use one
 machine for each level of trust**, on a Mac one process. That is only a precaution:
