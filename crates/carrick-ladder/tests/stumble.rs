@@ -548,7 +548,7 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(place) | Spots::Late(place)) => {
+            (Stumble::NoMemory, Spots::At(_) | Spots::Late(_)) => {
                 ran.follows_from(program)?
             }
             (Stumble::NoMemory, _) => {
