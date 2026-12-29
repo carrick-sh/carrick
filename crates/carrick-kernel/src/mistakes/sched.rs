@@ -143,6 +143,10 @@ carrick_wire::mistakes! {
     LateAlarmsDontCount => [
         "carrick-ladder a_time_comes_before_its_alarm" says "it still sleeps, beside a program that computes",
         "carrick-ladder debts::the_clocks_wake_isnt_the_programs" says "wakes by one that has shown it"];
+    /// A test wants no slice to end, and an interrupt of the host still takes the CPU from a thread if another one is ready. So the threads
+    /// have another order now and then, and a run misses its place.
+    AnInterruptTakesTheCpu => ["carrick-ladder an_interrupt_takes_no_cpu_if_no_slice_ends"
+        says "no slice ends: CPUs that an interrupt has taken away"];
     /// A program gives way between any two steps, and nobody keeps its registers.
     GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
         says "it has lost its number"];
