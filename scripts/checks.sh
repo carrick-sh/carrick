@@ -21,7 +21,8 @@ native="linux native stumble frames stacks space"
 programs="children embedder forms jobs ladder line slice3 streams"
 kernel="carrick-kernel"
 pages1="model::memory::"
-pages2="model::pockets::"
+pages2="model::pieces::"
+pages3="model::pockets::"
 sleeps="model::sleeps::"
 turns="::turns::"
 models="::ships::"
@@ -60,10 +61,11 @@ has_tests() {
 check_kernel() {
     has_tests "no test has the first word" "$pages1"
     has_tests "no other test has the second word" --skip "$pages1" "$pages2"
-    has_tests "no other test has the third word" --skip "$pages1" --skip "$pages2" "$sleeps"
-    has_tests "no other test has the fourth word" --skip "$pages1" --skip "$pages2" --skip "$sleeps" "$turns"
-    has_tests "no other test has the fifth word" --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" "$models"
-    has_tests "every test has one of them" --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" --skip "$models"
+    has_tests "no other test has the third word" --skip "$pages1" --skip "$pages2" "$pages3"
+    has_tests "no other test has the fourth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" "$sleeps"
+    has_tests "no other test has the fifth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" "$turns"
+    has_tests "no other test has the sixth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" "$models"
+    has_tests "every test has one of them" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models"
 }
 case $part in
 parts)
@@ -84,21 +86,22 @@ memory | native | programs | ladder)
     ;;
 kernel)
     check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" --skip "$models"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models"
     ;;
 pages)
     check_kernel
     tests -p "$kernel" --all-targets -- "$pages1"
     tests -p "$kernel" --all-targets -- --skip "$pages1" "$pages2"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" "$pages3"
     ;;
 turns)
     check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" "$sleeps"
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" "$turns"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" "$sleeps"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" "$turns"
     ;;
 models)
     check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" "$models"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" "$models"
     ;;
 guests)
     set --
