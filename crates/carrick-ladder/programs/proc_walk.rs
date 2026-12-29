@@ -828,6 +828,10 @@ fn check_thread_gone() {
             Err(e) => e,
         },
     );
+    say(
+        b"  open ../../stat in task/<tid> (P gone) ",
+        call(OPENAT, [AT_FDCWD, c"../../stat".as_ptr() as u64, 0, 0]),
+    );
 
     must(call(CHDIR, [c"/".as_ptr() as u64]));
     must(call(CLOSE, [fd_tid_dir]));

@@ -353,8 +353,9 @@ fn entries<S: Sys, W: AtWait<S>>(
     if from.get() < OWN {
         // Real Linux 7.0 `getdents64` (record: `proc_walk`, #5444) keeps `..` inside the mount's
         // own tree (returning the mount root's own inode at the top of a mount) rather than
-        // crossing the mount border. Fetch `above` before emitting `.` so a gone made-up folder
-        // returns ENOENT with 0 bytes.
+        // crossing the mount border. Check liveness before emitting `.` and `..` so a gone
+        // made-up folder returns ENOENT with 0 bytes.
+        folder.alive(at, me)?;
         let above = folder.parent_in_tree(at, me)?;
         if from == Position::START {
             let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));

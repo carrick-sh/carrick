@@ -92,6 +92,8 @@ pub enum MountError {
     NoMemory,
     /// The mount table already holds [`Mounts::MAX_MOUNTS`] entries.
     TooMany,
+    /// The parent folder is a made-up node whose key carries a birth (transient entity).
+    HasBirth,
 }
 impl From<NoMemory> for MountError {
     fn from(_: NoMemory) -> MountError {
@@ -151,8 +153,9 @@ impl<S: Sys> Mounts<S> {
     /// Mounts `root` on entry `name` inside folder `parent`.
     ///
     /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
-    /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::TooMany`] once
-    /// [`MAX_MOUNTS`](Self::MAX_MOUNTS) are present.
+    /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::HasBirth`] when
+    /// `parent` carries a birth, and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
+    /// are present.
     pub fn mount<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
@@ -161,6 +164,9 @@ impl<S: Sys> Mounts<S> {
         root: Node<S>,
         writable: Writable,
     ) -> Result<MountNr, MountError> {
+        if parent.node.has_birth() {
+            return Err(MountError::HasBirth);
+        }
         if self.count() >= Self::MAX_MOUNTS {
             return Err(MountError::TooMany);
         }

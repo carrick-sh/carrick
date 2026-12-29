@@ -1887,21 +1887,33 @@ mod made_up_tests {
             assert!(called_toy.above.same(&top));
 
             // Birth distinction: same row/of/inside with different birth are NOT the same node.
-            let k1 = Key {
-                row: ROW_SUB,
-                of: 7,
-                inside: 0,
-                birth: NonZeroU64::new(1),
-            };
-            let k2 = Key {
-                row: ROW_SUB,
-                of: 7,
-                inside: 0,
-                birth: NonZeroU64::new(2),
-            };
+            let k1 = Key::new(
+                ROW_SUB,
+                Some(carrick_files::Named::new(7, NonZeroU64::new(1).unwrap())),
+                None,
+            );
+            let k2 = Key::new(
+                ROW_SUB,
+                Some(carrick_files::Named::new(7, NonZeroU64::new(2).unwrap())),
+                None,
+            );
             let n1 = make_toy_node(cx.at, k1);
             let n2 = make_toy_node(cx.at, k2);
             assert!(!n1.same(&n2), "different births must not compare equal");
+            // Mounting on a folder whose key carries a birth is refused (#5480 design point 4).
+            let mut m = Mounts::new(n1.clone(), Writable::No);
+            let err = m.mount(
+                cx.at,
+                m.root(),
+                Name::new(b"x").unwrap(),
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err,
+                Err(carrick_files::MountError::HasBirth),
+                "mounting on a folder with a birth must be refused"
+            );
         });
     }
 
@@ -2428,13 +2440,61 @@ mod made_up_tests {
         );
     }
 
-    /// `Node::same` compares tree instances (not just `TreeId`) and `Node` fits in 5 words.
+    /// `Node::same` compares tree instances (not just `TreeId`) and `Node` fits in 6 words
+    /// (16-byte trait ref + 32-byte `Key` carrying two `Option<Named>`).
     #[test]
     fn made_up_same_distinguishes_trees_with_same_id() {
         assert!(
-            size_of::<RawNode<Fake>>() <= 40,
-            "Node must fit in 5 words (40 bytes)"
+            size_of::<RawNode<Fake>>() <= 48,
+            "Node must fit in 6 words (48 bytes)"
         );
+        // Packed 32-byte Key preserves full widths (no bit cut) and distinguishes every part.
+        let max_named = carrick_files::Named::new(u32::MAX, NonZeroU64::MAX);
+        let one_named = carrick_files::Named::new(1, NonZeroU64::new(1).unwrap());
+        let base = Key::new(RowNr::new(u32::MAX), Some(max_named), Some(one_named));
+        assert_eq!(base.row, RowNr::new(u32::MAX));
+        assert_eq!(base.of(), Some(max_named));
+        assert_eq!(base.inside(), Some(one_named));
+        let variants = [
+            Key::new(RowNr::new(0), Some(max_named), Some(one_named)),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(carrick_files::Named::new(u32::MAX - 1, NonZeroU64::MAX)),
+                Some(one_named),
+            ),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(carrick_files::Named::new(
+                    u32::MAX,
+                    NonZeroU64::new(u64::MAX - 1).unwrap(),
+                )),
+                Some(one_named),
+            ),
+            Key::new(RowNr::new(u32::MAX), None, Some(one_named)),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(max_named),
+                Some(carrick_files::Named::new(2, NonZeroU64::new(1).unwrap())),
+            ),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(max_named),
+                Some(carrick_files::Named::new(1, NonZeroU64::new(2).unwrap())),
+            ),
+            Key::new(RowNr::new(u32::MAX), Some(max_named), None),
+            Key::new(RowNr::new(u32::MAX), None, None),
+        ];
+        for (i, other) in variants.iter().enumerate() {
+            assert_ne!(
+                base, *other,
+                "variant {i} differs from base and must not compare equal"
+            );
+            for (j, peer) in variants.iter().enumerate() {
+                if i != j {
+                    assert_ne!(other, peer, "variants {i} and {j} must not compare equal");
+                }
+            }
+        }
         in_the_kernel(
             "made_up_tests::made_up_same_distinguishes_trees_with_same_id",
             |cx| {
@@ -2459,21 +2519,19 @@ mod made_up_tests {
                 let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
                 let b1 = RawNode::made(
                     dyn_tree.clone(),
-                    Key {
-                        row: ROW_HELLO,
-                        of: 1,
-                        inside: 0,
-                        birth: NonZeroU64::new(1),
-                    },
+                    Key::new(
+                        ROW_HELLO,
+                        Some(carrick_files::Named::new(1, NonZeroU64::new(1).unwrap())),
+                        None,
+                    ),
                 );
                 let b2 = RawNode::made(
                     dyn_tree,
-                    Key {
-                        row: ROW_HELLO,
-                        of: 1,
-                        inside: 0,
-                        birth: NonZeroU64::new(2),
-                    },
+                    Key::new(
+                        ROW_HELLO,
+                        Some(carrick_files::Named::new(1, NonZeroU64::new(2).unwrap())),
+                        None,
+                    ),
                 );
                 assert!(
                     !b1.same(&b2),
@@ -2499,7 +2557,7 @@ mod made_up_tests {
             fn id(&self, key: Key) -> FileId {
                 FileId {
                     tree: self.tree,
-                    nr: u64::from(key.of) + 1,
+                    nr: key.of().map_or(0, |n| u64::from(n.nr())) + 1,
                 }
             }
             fn attr(

@@ -579,6 +579,15 @@ pub(crate) fn way_to<S: Sys>(
     mounts: &Mounts<S>,
     Location { root, folder }: Location<S>,
 ) -> Result<Array<u8, S>, WalkEnd> {
+    // Check the starting folder's liveness before climbing: `above` takes the last part off the
+    // key without looking up any entity, so a gone `/proc/<pid>` still returns ENOENT here while
+    // `/proc/T/task/U` (where T has gone and U lives) still returns `/proc/T/task/U`.
+    folder.alive_by(by).map_err(|why| match why {
+        FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+        other @ (FileEnd::Ended(_) | FileEnd::NoMemory | FileEnd::Damaged | FileEnd::OtherKind) => {
+            WalkEnd::File(other)
+        }
+    })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;

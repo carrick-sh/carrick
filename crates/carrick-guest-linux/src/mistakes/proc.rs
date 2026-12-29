@@ -4,4 +4,8 @@ carrick_wire::mistakes! {
     TheNameEndsTheField => ["carrick-ladder programs_from_the_manuals" says "proc_stat: not as on Linux"];
     /// Listing `/proc` drops the process that didn't fit into a full `Portion`.
     ProcListLosesTail => ["carrick-guest-linux family::tests::proc_root_list_portions" says "all processes listed through Portion"];
+    /// `Proc::above` looks up the current birth of `of` instead of keeping the key's own `of`.
+    ProcAboveUsesCurrentBirth => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process via above"];
+    /// Rows under `task/<U>` check `key.of` too, breaking `U`'s folder when `T` exits while `U` lives.
+    TaskRowChecksOuterToo => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "U keeps answering when T exits"];
 }

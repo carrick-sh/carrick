@@ -13,7 +13,7 @@ use carrick_wire::{
 };
 use core::{any::Any, ops::ControlFlow};
 
-const _: [(); 24] = [(); size_of::<Key>()];
+const _: [(); 32] = [(); size_of::<Key>()];
 
 enum In<S: Sys> {
     Image(ImageBytes, NodeNr),
@@ -36,8 +36,7 @@ impl<S: Sys> Clone for Node<S> {
 }
 
 /// The same for two names of one file. For images, unique across the machine; for made-up trees,
-/// a reused entity number can share a `FileId` because `Key::birth` is not part of `FileId`
-/// (compare nodes with [`Node::same`]).
+/// the tree builds `nr` from its row and birth so reused entity numbers get distinct file numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId {
     pub tree: TreeId,
@@ -205,6 +204,10 @@ impl<S: Sys> Node<S> {
     /// Whether this node belongs to a [`MadeUp`] tree.
     pub fn is_made(&self) -> bool {
         matches!(self.0, In::Made(..))
+    }
+    /// Whether this node is a made-up node whose key carries a birth.
+    pub fn has_birth(&self) -> bool {
+        matches!(&self.0, In::Made(_, key) if key.has_birth())
     }
     /// Whether this node belongs to a packed image.
     pub fn is_image(&self) -> bool {
@@ -398,21 +401,35 @@ impl<S: Sys> Node<S> {
         #[cfg(not(carrick_planted))]
         let _ = until;
         match &self.0 {
-            In::Image(image, nr) => {
-                let (reader, folder) = Self::folder(*image, *nr)?;
-                let Some((name, to)) = reader.find(folder, name)? else {
-                    return Ok(None);
-                };
-                reader.follow(*nr, name, to)?;
-                Ok(Some(Node::image(*image, to)))
-            }
-            In::Made(tree, key) => {
-                let Some(found) = tree.find(&mut at.lend::<Drain>(), by, *key, name)? else {
-                    return Ok(None);
-                };
-                Ok(Some(Node(In::Made(tree.clone(), found))))
-            }
+            In::Image(image, nr) => Self::lookup_image(*image, *nr, name),
+            In::Made(tree, key) => Self::lookup_made(tree, *key, at, by, name),
         }
+    }
+    #[inline(never)]
+    fn lookup_image(
+        image: ImageBytes,
+        nr: NodeNr,
+        name: Name<'_>,
+    ) -> Result<Option<Node<S>>, FileEnd> {
+        let (reader, folder) = Self::folder(image, nr)?;
+        let Some((name, to)) = reader.find(folder, name)? else {
+            return Ok(None);
+        };
+        reader.follow(nr, name, to)?;
+        Ok(Some(Node::image(image, to)))
+    }
+    #[inline(never)]
+    fn lookup_made<H: MayWaitForever>(
+        tree: &Ref<dyn MadeUp<S>>,
+        key: Key,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        name: Name<'_>,
+    ) -> Result<Option<Node<S>>, FileEnd> {
+        let Some(found) = tree.find(&mut at.lend::<Drain>(), by, key, name)? else {
+            return Ok(None);
+        };
+        Ok(Some(Node(In::Made(tree.clone(), found))))
     }
     /// The folder that a folder is in, and what it's called there. `None` for the root.
     pub fn called<H: MayWaitForever>(

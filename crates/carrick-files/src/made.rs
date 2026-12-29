@@ -30,30 +30,111 @@ impl RowNr {
 /// Maximum total byte length of a generated file's text or link target from [`MadeUp::text`].
 pub const MAX_TEXT_LEN: usize = 4096;
 
+/// A tree-defined number paired with the monotonic birth that distinguishes a reused number
+/// from an earlier entity. Only a tree makes one, once it has resolved a number under its own lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// Bare: tree-defined entity number (never interpreted by the core).
+    nr: u32,
+    /// Monotonic birth sequence number never given out twice.
+    birth: NonZeroU64,
+}
+impl Named {
+    /// Pairs a tree-defined number with its monotonic birth.
+    ///
+    /// Bare: tree-defined entity number.
+    pub const fn new(nr: u32, birth: NonZeroU64) -> Named {
+        Named { nr, birth }
+    }
+    /// Bare: tree-defined entity number.
+    pub const fn nr(self) -> u32 {
+        self.nr
+    }
+    pub const fn birth(self) -> NonZeroU64 {
+        self.birth
+    }
+}
+
 /// Identifies one node inside a [`MadeUp`] tree.
 ///
 /// The core never interprets `row`, `of`, or `inside`: their meaning is the tree's own.
-/// `birth` is a monotonic sequence number never given out twice, so mounts and comparisons
-/// distinguish a reused number from the original entity.
+/// Every reusable entity number carried in a key is paired with its birth inside [`Named`],
+/// so a number without a birth cannot be written down here. A path component whose number has
+/// no birth of its own (for example, a descriptor number looked up anew on each access) would
+/// belong in a separate field of its own, never as a `Named` with an invented birth.
+///
+/// Layout: `of_birth` (8 bytes, `Option<NonZeroU64>`), `inside_birth` (8 bytes,
+/// `Option<NonZeroU64>`), `row` (4 bytes, `RowNr(u32)`), `of_nr` (4 bytes, `u32`), `inside_nr`
+/// (4 bytes, `u32`), plus 4 bytes of tail padding = 32 bytes total. No number or birth is
+/// truncated; storing the births and numbers in separate fields only removes the internal
+/// padding that two `Option<Named>` fields would otherwise carry. `Key::new` always sets
+/// `of_nr = 0` when `of` is `None` and `inside_nr = 0` when `inside` is `None`, so derived
+/// `PartialEq`/`Eq` is canonical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     pub row: RowNr,
-    /// Bare: tree-defined primary number (for example, a process number).
-    pub of: u32,
-    /// Bare: tree-defined secondary number (for example, a thread number).
-    pub inside: u32,
-    /// Monotonic birth number distinguishing reused identities, if the tree tracks births.
-    pub birth: Option<NonZeroU64>,
+    of_birth: Option<NonZeroU64>,
+    inside_birth: Option<NonZeroU64>,
+    /// Bare: full 32-bit entity number for `of` (0 when `of_birth` is `None`).
+    of_nr: u32,
+    /// Bare: full 32-bit entity number for `inside` (0 when `inside_birth` is `None`).
+    inside_nr: u32,
 }
+// Every field keeps the full width of its type (`RowNr` = 32 bits, `nr` = 32 bits,
+// `birth` = 64 bits) with zero truncation, fitting in 32 bytes (4 words).
+const _: [(); 4] = [(); size_of::<RowNr>()];
+const _: [(); 8] = [(); size_of::<Option<NonZeroU64>>()];
+const _: [(); 32] = [(); size_of::<Key>()];
 impl Key {
-    /// A key for a fixed row with zeroed tree numbers and no birth.
-    pub const fn row(row: RowNr) -> Key {
+    /// Builds a key from a row and optional named entities.
+    pub const fn new(row: RowNr, of: Option<Named>, inside: Option<Named>) -> Key {
+        let (of_nr, of_birth) = match of {
+            Some(named) => (named.nr, Some(named.birth)),
+            None => (0, None),
+        };
+        let (inside_nr, inside_birth) = match inside {
+            Some(named) => (named.nr, Some(named.birth)),
+            None => (0, None),
+        };
         Key {
             row,
-            of: 0,
-            inside: 0,
-            birth: None,
+            of_birth,
+            inside_birth,
+            of_nr,
+            inside_nr,
         }
+    }
+    /// A key for a fixed row with no named entities.
+    pub const fn row(row: RowNr) -> Key {
+        Key::new(row, None, None)
+    }
+    /// Same named entities on a different row.
+    pub const fn with_row(self, row: RowNr) -> Key {
+        Key { row, ..self }
+    }
+    /// The outer named entity, if any.
+    pub const fn of(self) -> Option<Named> {
+        match self.of_birth {
+            Some(birth) => Some(Named {
+                nr: self.of_nr,
+                birth,
+            }),
+            None => None,
+        }
+    }
+    /// The inner named entity, if any.
+    pub const fn inside(self) -> Option<Named> {
+        match self.inside_birth {
+            Some(birth) => Some(Named {
+                nr: self.inside_nr,
+                birth,
+            }),
+            None => None,
+        }
+    }
+    /// Whether this key names any transient entity with a birth.
+    pub const fn has_birth(self) -> bool {
+        self.of_birth.is_some() || self.inside_birth.is_some()
     }
 }
 
