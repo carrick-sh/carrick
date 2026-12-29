@@ -1,8 +1,9 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG,
-    RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
-    rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
+    BEGAN_ON, Does, EXITS_LATER, FAULTED, FIRST, GOES_ON, HAS_SET, HAS_STAYED, KILLED, Machine,
+    NOBODY_STAYS, NOBODYS, NOWHERE, RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL,
+    WHO_DOESNT, WHO_EXITS, WHO_STAYS, last_event, late, loiter, record, round_done, rounds,
+    rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -10,7 +11,7 @@ use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
 use carrick_wire::{Event, How, StartError, WakeKind};
-use core::sync::atomic::Ordering::{Acquire, Relaxed};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 /// Whether `test` is one of these. Then it has passed.
 pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
@@ -248,8 +249,15 @@ impl Row<'_, '_, '_> {
         let ends = self.toys([toy!("toy_keeps"); 2]);
         assert_eq!(ends, [WELL; 2], "how the programs left");
     }
-    /// A kill, and its own exit.
+    /// A kill, and its own exit. By turns, the kill comes first, then the exit, and then nobody knows.
+    ///
+    /// Where one of them surely comes first, the program stays in its call until all of them have come. If it left, the
+    /// process could be over before the second one, and that one couldn't win any more.
     fn the_first_to_end_a_process_wins(&mut self) {
+        // Far more than a call takes, and far less than a round may take.
+        const MOST: i32 = 1 << 20;
+        // How long we wait with our kill. If it's less than 0, the program waits with its exit.
+        let mut aim = 0;
         for n in 0..rounds() {
             // Or it would end at its first call.
             self.give_turn_to(NOBODYS);
@@ -260,16 +268,41 @@ impl Row<'_, '_, '_> {
             let here = Cpu::cpu().id.0;
             RUNS_ON.store(here, Relaxed);
             spin_until(|| RUNS_ON.load(Relaxed) != here);
-            self.give_turn_to(0);
-            loiter(n as i32 % 256 * 16);
+            let (first, stays) = [
+                (Some(KILLED), WHO_DOESNT),
+                (Some(SEVEN), WHO_EXITS),
+                (None, NOBODY_STAYS),
+            ][n as usize % 3];
+            EXITS_LATER.store((-aim).max(0), Relaxed);
+            HAS_STAYED.store(false, Relaxed);
+            WHO_STAYS.store(stays, Release);
+            if first != Some(KILLED) {
+                self.give_turn_to(0)
+            }
+            if first.is_some() {
+                spin_until(|| HAS_STAYED.load(Acquire))
+            } else {
+                loiter(aim)
+            }
             process.end(self.at, Kill::Asked);
             process.end(self.at, Kill::OutOfMemory);
+            WHO_STAYS.store(NOBODY_STAYS, Release);
             let end = self.end_of(&process);
-            match end {
-                KILLED => shared().out[1].fetch_add(1, Relaxed),
-                SEVEN => shared().out[4].fetch_add(1, Relaxed),
-                _ => panic!("the first one to end it hasn't won: {end:?}"),
-            };
+            assert!(
+                first.map_or([KILLED, SEVEN].contains(&end), |first| end == first),
+                "the first one to end it hasn't won: {end:?}"
+            );
+            if first.is_none() {
+                // The other one comes a bit earlier next time, so they meet on every machine.
+                let bit = aim.abs() / 4 + 16;
+                let (who, next) = if end == KILLED {
+                    (1, aim + bit)
+                } else {
+                    (4, aim - bit)
+                };
+                shared().out[who].fetch_add(1, Relaxed);
+                aim = next.clamp(-MOST, MOST)
+            }
             // It's over, and stays so.
             process.end(self.at, Kill::OutOfMemory);
             assert_eq!(self.end_of(&process), end, "it has ended twice");
