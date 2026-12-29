@@ -257,7 +257,8 @@ pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Stream
         }
         StreamEnd::Host(HostError::Closed) => {
             let writer = signal::Writer::new(cx, me);
-            writer.finds_nobody(&mut cx.at).into()
+            writer.finds_nobody(&mut cx.at);
+            Errno::EPIPE.into()
         }
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
