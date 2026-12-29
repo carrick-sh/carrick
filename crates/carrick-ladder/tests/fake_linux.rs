@@ -1095,7 +1095,8 @@ fn a_program_hears_what_its_machine_has() {
     alone("a_program_hears_what_its_machine_has", || {
         // Only a CPU of the machine can look at its memory.
         static HAS: AtomicU64 = AtomicU64::new(0);
-        let host = boot_with(2, RAM, |record, cpu| {
+        // What a CPU keeps for itself counts as used, and that changes with each call.
+        let host = boot_without_pockets(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
                 Linux::add(kinds, at)
