@@ -110,7 +110,7 @@ pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
-pub use status::{BadEnd, ExitCode, Status, WaitStatus};
+pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
 pub use usage::{InUse, Rusage, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.
