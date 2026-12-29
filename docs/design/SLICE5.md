@@ -359,7 +359,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 
 *Files:* `carrick-kernel/src/halt.rs` (new, neutral), and in Linux's crate `stop.rs` (new), `signal/state.rs`, `signal.rs`, `family.rs`, `sleep.rs`.
 
-**This is the piece's page.** It replaces the first draft's text. What Linux does is on record unless it says otherwise: `stop_threads`, `stops_and_conts`, `orphaned_group`, `wait4 signals`, `kill stopped`, `stopmatrix`, `stop_news`, `stop_short`.
+**This is the piece's page.** It replaces the first draft's text. What Linux does is on record unless it says otherwise: `stop_threads`, `stops_and_conts`, `orphaned_group`, `wait4 signals`, `kill stopped`, `stopmatrix`, `stop_news`, `stop_short`, `stop_heir`.
 
 **The core has one new thing, and it's no wait.** A `Halt` says whether some threads have to stand still, and counts those that don't yet. Linux has one for each process. Windows would have one for each thread, because `SuspendThread` means one thread. Whoever has a `Halt` keeps it under a lock of its own, so the core needn't know which one.
 
@@ -416,7 +416,7 @@ impl<S: Sys> Cx<'_, S> {
 
 **One way out: SIGCONT ends the halt in the hold in which it's sent,** whatever the process wants done with that signal. A kill ends the wait of each thread as it ends any other.
 
-**SIGCONT has two walks, and they end for different reasons.** One takes the stop signals back that wait, as today, and gives up if a newer stop signal has come. The other tells everybody to look, **and only a newer halt ends it.** A newer signal doesn't: SIGTSTP may have a handler, be ignored, or find the group orphaned. Then no halt begins, nobody would walk again, and those that the first walk hadn't reached would stand for ever in a process that isn't stopped. If a newer halt has begun, its own walk goes to everybody.
+**SIGCONT has one walk, with two purposes, and they end for different reasons.** It takes the stop signals back that wait, as today, and that ends if a newer stop signal has come. And if it has ended a halt, it tells everybody to look, **and only a newer halt ends that.** A newer signal doesn't: SIGTSTP may have a handler, be ignored, or find the group orphaned. Then no halt begins, nobody would walk again, and those that the walk hadn't reached would stand for ever in a process that isn't stopped. If a newer halt has begun, its own walk goes to everybody.
 
 **Who wakes whom**
 
@@ -424,7 +424,8 @@ impl<S: Sys> Cx<'_, S> {
 |---|---|---|
 | A thread in a wait, or in its program, that has to stand | whoever took the signal | an alert to each, in a `Walk` of 64 for each hold. It finishes this before it stands itself, also if it is killed meanwhile |
 | A new thread of a process that has to stand | its maker | it's counted in the hold that enters it, and gets its alert there. So it stands before its first instruction |
-| A standing thread | whoever sends SIGCONT | a walk of its own, which only a newer halt ends. A thread that it reaches late only sleeps longer |
+| A standing thread | whoever sends SIGCONT | the walk that also takes the stop signals back. Only a newer halt ends this part of it. A thread that it reaches late only sleeps longer |
+| An heir that sleeps in `wait4` or `waitid` | the hold in which the last orphan comes | it looks at each orphan that has news |
 | A standing thread | a kill, an `exit_group` or an `execve` of another thread | as every wait. A thread that has counted itself and leaves changes no count |
 | A parent in `wait4` or `waitid` | the last thread that stands or leaves, or whoever sends SIGCONT | a turn at the parent's gate, and SIGCHLD unless `SA_NOCLDSTOP` |
 
@@ -436,9 +437,10 @@ impl<S: Sys> Cx<'_, S> {
 
 **Two rests, not one.** With more than 64 threads in the parent, one hold may not find the thread that takes SIGCHLD. So the last thread that stands has two walks to finish before it sleeps: its own process's, if it began the halt, and its parent's. Otherwise the parent's 65th thread would hear of the stop only when the process goes on. SIGCONT to a group has two rests for each member. `Unfinished` has places for them, and `send_to` gets a second one.
 
-**If the parent is just leaving,** its children go to their heir in several holds, and the heir sees them only after the last. News in between would come to an heir who asks and finds nothing, and never hears again. So whoever has news, a stop or a continue, first helps the parent to leave (`helps_until`), as somebody who ends does. The count and the news are *inside* of the question that it asks, so they come in the very hold in which nobody is leaving. In a hold of their own, a second process could begin to leave before that. A SIGCONT to a group ends its hold before a member whose parent is just leaving, and goes on with that one after the help.
+**If the parent is just leaving,** its children go to their heir in several holds, and the heir sees them only after the last. Whoever has news doesn't help first. It does what an end does: the news stays with the child, wherever that stands by then, and goes along with it. *(Changed on 2026-12-29. The first plan let whoever has news help the parent to leave. The model holds without that, and so there is one path less, also for the last thread that leaves.)* Two things follow:
 
-The last thread that *leaves* can have news too, and helps as well. It can't call `helps_until` as it is: that asks for an `At<Top>`, and a thread on its way out has an `At<Drain>` and another way to pause (`exiting.pauses()`). So layer b first lets `helps_until` take the pause from its caller, and work from `Drain` on.
+- **If the child is the heir's already,** the heir gets SIGCHLD before it can see the child. If it asks then, its wait helps the other one to leave, as after an orphan's end (`knows_of_half_an_end`).
+- **If a thread of the heir sleeps in a wait already,** it looks once all orphans have come: for one that has ended, that stands, or that has gone on. So it can't sleep on beside its own SIGCHLD. This also wakes it for news that is older than its parent's end. Linux doesn't do that *(asked: `stop_heir`)*, and `docs/linux.md` says why it stays so.
 
 **A thread that leaves counts until it takes no more signals** (`takes_no_more`), and not until its place goes. What it still does after that may take long, beside a child in `vfork`, and a shell would wait for it. `takes_no_more` has only the signals' lock, and nearly always no halt is on. Then the thread comes off the count in that same hold, by a function that says "it's on" otherwise, and never has an `AllStand`. If it's on, the thread lets go, and comes back with the family's lock around it, because it may be the last. A halt that begins in between counts it still, and one that begins after it doesn't.
 
@@ -468,20 +470,21 @@ A count for each group says how many of its processes have to stand. Nearly alwa
 
 | | The meeting | What must hold, and why | Planted |
 |---|---|---|---|
-| 1 | SIGCONT and a second stop before a standing thread has run | It counts itself again, because the number is new | `ASecondStopHasTheOldNumber` |
+| 1 | SIGCONT and a second stop before a standing thread has run | It counts itself again, because the number is new | `ASecondHaltHasTheOldNumber`, in the core |
 | 2 | Two or three walks at once: "stand", "go on", and the next "stand" | An alert only says "look", so one that comes late does no harm. Whoever changes the state last always goes to everybody, from the beginning. An older one ends at a newer halt, but only to save time | `ANewWalkBeginsWhereTheOldOneWas` |
 | 2a | A stop signal that stops nobody, such as one with a handler, between two holds of SIGCONT's walk | All are told to go on. Only a newer halt ends that walk | `AnySignalEndsTheWalk` |
-| 3 | The last thread that ran leaves as the others stand | "All stand" comes out once, by whichever is later | `AnExitForgetsTheStop` |
+| 3 | The last thread that ran leaves as the others stand | "All stand" comes out once, by whichever is later | `AnExitForgetsTheHalt`, in the core |
 | 4 | A thread is made during a stop | It's counted, told, and stands | `ANewThreadMissesTheStop` |
 | 5 | A signal with a handler during the stop | It runs as soon as the process goes on | `ASignalDuringTheStopIsForgotten` |
 | 6 | A stop for one thread waits there, SIGCONT is sent, and its walk hasn't come to that thread yet | The thread doesn't stop. A stop remembers how many SIGCONT there had been, and is void if there are more by now. Several can wait in one thread, and they share one number. So whoever notes a new one first throws away those that are void. That may also end a difference that `docs/linux.md` lists, for more than 64 threads | `AStopOutlivesTheContinue` |
-| 7 | A thread waits for a turn that a standing thread has | Can't be: nobody stands with a turn. The type of `Cx` keeps spinlocks out, and the model `stops` has a turn | `AThreadStandsWithATurn` |
+| 7 | A thread waits for a turn that a standing thread has | Can't be: nobody stands with a turn. The type of `Cx` keeps spinlocks out, and the model `stops` has a thread that waits for a turn | – : one function stands for a call's wait, and one on the way out. No other place can |
 | 8 | Two wait for one piece of news | One gets it, in one hold of the gate | `BothWaitersHearIt` |
-| 8a | A child has news as its parent leaves | It helps the parent to leave. In the hold in which nobody leaves any more, its heir has the child, and gets the news and SIGCHLD | `TheHeirCantSeeItYet` |
+| 8a | A child has news as its parent leaves | The news goes along with the child. SIGCHLD goes to whoever has the child in that hold. An heir that asks helps the parent to leave first, and one that sleeps looks once all orphans have come | `TheHeirCantSeeItYet`, `ASleepingHeirHearsOnlyOfEnds`, `AnOrphansStopIsForgotten` |
 | 8b | The parent has more than 64 threads, and only the last one takes SIGCHLD | Whoever has the news finishes that walk before it stands | `TheParentsRestIsForgotten` |
 | 8c | SIGTERM as some threads stand, and one is in a long copy | It waits, whoever finds it. After the end of the halt it ends the process | `ABreathEndsAStoppedProcess` |
 | 8d | A halt begins as a thread waits for a turn (`wait_until_fatal`), or comes back to its `fork` (`comes_first`) | The thread has its alert again on its way out, and stands | `AnAlertForTheHaltIsLost` |
 | 8e | A thread leaves as a halt begins | It's off the count, or it counts until it comes back with the family's lock. Never counted, and gone | `WhoeverHasGoneStillCounts` |
+| 8f | A parent is in `vfork`, or another call that only a fatal signal ends, and its process gets a stop | The stop waits for that thread, and no other one takes it, or the process would stop before the child has let go *(asked: `stop_short`; for the other calls: inferred)*. In `vfork` the thread hears of nothing but a kill. In the other calls it hears of the stop, and doesn't pass it on | `AStopTakesTheLastThread`, `AStopIsPassedOn` |
 | 9 | A group becomes orphaned as a member stops | Either the signal does nothing, or the group gets SIGHUP and SIGCONT. Both look under the family's lock, a process counts from the hold in which its halt begins, and that is the hold in which its tie was found | `AnOrphanedGroupStops` |
 | 9a | A process without a child ends, and was its group's last tie | It looks at its own group too | `OnlyParentsAreTies` |
 | 9b | A process that stands goes to another group, or ends | The count of both groups is right. One that is too low would never be looked at | `TheCountStaysWithTheGroup`, `TheDeadStillStand` |
@@ -497,6 +500,7 @@ A count for each group says how many of its processes have to stand. Nearly alwa
 1. A stop and a continue send SIGCHLD, also if the child's `clone` named another signal for its end, or none.
 2. The news goes along with an orphan: a new parent hears of a stop or a continue that the old one hadn't asked for.
 3. If one child has stopped and another one has ended, a wait for any child gives the older one. So `wait4` looks at the first of each half of the row, and takes the lowest turn.
+4. The new parent finds an orphan's news with its next wait, once, and gets no SIGCHLD for it. One that sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already sleeps on (`stop_heir`).
 
 On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a wait can hear of it a moment before. Here both come in the hold of whoever sends SIGCONT.
 
@@ -509,7 +513,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 | | Layer | Green with it |
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
-| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `stop_threads`, `stop_threads waits`, `stop_threads vfork`, `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_short` |
+| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
 | c | What becomes of each call | `nanosleep stopped`, `stop_short ppoll`, and `stopmatrix` for the calls that are there |
 | d | Orphaned groups | `orphaned_group`, `stop_short tie`, `sigstopjobcontrol` |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
