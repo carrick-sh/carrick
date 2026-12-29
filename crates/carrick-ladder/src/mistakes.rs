@@ -292,6 +292,10 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// The models of one crate have a file in them that belongs to another one's tests. It changes, and only those tests count.
+    NobodyBorrowsATest => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-lends/tests/lent.rs",
+        "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// A document changes, and the rule takes it for one that nobody reads. What its readers notice is left out.
     NobodyReadsADocument => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of docs/the-design.md"];
@@ -766,6 +770,12 @@ carrick_wire::mistakes! {
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
+    /// The kernel gets a second feature, which only tests switch on.
+    AFeatureThatNobodyKnows => ["carrick-ladder features_are_all_known" says "a feature that nobody has looked at"];
+    /// Somebody builds the kernel file with the feature that is for a personality's own models.
+    TheKernelFileHasTheModel => ["carrick-ladder no_kernel_file_has_the_model" says "is built with carrick-model, which is for tests"];
+    /// A line of the core asks for that feature with `cfg!`, and only attributes are looked at.
+    OnlyAnAttributeAsks => ["carrick-ladder apart::tests::only_the_models_ask_for_their_feature" says "who asks here"];
     /// A crate of the core uses the runner in its tests, and Linux with it.
     TheCoreMayUseTheRunner => ["carrick-ladder apart::tests::only_a_list_of_mistakes_names_the_runner"
         says "whom crates/carrick-new/src/lib.rs names: use carrick_ladder::run;"];
