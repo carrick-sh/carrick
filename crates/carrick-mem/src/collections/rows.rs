@@ -7,8 +7,8 @@
 //!
 //! This isn't many of a [`Row`](super::Row), which numbers things without a gap for a [`Map`](super::Map).
 use super::Own;
-use crate::{Sys, TakeError};
-use carrick_sync::{At, Hears, MayAllocate};
+use crate::{Sys, TakeError, frames::Need};
+use carrick_sync::{At, MayAllocate};
 use carrick_wire::{must, wrong};
 use core::{
     mem,
@@ -61,7 +61,7 @@ impl<K: Ord, T, S: Sys> Place<K, T, S> {
 
 impl<K: Ord, T, S: Sys> Lone<K, T, S> {
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, value: T) -> Result<Self, TakeError> {
-        let memory = Own::<Place<K, T, S>, S>::room(at, Hears::EachKill)?;
+        let memory = Own::<Place<K, T, S>, S>::room(at, Need::CanDoWithout)?;
         let place = Place {
             value,
             next: None,

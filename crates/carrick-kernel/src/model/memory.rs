@@ -4,9 +4,9 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, catches_up, enable_pockets, faults, have_pages, idle_until_wake, join_all,
-        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
-        reach, register_wake, runs, start_with, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, faults, has_a_fault, have_pages, idle_until_wake,
+        join_all, nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count,
+        on_pause, reach, register_wake, runs, start_with, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
@@ -68,8 +68,14 @@ scenarios! {
     a_program_ends_with_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
 }
 pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
+/// For a page that this CPU's program touches, if it does.
 pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
-    Loom::<SHIPS>::memory().frames.take(&mut top()).ok()
+    let frames = &Loom::<SHIPS>::memory().frames;
+    if has_a_fault() {
+        frames.take_needed(&mut top()).ok()
+    } else {
+        frames.take(&mut top()).ok()
+    }
 }
 /// So many CPUs with a thread each. `n` frames are free, and somebody has all others. This CPU is the first.
 pub(super) fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
