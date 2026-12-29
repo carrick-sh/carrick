@@ -17,6 +17,8 @@
 # A program that is new then, or whose facts have changed, also stumbles at all of its places: `src/named.rs` in carrick-ladder.
 # `--near` behind that leaves out the mistakes that the change can reach but isn't about. A quick run on GitHub does that too.
 # `--all` behind that tries them all, and says of each one that nobody notices whether a pull request may have left it out.
+# Prebuilt packs (`CARRICK_MISTAKES_PREBUILT_WRITE` / `CARRICK_MISTAKES_PREBUILT_READ`) are verified against `git rev-parse HEAD`,
+# not uncommitted working-tree edits; on a local machine, rebuild the pack after editing files without committing.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"

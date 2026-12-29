@@ -805,6 +805,24 @@ carrick_wire::mistakes! {
     /// Prebuilt manifest loading skips verifying extra binaries (runner, kernels, large-frames, on-linux).
     MissingExtraIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
         says "missing extra must be refused"];
+    /// Prebuilt manifest loading skips checking that required kernels (`kernel-test`, `rows`, `memory`, `guest`, `peer`) are in `extras`.
+    MissingRequiredKernelIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "missing required kernel must be refused"];
+    /// Empty `CARRICK_MISTAKES_PREBUILT_READ`/`WRITE` env var is treated as set instead of unset.
+    EmptyPrebuiltVarCountsAsSet => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "empty prebuilt env var must count as unset"];
+    /// Setting both `CARRICK_MISTAKES_PREBUILT_READ` and `CARRICK_MISTAKES_PREBUILT_WRITE` is accepted.
+    BothPrebuiltVarsAllowed => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "both read and write must be refused"];
+    /// `CARRICK_MISTAKES_PREBUILT_WRITE` is accepted alongside a part, lane, `--since`, `--near`, or `--all`.
+    WriteWithFilterAllowed => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "write with filter args must be refused"];
+    /// A mistakes run whose accounted count (`noticed + left_out`) is less than expected still passes.
+    UntriedMistakesPass => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "untried mistakes must be refused"];
+    /// `tiers` skips checking that `mistakes-build` writes the pack and `mistakes` reads it.
+    MistakesPackWorkflowNotChecked => ["carrick-ladder workflow_pack_lines_are_checked"
+        says "workflow without pack wiring must be refused"];
     /// `on-linux kill` skips checking whether the process is in the run's cgroup, so a process outside it is killed.
     KillOutsideCgroup => ["carrick-ladder without_a_container_kill_one_refuses_outside_or_gone"
         says "a live process outside the run's cgroup is refused" only_on "github"] only_on "x86_64";

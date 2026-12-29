@@ -155,6 +155,11 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     let asked = std::env::var_os(KERNEL);
     build_kernel_as(asked_profile(asked.as_deref()), package, program)
 }
+/// Returns `Some(val)` for a non-empty environment variable, treating empty text as unset.
+pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|val| !val.is_empty())
+}
+
 /// The profile of the kernel that ships is `release`.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let target = if cfg!(target_arch = "x86_64") {
@@ -165,7 +170,7 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let asks = std::env::current_exe().expect("this program");
     let all = target_dir(&asks);
     let file = all.join(target).join(profile).join(program);
-    if std::env::var_os("CARRICK_MISTAKES_PREBUILT_READ").is_some()
+    if non_empty_env("CARRICK_MISTAKES_PREBUILT_READ").is_some()
         && profile == "checked"
         && package == "carrick-ladder"
         && matches!(program, "kernel-test" | "rows" | "memory")

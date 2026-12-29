@@ -17,10 +17,11 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
-        git_head, left_to_nobody, listed, load_manifest, parts_missing, run_built, save_manifest,
-        share, slow_no_more, test_uses_vm, watch, who_is_close,
+        PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test,
+        check, check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
+        git_head, left_to_nobody, listed, load_manifest, parts_missing, required_prebuilt_extras,
+        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm, watch,
+        who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -83,6 +84,19 @@ fn main() -> ExitCode {
         Ok(asked) => asked,
         Err(why) => {
             eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let has_filter_args = asked.is_some() || since.is_some() || near || try_all;
+    let prebuilt_mode = match resolve_prebuilt_mode(
+        env::var_os("CARRICK_MISTAKES_PREBUILT_READ").as_deref(),
+        env::var_os("CARRICK_MISTAKES_PREBUILT_WRITE").as_deref(),
+        env::var_os("CARRICK_MISTAKES_PREBUILT_FILES").as_deref(),
+        has_filter_args,
+    ) {
+        Ok(mode) => mode,
+        Err(why) => {
+            eprintln!("{why}");
             return ExitCode::FAILURE;
         }
     };
@@ -298,13 +312,14 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let prebuilt_write = env::var_os("CARRICK_MISTAKES_PREBUILT_WRITE");
-    let prebuilt_files = env::var_os("CARRICK_MISTAKES_PREBUILT_FILES");
-    let prebuilt_read = env::var_os("CARRICK_MISTAKES_PREBUILT_READ");
+    let host_target = if cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-none"
+    } else {
+        "aarch64-unknown-none-softfloat"
+    };
 
-    let (binaries, prep_took) = if let Some(manifest_path) = prebuilt_read {
+    let (binaries, prep_took) = if let PrebuiltMode::Read(ref manifest_path) = prebuilt_mode {
         let verify_started = Instant::now();
-        let manifest_path = Path::new(&manifest_path);
         let commit = match git_head(&root) {
             Ok(commit) => commit,
             Err(why) => {
@@ -312,7 +327,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match load_manifest(&root, &commit, manifest_path) {
+        let required = required_prebuilt_extras(host_target);
+        match load_manifest(&root, &commit, manifest_path, &required) {
             Ok(binaries) => {
                 println!(
                     "verified {} prebuilt test binaries for commit {commit} from {}",
@@ -347,8 +363,11 @@ fn main() -> ExitCode {
             prep.tests,
             prep.list.as_secs_f64(),
         );
-        if let Some(manifest_path) = prebuilt_write {
-            let manifest_path = Path::new(&manifest_path);
+        if let PrebuiltMode::Write {
+            ref manifest,
+            ref files,
+        } = prebuilt_mode
+        {
             let commit = match git_head(&root) {
                 Ok(commit) => commit,
                 Err(why) => {
@@ -364,11 +383,6 @@ fn main() -> ExitCode {
             let x86_peer = target_dir.join("x86_64-unknown-none/checked/peer");
             let arm_guest = target_dir.join("aarch64-unknown-none-softfloat/checked/guest");
             let arm_peer = target_dir.join("aarch64-unknown-none-softfloat/checked/peer");
-            let host_target = if cfg!(target_arch = "x86_64") {
-                "x86_64-unknown-none"
-            } else {
-                "aarch64-unknown-none-softfloat"
-            };
             let kernel_test = target_dir.join(host_target).join("checked/kernel-test");
             let kernel_rows = target_dir.join(host_target).join("checked/rows");
             let kernel_memory = target_dir.join(host_target).join("checked/memory");
@@ -384,21 +398,20 @@ fn main() -> ExitCode {
                 kernel_rows.as_path(),
                 kernel_memory.as_path(),
             ];
-            let files_path = prebuilt_files.as_deref().map(Path::new);
             if let Err(why) = save_manifest(
                 &root,
                 &commit,
                 &extras,
                 &binaries,
-                manifest_path,
-                files_path,
+                manifest,
+                files.as_deref(),
             ) {
                 eprintln!("{why}");
                 return ExitCode::FAILURE;
             }
             println!(
                 "saved prebuilt manifest for commit {commit} to {} ({} binaries)",
-                manifest_path.display(),
+                manifest.display(),
                 binaries.len()
             );
             return ExitCode::SUCCESS;
@@ -583,6 +596,11 @@ fn outcome(
     match only {
         None => println!("\nOf {whole}: {report}"),
         Some((only, tried)) => println!("\n{}", report.of_a_part(only, tried, whole)),
+    }
+    let expected = only.map_or(whole, |(_, tried)| tried);
+    if let Err(why) = carrick_ladder::plant::check_tried_count(expected, report) {
+        eprintln!("\n{why}");
+        return ExitCode::FAILURE;
     }
     if report.errors.is_empty() {
         ExitCode::SUCCESS

@@ -500,5 +500,33 @@ fn the_workflow_does_what_the_script_says() {
     let steps = workflow
         .lines()
         .filter(|line| line.starts_with("      - if: needs."));
-    assert_eq!(steps.count(), 1, "another step that a quick run leaves out")
+    assert_eq!(steps.count(), 1, "another step that a quick run leaves out");
+    if full.contains(&"mistakes-build") {
+        carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
+    }
+}
+
+#[test]
+fn workflow_pack_lines_are_checked() {
+    use carrick_ladder::plant::check_pack_wiring;
+    let good = "\njobs:\n  mistakes-build:\n    steps:\n      - run: scripts/mistakes.sh\n        env:\n          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json\n  mistakes:\n    steps:\n      - run: scripts/mistakes.sh\n        env:\n          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}\n";
+    assert!(check_pack_wiring(good).is_ok());
+
+    let list_only = good.replace(
+        "- run: scripts/mistakes.sh\n",
+        "- run: scripts/mistakes.sh list\n",
+    );
+    check_pack_wiring(&list_only).expect_err("workflow without pack wiring must be refused");
+
+    let no_read = good.replace(
+        "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}",
+        "OTHER: 1",
+    );
+    check_pack_wiring(&no_read).expect_err("workflow without pack wiring must be refused");
+
+    let swapped = good.replace(
+        "CARRICK_MISTAKES_PREBUILT_READ:",
+        "CARRICK_MISTAKES_PREBUILT_WRITE:",
+    );
+    check_pack_wiring(&swapped).expect_err("workflow without pack wiring must be refused");
 }
