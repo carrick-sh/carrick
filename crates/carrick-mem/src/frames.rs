@@ -808,15 +808,54 @@ impl<S: Sys> FreeFrames<S> {
         let look_ok = self.looking == 0 || wrong!(RefillWhileLooking);
         line_ok && look_ok
     }
-    /// One aligned run for a CPU's [`Pocket`], capped by [`for_a_wish`](FreeFrames::for_a_wish).
-    /// Refused while anybody stands in line or looks for unused pages so no pocket can appear under
-    /// a waiter.
-    fn pocket_there_now(&mut self, most: Pages) -> Option<Found<S>> {
+    /// One page for whoever wants it, and as many more as its CPU's empty [`Pocket`] has room for. They are in there then, but the CPU has yet to
+    /// mark it. [`for_a_wish`](FreeFrames::for_a_wish) says how many it may be. None while anybody stands in line or looks for unused pages,
+    /// so that no pocket appears beside a waiter.
+    ///
+    /// Pages that somebody has had come first, side by side or not. New ones only make up for what is missing then: the host has yet to find
+    /// memory for them.
+    fn pocket_there_now(&mut self, most: Pages) -> Option<Refill> {
         if !self.may_fill_a_pocket() {
             return None;
         }
-        let n = low_byte(u64::from(most.0.max(1).ilog2())).min(LARGEST);
-        self.longest(Lengths([0, n]), Owners::Each)
+        let most = most.min(self.for_a_wish(S::memory().frames.all()));
+        let mut all = Refill {
+            first: Frame(0),
+            contents: Contents::Used,
+            many: Pages(0),
+        };
+        while all.many < most {
+            let n = whole_runs(Pages(most.0 - all.many.0));
+            let used = if wrong!(ARefillWantsNeighbours) {
+                None
+            } else {
+                (0..=n).rev().find_map(|n| self.used(n))
+            };
+            let run = match used {
+                Some(run) => Some((run, true)),
+                None => self.longest(Lengths([0, n]), Owners::Each),
+            };
+            let (run, contents) = match run {
+                Some((run, true)) => (run, Contents::Used),
+                Some((run, false)) => (run, Contents::Untouched),
+                None => break,
+            };
+            all.adds(run, contents)
+        }
+        (all.many > Pages(0)).then_some(all)
+    }
+    /// So many neighbours that somebody has had before, each with an owner of its own from now on.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn used(&mut self, n: u8) -> Option<Run<S>> {
+        let first = S::memory().frames.find_used(self, n)?;
+        let run = Run {
+            first,
+            n,
+            from: PhantomData,
+        };
+        self.goes_out(&run, Owners::Each);
+        Some(run)
     }
     /// The longest of these that there is, which is out from now on. If each frame gets an owner of its own, only the shortest is
     /// needed, and [`for_a_wish`](FreeFrames::for_a_wish) says how much longer it may be.
@@ -834,6 +873,11 @@ impl<S: Sys> FreeFrames<S> {
             let from = PhantomData;
             Some((Run { first, n, from }, used))
         })?;
+        self.goes_out(&run, owners);
+        Some((run, used))
+    }
+    fn goes_out(&mut self, run: &Run<S>, owners: Owners) {
+        let frames = &S::memory().frames;
         self.out += 1 << run.n;
         self.runs_out += match owners {
             Owners::Each if !wrong!(ARunIsCountedOnce) => 1 << run.n,
@@ -846,7 +890,6 @@ impl<S: Sys> FreeFrames<S> {
                 self.unused.0 += 1
             }
         }
-        Some((run, used))
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
@@ -1036,12 +1079,11 @@ impl<S: Sys> Frames<S> {
             }
             let cpu = S::A::cpu().id;
             let Some(refilled) = self.free.with(at, |free, _| {
-                let (run, used) = free.pocket_there_now(limit)?;
-                let total = run.frames();
-                if total > 1 {
+                let refill = free.pocket_there_now(limit)?;
+                if refill.many > Pages(1) {
                     free.pockets.insert(cpu);
                 }
-                Some((run.into_first(), total, used))
+                Some(refill)
             }) else {
                 return if wrong!(PocketRefillAsksMayAllocateTwice) {
                     PocketTry::NoPocket
@@ -1049,18 +1091,11 @@ impl<S: Sys> Frames<S> {
                     PocketTry::Fallback(may)
                 };
             };
-            let (first, total, used) = refilled;
-            if total > 1 {
+            if refilled.many > Pages(1) {
                 S::before_pocket_fill();
-                let rest = Neighbours::new(Frame(first.0 + 1), Pages(total - 1));
-                let contents = if used {
-                    Contents::Used
-                } else {
-                    Contents::Untouched
-                };
-                let _ = S::with_pocket(|pocket| pocket.fill(rest, contents));
+                let _ = S::with_pocket(|pocket| pocket.is_marked = true);
             }
-            (first, used)
+            (refilled.first, refilled.contents == Contents::Used)
         };
         let run = Run {
             first: frame,
@@ -1572,16 +1607,7 @@ impl<S: Sys> Frames<S> {
     fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
-            let longer = |m| free.runs(m).pop().map(|run| (run, m));
-            if let Some((run, mut m)) = (n..=LARGEST).find_map(longer) {
-                let first = self.frame_at(run);
-                while m > n {
-                    m -= 1;
-                    if !wrong!(SplitLosesAHalf) {
-                        self.link(free, Frame(first.0 + (1 << m)), m)
-                    }
-                }
-                self.set(first, Now::Out);
+            if let Some(first) = self.find_used(free, n) {
                 return Some((first, true));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
@@ -1606,6 +1632,22 @@ impl<S: Sys> Frames<S> {
                 return Some((Frame(first), false));
             }
         }
+    }
+    /// The same, and only if somebody has had it before.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn find_used(&self, free: &mut FreeFrames<S>, n: u8) -> Option<Frame> {
+        let longer = |m| free.runs(m).pop().map(|run| (run, m));
+        let (run, mut m) = (n..=LARGEST).find_map(longer)?;
+        let first = self.frame_at(run);
+        while m > n {
+            m -= 1;
+            if !wrong!(SplitLosesAHalf) {
+                self.link(free, Frame(first.0 + (1 << m)), m)
+            }
+        }
+        self.set(first, Now::Out);
+        Some(first)
     }
     /// Joins the run to its other half, as long as that is free too. Then it is free.
     ///
@@ -2028,22 +2070,41 @@ impl<S: Sys> Pocket<S> {
         };
         Some((frame, contents))
     }
-    /// What is left of a refill. Its first frame is the first to go, so that the host sees new memory in order.
-    fn fill(&mut self, rest: Neighbours, contents: Contents) {
-        check(
-            self.is_empty(),
-            "PAGE: a pocket was refilled while not empty",
-        );
+}
+/// What one hold brought to a CPU that had no page: one for whoever wants it, and the others are in its [`Pocket`].
+struct Refill {
+    first: Frame,
+    /// Of the first one.
+    contents: Contents,
+    /// With the first one.
+    many: Pages,
+}
+impl Refill {
+    /// The first frame of a run is the first to go, so that the host sees new memory in order.
+    fn adds<S: Sys>(&mut self, run: Run<S>, contents: Contents) {
+        let many = run.frames();
+        let first = run.into_first();
+        let is_first = self.many == Pages(0);
+        if is_first {
+            (self.first, self.contents) = (first, contents)
+        }
         let contents = if wrong!(PocketForgetsUsed) {
             Contents::Untouched
         } else {
             contents
         };
-        for nth in (0..rest.many().0 as u64).rev() {
-            self.put(Frame(rest.first().0 + nth), contents)
+        for nth in (usize::from(is_first)..many).rev() {
+            let frame = Frame(first.0 + nth as u64);
+            let _ = S::with_pocket(|its| its.put(frame, contents));
         }
-        self.is_marked = true
+        self.many = Pages(self.many.0 + many)
     }
+}
+/// The longest run that isn't more than that.
+///
+/// Bare until #4616: how long a run is, as a power of two.
+fn whole_runs(pages: Pages) -> u8 {
+    low_byte(u64::from(pages.0.max(1).ilog2())).min(LARGEST)
 }
 impl<S: Sys> Default for Pocket<S> {
     fn default() -> Self {
