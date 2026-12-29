@@ -1,13 +1,13 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    Spent, ThisCpu, Thread, ThreadId, Usage,
+    Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
-use carrick_mem::{Held, Map, Note, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant};
+use carrick_mem::{Held, Map, NoMemory, Note, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -547,7 +547,6 @@ impl<S: Sys> Kernel<S> {
             Ref::new(at, self.containers, Container::new(tally))?
         };
         let space = Space::new_for(at, container.tally())?;
-        let places = Places::new(at)?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
         let process = Process::new(
@@ -558,14 +557,28 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let process = Ref::new(at, self.processes, process)?;
-        let program = Program {
-            process: process.clone(),
-            role: thread,
-        };
-        let thread = self.new_thread(at, id, Some(program), Begin::Load(what))?;
+        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(what))?;
         container.begin(at, places, &thread)?;
-        Ok(process)
+        let program = must(thread.program.as_ref(), "a launch's thread has a program");
+        Ok(program.process.clone())
+    }
+    /// The one way in for every new process: it gets its first thread here, and the places where others will find both. Until
+    /// [`Census::add`](crate::container::Census::add) has them, nobody can see it. To give it up, drop both.
+    pub(crate) fn begins_with(
+        &'static self,
+        at: &mut At<'_, Top>,
+        process: Process<S>,
+        role: Ref<dyn ThreadRole<S>>,
+        begin: Begin<S>,
+    ) -> Result<(Ref<Thread<S>>, Places<S>), NoMemory> {
+        let id = process.id().first_thread();
+        let program = Program {
+            process: Ref::new(at, self.processes, process)?,
+            role,
+        };
+        let places = Places::new(at)?;
+        let thread = self.new_thread(at, id, Some(program), begin)?;
+        Ok((thread, places))
     }
     /// Ends every container, and so every program, whoever has started it. Nothing starts after that.
     ///

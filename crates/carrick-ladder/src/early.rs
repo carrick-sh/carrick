@@ -15,7 +15,7 @@ use crate::facts::{self, Due, Facts, Program};
 use crate::images::Official;
 use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,33 @@ pub fn verdict(
         (Ok(()), false) => Err(String::from("it runs already")),
         (Err(why), known) if known || unknown == 0 => Err(why),
         (Err(_), _) => Ok(()),
+    }
+}
+/// The CPU that runs carrick's programs in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunsOn {
+    /// Our own arm64 CPU, in software. On arm64 Linux it's the only one.
+    OurArmCpu,
+    AnyOther,
+}
+impl RunsOn {
+    pub const HERE: RunsOn = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        RunsOn::OurArmCpu
+    } else {
+        RunsOn::AnyOther
+    };
+}
+/// How long `tests/slice3.rs` waits for one case before it says that it hangs. That is far longer than any of them takes, but for `starts`.
+///
+/// `starts` starts 4,000 programs, and that number is what it checks. Our own arm64 CPU needs about 62 s for it on the slower ones of GitHub's
+/// machines (#5490), and half of the longer time is still left then. No other case has this time, and `starts` has it on no other CPU.
+pub fn hangs_after(case: &Case, on: RunsOn) -> Duration {
+    let is_starts = case.name == "starts" || wrong!(AnyCaseHasLonger);
+    let is_slow = on == RunsOn::OurArmCpu || wrong!(StartsHasLongerAnywhere);
+    if is_starts && is_slow && !wrong!(StartsHasNoLonger) {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
     }
 }
 /// Does `tests/slice3.rs` run this case? If it runs already, it has to stay so in any slice.
@@ -246,7 +273,26 @@ pub const DNS: &str = "192.0.2.1";
 
 #[cfg(test)]
 mod tests {
-    use super::verdict;
+    use super::{RunsOn, hangs_after, verdict};
+    use crate::facts::cases;
+    use std::time::Duration;
+
+    /// Whoever wants more time for another case changes this too, and says why.
+    #[test]
+    fn only_starts_has_longer_and_only_on_our_arm_cpu() {
+        let longer = |on| {
+            let all = cases().map(|its| (its.case.name, hangs_after(&its.case, on)));
+            let longer = all.filter(|(_, time)| *time != Duration::from_secs(60));
+            longer.collect::<Vec<_>>()
+        };
+        let starts = [("starts", Duration::from_secs(120))];
+        assert_eq!(longer(RunsOn::OurArmCpu), starts, "who has longer there");
+        assert_eq!(longer(RunsOn::AnyOther), [], "who has longer elsewhere");
+        // It has the time for as many as that, and fewer would check less.
+        let starts = cases().find(|its| its.case.name == "starts");
+        let args = starts.expect("it's a case").case.args;
+        assert_eq!(args.first(), Some(&"4000"), "how many it starts");
+    }
 
     /// The official images' programs run on carrick only at night. So this is what a pull request has of the rule.
     #[test]

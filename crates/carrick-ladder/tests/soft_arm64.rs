@@ -248,7 +248,8 @@ fn every_long_test_runs_once() {
     let long: Vec<_> = parts.iter().flat_map(|part| part.long).copied().collect();
     let once: BTreeSet<_> = long.iter().copied().collect();
     assert_eq!(once.len(), long.len(), "one is there twice: {long:?}");
-    let files = files();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = tests_in(&root).expect("our own tests");
     for (file, test) in long {
         assert!(
             runs(None).contains(&file),
@@ -258,12 +259,12 @@ fn every_long_test_runs_once() {
             left_out(file).contains(&test),
             "{test} has a part, and runs with its file too"
         );
-        let (_, text) = (files.iter().find(|(it, _)| *it == file)).expect("a file");
-        let name = test.rsplit("::").next().expect("a name");
-        assert!(
-            text.contains(&format!("fn {name}(")),
-            "{file:?} has no {name}"
-        );
+        let exists = tests.iter().any(|it| {
+            it.name.split(' ').next() == Some(file.package)
+                && it.of == Program::Tests(file.name.into())
+                && it.path() == test
+        });
+        assert!(exists, "{file:?} has no {test}");
     }
     for file in runs(None) {
         for test in left_out(file) {

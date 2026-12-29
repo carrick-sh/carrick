@@ -5,7 +5,19 @@ carrick_wire::mistakes! {
         says "carrick's answers to"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
-        says "carrick's answers to"];
+        says "carrick's answers to",
+        "carrick-ladder holds::a_thread_goes_by_the_limit_that_another_one_has_set"
+        says "a thread goes by the limit that another one has set"];
+    /// Whoever wants to know a limit waits for every CPU that has the kernel's lock, though nobody else changes that process.
+    ALimitIsReadWithTheKernelsLock => [
+        "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
+        says "how often `open` takes the kernel's lock"];
+    /// A call looks at a limit in one hold and writes it in another. Another thread has lowered it in between, and it goes up again.
+    ALimitIsWrittenInAHoldOfItsOwn => ["carrick-ladder holds::a_hard_limit_never_goes_up_again"
+        says "a hard limit has gone up again"];
+    /// A call looks at a limit and writes it in two holds behind the stop. A test that stops before the look doesn't notice.
+    ALimitIsSplitBehindTheStop => ["carrick-ladder holds::a_limit_is_read_or_set_in_one_hold"
+        says "how many spinlocks `setrlimit` takes"];
     /// A program can lower how many descriptors it may have, but more than 1,024 are never open.
     NobodyOpensMoreThanAtFirst => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
     /// A child gets the limits of a new program, and not those of its parent.
