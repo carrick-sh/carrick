@@ -270,6 +270,54 @@ fn a_poll_of_very_many_sleeps_until_one_comes() {
         },
     )
 }
+/// Somebody sleeps in a `poll` that has one pipe in it a thousand times, and a byte comes. The one hold that lets it go on looks at every line.
+/// So whoever may have long lists can hold a lock for too long: `SLICE5.md`, 5.7, has that open. Then this counts fewer.
+///
+/// No mistake: it's no rule that this holds, but what is still missing.
+#[test]
+fn a_wake_looks_at_all_of_a_long_list() {
+    const LINES: usize = 1_000;
+    let [fd, asked, _] = one(FROM, IN, NOTHING);
+    let list = [fd | asked << 32; LINES];
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.asks(
+        [POLL, with_a_third(half(FAR), FOR_EVER), LINES as u64],
+        bytes(LINES),
+    );
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.forks(sleeper, 2);
+    all.comes_to(FIRST);
+    all.moves(WRITE, [TO, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("poll_lists::a_wake_looks_at_all_of_a_long_list", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        let program = program_with(bytes_of(&list), &all.0, begins.0);
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        _ = host.take_most_looks();
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        let looks = host.take_most_looks();
+        let lines = LINES as u64;
+        assert!(
+            (lines..lines + 100).contains(&looks),
+            "{looks} looks in one hold"
+        );
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        stop(host)
+    })
+}
 /// Nothing comes. The call ends with the first tick that isn't too early, and says so: 0, nothing found, and for `ppoll` no time left.
 #[test]
 fn the_time_of_a_poll_ends_with_its_tick() {
