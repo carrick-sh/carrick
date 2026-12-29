@@ -220,6 +220,22 @@ carrick_wire::mistakes! {
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
         "carrick-guest-linux family::tests::many_numbers_hold_nobody_up" says "too many steps",
         "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// One more comes to a row, and the row doesn't know that this is its last one now. The next one takes its place, and it's lost.
+    ARowForgetsItsLast => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A row begins, and those with a higher key are gone.
+    ANewRowHasNoneBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A row goes, and takes those with a higher key along.
+    ARowTakesThoseBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A whole row goes where others wait to be dropped, and only the row is still found there.
+    ALooseRowHidesOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// One more goes where others wait to be dropped, and those are lost.
+    OneMoreHidesTheOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// Thousands of values go while a lock is held, and the check for that sees none of them.
+    WhatGoesIsntCounted => ["carrick-ladder rows_count_their_steps" says "a step for each that goes"];
+    /// A key is behind many others, and nobody counts the way to it.
+    TheWayToARowIsntCounted => ["carrick-ladder rows_count_their_steps" says "a step for each lower key"];
+    /// Each value of a long row is dropped inside the one before it. A kernel stack has room for a few of those.
+    EachGoesInsideTheOneBefore => ["carrick-ladder rows_count_their_steps" says "has overflowed its stack"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
@@ -1166,7 +1182,7 @@ carrick_wire::mistakes! {
     /// A leaving thread's wait on `Space::change` still ends on its kill instead of staying until
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
-        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
+        "carrick-ladder robust::a_killed_owner_with_private_lock_first_beside_a_fork"
             says "the other process still waits for the lock",
         "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
             says "killed owner did not finish behind computing programs",
@@ -1277,6 +1293,14 @@ carrick_wire::mistakes! {
             says "unused pages were taken back while pockets held free frames",
         "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
+    /// A thread leaves, and the page of its lock is there. But its space has no entry for it, so it wants memory for page tables first.
+    AFarewellNeedsAnEntry => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork" says "who has gone on while child is mid-fork"];
+    /// A mapping doesn't begin at the first page of its object, and a mark goes into the page that lies so many behind that one.
+    ALookBeginsAtTheObjectsFirstPage => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::the_next_owner_relinks_the_entry" says "lock B was never marked: its waiter sleeps for ever"];
     /// A new page table is none of a program's memory. One with few pages, each far from the next, seems small.
     ATableIsntCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
     /// Page tables go, and count for their program all the same.

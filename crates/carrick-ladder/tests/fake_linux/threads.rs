@@ -1208,11 +1208,11 @@ fn a_signal_beside_a_thread_that_goes() {
         // Let Thread 1 send SIGUSR1 (which alerts Thread 3, as Thread 2 is leaving) and stop at SECOND.
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
+        // Release Thread 1 to verify HANDLED == 1 and exit. Thread 2 is still held, so it can't have passed the signal on.
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
         // Release Thread 2, which goes.
         host.let_go(word);
-        slow.serve(&mut host, |_, _| ());
-        // Release Thread 1 to verify HANDLED == 1 and exit.
-        host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         let last = slow.news.last();
         assert_eq!(

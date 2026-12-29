@@ -255,14 +255,15 @@ fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Resul
             Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
             Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
             Next::Stops => Look::Stops,
-            Next::HasToStand => Look::HasToStand,
-            Next::Stands => {
+            Next::HasToStand => {
+                // Its parent may hear of the stop at once, and make it go on before it looks again.
                 #[cfg(carrick_planted)]
                 {
                     has_stood = true
                 }
-                Look::Stands
+                Look::HasToStand
             }
+            Next::Stands => Look::Stands,
         })
     })
 }
@@ -393,7 +394,7 @@ impl<'a, S: Sys> Writer<'a, S> {
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
-    pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
+    pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) {
         if !wrong!(NobodyHearsOfABrokenPipe) {
             // It has sent this itself, as far as anybody hears *(record: `who_sent`)*.
             let message = Message {
@@ -403,7 +404,6 @@ impl<'a, S: Sys> Writer<'a, S> {
             };
             (self.signals).gets(at, self.process, message)
         }
-        Errno::EPIPE
     }
 }
 
