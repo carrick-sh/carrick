@@ -1,7 +1,7 @@
 //! What the tests of a whole kernel on the fake CPU share: how it boots, what the toy's programs are there, and a
 //! host that does as it's told.
 use crate::{
-    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
+    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, HAS_NO_POCKETS, Host, Setup, Step},
     run::{InRoot, packed},
     toy::{EXIT, START_BESIDE, TOY, Toy, ToyRegs, WRITE_LINE},
 };
@@ -511,6 +511,16 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
         drain: |_| unreachable!("the kernel has its own"),
     };
     Host::boot(setup, main)
+}
+/// The same, and no CPU keeps free memory for itself. That's for a test in which somebody takes all the memory while a CPU is
+/// [held](Host::hold): that one hears of no wake, so it could never give back what it has.
+pub fn boot_without_pockets(
+    cpus: u32,
+    ram: u64,
+    main: fn(&'static BootRecord, CpuId) -> !,
+) -> Host {
+    HAS_NO_POCKETS.store(true, core::sync::atomic::Ordering::Relaxed);
+    boot_with(cpus, ram, main)
 }
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {

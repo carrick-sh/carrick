@@ -378,6 +378,12 @@ carrick_wire::mistakes! {
         "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
         "carrick-ladder sysinfo_counts_threads_not_processes"
             says "LOCK: a word of the kernel's one lock shares its line"];
+    /// The word that is written each time somebody gets the lock is on the line that all others look at.
+    TakenLiesBesideTheState => ["carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line"];
+    /// It is on the line that those in line write to.
+    TakenLiesBesideNext => ["carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line"];
+    /// The words are far enough from each other, and nobody looks whether the lock begins with a line.
+    ALockMayBeginAnywhere => ["carrick-sync a_lock_that_begins_anywhere_has_no_lines" says "its neighbour is on its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];

@@ -618,15 +618,17 @@ impl<S: Sys> ToyThread<S> {
     /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
     /// again and again, as `meet` does.
     fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
-        let out = loop {
-            if let Some(out) = cx.out_if_alone() {
-                break out;
+        let frames = &S::memory().frames;
+        let (out, free) = loop {
+            // The pockets first: a CPU that is asked for its own wakes for that.
+            let free = frames.free_without_pockets(&mut cx.at.lend());
+            if let (Some(free), Some(out)) = (free, cx.out_if_alone()) {
+                break (out, free.0 as u64);
             }
             cx.breathe()?;
             spin_loop()
         };
         let mut to = Transfer::new(&cx.space, into);
-        let free = S::memory().frames.free(&mut cx.at.lend()).0 as u64;
         if to.left() != size_of::<InUse>() {
             return Err(Refusal::BadAddress.into());
         }

@@ -12,7 +12,7 @@ use crate::{
     worked::{Account, Leaves, Usage, Worked},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
-use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
@@ -106,6 +106,8 @@ pub struct ThisCpu<S: Sys> {
     /// True when the current `give_way` came from a voluntary `Cx::give_way` (`sched_yield`).
     pub(crate) voluntary_yield: Cell<bool>,
     drain_list: DrainList,
+    /// The free memory that this CPU keeps for itself. It may sleep with that: whoever wants it wakes the CPU.
+    pub(crate) pocket: UnsafeCell<Pocket<S>>,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
@@ -175,6 +177,7 @@ impl<S: Sys> ThisCpu<S> {
             slice_ended: Cell::new(false),
             voluntary_yield: Cell::new(false),
             drain_list: DrainList::new(),
+            pocket: UnsafeCell::new(Pocket::empty()),
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
@@ -213,8 +216,11 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
                 (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
             }
+            if wrong!(AnswersThenClears) {
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
+            }
             // First of all, or we'd lose what comes while we look.
-            let came = S::A::cpu().pending.swap(0, SeqCst);
+            let came = S::take_pending();
             if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
@@ -224,6 +230,10 @@ impl<S: Sys> ThisCpu<S> {
             }
             if !wrong!(LooksThenClears) {
                 drain_here::<S>(at);
+            }
+            // Whoever wants the pages in this CPU's pocket has noted that before it rang. What has just come back may be among them.
+            if !wrong!(AnswersThenClears) {
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
             }
             let now = S::A::now();
             let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
@@ -415,6 +425,16 @@ impl<A: Arch> Sys for Real<A> {
     /// The same on every CPU, so the thread may move meanwhile.
     fn memory() -> &'static Memory<Self> {
         ThisCpu::<Self>::mine().ground.memory
+    }
+    fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
+        // SAFETY: only its own CPU ever borrows it, and `f` neither sleeps nor borrows it again.
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
+    }
+    fn pocket_size() -> PocketSize {
+        ThisCpu::<Self>::mine().ground.pocket
+    }
+    fn drains(at: &mut At<'_, Drain>) {
+        drain_here::<Self>(at)
     }
     fn count(what: Count) {
         count::<Self>(what)
@@ -2693,23 +2713,23 @@ impl<A: Arch> Desk<A> {
         crash: &'static CrashRecord,
         lengths: Lengths,
     ) -> &'static Desk<A> {
-        let desk = Desk {
-            cpu: ThisCpu::new(A::now(), ground, lengths.brake),
-            queue,
-            checker,
-            asks: Cell::new(false),
-            told: Cell::new(0),
-            crash,
-            seat: Cell::new(None),
-            own: Cell::new(SavedSp(0)),
-            left: Cell::new(None),
-            steps: Cell::new(0),
-            objects: Cell::new(0),
-            slice_ticks: lengths.slice,
-        };
         // SAFETY: the caller's.
         unsafe {
-            place.write(desk);
+            // Written where it's made: it's too large to lie on the stack twice.
+            place.write(Desk {
+                cpu: ThisCpu::new(A::now(), ground, lengths.brake),
+                queue,
+                checker,
+                asks: Cell::new(false),
+                told: Cell::new(0),
+                crash,
+                seat: Cell::new(None),
+                own: Cell::new(SavedSp(0)),
+                left: Cell::new(None),
+                steps: Cell::new(0),
+                objects: Cell::new(0),
+                slice_ticks: lengths.slice,
+            });
             A::cpu().set_kernel(place.cast());
         }
         Self::here()

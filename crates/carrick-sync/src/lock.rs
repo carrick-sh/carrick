@@ -832,14 +832,25 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
     }
     #[inline]
     fn taken(&self) -> &P::U64 {
+        #[cfg(carrick_planted)]
+        if let Some(beside) = [
+            (wrong!(TakenLiesBesideTheState), &self.state),
+            (wrong!(TakenLiesBesideNext), &self.next),
+        ]
+        .into_iter()
+        .find_map(|(planted, place)| W::beside(place).filter(|_| planted))
+        {
+            return beside;
+        }
         W::word(&self.taken)
     }
     /// Each of its words has a [`LINE`] for itself: no other word of it is there, and nothing of its neighbours.
     pub fn has_its_lines(&self) -> bool {
         let words = [self.state(), self.next(), self.taken()];
         let [state, next, taken] = words.map(|word| ptr::from_ref(word).addr() / LINE);
-        let ends_with_a_line = align_of::<Self>() >= LINE && size_of::<Self>().is_multiple_of(LINE);
-        ends_with_a_line && state != next && next != taken && taken != state
+        // So it also ends with a line: how long a type is, is a multiple of this.
+        let begins_with_a_line = align_of::<Self>() >= LINE || wrong!(ALockMayBeginAnywhere);
+        begins_with_a_line && state != next && next != taken && taken != state
     }
     /// `relax` is told how long it has been spinning.
     ///

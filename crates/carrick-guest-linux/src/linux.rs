@@ -55,6 +55,9 @@ impl<S: Sys> Linux<S> {
         }
     }
     /// For a kernel file whose Linux needs nothing of its own.
+    ///
+    /// On a stack frame of its own, or whoever makes the kernel would have room for all of Linux beside its own parts (STACK).
+    #[inline(never)]
     pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -105,8 +108,8 @@ impl<S: Sys> LinuxThread<S> {
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
     /// isn't enough.
     ///
-    /// A function of its own, because it makes large parts on the stack before they go to the heap. Its room is free again when the
-    /// child's memory is copied, which goes deep.
+    /// A function of its own, so that a fork doesn't keep the room in which these parts are put together. It's over before the fork goes on,
+    /// and that goes deeper than anything else (STACK).
     #[inline(never)]
     pub(crate) fn copy(
         &self,
