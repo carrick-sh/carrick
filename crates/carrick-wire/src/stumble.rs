@@ -642,6 +642,10 @@ mod build {
     pub const fn stumbling() -> Option<&'static Stumbling> {
         None
     }
+    /// Never in this build.
+    pub const fn memory_may_run_out() -> bool {
+        false
+    }
 }
 #[cfg(carrick_planted)]
 mod build {
@@ -775,6 +779,10 @@ mod build {
     pub fn stumbling() -> Option<&'static Stumbling> {
         // SAFETY: only `stumble_by` writes it, and that has a reference which is good for ever.
         unsafe { HERE.load(Acquire).as_ref() }
+    }
+    /// Whether this machine is there to run out of memory.
+    pub fn memory_may_run_out() -> bool {
+        stumbling().is_some_and(|here| here.what.load(Relaxed) == Stumble::NoMemory.word())
     }
     /// Once, before the first program.
     pub fn stumble_by(here: &'static Stumbling) {

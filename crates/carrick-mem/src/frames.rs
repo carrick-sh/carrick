@@ -6,6 +6,7 @@
 use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, check_zeroed, poison},
+    heap::{Few, Pieces},
     heap::{Heap, Room},
     list::SLOTS,
     live::{Links, Live},
@@ -326,6 +327,24 @@ fn mark_list_word<W: FrameWord>(atom: &W) -> Marked {
         }
     }
 }
+/// One less has the frame. True if that was the last one, and then all that the others did with it is seen here.
+///
+/// A page can go from here into this CPU's [`Pocket`] and to its next owner without any lock. So nothing else orders the two.
+#[inline]
+fn let_go_word<W: FrameWord>(atom: &W) -> bool {
+    // As for a `Ref`: the next owner's writes come after all of ours.
+    let order = order!(Release, AFrameGoesInSilence);
+    let one_less = Word(u32::MAX);
+    let old = atom.fetch_add(one_less, order);
+    check(
+        old.read() == Now::Out && old.0 & Word::MARKED == 0,
+        "PAGE: a frame came back that wasn't out",
+    );
+    if old.0 == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
+        W::fence(Acquire);
+    }
+    old.0 == 1
+}
 /// Drops one owner from a list frame, clearing [`Word::MARKED`] atomically on 2 -> 1.
 fn let_go_list_word<W: FrameWord>(atom: &W) -> ListDrop {
     let order = order!(Release, AFrameGoesInSilence);
@@ -485,8 +504,8 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU on which a marked shared list just dropped from 2 owners to 1, with no frame freed.
     /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused` so waiters look again.
     alone: S::U64,
-    /// A bit for each CPU that a waiter has asked to empty its [`Pocket`]. Set under `free`'s lock
-    /// when joining `free.line`; cleared under `free`'s lock in [`Frames::empty_pocket`].
+    /// A bit for each CPU that a waiter has asked to empty its [`Pocket`]. Set and
+    /// cleared under `free`'s lock.
     asks_pocket: S::U64,
     is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
@@ -551,7 +570,7 @@ struct FreeFrames<S: Sys> {
     out: u64,
     /// Bare: a count of runs.
     runs_out: u64,
-    /// CPUs whose [`Pocket`] may hold frames. Changed only under `free`'s lock.
+    /// CPUs whose [`Pocket`] may hold something. Changed only under `free`'s lock.
     pockets: PocketCpus,
     line: Line,
     /// How often pages have got a note so far that maybe nobody uses them.
@@ -779,13 +798,17 @@ impl<S: Sys> FreeFrames<S> {
             .then(|| self.longest(lengths, owners))
             .flatten()
     }
+    /// Nobody stands in line or looks for unused pages. So a CPU without a bit in `pockets` may have one now.
+    fn may_fill_a_pocket(&self) -> bool {
+        let line_ok = self.line.long == 0 || wrong!(RefillWhileLineWaits);
+        let look_ok = self.looking == 0 || wrong!(RefillWhileLooking);
+        line_ok && look_ok
+    }
     /// One aligned run for a CPU's [`Pocket`], capped by [`for_a_wish`](FreeFrames::for_a_wish).
     /// Refused while anybody stands in line or looks for unused pages so no pocket can appear under
     /// a waiter.
     fn pocket_there_now(&mut self, most: Pages) -> Option<Found<S>> {
-        let line_ok = self.line.long == 0 || wrong!(RefillWhileLineWaits);
-        let look_ok = self.looking == 0 || wrong!(RefillWhileLooking);
-        if !(line_ok && look_ok) {
+        if !self.may_fill_a_pocket() {
             return None;
         }
         let n = low_byte(u64::from(most.0.max(1).ilog2())).min(LARGEST);
@@ -909,6 +932,16 @@ impl<S: Sys> Frames<S> {
         let out = self.free.with(at, |free, _| index(free.out));
         Pages(self.table.len() - out)
     }
+    /// The same, once no CPU has a page in its [`Pocket`]. `None` if one still has, and then it has been asked. So whoever compares two
+    /// counts asks again.
+    pub fn free_without_pockets(&self, at: &mut At<'_, Drain>) -> Option<Pages> {
+        self.empty_pocket(at);
+        self.free.with(at, |free, _| {
+            self.ask_pockets(free);
+            let is_all = free.pockets.is_empty() || wrong!(CountsBesidePockets);
+            is_all.then(|| Pages(self.table.len() - index(free.out)))
+        })
+    }
     /// For a test build, wherever this CPU goes on to another thread, to a program, or to sleep: others may wait for all that it
     /// has on its way, so it has nothing there.
     pub fn check_all_is_back(&self) {
@@ -985,12 +1018,12 @@ impl<S: Sys> Frames<S> {
             return PocketTry::Fallback(MayAllocateNow::No);
         };
         let (frame, used) = if has_one {
-            match S::with_pocket(Pocket::pop_one) {
-                Some(Some(pair)) => pair,
+            match S::with_pocket(Pocket::pop) {
+                Some(Some((frame, contents))) => (frame, contents == Contents::Used),
                 _ => return PocketTry::Fallback(may),
             }
         } else {
-            let limit = S::pocket_limit(self.all());
+            let limit = self.pocket_limit();
             if limit.0 <= 1 {
                 return PocketTry::Fallback(may);
             }
@@ -1012,11 +1045,7 @@ impl<S: Sys> Frames<S> {
             let (first, total, used) = refilled;
             if total > 1 {
                 S::before_pocket_fill();
-                let rest = Singles {
-                    next: Frame(first.0 + 1),
-                    left: total - 1,
-                    from: PhantomData,
-                };
+                let rest = Neighbours::new(Frame(first.0 + 1), Pages(total - 1));
                 let contents = if used {
                     Contents::Used
                 } else {
@@ -1041,71 +1070,176 @@ impl<S: Sys> Frames<S> {
         }
         PocketTry::Got(self.counts(run))
     }
-    /// Returns every unused frame in this CPU's [`Pocket`] to `FreeFrames` and clears its bits in
-    /// `pockets`, `asks_pocket`, and `Line::waits_pockets`. Returns `true` if unused frames were
-    /// returned or `may_be_marked` was cleared.
+    /// Gives all in this CPU's [`Pocket`] back, and its bit with it. False if it has no bit, because then it has nothing either.
     ///
-    /// Frames that were never handed to an owner count neither `FrameOut` nor `FrameBack`, because
-    /// `FreeFrames.out` already included them from the refill on.
-    pub fn empty_pocket<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        let Some((mut unused, may_be_marked)) = S::with_pocket(Pocket::take_all) else {
-            return false;
-        };
-        let cpu = S::A::cpu().id;
-        let cpu_bit = PocketCpus::of(cpu).0;
-        let unused = Neighbours::new(unused.next, Pages(mem::take(&mut unused.left)));
-        let had_frames = unused.many() > Pages(0);
-        if !had_frames && !may_be_marked && self.asks_pocket.load(Relaxed) & cpu_bit == 0 {
+    /// Whoever has asked waits for the bit, and is refused after that if nothing was there. So by then all has to be back that this CPU
+    /// has, and that takes four steps, always in this order:
+    ///
+    /// 1. No piece goes into the pocket any more.
+    /// 2. The pieces go back to the heap, in one hold for each size. That may leave whole pages, which go on this CPU's list.
+    /// 3. The list runs to its end.
+    /// 4. The pages go back and the bit with them, all in one hold.
+    ///
+    /// An errand of the third step may take long, and come here from `catch_up`. The pocket is shut then, and whoever has shut it goes on
+    /// here after that.
+    pub fn empty_pocket(&self, at: &mut At<'_, Drain>) -> bool {
+        if S::with_pocket(Pocket::shuts) != Some(true) {
             return false;
         }
-        for frame in unused.each() {
+        if wrong!(PagesGoBeforePieces) {
+            self.gives_the_bit_back(at)
+        }
+        S::memory().heap.empties_pocket(at);
+        if !wrong!(AnAnswerLeavesItsList) {
+            S::drains(at)
+        }
+        // SAFETY: looking doesn't sleep.
+        let all_ran = unsafe { S::drain_list(|list| list.is_empty()) };
+        check(
+            all_ran,
+            "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        );
+        self.gives_the_bit_back(at);
+        true
+    }
+    /// For a machine that is there to run out of memory: `tests/stumble.rs`. Whoever finds none empties the pocket, and that runs this CPU's
+    /// list in the middle of a call, where the stack may be deep already. Here every wish does that, and the test measures the stacks.
+    pub(crate) fn empties_as_without_memory<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+        if carrick_wire::memory_may_run_out() {
+            self.empty_pocket(&mut at.lend());
+            #[cfg(carrick_planted)]
+            if wrong!(APocketNeedsMuchStack) {
+                needs_much_stack(8)
+            }
+        }
+    }
+    fn gives_the_bit_back(&self, at: &mut At<'_, Drain>) {
+        let cpu = S::A::cpu().id;
+        self.free.with(at, |free, _| {
+            let many = S::with_pocket(|its| its.many).unwrap_or(Pages(0));
+            self.gives_of_pocket(free, many);
+            if !wrong!(PocketsBitStaysSet) {
+                free.pockets.remove(cpu);
+            }
+            let _ = S::with_pocket(Pocket::is_over);
+            if !wrong!(AsksPocketStaysSet) {
+                (self.asks_pocket).clear_bits(PocketCpus::of(cpu).0, Relaxed);
+            }
+            free.line.emptied_pocket(cpu);
+        })
+    }
+    /// So many of this CPU's [`Pocket`] are free again. Nobody outside has them, so they need no drain point.
+    fn gives_of_pocket(&self, free: &mut FreeFrames<S>, many: Pages) {
+        let mut gone = 0;
+        while gone < many.0
+            && let Some(Some((frame, contents))) = S::with_pocket(Pocket::pop)
+        {
             check(
                 self.let_go(frame),
                 "PAGE: a frame in a pocket has two owners",
             );
-            // SAFETY: that was the only count.
-            unsafe { poison(S::A::window(frame), PAGE) }
+            if contents == Contents::Untouched {
+                // SAFETY: that was the only count.
+                unsafe { poison(S::A::window(frame), PAGE) }
+            }
+            self.give(free, frame, 0);
+            gone += 1
         }
-        self.free.with(at, |free, _| {
-            if had_frames {
-                self.give_all(free, unused);
-            }
-            if !wrong!(PocketsBitStaysSet) {
-                free.pockets.remove(cpu);
-            }
-            if !wrong!(AsksPocketStaysSet) {
-                self.asks_pocket.clear_bits(cpu_bit, Relaxed);
-            }
-            free.line.emptied_pocket(cpu);
-        });
-        had_frames || may_be_marked
+        let gone = gone as u64;
+        free.came_back(gone, gone)
     }
-    /// Empties this CPU's [`Pocket`] only if another CPU asked for it. Intended for `catch_up`.
-    pub fn empty_pocket_if_asked<H: Level>(&self, at: &mut At<'_, H>) {
+    /// A single page has come back, and nobody uses it. True if it stays with this CPU, without the lock.
+    ///
+    /// That needs only this CPU's bit and room. Nobody else can take the bit away, and whoever stands in line waits for all that is in
+    /// the pocket and asks for it. So it doesn't matter whether somebody has asked meanwhile.
+    ///
+    /// The page is still on its way until this CPU's list is empty (`gives`), here and in [`pockets_in_a_hold`](Self::pockets_in_a_hold).
+    fn pockets_it(&self, page: Frame) -> bool {
+        let limit = self.pocket_limit();
+        let may = |its: &mut Pocket<S>| {
+            (its.is_marked || wrong!(APageGoesInUnmarked)) && its.many < limit
+        };
+        let may = S::with_pocket(may).unwrap_or(false);
+        if may {
+            self.puts_back(page)
+        }
+        may
+    }
+    /// The same if the pocket is full, and that needs the lock. False if the page goes to all.
+    ///
+    /// Half of the pocket goes back, and that serves the line as the hold ends. The bit stays, because the other half does.
+    fn pockets_in_a_hold(&self, free: &mut FreeFrames<S>, page: Frame) -> bool {
+        let limit = self.pocket_limit();
+        if limit <= Pages(1) || S::with_pocket(|its| its.is_marked) != Some(true) {
+            return false;
+        }
+        self.gives_of_pocket(free, Pages(limit.0 / 2));
+        if wrong!(AFullPocketSaysItsEmpty) {
+            let cpu = S::A::cpu().id;
+            free.pockets.remove(cpu);
+            free.line.emptied_pocket(cpu)
+        }
+        self.puts_back(page);
+        true
+    }
+    /// This CPU's list has just become empty, in this hold. If the CPU has no bit in `pockets`, it gets one here, and that needs no hold of its
+    /// own.
+    ///
+    /// Whoever stands in line or looks for unused pages comes first. And while memory is short, all goes to all, as a refill would take
+    /// only one page then ([`for_a_wish`](FreeFrames::for_a_wish)). Otherwise a program that needs the last page again and again would wake
+    /// every CPU that has had one, each time.
+    ///
+    /// Somebody who wants a long run may find none although more than that is free. So each such wish asks every CPU that has let go of
+    /// something since the last one. It looks through all programs' pages too, so it was never cheap.
+    fn begins_a_pocket(&self, free: &mut FreeFrames<S>) {
+        let there_is_enough =
+            free.for_a_wish(self.all()) > Pages(1) || wrong!(TheLastPageBeginsAPocket);
+        let nobody_wants_it = free.may_fill_a_pocket()
+            || free.looking == 0 && wrong!(APocketBeginsBesideALine)
+            || free.line.long == 0 && wrong!(APocketBeginsBesideALook);
+        if S::pocket_size() == PocketSize::NONE || !there_is_enough || !nobody_wants_it {
+            return;
+        }
+        if S::with_pocket(|its| !mem::replace(&mut its.is_marked, true)) == Some(true) {
+            free.pockets.insert(S::A::cpu().id)
+        }
+    }
+    fn puts_back(&self, page: Frame) {
+        // It has just lost its last owner. The table says again that it has one, and `out` never heard that it had none.
+        if !wrong!(APocketPageHasNoOwner) {
+            self.set(page, Now::Out)
+        }
+        let contents = if wrong!(APageComesBackUntouched) {
+            Contents::Untouched
+        } else {
+            Contents::Used
+        };
+        S::with_pocket(|its| its.put(page, contents));
+    }
+    fn pocket_limit(&self) -> Pages {
+        S::pocket_size().pages.min(POCKET_CAP)
+    }
+    /// Somebody in line has asked a CPU for its [`Pocket`], and that one hasn't answered yet. It will: it has been woken.
+    ///
+    /// Whoever asks has a spinlock of the kernel, and so has whoever asks for a pocket or answers. So the answer is as new as it can be.
+    pub fn a_question_is_out<L: Level>(&self, _: &At<'_, L>) -> bool {
+        self.asks_pocket.load(Relaxed) != 0
+    }
+    /// The same if another CPU has asked for it. That's for `catch_up`, which comes here after each look at what others want.
+    /// True if somebody has.
+    pub fn empty_pocket_if_asked(&self, at: &mut At<'_, Drain>) -> bool {
+        if wrong!(EachLookBeginsAPocket) {
+            self.free.with(at, |free, _| self.begins_a_pocket(free))
+        }
         let cpu_bit = PocketCpus::of(S::A::cpu().id).0;
-        if self.asks_pocket.load(Relaxed) & cpu_bit != 0 {
-            self.empty_pocket(at);
-        }
-    }
-    /// Empties this CPU's [`Pocket`] before going idle so an idle CPU never holds free frames.
-    pub fn empty_pocket_before_sleep<H: Level>(&self, at: &mut At<'_, H>) {
-        if !wrong!(NobodyEmptiesPocketBeforeSleep) {
-            self.empty_pocket(at);
-        }
-    }
-    /// Checks only what this CPU itself decides: its pocket is empty before it sleeps.
-    pub fn check_pocket_is_empty(&self) {
-        if cfg!(debug_assertions) {
-            let empty = S::with_pocket(|p| p.is_empty()).unwrap_or(true);
-            check(empty, "PAGE: a CPU sleeps with pages in its pocket");
-        }
+        self.asks_pocket.load(Relaxed) & cpu_bit != 0 && self.empty_pocket(at)
     }
     /// Whether at least one thread stands in `free.line`.
     #[cfg(not(target_os = "none"))]
     pub fn has_waiters<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.free.with(at, |free, _| free.line.long > 0)
     }
-    /// Set of CPUs whose pocket may hold frames.
+    /// Set of CPUs whose pocket may hold something.
     #[cfg(not(target_os = "none"))]
     pub fn pocket_mask<H: Level>(&self, at: &mut At<'_, H>) -> PocketCpus {
         self.free.with(at, |free, _| free.pockets)
@@ -1119,6 +1253,10 @@ impl<S: Sys> Frames<S> {
         self.asks_pocket.set_bits(to_wake.0, Relaxed);
         if !wrong!(NobodyWakesPocketHolder) {
             for cpu in to_wake.each() {
+                #[cfg(carrick_planted)]
+                if wrong!(OnlyABusyCpuIsWoken) && S::sleeps(cpu) {
+                    continue;
+                }
                 S::A::wake(cpu);
             }
         }
@@ -1249,6 +1387,7 @@ impl<S: Sys> Frames<S> {
             Some(MayAllocateNow::No) => false,
             None => S::may_allocate(),
         };
+        self.empties_as_without_memory(at);
         let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
         let is_looking = Cell::new(false);
         let has_pockets = Cell::new(false);
@@ -1322,7 +1461,7 @@ impl<S: Sys> Frames<S> {
             })
         };
         if wrong!(OwnPocketEmptiedBeforeFirstTry) {
-            self.empty_pocket(at);
+            self.empty_pocket(&mut at.lend());
         }
         let mut found = tries(at);
         // Empty this CPU's own pocket only after the first try fails, so untouched pocket pages
@@ -1330,7 +1469,7 @@ impl<S: Sys> Frames<S> {
         if found.is_none()
             && may_wait
             && !wrong!(OwnPocketNotEmptiedBeforeWait)
-            && self.empty_pocket(at)
+            && self.empty_pocket(&mut at.lend())
         {
             found = tries(at);
         }
@@ -1490,6 +1629,13 @@ impl<S: Sys> Frames<S> {
     /// Every frame is free or out, and the table and the lists agree on which are free.
     fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         self.free.with(at, |free, _| {
+            // All CPUs sleep. One that has been asked is woken for that, and nobody else knows that somebody waits.
+            let not_asked = free.pockets.0 & !self.asks_pocket.load(Relaxed);
+            if free.line.long > 0 && not_asked != 0 {
+                return Err(
+                    "PAGE: somebody waits for memory, and nobody has asked a CPU for its pocket",
+                );
+            }
             let Table { runs, spare, out } = self.look_through(free.untouched)?;
             for (n, (list, runs)) in (0..).zip(free.runs.iter().zip(runs)) {
                 let listed = list.walk(|run| {
@@ -1569,22 +1715,13 @@ impl<S: Sys> Frames<S> {
     }
     /// One less has it. True if that was the last one.
     pub(crate) fn let_go(&self, frame: Frame) -> bool {
-        // As for a `Ref`: the next owner's writes come after all of ours.
-        let order = order!(Release, AFrameGoesInSilence);
-        let old = Word(self.count_of(frame).fetch_sub(1, order));
-        check(
-            old.read() == Now::Out && old.0 & Word::MARKED == 0,
-            "PAGE: a frame came back that wasn't out",
-        );
-        if old.0 == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
-            fence(Acquire);
-        }
+        let was_last = let_go_word(self.count_of(frame));
         // Only after this does the CPU say that a frame is on its way. Whoever has the object's lock should be quick between the two.
         check(
-            !cfg!(debug_assertions) || old.0 != 1 || !S::has_an_object(),
+            !cfg!(debug_assertions) || !was_last || !S::has_an_object(),
             "PAGE: its last count goes while an object is locked",
         );
-        old.0 == 1
+        was_last
     }
     /// Marks a shared list frame as having left-behind pages. Returns [`Marked::Alone`] if the other owner dropped
     /// concurrently so the caller notifies [`Frames::more_unused`]; otherwise [`Word::MARKED`] is set while shared.
@@ -1744,64 +1881,142 @@ impl<S: Sys> Drop for Singles<S> {
     }
 }
 
-/// Whether frames inside a [`Pocket`] may hold previous bytes and must be poison-checked and cleared.
+/// So many pages a [`Pocket`] holds at most.
+pub const POCKET_CAP: Pages = Pages(32);
+/// How much each CPU may keep in its [`Pocket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PocketSize {
+    pub pages: Pages,
+    /// Of each size that the heap has.
+    pub pieces: Pieces,
+}
+impl PocketSize {
+    pub const NONE: PocketSize = PocketSize {
+        pages: Pages(0),
+        pieces: Pieces(0),
+    };
+    /// For a machine with so many pages in `all`.
+    ///
+    /// Each CPU's share is a sixteenth of the memory, at most 32 pages, and fewer than 8 aren't worth a pocket. It may keep half as many
+    /// pieces of each size. A piece keeps its whole page, so on the smallest machine that has pockets those are at most 22% of the memory.
+    ///
+    /// No page of its own goes into a pocket yet (#5401).
+    ///
+    /// Bare: a count of CPUs.
+    pub fn of(all: Pages, cpus: u32) -> PocketSize {
+        let share = Pages(all.0 / 16 / cpus.max(1) as usize).min(POCKET_CAP);
+        if share < Pages(8) && !wrong!(ASmallMachineHasPockets) {
+            return PocketSize::NONE;
+        }
+        PocketSize {
+            pages: Pages(0),
+            pieces: Pieces(share.0 / 2),
+        }
+    }
+}
+/// Whether a frame in a [`Pocket`] may hold previous bytes and must be poison-checked and cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Contents {
     Untouched,
     Used,
 }
 
-/// A CPU's own take-only pocket of neighbouring free frames, filled in one aligned run under `HeapL`.
+/// A CPU's own few free frames, and pieces of the heap. Frames come in one hold, and single pages that come back on this CPU go in too.
+/// Pieces only ever come back.
 ///
-/// Only the CPU that owns it ever touches it, so hits need no lock and no atomics. Freed frames
-/// never enter a pocket. Frames in `pages` are already counted in `FreeFrames.out` from the refill
-/// on; `Count::FrameOut` is counted only when a frame is handed out to an owner, and frames
-/// returned unused via [`Frames::empty_pocket`] count neither `FrameOut` nor `FrameBack`.
+/// Only the CPU that owns it ever touches it, so neither way needs a lock or an atomic. Who may put a page or a piece in without the lock of
+/// `free` is decided by `is_marked` alone: `Frames::pockets_it` and `Heap::pockets_it`. Without that bit nothing is in here.
+///
+/// **No piece comes in advance.** Whoever is refused a page looks once more for a piece, and that look needs no lock around both: a piece
+/// is in a pocket only because its owner has let go of it there.
+///
+/// To the table and to `FreeFrames::out`, each frame in here is out and has one owner, the pocket. `Count::FrameOut` is counted when
+/// a frame gets an owner outside, and `Count::FrameBack` when it loses the last of those. To the heap a piece in here is out, and its
+/// counts go by its owner too.
 pub struct Pocket<S: Sys> {
-    pages: Singles<S>,
-    contents: Contents,
-    /// True if this CPU's bit may be set in `FreeFrames.pockets` (so `empty_pocket` clears it under
-    /// `HeapL` even after the last frame has already been popped).
-    may_be_marked: bool,
+    frames: [Frame; POCKET_CAP.0],
+    /// How many of them are there. The last one goes first.
+    many: Pages,
+    /// Those that nobody has had yet, by their place in `frames`.
+    ///
+    /// Bare: a bit for each place.
+    untouched: u32,
+    /// This CPU's bit in [`FreeFrames::pockets`], which only this CPU changes, in a hold of `free`. So it needs no lock to know it.
+    is_marked: bool,
+    /// All goes back just now, so no piece comes in: [`Frames::empty_pocket`].
+    is_shut: bool,
+    pub(crate) pieces: Few,
+    from: PhantomData<fn() -> S>,
 }
 impl<S: Sys> Pocket<S> {
     pub const fn empty() -> Pocket<S> {
+        const { laid_out(POCKET_CAP.0 <= u32::BITS as usize) };
         Pocket {
-            pages: Singles::none(),
-            contents: Contents::Untouched,
-            may_be_marked: false,
+            frames: [Frame(0); POCKET_CAP.0],
+            many: Pages(0),
+            untouched: 0,
+            is_marked: false,
+            is_shut: false,
+            pieces: Few::NONE,
+            from: PhantomData,
         }
     }
-    pub fn is_empty(&self) -> bool {
-        self.pages.left == 0
+    /// From now on no piece comes in. False if nothing is in here, or if all goes back already.
+    fn shuts(&mut self) -> bool {
+        self.is_marked && !mem::replace(&mut self.is_shut, true)
     }
-    /// Pops the next frame and whether it must be poison-checked and cleared.
-    fn pop_one(&mut self) -> Option<(Frame, bool)> {
-        self.pages.left = self.pages.left.checked_sub(1)?;
-        let frame = self.pages.next;
-        self.pages.next = Frame(frame.0 + 1);
-        Some((frame, self.contents == Contents::Used))
-    }
-    /// Stores the unused tail of an aligned refill.
-    fn fill(&mut self, rest: Singles<S>, contents: Contents) {
+    /// All has gone back, and so has the bit.
+    fn is_over(&mut self) {
         check(
-            self.pages.left == 0,
+            self.is_empty() && self.pieces.is_empty() || wrong!(PagesGoBeforePieces),
+            "PAGE: a CPU says that its pocket is empty, and something is in it",
+        );
+        (self.is_marked, self.is_shut) = (false, false)
+    }
+    pub(crate) fn takes_pieces(&self) -> bool {
+        let is_open = !self.is_shut || wrong!(AShutPocketTakesPieces);
+        (self.is_marked || wrong!(APieceGoesInUnmarked)) && is_open
+    }
+    pub fn is_empty(&self) -> bool {
+        self.many == Pages(0)
+    }
+    fn put(&mut self, frame: Frame, contents: Contents) {
+        let place = self.many.0;
+        let slot = must(self.frames.get_mut(place), "PAGE: a pocket is too full");
+        *slot = frame;
+        self.untouched &= !(1 << place);
+        if contents == Contents::Untouched {
+            self.untouched |= 1 << place
+        }
+        self.many = Pages(place + 1)
+    }
+    /// One frame, and what it holds.
+    fn pop(&mut self) -> Option<(Frame, Contents)> {
+        let place = self.many.0.checked_sub(1)?;
+        let frame = *self.frames.get(place)?;
+        self.many = Pages(place);
+        let contents = if self.untouched & 1 << place != 0 {
+            Contents::Untouched
+        } else {
+            Contents::Used
+        };
+        Some((frame, contents))
+    }
+    /// What is left of a refill. Its first frame is the first to go, so that the host sees new memory in order.
+    fn fill(&mut self, rest: Neighbours, contents: Contents) {
+        check(
+            self.is_empty(),
             "PAGE: a pocket was refilled while not empty",
         );
-        self.pages = rest;
-        self.contents = if wrong!(PocketForgetsUsed) {
+        let contents = if wrong!(PocketForgetsUsed) {
             Contents::Untouched
         } else {
             contents
         };
-        self.may_be_marked = true;
-    }
-    /// Takes every remaining frame and clears the pocket's flags.
-    fn take_all(&mut self) -> (Singles<S>, bool) {
-        let pages = mem::replace(&mut self.pages, Singles::none());
-        self.contents = Contents::Untouched;
-        let may_be_marked = mem::take(&mut self.may_be_marked);
-        (pages, may_be_marked)
+        for nth in (0..rest.many().0 as u64).rev() {
+            self.put(Frame(rest.first().0 + nth), contents)
+        }
+        self.is_marked = true
     }
 }
 impl<S: Sys> Default for Pocket<S> {
@@ -1878,9 +2093,15 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         // SAFETY: nobody uses the run.
         unsafe { poison(dead.cast(), PAGE << n) };
         let frames = &S::memory().frames;
+        // "All is back" is a hold of its own then, at the end of the list. So it's one for each drain, however many pages go in.
+        if n == 0 && frames.pockets_it(first) {
+            return;
+        }
         frames.free.with(at, |free, _| {
-            frames.give(free, first, n);
-            free.came_back(1 << n, 1);
+            if n > 0 || !frames.pockets_in_a_hold(free, first) {
+                frames.give(free, first, n);
+                free.came_back(1 << n, 1);
+            }
             // The ordinary page is the last on the list, and then this is the only hold.
             // SAFETY: looking doesn't sleep.
             if unsafe { S::drain_list(|list| list.is_the_end()) } {
@@ -1907,6 +2128,16 @@ unsafe fn leave_errand<S: Sys, T>(frame: Frame, dead: T) {
         place.write(dead);
         on_its_way::<S>(place.cast())
     }
+}
+/// Apart, or its caller would need as much with nothing planted. Half a KiB, and as much for each step more.
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn needs_much_stack(more: u32) {
+    let part = core::hint::black_box([0_u64; 64]);
+    if let Some(more) = more.checked_sub(1) {
+        needs_much_stack(more)
+    }
+    core::hint::black_box(&part);
 }
 /// All memory that comes back goes on this CPU's drain list here: a run, a piece of the heap, or an object, with all that ends
 /// with it. A space has nearly all that its program had.
@@ -1957,6 +2188,7 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     if !wrong!(NobodySaysThatAllIsBack) {
         free.line.gave_all(cpu)
     }
+    frames.begins_a_pocket(free)
 }
 /// A program ends because it was refused a page, and nobody else is refused before all has gone that goes with it. This says
 /// what that is. There is one such program at a time, and it has up to two of these:
@@ -2292,8 +2524,8 @@ impl<S: Sys> PageRef<S> {
 mod model {
     extern crate std;
     use super::{
-        FrameWord, ListDrop, Marked, Word, is_shared_word, let_go_list_word, mark_list_word,
-        share_if_shared_word, share_word,
+        FrameWord, ListDrop, Marked, Word, is_shared_word, let_go_list_word, let_go_word,
+        mark_list_word, share_if_shared_word, share_word,
     };
     use loom::{
         cell::UnsafeCell,
@@ -2313,6 +2545,7 @@ mod model {
             mark_beside_drop_to_one = super::mark_beside_drop_to_one, None;
             mark_beside_two_drops = super::mark_beside_two_drops, None;
             fork_beside_drop_to_one = super::fork_beside_drop_to_one, None;
+            two_last_owners_and_a_pocket = super::two_last_owners_and_a_pocket, None;
         }
     }
 
@@ -2507,5 +2740,37 @@ mod model {
         );
         assert_eq!(let_go_list_word(&race.word), ListDrop::Last);
         assert_eq!(race.word.load(Relaxed), 0);
+    }
+
+    /// Two CPUs have a page, use it, and let go of it. Whichever is the last keeps it in its pocket and gives it to its next owner at once.
+    /// Nobody takes a lock in between, so the count alone has to order the other one's use before the next one's writes.
+    fn two_last_owners_and_a_pocket() {
+        struct Page {
+            word: AtomicU32,
+            bytes: UnsafeCell<u32>,
+        }
+        // SAFETY: whoever has a count may read `bytes`, and only the last one writes there. That's what this model checks.
+        unsafe impl Sync for Page {}
+        fn uses_and_lets_go(page: &Page) -> bool {
+            // SAFETY: it has a count.
+            assert_eq!(page.bytes.with(|its| unsafe { *its }), 1);
+            let last = let_go_word(&page.word);
+            if last {
+                // SAFETY: that was the last count, so this CPU alone has it.
+                page.bytes.with_mut(|its| unsafe { *its = 2 });
+            }
+            last
+        }
+        let page = Arc::new(Page {
+            word: AtomicU32::new(2),
+            bytes: UnsafeCell::new(1),
+        });
+        let other = {
+            let page = page.clone();
+            thread::spawn(move || uses_and_lets_go(&page))
+        };
+        let here = uses_and_lets_go(&page);
+        let there = other.join().expect("it finishes");
+        assert!(here != there, "one of the two is the last");
     }
 }

@@ -37,10 +37,16 @@ carrick_wire::mistakes! {
         says "Data race detected"] only_on "miri";
     TheLastRefLooksAtNothing => ["carrick-ladder the_last_ref_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
-    AFrameGoesInSilence => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
-        says "Data race detected"] only_on "miri";
-    TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
-        says "Data race detected"] only_on "miri";
+    AFrameGoesInSilence => [
+        "carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+            says "Data race detected" only_on "miri",
+        "carrick-mem frames::model::holds::two_last_owners_and_a_pocket"
+            says "Concurrent read and write accesses"];
+    TheLastOnAFrameLooksAtNothing => [
+        "carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+            says "Data race detected" only_on "miri",
+        "carrick-mem frames::model::holds::two_last_owners_and_a_pocket"
+            says "Concurrent read and write accesses"];
     /// There is no frame, and some CPU has a few on its list. Whoever wants one doesn't wait for those, and a program is killed.
     NobodyWaitsForMemory => [
         "carrick-ladder a_touch_waits_for_an_unmap" says "no memory, and some was on its way back",
@@ -901,6 +907,8 @@ carrick_wire::mistakes! {
         says "new entries weren't published"];
     /// A right or a page is taken away in the page tables, and the CPUs aren't told.
     ProtectDoesntFlush => [
+        "carrick-ladder a_page_of_a_pocket_has_no_old_entry"
+            says "an old entry leads to a page of a pocket",
         "carrick-ladder rows::a_right_goes_everywhere" says "a right was still there",
         "carrick-ladder rows::an_unmapped_page_is_gone_everywhere" says "a right was still there",
         "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
@@ -1173,23 +1181,51 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle"
             says "a thread sleeps for ever"];
-    /// A CPU goes to sleep without emptying its pocket first.
-    NobodyEmptiesPocketBeforeSleep => [
-        "carrick-kernel model::memory::many::a_pocket_holder_empties_before_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket",
-        "carrick-kernel model::memory::ships::a_pocket_holder_empties_before_sleep"
-            says "PAGE: a CPU sleeps with pages in its pocket"];
+    /// Whoever wants memory asks all CPUs for their pockets, and wakes only those that run a program.
+    OnlyABusyCpuIsWoken => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pockets::many::all_sleep_and_a_question_is_out"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pockets::ships::all_sleep_and_a_question_is_out"
+            says "a thread sleeps for ever"];
+    /// Memory is short, and a page that comes back stays with its CPU all the same. Whoever wants it has to wake that CPU, each time.
+    TheLastPageBeginsAPocket => ["carrick-ladder a_page_begins_no_pocket_while_memory_is_short"
+        says "a CPU keeps one of the last pages"];
+    /// Each CPU has a pocket, however little memory there is. So most of a small machine's memory may lie in pockets.
+    ASmallMachineHasPockets => ["carrick-ladder a_pocket_is_a_small_part_of_the_memory" says "a machine with"];
+    /// Whoever counts what is free doesn't wait for the CPUs that have some in their pockets.
+    CountsBesidePockets => ["carrick-ladder what_is_in_a_pocket_counts_as_free" says "a page in a pocket isn't counted"];
     /// A pocket refill ignores waiters in `free.line` and takes frames out from under them.
     RefillWhileLineWaits => [
         "carrick-kernel model::memory::many::a_refill_beside_a_line"
             says "no memory, and a refill passed the line",
         "carrick-kernel model::memory::ships::a_refill_beside_a_line"
-            says "no memory, and a refill passed the line"];
+            says "no memory, and a refill passed the line",
+        "carrick-kernel model::pieces::many::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pieces::ships::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever"];
     /// A pocket refill ignores `free.looking` and refills while another CPU looks for unused pages.
     RefillWhileLooking => [
         "carrick-kernel model::memory::many::a_refill_beside_a_look"
             says "PAGE: a pocket appeared while looking for unused pages",
         "carrick-kernel model::memory::ships::a_refill_beside_a_look"
+            says "PAGE: a pocket appeared while looking for unused pages"];
+    /// The same where a CPU's list has become empty, and only there: a pocket begins while somebody stands in line. Whoever is second waits for it,
+    /// and nobody asks for it.
+    APocketBeginsBesideALine => [
+        "carrick-kernel model::pieces::many::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pieces::ships::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever"];
+    /// The same while somebody looks for unused pages, who has asked for all pockets already.
+    APocketBeginsBesideALook => [
+        "carrick-kernel model::pieces::many::a_pocket_begins_beside_a_line"
+            says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::pieces::ships::a_pocket_begins_beside_a_line"
             says "PAGE: a pocket appeared while looking for unused pages"];
     /// A pocket refill that finds nothing drops its `may_allocate` answer, so the fallback asks twice.
     PocketRefillAsksMayAllocateTwice => [
@@ -1211,17 +1247,75 @@ carrick_wire::mistakes! {
             says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::two_rounds_ask_the_same_pocket"
             says "a thread sleeps for ever"];
-    /// `empty_pocket` leaves this CPU's bit set in `FreeFrames::pockets`, so the post-`CheckUnused`
-    /// invariant check fires immediately (and without that check a second waiter would wait forever).
+    /// `empty_pocket` leaves this CPU's bit set in `FreeFrames::pockets`, and never answers again.
+    /// So whoever comes next waits for it for ever.
     PocketsBitStaysSet => [
         "carrick-kernel model::memory::many::two_in_line_for_one_page"
-            says "PAGE: a pocket appeared while looking for unused pages",
+            says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::two_in_line_for_one_page"
-            says "PAGE: a pocket appeared while looking for unused pages"];
+            says "a thread sleeps for ever"];
     /// `Pocket::fill` marks reused frames as untouched, skipping the poison check and zeroing.
     PocketForgetsUsed => [
         "carrick-ladder pocket_used_pages_are_zeroed"
             says "PAGE: a pocket page called untouched is not zero"];
+    /// A page that comes back goes into the pocket of a CPU that has no bit for it, so nobody asks for it.
+    APageGoesInUnmarked => [
+        "carrick-kernel model::pockets::many::a_program_ends_into_a_pocket"
+            says "no memory, and a program's pages have come back",
+        "carrick-kernel model::pockets::ships::a_program_ends_into_a_pocket"
+            says "no memory, and a program's pages have come back"];
+    /// The same for a piece of the heap.
+    APieceGoesInUnmarked => [
+        "carrick-kernel model::pieces::many::a_cpu_without_a_bit_keeps_no_piece"
+            says "no memory, and a CPU kept both halves of a page",
+        "carrick-kernel model::pieces::ships::a_cpu_without_a_bit_keeps_no_piece"
+            says "no memory, and a CPU kept both halves of a page"];
+    /// No CPU ever keeps a piece. So each one takes the kernel's lock twice.
+    EachPieceGoesToAll => [
+        "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
+            says "how often `open` takes the kernel's lock"];
+    /// Whoever finds no memory needs 4 KiB of the stack to empty the pocket, and the call may have used more than half of it already.
+    APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];
+    /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of
+    /// nothing.
+    EachLookBeginsAPocket => ["carrick-ladder a_long_wish_asks_each_busy_cpu_once" says "questions, and the CPU was busy"];
+    /// A CPU says that its pocket is empty, and gives the pieces back only then. A page may come of them that nobody waits for.
+    PagesGoBeforePieces => [
+        "carrick-kernel model::pieces::many::two_pockets_have_pieces_of_one_page"
+            says "no memory, and two pockets had a page",
+        "carrick-kernel model::pieces::ships::two_pockets_have_pieces_of_one_page"
+            says "no memory, and two pockets had a page"];
+    /// A CPU gives its pocket back, and not what is on its list. That may be the last piece of a page.
+    AnAnswerLeavesItsList => [
+        "carrick-kernel model::pieces::many::a_piece_is_on_the_list_as_its_cpu_answers"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::pieces::ships::a_piece_is_on_the_list_as_its_cpu_answers"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::pockets::many::a_page_comes_back_after_the_answer"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::pockets::ships::a_page_comes_back_after_the_answer"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::pockets::many::two_in_line_while_pages_come_back"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::pockets::ships::two_in_line_while_pages_come_back"
+            says "PAGE: a CPU says that its pocket is empty, and something is on its list"];
+    /// A CPU gives its pocket back, and a piece that comes back meanwhile goes in again.
+    AShutPocketTakesPieces => [
+        "carrick-kernel model::pieces::many::a_piece_is_on_the_list_as_its_cpu_answers"
+            says "PAGE: a CPU says that its pocket is empty, and something is in it",
+        "carrick-kernel model::pieces::ships::a_piece_is_on_the_list_as_its_cpu_answers"
+            says "PAGE: a CPU says that its pocket is empty, and something is in it"];
+    /// A full pocket gives half of itself back and says that it's empty.
+    AFullPocketSaysItsEmpty => [
+        "carrick-kernel model::pockets::many::a_full_pocket_gives_half_after_the_question"
+            says "no memory, and the lower half of a pocket had it",
+        "carrick-kernel model::pockets::ships::a_full_pocket_gives_half_after_the_question"
+            says "no memory, and the lower half of a pocket had it"];
+    /// A page goes into a pocket, and the table still says that nobody has it.
+    APocketPageHasNoOwner => ["carrick-ladder a_page_comes_back_into_a_pocket" says "PAGE: a frame got lost"];
+    /// A page that somebody has written to comes out of a pocket as a new one.
+    APageComesBackUntouched => ["carrick-ladder a_page_comes_back_into_a_pocket"
+        says "PAGE: a pocket page called untouched is not zero"];
     /// `take_or` looks for unused pages before waiting for other CPUs' pockets to empty.
     LooksUnusedBeforePockets => [
         "carrick-kernel model::memory::many::unused_pages_stay_until_pockets_are_empty"
