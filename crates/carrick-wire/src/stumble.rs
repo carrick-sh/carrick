@@ -801,7 +801,9 @@ mod build {
                     if !wrong!(APageBeginsWithItsErrand) {
                         self.page_began.store(steps.load(Relaxed), Relaxed)
                     }
-                    self.page_unused.store(0, Relaxed);
+                    if !wrong!(UnusedCountsForTheNextPage) {
+                        self.page_unused.store(0, Relaxed)
+                    }
                     self.page_lacks.store(0, Relaxed)
                 }
                 ForAPage::AFrameIsUnused => {

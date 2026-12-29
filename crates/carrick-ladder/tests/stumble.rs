@@ -1738,7 +1738,8 @@ fn a_signal_may_come_before_the_end() {
 /// A handler's frame lies in two new pages, and there is no memory for something that the first one needs, or the second. Then nothing
 /// is left of either. When the second one is missing, the first one is in use, and what it took doesn't go back unused.
 ///
-/// The edge between the pages is one of 2 MiB, so both need the same things. The rule for all programs allows a few pieces of the heap,
+/// The edge between the pages is one of 2 MiB, so both need the same things. On arm64 the frame has a third page between them: it is longer
+/// than a page, and only 256 bytes of it are behind the edge. The rule for all programs allows a few pieces of the heap,
 /// which nobody counts as they go back. Here each number is known, so a note of the kernel's that is too kind shows too.
 #[test]
 #[cfg_attr(
@@ -1755,7 +1756,7 @@ fn a_handlers_frame_may_lack_either_page() {
         let its = test.looks_at(program, Stumble::NoMemory, 0);
         let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
         let list = its.list.as_ref().expect("it has few places");
-        let (mut first, mut second, mut wrong) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut pages, mut wrong) = (BTreeMap::<u32, Vec<Missing>>::new(), Vec::new());
         for &place in list.iter().filter(|place| !place.is_of_a_launch()) {
             let ran = test.run(program, Stumble::NoMemory, Spots::At(place));
             let ran = ran.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::At(place))));
@@ -1771,29 +1772,32 @@ fn a_handlers_frame_may_lack_either_page() {
                 wrong.push(format!("{}: {why}", its.name(Spots::At(place))));
                 break;
             }
-            match ran.missing {
-                // It's the room in which the kernel writes a frame first.
-                None => {}
-                // Before the first page the thread has only taken that room, which has at most two pieces.
-                Some(missing) if place.step <= missing.came + 2 => first.push(missing),
-                Some(missing) => second.push(missing),
+            // If it's `None`, that is the room in which the kernel writes a frame first.
+            if let Some(missing) = ran.missing {
+                let begins = place.step - missing.came;
+                pages.entry(begins).or_default().push(missing)
             }
         }
         assert_eq!(wrong, [""; 0], "a handler's frame");
         // The two pieces and two frames that a page needs beside its own frame. The second and the fourth to come are frames.
         let each = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)];
         let each = each.map(|(came, unused)| Missing { came, unused });
+        // The one between them is in the same 2 MiB as the first, so its tables are there, and it needs only its own frame.
+        let between = &each[..1];
+        let want = if cfg!(target_arch = "aarch64") {
+            vec![&each[..], between, &each]
+        } else {
+            vec![&each[..], &each]
+        };
+        let pages: Vec<_> = pages.into_values().collect();
         assert_eq!(
-            [first, second],
-            [each; 2],
-            "what had come for the first page and for the second, and what of it went back"
+            pages, want,
+            "what had come for each page, one after the other, and what of it went back"
         )
     })
 }
 /// Nobody needs a frame that came for the first page, and it goes back, but that says nothing about the second. A program does this only if
 /// another CPU makes the same table meanwhile, so the kernel's notes are made here without a program.
-///
-/// No mistake: it was tried by hand that this is red if the count isn't set back.
 #[test]
 #[cfg(carrick_planted)]
 fn an_unused_frame_counts_for_its_own_page() {
