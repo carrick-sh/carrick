@@ -9,6 +9,8 @@ carrick_wire::mistakes! {
     AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
     /// A program was cut, and one fault more is counted than there was. The bounds allow it, and only the entries tell.
     ACutCostsAFaultAlone => ["carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "faults and entries, more by this"];
+    /// A right that didn't come back is excused, though no space has stayed. So a copy too many passes.
+    ASpaceStaysUncounted => ["carrick-ladder rounds::tests::only_a_counted_space_excuses_a_copy" says "no space has stayed"];
     /// Any refusal by an old entry is excused, though no right came back. So a flush that a CPU never got passes.
     AnyOldEntryIsFine => ["carrick-ladder old_entries::tests::only_a_right_excuses_an_old_entry" says "old entries are excused by"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.

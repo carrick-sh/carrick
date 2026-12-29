@@ -2968,14 +2968,14 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
-/// A parent hears that its child has ended, and writes to pages that both had. Nobody else has them any more, so they are its own, and
-/// nothing is copied (#5457).
+/// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
+/// to somebody else. The child goes on at another CPU, and ends there. Its parent hears of that, and writes to pages that both had. They
+/// still count for two, so it copies them. The kernel counts that the space has stayed, and all of it is back once that CPU goes on
+/// (#5457).
 ///
-/// The child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its
-/// CPU to somebody else. The child went on at another CPU, and ended there. How the first one is stopped is said at
-/// [`an_end_waits_for_a_cpu_that_has_the_space`].
+/// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
 #[test]
-fn no_page_is_copied_for_a_child_that_has_ended() {
+fn a_space_stays_until_its_cpu_goes_on() {
     const YIELDS: u64 = SECOND;
     const WRITES: u64 = SECOND + 8;
     const WORD: u64 = WRITES + 8;
@@ -3008,10 +3008,11 @@ fn no_page_is_copied_for_a_child_that_has_ended() {
     touches(&mut all);
     all.ends();
     let program = program(&all.0, begins.0);
-    alone("no_page_is_copied_for_a_child_that_has_ended", || {
+    alone("a_space_stays_until_its_cpu_goes_on", || {
         const CPUS: u32 = 4;
         let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
-        [FIRST, YIELDS, WRITES].map(|at| host.hold(at));
+        let holds = [FIRST, YIELDS, WRITES];
+        holds.into_iter().for_each(|at| host.hold(at));
         launch_linux(&mut host, 1, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
@@ -3041,16 +3042,25 @@ fn no_page_is_copied_for_a_child_that_has_ended() {
         host.let_go(WRITES);
         slow.serve(&mut host, |_, _| ());
         let after = host.counts();
+        let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
+        assert_eq!(stays(before), 1, "spaces that have stayed");
         let did = [Count::PageCopied, Count::RightBack];
         let did = did.map(|what| after[what as usize] - before[what as usize]);
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let had = host.out().frames;
         host.let_go_waker(its);
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let has = host.out().frames;
+        assert!(
+            has + u64::from(PAGES) <= had,
+            "the child's pages aren't back: {had} frames, and then {has}"
+        );
         assert_eq!(
             did,
-            [0, u64::from(PAGES)],
-            "copies, and rights that came back, after the child's end"
+            [u64::from(PAGES), 0],
+            "copies, and rights that came back, while the child's space is there"
         );
+        assert_eq!(stays(host.counts()), 1, "spaces that have stayed, in all");
         stop(host)
     })
 }
