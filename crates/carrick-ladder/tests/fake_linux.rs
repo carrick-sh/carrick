@@ -5734,10 +5734,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         self.linux.audit(idle)
     }
 }
-/// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what others may ask about it, once for what is said of its
-/// memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 17;
+/// So often does Linux need memory for the first process of a launch: once for its table of mounts, three times for its family, six times for
+/// its three descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what
+/// others may ask about it, once for what is said of its memory, and twice for what Linux knows of a process and its thread.
+const ADMITS: u32 = 18;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
