@@ -24,6 +24,12 @@ checks isn't a proof.
 | **I11** | From "this process has stopped" until it is continued, none of its threads runs user code, and a kill still ends them. |
 | **I12** | Nobody touches a waiter's place in a queue after its wait has returned. |
 | **I13** | Whoever sees an alert sees what its poster did before posting it. A thread in user mode is interrupted for it. |
+| **I14** | A state that knows its line hears once of each thread that came: by `take`, or by `left`, in the hold in which it goes. |
+| **I15** | One thread at most waits beside a queue. It goes only when nobody in the queue can, and never while the first one has been killed and hasn't left yet. |
+
+**A line that a kill ends.** `wait_prompt` is deaf to a kill, because it is short. `wait_unless_killed` is for a line that may take
+longer, where somebody may stand who has what others need promptly. A kill ends it, and its result says so: `Killed` is another answer than
+"there is nothing for you". A thread that is killed already may stay for what its end needs. Only `Word::kill_at_once` ends that wait.
 
 ## What must hold for an object
 
@@ -79,7 +85,7 @@ call `granted` while the first call is still finishing. So it enrols last.
   invariants are assertions in every run, and a lost wake-up shows as a deadlock.
   A scenario with too many orders has a limit in its table: it tries every order with at most that many
   forced switches, and says so in its result. Each scenario runs twice: with a lock for each gate, and
-  with one lock under them all. Under `cfg(test)`, `hold_pair` orders two locks by creation number rather
+  with the locks as the kernel has them, where only objects and nodes have their own. Under `cfg(test)`, `hold_pair` orders two locks by creation number rather
   than address so loom replays stay identical even when heap addresses shift between replays; each
   two-gate scenario runs in both orders.
 - **The gate checks itself.** Whenever its lock opens, a build with debug assertions looks at everybody

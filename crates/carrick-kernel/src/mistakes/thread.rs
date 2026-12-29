@@ -4,19 +4,25 @@ carrick_wire::mistakes! {
     UnusedStackIsLost => [
         "carrick-ladder a_stop_before_a_child_has_a_thread"
             says "STACK: the threads don't have the stacks that are out",
-        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+        "carrick-kernel model::forks::ships::a_kill_of_the_parent"
             says "what is out"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => [
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
             says "a thread could run, and nobody has queued it",
-        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+        "carrick-kernel model::forks::ships::a_kill_of_the_parent"
             says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// The same, but only if the machine has more than one CPU. The kernel would count its own mistake then, and the count would excuse it.
+    OnlyALoneCpuLetsGo => [
+        "carrick-ladder a_space_stays_until_its_cpu_goes_on"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        "carrick-ladder a_fork_costs_exactly_this"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't"];
     /// A process has another space, and the CPU that runs it still has the old one.
     OldSpaceStaysActive => [
-        "carrick-kernel model::execs::one::a_kill_at_any_time" says "a CPU runs a program, and has another space than the program's",
+        "carrick-kernel model::execs::ships::a_kill_at_any_time" says "a CPU runs a program, and has another space than the program's",
         "carrick-ladder a_program_becomes_another" says "a CPU runs a program, and has another space than the program's"];
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
@@ -92,7 +98,7 @@ carrick_wire::mistakes! {
     ChildSkipsTheLook => [
         "carrick-ladder a_child_killed_before_its_first_step"
             says "a killed child runs its program",
-        "carrick-kernel model::forks::one::the_end_of_the_container"
+        "carrick-kernel model::forks::ships::the_end_of_the_container"
             says "1 children, and so many made a step"];
     /// A personality changes its program's thread pointer, and the CPU never hears of it.
     ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
@@ -122,7 +128,7 @@ carrick_wire::mistakes! {
     WhoGoesLastSaysHow => ["carrick-ladder the_last_thread_says_how_its_process_has_ended"
         says "how the last one left"];
     /// A thread is out of its process, and still has the memory. So another one is alone too soon.
-    RetiresWithTheMemory => ["carrick-kernel model::threads::one::alone_beside_one_who_goes"
+    RetiresWithTheMemory => ["carrick-kernel model::threads::ships::alone_beside_one_who_goes"
         says "a thread is alone, and another still has its memory"];
     /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"

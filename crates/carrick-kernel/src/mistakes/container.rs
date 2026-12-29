@@ -7,13 +7,13 @@ carrick_wire::mistakes! {
     ContainerOutlivesItsFirst => [
         "carrick-ladder a_container_ends_with_its_first_process"
             says "every thread sleeps, and the row isn't over",
-        "carrick-kernel model::forks::one::the_first_one_leaves"
+        "carrick-kernel model::forks::ships::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it"];
     /// The first process has gone, and nobody waits for the others.
     EmptyWithTheFirst => [
         "carrick-ladder a_container_ends_with_its_first_process"
             says "how many children had left by then",
-        "carrick-kernel model::forks::one::the_first_one_leaves"
+        "carrick-kernel model::forks::ships::the_first_one_leaves"
             says "whoever forks is in there, and it is empty"];
     /// Only the first few processes of a container hear that it ends.
     EndsOnePortion => [
@@ -21,7 +21,7 @@ carrick_wire::mistakes! {
             says "a container has ended, and a process in it hasn't heard of it",
         "carrick-kernel model::forks::many::a_large_container_ends"
             says "a process was ended, and its thread hasn't heard of it",
-        "carrick-kernel model::forks::one::a_large_container_ends"
+        "carrick-kernel model::forks::ships::a_large_container_ends"
             says "a process was ended, and its thread hasn't heard of it"];
     /// A container is ended before anybody is in it, and then its first process comes and never hears of it.
     StartsInWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"

@@ -1,0 +1,47 @@
+{
+  "program": "xthreadsig",
+  "arch": "aarch64",
+  "program_sha256": "acb477a56845e672feca7b395d67aee39ef7ce04e6498bb098f341b58e56c80d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 15,
+  "stdout_sha256": "58daa23032db30b4570f44a49b83293a367c6a9606fd0f4edad31ec6b63b36ab",
+  "stdout": "delivered=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "13078f84d49493d1a175085f81e4e22ea6c4f074fa06938adcf3ab2a81056fd7",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      96,
+      98,
+      130,
+      134,
+      172,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      132,
+      135,
+      214,
+      215
+    ],
+    "sometimes": [
+      124
+    ]
+  }
+}

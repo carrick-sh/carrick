@@ -10,7 +10,7 @@ use core::{
 };
 
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
-use carrick_wire::{image::Soon, index};
+use carrick_wire::{EndOfSleep, image::Soon, index};
 
 pub const PAGE: usize = 4096;
 const _: () = carrick_wire::check(
@@ -186,12 +186,23 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called once the last thread of a process has said what that has used, before it leaves its family.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_THE_LAST_COUNT` is held.
     fn after_the_last_count() {}
+    /// Called by whoever is about to change a limit of a process, before it has looked at the one that holds now. It has no lock.
+    /// Real CPUs do nothing; `FakeCpu` stops if the test holds that CPU there.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
-    /// This CPU has taken the kernel's lock. Only a checked build calls it.
-    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks`.
-    fn has_the_lock() {}
+    /// This CPU has taken this spinlock. Only a checked build calls it.
+    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
+    fn has_the_lock(_of: LockOf) {}
+}
+/// Whose a spinlock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockOf {
+    /// The one that every CPU wants.
+    TheKernel,
+    /// Only whoever wants the same object waits for it.
+    AnObject,
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].
@@ -341,13 +352,13 @@ impl CpuHead {
     pub unsafe fn set_space(&self, to: *const ()) {
         self.space.store(to.cast_mut(), Relaxed)
     }
-    pub const ALARM: u32 = 1;
+    pub const ALARM: u32 = EndOfSleep::ALARM.0;
     /// Another CPU has something for us.
-    pub const WAKE: u32 = 2;
+    pub const WAKE: u32 = EndOfSleep::WAKE.0;
     /// The host has answered something.
-    pub const HOST: u32 = 4;
+    pub const HOST: u32 = EndOfSleep::HOST.0;
     /// This CPU's own kernel: the alarm is set too late.
-    pub const EARLIER: u32 = 8;
+    pub const EARLIER: u32 = EndOfSleep::EARLIER.0;
 }
 
 /// A 4 KiB frame of guest memory, by number.

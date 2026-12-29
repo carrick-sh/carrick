@@ -10,15 +10,15 @@ use crate::{
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, Words, is_apart,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
-    stumbling, wrong,
+    Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
+    must, stop, stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -109,6 +109,8 @@ pub struct ThisCpu<S: Sys> {
     ///
     /// Bare until #4616: a thread's number, for the trace.
     pub(crate) thread: Cell<u64>,
+    /// What ended this CPU's last sleep, until a note says so.
+    slept: Cell<EndOfSleep>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
     /// have made one ready. Or somebody here has put a [prompt](Thread::is_prompt) thread first in the queue, and no
     /// other CPU was about to take it. This CPU looks before it goes on with a program, however long the thread that
@@ -138,6 +140,15 @@ impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
         S::A::cpu().id
     }
+    /// What ended its last sleep, if no note has said so yet.
+    ///
+    /// Bare: as a note has it.
+    fn slept(&self) -> u64 {
+        if wrong!(ACauseIsSaidTwice) {
+            return self.slept.get().0.into();
+        }
+        self.slept.take().0.into()
+    }
     /// From now on this CPU has a record, and can allocate.
     ///
     /// # Safety
@@ -163,6 +174,7 @@ impl<S: Sys> ThisCpu<S> {
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
+            slept: Cell::default(),
             came: Cell::new(false),
             calls: Cell::new(false),
             woke: Cell::new(Woke::Nobody),
@@ -176,11 +188,6 @@ impl<S: Sys> ThisCpu<S> {
     /// it can't sleep.
     pub fn here<'x, H: Level>(at: &'x mut At<'_, H>) -> (&'x ThisCpu<S>, At<'x, Drain>) {
         (Self::mine(), at.lend())
-    }
-    /// Another CPU stands in line at the one lock under every spinlock. Once the caller lets go of it, that CPU goes
-    /// first. So a test can bring two CPUs together there.
-    pub fn others_want_the_lock<L: Spin>(_: &At<'_, L>) -> bool {
-        Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
     ///
@@ -423,6 +430,9 @@ impl<A: Arch> Sys for Real<A> {
             steps.set(steps.get().saturating_add(1))
         }
     }
+    fn has_an_object() -> bool {
+        Desk::<A>::here().objects.get() != 0
+    }
     fn in_fork() {
         A::in_fork()
     }
@@ -438,6 +448,10 @@ impl<A: Arch> Sys for Real<A> {
     #[inline]
     fn after_the_last_count() {
         A::after_the_last_count()
+    }
+    #[inline]
+    fn before_a_limit_changes() {
+        A::before_a_limit_changes()
     }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
@@ -513,7 +527,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     type U64 = AtomicU64;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
-    type Lock = KernelLock<A>;
+    type Lock<L: Spin> = KernelLock<A, L>;
     type Seat = Seat;
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
@@ -608,22 +622,23 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
 }
 
-/// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
-pub struct KernelLock<A: Arch>(PhantomData<fn() -> A>);
-impl<A: Arch> RawLock for KernelLock<A> {
-    const ONE: bool = true;
-    fn new() -> Self {
-        KernelLock(PhantomData)
-    }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let desk = Desk::<A>::here();
-        let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
+/// A spinlock at level `L`. An object has a lock of its own, and so has a node ([`is_apart`]). All others are one lock: [`Ground::lock`],
+/// found through this CPU.
+pub struct KernelLock<A: Arch, L: Spin>(L::Keeps<SpinLock<Real<A>>>);
+impl<A: Arch, L: Spin> KernelLock<A, L> {
+    /// # Safety
+    /// As for [`RawLock::hold`]. `lock` is the one that this means.
+    unsafe fn hold_it<W: Words, R>(lock: &SpinLock<Real<A>, W>, f: impl FnOnce() -> R) -> R {
         if !cfg!(debug_assertions) {
             // SAFETY: the caller's.
             return unsafe { lock.hold_with(|_| spin_loop(), f) };
         }
-        desk.checker.lets_go_on(desk);
-        let has_noted = Cell::new(false);
+        let desk = Desk::<A>::here();
+        if Self::ONE || !wrong!(AnObjectsLockSkipsTheChecker) {
+            desk.checker.lets_go_on(desk)
+        }
+        let has_a_note = Self::ONE || wrong!(AnObjectsHoldClearsTheNote);
+        let has_noted = Cell::new(!Self::ONE);
         let relax = |_| {
             if !has_noted.get() {
                 has_noted.set(desk.checker.notes_who_has_it(desk))
@@ -631,17 +646,56 @@ impl<A: Arch> RawLock for KernelLock<A> {
             spin_loop()
         };
         let f = || {
-            desk.checker.takes_it(desk);
-            A::has_the_lock();
-            desk.steps.set(0);
+            if has_a_note {
+                desk.checker.takes_it(desk)
+            }
+            A::has_the_lock(match Self::ONE {
+                true => LockOf::TheKernel,
+                false => LockOf::AnObject,
+            });
+            // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
+            let outer = desk.steps.replace(0);
+            let objects = desk.objects.get();
+            if !Self::ONE && !wrong!(NobodyKnowsOfAnObjectsLock) {
+                desk.objects.set(objects.saturating_add(1))
+            }
             let r = f();
-            let few = desk.steps.get() <= STEPS_IN_ONE_HOLD;
+            desk.objects.set(objects);
+            let steps = desk.steps.get();
+            let counts = Self::ONE || !wrong!(AnObjectsHoldCountsNoSteps);
+            let few = steps <= STEPS_IN_ONE_HOLD || !counts;
             check(few, "LOCK: too many steps in one hold");
-            desk.checker.lets_go_of_it();
+            if !wrong!(AHoldForgetsTheOuterSteps) {
+                desk.steps.set(outer.saturating_add(steps))
+            }
+            if has_a_note {
+                desk.checker.lets_go_of_it()
+            }
             r
         };
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
+    }
+}
+impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
+    const ONE: bool = !is_apart::<L>();
+    fn new() -> Self {
+        KernelLock(Keeps::new(SpinLock::new))
+    }
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe {
+            match self.0.own() {
+                Some(own) => Self::hold_it(own, f),
+                None => Self::hold_it(Desk::<A>::here().cpu.ground.lock, f),
+            }
+        }
+    }
+    fn has_a_line(&self) -> bool {
+        match self.0.own() {
+            Some(own) if !wrong!(AnObjectAsksAboutTheKernelsLock) => own.has_a_line(),
+            _ => Desk::<A>::here().cpu.ground.lock.has_a_line(),
+        }
     }
 }
 
@@ -2030,10 +2084,10 @@ impl RunQueue {
 /// had an interrupt, and that sets a bit in its own [`CpuHead::pending`]. So nothing has changed that the check
 /// looks at: the threads' words, the gates with their queues and nodes, what the personalities keep, and the
 /// CPUs' counts of waiting objects. All of that is changed by a CPU that runs kernel code, and each such change
-/// takes the kernel's lock (or calls [`Platform::fast_path_check`] on lock-free `RwMutex` fast paths). So both
+/// takes a spinlock, whichever that is (or calls [`Platform::fast_path_check`] on lock-free `RwMutex` fast paths). So both
 /// are where a checked build notices a CPU that went on.
 ///
-/// It also knows who has the lock: [`Event::WaitsForLock`].
+/// It also knows who has the kernel's lock: [`Event::WaitsForLock`]. There is one word for that, so it says nothing of an object's lock.
 pub(crate) struct Checker {
     looks: AtomicU32,
     has_lock: AtomicU64,
@@ -2075,7 +2129,7 @@ impl Checker {
     fn at_work(&self) -> bool {
         self.looks.load(Acquire) != 0
     }
-    /// For a CPU that is about to take the kernel's lock.
+    /// For a CPU that is about to take a spinlock.
     fn lets_go_on<A: Arch>(&self, desk: &Desk<A>) {
         let by = self.looks.load(Relaxed);
         check(
@@ -2294,8 +2348,9 @@ pub(crate) fn leaves<A: Arch>(seat: &Seat, moved: Moved, at: &mut At<'_, Top>) {
 }
 /// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
 ///
-/// A CPU goes to sleep only once its drain list is empty, and it needs this lock before it does anything again. So while
-/// we have that, what the others have counted stays as it is.
+/// A CPU goes to sleep only once its drain list is empty, and says so in a hold of the run queue's lock. It needs that lock before it does
+/// anything again. So while we have it, what the others have counted stays as it is, and we see all of it. It doesn't matter which other
+/// locks they took before, so this holds although objects have their own.
 pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
     drain_here::<Real<A>>(&mut at.lend());
     let desk = Desk::<A>::here();
@@ -2529,6 +2584,10 @@ pub(crate) struct Desk<A: Arch> {
     ///
     /// Bare: a count of steps.
     steps: Cell<u32>,
+    /// The locks that this CPU has which aren't the kernel's one. Only a checked kernel counts them.
+    ///
+    /// Bare: a count of locks.
+    objects: Cell<u32>,
     /// Length of one 3 ms time slice in counter ticks.
     slice_ticks: Ticks,
 }
@@ -2554,6 +2613,7 @@ impl<A: Arch> Desk<A> {
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
             steps: Cell::new(0),
+            objects: Cell::new(0),
             slice_ticks: lengths.slice,
         };
         // SAFETY: the caller's.
@@ -2665,6 +2725,7 @@ impl<A: Arch> Desk<A> {
     /// owes nobody anything.
     pub(crate) fn turn(&self, kernel: &'static Kernel<Real<A>>, quiet: Quiet<Real<A>>) -> ! {
         // SAFETY: this stack holds no lock, and gives nobody else a token.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let mut at = unsafe { At::enter() };
         let mut again = None;
         loop {
@@ -2896,8 +2957,13 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
-            trace::<Real<A>>(A::now(), Event::Idle, 0, 0);
+            trace::<Real<A>>(A::now(), Event::Idle, 0, self.cpu.slept());
             A::idle();
+            if !wrong!(ASleepEndsWithoutItsCause) {
+                // It stays there for `catch_up`. This only reads it.
+                let came = A::cpu().pending.load(Relaxed);
+                self.cpu.slept.set(EndOfSleep(came))
+            }
             self.wake_up(at);
         }
     }
@@ -2989,7 +3055,12 @@ impl<A: Arch> Desk<A> {
             // wait for it.
             self.cpu.leave_space();
         }
-        trace::<Real<A>>(this.worked.since(), Event::Switch, thread.id().0, 0);
+        trace::<Real<A>>(
+            this.worked.since(),
+            Event::Switch,
+            thread.id().0,
+            self.cpu.slept(),
+        );
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
         unsafe { A::switch(self.own.as_ptr(), this.saved.get()) }
         self.seat.set(None);

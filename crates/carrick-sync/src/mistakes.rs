@@ -1,5 +1,5 @@
 //! What can go wrong in this crate, and who notices. A test with `many` in its path has a lock for each
-//! gate, and one with `one` has a single lock under them all.
+//! gate, and one with `ships` has the locks as the kernel has them.
 carrick_wire::mistakes! {
     // Threads.
     /// The state is changed for a waiter that something else has already claimed.
@@ -28,7 +28,7 @@ carrick_wire::mistakes! {
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => [
         "carrick-sync model::threads::many::timeout" says "I3: the result doesn't match the winner",
-        "carrick-kernel model::futexes::one::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
+        "carrick-kernel model::futexes::ships::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
     RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
         says "I9: a waiter that had timed out was moved"];
     /// The look at the alerts and the arming are two steps.
@@ -55,8 +55,13 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::signal"
             says "Causality violation: Concurrent read and write accesses"];
     /// A post that doesn't carry what was done before it.
-    PostWithoutRelease => ["carrick-sync model::threads::many::alert_carries"
-        says "I13: the alert came without its news"];
+    PostWithoutRelease => [
+        "carrick-sync model::threads::many::alert_carries"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_signal_beside_a_sleep"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::ships::a_kill_beside_a_sleep"
+            says "I13: the alert came without its news"];
     AttentionRelaxed => ["carrick-sync model::threads::many::attention_alone_carries"
         says "I13: the alert came without its news"];
     /// Parking overwrites a claim that came first. Then a second gate, an alert or the clock can win the same wait. So the storm sees any of
@@ -204,7 +209,7 @@ carrick_wire::mistakes! {
     SortedInsertAtBack => [
         "carrick-kernel model::wall::many::out_of_order_versions_wake_in_order"
             says "I2: a sorted queue is out of order",
-        "carrick-kernel model::wall::one::out_of_order_versions_wake_in_order"
+        "carrick-kernel model::wall::ships::out_of_order_versions_wake_in_order"
             says "I2: a sorted queue is out of order"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
@@ -368,6 +373,11 @@ carrick_wire::mistakes! {
     /// Whoever has opened the lock still does something with it. By then it may be gone.
     TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
         says "it touches a lock that it has opened"];
+    /// The word that those in line write lies on the cache line that all others look at.
+    NextLiesBesideTheState => [
+        "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
+        "carrick-ladder sysinfo_counts_threads_not_processes"
+            says "LOCK: a word of the kernel's one lock shares its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
@@ -376,15 +386,32 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::requeues_cross"
             says "a thread sleeps for ever",
         "carrick-sync model::threads::many::requeues_cross_reversed"
-            says "a thread sleeps for ever"];
-    /// Taking a second spinlock when all of them are one.
-    LocksTheOneLockTwice => [
-        "carrick-sync model::locks::one::threads_queue_after_the_outer_lock"
             says "a thread sleeps for ever",
-        "carrick-sync model::objects::one::object_granted_once"
+        "carrick-sync model::threads::ships::requeues_cross"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::requeues_cross_reversed"
             says "a thread sleeps for ever"];
+    /// Whoever has an object's lock waits for the kernel's, and whoever has that waits for the object's. The type refuses it.
+    TheKernelsLockAfterAnObjects => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "a thread sleeps for ever"];
+    /// Whoever has an object's lock says that it has the kernel's too, and doesn't take it. The type refuses this one as well.
+    AnObjectsTokenIsTheKernels => ["carrick-sync model::locks::ships::an_object_inside_another_lock"
+        says "Causality violation: Concurrent write accesses"];
+    /// Whoever has the kernel's lock believes that it has every object's too, as it was while there was only one lock.
+    ALockHeldIsEveryLock => [
+        "carrick-sync model::locks::ships::an_object_inside_another_lock"
+            says "Causality violation: Concurrent write accesses",
+        "carrick-sync model::threads::ships::post_and_grant_under_outer"
+            says "Causality violation: Concurrent write accesses"];
+    /// Taking a second spinlock when both are the one lock.
+    LocksTheOneLockTwice => [
+        "carrick-sync model::locks::ships::a_level_inside_another"
+            says "a thread sleeps for ever"];
+    /// Whoever holds a gate is told that somebody stands in line there, and it's only itself.
+    AHolderIsALine => ["carrick-sync a_line_is_at_its_own_gate"
+        says "it stands in line at the other gate"];
     /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
-    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::one::written_before_the_first_hold"
+    TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::ships::written_before_the_first_hold"
         says "it didn't stop"];
     // Objects.
     SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
@@ -403,6 +430,8 @@ carrick_wire::mistakes! {
         "carrick-sync model::objects::many::object_withdrawn_while_granted"
             says "O1: a token was lost or made up",
         "carrick-sync many_locks"
+            says "I4: tokens: ",
+        "carrick-sync the_locks_that_ship"
             says "I4: tokens: "];
     /// The node keeps nobody alive.
     NodeTakesNoCount => ["carrick-sync model::objects::many::object_kept_alive_while_enrolled"
@@ -459,12 +488,62 @@ carrick_wire::mistakes! {
     WakeSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::one::a_wake_counts_a_rearming_sleeper"
+        "carrick-kernel model::futexes::ships::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
     /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
     RequeueSkipsRearmable => [
         "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::one::a_requeue_moves_a_rearming_sleeper"
+        "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
+
+    // A state that knows who waits for it, and the one place beside a queue.
+    /// Whoever is killed in line goes, and the state never hears of it.
+    WhoLeavesSaysNothing => [
+        "carrick-sync model::line::many::the_first_one_leaves"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::the_last_one_leaves"
+            says "I14: a state is wrong about who waits for it"];
+    /// The first in line is killed, and hasn't left yet. The picker goes for it, although it wants nothing any more.
+    AKilledFirstOneCounts => ["carrick-sync model::line::many::nobody_is_picked_for_one_who_is_killed"
+        says "it picks, and nobody wants anything"];
+    /// Everybody who goes counts as the first. So the one who is still the first notes anew what it waits for, and waits longer each time.
+    EachOneLeavesAsTheFirst => ["carrick-sync model::line::many::one_in_the_middle_leaves"
+        says "the next one goes by what another has noted"];
+    OnlyTheFirstSaysThatItLeaves => [
+        "carrick-sync model::line::many::one_in_the_middle_leaves"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::one_at_the_end_leaves"
+            says "I14: a state is wrong about who waits for it"];
+    /// It has said that it comes. Then it's killed already, so it never waits, and doesn't take that back.
+    WhoIsRefusedNeverLeaves => ["carrick-sync model::line::many::whoever_is_killed_already_doesnt_wait"
+        says "I14: a state is wrong about who waits for it"];
+    /// A frame comes for one who has just been killed. The next one gets it, and the state never hears that the first has gone.
+    ADeadOneIsSkippedInSilence => ["carrick-sync model::line::many::a_frame_beside_a_kill"
+        says "I14: a state is wrong about who waits for it"];
+    /// The first one is killed, and a frame comes before it has left. The next one goes by what the dead one had noted.
+    WhoIsPassedOverStoodBehind => ["carrick-sync model::line::many::whoever_is_passed_over_was_the_first"
+        says "the next one goes by what another has noted"];
+    /// Killed threads come and are refused. Each time, the first one in line notes anew what it waits for, and waits longer.
+    WhoIsRefusedWasTheFirst => ["carrick-sync model::line::many::whoever_is_refused_stood_behind"
+        says "the first one waits longer because of another"];
+    /// Whoever is beside the queue brings a frame, and the first in line sleeps on.
+    NobodyIsAskedAfterThePlaceBeside => ["carrick-sync model::line::many::what_is_done_beside_lets_the_line_go"
+        says "I2: somebody waits for what is there"];
+    /// The last one leaves the queue, and whoever waits beside it for that sleeps on.
+    NobodyIsAskedAfterTheLast => ["carrick-sync model::line::many::the_last_one_leaves"
+        says "I2: the one beside the queue waits for what is there"];
+    WhoIsBesideIsForgotten => ["carrick-sync model::line::many::whoever_is_beside_is_asked_last"
+        says "I2: the one beside the queue waits for what is there"];
+    WhoIsBesideComesFirst => ["carrick-sync model::line::many::whoever_is_beside_is_asked_last"
+        says "whoever is beside the queue went before the first in line"];
+    /// The second one takes the place of the first, who sleeps for ever.
+    ASecondOneBesideTheQueue => ["carrick-sync model::line::stops::many::two_beside_one_queue"
+        says "a thread sleeps for ever"];
+    /// A killed thread waits for what its last word needs. Then its memory ends as a whole, and it hears only what it has heard before.
+    AtOnceIsOnlyAKill => ["carrick-sync model::line::many::even_a_last_word_ends"
+        says "a thread sleeps for ever"];
+    /// Whoever stays for its last word is sent away by the kill that brought it there.
+    WhoStaysHearsEachKill => ["carrick-sync model::line::many::a_last_word_outlives_a_kill"
+        says "a kill has ended a last word"];
 }

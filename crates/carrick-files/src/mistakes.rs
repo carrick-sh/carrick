@@ -40,4 +40,10 @@ carrick_wire::mistakes! {
     AFileWaitIsSkipped => [
         "carrick-ladder every_file_op_waits_and_hears_a_kill" says "waits at",
         "carrick-ladder a_kill_ends_file_and_page_waits" says "folder_numbers has no file waits"];
+    /// `..` and `called` at the root of a mounted tree stay inside the mount instead of crossing up.
+    DotsStayInTheMount => ["carrick-ladder a_mount_crosses_both_ways" says "crosses up out of mount"];
+    /// `Place::same` ignores the mount number, conflating the same image mounted in two places.
+    PlaceSameIgnoresMount => ["carrick-ladder a_mount_matches_folder_and_name" says "same image mounted elsewhere"];
+    /// `Mounts::mounted_on` matches by name alone and ignores which folder the mount sits in.
+    AMountMatchesByNameAlone => ["carrick-ladder a_mount_matches_folder_and_name" says "different folder must not match mount"];
 }

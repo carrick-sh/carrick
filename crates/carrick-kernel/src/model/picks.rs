@@ -43,15 +43,15 @@ use carrick_wire::wrong;
 use std::{sync::Arc, vec::Vec};
 
 scenarios! {
-    whoever_is_first_in_line_ends = the_first_ends::<ONE>, Some(1), Some(1);
-    another_memory_ends_meanwhile = another_ends::<ONE>, Some(2), Some(2);
-    whoever_needs_no_page_leaves = nobody_needs_it::<ONE>, Some(2), Some(2);
-    whoever_is_killed_in_line_leaves = killed_in_line::<ONE>, Some(2), Some(2);
-    whoever_is_killed_behind_another_leaves = killed_behind::<ONE>, Some(1), Some(1);
-    nobody_is_left_to_pick = nobody_is_left::<ONE>, Some(2), Some(2);
-    whoever_changes_the_memory_ends = the_circle::<ONE>, Some(2), Some(2);
-    a_child_joins_a_memory_that_ends = a_child_joins::<ONE>, Some(2), Some(2);
-    a_stack_after_the_close = a_stack_after_the_close::<ONE>, Some(2), Some(2);
+    whoever_is_first_in_line_ends = the_first_ends::<SHIPS>, Some(1), Some(1);
+    another_memory_ends_meanwhile = another_ends::<SHIPS>, Some(2), Some(2);
+    whoever_needs_no_page_leaves = nobody_needs_it::<SHIPS>, Some(2), Some(2);
+    whoever_is_killed_in_line_leaves = killed_in_line::<SHIPS>, Some(2), Some(2);
+    whoever_is_killed_behind_another_leaves = killed_behind::<SHIPS>, Some(1), Some(1);
+    nobody_is_left_to_pick = nobody_is_left::<SHIPS>, Some(2), Some(2);
+    whoever_changes_the_memory_ends = the_circle::<SHIPS>, Some(2), Some(2);
+    a_child_joins_a_memory_that_ends = a_child_joins::<SHIPS>, Some(2), Some(2);
+    a_stack_after_the_close = a_stack_after_the_close::<SHIPS>, Some(2), Some(2);
 }
 
 // ---- the circle ---------------------------------------------------------------------------------
@@ -244,14 +244,14 @@ impl State for Line {
 }
 impl Prompt for Line {}
 
-struct Machine<const ONE: bool> {
-    line: Gate<Line, ObjectL, Loom<ONE>>,
+struct Machine<const SHIPS: bool> {
+    line: Gate<Line, ObjectL, Loom<SHIPS>>,
     /// Of the memory that C and D have.
-    change: Mutex<(), ChangeL, Loom<ONE>>,
-    words: [Word<Loom<ONE>>; EVERYBODY],
-    _clocks: Arc<World<ONE>>,
+    change: Mutex<(), ChangeL, Loom<SHIPS>>,
+    words: [Word<Loom<SHIPS>>; EVERYBODY],
+    _clocks: Arc<World<SHIPS>>,
 }
-impl<const ONE: bool> Machine<ONE> {
+impl<const SHIPS: bool> Machine<SHIPS> {
     /// B, if it takes part, and C and D. The numbers are how many frames each memory has.
     fn new(bs: Option<u32>, theirs: u32) -> Arc<Self> {
         Arc::new(Machine {
@@ -270,7 +270,7 @@ impl<const ONE: bool> Machine<ONE> {
             _clocks: World::new(),
         })
     }
-    fn me(&self, who: Who) -> Current<'_, Loom<ONE>> {
+    fn me(&self, who: Who) -> Current<'_, Loom<SHIPS>> {
         // SAFETY: each thread here has its own.
         unsafe { Current::new(&self.words[who as usize]) }
     }
@@ -402,8 +402,8 @@ impl<const ONE: bool> Machine<ONE> {
 
 /// C has been killed, and D stands in line with the `change` that C needs. Their memory is all that there is, so the picker takes it. If it
 /// waited for C first, that would be the circle.
-fn the_circle<const ONE: bool>() {
-    let it = Machine::<ONE>::new(None, 3);
+fn the_circle<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(None, 3);
     it.is_killed(Who::C, Whose::Theirs);
     let c = go!([it] it.c());
     let d = go!([it] {
@@ -415,8 +415,8 @@ fn the_circle<const ONE: bool>() {
     is_over(&it, 3, &[Whose::Theirs])
 }
 /// The same, and B stands there too. It has the most memory, so it ends. What it had is enough for the others.
-fn the_first_ends<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(3), 1);
+fn the_first_ends<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(3), 1);
     it.is_killed(Who::C, Whose::Theirs);
     let b = go!([it] it.b());
     let c = go!([it] it.c());
@@ -429,8 +429,8 @@ fn the_first_ends<const ONE: bool>() {
     is_over(&it, 4, &[Whose::Bs])
 }
 /// D stands in line, and somebody kills B meanwhile, whom the picker wouldn't choose. Whichever is first, only one of the two has to go.
-fn another_ends<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(1), 3);
+fn another_ends<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(1), 3);
     it.closes(Who::C, Whose::Theirs);
     let b = go!([it] it.computes(Who::B, Whose::Bs));
     let d = go!([it] {
@@ -448,8 +448,8 @@ fn another_ends<const ONE: bool>() {
 }
 /// Somebody has killed C alone, and it asks for a page of its own all the same. Its partner goes on, so nothing is marked. It leaves the
 /// line, and nobody ends for that page.
-fn nobody_needs_it<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(3), 1);
+fn nobody_needs_it<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(3), 1);
     it.is_killed(Who::C, Whose::Theirs);
     let b = go!([it] it.computes(Who::B, Whose::Bs));
     let picker = go!([it] it.picks());
@@ -463,8 +463,8 @@ fn nobody_needs_it<const ONE: bool>() {
     is_over(&it, 4, &[])
 }
 /// The same, but the kill comes before C stands in line or while it does. The picker begins only then, so no time decides who has to end.
-fn killed_in_line<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(3), 1);
+fn killed_in_line<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(3), 1);
     let b = go!([it] it.computes(Who::B, Whose::Bs));
     let c = go!([it] {
         let got = it.stands_in_line(&mut top(), Who::C, Whose::Theirs, Need::Itself);
@@ -479,8 +479,8 @@ fn killed_in_line<const ONE: bool>() {
     is_over(&it, 4, &[])
 }
 /// D stands in line too, and needs its page. So B ends for D, and C leaves without a page, also from behind D.
-fn killed_behind<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(3), 1);
+fn killed_behind<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(3), 1);
     let b = go!([it] it.computes(Who::B, Whose::Bs));
     let d = go!([it] {
         let got = it.stands_in_line(&mut top(), Who::D, Whose::Theirs, Need::Itself);
@@ -498,8 +498,8 @@ fn killed_behind<const ONE: bool>() {
     is_over(&it, 4, &[Whose::Bs])
 }
 /// The kernel wants two frames, and B has one. B goes for the first. For the second nobody is left.
-fn nobody_is_left<const ONE: bool>() {
-    let it = Machine::<ONE>::new(Some(1), 0);
+fn nobody_is_left<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(Some(1), 0);
     it.closes(Who::C, Whose::Theirs);
     it.closes(Who::D, Whose::Theirs);
     let b = go!([it] it.computes(Who::B, Whose::Bs));
@@ -518,7 +518,7 @@ fn nobody_is_left<const ONE: bool>() {
 /// Nobody is left, all frames are back, and the picker has chosen these and nobody else.
 ///
 /// Bare: a count of frames.
-fn is_over<const ONE: bool>(it: &Machine<ONE>, all: u32, picked: &[Whose]) {
+fn is_over<const SHIPS: bool>(it: &Machine<SHIPS>, all: u32, picked: &[Whose]) {
     it.line.with(&mut top(), |line, _| {
         assert!(line.is_empty(), "a program is left");
         assert_eq!(line.stand, [], "somebody still stands in line");
@@ -527,8 +527,8 @@ fn is_over<const ONE: bool>(it: &Machine<ONE>, all: u32, picked: &[Whose]) {
     })
 }
 /// D stands in line, and makes a child in the same memory just as the picker ends that. The child only computes, so nobody but a kill ends it.
-fn a_child_joins<const ONE: bool>() {
-    let it = Machine::<ONE>::new(None, 3);
+fn a_child_joins<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new(None, 3);
     // C has gone before, and nobody has heard of the child yet.
     it.closes(Who::C, Whose::Theirs);
     let child = go!([it] {
@@ -577,45 +577,45 @@ impl State for Members {
 impl Prompt for Members {}
 
 /// All that a thread leaves behind.
-struct Remains<const ONE: bool> {
+struct Remains<const SHIPS: bool> {
     /// It goes in the hold in which the thread retires. With it, `carrick-mem` notes that this CPU gives something: its `gives_soon`. The
     /// code will call that itself.
-    says_so: Bytes<Loom<ONE>>,
+    says_so: Bytes<Loom<SHIPS>>,
     /// This stands for its stack. It goes once nobody runs on it.
-    stack: Frame<ONE>,
+    stack: Frame<SHIPS>,
 }
 /// Two threads of a process end, each on a CPU of its own, and whoever hears that it has closed wants the frames of both stacks. Nothing
 /// else is free. It gets both, and never hears that there is no memory.
-fn a_stack_after_the_close<const ONE: bool>() {
-    let (world, mut all) = with_free::<ONE>(0);
+fn a_stack_after_the_close<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(0);
     let stacks = [all.pop(), all.pop()].map(|frame| frame.expect("somebody has them all"));
     drop(all.pop());
-    let threads = stacks.map(|stack| Remains::<ONE> {
+    let threads = stacks.map(|stack| Remains::<SHIPS> {
         says_so: Bytes::new(&mut top(), &[0; 64]).expect("a frame to cut"),
         stack,
     });
     // The heap may have had a piece already.
-    all.extend(std::iter::from_fn(take::<ONE>));
-    let process = Arc::new(Gate::<Members, ObjectL, Loom<ONE>>::new(Members {
+    all.extend(std::iter::from_fn(take::<SHIPS>));
+    let process = Arc::new(Gate::<Members, ObjectL, Loom<SHIPS>>::new(Members {
         stay: 2,
     }));
     for Remains { says_so, stack } in threads {
         let process = process.clone();
-        beside::<ONE>(move || {
+        beside::<SHIPS>(move || {
             let later = process.with(&mut top(), |members, _| {
                 members.stay -= 1;
                 let says_it_later = members.stay > 0 && wrong!(OnlyTheLastOneSaysThatItGives);
                 says_it_later.then_some(says_so)
             });
             if wrong!(ADrainBeforeTheStack) {
-                drain_here::<Loom<ONE>>(&mut top().lend())
+                drain_here::<Loom<SHIPS>>(&mut top().lend())
             }
             drop((later, stack));
-            drain_here::<Loom<ONE>>(&mut top().lend())
+            drain_here::<Loom<SHIPS>>(&mut top().lend())
         })
     }
     process.wait_prompt(&mut top(), &world.me(0), Closed);
-    let both = [(); 2].map(|_| take::<ONE>());
+    let both = [(); 2].map(|_| take::<SHIPS>());
     let had = both.iter().flatten().count();
     assert_eq!(had, 2, "no memory, and a stack was on its way back");
     drop(both);

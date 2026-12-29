@@ -264,6 +264,7 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn live(this: &Ref<Self>) {
         // SAFETY: a new stack holds no lock, and has no other token. The scheduler calls this on the thread
         // itself.
+        #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
@@ -338,6 +339,10 @@ impl<S: Sys> ActiveSpace<S> {
     /// Neither uses it any more.
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
         thread.space.store(null_mut(), Relaxed);
+        #[cfg(carrick_planted)]
+        if wrong!(OnlyALoneCpuLetsGo) && thread.kernel().cpus(at).each().nth(1).is_some() {
+            return;
+        }
         let (cpu, _) = ThisCpu::<S>::here(at);
         if !wrong!(CpuKeepsADeadSpace) {
             cpu.leave_space();

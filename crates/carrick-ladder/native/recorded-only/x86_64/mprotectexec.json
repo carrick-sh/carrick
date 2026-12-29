@@ -1,0 +1,40 @@
+{
+  "program": "mprotectexec",
+  "arch": "x86_64",
+  "program_sha256": "553472e9b6c4e96e5b2004fa9e8557727e714976662804649a75cb98e93d1acd",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 160,
+  "stdout_sha256": "4dc419f1ef57533e8d78192839310c3b41cd0df08f25dc1c6751c30305c10790",
+  "stdout": "nonexec_mmap_faults=true\nexec_mmap_fetch_allowed=true\nmprotect_drop_exec_faults=true\nmprotect_add_exec_fetch_allowed=true\nmprotect_exec_only_fetch_allowed=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5a015b4dbb80797214da2e0d6854dd1cbbe49d0ee079ebf7b5b501f4aee2972f",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

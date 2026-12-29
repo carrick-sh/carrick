@@ -10,7 +10,9 @@ use crate::{
 };
 use carrick_arch::{Arch, CpuId};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
+use carrick_sync::{
+    Apart, At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State,
+};
 use carrick_wire::{
     Count, CpuRings, Event, News, Reply, Request, SLOTS, Slot, SlotId, SlotTable, Span, StreamId,
     TraceRing, check, index, low_half, must, stop, wrong,
@@ -27,8 +29,8 @@ use core::{
 /// It's the same on every CPU, and stays for as long as the machine runs.
 pub struct Ground<S: Sys> {
     pub memory: &'static Memory<S>,
-    /// The one lock under every spinlock.
-    pub lock: &'static SpinLock<S>,
+    /// The one lock under every spinlock that isn't [apart](carrick_sync::is_apart).
+    pub lock: &'static SpinLock<S, Apart>,
     pub requests: &'static Requests<S>,
     /// The first CPU's. The others' follow it, one for each CPU.
     pub rings: NonNull<TraceRing>,

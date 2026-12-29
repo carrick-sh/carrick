@@ -18,9 +18,9 @@ carrick_wire::mistakes! {
     KillTellsNobody => [
         "carrick-ladder a_kill_ends_a_program"
             says "a process ends, and its thread hasn't heard of it",
-        "carrick-kernel model::forks::one::the_end_and_a_kill"
+        "carrick-kernel model::forks::ships::the_end_and_a_kill"
             says "a process ends, and its thread goes on",
-        "carrick-kernel model::forks::one::the_first_one_leaves_beside_a_kill"
+        "carrick-kernel model::forks::ships::the_first_one_leaves_beside_a_kill"
             says "a process ends, and its thread goes on"];
     /// The first process of a container is killed, and nobody ends the others. Its child has yet to make its first step, and
     /// makes it.
@@ -29,7 +29,7 @@ carrick_wire::mistakes! {
             says "every thread sleeps, and the row isn't over",
         "carrick-kernel model::forks::many::a_killed_first_one_goes_before_its_child_begins"
             says "1 children, and so many made a step",
-        "carrick-kernel model::forks::one::a_killed_first_one_goes_before_its_child_begins"
+        "carrick-kernel model::forks::ships::a_killed_first_one_goes_before_its_child_begins"
             says "1 children, and so many made a step"];
     /// Two want to end a process, and the second one says how it has ended.
     TheSecondEndWins => [
@@ -54,19 +54,26 @@ carrick_wire::mistakes! {
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
     /// A program is killed just before it becomes another one, and becomes it all the same.
-    NarrowForgetsAKill => ["carrick-kernel model::execs::one::a_kill"
+    NarrowForgetsAKill => ["carrick-kernel model::execs::ships::a_kill"
         says "LEAVE: the last thread left a process that hadn't ended"];
     /// A program is killed while it becomes another, after it was asked for the last time. The other one runs.
     ReopenForgetsAKill => [
-        "carrick-kernel model::execs::one::the_end_of_the_container" says "LEAVE: the last thread left a process that hadn't ended",
+        "carrick-kernel model::execs::ships::the_end_of_the_container" says "LEAVE: the last thread left a process that hadn't ended",
         "carrick-ladder a_kill_beside_a_commit" says "LEAVE: the last thread left a process that hadn't ended"];
     /// The same, and nobody even writes it down.
     AnExecCantBeKilled => [
-        "carrick-kernel model::execs::one::a_kill" says "a process was ended, and its thread hasn't heard of it",
+        "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
+    NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed",
+        "carrick-ladder a_space_stays_where_a_slice_has_ended" says "the brother's space has stayed"];
+    /// The same, but only if the last program has become another one.
+    AnExecCountsNoSpaceThatStays => ["carrick-ladder an_old_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
+    /// Each program's end counts as if its space had stayed. So any copy too many would be excused.
+    EachSpaceStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
     /// A program is another one now, and the old one's memory stays.
     AnOldSpaceIsKept => [
-        "carrick-kernel model::execs::one::a_kill_at_any_time" says "what is out",
+        "carrick-kernel model::execs::ships::a_kill_at_any_time" says "what is out",
         "carrick-ladder a_program_changes_2000_times" says "frames, pieces and stacks that are out",
         "carrick-ladder an_old_space_goes_from_every_cpu" says "the old space stays, and only a CPU has it",
         "carrick-ladder nothing_is_left_after_two_thousand_children"
@@ -78,25 +85,25 @@ carrick_wire::mistakes! {
         "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
     /// The same when it becomes another program.
     AnExecKeepsTheLoan => [
-        "carrick-kernel model::lends::one::a_child_becomes_another" says "a thread sleeps for ever",
-        "carrick-kernel model::lends::one::a_copy_becomes_another" says "a thread sleeps for ever",
+        "carrick-kernel model::lends::ships::a_child_becomes_another" says "a thread sleeps for ever",
+        "carrick-kernel model::lends::ships::a_copy_becomes_another" says "a thread sleeps for ever",
         "carrick-ladder vfork::an_execve_gives_the_memory_back"
             says "the new program and its parent run beside each other"];
     /// A child gives its parent's space back only with its last thread, and the first one has left long before.
     ALoanGoesWithTheLastThread => [
-        "carrick-kernel model::lends::one::a_borrowers_first_thread_leaves" says "a thread sleeps for ever",
+        "carrick-kernel model::lends::ships::a_borrowers_first_thread_leaves" says "a thread sleeps for ever",
         "carrick-ladder vfork::a_borrowers_first_thread_leaves" says "who is where once one of them has left"];
     /// A child's first thread leaves, and says nothing of the loan that it still has.
     AThreadGoesWithItsLoan => ["carrick-ladder vfork::a_borrowers_first_thread_leaves"
         says "a thread went and kept its loan"];
     /// A child's second thread leaves, and the parent goes on beside the first one.
     AnyThreadGivesALoanBack => [
-        "carrick-kernel model::lends::one::a_borrowers_second_one_leaves"
+        "carrick-kernel model::lends::ships::a_borrowers_second_one_leaves"
             says "a parent goes on, and its child's first thread has its space",
         "carrick-ladder vfork::a_borrowers_second_one_leaves" says "who is where once one of them has left"];
     /// A parent goes on, and its child, which ends, still counts as one more program in its space. If the parent ends just then, the
     /// space isn't its own to take apart.
-    ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::one::a_child_leaves_beside_a_kill"
+    ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::ships::a_child_leaves_beside_a_kill"
         says "a parent goes on, and its child still counts as one that has its space"];
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.
@@ -105,7 +112,7 @@ carrick_wire::mistakes! {
             says "a program lets go of a space twice",
         "carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
             says "a program lets go of a space twice",
-        "carrick-kernel model::lends::one::two_run_in_one_space"
+        "carrick-kernel model::lends::ships::two_run_in_one_space"
             says "a program lets go of a space twice",
         "carrick-ladder vfork::a_memory_outlives_whoever_made_the_child"
             says "a program lets go of a space twice",
@@ -144,46 +151,46 @@ carrick_wire::mistakes! {
         "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings",
         "carrick-ladder a_childs_close_is_heard_while_its_parent_sleeps" says "nobody rings"];
     /// A thread makes another one, and the process has ended by then.
-    AThreadJoinsAnEnd => ["carrick-kernel model::threads::one::a_thread_joins_beside_an_end"
+    AThreadJoinsAnEnd => ["carrick-kernel model::threads::ships::a_thread_joins_beside_an_end"
         says "a thread comes after its process has ended"];
     /// The same, but only if nobody has told the thread that makes it. An end tells a few at once, so there may be some who don't know yet.
     AnUntoldMakerGoesOn => [
-        "carrick-kernel model::threads::one::a_thread_joins_beside_a_siblings_end"
+        "carrick-kernel model::threads::ships::a_thread_joins_beside_a_siblings_end"
             says "a thread goes on as before, and its sibling has ended the process",
-        "carrick-kernel model::forks::one::a_siblings_end"
+        "carrick-kernel model::forks::ships::a_siblings_end"
             says "a thread goes on as before, and its sibling has ended the process"];
     /// Two threads leave at the same moment, and each sees that the other one is still there. So nobody ends the process.
-    NobodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
+    NobodyIsTheLast => ["carrick-kernel model::threads::ships::two_last_ones"
         says "all threads have gone, and the process hasn't ended"];
     /// The first thread that leaves takes all with it that the process has.
-    EverybodyIsTheLast => ["carrick-kernel model::threads::one::two_last_ones"
+    EverybodyIsTheLast => ["carrick-kernel model::threads::ships::two_last_ones"
         says "LEAVE: the last thread left a process that hadn't ended"];
     /// An end tells only a few threads, and nobody tells the others.
     WhoLeavesTellsNobody => [
-        "carrick-kernel model::threads::one::an_end_in_portions"
+        "carrick-kernel model::threads::ships::an_end_in_portions"
             says "a process ends, and its thread goes on",
         "carrick-ladder threads::each_one_is_told"
             says "a process ends, and its thread hasn't heard of it"];
     /// A thread ends its process, and nobody has told it by the time it goes back to its program.
-    WhoeverEndsItGoesOn => ["carrick-kernel model::threads::one::an_end_in_portions"
+    WhoeverEndsItGoesOn => ["carrick-kernel model::threads::ships::an_end_in_portions"
         says "a process was ended, and its thread hasn't heard of it"];
     /// The last thread leaves by itself, and what it says counts, though somebody has ended the process before.
-    APlainEndWins => ["carrick-kernel model::threads::one::the_last_one_and_an_end"
+    APlainEndWins => ["carrick-kernel model::threads::ships::the_last_one_and_an_end"
         says "how it ended   left: End { how: Exited, code: 2 }"];
     /// A process has ended by itself, its last thread is on its way out, and a kill still changes how it has ended.
     AKillComesTooLate => ["carrick-ladder a_kill_comes_after_the_last_farewell"
         says "it had ended before that"];
     /// The container looks for a process by the number of the thread that was its last. That may be another than its first.
     TheFirstNumberGoesWithItsThread => [
-        "carrick-kernel model::threads::one::two_last_ones"
+        "carrick-kernel model::threads::ships::two_last_ones"
         says "a process leaves a container that it isn't in",
         "carrick-ladder the_last_thread_says_how_its_process_has_ended"
         says "a process leaves a container that it isn't in"];
     /// A thread wants to be the only one, and the others never hear of it.
     NarrowTellsNobody => [
-        "carrick-kernel model::threads::one::a_thread_joins_beside_one_who_wants_to_be_alone"
+        "carrick-kernel model::threads::ships::a_thread_joins_beside_one_who_wants_to_be_alone"
             says "a thread sleeps for ever",
-        "carrick-kernel model::forks::one::a_sibling_that_wants_to_be_alone"
+        "carrick-kernel model::forks::ships::a_sibling_that_wants_to_be_alone"
             says "a thread sleeps for ever",
         "carrick-ladder sleepers_hear_that_one_wants_to_be_alone"
             says "a thread wants to be alone, and another hasn't heard of it"];
@@ -191,16 +198,16 @@ carrick_wire::mistakes! {
     TheLoneOneHasToGoToo => ["carrick-ladder one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone"
         says "a thread wants to be alone, and another hasn't heard of it"];
     /// Two threads want to be alone, and the second takes the place of the first. Each of them has told the other to go.
-    BothBecomeAlone => ["carrick-kernel model::threads::one::two_want_to_be_alone"
+    BothBecomeAlone => ["carrick-kernel model::threads::ships::two_want_to_be_alone"
         says "the last thread left a process that hadn't ended"];
     /// A thread is the only one, and others are still there.
     AloneTooSoon => [
-        "carrick-kernel model::threads::one::alone_beside_one_who_goes"
+        "carrick-kernel model::threads::ships::alone_beside_one_who_goes"
             says "a thread is alone, and another is still there",
-        "carrick-kernel model::forks::one::a_sibling_that_wants_to_be_alone"
+        "carrick-kernel model::forks::ships::a_sibling_that_wants_to_be_alone"
             says "a thread is alone, and another is still there"];
     /// A child gives back what one thread has lent it, and all other threads of that one's process go on too.
-    ALoanWakesTheProcess => ["carrick-kernel model::alone::one::two_lend_at_once"
+    ALoanWakesTheProcess => ["carrick-kernel model::alone::ships::two_lend_at_once"
         says "a thread goes on, and its own child has the space"];
     /// A thread that has lent its memory is killed, and goes only once its child is through.
     ADeadLenderKeepsTheChild => ["carrick-ladder vfork::a_killed_parent_leaves_its_memory"
@@ -209,9 +216,9 @@ carrick_wire::mistakes! {
     TheLoneOneIsForgotten => [
         "carrick-ladder execs::a_kill_at_each_step_of_an_exec"
             says "a process ends, and its thread hasn't heard of it",
-        "carrick-kernel model::threads::one::alone_and_a_kill"
+        "carrick-kernel model::threads::ships::alone_and_a_kill"
             says "a thread sleeps for ever",
-        "carrick-kernel model::threads::one::alone_beside_an_end"
+        "carrick-kernel model::threads::ships::alone_beside_an_end"
             says "a thread sleeps for ever"];
     /// Somebody tells all others at once that they have to go, however many they are, and every CPU waits for the lock meanwhile.
     AllHearInOneHold => [
@@ -219,6 +226,9 @@ carrick_wire::mistakes! {
             says "LOCK: too many steps in one hold",
         "carrick-ladder threads::each_one_is_told"
             says "expected more than one portion hold"];
+    /// Each hold tells one thread, as on the models' machine. Then a thread behind the first 16 is nothing special any more, and whatever
+    /// a test wants of it shows nothing.
+    OneHearsInEachHold => ["carrick-ladder threads::each_one_is_told" says "so many hear in one hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];

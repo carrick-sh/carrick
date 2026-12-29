@@ -2,11 +2,16 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::{
+//!
+//! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
+//! through the first `use`, and the model has something there that goes by the same name.
+use super::{
+    fewer_in_the_model,
     linux::Early,
-    node::Node,
+    node::Place,
     pipe::{PipeId, Reading, Writing},
     signal::{self, NotYet},
+    tests_beside, wrong,
 };
 use carrick_kernel::{Cx, Found, Look, Stream};
 use carrick_linux_abi::{
@@ -18,8 +23,11 @@ use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, Mutex, ObjectL, PositionL, State, Top,
     Until,
 };
-use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
+use carrick_wire::{InARow, StreamId, check, must, stop};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
+
+#[cfg(carrick_planted)]
+use super::Attr;
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -32,12 +40,12 @@ pub(crate) struct OpenFile<S: Sys> {
     kept: Kept,
     /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
     #[cfg(carrick_planted)]
-    kept_attr: Option<carrick_files::Attr>,
+    kept_attr: Option<Attr>,
 }
 pub(crate) enum What<S: Sys> {
     /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
     /// same one.
-    Null(Option<Node<S>>),
+    Null(Option<Place<S>>),
     /// The program's standard input, from the host.
     Input(Ref<Stream<S>>),
     /// Its standard output or its error output, to the host.
@@ -46,12 +54,12 @@ pub(crate) enum What<S: Sys> {
     Reading(Reading<S>),
     Writing(Writing<S>),
     /// Something in an image, and where the next read of it begins.
-    File(Node<S>, Locked<Next, ObjectL, S>),
+    File(Place<S>, Locked<Next, ObjectL, S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
     /// on Linux: [`in_turn`](crate::folders::in_turn).
-    Folder(Node<S>, Mutex<Next, PositionL, S>),
+    Folder(Place<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
-    Place(Node<S>),
+    Place(Place<S>),
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
 #[derive(Clone, Copy)]
@@ -117,12 +125,12 @@ impl<S: Sys> OpenFile<S> {
         }
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn with_kept_attr(mut self, attr: carrick_files::Attr) -> Self {
+    pub(crate) fn with_kept_attr(mut self, attr: Attr) -> Self {
         self.kept_attr = Some(attr);
         self
     }
     #[cfg(carrick_planted)]
-    pub(crate) fn kept_attr(&self) -> Option<carrick_files::Attr> {
+    pub(crate) fn kept_attr(&self) -> Option<Attr> {
         self.kept_attr
     }
     pub(crate) fn what(&self) -> &What<S> {
@@ -159,17 +167,17 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Node<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
-            What::File(node, _)
-            | What::Folder(node, _)
-            | What::Place(node)
-            | What::Null(Some(node)) => return Err(node),
+            What::File(place, _)
+            | What::Folder(place, _)
+            | What::Place(place)
+            | What::Null(Some(place)) => return Err(place),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -403,9 +411,9 @@ struct Half<S: Sys> {
     /// It has every number below this one that its parent has.
     done_below: Fd,
 }
-/// So many numbers are copied in one hold of the lock. There is one lock under all of the kernel's, so meanwhile the other CPUs
-/// wait.
-const AT_ONCE: usize = 64;
+/// So many numbers are copied in one hold of the lock. Meanwhile the process's other threads can't look up a
+/// file.
+const AT_ONCE: usize = fewer_in_the_model!(64);
 impl<S: Sys> Law for Table<S> {
     /// Any files may be open, with any numbers.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -1360,5 +1368,4 @@ impl<S: Sys> Table<S> {
     }
 }
 
-#[cfg(test)]
-mod tests;
+tests_beside!();

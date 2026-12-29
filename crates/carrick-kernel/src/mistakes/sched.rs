@@ -183,6 +183,24 @@ carrick_wire::mistakes! {
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
     TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
+    AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
+        says "a CPU has left, and another one looks at everything, and changes an object"];
+    /// Nobody hears of it if a CPU does too much while it has an object's lock.
+    AnObjectsHoldCountsNoSteps => ["carrick-ladder an_objects_hold_counts_its_steps"
+        says "nobody has counted them"];
+    /// A CPU doesn't know that it has an object's lock. So nobody hears of it if a page loses its last count meanwhile.
+    NobodyKnowsOfAnObjectsLock => ["carrick-ladder no_page_ends_while_an_object_is_locked"
+        says "the page went, and nobody has said a word"];
+    /// A CPU that has the kernel's lock is through with an object, and its steps begin at 0 again.
+    AHoldForgetsTheOuterSteps => ["carrick-ladder a_hold_counts_what_is_done_with_an_object"
+        says "nobody has counted them"];
+    /// There is one note of who has the kernel's lock. Whoever takes an object's writes there too, and then nobody seems to have either.
+    AnObjectsHoldClearsTheNote => ["carrick-ladder an_objects_lock_isnt_the_kernels"
+        says "how often it has noted who has the lock"];
+    /// Somebody asks whether another CPU waits for an object, and hears about the kernel's lock.
+    AnObjectAsksAboutTheKernelsLock => ["carrick-ladder an_objects_lock_isnt_the_kernels"
+        says "a CPU waits for another lock, and not here"];
     /// Whoever computes loses its CPU at once if somebody else wants it.
     ///
     /// No other test may count on a whole slice. So with this planted all others still pass: `scripts/short-slices.sh`.
@@ -192,6 +210,11 @@ carrick_wire::mistakes! {
     ASliceNeverEnds => [
         "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
+    /// A CPU wakes, and none of its notes says what for.
+    ASleepEndsWithoutItsCause => ["carrick-ladder a_note_says_what_ended_a_sleep" says "nobody says that its alarm ended the sleep",
+        "carrick-ladder a_sleeping_cpu_is_woken_once" says "nobody says that its alarm had woken it"];
+    /// What ended a sleep stands in each later note too, as if the CPU had slept again.
+    ACauseIsSaidTwice => ["carrick-ladder a_cause_is_said_once" says "it hasn't slept since"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
         says "alone on CPU must set no alarm",

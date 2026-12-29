@@ -4,17 +4,18 @@
 use super::{
     about::Memory,
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
-    machine::first_program,
-    platform::top,
+    machine::{
+        beside, first_program, has_been_told, join_all, join_the_last, kernel, nothing_is_left,
+        run_all, run_the_first, start, starts_with,
+    },
+    platform::{Loom, top},
     signal::{Nth, To},
 };
-use crate::*;
 use carrick_arch::Pages;
-use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
+use carrick_kernel::*;
+use carrick_linux_abi::{ExitCode, FromArg, MaskChange, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{
-    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
-};
+use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
 use std::{any::Any, cell::RefCell};
 
@@ -75,25 +76,30 @@ pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
     f();
     PUT_OFF.take().expect("only one at a time puts them off")
 }
+/// Whoever has started runs to the end on another CPU, and everybody whom it starts. Each has only its family still to leave.
+pub fn all_but_leave<const SHIPS: bool>() -> Vec<Leaves> {
+    put_off(|| {
+        beside::<SHIPS>(run_all::<SHIPS>);
+        join_the_last::<SHIPS>()
+    })
+}
+/// Here and now.
+pub fn leaves_now(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
+    now(&mut top().lend());
+    rest
+}
+/// As `wait4` waits without any options.
+pub fn usual() -> WaitOptions {
+    WaitOptions::from_arg(0).expect("no option")
+}
 
 pub struct Kin<S: Sys> {
     families: Families<S>,
-    /// A new thread is committed under this. No scenario about threads asks for their numbers.
+    /// A new thread is committed under this. No scenario here asks for a thread's number.
     threads: Locked<Nothing, FamilyL, S>,
-    never: Gate<Nothing, ObjectL, S>,
     roles: Pool<Its<S>>,
 }
 struct Nothing;
-impl State for Nothing {
-    type Shared = ();
-    type Want = ();
-    type Got = ();
-    const NAME: &'static str = "what never comes";
-    fn ready(&self, _: &(), (): &()) -> bool {
-        false
-    }
-    fn take(&mut self, _: &(), (): &()) {}
-}
 impl Law for Nothing {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -125,7 +131,6 @@ pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoM
     let kin = Kin {
         families: Families::new(),
         threads: Locked::new(Nothing),
-        never: Gate::new(Nothing),
         roles: Pool::new::<S>(),
     };
     kinds.add(at, kin)
@@ -133,8 +138,7 @@ pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoM
 /// The first process of a container of its own.
 pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Process<S>> {
     let at = &mut top();
-    let twice = first_program().set(program);
-    assert!(twice.is_ok(), "there is one launch in each order");
+    starts_with::<S>(program);
     let what = Launch {
         personality: KIN,
         payload: Bytes::new(at, &[])
@@ -146,6 +150,25 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     kernel.launch(at, what).expect("nobody stops it")
 }
 
+/// Runs `first` as process 1, to its end and to everybody else's.
+pub fn runs<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
+    start::<SHIPS>(add);
+    let first = launch(kernel::<SHIPS>(), first);
+    run_the_first::<SHIPS>();
+    join_all::<SHIPS>();
+    run_all::<SHIPS>();
+    drop(first);
+    nothing_is_left::<SHIPS>()
+}
+/// So this signal waits from now on, and its children's do too.
+pub fn holds_back<const SHIPS: bool>(
+    cx: &mut Cx<'_, Loom<SHIPS>>,
+    its: &Its<Loom<SHIPS>>,
+    signal: Signal,
+) {
+    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
+    (its.member().signals).changes_mask(&mut cx.at, Nth::FIRST, Some(change), &thread);
+}
 /// A child with all that its commit needs.
 pub struct Ready<'a, S: Sys> {
     ready: ForkReady<'a, S>,
@@ -192,31 +215,6 @@ impl<S: Sys> Its<S> {
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
-    /// As `vfork` asks.
-    pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        self.shares(cx, Maker::Waits, program)
-    }
-    /// The child is in this process's memory.
-    pub fn shares<'a>(
-        &self,
-        cx: &mut Cx<'a, S>,
-        maker: Maker,
-        program: Program<S>,
-    ) -> Ready<'a, S> {
-        let child = self.member.expects(
-            &mut cx.at,
-            Nth::FIRST,
-            Some(Signal::SIGCHLD),
-            Memory::Shared,
-        );
-        let child = child.ok().expect("there is memory");
-        let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx
-            .lend(roles.expect("there is memory"), maker, |_, _| ())
-            .ok();
-        let ready = ready.expect("there is memory");
-        Ready { ready, child }
-    }
     pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
         self.member.commit(at, ready, child, Nth::FIRST)
@@ -245,12 +243,6 @@ impl<S: Sys> Its<S> {
     pub fn gets_a_sibling(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Ref<Thread<S>> {
         let ready = self.sibling(cx, program);
         self.adds(cx, ready).expect("nobody ends it")
-    }
-    /// Only a kill ends this.
-    pub fn sleeps(&self, cx: &mut Cx<'_, S>) {
-        let never = &self.kin.never;
-        let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
-        assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
     }
     /// As `wait4` and `waitid` wait.
     pub fn waits(&self, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
@@ -345,9 +337,8 @@ impl<S: Sys> Personality<S> for Kin<S> {
         KIN
     }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
-        let program = first_program().get().expect("`launch` set it");
         let member = self.families.first(at)?;
-        let roles = self.roles(at, member.clone(), *program)?;
+        let roles = self.roles(at, member.clone(), first_program::<S, Program<S>>())?;
         Member::begins(&member, at);
         Ok(roles)
     }
@@ -364,8 +355,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
-        let not_told = cx.process().not_told(&mut cx.at.lend());
-        assert!(not_told.is_none(), "a process ends, and its thread goes on");
+        has_been_told(cx);
         (self.program)(cx, self)
     }
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {

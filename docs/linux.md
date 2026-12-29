@@ -609,14 +609,19 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
   *Why:* With thousands of children nobody else could do anything meanwhile.
-  If only a thread of the parent leaves, those get the signal that this thread has as children by then *(record: `parent_leaves`)*, 16 at a time too. A child that asks for the signal in the middle of that may get it or not. On Linux it's the same if it asks at the moment when the thread ends, but there that moment is shorter.
+  If only a thread of the parent leaves, those get the signal that this thread has as children by then *(record: `parent_leaves`)*, 16 at a time too. A child that asks for the signal in the middle of that may get it or not. On Linux it's the same if it asks at the moment when the thread ends, but there that moment is shorter. Whoever finds the thread's number gone has its signal, here as there *(record: `parent_leaves-number`)*, but for a child with more than 64 threads if two threads of its parent leave at the same moment. Then the number can go first, and the signals come a moment later. Linux never showed that in 400 rounds with one thread that left (7.0, x86-64). The other way round, a child with its signal may still find the thread for a moment, on Linux too (6.12, x86-64).
   If the whole process ends, a child gets the signal once. On Linux it's one for each thread that has it as its child on the way, and how many that are is open: 1 to 3 signals from a process with four threads (6.12, x86-64). Each thread of the child may ask for a signal of its own, and all of these come, here as there.
+  The numbers of the process's other threads go before that. So a child can find one of them gone and have no signal yet. It always comes, as soon as the process has ended. On Linux it was always there, in 3,000 kills (7.0, x86-64).
   They come in the order of their numbers, and if two threads ask for the same one, it comes once. On Linux they come in the order of the threads, and a real-time signal that two of them ask for waits twice (6.12, x86-64). So if one thread asks for SIGTERM and a later one for SIGKILL, the process ends by SIGKILL here, and by SIGTERM there (6.12, x86-64).
-  *Why:* A process may have thousands of threads. Like this it gets each signal once at most, and nobody has to go through all threads again for each of them.
+  *Why:* A process may have thousands of threads. Like this it gets each signal once at most, and nobody has to go through all threads again for each of them. A number that goes too early has no reason but that nobody has mended it yet ([#5424](https://github.com/carrick-sh/carrick/issues/5424)): no program that we know looks for it.
 
 - **A thread's children, once it has left.**
   The oldest thread that is left gets them. If that one sleeps in a wait with `__WNOTHREAD`, and one of them has ended already, it wakes and has it. On Linux it sleeps on until something else wakes it, although the same call made anew would find that child at once (6.12, x86-64).
   *Why:* No wait here sleeps beside what it waits for. A program that relies on the longer sleep would have to know that no other child ends.
+
+- **An ended child right after a wait takes it.**
+  Between the lock hold in which `wait4` or `waitid` takes an ended child and the next hold that frees its number, no wait finds the child and nobody new gets its number. From reading the code (`crates/carrick-guest-linux/src/family.rs`), `Found::Over` is still returned by `found_one` and counts as found for `kill` (so signal 0 answers 0 instead of ESRCH), and `belongs` still returns the child's group (so `getpgid` returns it). Ours shows this moment; whether Linux has one that a program can see, nobody has asked, because no test can make it happen for certain.
+  *Why:* Freeing the number in the next hold keeps the wait's lock hold bounded, and the parent still frees it before exiting.
 
 - **`kill` to a group or to everybody, past 64 processes or threads.**
   The walk gives back the family's lock every 64 process or thread visits, and goes on from the next number. If a process forks meanwhile and its child's number wraps back to 300 behind where `kill` has reached, before its parent gets the signal, that child never gets it.
@@ -967,11 +972,11 @@ Nobody has chosen these for good. Don't rely on them.
 - **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
   sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a
   handler, and ends the waits in the table under "What a handler does to a call that waits", and a sleep at a futex.
-  But the handler doesn't hear who has sent it: `siginfo_t` says `SI_USER` and process 1, and on Linux it says
-  `SI_TKILL` and the program's own number. A library that checks this may take the signal for a stranger's.
+  The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
+  Its handler hears who has sent it. Handlers for faults, stopping and real-time queues are not there yet. How long a
+  child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no
   timers that send a signal.

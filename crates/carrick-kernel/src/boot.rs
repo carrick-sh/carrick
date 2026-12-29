@@ -20,7 +20,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
+    SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -93,6 +94,7 @@ pub fn run_with<A: Arch>(
     let desk = unsafe { Home::sit_down(home, record, cpu) };
     // From here on, this CPU can allocate.
     // SAFETY: this stack holds no lock, and has no other token.
+    #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
         #[cfg(carrick_planted)]
@@ -250,7 +252,8 @@ impl<S: Sys> Kernel<S> {
         let kernel = Self::parts(at, kinds, sched, random, times)?;
         S::memory().keep(at, kernel)
     }
-    /// A function of its own, because both need much of the stack.
+    /// A function of its own, because both need much of the stack. Left to itself, the compiler makes one of them.
+    #[inline(never)]
     fn parts(
         at: &mut At<'_, Top>,
         kinds: Add<S>,
@@ -367,7 +370,7 @@ struct Home<A: Arch> {
     /// 0 in fresh RAM, and 1 once all the rest is there but the other CPUs' desks.
     ready: AtomicU32,
     memory: Memory<Real<A>>,
-    lock: SpinLock<Real<A>>,
+    lock: SpinLock<Real<A>, Apart>,
     /// Never written: zeros will do.
     owners: Owners,
     requests: Requests<Real<A>>,
@@ -414,6 +417,10 @@ impl<A: Arch> Home<A> {
         unsafe {
             Self::lay_the_memory(home, record);
             (&raw mut (*home).lock).write(SpinLock::new());
+            check(
+                (*home).lock.has_its_lines(),
+                "LOCK: a word of the kernel's one lock shares its line",
+            );
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
             let each = &mut (*home).each;

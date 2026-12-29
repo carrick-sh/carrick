@@ -1,0 +1,47 @@
+{
+  "program": "procsignalmask",
+  "arch": "x86_64",
+  "program_sha256": "41bf9df325e59396b316556e44ec7166eaec3baa68c3bb8ec56eb95712b4b691",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 66,
+  "stdout_sha256": "41c01328fde807c0709335c341ba8e312188ae544db1c909bcaf6104b8cb759c",
+  "stdout": "delivered_to_unblocked_thread=true\nhandler_ran_in_the_worker=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "535d29319adbd303a220f68391ac751df3a281c50bf0ed6194232211a3360ddd",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      14,
+      22,
+      39,
+      56,
+      62,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      24,
+      131,
+      202,
+      218
+    ]
+  }
+}
