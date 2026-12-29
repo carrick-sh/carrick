@@ -45,4 +45,10 @@ carrick_wire::mistakes! {
     /// A thread does one part of an end, and sleeps for long.
     ASleepAfterOnePart => ["carrick-kernel model::lookouts::many::a_long_sleep_after_an_end" says "REST: a thread goes to sleep, and has something to finish",
         "carrick-kernel model::lookouts::ships::a_long_sleep_after_an_end" says "REST: a thread goes to sleep, and has something to finish"];
+    /// A thread leaves its CPU, and what it has to finish stays there.
+    ARestStaysOnItsCpu => ["carrick-ladder each_finishes_what_it_has_let_go" says "REST: something ends in parts, and no thread is behind it"];
+    /// A call goes back, and its thread has let something go that isn't finished.
+    ACallGoesBackWithARest => ["carrick-ladder each_finishes_what_it_has_let_go" says "a call has gone back, and its thread has something to finish"];
+    /// A program's last thread leaves for good, and hasn't finished what it has let go at its end.
+    AnEndLeavesItsRest => ["carrick-ladder each_finishes_what_it_has_let_go" says "REST: something ends in parts, and no thread is behind it"];
 }
