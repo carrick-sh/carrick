@@ -45,10 +45,10 @@ carrick_wire::mistakes! {
     BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
     /// Translated code gets an image's pages to write to, as if they were RAM.
     CodeWritesIntoImages => ["carrick-soft-arm64 memory::tests::nobody_writes_into_an_image" says "code may write to page 0 of an image"] only_on "x86_64";
-    /// V30 and V31 go somewhere else than to their own place in the frame, as they once did (#5486).
-    TheLastVectorsAreLost => [
-        "carrick-soft-arm64 translate::inline_pair_tests::each_vector_register_has_its_own_place" says "a vector register is somewhere else",
-        "carrick-soft-arm64 every_vector_register_gets_there_and_back" says "v30 was lost" only_on "aarch64-linux"];
+    /// Before a block, V30 and V31 come from somewhere else than their own place in the frame, as they once did (#5486).
+    TheLastVectorsComeFromElsewhere => ["carrick-soft-arm64 translate::inline_pair_tests::each_vector_register_has_its_own_place" says "before a block: a vector register is somewhere else"] only_on "x86_64";
+    /// Behind a block, they go somewhere else.
+    TheLastVectorsGoElsewhere => ["carrick-soft-arm64 every_vector_register_gets_there_and_back" says "these vector registers were lost"] only_on "aarch64-linux";
     /// A CPU that gives up in the middle of its blocks counts as running for ever.
     PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
     /// A CPU that waits for another one keeps its core until the host takes it away.

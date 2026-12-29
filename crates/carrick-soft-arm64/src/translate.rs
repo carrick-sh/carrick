@@ -1178,9 +1178,6 @@ pub fn entry_stub() -> Vec<u32> {
 /// Where a vector register is behind `frame::VECTORS`. The last ones are too far from the stack pointer for an instruction, so
 /// the code before and behind a block has X1 there. The guest's own X1 isn't in it yet, or no longer.
 fn among_vectors(register: u32) -> i32 {
-    if register == 30 && wrong!(TheLastVectorsAreLost) {
-        return 16 * 28;
-    }
     16 * register as i32
 }
 
@@ -1218,7 +1215,12 @@ fn entry_stub_for(simd: bool) -> Vec<u32> {
     if simd {
         w.push(encode::add_imm(1, SP, frame::VECTORS));
         for r in (0..32).step_by(2) {
-            w.push(encode::ldp_q(r, r + 1, 1, among_vectors(r)));
+            let from = if r == 30 && wrong!(TheLastVectorsComeFromElsewhere) {
+                0
+            } else {
+                r
+            };
+            w.push(encode::ldp_q(r, r + 1, 1, among_vectors(from)));
         }
     }
     for r in (0..30).step_by(2) {
@@ -1246,7 +1248,12 @@ fn common_exit_for(simd: bool) -> Vec<u32> {
     if simd {
         w.push(encode::add_imm(1, SP, frame::VECTORS));
         for r in (0..32).step_by(2) {
-            w.push(encode::stp_q(r, r + 1, 1, among_vectors(r)));
+            let to = if r == 30 && wrong!(TheLastVectorsGoElsewhere) {
+                0
+            } else {
+                r
+            };
+            w.push(encode::stp_q(r, r + 1, 1, among_vectors(to)));
         }
         w.extend([
             encode::mrs_fpcr(1),

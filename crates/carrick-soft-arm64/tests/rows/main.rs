@@ -711,9 +711,12 @@ fn every_vector_register_gets_there_and_back() {
     let first = |n: usize| ((n as u128 + 1) << 64) | (n as u128 + 101);
     cpu.state.vectors = std::array::from_fn(first);
     assert!(matches!(cpu.run(1_000).1, Stop::Event { .. }));
-    for (n, now) in cpu.state.vectors.iter().enumerate() {
-        assert_eq!(*now, 2 * first(n), "v{n} was lost");
-    }
+    let now = cpu.state.vectors;
+    let lost: Vec<_> = (0..32).filter(|&n| now[n] != 2 * first(n)).collect();
+    assert!(
+        lost.is_empty(),
+        "these vector registers were lost: {lost:?}"
+    );
 }
 /// The kernel looks at the clock with each call of a program.
 #[test]
