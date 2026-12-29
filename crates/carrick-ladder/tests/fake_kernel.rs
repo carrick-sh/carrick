@@ -576,10 +576,20 @@ static KERNELS: LazyLock<Gate<Something, ContainerL, Machine>> =
 /// While one CPU looks at everything, no other one may change an object. An object has a lock of its own, so that lock has to ask too.
 ///
 /// The one that looks waits here until the other one sleeps. So nothing may wake that one meanwhile: it would wait for the check, and the
-/// check for it. The first thread ends at once, and the clock stands still. Then no alarm rings, and both sleep for good (#5465).
+/// check for it (#5465). Two things could:
+///
+/// - **An alarm.** The clock stands still, so none rings, and both CPUs sleep for good.
+/// - **The wake at boot.** CPU 0 sends it once the first thread is there, and it may come late, when the other CPU has run that thread
+///   already. So the thread ends only when the other CPU sleeps and has taken that wake away.
 #[test]
 fn whoever_takes_an_objects_lock_asks_for_a_check() {
     let it = Test {
+        first: |_| {
+            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            while !FakeCpu::sleeps_on(other) {
+                thread::yield_now()
+            }
+        },
         audit: || {
             let other = CpuId(1 - FakeCpu::cpu().id.0);
             while !FakeCpu::sleeps(other) {

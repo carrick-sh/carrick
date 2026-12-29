@@ -919,6 +919,11 @@ impl FakeCpu {
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
     }
+    /// The same, and it stays there until somebody wakes it or its alarm rings. A CPU to which something has come already is in `idle` for a
+    /// moment only. It takes that away after it has left, so this looks there first.
+    pub fn sleeps_on(cpu: CpuId) -> bool {
+        machine().cpu(cpu).head.pending.load(SeqCst) == 0 && Self::sleeps(cpu)
+    }
     /// This host thread is CPU `cpu` while `f` runs. That one has to be asleep. It's as if it had gone on, though nothing has woken it, for
     /// a test of what stops a CPU that does.
     pub fn as_if_on<R>(cpu: CpuId, f: impl FnOnce() -> R) -> R {
