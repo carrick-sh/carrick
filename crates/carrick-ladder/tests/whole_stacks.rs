@@ -200,8 +200,6 @@ fn only_a_file_with_names_has_the_tables() {
     assert!(!has_tables(&ships), "the file that ships has the tables");
 }
 
-/// The soft CPU can't say yet where it is.
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 mod at_the_cpus {
     use super::*;
     use carrick_ladder::programs::{TOY as PROGRAMS, TargetArch, committed_bytes};
@@ -235,6 +233,10 @@ mod at_the_cpus {
     /// One program has the kernel's lock and never gives it back. Another one wants it, on the machine's other CPU, and so it waits there for good. The
     /// looks say who wanted it: neither the lock's own functions nor whoever takes one for somebody else.
     #[test]
+    #[cfg_attr(
+        all(target_os = "linux", target_arch = "aarch64"),
+        ignore = "the soft CPU can't say where it is yet"
+    )]
     fn whoever_waits_for_the_lock_has_a_name() {
         LazyLock::force(&KERNEL);
         alone(LIMIT, || {
