@@ -26,6 +26,10 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how its child has ended, whatever that has done before",
+            ),
             ..Facts::of(Case {
                 name: "nanosleep-stopped",
                 args: &["stopped"],

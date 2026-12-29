@@ -24,6 +24,10 @@ pub const PROGRAM: Program = Program::ours(
             due: Due::AlreadyIn(Slice(5)),
             may_miss: &[NANOSLEEP, RESTART],
             otherwise_in_a_child: ONLY_PROCESS_1,
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it kills each child in the end, and nobody asks whether something else has done that before",
+            ),
             ..Facts::of(Case::plain("stop_heir"))
         },
         Facts {

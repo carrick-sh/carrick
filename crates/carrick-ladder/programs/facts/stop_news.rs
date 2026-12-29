@@ -17,6 +17,10 @@ pub const PROGRAM: Program = Program::ours(
         Facts {
             due: Due::AlreadyIn(Slice(5)),
             may_miss: &[NANOSLEEP, RESTART],
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "a child that has gone on is about to be killed, and nobody asks whether something else has done that before",
+            ),
             ..Facts::of(Case::plain("stop_news"))
         },
         Facts {
