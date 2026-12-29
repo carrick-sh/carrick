@@ -1298,7 +1298,8 @@ fn an_images_page_takes_no_extra_holds() {
                     .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
                     .expect("copy write")
             });
-            // In a planted build, image reads also run the object-page wait hook.
+            // In a planted build, image reads also run the object-page wait hook. Two of the first read's are for a
+            // piece of 64 bytes: it's the first one to want such a piece, and has to cut a frame.
             let want = if cfg!(carrick_planted) {
                 (9, 1, 1)
             } else {
