@@ -624,10 +624,8 @@ enum RealTimer {
     Off,
     /// It stands at a clock. `at` is what that clock compares, and `then` is the exact time, so that no interval grows.
     Rings { at: Ticks, then: Moment, every: Option<Duration> },
-    /// It has rung, and its SIGALRM waits. Whoever takes that sets it again.
+    /// It has rung, and stands still. Whoever takes a SIGALRM for a handler sets it again, whoever sent that one.
     HasRung { then: Moment, every: Duration },
-    /// It has rung, and SIGALRM was ignored. Only `setitimer` sets it again.
-    StandsStill { every: Duration },
 }
 ```
 
@@ -638,13 +636,13 @@ enum RealTimer {
 | What happens | Who does it | How |
 |---|---|---|
 | The time comes | the CPU at whose clock the timer stands | its alarm rings, the clock grants the node, and `granted` runs at the drain point. It takes the family's lock to find the process, then the signals', and looks at the state again: does it still ring, and has its time come? Then it sends SIGALRM to the process, with code 128 and no sender *(record: `getitimer-alarm`)*. With more than 64 threads it finishes the walk before it returns |
-| The signal is taken | the thread that takes it for a handler | one function takes a process's signal out for a thread *(code: `is_gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` (question 1) |
+| The signal is taken | the thread that takes it for a handler | one function takes a process's signal out for a thread *(code: `is_gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` that throws it away |
 | `setitimer`, `alarm` | the caller | one hold: the timer leaves its clock, wherever that is, and enrols at the caller's CPU. The answer about the old one comes from that hold too |
 
 - **The other two timers are never on in this layer.** Programs stop all three as they begin. So `getitimer` says for `ITIMER_VIRTUAL` and `ITIMER_PROF` that there is none, and to stop one works. Only to set one is unwritten, and counted.
 - **It rings once, and again only when somebody has taken its signal.** While SIGALRM is held back, nothing rings: 50 ms with a timer of 1 ms gave one handler *(record: `getitimer-late`)*. So an interval of 1 µs costs one interrupt for each handler that runs, and none for a program that doesn't look.
-- **If SIGALRM is ignored as it comes, the timer stands still until `setitimer`,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left.
-- **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again: the state says that it has rung, and nobody has to remember whose signal that was.
+- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM that a handler takes sets the timer going again, also one from `kill`** *(asked: `getitimer_again`, on 6.12)*. So there is one state for all of this, and nobody has to remember whose signal it was.
+- **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again.
 - **It counts as somebody who waits.** A machine in which everybody sleeps, and one has an alarm, isn't stuck. The look at each clock's queue covers a node already *(code: `has_a_waiter`)*.
 
 **`fork`, `execve`, exit**
@@ -670,13 +668,11 @@ enum RealTimer {
 | 7 | A long `fork` beside a timer of 1 ms | The signal is for one process, so the fork commits, and the handler runs behind it *(code: `SentToMany`)* | `ATimerStopsAFork`, which is there |
 | 8 | A child has its parent's timer | It has none | `AChildInheritsTheTimer` |
 
-**To be asked first,** as new cases of `getitimer`, with 50 ms where the timer needs 1 ms, so that nothing hangs on luck:
+**Asked first,** because no record said it: `getitimer_again`. On Linux 6.12, x86-64, it says the same each time. The records of 7.0 from both CPUs come next.
 
-1. SIGALRM of a timer that comes again and again is held back and waits. `rt_sigaction` sets it to be ignored, which throws it away, and then there is a handler. Does the timer come again?
-2. A timer stands still, because SIGALRM was ignored. Now there is a handler, and `kill` sends a SIGALRM. Does the timer come again after that one?
-3. The process stands for 50 ms. How many handlers run once it goes on, and does the timer come again?
-
-If the answer to 1 or 2 is yes, one arrow of the states changes, and nothing else.
+1. SIGALRM waits, and `rt_sigaction` throws it away. The timer stands still from then on.
+2. SIGALRM was ignored, and the timer stands still. After a SIGALRM from `kill` that a handler takes, it comes again and again.
+3. While the process stands, no handler runs, and the timer goes on after that.
 
 **What proves it.** *Model:* `timers`, with `signal/state.rs` by its path, as `families` has it: it rings beside `setitimer` on another CPU, beside a thread that takes the signal, and beside the last exit. No thread sleeps for ever, no signal comes for an old time, and nothing is left. *On the fake CPU, with exact ticks:* `an_ignored_alarm_doesnt_ring`, which counts the interrupts, a timer that keeps its beat although each handler is late, and one that is set on one CPU and taken away on another. *Nothing is left:* 2,000 processes that each end with an alarm of 1,000 seconds. *Measured, beside Docker:* what is left of a CPU for others beside a timer of 1 µs whose handler always runs (section 4, item 4), and a storm at 1 ms, the interrupts counted. The numbers go into the pull request, and only more than four times Docker's time holds it up (owner, 2026-12-29).
 
