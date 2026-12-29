@@ -9,6 +9,7 @@ use crate::{
     Arg,
     descriptors::{Copying, Files, Numbers, OpenFile, What},
 };
+use carrick_arch::Pages;
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
@@ -155,7 +156,7 @@ impl Program<'_, '_> {
             panic!("not a writing end")
         };
         let pages = |ring: &mut Ring<Fake>, _: &mut At<'_, SizeL>| {
-            (ring.len, ring.slots.iter().flatten().count())
+            (ring.len(), ring.slots.iter().flatten().count())
         };
         let pages = pipe.turn.with(self.at, self.me, Until::default(), pages);
         assert_eq!(pages.unwrap(), (0, 0), "pages in an empty pipe");
@@ -177,8 +178,12 @@ impl Program<'_, '_> {
         file.found(self.at)
     }
     fn pipe(&mut self) -> [File; 2] {
+        let tally = Tally::new(self.at).unwrap();
+        self.pipe_for(&tally)
+    }
+    fn pipe_for(&mut self, tally: &Ref<Tally<Fake>>) -> [File; 2] {
         static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
-        let (reading, writing) = PIPES.open(self.at).unwrap();
+        let (reading, writing) = PIPES.open(self.at, tally).unwrap();
         let mut file = |what, access| Ref::new(self.at, files(), OpenFile::new(what, access));
         [
             file(What::Reading(reading), Access::Read).unwrap(),
@@ -281,6 +286,41 @@ fn writable() -> PollEvents {
 }
 fn readable() -> PollEvents {
     PollEvent::IN.with(PollEvent::RDNORM)
+}
+
+/// Its container counts the pages that are in it. A new size moves them, and the end of the pipe takes them all.
+#[test]
+fn its_pages_count_for_its_container() {
+    alone("pipe::tests::its_pages_count_for_its_container", || {
+        on(1, |program| {
+            let tally = Tally::new(program.at).unwrap();
+            let [reading, writing] = program.pipe_for(&tally);
+            assert_eq!(tally.held(), Pages(0), "an empty pipe");
+            let bytes = vec![b'a'; 3 * PAGE];
+            assert_eq!(
+                program.write(&writing, &bytes, NEVER_WAITS),
+                Bytes(3 * PAGE)
+            );
+            assert_eq!(tally.held(), Pages(3), "three full pages");
+            assert_eq!(program.read(&reading, PAGE, WAITS).unwrap().len(), PAGE);
+            assert_eq!(tally.held(), Pages(2), "somebody has read one");
+
+            let What::Reading(Reading(pipe)) = reading.what() else {
+                panic!("not a reading end")
+            };
+            let size = Arg::new(4 * PAGE as u64).read(Errno::EINVAL).unwrap();
+            let ring = Ring::new(program.at, size, Held::nothing(pipe.by.clone())).unwrap();
+            let moved = pipe.turn(program.at, program.me, |now, _| {
+                now.moves_into(ring)?;
+                Ok(Turn::Ends(Rest::Nothing))
+            });
+            moved.unwrap();
+            assert_eq!(tally.held(), Pages(2), "it has another size");
+            drop((reading, writing));
+            program.drain();
+            assert_eq!(tally.held(), Pages(0), "the pipe has gone");
+        })
+    })
 }
 
 /// As in the record `pages`.
