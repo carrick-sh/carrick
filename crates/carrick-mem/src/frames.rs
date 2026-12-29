@@ -4,7 +4,7 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    Bytes, MemObject, Pool, Space, Stacks, Sys,
+    Bytes, MemObject, Pool, Space, Stacks, Sys, Tally,
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Few, Pieces},
     heap::{Heap, Room},
@@ -111,8 +111,11 @@ pub struct Memory<S: Sys> {
     all_spaces: Live<S>,
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
+    pub(crate) tallies: Pool<Tally<S>>,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
+    /// How many [`Walk`](crate::Walk)s there are now: one or none.
+    pub(crate) walks: AtomicU64,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
     wanted: Wanted<S>,
@@ -142,7 +145,9 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Links::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            tallies: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
+            walks: AtomicU64::new(0),
             images,
             // SAFETY: the caller's.
             wanted: unsafe { Wanted::new(wanted) },
@@ -208,6 +213,7 @@ impl<S: Sys> Memory<S> {
 
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
+pub(crate) const LONGEST_RUN: Pages = Pages(1 << LARGEST);
 /// What the table says about a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Now {
@@ -2283,8 +2289,12 @@ impl<S: Sys> Last<S> {
             self.programs.store(all, Relaxed)
         })
     }
+    /// Bare: a count of programs.
+    pub(crate) fn programs<H: Level>(&self, at: &mut At<'_, H>) -> u64 {
+        (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed))
+    }
     pub(crate) fn has_several<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed) > 1)
+        self.programs(at) > 1
     }
     /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
     /// moment, exactly one of them was the last, and is told so.

@@ -21,6 +21,8 @@ mod rights;
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
+#[path = "fake_memory/sums.rs"]
+mod sums;
 #[path = "fake_memory/unused.rs"]
 mod unused;
 
@@ -2289,18 +2291,29 @@ fn writes_to(cx: &mut Cx, space: &Space, all: VaRange) {
 fn a_long_fork_goes_in_pieces() {
     /// A block's last turn may go beyond a piece, by one block's turns. For each turn a test build looks as often as the change.
     const MOST: u32 = (64 + 8) * 5;
+    /// What has happened in each 2 MiB since the last fork.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Since {
+        Written,
+        /// Two pages came in for reading, the second one beside the first.
+        Read,
+        Nothing,
+    }
+    use Since::*;
     alone("a_long_fork_goes_in_pieces", || {
         once(64 << 20, |cx| {
-            // How many mappings, how many 2 MiB with a page, whether somebody has written since the last fork, and how many pieces
-            // that is: a step for each mapping and list and the end of a stage, and nine for each block that is written again.
-            // A test build looks at every block once more, which is nine again.
-            for (mappings, blocks, again) in [
-                (1, 1, false),
-                (1, 2, true),
-                (1000, 0, false),
-                (1, 20, true),
-                (1, 20, false),
-                (300, 12, true),
+            // How many mappings, how many 2 MiB with a page, and what has happened there since the last fork. How many pieces is that? There's
+            // a step for each mapping and list and the end of a stage, and 17 for each block that is written again: eight to count its
+            // pages, and nine to take away the rights. Where pages came only for reading, eight have to be counted too, and one looks at
+            // the block. A test build looks at every block once more, which is nine again.
+            for (mappings, blocks, since) in [
+                (1, 1, Nothing),
+                (1, 2, Written),
+                (1000, 0, Nothing),
+                (1, 20, Written),
+                (1, 20, Read),
+                (1, 20, Nothing),
+                (300, 12, Written),
             ] {
                 let space = Active::own(cx);
                 for n in 0..mappings {
@@ -2309,18 +2322,27 @@ fn a_long_fork_goes_in_pieces() {
                 }
                 let first = |block: u64| va((1 << 30) + (block << 21));
                 for block in 0..blocks {
+                    if since == Read {
+                        let both = range(first(block), 2);
+                        map(cx, &space, Some(both.start), both.pages.0, READ).expect("room");
+                        touch(cx, &space, both);
+                        continue;
+                    }
                     map(cx, &space, Some(first(block)), 1, WRITE).expect("room");
                     shared_tests::write(cx, &space, first(block), 1).expect("it may be written");
                 }
                 let mut steps = 2 * blocks + mappings + 3;
-                if !again {
-                    drop(shared_tests::fork(cx, &space));
-                    // Or that child would go at the first pause, which counts too.
-                    cx.drain();
-                    steps += blocks
-                } else {
-                    steps += 9 * blocks
-                }
+                steps += blocks
+                    * match since {
+                        Nothing => {
+                            drop(shared_tests::fork(cx, &space));
+                            // Or that child would go at the first pause, which counts too.
+                            cx.drain();
+                            1
+                        }
+                        Read => 8 + 1,
+                        Written => 8 + 9,
+                    };
                 if cfg!(debug_assertions) {
                     steps += 9 * blocks + 1
                 }
@@ -2343,11 +2365,11 @@ fn a_long_fork_goes_in_pieces() {
                 drop((child, space));
                 cx.drain();
                 let looks = looks.take();
-                let what = format!("{mappings} mappings, {blocks} blocks, {again}: {looks:?}");
+                let what = format!("{mappings} mappings, {blocks} blocks, {since:?}: {looks:?}");
                 println!("{what}");
                 let most = looks.iter().max().expect("a piece");
                 assert!(*most <= MOST, "a long piece of a fork: {what}");
-                assert_eq!(flushes, u64::from(again), "flushes for {what}");
+                assert_eq!(flushes, u64::from(since == Written), "flushes for {what}");
                 let least = steps.div_ceil(64 + 8) as usize;
                 let pieces = least..=steps.div_ceil(64) as usize;
                 assert!(
@@ -2363,8 +2385,8 @@ fn a_long_fork_goes_in_pieces() {
 /// it is.
 #[test]
 fn a_fork_looks_only_where_somebody_wrote() {
-    /// All pages of one list: eight turns, each with the way down to the page table.
-    const LIST: u32 = 512 / 64 * 5;
+    /// All pages of one list: eight turns, each with the way down to the page table. And the list's own frame once, to count what it names.
+    const LIST: u32 = 512 / 64 * 5 + 1;
     alone("a_fork_looks_only_where_somebody_wrote", || {
         once(32 << 20, |cx| {
             let space = Active::own(cx);

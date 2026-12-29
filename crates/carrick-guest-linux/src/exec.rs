@@ -102,6 +102,8 @@ where
             named.ok(),
             "a thread that isn't in its process becomes another program",
         )
+    } else {
+        member.bump_birth_for_planted(&mut cx.at);
     }
     // The old memory hears of it under the new name, as on Linux *(record: `execve_shared`)*.
     if !wrong!(AnExecSaysNoFarewell) && !too_early {
@@ -224,7 +226,7 @@ where
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     if wrong!(ANameComesTooEarly) {
-        me.about_thread().is_called(&mut by.cx.at, chain.name)
+        me.signals().set_name(&mut by.cx.at, chain.name)
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;
@@ -289,7 +291,8 @@ where
     }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
-    let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
+    let tally = by.cx.process().container().tally().clone();
+    let space = Space::new_for(&mut by.cx.at, &tally).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, stack, &mut strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))

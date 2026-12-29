@@ -81,11 +81,12 @@ impl Loader<OneEach> for Cx {
         &mut self,
         mut once: impl FnMut(
             &mut At<'_, Top>,
-            &Current<'_, OneEach>,
+            &carrick_files::Asker<'_, OneEach>,
             carrick_sync::Until,
         ) -> Result<T, carrick_files::FileEnd>,
     ) -> Result<T, carrick_files::FileEnd> {
-        once(&mut self.at, &self.me, carrick_sync::Until::default())
+        let asker = carrick_files::Asker::nobody(&self.me);
+        once(&mut self.at, &asker, carrick_sync::Until::default())
     }
     fn step(&mut self) -> Result<(), Killed> {
         Ok(())
@@ -145,7 +146,8 @@ fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
     let image = unsafe { ImageBytes::new::<OneEach>(record().images().start, BLOCK) };
     let root = Node::root_of(image.expect("one block")).expect("it's packed");
     let name = Name::new(name.as_bytes()).expect("a name");
-    let there = root.lookup(&mut cx.at, &cx.me, name, Until::default());
+    let asker = carrick_files::Asker::nobody(&cx.me);
+    let there = root.lookup(&mut cx.at, &asker, name, Until::default());
     there.expect("a good image").expect("the image has it")
 }
 /// What a program shows of its file.

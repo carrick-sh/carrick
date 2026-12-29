@@ -7,7 +7,8 @@ use crate::{
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts,
-    HostTicks, ImageFile, Images, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram,
+    HostTicks, ImageFile, Images, Lookout, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig,
+    most_ram,
 };
 use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
@@ -38,6 +39,8 @@ pub struct Kvm {
     pub(crate) images: Images,
     pub(crate) bell: Arc<dyn Bell>,
     pub(crate) kicks: Vec<Kick>,
+    /// Who wants to know where a CPU is.
+    pub(crate) lookout: Lookout,
     model: CpuModel,
     /// The features of KVM's own that the guest may use.
     features: u32,
@@ -173,6 +176,7 @@ impl Backend for Kvm {
             images,
             bell,
             kicks: kicks.collect::<Result<_, _>>()?,
+            lookout: Lookout::new(cfg.cpus),
             model,
             features,
             counter,

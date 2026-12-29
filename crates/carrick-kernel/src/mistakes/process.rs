@@ -260,4 +260,6 @@ carrick_wire::mistakes! {
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+    /// A thread has gone, and its stack in the kernel still counts.
+    AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
 }

@@ -6,10 +6,10 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
-    Transfer, UserRange, Whose,
+    AccessError, Bytes, NoMemory, NotTaken, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying,
+    Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -19,6 +19,7 @@ use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, 
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
+    num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
     sync::atomic::Ordering::{Relaxed, SeqCst},
@@ -195,6 +196,14 @@ impl<S: Sys> Thread<S> {
     }
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
+    }
+    /// Whether this thread is currently in a wait (`Arming` or `Parked`).
+    ///
+    /// Lock-free `Relaxed` load: never wakes, stops, or waits for the thread; a concurrent state
+    /// change may be observed one step late. A thread that was woken and has no CPU yet reports
+    /// `false`.
+    pub fn is_waiting(&self) -> bool {
+        self.word.is_waiting()
     }
     pub(crate) fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
@@ -460,6 +469,46 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// Goes over a long range of the program's in portions of so many bytes, the last one of what is left. It [breathes](Cx::breathe)
+    /// between two of them, so others have their turn and a kill ends it there. `each` has let go of every lock by then: it can't
+    /// keep one, because `breathe` needs the token. As `breathe`, it isn't for anybody who has a turn that others wait for.
+    ///
+    /// Bare: a count of bytes.
+    pub fn in_portions<E: From<Killed>>(
+        &mut self,
+        range: UserRange,
+        portion: NonZeroUsize,
+        mut each: impl FnMut(&mut Self, UserRange) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut rest = range;
+        while !rest.is_empty() {
+            let some = rest.len().min(portion.get());
+            let (part, later) = must(rest.split_at(some), "it's no longer than the rest");
+            each(self, part)?;
+            rest = later;
+            if !rest.is_empty() && !wrong!(PortionsNeverBreathe) {
+                self.breathe()?
+            }
+        }
+        Ok(())
+    }
+    /// These bytes of the calling program's memory, at most as many as [`Bytes`] can hold. Each is copied once, a page's worth at
+    /// a time, with [`in_portions`](Cx::in_portions).
+    ///
+    /// Another thread may change the memory meanwhile. Then the copy has some of each. Whoever checks it checks the copy, and never
+    /// reads the program's memory a second time.
+    ///
+    /// All the room is there before the first byte, and lies in one piece: [`Unfilled`]. [`NotTaken`] tells apart whether that is missing or
+    /// a page of the program's own.
+    pub fn bytes_from(&mut self, from: UserRange) -> Result<Bytes<S>, NotTaken> {
+        const PORTION: NonZeroUsize = NonZeroUsize::new(PAGE).unwrap();
+        let mut all = Unfilled::new(&mut self.at, from.len())?;
+        self.in_portions(from, PORTION, |cx, part| {
+            all.take(&mut cx.at, &cx.me, &cx.space, part)
+                .map_err(NotTaken::from)
+        })?;
+        Ok(must(all.filled(), "each portion has come"))
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).

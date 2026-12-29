@@ -565,6 +565,7 @@ fn hurry<const SHIPS: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
     const TOLD_AT_ONCE: usize = 1;
+    const WOKEN_AT_ONCE: u32 = 1;
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }

@@ -1,0 +1,17 @@
+//! What can go wrong in `proc.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A process name with `)` or a space is cut short in `/proc/.../stat`.
+    TheNameEndsTheField => ["carrick-ladder programs_from_the_manuals" says "proc_stat: not as on Linux"];
+    /// Listing `/proc` drops the process that didn't fit into a full `Portion`.
+    ProcListLosesTail => ["carrick-guest-linux family::tests::proc_root_list_portions" says "all processes listed through Portion"];
+    /// `Proc::above` looks up the current birth of `of` instead of keeping the key's own `of`.
+    ProcAboveUsesCurrentBirth => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process via above"];
+    /// Rows under `task/<U>` check `key.of` too, breaking `U`'s folder when `T` exits while `U` lives.
+    TaskRowChecksOuterToo => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "U keeps answering when T exits"];
+    /// `getcwd` (`Asks::Named`) on `task/<tid>` uses the lenient `Stands` answer instead of checking `inside`.
+    GetcwdUsesStandsOnTaskTid => ["carrick-guest-linux family::tests::proc_all_rows_and_questions_matrix" says "Named on gone pid/task/tid"];
+    /// `file_nr` of `/proc/<pid>/task` uses the PID instead of the birth.
+    TaskFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process task has distinct FileId"];
+    /// `file_nr` under `task/<tid>` uses the TID instead of the birth.
+    TaskTidFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused thread task/<tid> has distinct FileId"];
+}

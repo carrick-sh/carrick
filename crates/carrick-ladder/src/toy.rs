@@ -173,7 +173,7 @@ impl From<FileEnd> for Early {
         match why {
             FileEnd::Ended(why) => why.into(),
             FileEnd::NoMemory => NoMemory.into(),
-            FileEnd::Damaged | FileEnd::OtherKind => Refusal::NoFile.into(),
+            FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Gone => Refusal::NoFile.into(),
         }
     }
 }
@@ -554,7 +554,8 @@ impl<S: Sys> ToyThread<S> {
                 ReadEnd::File(why) => why.into(),
                 ReadEnd::Memory(why) => Early::from(StreamEnd::from(why)),
             })?;
-        Ok(file.attr(at, me, Until::default())?.size)
+        let asker = carrick_files::Asker::new(me, self);
+        Ok(file.attr(at, &asker, Until::default())?.size)
     }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
@@ -688,16 +689,19 @@ fn go_down_at_once() {
 fn first_file<S: Sys>(cx: &mut Cx<'_, S>, image: ImageBytes) -> Result<Option<Node<S>>, FileEnd> {
     let root = Node::root_of(image).map_err(|_| FileEnd::Damaged)?;
     let (at, me, from) = (&mut cx.at, &cx.me, carrick_files::Mark::default());
-    let end = root.list(at, me, from, Until::default(), |at, one| match one.kind {
-        Kind::File => ControlFlow::Break(Bytes::<S>::new(at, one.name.bytes())),
-        Kind::Folder | Kind::Link | Kind::Special => ControlFlow::Continue(()),
+    let asker = carrick_files::Asker::nobody(me);
+    let end = root.list(at, &asker, from, Until::default(), |at, one| {
+        match one.kind {
+            Kind::File => ControlFlow::Break(Bytes::<S>::new(at, one.name.bytes())),
+            Kind::Folder | Kind::Link | Kind::Special => ControlFlow::Continue(()),
+        }
     })?;
-    let ControlFlow::Break(name) = end else {
+    let carrick_files::ListedEnd::Break(name) = end else {
         return Ok(None);
     };
     let name = name?;
     let name = Name::new(&name).map_err(|_| FileEnd::Damaged)?;
-    root.lookup(at, me, name, Until::default())
+    root.lookup(at, &asker, name, Until::default())
 }
 /// The toy's calls have numbers, and no declaration.
 #[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]

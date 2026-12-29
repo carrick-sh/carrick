@@ -179,18 +179,7 @@ mod linux {
     }
     /// Ends one process of a run by sending it SIGKILL. Refuses any number below 2 or outside the run's cgroup.
     fn kill_one(name: &OsStr, pid: &OsStr) -> io::Result<()> {
-        assert!(
-            !name.is_empty() && !name.as_bytes().contains(&b'/') && name != "." && name != "..",
-            "a name"
-        );
-        let pid: i32 = pid
-            .to_str()
-            .and_then(|text| text.parse().ok())
-            .ok_or_else(|| io::Error::other("not a process number"))?;
-        // 0 would be everybody in this process group, and 1 is the machine's init.
-        if pid < 2 {
-            return Err(io::Error::other(format!("refusing to kill {pid}")));
-        }
+        let pid = directly::check_kill_args(name, pid)?;
         // SAFETY: opens a descriptor for the process, which doesn't touch memory.
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
         if raw < 0 {
