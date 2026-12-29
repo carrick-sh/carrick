@@ -6,6 +6,8 @@ mod cx;
 mod forgets;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "fake_memory/most.rs"]
+mod most;
 #[path = "../kernel/move_tests.rs"]
 mod move_tests;
 #[path = "fake_memory/moves.rs"]
@@ -2825,7 +2827,7 @@ enum Does {
 /// Shared memory for that, if one of the two does it. Returns where that is.
 fn share_behind(cx: &mut Cx, space: &Space, both: [Does; 2]) -> Option<*const MemObject<OneEach>> {
     both.contains(&Does::Touches).then(|| {
-        let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room");
+        let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room");
         let place = &raw const *object;
         object_tests::show(cx, space, pages(3, 1), WRITE, object);
         place
@@ -3794,7 +3796,7 @@ fn shared_memory_comes_only_where_it_has_a_place() {
 fn nobody_gets_a_copy_of_shared_memory() {
     alone("nobody_gets_a_copy_of_shared_memory", || {
         once(16 << 20, |cx| {
-            let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room");
+            let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room");
             let space = Active::own(cx);
             let [shared, private] = [0, 1].map(|n| pages(n, 1));
             object_tests::show(cx, &space, shared, WRITE, object.clone());

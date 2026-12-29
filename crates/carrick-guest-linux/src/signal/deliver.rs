@@ -45,7 +45,10 @@ impl<S: Sys> FrameRoom<S> {
         check(rest <= PAGE, "a frame is at most two pages long");
         let mut zeros = |len| {
             let mut piece = Array::new();
-            piece.reserve(at, len)?;
+            if wrong!(AFramesRoomCanDoWithout) {
+                piece.reserve(at, len)?
+            }
+            piece.reserve_needed(at, len)?;
             for _ in 0..len {
                 must(piece.push(0).ok(), "reserved for a whole piece");
             }

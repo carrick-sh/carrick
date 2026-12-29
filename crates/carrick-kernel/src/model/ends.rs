@@ -11,7 +11,7 @@ use super::{
     plain::{add, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
 };
-use crate::{Kill, Maker};
+use crate::{Kill, Maker, drain_here};
 use carrick_mem::{Owners, Ref, Space, Sys};
 use std::{any::Any, boxed::Box, cell::RefCell};
 
@@ -98,6 +98,8 @@ fn an_exec<const SHIPS: bool>() {
             cx.reopen(sole);
             old.release(&mut cx.at);
             if cx.me.word().alive().is_ok() {
+                // Its pages are on their way until this CPU has let go of the space.
+                drain_here::<Loom<SHIPS>>(&mut cx.at.lend());
                 assert_eq!(
                     that_end::<SHIPS>(),
                     0,

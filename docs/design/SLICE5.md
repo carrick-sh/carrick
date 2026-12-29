@@ -97,7 +97,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
 | **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
 | **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
-| **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
+| **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
 **Beside these, with their own issues:** the lock's split, a pipe's kept page and the CPUs' small stocks (#5401), and the page with the clock (#5402).
@@ -638,9 +638,9 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 ### 5.11 Who ends when memory runs out
 
-**In work, with a plan and a review of its own** (#4980). The first draft's text is out of date, and isn't repeated here. What the other pieces need to know:
+**Built as its plan says** (#4980). How the line and the picker work is in `SLICE2.md`, 2.8, and what a program and an embedder see is in `docs/linux.md`, "No memory left". What the other pieces need to know:
 
-- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
+- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks, a thread of the kernel's own. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
 - `mmap` and `fork` still answer ENOMEM, and never end anybody.
 - **An exit must never need memory,** or this can't end. A handler's frame is built only for a thread that goes on. 5.5 has the same duty: a thread that stands and is killed asks for no page before its last word.
 - A stop must end the wait in the line for memory, and the thread then stands without a place in it (`SLICE2.md`, 2.8). That is 5.5's test, on 5.11's line.

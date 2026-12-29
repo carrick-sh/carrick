@@ -337,6 +337,27 @@ fn nothing_is_left_after_two_thousand_programs() {
         assert_eq!(after(1_000), Out::NOTHING);
     })
 }
+/// A child wants four times as much as there is, and its parent only a few pages now and then. The child ends for that each time, and the
+/// parent never does, whoever of the two asks first. Nothing of either is left (#4980).
+///
+/// Each start comes after all that the one before had is back. On four CPUs, so the two ask at the same moment too.
+#[test]
+fn whoever_wants_too_much_ends_and_not_its_parent() {
+    const STARTS: u32 = 1_000;
+    const KILL: u8 = 9;
+    alone(|| {
+        let machine = with_memory(4, SMALL);
+        let want = format!(
+            "a child writes to 18 MiB, and its parent waits\n  how the child has ended {KILL}\n  new pages of its parent 32\n"
+        );
+        for n in 0..STARTS {
+            let output = ends_well(start(&machine, "too_much", &[]));
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!((&*said, output.end.code), (&*want, 0), "start {n}")
+        }
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
+    })
+}
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
 #[test]
 fn a_write_to_an_idle_stream_is_one_trip() {
