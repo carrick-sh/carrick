@@ -1232,4 +1232,8 @@ carrick_wire::mistakes! {
     AFarewellNeedsAnEntry => [
         "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork" says "who has gone on while child is mid-fork"];
+    /// A mapping doesn't begin at the first page of its object, and a mark goes into the page that lies so many behind that one.
+    ALookBeginsAtTheObjectsFirstPage => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::the_next_owner_relinks_the_entry" says "lock B was never marked: its waiter sleeps for ever"];
 }

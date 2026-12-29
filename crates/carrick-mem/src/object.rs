@@ -261,7 +261,12 @@ impl<S: Sys> Source<S> {
         at: &mut At<'_, H>,
         before: Pages,
     ) -> Option<Counted<S>> {
-        let Below::Everybodys(page) = self.object.page(self.first.behind(before)) else {
+        let first = if wrong!(ALookBeginsAtTheObjectsFirstPage) {
+            PageNr(0)
+        } else {
+            self.first
+        };
+        let Below::Everybodys(page) = self.object.page(first.behind(before)) else {
             return None;
         };
         let (block, place) = BlockNr::of_page(page.nr);

@@ -6,7 +6,7 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
     AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
     Transfer, UserRange, Whose,
@@ -15,7 +15,9 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+use carrick_wire::{
+    Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, index, must, wrong,
+};
 #[expect(
     clippy::disallowed_types,
     reason = "a program's own number, whose partners are the programs that have the page"
@@ -888,7 +890,8 @@ fn user_access<S: Sys, T>(
     if let Some(done) = try_cpu() {
         return Ok(done);
     }
-    if let Some(done) = through_its_frame(at) {
+    let is_turned_away = wrong!(ARefusedOneIsTurnedAway) && note.is_here();
+    if !is_turned_away && let Some(done) = through_its_frame(at) {
         return Ok(done);
     }
     if note.is_here() {
@@ -909,6 +912,9 @@ fn does(op: UserOp, number: &AtomicU32) -> u32 {
         UserOp::CompareAndSwap { .. } if wrong!(AMarkThroughTheFrameIsLost) => number.load(SeqCst),
         UserOp::CompareAndSwap { old, new } => {
             let (Ok(was) | Err(was)) = number.compare_exchange(old, new, SeqCst, SeqCst);
+            if wrong!(ALostSwapSaysItsDone) {
+                return old;
+            }
             was
         }
     }
@@ -987,12 +993,41 @@ fn read_user_in<S: Sys>(
             }
         },
         |at| {
-            let copy = |bytes: &Racy<'_>| {
-                count::<S>(Count::Copy);
-                bytes.move_to(to)
-            };
-            space.with_what_is_there(at, me, (start, to.len()), Access::Read, copy)
+            // A record may go on in the next page.
+            let (mut from, mut done) = (range, 0);
+            while done < to.len() {
+                let start = from.first()?;
+                let in_this_page = PAGE - index(start.get() % PAGE as u64);
+                let len = in_this_page.min(to.len() - done);
+                let ours = to.part(done, len)?;
+                let copy = |bytes: &Racy<'_>| bytes.move_to(&ours);
+                space.with_what_is_there(at, me, (start, len), Access::Read, copy)?;
+                if wrong!(ARecordEndsWithItsPage) {
+                    break;
+                }
+                (_, from) = from.split_at(len)?;
+                done += len
+            }
+            count::<S>(Count::Copy);
+            Some(())
         },
         |at| Transfer::new(space, range).get_staying(at, me, staying, to),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Somebody else has changed the number since the caller has looked. Then it stays as it is, and the caller hears what it says now, as it
+    /// would from the CPU. Otherwise a leaving thread would take a lock for marked that it hasn't marked, and whoever waits there sleeps on.
+    #[test]
+    fn a_swap_that_comes_too_late_says_so() {
+        let number = AtomicU32::new(7);
+        let swap = |old, new| does(UserOp::CompareAndSwap { old, new }, &number);
+        assert_eq!(swap(6, 9), 7, "it says that it has swapped");
+        assert_eq!(number.load(SeqCst), 7, "it has swapped all the same");
+        assert_eq!(swap(7, 9), 7);
+        assert_eq!(does(UserOp::Load, &number), 9);
+    }
 }
