@@ -45,12 +45,15 @@ mod tap;
 mod threads;
 
 pub use api::*;
-#[doc(hidden)]
-pub use carrick_machine::Noted;
-pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
+pub use carrick_machine::{
+    BadKernel, CpuStood, Crash, KernelStood, Note, Noted, Owed, RegisterFile, RingRead, Stand,
+    Wreck,
+};
 #[doc(hidden)]
 pub use carrick_wire::Event;
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
+#[doc(hidden)]
+pub use link::{Inside, NotAsked};
 pub use stdio::Lent;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

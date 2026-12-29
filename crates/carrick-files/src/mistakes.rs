@@ -40,4 +40,16 @@ carrick_wire::mistakes! {
     AFileWaitIsSkipped => [
         "carrick-ladder every_file_op_waits_and_hears_a_kill" says "waits at",
         "carrick-ladder a_kill_ends_file_and_page_waits" says "folder_numbers has no file waits"];
+    /// `..` and `called` at the root of a mounted tree stay inside the mount instead of crossing up.
+    DotsStayInTheMount => ["carrick-ladder a_mount_crosses_both_ways" says "crosses up out of mount"];
+    /// `Place::same` ignores the mount number, conflating the same image mounted in two places.
+    PlaceSameIgnoresMount => ["carrick-ladder a_mount_matches_folder_and_name" says "same image mounted elsewhere"];
+    /// `Mounts::mounted_on` matches by name alone and ignores which folder the mount sits in.
+    AMountMatchesByNameAlone => ["carrick-ladder a_mount_matches_folder_and_name" says "different folder must not match mount"];
+    /// `Shown::anew` mutates the old text in place so a mid-way failure leaves half a text behind.
+    HalfATextIsAText => ["carrick-ladder made_up_tests::shown_keeps_old_text_when_refresh_fails" says "old complete text"];
+    /// `Node::list` stops on an empty portion even when `MadeUp::list` returned `More::Yes`.
+    AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
+    /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
+    MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
 }

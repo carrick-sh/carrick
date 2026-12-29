@@ -3,12 +3,12 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 //!
-//! `carrick-kernel`'s loom model compiles this file too, by its path (`model/open_files.rs`). So whatever is from its own crate comes
+//! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
     fewer_in_the_model,
     linux::Early,
-    node::Node,
+    node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
     signal::{self, NotYet},
     tests_beside, wrong,
@@ -45,7 +45,7 @@ pub(crate) struct OpenFile<S: Sys> {
 pub(crate) enum What<S: Sys> {
     /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
     /// same one.
-    Null(Option<Node<S>>),
+    Null(Option<Place<S>>),
     /// The program's standard input, from the host.
     Input(Ref<Stream<S>>),
     /// Its standard output or its error output, to the host.
@@ -53,13 +53,26 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
-    /// Something in an image, and where the next read of it begins.
-    File(Node<S>, Locked<Next, ObjectL, S>),
+    /// A file in a tree (image or made-up), and its read state.
+    File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
     /// on Linux: [`in_turn`](crate::folders::in_turn).
-    Folder(Node<S>, Mutex<Next, PositionL, S>),
+    Folder(Place<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
-    Place(Node<S>),
+    Place(Place<S>),
+}
+/// Per-open read state for [`What::File`]: in-place (image) or generated text (made-up).
+pub(crate) enum Reads<S: Sys> {
+    InPlace(Locked<Next, ObjectL, S>),
+    Text(Mutex<TextState<S>, PositionL, S>),
+}
+/// Buffered generated text and current read position for one open made-up file.
+pub(crate) struct TextState<S: Sys> {
+    pub(crate) shown: Shown<S>,
+    pub(crate) pos: Next,
+}
+impl<S: Sys> Law for TextState<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
 #[derive(Clone, Copy)]
@@ -167,17 +180,17 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Node<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
-            What::File(node, _)
-            | What::Folder(node, _)
-            | What::Place(node)
-            | What::Null(Some(node)) => return Err(node),
+            What::File(place, _)
+            | What::Folder(place, _)
+            | What::Place(place)
+            | What::Null(Some(place)) => return Err(place),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.

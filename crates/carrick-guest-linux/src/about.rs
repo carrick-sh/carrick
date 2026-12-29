@@ -9,7 +9,7 @@ use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
-    ThreadName, Uid,
+    Uid,
 };
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
@@ -18,22 +18,30 @@ use core::mem;
 
 pub(crate) struct About<S: Sys> {
     all: Locked<All<S>, SignalsL, S>,
+    /// Only here, and with a lock of their own: nearly every `open` reads one, and has no other business with the kernel's lock (#5436).
+    /// So whoever changes one, for this process or for another, needs just this lock. Nothing in `all` depends on them, and whoever wants
+    /// both takes this one inside the other.
+    limits: Locked<Held, ObjectL, S>,
+}
+/// The limits that hold for a process.
+struct Held(Limits);
+impl Law for Held {
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. Nobody waits for one.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Process-wide settings shared across all threads of one process.
 struct All<S: Sys> {
-    limits: Limits,
     memory: Whose<S>,
     /// Whether orphans from below come to this process: `PR_SET_CHILD_SUBREAPER`.
     orphans: Orphans,
 }
-/// Per-thread settings owned by one thread (`PR_SET_NAME`, `PR_SET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`,
-/// `PR_SET_TIMERSLACK`, `PR_MCE_KILL`).
+/// Per-thread settings owned by one thread (`PR_SET_NO_NEW_PRIVS`, `PR_SET_KEEPCAPS`,
+/// `PR_SET_TIMERSLACK`, `PR_MCE_KILL`). A thread's name (`PR_SET_NAME`) lives in
+/// `signal::OfOne` so `/proc` and `prctl` share one owner under `SignalsL`.
 pub(crate) struct OfThread<S: Sys> {
     own: Locked<ThreadOwn, ObjectL, S>,
 }
 struct ThreadOwn {
-    /// What this thread is called. So far only the thread itself can ask: `/proc` comes later.
-    name: ThreadName,
     /// Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
     more_rights: MoreRights,
     itself: Itself,
@@ -43,50 +51,40 @@ impl Law for ThreadOwn {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfThread<S> {
-    fn new(name: ThreadName, more_rights: MoreRights, itself: Itself) -> Self {
+    fn new(more_rights: MoreRights, itself: Itself) -> Self {
         OfThread {
             own: Locked::new(ThreadOwn {
-                name,
                 more_rights,
                 itself,
             }),
         }
     }
-    /// For the first thread of a container. It gets its name with its program.
+    /// For the first thread of a container.
     pub(crate) fn first() -> Self {
         let more_rights = if wrong!(NobodyEverGetsNewRights) {
             MoreRights::Never
         } else {
             MoreRights::Allowed
         };
-        OfThread::new(ThreadName::new(&[]), more_rights, Itself::FIRST)
+        OfThread::new(more_rights, Itself::FIRST)
     }
     /// For the first thread of a child process.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
-        let (mut name, mut more_rights, itself) = self
-            .own
-            .with(at, |own, _| (own.name, own.more_rights, own.itself));
-        if wrong!(AChildHasNoName) {
-            name = ThreadName::new(&[])
-        }
+        let (mut more_rights, itself) = self.own.with(at, |own, _| (own.more_rights, own.itself));
         if wrong!(AChildMayGetNewRights) {
             more_rights = MoreRights::Allowed
         }
-        OfThread::new(name, more_rights, itself.for_a_child())
+        OfThread::new(more_rights, itself.for_a_child())
     }
     /// For a new sibling thread (`CLONE_THREAD`). Inherits the creator thread's values.
     pub(crate) fn for_a_thread(&self, at: &mut At<'_, Top>) -> Self {
-        let (mut name, mut more_rights, mut itself) = self
-            .own
-            .with(at, |own, _| (own.name, own.more_rights, own.itself));
-        if wrong!(AThreadHasNoName) {
-            name = ThreadName::new(&[])
-        }
+        let (mut more_rights, mut itself) =
+            self.own.with(at, |own, _| (own.more_rights, own.itself));
         if wrong!(AThreadMayGetNewRights) {
             more_rights = MoreRights::Allowed
         }
         itself = itself.for_a_thread();
-        OfThread::new(name, more_rights, itself)
+        OfThread::new(more_rights, itself)
     }
     pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
         self.own.with(at, |own, _| own.more_rights)
@@ -101,20 +99,11 @@ impl<S: Sys> OfThread<S> {
     ) -> R {
         self.own.with(at, |own, _| says(&mut own.itself))
     }
-    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, name: ThreadName) {
-        self.own.with(at, |own, _| own.name = name)
-    }
-    pub(crate) fn name(&self, at: &mut At<'_, Top>) -> ThreadName {
-        self.own.with(at, |own, _| own.name)
-    }
-    /// For the next program (`execve`). Sets the calling thread's name, keeps `more_rights`, and
+    /// For the next program (`execve`). Keeps `more_rights`, and
     /// applies [`Itself::for_another_program`].
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, name: ThreadName) {
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
         self.own.with(at, |own, _| {
             own.itself = own.itself.for_another_program();
-            if !wrong!(ANewProgramKeepsTheOldName) {
-                own.name = name
-            }
             if wrong!(ANewProgramMayGetNewRights) {
                 own.more_rights = MoreRights::Allowed
             }
@@ -212,8 +201,7 @@ impl<S: Sys> Whose<S> {
     }
 }
 impl<S: Sys> Law for All<S> {
-    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that. For the list Linux takes any number, [`ThreadName`] is always a
-    /// good name, and what is in [`Itself`] never depends on each other.
+    /// For the list Linux takes any number, [`ThreadName`] is always a good name, and what is in [`Itself`] never depends on each other.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for About<S> {
@@ -228,12 +216,12 @@ pub(crate) enum Stays {
 impl<S: Sys> About<S> {
     fn new(limits: Limits, memory: Ref<OfTheMemory<S>>, orphans: Orphans) -> Self {
         let all = All {
-            limits,
             memory: Whose::ItsMemorys(memory),
             orphans,
         };
         About {
             all: Locked::new(all),
+            limits: Locked::new(Held(limits)),
         }
     }
     /// For the first process of a container.
@@ -249,11 +237,13 @@ impl<S: Sys> About<S> {
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
     ) -> Result<Self, NoMemory> {
-        let (mut limits, its, for_child, parent_orphans) = self.all.with(at, |all, at| {
+        let (its, for_child, parent_orphans) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let for_child = its.for_a_child(at);
-            (all.limits, its, for_child, all.orphans)
+            (its, for_child, all.orphans)
         });
+        // All of them as they are at one moment.
+        let mut limits = self.limits.with(at, |held, _| held.0);
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
         }
@@ -289,15 +279,18 @@ impl<S: Sys> About<S> {
         });
     }
     pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {
-        self.all.with(at, |all, _| all.limits.of(of))
+        #[cfg(carrick_planted)]
+        if wrong!(ALimitIsReadWithTheKernelsLock) {
+            return self
+                .all
+                .with(at, |_, at| self.limits.with(at, |held, _| held.0.of(of)));
+        }
+        self.limits.with(at, |held, _| held.0.of(of))
     }
     /// `RLIMIT_AS` and `RLIMIT_DATA` together, from one lock hold.
     pub(crate) fn memory_limits<H: Level>(&self, at: &mut At<'_, H>) -> (Rlimit, Rlimit) {
-        self.all.with(at, |all, _| {
-            (
-                all.limits.of(Resource::AddressSpace),
-                all.limits.of(Resource::Data),
-            )
+        self.limits.with(at, |held, _| {
+            (held.0.of(Resource::AddressSpace), held.0.of(Resource::Data))
         })
     }
     /// How many descriptors the process may have. One that it has already stays, whatever its number is.
@@ -374,10 +367,17 @@ impl<S: Sys> About<S> {
         self.all.with(at, |all, at| {
             let wants =
                 all.memory.now(at).dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
-            wants && all.limits.of(Resource::Core).soft != Limit(0)
+            wants
+                && self
+                    .limits
+                    .with(at, |held, _| held.0.of(Resource::Core))
+                    .soft
+                    != Limit(0)
         })
     }
     /// The limit is this from now on. Gives back what it was before.
+    ///
+    /// It looks and writes in one hold. If another call came in between, a hard limit that this one has lowered could go up again.
     ///
     /// Whatever a program sets has to hold. So as long as [`nobody_holds_it`], a change isn't written.
     pub(crate) fn limits(
@@ -386,13 +386,17 @@ impl<S: Sys> About<S> {
         what: Resource,
         new: Rlimit,
     ) -> Result<Rlimit, Stays> {
-        self.all.with(at, |all, _| {
-            let old = all.limits.of(what);
+        let looked = wrong!(ALimitIsWrittenInAHoldOfItsOwn).then(|| self.limit(at, what));
+        S::before_a_limit_changes();
+        let looked =
+            looked.or_else(|| wrong!(ALimitIsSplitBehindTheStop).then(|| self.limit(at, what)));
+        self.limits.with(at, |held, _| {
+            let old = looked.unwrap_or(held.0.of(what));
             old.may_become(new).map_err(Stays::Refused)?;
             if new != old && nobody_holds_it(what, new) {
                 return Err(Stays::Unwritten);
             }
-            all.limits.set(what, new);
+            held.0.set(what, new);
             Ok(old)
         })
     }

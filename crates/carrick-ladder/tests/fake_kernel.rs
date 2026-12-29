@@ -12,6 +12,7 @@ use carrick_ladder::{
     hosted::{DONE, EXITED, LEAVE, boot_with, code, kill, launch_as, refused, stop},
     toy::load_code,
 };
+use carrick_machine::Noted;
 use carrick_mem::{
     Bytes, Counted, NoMemory, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, Transfer,
     UserRange, as_dyn,
@@ -21,8 +22,8 @@ use carrick_sync::{
     Until,
 };
 use carrick_wire::{
-    Atomics, BootRecord, Count, CrashRecord, End, Entry, Event, HostError, How, JobId, News, Offer,
-    PersonalityName, Request, StartError, TraceRing,
+    Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
+    News, Offer, PersonalityName, Request, StartError, TraceRing,
 };
 use std::{
     hint::spin_loop,
@@ -33,6 +34,7 @@ use std::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
+            fence,
         },
     },
     thread,
@@ -236,6 +238,116 @@ impl ProcessRole<Machine> for Role {
         Ok(())
     }
     fn describe(&self, _: &mut StallReport) {}
+}
+
+/// The next note of a CPU says what ended its sleep: its own alarm, or somebody who wakes it for nothing.
+#[test]
+fn a_note_says_what_ended_a_sleep() {
+    const AN_HOUR: u64 = 3_600 * FakeCpu::HZ;
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    fn ends(from: &[u64], what: EndOfSleep) -> bool {
+        let rings = each_cpus::<TraceRing>(|record| record.trace);
+        rings.zip(from).any(|(ring, from)| {
+            (*from..ring.next.load(Acquire)).any(|nth| {
+                let entry = &ring.entries[nth as usize % ring.entries.len()];
+                let event = entry.event.load(Relaxed);
+                let has_it = event == Event::Switch as u32 || event == Event::Idle as u32;
+                has_it && entry.b.load(Relaxed) == u64::from(what.0)
+            })
+        })
+    }
+    fn so_far() -> Vec<u64> {
+        let rings = each_cpus::<TraceRing>(|record| record.trace);
+        rings.map(|ring| ring.next.load(Acquire)).collect()
+    }
+    /// Waits until the other CPU sleeps, and has noted that. When it begins, it sleeps for a moment without a note.
+    fn other_sleeps() -> CpuId {
+        let other = CpuId(1 - FakeCpu::cpu().id.0);
+        while so_far()[other.0 as usize] == 0 || !FakeCpu::sleeps(other) {
+            thread::yield_now()
+        }
+        fence(Acquire);
+        other
+    }
+    let it = Test {
+        first: |row| {
+            other_sleeps();
+            let before = so_far();
+            let wakes = FakeCpu::now().0 + AN_HOUR;
+            WAKES.store(wakes, Release);
+            sleep_until(row.at, row.me, wakes);
+            // The alarm's CPU may have given us to this one. Then its next note is that it sleeps again.
+            let other = other_sleeps();
+            assert!(
+                ends(&before, EndOfSleep::ALARM),
+                "nobody says that its alarm ended the sleep"
+            );
+            let before = so_far();
+            FakeCpu::wake(other);
+            while so_far()[other.0 as usize] == before[other.0 as usize] {
+                thread::yield_now()
+            }
+            assert!(
+                ends(&before, EndOfSleep::WAKE),
+                "nobody says that another CPU ended the sleep"
+            )
+        },
+        // Every CPU has gone to sleep, so the alarm surely ends a sleep, and none that is over before it begins.
+        audit: || {
+            let wakes = WAKES.swap(0, Acquire);
+            if wakes != 0 {
+                FakeCpu::skip_to(Ticks(wakes))
+            }
+        },
+        runs_clock: true,
+        ..PLAIN
+    };
+    runs("a_note_says_what_ended_a_sleep", it)
+}
+
+/// Each `Idle` is followed by one note that says what ended the sleep, and no other one says it. The host ends some of them, and between
+/// two sleeps the only CPU switches more than once.
+#[test]
+fn a_cause_is_said_once() {
+    alone("a_cause_is_said_once", || {
+        let mut host = boot_probe(1, 16 << 20);
+        let sleeps = |host: &carrick_ladder::fake_cpu::Host| {
+            let last = |all: &Vec<Noted>| all.last().map(|noted| noted.event);
+            while host.trace().first().and_then(last) != Some(Event::Idle) {
+                thread::yield_now()
+            }
+        };
+        for job in 1..4 {
+            assert!(host.wants_command());
+            // Nothing else wakes it now, so it's surely the host.
+            sleeps(&host);
+            launch_as(&mut host, PROBE, job, [0, 0, 0], &[LOAD_FAILS]);
+            let report = host.next_request().expect("a report");
+            assert!(matches!(report.request, Request::Report { .. }));
+            sleeps(&host);
+            host.answer(report, DONE);
+        }
+        assert!(host.wants_command());
+        sleeps(&host);
+        let notes = host.trace().remove(0);
+        let turns = notes
+            .iter()
+            .filter(|noted| matches!(noted.event, Event::Idle | Event::Switch));
+        let turns: Vec<_> = turns.collect();
+        let mut again = 0;
+        for pair in turns.windows(2) {
+            let [before, now] = pair else { unreachable!() };
+            if before.event == Event::Idle {
+                let end = EndOfSleep(now.and as u32);
+                assert!(end.has(EndOfSleep::HOST), "the host ended it: {now:?}")
+            } else {
+                assert_eq!(now.and, 0, "it hasn't slept since: {before:?} {now:?}");
+                again += u32::from(before.and != 0)
+            }
+        }
+        assert!(again >= 3, "it never went on behind a sleep: {turns:?}");
+        stop(host)
+    })
 }
 
 struct Never;
@@ -574,10 +686,22 @@ static KERNELS: LazyLock<Gate<Something, ContainerL, Machine>> =
     LazyLock::new(|| Gate::new(Something));
 
 /// While one CPU looks at everything, no other one may change an object. An object has a lock of its own, so that lock has to ask too.
+///
+/// The one that looks waits here until the other one sleeps. So nothing may wake that one meanwhile: it would wait for the check, and the
+/// check for it (#5465). Two things could:
+///
+/// - **An alarm.** The clock stands still, so none rings, and both CPUs sleep for good.
+/// - **The wake at boot.** CPU 0 sends it once the first thread is there, and it may come late, when the other CPU has run that thread
+///   already. So the thread ends only when the other CPU sleeps and has taken that wake away.
 #[test]
 fn whoever_takes_an_objects_lock_asks_for_a_check() {
     let it = Test {
-        first: |row| sleep_until(row.at, row.me, FakeCpu::now().0 + FakeCpu::HZ / 1_000),
+        first: |_| {
+            let other = CpuId(1 - FakeCpu::cpu().id.0);
+            while !FakeCpu::sleeps_on(other) {
+                thread::yield_now()
+            }
+        },
         audit: || {
             let other = CpuId(1 - FakeCpu::cpu().id.0);
             while !FakeCpu::sleeps(other) {
@@ -590,7 +714,6 @@ fn whoever_takes_an_objects_lock_asks_for_a_check() {
                 OBJECT.with(at, |_, _| panic!("{STAYS}, and changes an object"))
             })
         },
-        runs_clock: true,
         ..PLAIN
     };
     stops(

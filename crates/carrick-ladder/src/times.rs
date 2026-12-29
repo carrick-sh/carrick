@@ -9,9 +9,12 @@ use std::{
     array, fmt,
     fs::{File, TryLockError},
     io,
+    num::NonZeroU32,
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, ExitStatus},
+    sync::mpsc::{RecvTimeoutError, channel},
+    thread,
     time::Duration,
 };
 
@@ -49,6 +52,21 @@ impl Asked {
             Asked::All | Asked::These(_) => Vec::new(),
         }
     }
+}
+/// Does this step. If it isn't done after `limit`, `late` is called once, on another thread. The step itself can't be stopped, so whoever wants to
+/// go on without it ends the process there.
+pub fn within<T>(limit: Duration, late: impl FnOnce() + Send, step: impl FnOnce() -> T) -> T {
+    let (done, over) = channel::<()>();
+    thread::scope(|all| {
+        all.spawn(move || {
+            if over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                late()
+            }
+        });
+        let did = step();
+        drop(done);
+        did
+    })
 }
 /// The programs of [`NOT_TIMED_YET`].
 pub fn not_timed_yet() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -710,6 +728,41 @@ impl Alone {
             Err(TryLockError::Error(why)) => Err(why),
         }
     }
+}
+
+/// `forks`, or `forks=90000`.
+pub fn timed(word: &str) -> Result<Timed, String> {
+    let (name, rounds) = match word.split_once('=') {
+        Some((name, rounds)) => (name, Some(rounds)),
+        None => (word, None),
+    };
+    let all = || TIMED.iter().chain(MEASURED);
+    let Some(&timed) = all().find(|timed| timed.name == name) else {
+        let all: Vec<_> = all().map(|timed| timed.name).collect();
+        return Err(format!("{name} isn't one of the timed programs: {all:?}"));
+    };
+    let Some(rounds) = rounds else {
+        return Ok(timed);
+    };
+    if timed.rounds.is_none() {
+        return Err(format!("{name} always does the same, and takes no number"));
+    }
+    let rounds: NonZeroU32 = rounds.parse().map_err(|why| format!("{word}: {why}"))?;
+    Ok(Timed {
+        rounds: Some(Rounds(rounds.get())),
+        ..timed
+    })
+}
+/// How long this process has had a CPU, with all its threads and the machine's CPUs.
+pub fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes one `timespec`, and that's ours.
+    let done = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// Which carrick this is: the commit of the tree at `root`, and whether anything there isn't as in that commit.
@@ -1387,6 +1440,19 @@ mod tests {
             !said.contains("GOOD") && !said.contains("TOO SLOW"),
             "{said}"
         );
+    }
+    /// The first step hangs until somebody says that it's late. The second one is done long before that.
+    #[test]
+    fn a_step_that_hangs_is_late() {
+        let (late, is_late) = channel();
+        let heard = within(
+            Duration::from_millis(1),
+            move || late.send(()).unwrap(),
+            || is_late.recv_timeout(Duration::from_secs(30)),
+        );
+        assert_eq!(heard, Ok(()), "a step may hang for ever");
+        let far = Duration::from_secs(1 << 30);
+        assert_eq!(within(far, || panic!("it was done"), || 7), 7);
     }
     #[test]
     fn a_run_says_seven_things() {

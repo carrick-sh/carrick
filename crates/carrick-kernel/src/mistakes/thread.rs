@@ -14,6 +14,12 @@ carrick_wire::mistakes! {
             says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// The same, but only if the machine has more than one CPU. The kernel would count its own mistake then, and the count would excuse it.
+    OnlyALoneCpuLetsGo => [
+        "carrick-ladder a_space_stays_until_its_cpu_goes_on"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        "carrick-ladder a_fork_costs_exactly_this"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't"];
     /// A process has another space, and the CPU that runs it still has the old one.
     OldSpaceStaysActive => [
         "carrick-kernel model::execs::ships::a_kill_at_any_time" says "a CPU runs a program, and has another space than the program's",
@@ -85,6 +91,12 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// Whoever goes over a program's memory in portions keeps the CPU until the end, and nobody can kill it meanwhile.
+    PortionsNeverBreathe => [
+        "carrick-ladder a_kill_ends_a_long_copy" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_copies" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_looks" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_tells" says "it went on after the kill"];
     /// The vector registers and the thread pointer of a copy are those that the last program here has left.
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];

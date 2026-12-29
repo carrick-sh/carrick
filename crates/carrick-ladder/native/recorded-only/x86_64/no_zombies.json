@@ -1,0 +1,37 @@
+{
+  "program": "no_zombies",
+  "arch": "x86_64",
+  "program_sha256": "7719015272c37fbfeb105d3396525c2e531076c24d67edbd3bfa5e8aa5b6c9e2",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1404,
+  "stdout_sha256": "9c75d01cb5d6ac6f78c6542be6ba5b423e6229452fa13f0f60a45e472cefe5a2",
+  "stdout": "a handler with SA_NOCLDWAIT\n  a child ends with 3\n    its handler has run 1\n      signal 17\n      code 1\n      status 3\n      it names the child 1\n      a wait in it says -10\n    a wait after that -10\n  a child is killed\n    its handler has run 1\n      signal 17\n      code 2\n      status 9\n      it names the child 1\n      a wait in it says -10\n    a wait after that -10\n  two end while the signal is held back\n    a wait for the second -10\n    its handler has run 1\n      signal 17\n      code 1\n      status 0\n      it names the child 1\n      a wait in it says -10\n    a wait for the first -10\n    a wait for the second -10\na handler without it\n  a child ends with 3\n    its handler has run 1\n      signal 17\n      code 1\n      status 3\n      it names the child 1\n      a wait in it says 1\n    a wait after that -10\n  a child is killed\n    its handler has run 1\n      signal 17\n      code 2\n      status 9\n      it names the child 1\n      a wait in it says 1\n    a wait after that -10\n  two end while the signal is held back\n    its handler has run 1\n      signal 17\n      code 1\n      status 0\n      it names the child 1\n      a wait in it says 1\n    a wait for the first -10\n    a wait for the second 1\nits parent sits in a wait, and nothing is held back\n  the wait says -10\n    its handler has run 1\n      signal 17\n      code 1\n      status 0\n      it names the child 1\n      a wait in it says -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "17b248398352c84b1abeaea57453c40e6895fdd5994bf651267d44a4f06f0dce",
+    "noticed": [
+      1,
+      13,
+      14,
+      24,
+      39,
+      56,
+      61,
+      62,
+      127,
+      228,
+      247
+    ],
+    "unnoticed": []
+  }
+}

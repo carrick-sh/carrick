@@ -57,9 +57,9 @@ pub(super) fn number_of([_, flags, _]: &[u64; 3]) -> Option<u32> {
 pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
     futex(number, WAIT, had as u32)
 }
-/// So often a `clone` that makes a thread needs memory: for its number, its signal state, for what Linux knows of it, its vector state,
+/// So often a `clone` that makes a thread needs memory: for its number, its signal state, who has sent what waits for it, for what Linux knows of it, its vector state,
 /// its place in the process, and its record. Its stack comes last.
-pub(super) const PLACES: u32 = 6;
+pub(super) const PLACES: u32 = 7;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
 pub(super) fn so_many(woken: u32) -> Answer {
@@ -1350,6 +1350,8 @@ fn whoever_was_told_holds_it_back() {
             let handler1 = all.here();
             all.0.push(Step::Store(HANDLED, 1));
             all.comes_to(THIRD);
+            // Before this handler ends. After that the first thread lets SIGUSR2 through again, and could take it itself.
+            all.finds_at(HANDLED + 8, 2);
             all.does([RT_SIGRETURN, 0, 0]);
             let handler2 = all.handler_marks(HANDLED + 8, 2);
 
@@ -1445,6 +1447,124 @@ fn whoever_was_told_holds_it_back() {
         }
         stop(one.host)
     })
+}
+/// The same, and it holds the signal back only while it sleeps in `rt_sigsuspend`. The signal comes as the kernel reads that mask. The second
+/// thread takes it, and only then wakes the first one. If nobody told the second one, both would sleep for ever.
+#[test]
+fn whoever_was_told_falls_asleep_without_it() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let (usr1, usr2) = (Signal::SIGUSR1, Signal::SIGUSR2);
+    let mask = TAKES + 48;
+    let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.handler_marks(HANDLED + 8, 2);
+
+    let second = all.here();
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 1]);
+    all.leaves();
+
+    let sender = sends_when_let(&mut all, usr1);
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.0.push(Step::Store(HANDLED + 8, 0));
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, 0, 0);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.adds(sender, 3, NUMBER + 8);
+    all.0.push(Step::Store(mask.into(), bit(usr1)));
+    all.asks(
+        [cuts::RT_SIGSUSPEND, mask.into(), SET.into()],
+        Errno::EINTR.into(),
+    );
+    all.finds_at(HANDLED, 1);
+    all.finds_at(HANDLED + 8, 2);
+    all.ends();
+
+    alone("threads::whoever_was_told_falls_asleep_without_it", || {
+        let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
+        for at in [FIRST, mask.into()] {
+            host.hold(at);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // The program writes the mask, and then the kernel reads it.
+        slow.serve(&mut host, |_, _| ());
+        host.let_one_pass(mask.into());
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, mask.into()] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "the other thread took it, and woke the first one"
+        );
+        stop(host)
+    })
+}
+/// The same, and the mask that holds the signal back is the one from before a handler. The handler has let the signal through, and it comes as
+/// `rt_sigreturn` reads the frame. The first thread never lets it through again, so only the second one can take it.
+#[test]
+fn whoever_was_told_ends_its_handler() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let (usr1, usr2) = (Signal::SIGUSR1, Signal::SIGUSR2);
+    let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.here();
+    all.puts(&[bit(usr1)]);
+    all.does(let_through(TAKES));
+    all.does([RT_SIGRETURN, 0, 0]);
+
+    let second_takes = TAKES + 48;
+    let second = all.here();
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(let_through(second_takes));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.leaves();
+
+    let sender = sends_when_let(&mut all, usr1);
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    handlers::install_altstack(&mut all, PRIVATE, handlers::ALT_LEN.into());
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, SA_ONSTACK, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.adds(sender, 3, NUMBER + 8);
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 1]);
+    all.comes_to(SECOND);
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::whoever_was_told_ends_its_handler", || {
+        let mut one = OneByOne::on(linux_with(3));
+        let places = [FIRST, handlers::FPSTATE_AT, SECOND];
+        let (end, gaps) = one.goes_through(&all, begins, &places);
+        assert_eq!(
+            end, EXITED,
+            "the other thread took it while the first one held it back"
+        );
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// A thread that holds this signal back, waits at `FIRST`, and sends it to the process.
+fn sends_when_let(all: &mut Family, signal: Signal) -> Begin {
+    let takes = TAKES + 32;
+    let begins = all.here();
+    all.0
+        .push(Step::Store(takes.into(), 1u64 << (signal.get() - 1)));
+    all.does(hold_back(takes, 0));
+    all.comes_to(FIRST);
+    all.does([KILL, 1, signal.get().into()]);
+    all.leaves();
+    begins
 }
 /// A thread-directed signal (`tgkill`) goes only to its target thread's `for_thread`, never to a sibling.
 #[test]
@@ -2706,11 +2826,12 @@ fn a_child_that_has_ended_comes_into_a_group() {
 }
 
 /// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
-/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// (`TOLD_AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
 /// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
 /// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
 /// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
-/// Also asserts more than one portion ran and no single hold told more than 16 threads.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads,
+/// and that one told as many.
 #[test]
 fn each_one_is_told() {
     const WORKERS: u32 = 33;
@@ -2756,6 +2877,12 @@ fn each_one_is_told() {
         assert!(
             holds.iter().all(|&n| n <= AT_MOST),
             "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
+        // As in the kernel that ships, whatever cargo builds beside this one (#5442).
+        assert_eq!(
+            holds.iter().max(),
+            Some(&AT_MOST),
+            "so many hear in one hold: {holds:?}"
         );
         stop(one.host)
     })

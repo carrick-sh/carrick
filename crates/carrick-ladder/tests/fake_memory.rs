@@ -21,6 +21,8 @@ mod rights;
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
+#[path = "fake_memory/sums.rs"]
+mod sums;
 #[path = "fake_memory/unused.rs"]
 mod unused;
 
@@ -2288,18 +2290,29 @@ fn writes_to(cx: &mut Cx, space: &Space, all: VaRange) {
 fn a_long_fork_goes_in_pieces() {
     /// A block's last turn may go beyond a piece, by one block's turns. For each turn a test build looks as often as the change.
     const MOST: u32 = (64 + 8) * 5;
+    /// What has happened in each 2 MiB since the last fork.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Since {
+        Written,
+        /// Two pages came in for reading, the second one beside the first.
+        Read,
+        Nothing,
+    }
+    use Since::*;
     alone("a_long_fork_goes_in_pieces", || {
         once(64 << 20, |cx| {
-            // How many mappings, how many 2 MiB with a page, whether somebody has written since the last fork, and how many pieces
-            // that is: a step for each mapping and list and the end of a stage, and nine for each block that is written again.
-            // A test build looks at every block once more, which is nine again.
-            for (mappings, blocks, again) in [
-                (1, 1, false),
-                (1, 2, true),
-                (1000, 0, false),
-                (1, 20, true),
-                (1, 20, false),
-                (300, 12, true),
+            // How many mappings, how many 2 MiB with a page, and what has happened there since the last fork. How many pieces is that? There's
+            // a step for each mapping and list and the end of a stage, and 17 for each block that is written again: eight to count its
+            // pages, and nine to take away the rights. Where pages came only for reading, eight have to be counted too, and one looks at
+            // the block. A test build looks at every block once more, which is nine again.
+            for (mappings, blocks, since) in [
+                (1, 1, Nothing),
+                (1, 2, Written),
+                (1000, 0, Nothing),
+                (1, 20, Written),
+                (1, 20, Read),
+                (1, 20, Nothing),
+                (300, 12, Written),
             ] {
                 let space = Active::own(cx);
                 for n in 0..mappings {
@@ -2308,18 +2321,27 @@ fn a_long_fork_goes_in_pieces() {
                 }
                 let first = |block: u64| va((1 << 30) + (block << 21));
                 for block in 0..blocks {
+                    if since == Read {
+                        let both = range(first(block), 2);
+                        map(cx, &space, Some(both.start), both.pages.0, READ).expect("room");
+                        touch(cx, &space, both);
+                        continue;
+                    }
                     map(cx, &space, Some(first(block)), 1, WRITE).expect("room");
                     shared_tests::write(cx, &space, first(block), 1).expect("it may be written");
                 }
                 let mut steps = 2 * blocks + mappings + 3;
-                if !again {
-                    drop(shared_tests::fork(cx, &space));
-                    // Or that child would go at the first pause, which counts too.
-                    cx.drain();
-                    steps += blocks
-                } else {
-                    steps += 9 * blocks
-                }
+                steps += blocks
+                    * match since {
+                        Nothing => {
+                            drop(shared_tests::fork(cx, &space));
+                            // Or that child would go at the first pause, which counts too.
+                            cx.drain();
+                            1
+                        }
+                        Read => 8 + 1,
+                        Written => 8 + 9,
+                    };
                 if cfg!(debug_assertions) {
                     steps += 9 * blocks + 1
                 }
@@ -2342,11 +2364,11 @@ fn a_long_fork_goes_in_pieces() {
                 drop((child, space));
                 cx.drain();
                 let looks = looks.take();
-                let what = format!("{mappings} mappings, {blocks} blocks, {again}: {looks:?}");
+                let what = format!("{mappings} mappings, {blocks} blocks, {since:?}: {looks:?}");
                 println!("{what}");
                 let most = looks.iter().max().expect("a piece");
                 assert!(*most <= MOST, "a long piece of a fork: {what}");
-                assert_eq!(flushes, u64::from(again), "flushes for {what}");
+                assert_eq!(flushes, u64::from(since == Written), "flushes for {what}");
                 let least = steps.div_ceil(64 + 8) as usize;
                 let pieces = least..=steps.div_ceil(64) as usize;
                 assert!(
@@ -2362,8 +2384,8 @@ fn a_long_fork_goes_in_pieces() {
 /// it is.
 #[test]
 fn a_fork_looks_only_where_somebody_wrote() {
-    /// All pages of one list: eight turns, each with the way down to the page table.
-    const LIST: u32 = 512 / 64 * 5;
+    /// All pages of one list: eight turns, each with the way down to the page table. And the list's own frame once, to count what it names.
+    const LIST: u32 = 512 / 64 * 5 + 1;
     alone("a_fork_looks_only_where_somebody_wrote", || {
         once(32 << 20, |cx| {
             let space = Active::own(cx);
@@ -6052,6 +6074,152 @@ fn pocket_used_pages_are_zeroed() {
             drop(space);
             cx.drain();
             cx.round_done()
+        })
+    })
+}
+
+/// A page that comes back stays with its CPU: whoever takes one next there has it, zeroed, and the table agrees with what is out.
+///
+/// What it costs: no hold of a lock to take one that is there, and one hold for each drain, however many pages come back. That one says
+/// that all is back. Only a full pocket needs one more for each half of itself.
+#[test]
+fn a_page_comes_back_into_a_pocket() {
+    alone("a_page_comes_back_into_a_pocket", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let take = |cx: &mut Cx| frames.take(&mut cx.at).expect("there is memory");
+            OneEach::set_pocket_limit(Pages(8));
+            // Seven more came along with it.
+            let page = take(cx);
+            page.bytes().copy_from(&[0xAB; PAGE]);
+            let was = page.frame();
+            let back = |cx: &mut Cx, pages: Vec<_>| {
+                let ((), holds) = OneEach::holds_of(|| {
+                    drop(pages);
+                    cx.drain()
+                });
+                holds
+            };
+            assert_eq!(back(cx, vec![page]), 1, "holds for a page that comes back");
+            assert_eq!(finding(cx), Ok(()), "with a page back in the pocket");
+            let (page, holds) = OneEach::holds_of(|| take(cx));
+            assert_eq!(holds, 0, "holds to take a page that is there");
+            assert_eq!(
+                page.frame(),
+                was,
+                "another page than the one that came back"
+            );
+            let mut seen = [0x55; PAGE];
+            page.bytes().copy_to(&mut seen);
+            assert_eq!(seen, [0; PAGE], "somebody else's bytes");
+            let (more, holds) = OneEach::holds_of(|| (0..6).map(|_| take(cx)).collect());
+            assert_eq!(holds, 0, "holds to take six that are there");
+            assert_eq!(back(cx, more), 1, "holds for six pages that come back");
+            // Seven are in it again. The other seven take a refill.
+            let more: Vec<_> = (0..14).map(|_| take(cx)).collect();
+            assert_eq!(finding(cx), Ok(()), "with 15 pages out");
+            // The pocket has one, and eight have room. So the next one finds it full, and so does each fourth one after that.
+            assert_eq!(back(cx, more), 1 + 2, "holds for 14 pages that come back");
+            assert_eq!(finding(cx), Ok(()), "after a full pocket");
+            frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
+            drop(page);
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
+/// While memory is short, a page that comes back goes to all, and no CPU keeps it. So a program that takes the last page and gives it back, over
+/// and over, asks each CPU for its pocket once at most, and not each time. A CPU that has a pocket already keeps that until somebody asks.
+#[test]
+fn a_page_begins_no_pocket_while_memory_is_short() {
+    alone("a_page_begins_no_pocket_while_memory_is_short", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let short = frames.all().0 / 16;
+            let mut pages = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > short {
+                pages.push(frames.take(&mut cx.at).expect("there is memory"))
+            }
+            OneEach::set_pocket_limit(Pages(8));
+            let nobody = |cx: &mut Cx| frames.pocket_mask(&mut cx.at).is_empty();
+            for _ in 0..1000 {
+                let page = frames.take(&mut cx.at).expect("there is memory");
+                assert!(nobody(cx), "a refill, and memory is short");
+                drop(page);
+                cx.drain();
+                assert!(nobody(cx), "a CPU keeps one of the last pages")
+            }
+            // A sixteenth and two more: now a page may stay.
+            pages.truncate(pages.len() - 3);
+            cx.drain();
+            assert!(!nobody(cx), "there is enough, and no page stays");
+            frames.empty_pocket(&mut cx.at);
+            OneEach::set_pocket_limit(Pages(0));
+            drop(pages);
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
+/// CPU 1 has an entry for a page. CPU 0 unmaps it, and its next page is the very same one, straight from its pocket. By then no CPU may
+/// remember where the page was, although nobody has taken a lock since.
+#[test]
+fn a_page_of_a_pocket_has_no_old_entry() {
+    alone("a_page_of_a_pocket_has_no_old_entry", || {
+        on(2, 8 << 20, 50, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let space = Active::shared(cx);
+            let at = pages(0, 1);
+            if is_first {
+                OneEach::set_pocket_limit(Pages(8));
+                // It keeps the block there, so only the page itself comes back.
+                map(cx, &space, Some(pages(1, 1).start), 1, WRITE).expect("room");
+            }
+            let put = |cx: &mut Cx, page: u64, byte: u8| {
+                space_tests::put(cx, &space, pages(page, 1).start.get(), &mut [byte; 8])
+            };
+            if is_first {
+                put(cx, 1, 1).expect("it may be written")
+            }
+            for _ in 0..cx.rounds() {
+                if is_first {
+                    map(cx, &space, Some(at.start), 1, WRITE).expect("room");
+                }
+                cx.meet();
+                // Only the other CPU, or an old entry of this one would be found first.
+                if !is_first {
+                    put(cx, 0, 1).expect("it may be written")
+                }
+                cx.meet();
+                let page = is_first.then(|| {
+                    unmap(cx, &space, at).expect("it's there");
+                    cx.drain();
+                    let page = frames.take(&mut cx.at).expect("it came back");
+                    page.bytes().copy_from(&[7; PAGE]);
+                    page
+                });
+                cx.meet();
+                if !is_first {
+                    let done = put(cx, 0, 9);
+                    assert!(done.is_err(), "an old entry leads to a page of a pocket")
+                }
+                cx.meet();
+                if let Some(page) = page {
+                    let mut seen = [0; PAGE];
+                    page.bytes().copy_to(&mut seen);
+                    assert_eq!(seen, [7; PAGE], "what somebody wrote through an old entry");
+                    drop(page);
+                    cx.drain()
+                }
+                cx.round_done()
+            }
+            frames.empty_pocket(&mut cx.at);
+            cx.meet();
+            if is_first {
+                OneEach::set_pocket_limit(Pages(0))
+            }
         })
     })
 }

@@ -64,6 +64,13 @@ carrick_wire::mistakes! {
     AnExecCantBeKilled => [
         "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
+    NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed",
+        "carrick-ladder a_space_stays_where_a_slice_has_ended" says "the brother's space has stayed"];
+    /// The same, but only if the last program has become another one.
+    AnExecCountsNoSpaceThatStays => ["carrick-ladder an_old_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
+    /// Each program's end counts as if its space had stayed. So any copy too many would be excused.
+    EachSpaceStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
     /// A program is another one now, and the old one's memory stays.
     AnOldSpaceIsKept => [
         "carrick-kernel model::execs::ships::a_kill_at_any_time" says "what is out",
@@ -219,6 +226,9 @@ carrick_wire::mistakes! {
             says "LOCK: too many steps in one hold",
         "carrick-ladder threads::each_one_is_told"
             says "expected more than one portion hold"];
+    /// Each hold tells one thread, as on the models' machine. Then a thread behind the first 16 is nothing special any more, and whatever
+    /// a test wants of it shows nothing.
+    OneHearsInEachHold => ["carrick-ladder threads::each_one_is_told" says "so many hear in one hold"];
     /// A thread was the only one, and its process may have others again. Nobody tells the thread any more that the process ends.
     AReopenedOneIsNeverTold => ["carrick-ladder a_thread_is_alone_and_makes_others_again"
         says "a process ends, and its thread hasn't heard of it"];
@@ -250,4 +260,6 @@ carrick_wire::mistakes! {
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+    /// A thread has gone, and its stack in the kernel still counts.
+    AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
 }

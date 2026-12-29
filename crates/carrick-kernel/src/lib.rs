@@ -1,7 +1,7 @@
 //! The kernel's core: threads, processes, requests to the host, and streams.
 //!
 //! It serves every personality through the traits in `role`, and never asks which one it has.
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "model")), no_std)]
 
 mod audit;
 mod boot;
@@ -14,8 +14,9 @@ mod idle;
 mod job;
 #[cfg(carrick_planted)]
 pub mod mistakes;
-#[cfg(test)]
-mod model;
+#[cfg(any(test, feature = "model"))]
+#[doc(hidden)]
+pub mod model;
 /// The model compiles Linux's family, which knows this crate by its name.
 #[cfg(test)]
 extern crate self as carrick_kernel;
@@ -24,6 +25,7 @@ mod process;
 mod random;
 mod role;
 mod sched;
+mod sleepers;
 mod stream;
 mod thread;
 mod time;
@@ -42,6 +44,7 @@ pub use panic::*;
 pub use process::*;
 pub use role::*;
 pub use sched::*;
+pub use sleepers::*;
 pub use stream::*;
 pub use thread::*;
 pub use time::{Moment, Now, WallWaitGuard, WallWaiters};

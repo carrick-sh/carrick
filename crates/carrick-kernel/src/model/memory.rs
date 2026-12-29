@@ -54,7 +54,6 @@ scenarios! {
     a_shared_touch_beside_munmap = shared_touch_beside_munmap::<SHIPS>, Some(2), Some(2);
     a_shared_touch_beside_fork = shared_touch_beside_fork::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_that_is_idle = pocket_holder_idle::<SHIPS>, Some(2), Some(2);
-    a_pocket_holder_empties_before_sleep = pocket_holder_before_sleep::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_that_computes = pocket_holder_computes::<SHIPS>, Some(2), Some(2);
     a_refill_in_the_middle = pocket_refill_in_middle::<SHIPS>, Some(2), Some(2);
     a_pocket_holder_taking_its_last_page = pocket_holder_last_page::<SHIPS>, Some(2), Some(2);
@@ -170,7 +169,7 @@ struct Has<const SHIPS: bool> {
 impl<const SHIPS: bool> Has<SHIPS> {
     /// A program lets go of the space.
     fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
-        self.space.lets_go(&mut top(), note)
+        let _nobody_has_it = self.space.lets_go(&mut top(), note);
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);
@@ -795,7 +794,9 @@ const POCKET_TOTAL: usize = 128;
 /// Starts a 128-frame machine (`all / 16 = 8`) with `free.runs` holding exactly one aligned 8-frame
 /// run and one aligned 4-frame run (12 free total, so `for_a_wish(128) = 4`), then enables pockets
 /// with `limit`.
-fn with_pocket_12<const SHIPS: bool>(limit: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
+pub(super) fn with_pocket_12<const SHIPS: bool>(
+    limit: usize,
+) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
     start_with::<SHIPS>(POCKET_TOTAL, |_, _| Ok(()));
     // SAFETY: nobody ever drops it: this count stays.
     let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
@@ -809,18 +810,19 @@ fn with_pocket_12<const SHIPS: bool>(limit: usize) -> (&'static World<SHIPS>, Ve
     (world, all)
 }
 
-fn pocket_over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
-    Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
+pub(super) fn pocket_over<const SHIPS: bool>(all: Vec<Frame<SHIPS>>) {
     join_all::<SHIPS>();
     drop(all);
+    // What comes back may go into the pocket, so that comes last.
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
     nothing_is_left::<SHIPS>()
 }
 
 /// CPU 1 refills its pocket from the 4-frame aligned run (while `free == 12`, so `for_a_wish(128)`
 /// is `4`), keeping 3 frames in its pocket. CPU 0 then takes the remaining 8 frames in one shot
 /// (`filler`), leaving `free.runs` empty and CPU 1 holding the last 3 free frames.
-fn take_filler_after_refill<const SHIPS: bool>() -> Buffer<Loom<SHIPS>> {
+pub(super) fn take_filler_after_refill<const SHIPS: bool>() -> Buffer<Loom<SHIPS>> {
     assert_eq!(
         Loom::<SHIPS>::memory().frames.pocket_mask(&mut top()),
         PocketCpus::of(CpuId(1)),
@@ -864,35 +866,6 @@ fn pocket_holder_idle<const SHIPS: bool>() {
     );
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
-    drop((got, filler));
-    pocket_over(all);
-}
-
-/// Recommended `Desk::next` rule: CPU 1 empties its pocket before going to sleep and verifies it
-/// with `check_pocket_is_empty`. CPU 0 gets a frame without waking an idle CPU.
-fn pocket_holder_before_sleep<const SHIPS: bool>() {
-    let (world, all) = with_pocket_12::<SHIPS>(4);
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        let first = take::<SHIPS>().expect("refills pocket of 4");
-        reach::<SHIPS>(1);
-        wait_for::<SHIPS>(2);
-        let frames = &Loom::<SHIPS>::memory().frames;
-        frames.empty_pocket_before_sleep(&mut top());
-        frames.check_pocket_is_empty();
-        reach::<SHIPS>(3);
-        drop(first);
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-    wait_for::<SHIPS>(1);
-    let filler = take_filler_after_refill::<SHIPS>();
-    reach::<SHIPS>(2);
-    wait_for::<SHIPS>(3);
-    let got = take::<SHIPS>();
-    assert!(
-        got.is_some(),
-        "no memory, and a sleeping CPU left pages in its pocket"
-    );
     drop((got, filler));
     pocket_over(all);
 }
@@ -1325,6 +1298,7 @@ fn pocket_two_rounds<const SHIPS: bool>() {
         }
         drop(f1);
         drain_here::<Loom<SHIPS>>(&mut top().lend());
+        Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
         // Wait until CPU 0's round-1 wake has been sent, then consume it so round 2 starts idle.
         wait_for::<SHIPS>(3);
         let _ = take_wake();
@@ -1352,6 +1326,8 @@ fn pocket_two_rounds<const SHIPS: bool>() {
     assert!(got1.is_some(), "round 1 refused while a pocket had frames");
     drop((got1, filler1));
     drain_here::<Loom<SHIPS>>(&mut top().lend());
+    // Only CPU 1 is to have a pocket in the second round.
+    Loom::<SHIPS>::memory().frames.empty_pocket(&mut top());
     round1_done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);
     reach::<SHIPS>(3);

@@ -13,6 +13,7 @@ use shared::*;
 use shared_signals::*;
 
 const SIGPIPE: u64 = 13;
+const EPIPE: i64 = -32;
 const WRITEV: u64 = number(20, 66);
 const SA_RESTART: u64 = 0x1000_0000;
 const F_SETFL: u64 = 4;
@@ -172,6 +173,10 @@ fn while_one_waits() {
         let answer = write(&writer, many, len);
         // What a pipe has room for is for the machine to say.
         let all = answer == room;
+        // The child goes once the pipe is full, and it isn't.
+        if !all && answer != EPIPE {
+            stop(b"  the pipe isn't full: ", answer)
+        }
         say(words, if answer > 0 { all.into() } else { answer });
         say(b"    signals ", how_many());
         heard(|_, _| ());

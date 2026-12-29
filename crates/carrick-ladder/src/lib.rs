@@ -45,6 +45,8 @@ pub mod layers;
 pub mod lines;
 #[cfg(target_os = "linux")]
 pub mod listen;
+#[cfg(not(target_os = "none"))]
+pub mod look_cost;
 #[cfg(target_os = "linux")]
 pub mod loses;
 #[cfg(not(target_os = "none"))]
@@ -179,6 +181,158 @@ pub mod must_not_compile {
     /// let _: fn(&mut At<MembersL>) = f;
     /// ```
     pub mod an_objects_token_for_the_kernels_lock {}
+
+    /// It knows who is the first in its line, and there is no order.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = false;
+    ///     const KNOWS_ITS_LINE: bool = true;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f() -> Gate<Row, ObjectL, Fake> { Gate::new(Row(0)) }
+    /// let _: fn() -> _ = f;
+    /// ```
+    /// With an order:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = true;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f() -> Gate<Row, ObjectL, Fake> { Gate::new(Row(0)) }
+    /// let _: fn() -> _ = f;
+    /// ```
+    pub mod a_line_without_an_order {}
+
+    /// Whoever leaves this queue lets nobody go. So nobody would look at the place beside it.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = false;
+    ///     const KNOWS_ITS_LINE: bool = false;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) { gate.wait_beside(at, me, ()) }
+    /// let _: fn(&_, &mut At<Top>, &_) = f;
+    /// ```
+    /// Beside one with an order:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = false;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) { gate.wait_beside(at, me, ()) }
+    /// let _: fn(&_, &mut At<Top>, &_) = f;
+    /// ```
+    pub mod a_place_beside_no_order {}
+
+    /// It counts who stands in its line. Whoever only looks never says that it comes, and would be counted as it goes.
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = true;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>) { _ = gate.try_now(at, &()) }
+    /// let _: fn(&_, &mut At<Top>) = f;
+    /// ```
+    /// Nor does a plain wait:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = true;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) { _ = gate.wait(at, me, (), Until::default()) }
+    /// let _: fn(&_, &mut At<Top>, &_) = f;
+    /// ```
+    /// Nor one that no kill ends:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = true;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// impl Prompt for Row {}
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) { gate.wait_prompt(at, me, ()) }
+    /// let _: fn(&_, &mut At<Top>, &_) = f;
+    /// ```
+    /// All three are there for a state that counts nobody:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// struct Row(u32);
+    /// impl State for Row {
+    ///     type Shared = ();
+    ///     type Want = ();
+    ///     type Got = ();
+    ///     const NAME: &'static str = "a row";
+    ///     const FIFO: bool = true;
+    ///     const KNOWS_ITS_LINE: bool = false;
+    ///     fn ready(&self, _: &(), _: &()) -> bool { self.0 > 0 }
+    ///     fn take(&mut self, _: &(), _: &()) { self.0 -= 1 }
+    /// }
+    /// impl Prompt for Row {}
+    /// fn f(gate: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) { _ = gate.try_now(at, &()); _ = gate.wait(at, me, (), Until::default()); gate.wait_prompt(at, me, ()) }
+    /// let _: fn(&_, &mut At<Top>, &_) = f;
+    /// ```
+    pub mod nobody_comes_without_a_word {}
 
     /// ```compile_fail,E0277
     /// use carrick_ladder::fake_cpu::Fake;

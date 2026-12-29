@@ -1,18 +1,18 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    Spent, ThisCpu, Thread, ThreadId, Usage,
+    Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
 };
-use carrick_arch::Pages;
-use carrick_mem::{Map, Pooled, Ref, Space, Sys, Vacant};
+use carrick_arch::{KernelStack, Pages};
+use carrick_mem::{Held, Map, NoMemory, Note, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
+use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -105,6 +105,7 @@ impl<S: Sys> Process<S> {
                 phase: Phase::Open,
                 load,
                 all: Map::new(),
+                stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
                 own: None,
                 told: ThreadId::NONE,
@@ -152,7 +153,7 @@ impl<S: Sys> Process<S> {
             wrong!(ABorrowerCountsTooEarly),
         ];
         if isnt_counted.contains(&true) && space.others_have_it(at) {
-            space.lets_go(at, None)
+            let _nobody_has_it = space.lets_go(at, None);
         }
         self.members.with(at, |members, _| {
             check(
@@ -363,7 +364,7 @@ impl<S: Sys> Process<S> {
             });
             if let Some(space) = space {
                 let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
-                space.lets_go(&mut at, note);
+                goes(space, &mut at, note);
                 if wrong!(TheNoteGoesWithTheSpace) {
                     thread.note.goes()
                 }
@@ -541,9 +542,11 @@ impl<S: Sys> Kernel<S> {
         let kind = self.kinds.find(what.personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let container = Ref::new(at, self.containers, Container::new())?;
-        let space = Space::new(at)?;
-        let places = Places::new(at)?;
+        let container = {
+            let tally = Tally::new(at)?;
+            Ref::new(at, self.containers, Container::new(tally))?
+        };
+        let space = Space::new_for(at, container.tally())?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
         let process = Process::new(
@@ -554,14 +557,28 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let process = Ref::new(at, self.processes, process)?;
-        let program = Program {
-            process: process.clone(),
-            role: thread,
-        };
-        let thread = self.new_thread(at, id, Some(program), Begin::Load(what))?;
+        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(what))?;
         container.begin(at, places, &thread)?;
-        Ok(process)
+        let program = must(thread.program.as_ref(), "a launch's thread has a program");
+        Ok(program.process.clone())
+    }
+    /// The one way in for every new process: it gets its first thread here, and the places where others will find both. Until
+    /// [`Census::add`](crate::container::Census::add) has them, nobody can see it. To give it up, drop both.
+    pub(crate) fn begins_with(
+        &'static self,
+        at: &mut At<'_, Top>,
+        process: Process<S>,
+        role: Ref<dyn ThreadRole<S>>,
+        begin: Begin<S>,
+    ) -> Result<(Ref<Thread<S>>, Places<S>), NoMemory> {
+        let id = process.id().first_thread();
+        let program = Program {
+            process: Ref::new(at, self.processes, process)?,
+            role,
+        };
+        let places = Places::new(at)?;
+        let thread = self.new_thread(at, id, Some(program), begin)?;
+        Ok((thread, places))
     }
     /// Ends every container, and so every program, whoever has started it. Nothing starts after that.
     ///
@@ -610,15 +627,10 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-/// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
-///
-/// The model has only a few threads.
-pub(crate) const AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
-
 /// Who is in a process, and how far it has come.
 ///
 /// **Who hears of an end.** Somebody marks the end, often under locks of others, so it can't open its own in between. It tells
-/// [a few](AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
+/// [a few](Sys::TOLD_AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
 /// somebody hasn't heard, somebody is there who has and hasn't left. And each of those leaves: a kill ends every wait but the short ones,
 /// and nobody goes back to its program after it. The same goes if one of them wants to be alone.
 ///
@@ -630,6 +642,8 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
+    /// The stacks of all those.
+    stacks: Held<S>,
     /// So many of them haven't said yet that they go.
     ///
     /// Bare: a count of threads.
@@ -665,6 +679,7 @@ impl<S: Sys> Members<S> {
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
+        self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
     }
@@ -722,10 +737,15 @@ impl<S: Sys> Members<S> {
             Phase::Ending(_) => None,
             Phase::Open | Phase::Closed(_) => return 0,
         };
+        let a_few = if wrong!(OneHearsInEachHold) {
+            1
+        } else {
+            S::TOLD_AT_ONCE
+        };
         let so_many = if wrong!(AllHearInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            a_few
         };
         let (mut told, mut left) = (0, so_many);
         while left > 0
@@ -766,6 +786,9 @@ impl<S: Sys> Members<S> {
             self.all.remove(&me),
             "LEAVE: a thread leaves a process that it isn't in",
         );
+        if !wrong!(AStackCountsForEver) {
+            self.stacks.fewer(Pages(KernelStack::PAGES))
+        }
         if !wrong!(WhoLeavesTellsNobody) {
             self.tells_more(at);
         }
@@ -931,6 +954,30 @@ impl Drop for Sole {
     }
 }
 
+/// A program lets go of its space, and of its count on it: [`Space::lets_go`].
+fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+    let still = space.lets_go(at, note);
+    one_less(space, still)
+}
+/// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
+///
+/// That is for another CPU, which a thread of the program has left. This one let go before, and may not count what is its own fault. So a
+/// kernel for tests stops here if it hasn't.
+fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
+    // A test has to notice these by something else: what is back, and what a program runs in.
+    let later = [wrong!(CpuKeepsADeadSpace), wrong!(OldSpaceStaysActive)];
+    if cfg!(debug_assertions) && still == StillHas::Nobody && !later.contains(&true) {
+        check(
+            !space.is_active(),
+            "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        )
+    }
+    let stays = !Ref::was_last(space) || wrong!(EachSpaceStays);
+    if still == StillHas::Nobody && stays && !wrong!(NobodyCountsASpaceThatStays) {
+        S::count(Count::SpaceStays)
+    }
+}
+
 /// What `exec` or an exit has let go of. The parent may be waiting for that.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release` or `leaves`"]
 pub struct OldSpace<S: Sys> {
@@ -950,16 +997,20 @@ impl<S: Sys> OldSpace<S> {
     /// The space goes now, and whoever has made this process still waits until the [`Loan`] is released.
     pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
         let space = self.space.take();
+        let mut still = StillHas::AProgram;
         if let Some(space) = &space
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.lets_go(at, None)
+            still = space.lets_go(at, None)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
-        } else {
-            drop(space)
+        } else if let Some(space) = space {
+            if wrong!(AnExecCountsNoSpaceThatStays) {
+                still = StillHas::AProgram
+            }
+            one_less(space, still)
         }
         self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
     }

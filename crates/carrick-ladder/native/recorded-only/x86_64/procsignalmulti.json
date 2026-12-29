@@ -1,0 +1,20 @@
+{
+  "program": "procsignalmulti",
+  "arch": "x86_64",
+  "program_sha256": "bdf836fa4ddbee9439f0f643784cd96905284bd7e520fcc15984b00478cba198",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 85,
+  "stdout_sha256": "3336ea04505de94fe47cda063f8f5fbf45014cf2eff1872637efa7e2b56500f7",
+  "stdout": "both_signals_delivered_every_round=true\nboth_pending_at_once=true\nand_both_come=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

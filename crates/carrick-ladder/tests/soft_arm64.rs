@@ -4,7 +4,8 @@ use carrick_ladder::{
     folder::Folder,
     programs::{TargetArch, slice_2},
     soft_arm64::{
-        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, ignored, left_out, too_slow,
+        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, WANTS_ANSWERS, chosen, ignored, left_out,
+        too_slow,
     },
     sources::{Build, Program, Test, files_of_tests, holds, inside, parts, tests_in},
 };
@@ -248,7 +249,8 @@ fn every_long_test_runs_once() {
     let long: Vec<_> = parts.iter().flat_map(|part| part.long).copied().collect();
     let once: BTreeSet<_> = long.iter().copied().collect();
     assert_eq!(once.len(), long.len(), "one is there twice: {long:?}");
-    let files = files();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = tests_in(&root).expect("our own tests");
     for (file, test) in long {
         assert!(
             runs(None).contains(&file),
@@ -258,12 +260,12 @@ fn every_long_test_runs_once() {
             left_out(file).contains(&test),
             "{test} has a part, and runs with its file too"
         );
-        let (_, text) = (files.iter().find(|(it, _)| *it == file)).expect("a file");
-        let name = test.rsplit("::").next().expect("a name");
-        assert!(
-            text.contains(&format!("fn {name}(")),
-            "{file:?} has no {name}"
-        );
+        let exists = tests.iter().any(|it| {
+            it.name.split(' ').next() == Some(file.package)
+                && it.of == Program::Tests(file.name.into())
+                && it.path() == test
+        });
+        assert!(exists, "{file:?} has no {test}");
     }
     for file in runs(None) {
         for test in left_out(file) {
@@ -308,13 +310,27 @@ fn no_test_leaves_it_out() {
     let runs = runs(None);
     for (file, text) in files().into_iter().filter(|(file, _)| runs.contains(file)) {
         // One test there asks which hypervisor a program links, and this CPU needs none.
-        let known = usize::from(file.name == "kernel");
+        let links = usize::from(file.name == "kernel");
+        let wants = WANTS_ANSWERS.iter().filter(|(of, _)| *of == file).count();
+        let known = links + wants;
         let found = only_ours_differs(&text);
         assert_eq!(
             found.len(),
             known,
             "{file:?} doesn't run all of it: {found:?}"
         );
+    }
+}
+
+/// They are ignored there for all to see, and don't end early and green. And whoever is on that list and runs all the same goes from it.
+#[test]
+fn whoever_wants_answers_is_ignored_there() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = tests_in(&root).expect("our own tests");
+    for (TestFile { package, name }, test) in WANTS_ANSWERS {
+        let ignored = ignored(&tests, package, &Program::Tests((*name).into()));
+        let ignored = ignored.expect("each has its reason");
+        assert!(ignored.contains(test), "{name} runs {test} there");
     }
 }
 

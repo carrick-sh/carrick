@@ -1,8 +1,6 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_files::{
-    Attr, Called, FileEnd, Kind, Listed, Mark, Name, OwnerBytes, ReadEnd, TreeSize,
-};
+use carrick_files::{Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, TreeSize};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
@@ -46,11 +44,13 @@ fn in_the_kernel(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
 }
 impl Cx<'_, '_, '_> {
     fn attr(&mut self, of: &Node) -> Result<Attr, FileEnd> {
-        of.attr(self.at, self.me, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        of.attr(self.at, &asker, Until::default())
     }
     fn lookup(&mut self, folder: &Node, name: &[u8]) -> Result<Option<Node>, FileEnd> {
         let name = Name::new(name).expect("a name");
-        folder.lookup(self.at, self.me, name, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        folder.lookup(self.at, &asker, name, Until::default())
     }
     /// A path from the root, one name after the other.
     fn go(&mut self, root: &Node, path: &str) -> Node {
@@ -62,14 +62,17 @@ impl Cx<'_, '_, '_> {
         })
     }
     fn target(&mut self, link: &Node) -> Result<Vec<u8>, FileEnd> {
-        let way = link.target(self.at, self.me, Until::default())?;
+        let asker = carrick_files::Asker::nobody(self.me);
+        let way = link.target(self.at, &asker, Until::default())?;
         Ok(way.to_vec())
     }
     fn parent(&mut self, folder: &Node) -> Result<Node, FileEnd> {
-        folder.parent(self.at, self.me, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        folder.parent(self.at, &asker, Until::default())
     }
     fn called(&mut self, folder: &Node) -> Result<Option<Called<Fake>>, FileEnd> {
-        folder.called(self.at, self.me, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        folder.called(self.at, &asker, Until::default())
     }
     /// Up to `most` names behind `after`, and where the next call would go on.
     fn list(
@@ -79,16 +82,28 @@ impl Cx<'_, '_, '_> {
         most: usize,
     ) -> Result<(Listing, Mark), FileEnd> {
         let (mut all, mut mark) = (Vec::new(), after);
-        let each = |_: &mut At<'_, _>, one: Listed<'_>| {
-            all.push((one.name.bytes().to_vec(), one.nr, one.kind));
-            mark = one.mark;
-            match all.len() < most {
-                true => ControlFlow::Continue(()),
-                false => ControlFlow::Break(()),
+        loop {
+            let asker = carrick_files::Asker::nobody(self.me);
+            let end = folder.list(self.at, &asker, mark, Until::default(), |_, one| {
+                all.push((one.name.bytes().to_vec(), one.nr, one.kind));
+                mark = one.mark;
+                match all.len() < most {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                }
+            })?;
+            match end {
+                carrick_files::ListedEnd::Done => {
+                    assert_ne!(all.len(), most, "it says who broke off");
+                    break;
+                }
+                carrick_files::ListedEnd::More(next) => mark = next,
+                carrick_files::ListedEnd::Break(()) => {
+                    assert_eq!(all.len(), most, "it says who broke off");
+                    break;
+                }
             }
-        };
-        let end = folder.list(self.at, self.me, after, Until::default(), each)?;
-        assert_eq!(end.is_break(), all.len() == most, "it says who broke off");
+        }
         Ok((all, mark))
     }
     fn look_at(&mut self, file: &Node, from: u64, len: usize) -> Result<Vec<u8>, FileEnd> {
@@ -977,7 +992,8 @@ fn without_memory_nothing_is_damaged() {
         let (link, folder) = (cx.go(&root, "link"), cx.go(&root, &name));
         for _ in 0..3 {
             takes_all("a link's way", || {
-                link.target(cx.at, cx.me, Until::default())
+                let asker = carrick_files::Asker::nobody(cx.me);
+                link.target(cx.at, &asker, Until::default())
             });
             takes_all("a folder's name", || cx.called(&folder));
             assert_eq!(cx.target(&link).expect("memory again"), way.as_bytes());
@@ -1043,26 +1059,27 @@ fn every_file_op_waits_and_hears_a_kill() {
                           link: &Node,
                           op: Op|
              -> Result<(), FileEnd> {
+                let asker = carrick_files::Asker::nobody(me);
                 match op {
-                    Op::Attr => file.attr(at, me, Until::default()).map(drop),
+                    Op::Attr => file.attr(at, &asker, Until::default()).map(drop),
                     Op::Lookup => {
                         let name = Name::new(b"file").expect("name");
-                        let got = dir.lookup(at, me, name, Until::default())?;
+                        let got = dir.lookup(at, &asker, name, Until::default())?;
                         assert!(got.is_some(), "lookup found file");
                         Ok(())
                     }
                     Op::Called => {
-                        let got = dir.called(at, me, Until::default())?;
+                        let got = dir.called(at, &asker, Until::default())?;
                         assert!(got.is_some(), "dir has a name");
                         Ok(())
                     }
                     Op::Parent => {
-                        let got = dir.parent(at, me, Until::default())?;
+                        let got = dir.parent(at, &asker, Until::default())?;
                         assert_eq!(got.id(), root.id(), "parent is root");
                         Ok(())
                     }
                     Op::List => dir
-                        .list(at, me, Mark::default(), Until::default(), |_, _| {
+                        .list(at, &asker, Mark::default(), Until::default(), |_, _| {
                             ControlFlow::<()>::Continue(())
                         })
                         .map(drop),
@@ -1084,7 +1101,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                         Ok(())
                     }
                     Op::Target => {
-                        let way = link.target(at, me, Until::default())?;
+                        let way = link.target(at, &asker, Until::default())?;
                         assert_eq!(&*way, b"file");
                         Ok(())
                     }
@@ -1190,4 +1207,2028 @@ fn every_file_op_waits_and_hears_a_kill() {
             barrier.wait();
         });
     })
+}
+
+/// Mounting one image on a folder of another crosses downward on lookup and upward on `..` and
+/// `called` (catches `DotsStayInTheMount`).
+#[test]
+fn a_mount_crosses_both_ways() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+        p.file(&at("/sub/outer.txt"), ABOUT, here(b"outer"))
+            .unwrap();
+    });
+    let inner = packed(|p| {
+        p.file(&at("/inner.txt"), ABOUT, here(b"inner")).unwrap();
+    });
+    in_the_kernel("a_mount_crosses_both_ways", |cx| {
+        let outer_root = root_of(&outer);
+        let inner_root = root_of(&inner);
+        let mut mounts = Mounts::new(outer_root, Writable::No);
+        let top = mounts.root();
+        let m_nr = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                None,
+                inner_root,
+                Writable::Yes,
+            )
+            .expect("mount");
+        assert_eq!(mounts.count(), 2);
+        assert_eq!(mounts.writable(&top), Writable::No);
+
+        let asker = carrick_files::Asker::nobody(cx.me);
+        // Downward crossing: lookup("sub") enters inner image's root.
+        let sub = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .expect("lookup sub")
+            .expect("sub exists");
+        assert_eq!(sub.mount(), m_nr);
+        assert_eq!(mounts.writable(&sub), Writable::Yes);
+        let inside = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &sub,
+                Name::new(b"inner.txt").unwrap(),
+                Until::default(),
+            )
+            .expect("lookup inner")
+            .expect("inner.txt exists");
+        assert_eq!(cx.look_at(inside.node(), 0, 16).unwrap(), b"inner");
+        assert!(
+            mounts
+                .lookup(
+                    cx.at,
+                    &asker,
+                    &sub,
+                    Name::new(b"outer.txt").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .is_none(),
+            "outer.txt is hidden under mount"
+        );
+
+        // Upward crossing: parent("..") and called() cross back out of mount into outer's root.
+        let back = mounts
+            .parent(cx.at, &asker, &sub, Until::default())
+            .expect("parent of mount root");
+        assert!(back.same(&top), "parent crosses up out of mount");
+
+        let called = mounts
+            .called(cx.at, &asker, &sub, Until::default())
+            .expect("called of mount root")
+            .expect("called crosses up out of mount");
+        assert!(
+            called.above.same(&top),
+            "called.above crosses up out of mount"
+        );
+        assert_eq!(&*called.name, b"sub");
+    });
+}
+
+/// No mistake: mount matching by `(parent_place, name)` is structural in `Mounts::mounted_on`.
+/// Mounting on one hard link of a file does not cover another hard link with the same `FileId`.
+#[test]
+fn a_mount_is_by_folder_and_name_not_file_id() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/dir"), ABOUT).unwrap();
+        p.file(&at("/dir/a"), ABOUT, here(b"orig")).unwrap();
+        p.same_file(&at("/dir/b"), &at("/dir/a")).unwrap();
+    });
+    let over = packed(|p| {
+        p.file(&at("/only"), ABOUT, here(b"over")).unwrap();
+    });
+    in_the_kernel("a_mount_is_by_folder_and_name_not_file_id", |cx| {
+        let mut mounts = Mounts::new(root_of(&outer), Writable::No);
+        let top = mounts.root();
+        let asker = carrick_files::Asker::nobody(cx.me);
+        let dir = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &top,
+                Name::new(b"dir").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        // Verify /dir/a and /dir/b share the exact same FileId before mounting.
+        let a_before = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &dir,
+                Name::new(b"a").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let b_before = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &dir,
+                Name::new(b"b").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_before.id(), b_before.id(), "hard links share FileId");
+
+        // Mount `over` on (/dir, "a") only.
+        let m_nr = mounts
+            .mount(
+                cx.at,
+                dir.clone(),
+                Name::new(b"a").unwrap(),
+                None,
+                root_of(&over),
+                Writable::No,
+            )
+            .unwrap();
+        let a_after = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &dir,
+                Name::new(b"a").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let b_after = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &dir,
+                Name::new(b"b").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_after.mount(), m_nr, "/dir/a crosses into mount");
+        assert_eq!(b_after.mount(), top.mount(), "/dir/b stays in outer image");
+        assert_eq!(cx.look_at(b_after.node(), 0, 16).unwrap(), b"orig");
+    });
+}
+
+/// No mistake: reverse iteration over `Mounts::others` makes stacked mounts return the top mount.
+/// Mounting a second tree on the same `(parent, name)` stacks on top and `..` still returns to parent.
+#[test]
+fn stacked_mounts_show_the_top_one() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+    });
+    let first = packed(|p| {
+        p.file(&at("/who"), ABOUT, here(b"first")).unwrap();
+    });
+    let second = packed(|p| {
+        p.file(&at("/who"), ABOUT, here(b"second")).unwrap();
+    });
+    in_the_kernel("stacked_mounts_show_the_top_one", |cx| {
+        let mut mounts = Mounts::new(root_of(&outer), Writable::No);
+        let top = mounts.root();
+        let _m1 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                None,
+                root_of(&first),
+                Writable::No,
+            )
+            .unwrap();
+        let m2 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                None,
+                root_of(&second),
+                Writable::Yes,
+            )
+            .unwrap();
+        let asker = carrick_files::Asker::nobody(cx.me);
+        let sub = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.mount(), m2, "top mount wins");
+        let who = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &sub,
+                Name::new(b"who").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cx.look_at(who.node(), 0, 16).unwrap(), b"second");
+        let back = mounts
+            .parent(cx.at, &asker, &sub, Until::default())
+            .unwrap();
+        assert!(back.same(&top), "parent of stacked mount crosses to outer");
+    });
+}
+
+/// No mistake: `Mounts::MAX_MOUNTS` is a hard cap bounding every table scan.
+#[test]
+fn mounts_enforce_max_limit() {
+    use carrick_files::{MountError, Mounts, Writable};
+    let img = packed(|p| {
+        p.folder(&at("/m"), ABOUT).unwrap();
+    });
+    in_the_kernel("mounts_enforce_max_limit", |cx| {
+        let root = root_of(&img);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let name = Name::new(b"m").unwrap();
+        for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
+            mounts
+                .mount(cx.at, top.clone(), name, None, root.clone(), Writable::No)
+                .expect("under MAX_MOUNTS");
+        }
+        assert_eq!(mounts.count(), Mounts::<Fake>::MAX_MOUNTS);
+        assert_eq!(
+            mounts.mount(cx.at, top, name, None, root, Writable::No),
+            Err(MountError::TooMany),
+            "exceeding MAX_MOUNTS is refused"
+        );
+    });
+}
+
+/// Mounting the same image at `/sub` gives a distinct `Place` (`!same`), and a `/dir/sub` in
+/// another folder does not match the mount on `(/, "sub")`.
+#[test]
+fn a_mount_matches_folder_and_name() {
+    use carrick_files::{Asker, Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+        p.folder(&at("/dir"), ABOUT).unwrap();
+        p.folder(&at("/dir/sub"), ABOUT).unwrap();
+    });
+    in_the_kernel("a_mount_matches_folder_and_name", |cx| {
+        let root = root_of(&outer);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let asker = Asker::nobody(cx.me);
+        let m1 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                None,
+                root,
+                Writable::No,
+            )
+            .unwrap();
+        let sub = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.mount(), m1);
+        assert!(
+            !top.same(&sub),
+            "same image mounted elsewhere is not the same place"
+        );
+
+        let dir = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &top,
+                Name::new(b"dir").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let dir_sub = mounts
+            .lookup(
+                cx.at,
+                &asker,
+                &dir,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dir_sub.mount(),
+            top.mount(),
+            "different folder must not match mount"
+        );
+    });
+}
+
+mod made_up_tests {
+    use super::*;
+    use carrick_files::{
+        Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Mounts, Name, NameBuf,
+        Node as RawNode, OwnerBytes, Portion, RowNr, Shown, TreeId, WallTime, Writable,
+    };
+    use carrick_mem::{Array, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+    use carrick_sync::{At, ChangeL, Drain, Mutex, PositionL, Until};
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ROW_ROOT: RowNr = RowNr::new(0);
+    const ROW_HELLO: RowNr = RowNr::new(1);
+    const ROW_LINK: RowNr = RowNr::new(2);
+    const ROW_SUB: RowNr = RowNr::new(3);
+    const ROW_DEEP: RowNr = RowNr::new(4);
+    const ROW_WHOAMI: RowNr = RowNr::new(5);
+    const ROW_SPARSE: RowNr = RowNr::new(6);
+
+    struct ToyCaller(u64);
+
+    struct ToyTree {
+        tree: TreeId,
+        reads: AtomicU64,
+    }
+    impl Pooled for ToyTree {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl<S: Sys> MadeUp<S> for ToyTree {
+        fn id(&self, key: Key) -> FileId {
+            FileId {
+                tree: self.tree,
+                nr: u64::from(key.row.get()) + 1,
+            }
+        }
+        fn attr(
+            &self,
+            _: &mut At<'_, Drain>,
+            by: &Asker<'_, S>,
+            key: Key,
+        ) -> Result<Attr, FileEnd> {
+            if key.row == ROW_WHOAMI && by.who.downcast_ref::<ToyCaller>().is_none() {
+                return Err(FileEnd::Gone);
+            }
+            let kind = match key.row {
+                ROW_ROOT | ROW_SUB | ROW_SPARSE => Kind::Folder,
+                ROW_HELLO | ROW_DEEP | ROW_WHOAMI => Kind::File,
+                ROW_LINK => Kind::Link,
+                _ => return Err(FileEnd::Gone),
+            };
+            Ok(Attr {
+                id: <ToyTree as MadeUp<S>>::id(self, key),
+                kind,
+                size: 0,
+                links: 1,
+                modified: WallTime(0),
+                runnable: false,
+                owner: OwnerBytes::of(&[0u8; 24]),
+            })
+        }
+        fn above(
+            &self,
+            _: &mut At<'_, Drain>,
+            _: &Asker<'_, S>,
+            key: Key,
+            name: &mut NameBuf,
+        ) -> Result<Option<Key>, FileEnd> {
+            match key.row {
+                ROW_ROOT => Ok(None),
+                ROW_SUB => {
+                    name.set(b"sub");
+                    Ok(Some(Key::row(ROW_ROOT)))
+                }
+                ROW_SPARSE => {
+                    name.set(b"sparse");
+                    Ok(Some(Key::row(ROW_ROOT)))
+                }
+                ROW_HELLO => {
+                    name.set(b"hello");
+                    Ok(Some(Key::row(ROW_ROOT)))
+                }
+                ROW_DEEP => {
+                    name.set(b"deep");
+                    Ok(Some(Key::row(ROW_SUB)))
+                }
+                _ => Err(FileEnd::Gone),
+            }
+        }
+        fn find(
+            &self,
+            _: &mut At<'_, Drain>,
+            by: &Asker<'_, S>,
+            key: Key,
+            name: Name<'_>,
+        ) -> Result<Option<Key>, FileEnd> {
+            match key.row {
+                ROW_ROOT => match name.bytes() {
+                    b"hello" => Ok(Some(Key::row(ROW_HELLO))),
+                    b"link" => Ok(Some(Key::row(ROW_LINK))),
+                    b"sub" => Ok(Some(Key::row(ROW_SUB))),
+                    b"whoami" => {
+                        if by.who.downcast_ref::<ToyCaller>().is_none() {
+                            return Err(FileEnd::Gone);
+                        }
+                        Ok(Some(Key::row(ROW_WHOAMI)))
+                    }
+                    b"sparse" => Ok(Some(Key::row(ROW_SPARSE))),
+                    _ => Ok(None),
+                },
+                ROW_SUB => match name.bytes() {
+                    b"deep" => Ok(Some(Key::row(ROW_DEEP))),
+                    _ => Ok(None),
+                },
+                ROW_SPARSE => Ok(None),
+                _ => Err(FileEnd::OtherKind),
+            }
+        }
+        fn list(
+            &self,
+            _: &mut At<'_, Drain>,
+            _: &Asker<'_, S>,
+            key: Key,
+            after: Mark,
+            to: &mut Portion,
+        ) -> Result<More, FileEnd> {
+            let owner = OwnerBytes::of(&[0u8; 24]);
+            match key.row {
+                ROW_SPARSE => {
+                    if after.0 == 0 {
+                        // First portion is intentionally empty, asking caller to continue.
+                        return Ok(More::Yes(Mark(1)));
+                    }
+                    if after.0 == 1 {
+                        assert!(to.push(
+                            Name::new(b"alpha").unwrap(),
+                            10,
+                            Kind::File,
+                            owner,
+                            Mark(2)
+                        ));
+                        assert!(to.push(
+                            Name::new(b"beta").unwrap(),
+                            11,
+                            Kind::File,
+                            owner,
+                            Mark(3)
+                        ));
+                        return Ok(More::No);
+                    }
+                    Ok(More::No)
+                }
+                ROW_ROOT => {
+                    if after.0 == 0 {
+                        assert!(to.push(
+                            Name::new(b"hello").unwrap(),
+                            2,
+                            Kind::File,
+                            owner,
+                            Mark(1)
+                        ));
+                        assert!(to.push(
+                            Name::new(b"sub").unwrap(),
+                            4,
+                            Kind::Folder,
+                            owner,
+                            Mark(2)
+                        ));
+                    }
+                    Ok(More::No)
+                }
+                _ => Err(FileEnd::OtherKind),
+            }
+        }
+        fn text(
+            &self,
+            at: &mut At<'_, ChangeL>,
+            by: &Asker<'_, S>,
+            key: Key,
+            _: Mark,
+            to: &mut Array<u8, S>,
+        ) -> Result<More, FileEnd> {
+            let msg = match key.row {
+                ROW_HELLO => {
+                    let n = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+                    format!("hello-{n}\n")
+                }
+                ROW_LINK => String::from("/hello"),
+                ROW_DEEP => String::from("deep-value"),
+                ROW_WHOAMI => {
+                    let Some(caller) = by.who.downcast_ref::<ToyCaller>() else {
+                        return Err(FileEnd::Gone);
+                    };
+                    format!("caller={}", caller.0)
+                }
+                _ => return Err(FileEnd::OtherKind),
+            };
+            to.reserve(at, msg.len())?;
+            for &b in msg.as_bytes() {
+                to.push(b).unwrap();
+            }
+            Ok(More::No)
+        }
+    }
+
+    static TOY_POOL: Pool<ToyTree> = Pool::new::<Fake>();
+
+    pub fn make_toy_node(at: &mut At<'_, carrick_sync::Top>, key: Key) -> RawNode<Fake> {
+        let tree = Ref::new(
+            at,
+            &TOY_POOL,
+            ToyTree {
+                tree: TreeId::new(9001),
+                reads: AtomicU64::new(0),
+            },
+        )
+        .expect("toy pool room");
+        RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), key)
+    }
+
+    #[test]
+    fn toy_made_up_tree_on_a_mount() {
+        let outer = packed(|p| {
+            p.folder(&at("/toy"), ABOUT).unwrap();
+        });
+        in_the_kernel("made_up_tests::toy_made_up_tree_on_a_mount", |cx| {
+            let outer_root = root_of(&outer);
+            assert!(outer_root.tree::<ToyTree>().is_none());
+
+            let toy_root = make_toy_node(cx.at, Key::row(ROW_ROOT));
+            assert!(toy_root.is_made());
+            let (_, k) = toy_root.tree::<ToyTree>().expect("downcast ToyTree");
+            assert_eq!(k, Key::row(ROW_ROOT));
+
+            let mut mounts = Mounts::new(outer_root, Writable::No);
+            let top = mounts.root();
+            let m_toy = mounts
+                .mount(
+                    cx.at,
+                    top.clone(),
+                    Name::new(b"toy").unwrap(),
+                    None,
+                    toy_root,
+                    Writable::No,
+                )
+                .unwrap();
+
+            let nobody = Asker::nobody(cx.me);
+            let caller = ToyCaller(42);
+            let known = Asker::new(cx.me, &caller);
+
+            // Cross down into /toy.
+            let toy = mounts
+                .lookup(
+                    cx.at,
+                    &nobody,
+                    &top,
+                    Name::new(b"toy").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(toy.mount(), m_toy);
+
+            // Read generated file /toy/hello twice.
+            let hello = mounts
+                .lookup(
+                    cx.at,
+                    &nobody,
+                    &toy,
+                    Name::new(b"hello").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut shown = Shown::new();
+            shown.fill(hello.node(), cx.at, &nobody).unwrap();
+            assert_eq!(shown.bytes(), Some(b"hello-1\n".as_slice()));
+
+            // Symlink /toy/link target.
+            let link = mounts
+                .lookup(
+                    cx.at,
+                    &nobody,
+                    &toy,
+                    Name::new(b"link").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                &*link
+                    .node()
+                    .target(cx.at, &nobody, Until::default())
+                    .unwrap(),
+                b"/hello"
+            );
+
+            // Identity-aware lookup /toy/whoami: unknown asker gets Gone, ToyCaller(42) succeeds.
+            assert!(matches!(
+                mounts.lookup(
+                    cx.at,
+                    &nobody,
+                    &toy,
+                    Name::new(b"whoami").unwrap(),
+                    Until::default()
+                ),
+                Err(FileEnd::Gone)
+            ));
+            let whoami = mounts
+                .lookup(
+                    cx.at,
+                    &known,
+                    &toy,
+                    Name::new(b"whoami").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut who_shown = Shown::new();
+            who_shown.fill(whoami.node(), cx.at, &known).unwrap();
+            assert_eq!(who_shown.bytes(), Some(b"caller=42".as_slice()));
+
+            // Subfolder upward crossing: /toy/sub -> /toy ("sub") -> / ("toy").
+            let sub = mounts
+                .lookup(
+                    cx.at,
+                    &nobody,
+                    &toy,
+                    Name::new(b"sub").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let called_sub = mounts
+                .called(cx.at, &nobody, &sub, Until::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(&*called_sub.name, b"sub");
+            assert!(called_sub.above.same(&toy));
+            let called_toy = mounts
+                .called(cx.at, &nobody, &called_sub.above, Until::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(&*called_toy.name, b"toy");
+            assert!(called_toy.above.same(&top));
+
+            // Birth distinction: same row/of/inside with different birth are NOT the same node.
+            let k1 = Key::new(
+                ROW_SUB,
+                Some(carrick_files::Named::new(7, NonZeroU64::new(1).unwrap())),
+                None,
+            );
+            let k2 = Key::new(
+                ROW_SUB,
+                Some(carrick_files::Named::new(7, NonZeroU64::new(2).unwrap())),
+                None,
+            );
+            let n1 = make_toy_node(cx.at, k1);
+            let n2 = make_toy_node(cx.at, k2);
+            assert!(!n1.same(&n2), "different births must not compare equal");
+            // Mounting on a folder whose key carries a birth is refused (#5480 design point 4).
+            let mut m = Mounts::new(n1.clone(), Writable::No);
+            let err = m.mount(
+                cx.at,
+                m.root(),
+                Name::new(b"x").unwrap(),
+                None,
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err,
+                Err(carrick_files::MountError::HasBirth),
+                "mounting inside a folder with a birth must be refused"
+            );
+            // Mounting ON a child whose key carries a birth (inside a birth-less made-up root,
+            // like `/proc/<pid>`) is also refused (#5480 P1).
+            let err_covered = mounts.mount(
+                cx.at,
+                toy.clone(),
+                Name::new(b"7").unwrap(),
+                Some(&n1),
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err_covered,
+                Err(carrick_files::MountError::HasBirth),
+                "mount on child with birth must be refused"
+            );
+            // Mounting on a made-up parent without supplying the covered node is also refused.
+            let err_missing = mounts.mount(
+                cx.at,
+                toy.clone(),
+                Name::new(b"7").unwrap(),
+                None,
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err_missing,
+                Err(carrick_files::MountError::HasBirth),
+                "mount on made-up folder without covered node must be refused"
+            );
+            // Mounting on a birth-less child inside a made-up folder (like `/proc/sys`) succeeds.
+            let extra = make_toy_node(cx.at, Key::row(ROW_ROOT));
+            mounts
+                .mount(
+                    cx.at,
+                    toy,
+                    Name::new(b"sub").unwrap(),
+                    Some(sub.node()),
+                    extra,
+                    Writable::No,
+                )
+                .expect("mount on birth-less made-up child succeeds");
+        });
+    }
+
+    #[test]
+    fn shown_keeps_old_text_when_refresh_fails() {
+        in_the_kernel(
+            "made_up_tests::shown_keeps_old_text_when_refresh_fails",
+            |cx| {
+                let mut shown = Shown::<Fake>::new();
+                shown
+                    .anew(|buf| -> Result<(), NoMemory> {
+                        buf.reserve(cx.at, 20)?;
+                        for &b in b"first complete text\n" {
+                            buf.push(b).unwrap();
+                        }
+                        Ok(())
+                    })
+                    .expect("first text fits");
+                assert_eq!(shown.bytes(), Some(b"first complete text\n".as_slice()));
+
+                // Second refresh makes two page-backed allocations; refuse the second one (From(1)) after writing partial bytes.
+                let (res, _) = Refuse::From(1).during(|| {
+                    shown.anew(|buf| -> Result<(), NoMemory> {
+                        buf.reserve(cx.at, 4096)?;
+                        for &b in b"partial!" {
+                            buf.push(b).unwrap();
+                        }
+                        buf.reserve(cx.at, 16384)?;
+                        Ok(())
+                    })
+                });
+                assert!(res.is_err(), "second allocation was refused");
+                assert_eq!(
+                    shown.bytes(),
+                    Some(b"first complete text\n".as_slice()),
+                    "old complete text must survive a failed refresh"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn made_up_list_continues_past_empty_portion() {
+        in_the_kernel(
+            "made_up_tests::made_up_list_continues_past_empty_portion",
+            |cx| {
+                let sparse = make_toy_node(cx.at, Key::row(ROW_SPARSE));
+                let (entries, _) = cx.list(&sparse, Mark(0), usize::MAX).expect("list sparse");
+                let names: Vec<&[u8]> = entries.iter().map(|(n, _, _)| n.as_slice()).collect();
+                assert_eq!(
+                    names,
+                    vec![b"alpha".as_slice(), b"beta".as_slice()],
+                    "entries after empty portion must be listed"
+                );
+            },
+        );
+    }
+
+    /// A reader paused *inside* `MadeUp::text` (holding its own per-open `Shown` lock) must never
+    /// block another reader from listing the folder, opening the same file, and reading all of it.
+    #[test]
+    fn slow_made_up_reader_does_not_block_another() {
+        use std::sync::atomic::AtomicBool;
+        struct PauseFirst {
+            tree: TreeId,
+            paused: AtomicBool,
+            release: AtomicBool,
+        }
+        impl Pooled for PauseFirst {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> MadeUp<S> for PauseFirst {
+            fn id(&self, key: Key) -> FileId {
+                FileId {
+                    tree: self.tree,
+                    nr: u64::from(key.row.get()) + 1,
+                }
+            }
+            fn attr(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+            ) -> Result<Attr, FileEnd> {
+                let kind = if key.row == ROW_ROOT {
+                    Kind::Folder
+                } else {
+                    Kind::File
+                };
+                Ok(Attr {
+                    id: <Self as MadeUp<S>>::id(self, key),
+                    kind,
+                    size: 0,
+                    links: 1,
+                    modified: WallTime(0),
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                })
+            }
+            fn above(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: &mut NameBuf,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn find(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+                name: Name<'_>,
+            ) -> Result<Option<Key>, FileEnd> {
+                if key.row == ROW_ROOT && name.bytes() == b"slow" {
+                    Ok(Some(Key::row(ROW_HELLO)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn list(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+                after: Mark,
+                to: &mut Portion,
+            ) -> Result<More, FileEnd> {
+                if key.row == ROW_ROOT && after.0 == 0 {
+                    let _ = to.push(
+                        Name::new(b"slow").unwrap(),
+                        2,
+                        Kind::File,
+                        OwnerBytes::ZERO,
+                        Mark(1),
+                    );
+                }
+                Ok(More::No)
+            }
+            fn text(
+                &self,
+                at: &mut At<'_, ChangeL>,
+                by: &Asker<'_, S>,
+                _: Key,
+                _: Mark,
+                to: &mut Array<u8, S>,
+            ) -> Result<More, FileEnd> {
+                let who = by.who.downcast_ref::<ToyCaller>().map(|c| c.0);
+                if who == Some(1) {
+                    // Reader 1 stops INSIDE the tree's `text` until Reader 2 finishes.
+                    self.paused.store(true, Ordering::Release);
+                    while !self.release.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    to.reserve(at, 4)?;
+                    for &b in b"one\n" {
+                        to.push(b).unwrap();
+                    }
+                } else {
+                    to.reserve(at, 4)?;
+                    for &b in b"two\n" {
+                        to.push(b).unwrap();
+                    }
+                }
+                Ok(More::No)
+            }
+        }
+
+        alone(
+            "made_up_tests::slow_made_up_reader_does_not_block_another",
+            || {
+                static POOL: Pool<PauseFirst> = Pool::new::<Fake>();
+                let setup = Setup {
+                    cpus: 2,
+                    ram: 32 << 20,
+                    drain: own_errands,
+                };
+                let ready = AtomicU64::new(0);
+                let done = AtomicU64::new(0);
+                let root_slot: std::sync::Mutex<Option<RawNode<Fake>>> =
+                    std::sync::Mutex::new(None);
+                Fake::run(setup, |cpu, at, me| {
+                    if cpu == carrick_arch::CpuId(0) {
+                        let tree = Ref::new(
+                            at,
+                            &POOL,
+                            PauseFirst {
+                                tree: TreeId::new(0x2_0010),
+                                paused: AtomicBool::new(false),
+                                release: AtomicBool::new(false),
+                            },
+                        )
+                        .expect("tree");
+                        let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
+                        let root = RawNode::made(dyn_tree, Key::row(ROW_ROOT));
+                        *root_slot.lock().unwrap() = Some(root.clone());
+                        ready.store(1, Ordering::Release);
+
+                        let c1 = ToyCaller(1);
+                        let asker1 = Asker::new(me, &c1);
+                        let file1 = root
+                            .lookup(at, &asker1, Name::new(b"slow").unwrap(), Until::default())
+                            .expect("lookup")
+                            .expect("slow");
+                        let open1 = Mutex::<Shown<Fake>, PositionL, Fake>::new(Shown::new());
+                        open1
+                            .with(at, me, Until::default(), |shown, at| {
+                                shown.fill(&file1, at, &asker1).expect("r1 text");
+                                assert_eq!(shown.bytes(), Some(b"one\n".as_slice()));
+                            })
+                            .expect("open1");
+                        *root_slot.lock().unwrap() = None;
+                        done.fetch_add(1, Ordering::Release);
+                    } else {
+                        while ready.load(Ordering::Acquire) == 0 {
+                            std::hint::spin_loop();
+                        }
+                        let root = root_slot.lock().unwrap().as_ref().unwrap().clone();
+                        let (tree_ref, _) = root.tree::<PauseFirst>().expect("PauseFirst");
+                        // Wait until Reader 1 is actually stopped inside `MadeUp::text`.
+                        while !tree_ref.paused.load(Ordering::Acquire) {
+                            std::hint::spin_loop();
+                        }
+                        let c2 = ToyCaller(2);
+                        let asker2 = Asker::new(me, &c2);
+                        // Reader 2 lists the folder, looks up the same file, and reads all of it.
+                        let mut names = Vec::new();
+                        let end = root
+                            .list(at, &asker2, Mark(0), Until::default(), |_, one| {
+                                names.push(one.name.bytes().to_vec());
+                                ControlFlow::<()>::Continue(())
+                            })
+                            .expect("r2 list");
+                        assert_eq!(end, carrick_files::ListedEnd::Done);
+                        assert_eq!(names, vec![b"slow".to_vec()]);
+
+                        let file2 = root
+                            .lookup(at, &asker2, Name::new(b"slow").unwrap(), Until::default())
+                            .expect("r2 lookup")
+                            .expect("slow");
+                        let open2 = Mutex::<Shown<Fake>, PositionL, Fake>::new(Shown::new());
+                        open2
+                            .with(at, me, Until::default(), |shown, at| {
+                                shown.fill(&file2, at, &asker2).expect("r2 text");
+                                assert_eq!(shown.bytes(), Some(b"two\n".as_slice()));
+                            })
+                            .expect("open2");
+                        tree_ref.release.store(true, Ordering::Release);
+                        done.fetch_add(1, Ordering::Release);
+                    }
+                });
+                assert_eq!(done.load(Ordering::Acquire), 2);
+            },
+        );
+    }
+
+    /// Empty portions return `ListedEnd::More(next)` so the caller breathes and can be killed.
+    #[test]
+    fn made_up_empty_portions_yield_to_caller_and_hear_kill() {
+        use carrick_files::ListedEnd;
+        struct SparseEmpty {
+            tree: TreeId,
+            empties: u64,
+        }
+        impl Pooled for SparseEmpty {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> MadeUp<S> for SparseEmpty {
+            fn id(&self, _: Key) -> FileId {
+                FileId {
+                    tree: self.tree,
+                    nr: 1,
+                }
+            }
+            fn attr(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+            ) -> Result<Attr, FileEnd> {
+                Ok(Attr {
+                    id: <Self as MadeUp<S>>::id(self, key),
+                    kind: Kind::Folder,
+                    size: 0,
+                    links: 2,
+                    modified: WallTime(0),
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                })
+            }
+            fn above(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: &mut NameBuf,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn find(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Name<'_>,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn list(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                after: Mark,
+                to: &mut Portion,
+            ) -> Result<More, FileEnd> {
+                if after.0 < self.empties {
+                    Ok(More::Yes(Mark(after.0 + 1)))
+                } else {
+                    let _ = to.push(
+                        Name::new(b"end").unwrap(),
+                        2,
+                        Kind::File,
+                        OwnerBytes::ZERO,
+                        Mark(after.0 + 1),
+                    );
+                    Ok(More::No)
+                }
+            }
+            fn text(
+                &self,
+                _: &mut At<'_, ChangeL>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Mark,
+                _: &mut Array<u8, S>,
+            ) -> Result<More, FileEnd> {
+                Err(FileEnd::OtherKind)
+            }
+        }
+
+        // Part A: 100 empty portions yield 100 turns to the caller before emitting "end".
+        in_the_kernel(
+            "made_up_tests::made_up_empty_portions_yield_to_caller_and_hear_kill",
+            |cx| {
+                static POOL: Pool<SparseEmpty> = Pool::new::<Fake>();
+                let tree = Ref::new(
+                    cx.at,
+                    &POOL,
+                    SparseEmpty {
+                        tree: TreeId::new(0x2_0020),
+                        empties: 100,
+                    },
+                )
+                .expect("tree");
+                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let asker = Asker::nobody(cx.me);
+                let mut mark = Mark(0);
+                let mut turns = 0u64;
+                let mut names = Vec::new();
+                loop {
+                    let end = root
+                        .list(cx.at, &asker, mark, Until::default(), |_, one| {
+                            names.push(one.name.bytes().to_vec());
+                            ControlFlow::<()>::Continue(())
+                        })
+                        .expect("list");
+                    match end {
+                        ListedEnd::More(next) => {
+                            turns += 1;
+                            mark = next;
+                        }
+                        ListedEnd::Done => break,
+                        ListedEnd::Break(()) => panic!("unexpected break"),
+                    }
+                }
+                assert_eq!(turns, 100, "caller must get a turn on every empty portion");
+                assert_eq!(names, vec![b"end".to_vec()]);
+
+                // Part B: a caller killed mid-way stops after the next empty-portion yield.
+                let inf = Ref::new(
+                    cx.at,
+                    &POOL,
+                    SparseEmpty {
+                        tree: TreeId::new(0x2_0021),
+                        empties: u64::MAX,
+                    },
+                )
+                .expect("inf");
+                let inf_root = RawNode::made(as_dyn!(inf, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let mut mark = Mark(0);
+                let mut seen = 0u64;
+                let killed_at = 5u64;
+                loop {
+                    if seen == killed_at {
+                        break;
+                    }
+                    match inf_root
+                        .list(cx.at, &asker, mark, Until::default(), |_, _| {
+                            ControlFlow::<()>::Continue(())
+                        })
+                        .expect("list inf")
+                    {
+                        ListedEnd::More(next) => {
+                            seen += 1;
+                            mark = next;
+                        }
+                        ListedEnd::Done | ListedEnd::Break(()) => panic!("infinite empties ended"),
+                    }
+                }
+                assert_eq!(seen, killed_at, "kill stops listing between empty portions");
+
+                // Part C: single-entry portions also yield ListedEnd::More(next) after MAX_PORTIONS
+                // so a caller breathes even when portions are non-empty.
+                struct OnePerPortion(TreeId);
+                impl Pooled for OnePerPortion {
+                    fn last(&mut self, _: &mut At<'_, Drain>) {}
+                }
+                impl<S: Sys> MadeUp<S> for OnePerPortion {
+                    fn id(&self, _: Key) -> FileId {
+                        FileId {
+                            tree: self.0,
+                            nr: 1,
+                        }
+                    }
+                    fn attr(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        key: Key,
+                    ) -> Result<Attr, FileEnd> {
+                        Ok(Attr {
+                            id: <Self as MadeUp<S>>::id(self, key),
+                            kind: Kind::Folder,
+                            size: 0,
+                            links: 2,
+                            modified: WallTime(0),
+                            runnable: false,
+                            owner: OwnerBytes::ZERO,
+                        })
+                    }
+                    fn above(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: &mut NameBuf,
+                    ) -> Result<Option<Key>, FileEnd> {
+                        Ok(None)
+                    }
+                    fn find(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: Name<'_>,
+                    ) -> Result<Option<Key>, FileEnd> {
+                        Ok(None)
+                    }
+                    fn list(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        after: Mark,
+                        to: &mut Portion,
+                    ) -> Result<More, FileEnd> {
+                        if after.0 < 20 {
+                            let s = format!("n{}", after.0);
+                            let _ = to.push(
+                                Name::new(s.as_bytes()).unwrap(),
+                                after.0 + 10,
+                                Kind::File,
+                                OwnerBytes::ZERO,
+                                Mark(after.0 + 1),
+                            );
+                            Ok(More::Yes(Mark(after.0 + 1)))
+                        } else {
+                            Ok(More::No)
+                        }
+                    }
+                    fn text(
+                        &self,
+                        _: &mut At<'_, ChangeL>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: Mark,
+                        _: &mut Array<u8, S>,
+                    ) -> Result<More, FileEnd> {
+                        Err(FileEnd::OtherKind)
+                    }
+                }
+                static ONE_POOL: Pool<OnePerPortion> = Pool::new::<Fake>();
+                let one_tree =
+                    Ref::new(cx.at, &ONE_POOL, OnePerPortion(TreeId::new(0x2_0022))).expect("one");
+                let one_root =
+                    RawNode::made(as_dyn!(one_tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let mut mark = Mark(0);
+                let mut yields = 0u64;
+                let mut count = 0u64;
+                loop {
+                    match one_root
+                        .list(cx.at, &asker, mark, Until::default(), |_, _| {
+                            count += 1;
+                            ControlFlow::<()>::Continue(())
+                        })
+                        .expect("list one-per-portion")
+                    {
+                        ListedEnd::More(next) => {
+                            yields += 1;
+                            mark = next;
+                        }
+                        ListedEnd::Done => break,
+                        ListedEnd::Break(()) => panic!("unexpected break"),
+                    }
+                }
+                assert_eq!(count, 20, "all 20 single-entry portions listed");
+                assert!(
+                    yields >= 2,
+                    "single-entry portions must yield after MAX_PORTIONS (got {yields})"
+                );
+            },
+        );
+    }
+
+    /// `Node::same` compares tree instances (not just `TreeId`) and `Node` fits in 6 words
+    /// (16-byte trait ref + 32-byte `Key` carrying two `Option<Named>`).
+    #[test]
+    fn made_up_same_distinguishes_trees_with_same_id() {
+        assert!(
+            size_of::<RawNode<Fake>>() <= 48,
+            "Node must fit in 6 words (48 bytes)"
+        );
+        // Packed 32-byte Key preserves full widths (no bit cut) and distinguishes every part.
+        let max_named = carrick_files::Named::new(u32::MAX, NonZeroU64::MAX);
+        let one_named = carrick_files::Named::new(1, NonZeroU64::new(1).unwrap());
+        let base = Key::new(RowNr::new(u32::MAX), Some(max_named), Some(one_named));
+        assert_eq!(base.row, RowNr::new(u32::MAX));
+        assert_eq!(base.of(), Some(max_named));
+        assert_eq!(base.inside(), Some(one_named));
+        let variants = [
+            Key::new(RowNr::new(0), Some(max_named), Some(one_named)),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(carrick_files::Named::new(u32::MAX - 1, NonZeroU64::MAX)),
+                Some(one_named),
+            ),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(carrick_files::Named::new(
+                    u32::MAX,
+                    NonZeroU64::new(u64::MAX - 1).unwrap(),
+                )),
+                Some(one_named),
+            ),
+            Key::new(RowNr::new(u32::MAX), None, Some(one_named)),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(max_named),
+                Some(carrick_files::Named::new(2, NonZeroU64::new(1).unwrap())),
+            ),
+            Key::new(
+                RowNr::new(u32::MAX),
+                Some(max_named),
+                Some(carrick_files::Named::new(1, NonZeroU64::new(2).unwrap())),
+            ),
+            Key::new(RowNr::new(u32::MAX), Some(max_named), None),
+            Key::new(RowNr::new(u32::MAX), None, None),
+        ];
+        for (i, other) in variants.iter().enumerate() {
+            assert_ne!(
+                base, *other,
+                "variant {i} differs from base and must not compare equal"
+            );
+            for (j, peer) in variants.iter().enumerate() {
+                if i != j {
+                    assert_ne!(other, peer, "variants {i} and {j} must not compare equal");
+                }
+            }
+        }
+        in_the_kernel(
+            "made_up_tests::made_up_same_distinguishes_trees_with_same_id",
+            |cx| {
+                let a = make_toy_node(cx.at, Key::row(ROW_HELLO));
+                let b = make_toy_node(cx.at, Key::row(ROW_HELLO));
+                assert_eq!(a.id(), b.id(), "both trees share TreeId and nr");
+                assert!(
+                    !a.same(&b),
+                    "distinct made-up trees with the same TreeId must not be same"
+                );
+                assert!(a.same(&a.clone()), "same tree and key must be same");
+                // Same tree instance, same row/of/inside, different birth -> must not be same.
+                let tree = Ref::new(
+                    cx.at,
+                    &TOY_POOL,
+                    ToyTree {
+                        tree: TreeId::new(0x2_0001),
+                        reads: AtomicU64::new(0),
+                    },
+                )
+                .expect("toy tree");
+                let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
+                let b1 = RawNode::made(
+                    dyn_tree.clone(),
+                    Key::new(
+                        ROW_HELLO,
+                        Some(carrick_files::Named::new(1, NonZeroU64::new(1).unwrap())),
+                        None,
+                    ),
+                );
+                let b2 = RawNode::made(
+                    dyn_tree,
+                    Key::new(
+                        ROW_HELLO,
+                        Some(carrick_files::Named::new(1, NonZeroU64::new(2).unwrap())),
+                        None,
+                    ),
+                );
+                assert!(
+                    !b1.same(&b2),
+                    "different birth on same tree must not be same"
+                );
+            },
+        );
+    }
+
+    /// Multi-portion listing (25 entries), break-and-resume mid-portion, and entries changing
+    /// between two portions.
+    #[test]
+    fn made_up_multi_portion_and_break_resume() {
+        use carrick_files::ListedEnd;
+        struct ManyTree {
+            tree: TreeId,
+            items: std::sync::Mutex<Vec<String>>,
+        }
+        impl Pooled for ManyTree {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> MadeUp<S> for ManyTree {
+            fn id(&self, key: Key) -> FileId {
+                FileId {
+                    tree: self.tree,
+                    nr: key.of().map_or(0, |n| u64::from(n.nr())) + 1,
+                }
+            }
+            fn attr(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+            ) -> Result<Attr, FileEnd> {
+                Ok(Attr {
+                    id: <Self as MadeUp<S>>::id(self, key),
+                    kind: Kind::Folder,
+                    size: 0,
+                    links: 2,
+                    modified: WallTime(0),
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                })
+            }
+            fn above(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: &mut NameBuf,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn find(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Name<'_>,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn list(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                after: Mark,
+                to: &mut Portion,
+            ) -> Result<More, FileEnd> {
+                let items = self.items.lock().unwrap();
+                let start = usize::try_from(after.0).unwrap_or(items.len());
+                for (i, name) in items.iter().enumerate().skip(start) {
+                    let next = (i + 1) as u64;
+                    if !to.push(
+                        Name::new(name.as_bytes()).unwrap(),
+                        next + 10,
+                        Kind::File,
+                        OwnerBytes::ZERO,
+                        Mark(next),
+                    ) {
+                        return Ok(More::Yes(Mark(i as u64)));
+                    }
+                }
+                Ok(More::No)
+            }
+            fn text(
+                &self,
+                _: &mut At<'_, ChangeL>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Mark,
+                _: &mut Array<u8, S>,
+            ) -> Result<More, FileEnd> {
+                Err(FileEnd::OtherKind)
+            }
+        }
+
+        in_the_kernel(
+            "made_up_tests::made_up_multi_portion_and_break_resume",
+            |cx| {
+                static POOL: Pool<ManyTree> = Pool::new::<Fake>();
+                let want: Vec<String> = (0..25).map(|i| format!("entry-{i:02}")).collect();
+                let tree = Ref::new(
+                    cx.at,
+                    &POOL,
+                    ManyTree {
+                        tree: TreeId::new(0x2_0030),
+                        items: std::sync::Mutex::new(want.clone()),
+                    },
+                )
+                .expect("tree");
+                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let asker = Asker::nobody(cx.me);
+
+                // 1. Full multi-portion listing (> 16 entries): all 25 appear once, in order.
+                let (all, _) = cx.list(&root, Mark(0), usize::MAX).expect("all 25");
+                let got: Vec<String> = all
+                    .iter()
+                    .map(|(n, _, _)| String::from_utf8(n.clone()).unwrap())
+                    .collect();
+                assert_eq!(got, want, "all 25 entries across 2 portions without dupes");
+
+                // 2. Break off after 5 entries mid-portion, then resume from the returned mark.
+                let mut part1 = Vec::new();
+                let mut resume = Mark(0);
+                let end = root
+                    .list(cx.at, &asker, Mark(0), Until::default(), |_, one| {
+                        part1.push(String::from_utf8(one.name.bytes().to_vec()).unwrap());
+                        resume = one.mark;
+                        if part1.len() == 5 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .expect("break");
+                assert_eq!(end, ListedEnd::Break(()));
+                assert_eq!(
+                    part1.len(),
+                    5,
+                    "callback break must stop listing immediately"
+                );
+
+                // Mutate entries between two portions (drop last, append "added-25").
+                let (tree_ref, _) = root.tree::<ManyTree>().expect("ManyTree");
+                {
+                    let mut items = tree_ref.items.lock().unwrap();
+                    items.pop();
+                    items.push("added-25".to_string());
+                }
+                let (part2, _) = cx.list(&root, resume, usize::MAX).expect("resume");
+                let mut combined = part1;
+                combined.extend(
+                    part2
+                        .iter()
+                        .map(|(n, _, _)| String::from_utf8(n.clone()).unwrap()),
+                );
+                let mut expected_after = want;
+                expected_after.pop();
+                expected_after.push("added-25".to_string());
+                assert_eq!(
+                    combined, expected_after,
+                    "resumed listing sees updated tail"
+                );
+            },
+        );
+    }
+
+    /// Asker identity is checked on every method (`attr`, `list`, `lookup`, `text`, `target`,
+    /// `parent`, `called`), a node whose subject ends returns `Gone`, and child `parent()` != self.
+    #[test]
+    fn made_up_asker_identity_and_gone() {
+        use std::sync::atomic::AtomicBool;
+        struct GuardedTree {
+            tree: TreeId,
+            alive: AtomicBool,
+        }
+        impl Pooled for GuardedTree {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl GuardedTree {
+            fn allow<S: Sys>(&self, by: &Asker<'_, S>) -> Result<(), FileEnd> {
+                if !self.alive.load(Ordering::Acquire) {
+                    return Err(FileEnd::Gone);
+                }
+                match by.who.downcast_ref::<ToyCaller>() {
+                    Some(ToyCaller(7)) => Ok(()),
+                    _ => Err(FileEnd::Gone),
+                }
+            }
+        }
+        impl<S: Sys> MadeUp<S> for GuardedTree {
+            fn id(&self, key: Key) -> FileId {
+                FileId {
+                    tree: self.tree,
+                    nr: u64::from(key.row.get()) + 1,
+                }
+            }
+            fn attr(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                key: Key,
+            ) -> Result<Attr, FileEnd> {
+                self.allow(by)?;
+                let kind = match key.row {
+                    ROW_ROOT | ROW_SUB => Kind::Folder,
+                    ROW_LINK => Kind::Link,
+                    _ => Kind::File,
+                };
+                Ok(Attr {
+                    id: <Self as MadeUp<S>>::id(self, key),
+                    kind,
+                    size: 0,
+                    links: 1,
+                    modified: WallTime(0),
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                })
+            }
+            fn alive(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                _: Key,
+                _: carrick_files::Asks,
+            ) -> Result<(), FileEnd> {
+                self.allow(by)
+            }
+            fn above(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                key: Key,
+                name: &mut NameBuf,
+            ) -> Result<Option<Key>, FileEnd> {
+                self.allow(by)?;
+                if key.row == ROW_SUB {
+                    assert!(name.set(b"sub"));
+                    Ok(Some(Key::row(ROW_ROOT)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn find(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                key: Key,
+                name: Name<'_>,
+            ) -> Result<Option<Key>, FileEnd> {
+                self.allow(by)?;
+                if key.row == ROW_ROOT {
+                    match name.bytes() {
+                        b"sub" => Ok(Some(Key::row(ROW_SUB))),
+                        b"f" => Ok(Some(Key::row(ROW_HELLO))),
+                        b"l" => Ok(Some(Key::row(ROW_LINK))),
+                        _ => Ok(None),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            fn list(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                key: Key,
+                after: Mark,
+                to: &mut Portion,
+            ) -> Result<More, FileEnd> {
+                self.allow(by)?;
+                if key.row == ROW_ROOT && after.0 == 0 {
+                    let _ = to.push(
+                        Name::new(b"sub").unwrap(),
+                        4,
+                        Kind::Folder,
+                        OwnerBytes::ZERO,
+                        Mark(1),
+                    );
+                }
+                Ok(More::No)
+            }
+            fn text(
+                &self,
+                at: &mut At<'_, ChangeL>,
+                by: &Asker<'_, S>,
+                _: Key,
+                _: Mark,
+                to: &mut Array<u8, S>,
+            ) -> Result<More, FileEnd> {
+                self.allow(by)?;
+                to.reserve(at, 2)?;
+                for &b in b"ok" {
+                    to.push(b).unwrap();
+                }
+                Ok(More::No)
+            }
+        }
+
+        in_the_kernel("made_up_tests::made_up_asker_identity_and_gone", |cx| {
+            static POOL: Pool<GuardedTree> = Pool::new::<Fake>();
+            let tree = Ref::new(
+                cx.at,
+                &POOL,
+                GuardedTree {
+                    tree: TreeId::new(0x2_0040),
+                    alive: AtomicBool::new(true),
+                },
+            )
+            .expect("tree");
+            let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+            let ok_caller = ToyCaller(7);
+            let bad_caller = ToyCaller(99);
+            let good = Asker::new(cx.me, &ok_caller);
+            let bad = Asker::new(cx.me, &bad_caller);
+            let nobody = Asker::nobody(cx.me);
+
+            let sub = root
+                .lookup(cx.at, &good, Name::new(b"sub").unwrap(), Until::default())
+                .expect("lookup sub")
+                .expect("sub");
+            let file = root
+                .lookup(cx.at, &good, Name::new(b"f").unwrap(), Until::default())
+                .expect("lookup f")
+                .expect("f");
+            let link = root
+                .lookup(cx.at, &good, Name::new(b"l").unwrap(), Until::default())
+                .expect("lookup l")
+                .expect("l");
+
+            // Authorized asker succeeds on attr, list, parent, and called.
+            assert_eq!(
+                root.attr(cx.at, &good, Until::default())
+                    .expect("authorized asker can attr")
+                    .kind,
+                Kind::Folder
+            );
+            let mut good_names = Vec::new();
+            assert_eq!(
+                root.list(cx.at, &good, Mark(0), Until::default(), |_, one| {
+                    good_names.push(one.name.bytes().to_vec());
+                    ControlFlow::<()>::Continue(())
+                })
+                .expect("authorized asker can list"),
+                carrick_files::ListedEnd::Done
+            );
+            assert_eq!(good_names, vec![b"sub".to_vec()]);
+
+            // Child folder parent must be root, NOT itself.
+            let parent = sub.parent(cx.at, &good, Until::default()).expect("parent");
+            assert!(parent.same(&root), "child parent must be root, not self");
+            assert!(!parent.same(&sub), "child parent must not be itself");
+            let called = sub
+                .called(cx.at, &good, Until::default())
+                .expect("called")
+                .expect("has parent");
+            assert!(called.above.same(&root));
+            assert_eq!(&*called.name, b"sub");
+
+            // Unauthorized askers are refused with Gone on every operation.
+            for who in [&bad, &nobody] {
+                assert!(matches!(
+                    root.attr(cx.at, who, Until::default()),
+                    Err(FileEnd::Gone)
+                ));
+                assert!(matches!(
+                    root.list(cx.at, who, Mark(0), Until::default(), |_, _| {
+                        ControlFlow::<()>::Continue(())
+                    }),
+                    Err(FileEnd::Gone)
+                ));
+                assert!(matches!(
+                    root.lookup(cx.at, who, Name::new(b"sub").unwrap(), Until::default()),
+                    Err(FileEnd::Gone)
+                ));
+                assert!(matches!(
+                    sub.parent(cx.at, who, Until::default()),
+                    Err(FileEnd::Gone)
+                ));
+                assert!(matches!(
+                    sub.called(cx.at, who, Until::default()),
+                    Err(FileEnd::Gone)
+                ));
+                let mut s = Shown::new();
+                assert!(matches!(s.fill(&file, cx.at, who), Err(FileEnd::Gone)));
+                assert!(matches!(
+                    link.target(cx.at, who, Until::default()),
+                    Err(FileEnd::Gone)
+                ));
+            }
+
+            // Once the backing entity exits, even the authorized asker gets Gone on held nodes.
+            let (tree_ref, _) = root.tree::<GuardedTree>().expect("GuardedTree");
+            tree_ref.alive.store(false, Ordering::Release);
+            assert!(matches!(
+                file.attr(cx.at, &good, Until::default()),
+                Err(FileEnd::Gone)
+            ));
+            let mut s = Shown::new();
+            assert!(matches!(s.fill(&file, cx.at, &good), Err(FileEnd::Gone)));
+            assert!(matches!(
+                file.alive(cx.at, &good, carrick_files::Asks::Stands),
+                Err(FileEnd::Gone)
+            ));
+            assert!(matches!(
+                link.target(cx.at, &good, Until::default()),
+                Err(FileEnd::Gone)
+            ));
+            assert!(matches!(
+                sub.parent(cx.at, &good, Until::default()),
+                Err(FileEnd::Gone)
+            ));
+        });
+    }
+
+    /// Contracts for `target`, `text`, and `called` on made-up nodes: multi-portion links,
+    /// non-link `target` -> `OtherKind`, empty/NUL/overlong targets -> `Damaged`, overlong `text`
+    /// -> `Damaged`, empty `above` name -> `Damaged`.
+    #[test]
+    fn made_up_target_and_text_contracts() {
+        const ROW_TWO_PART_LINK: RowNr = RowNr::new(10);
+        const ROW_EMPTY_LINK: RowNr = RowNr::new(11);
+        const ROW_NUL_LINK: RowNr = RowNr::new(12);
+        const ROW_HUGE_LINK: RowNr = RowNr::new(13);
+        const ROW_HUGE_FILE: RowNr = RowNr::new(14);
+        const ROW_PLAIN_FILE: RowNr = RowNr::new(15);
+        const ROW_EMPTY_ABOVE: RowNr = RowNr::new(16);
+
+        struct OddTree(TreeId);
+        impl Pooled for OddTree {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> MadeUp<S> for OddTree {
+            fn id(&self, key: Key) -> FileId {
+                FileId {
+                    tree: self.0,
+                    nr: u64::from(key.row.get()) + 1,
+                }
+            }
+            fn attr(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+            ) -> Result<Attr, FileEnd> {
+                let kind = match key.row {
+                    ROW_TWO_PART_LINK | ROW_EMPTY_LINK | ROW_NUL_LINK | ROW_HUGE_LINK => Kind::Link,
+                    ROW_PLAIN_FILE | ROW_HUGE_FILE => Kind::File,
+                    _ => Kind::Folder,
+                };
+                Ok(Attr {
+                    id: <Self as MadeUp<S>>::id(self, key),
+                    kind,
+                    size: 0,
+                    links: 1,
+                    modified: WallTime(0),
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                })
+            }
+            fn above(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                key: Key,
+                _name: &mut NameBuf,
+            ) -> Result<Option<Key>, FileEnd> {
+                if key.row == ROW_EMPTY_ABOVE {
+                    // Buggy tree returns Some(parent) without writing a name.
+                    Ok(Some(Key::row(ROW_ROOT)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn find(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Name<'_>,
+            ) -> Result<Option<Key>, FileEnd> {
+                Ok(None)
+            }
+            fn list(
+                &self,
+                _: &mut At<'_, Drain>,
+                _: &Asker<'_, S>,
+                _: Key,
+                _: Mark,
+                _: &mut Portion,
+            ) -> Result<More, FileEnd> {
+                Ok(More::No)
+            }
+            fn text(
+                &self,
+                at: &mut At<'_, ChangeL>,
+                _: &Asker<'_, S>,
+                key: Key,
+                after: Mark,
+                to: &mut Array<u8, S>,
+            ) -> Result<More, FileEnd> {
+                match key.row {
+                    ROW_TWO_PART_LINK => {
+                        if after.0 == 0 {
+                            to.reserve(at, 6)?;
+                            for &b in b"/first" {
+                                to.push(b).unwrap();
+                            }
+                            Ok(More::Yes(Mark(1)))
+                        } else {
+                            to.reserve(at, 7)?;
+                            for &b in b"/second" {
+                                to.push(b).unwrap();
+                            }
+                            Ok(More::No)
+                        }
+                    }
+                    ROW_EMPTY_LINK => Ok(More::No),
+                    ROW_NUL_LINK => {
+                        to.reserve(at, 4)?;
+                        for &b in b"a\0bc" {
+                            to.push(b).unwrap();
+                        }
+                        Ok(More::No)
+                    }
+                    ROW_HUGE_LINK | ROW_HUGE_FILE => {
+                        let n = carrick_files::MAX_TEXT_LEN + 1;
+                        to.reserve(at, n)?;
+                        for _ in 0..n {
+                            to.push(b'x').unwrap();
+                        }
+                        Ok(More::No)
+                    }
+                    ROW_PLAIN_FILE => {
+                        to.reserve(at, 5)?;
+                        for &b in b"hello" {
+                            to.push(b).unwrap();
+                        }
+                        Ok(More::No)
+                    }
+                    _ => Err(FileEnd::OtherKind),
+                }
+            }
+        }
+
+        in_the_kernel("made_up_tests::made_up_target_and_text_contracts", |cx| {
+            static POOL: Pool<OddTree> = Pool::new::<Fake>();
+            let tree = Ref::new(cx.at, &POOL, OddTree(TreeId::new(0x2_0050))).expect("tree");
+            let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
+            let node = |row| RawNode::made(dyn_tree.clone(), Key::row(row));
+            let asker = Asker::nobody(cx.me);
+
+            let two = node(ROW_TWO_PART_LINK)
+                .target(cx.at, &asker, Until::default())
+                .expect("two-part link");
+            assert_eq!(&*two, b"/first/second", "multi-portion link target joined");
+
+            assert!(matches!(
+                node(ROW_PLAIN_FILE).target(cx.at, &asker, Until::default()),
+                Err(FileEnd::OtherKind)
+            ));
+            assert!(matches!(
+                node(ROW_EMPTY_LINK).target(cx.at, &asker, Until::default()),
+                Err(FileEnd::Damaged)
+            ));
+            assert!(matches!(
+                node(ROW_NUL_LINK).target(cx.at, &asker, Until::default()),
+                Err(FileEnd::Damaged)
+            ));
+            assert!(matches!(
+                node(ROW_HUGE_LINK).target(cx.at, &asker, Until::default()),
+                Err(FileEnd::Damaged)
+            ));
+            let mut s = Shown::new();
+            assert!(matches!(
+                s.fill(&node(ROW_HUGE_FILE), cx.at, &asker),
+                Err(FileEnd::Damaged)
+            ));
+            // Multi-portion file text is joined by Shown::fill.
+            s.fill(&node(ROW_TWO_PART_LINK), cx.at, &asker)
+                .expect("Shown::fill joins multi-portion text");
+            assert_eq!(s.bytes(), Some(b"/first/second".as_slice()));
+            assert!(matches!(
+                node(ROW_EMPTY_ABOVE).called(cx.at, &asker, Until::default()),
+                Err(FileEnd::Damaged)
+            ));
+        });
+    }
+
+    /// `NameBuf` and `Portion` accept names up to 255 bytes without truncation and report `false`
+    /// when full.
+    #[test]
+    fn made_up_long_names_and_portion_full() {
+        let mut nb = NameBuf::new();
+        let long200 = [b'a'; 200];
+        assert!(nb.set(&long200), "200-byte name fits in NameBuf");
+        assert_eq!(nb.as_bytes(), &long200[..], "200-byte name not truncated");
+        let max255 = [b'b'; 255];
+        assert!(nb.set(&max255), "255-byte name fits in NameBuf");
+        assert_eq!(nb.as_bytes().len(), 255);
+        let too_long = [b'c'; 256];
+        assert!(!nb.set(&too_long), "256-byte name rejected by NameBuf");
+
+        let mut p = Portion::new();
+        assert!(
+            p.push(
+                Name::new(&max255).unwrap(),
+                1,
+                Kind::File,
+                OwnerBytes::ZERO,
+                Mark(1)
+            ),
+            "255-byte name fits in empty Portion"
+        );
+        assert!(
+            !p.push(
+                Name::new(b"xx").unwrap(),
+                2,
+                Kind::File,
+                OwnerBytes::ZERO,
+                Mark(2)
+            ),
+            "Portion byte overflow returns false"
+        );
+        p.clear();
+        for i in 0..Portion::MAX_ENTRIES {
+            let s = format!("e{i}");
+            assert!(
+                p.push(
+                    Name::new(s.as_bytes()).unwrap(),
+                    i as u64 + 1,
+                    Kind::File,
+                    OwnerBytes::ZERO,
+                    Mark(i as u64 + 1)
+                ),
+                "entry {i} fits"
+            );
+        }
+        assert!(
+            !p.push(
+                Name::new(b"overflow").unwrap(),
+                99,
+                Kind::File,
+                OwnerBytes::ZERO,
+                Mark(99)
+            ),
+            "entry past MAX_ENTRIES returns false when Portion is full"
+        );
+    }
 }

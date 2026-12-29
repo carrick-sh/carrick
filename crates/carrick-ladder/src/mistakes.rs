@@ -9,6 +9,8 @@ carrick_wire::mistakes! {
     AFaultAloneIsFine => ["carrick-ladder rounds::tests::a_fault_alone_is_no_cut" says "faults and entries, more by"];
     /// A program was cut, and one fault more is counted than there was. The bounds allow it, and only the entries tell.
     ACutCostsAFaultAlone => ["carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "faults and entries, more by this"];
+    /// A right that didn't come back is excused, though no space has stayed. So a copy too many passes.
+    ASpaceStaysUncounted => ["carrick-ladder rounds::tests::only_a_counted_space_excuses_a_copy" says "no space has stayed"];
     /// Any refusal by an old entry is excused, though no right came back. So a flush that a CPU never got passes.
     AnyOldEntryIsFine => ["carrick-ladder old_entries::tests::only_a_right_excuses_an_old_entry" says "old entries are excused by"];
     /// A time slice has ended in the middle of a run, and that is as good as a right that came back. So a flush that is lost passes.
@@ -48,6 +50,15 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// The longer time that `starts` needs on our own arm64 CPU goes to every case. So one that hangs is noticed later.
+    AnyCaseHasLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
+    /// `starts` has the longer time on every CPU.
+    StartsHasLongerAnywhere => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer elsewhere"];
+    /// `starts` has as long as the others on our own arm64 CPU, and a slow machine of GitHub's needs more.
+    StartsHasNoLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
     /// A program of a slice prints what it does on Linux, and makes a call that nobody has written. Nobody hears of that.
     AnUnknownCallIsFine => ["carrick-ladder early::tests::whatever_runs_makes_no_unknown_call"
         says "one that runs, with an unknown call"];
@@ -292,6 +303,10 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// The models of one crate have a file in them that belongs to another one's tests. It changes, and only those tests count.
+    NobodyBorrowsATest => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
+        says "after a change of crates/carrick-lends/tests/lent.rs",
+        "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
     /// A document changes, and the rule takes it for one that nobody reads. What its readers notice is left out.
     NobodyReadsADocument => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of docs/the-design.md"];
@@ -308,6 +323,8 @@ carrick_wire::mistakes! {
     EverythingIsNear => ["carrick-ladder reach::tests::a_change_is_about_some_of_what_it_reaches" says "it is about these"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// The job that tries the mistakes leaves a part out, or is green though one of them is red. Nobody notices.
+    WhoTriesThemMayBeExcused => ["carrick-ladder whoever_tries_the_mistakes_has_no_excuse" says "nobody notices"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
@@ -766,13 +783,34 @@ carrick_wire::mistakes! {
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
+    /// The kernel gets a second feature, which only tests switch on.
+    AFeatureThatNobodyKnows => ["carrick-ladder features_are_all_known" says "a feature that nobody has looked at"];
+    /// Somebody builds the kernel file with the feature that is for a personality's own models.
+    TheKernelFileHasTheModel => ["carrick-ladder no_kernel_file_has_the_model" says "is built with carrick-model, which is for tests"];
+    /// A line of the core asks for that feature with `cfg!`, and only attributes are looked at.
+    OnlyAnAttributeAsks => ["carrick-ladder apart::tests::only_the_models_ask_for_their_feature" says "who asks here"];
     /// A crate of the core uses the runner in its tests, and Linux with it.
     TheCoreMayUseTheRunner => ["carrick-ladder apart::tests::only_a_list_of_mistakes_names_the_runner"
         says "whom crates/carrick-new/src/lib.rs names: use carrick_ladder::run;"];
     /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
     NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
         says "the program ran" only_on "github"] only_on "x86_64";
+    /// `on-linux kill` skips checking whether the process is in the run's cgroup, so a process outside it is killed.
+    KillOutsideCgroup => ["carrick-ladder without_a_container_kill_one_refuses_outside_or_gone"
+        says "a live process outside the run's cgroup is refused" only_on "github"] only_on "x86_64";
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];
+    /// An arm64 test step is dropped from `checks.yml`, and the workflow check doesn't notice.
+    AnArm64StepIsMissed => ["carrick-ladder part::tests::arm64_jobs_run_all_their_steps"
+        says "dropped step must be noticed"];
+    /// `on-linux kill` accepts a cgroup name like `.` or `..` that could leave the run's cgroup folder.
+    AllowBadGroupName => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "bad cgroup name must be refused"];
+    /// `on-linux kill` accepts process numbers below 2 (0 or 1).
+    AllowLowPid => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "pid below 2 must be refused"];
+    /// `is_in_group` matches a substring of a PID line instead of the whole line.
+    MatchPidSubstring => ["carrick-ladder directly::tests::is_in_group_matches_whole_lines_only"
+        says "prefix must not match"];
 }

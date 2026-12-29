@@ -25,7 +25,7 @@ use std::{
     panic::resume_unwind,
     ptr::null_mut,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
         mpsc::channel,
     },
@@ -41,7 +41,7 @@ const STUCK: Duration = Duration::from_secs(20);
 
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
-    ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
+    ".globl stand, stands, as_a_program, guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
     ".globl read_clock, take_turns, take_turns_here, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
@@ -84,6 +84,38 @@ global_asm!(
     "mov eax, 1",
     "out 0x14, eax",
     "ud2", // nothing here handles that, nor the faults that come of it
+    //
+    // Says that it's there, and stands still with numbers that the test knows.
+    "stand:",
+    "mov eax, 0x100",
+    "mov edx, 0x101",
+    "mov ecx, 0x102",
+    "mov ebx, 0x103",
+    "mov ebp, 0x106",
+    "mov esp, 0x107",
+    "mov r8d, 0x108",
+    "mov r9d, 0x109",
+    "mov r10d, 0x10a",
+    "mov r11d, 0x10b",
+    "mov r12d, 0x10c",
+    "mov r13d, 0x10d",
+    "mov r14d, 0x10e",
+    "mov r15d, 0x10f",
+    "mov qword ptr [rdi + rsi * 8], 1",
+    "stands: jmp stands",
+    // Goes on at level 3, right behind itself. The test adds the segments 0x18 and 0x20 for that.
+    "as_a_program:",
+    "lgdt [rdi + 0x806]",
+    "lea rsp, [rdi + 0xa00]",
+    "push 0x23",
+    "push rdi",
+    "push 2",
+    "push 0x1b",
+    "lea rax, [rip + 2f]",
+    "push rax",
+    "iretq",
+    "2: inc qword ptr [rdi]",
+    "jmp 2b",
     //
     "spin:",
     "inc qword ptr [rdi + rsi * 8]",
@@ -220,6 +252,9 @@ unsafe extern "C" {
     static halt_with_registers: u8;
     static fill_registers: u8;
     static spin: u8;
+    static stand: u8;
+    static stands: u8;
+    static as_a_program: u8;
     static ring: u8;
     static idle: u8;
     static on_host: u8;
@@ -242,6 +277,8 @@ macro_rules! at {
         CODE + (&raw const $program as u64) - (&raw const guest as u64)
     };
 }
+// Behind the macro, because it uses that.
+mod look;
 
 // One page each.
 const CODE: u64 = RAM_BASE.0;
@@ -250,12 +287,20 @@ const DATA: u64 = CODE + 0x4000;
 const IDT: u64 = CODE + 0x6000;
 
 #[derive(Default)]
-struct Rings(Mutex<Vec<(CpuId, ThreadId)>>, AtomicU64);
+struct Rings(
+    Mutex<Vec<(CpuId, ThreadId)>>,
+    AtomicU64,
+    /// What happens each time, while the CPU is out of the guest.
+    OnceLock<Box<dyn Fn() + Send + Sync>>,
+);
 impl Bell for Rings {
     fn ring(&self, cpu: CpuId) {
         if self.1.fetch_add(1, SeqCst) < 100 {
             let here = thread::current().id();
             self.0.lock().unwrap().push((cpu, here));
+        }
+        if let Some(meanwhile) = self.2.get() {
+            meanwhile()
         }
     }
 }
@@ -538,7 +583,7 @@ fn a_dead_cpu_shows_its_registers() {
         why: "it halted".to_owned(),
         crashes: Vec::new(),
         registers: vec![(CpuId(0), RegisterFile(registers))],
-        stood: Vec::new(),
+        stood: None,
     };
     let want = format!(
         "it halted\ncpu 0 registers: RAX=0x1 RCX=0x2 RDX=0x3 RBX=0x4 RSP=0x5 RBP=0x6 RSI=0x7 RDI=0x8 \

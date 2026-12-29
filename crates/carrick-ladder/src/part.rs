@@ -418,7 +418,7 @@ fn modules(file: &str, beside: &str, code: &str) -> Vec<(String, String)> {
     all
 }
 /// `a/b/../c` is `a/c`.
-fn without_dots(path: &str) -> String {
+pub(crate) fn without_dots(path: &str) -> String {
     let mut all = Vec::new();
     for part in path.split('/') {
         match part {
@@ -631,11 +631,7 @@ jobs:
         let ours = ours.expect("our workflow");
         assert_eq!(nobody_asks(&ours), [""; 0]);
         let jobs = jobs(&ours);
-        for name in crash::JOBS {
-            let its = jobs.iter().find(|(job, _)| *job == name);
-            let (_, its) = its.unwrap_or_else(|| panic!("there is no job `{name}`"));
-            assert_eq!(crash::job_lacks(name, its), None);
-        }
+        assert_eq!(crash::jobs_lacking(&jobs), [""; 0]);
 
         let good = format!(
             "\
@@ -796,5 +792,103 @@ jobs:
         let lost = nobody_compiles(&files.into(), &programs);
         let these = ["one/tests/lost.rs", "one/tests/without_main/things.rs"];
         assert_eq!(lost, these, "nobody compiles these");
+    }
+
+    /// Test steps that must run unconditionally across `native-arm64` and `guest-arm64` on `ubuntu-24.04-arm`.
+    const ARM64_STEPS: [&str; 7] = [
+        "- run: cargo test --locked -p carrick-ladder --test native -- --nocapture",
+        "- run: cargo test --locked -p carrick-linux-abi -- --nocapture",
+        "- run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture",
+        "- run: cargo test --locked -p carrick-ladder --test linux -- --nocapture",
+        "- run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1",
+        "- run: cargo test --locked -p carrick-soft",
+        "- run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture",
+    ];
+
+    /// What is wrong with the arm64 test jobs in `checks.yml`: both must run on `ubuntu-24.04-arm` and together
+    /// run every step in [`ARM64_STEPS`] unconditionally.
+    fn arm64_lacks(workflow: &str) -> Vec<String> {
+        if carrick_wire::wrong!(AnArm64StepIsMissed) {
+            return Vec::new();
+        }
+        let jobs = jobs(workflow);
+        let mut lacks = Vec::new();
+        let mut arm64_lines: Vec<Vec<&str>> = Vec::new();
+        for name in ["native-arm64", "guest-arm64"] {
+            let Some((_, its)) = jobs.iter().find(|(job, _)| *job == name) else {
+                lacks.push(format!("there is no job `{name}`"));
+                continue;
+            };
+            if !its.contains(&"runs-on: ubuntu-24.04-arm") {
+                lacks.push(format!("`{name}` doesn't run on `ubuntu-24.04-arm`"));
+            }
+            arm64_lines.push(
+                its.iter()
+                    .copied()
+                    .filter(|line| !line.starts_with('#'))
+                    .collect(),
+            );
+        }
+        // A step runs unconditionally when it starts with `- run: ...` and none of its following lines
+        // before the next `- ` step is `if:` or `continue-on-error:`.
+        let runs_unconditionally = |lines: &[&str], step: &str| {
+            lines.iter().enumerate().any(|(at, line)| {
+                if *line != step {
+                    return false;
+                }
+                let rest = &lines[at + 1..];
+                let end = rest
+                    .iter()
+                    .position(|line| line.starts_with('-'))
+                    .unwrap_or(rest.len());
+                !rest[..end]
+                    .iter()
+                    .any(|line| line.starts_with("if:") || line.starts_with("continue-on-error:"))
+            })
+        };
+        for step in ARM64_STEPS {
+            if !arm64_lines
+                .iter()
+                .any(|lines| runs_unconditionally(lines, step))
+            {
+                lacks.push(format!("arm64 jobs lack unconditional `{step}`"));
+            }
+        }
+        lacks
+    }
+
+    /// Splitting or editing `native-arm64` / `guest-arm64` must not drop a test step or move it off arm64 (#5475 P2).
+    #[test]
+    fn arm64_jobs_run_all_their_steps() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let ours = fs::read_to_string(format!("{root}/.github/workflows/checks.yml"))
+            .expect("our workflow");
+        assert_eq!(arm64_lacks(&ours), [""; 0]);
+        for step in ARM64_STEPS {
+            let line = format!("{step}\n");
+            let without = ours.replacen(&line, &format!("# {line}"), 1);
+            assert_ne!(without, ours, "{step} isn't in checks.yml");
+            assert_eq!(
+                arm64_lacks(&without),
+                [format!("arm64 jobs lack unconditional `{step}`")],
+                "dropped step must be noticed"
+            );
+            let guarded = ours.replacen(&line, &format!("{step}\n        if: false\n"), 1);
+            assert_eq!(
+                arm64_lacks(&guarded),
+                [format!("arm64 jobs lack unconditional `{step}`")],
+                "guarded step must be noticed"
+            );
+        }
+        let wrong_arch = ours.replacen(
+            "  guest-arm64:\n    needs: what\n    if: needs.what.outputs.code == 'true'\n    runs-on: ubuntu-24.04-arm",
+            "  guest-arm64:\n    needs: what\n    if: needs.what.outputs.code == 'true'\n    runs-on: ubuntu-24.04",
+            1,
+        );
+        assert_ne!(wrong_arch, ours, "guest-arm64 header");
+        assert_eq!(
+            arm64_lacks(&wrong_arch),
+            ["`guest-arm64` doesn't run on `ubuntu-24.04-arm`"]
+        );
     }
 }

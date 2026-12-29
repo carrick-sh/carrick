@@ -16,7 +16,7 @@ carrick_wire::mistakes! {
         says "2 wakes for one thread, and its CPU was asleep"];
     /// A thread is ready and no CPU sleeps. One is told all the same, though each looks for itself before it sleeps.
     WakesABusyCpu => ["carrick-ladder a_sleeping_cpu_is_woken_once"
-        says "1 wakes for one thread, and its CPU's alarm had woken that"];
+        says "1 wakes for one thread, and no CPU slept"];
     /// The same, but only if none of the others is about to look: each has a thread already.
     WakesACpuThatRuns => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "1 wakes for one thread, and no CPU slept"];
@@ -46,6 +46,14 @@ carrick_wire::mistakes! {
         "carrick-ladder a_time_that_is_taken_back_keeps_nobody"
             says "the machine was over, and stayed until a time that nobody waits for",
         "carrick-ladder a_machine_stops_before_an_old_alarm" says "how the CPUs halted"];
+    /// Somebody wants memory, asks a CPU for its pocket, and sleeps. That one sleeps too, or is about to, and the last of them says that the
+    /// machine is over.
+    TheLastOneForgetsTheQuestion => [
+        "carrick-kernel sched::tests::it_isnt_over_while_a_question_is_out" says "0 will answer",
+        "carrick-kernel model::pockets::many::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for",
+        "carrick-kernel model::pockets::ships::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for"];
     /// The last CPU goes to sleep, and looks only at its own clock. Somebody still waits for a time on another one, and the
     /// machine seems over.
     OnlyItsOwnClockCounts => [
@@ -135,6 +143,10 @@ carrick_wire::mistakes! {
     LateAlarmsDontCount => [
         "carrick-ladder a_time_comes_before_its_alarm" says "it still sleeps, beside a program that computes",
         "carrick-ladder debts::the_clocks_wake_isnt_the_programs" says "wakes by one that has shown it"];
+    /// A test wants no slice to end, and an interrupt of the host still takes the CPU from a thread if another one is ready. So the threads
+    /// have another order now and then, and a run misses its place.
+    AnInterruptTakesTheCpu => ["carrick-ladder an_interrupt_takes_no_cpu_if_no_slice_ends"
+        says "no slice ends: CPUs that an interrupt has taken away"];
     /// A program gives way between any two steps, and nobody keeps its registers.
     GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
         says "it has lost its number"];
@@ -210,6 +222,11 @@ carrick_wire::mistakes! {
     ASliceNeverEnds => [
         "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
+    /// A CPU wakes, and none of its notes says what for.
+    ASleepEndsWithoutItsCause => ["carrick-ladder a_note_says_what_ended_a_sleep" says "nobody says that its alarm ended the sleep",
+        "carrick-ladder a_sleeping_cpu_is_woken_once" says "nobody says that its alarm had woken it"];
+    /// What ended a sleep stands in each later note too, as if the CPU had slept again.
+    ACauseIsSaidTwice => ["carrick-ladder a_cause_is_said_once" says "it hasn't slept since"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
         says "alone on CPU must set no alarm",

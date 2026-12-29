@@ -37,14 +37,14 @@ use crate::{
     about::OfTheMemory,
     args::{Texts, not_copied},
     arguments,
-    chain::{Chain, Given, NotRun, look_up},
+    chain::{Chain, Given, NotRun, WalkFrom, look_up},
     farewell::{Leaves, says_farewell},
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
     memory::{self, Most},
     node::Node,
-    paths::{Path, Place, path_of, walk_end},
+    paths::{Location, Path, path_of, walk_end},
     signal,
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
@@ -102,6 +102,8 @@ where
             named.ok(),
             "a thread that isn't in its process becomes another program",
         )
+    } else {
+        member.bump_birth_for_planted(&mut cx.at);
     }
     // The old memory hears of it under the new name, as on Linux *(record: `execve_shared`)*.
     if !wrong!(AnExecSaysNoFarewell) && !too_early {
@@ -192,10 +194,10 @@ where
 fn file_at<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
-    from: &Place<S>,
+    from: &Location<S>,
     path: &Path<S>,
 ) -> Result<Node<S>, Early> {
-    let file = look_up(by, from.clone(), path);
+    let file = look_up(by, me.process.paths.mounts(), from.clone(), path);
     file.map_err(|why| walk_end(by.cx, me, why))
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
@@ -203,7 +205,7 @@ fn file_at<S: Sys>(
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
-    from: &Place<S>,
+    from: &Location<S>,
     file: Node<S>,
     path: &CStr,
     mut given: Given,
@@ -214,13 +216,17 @@ where
 {
     // The caller's own strings. A script puts others before them, and then `given` counts those too.
     let own = given.told;
+    let start_from = WalkFrom {
+        mounts: me.process.paths.mounts(),
+        location: from,
+    };
     // It's large, and each `?` would have another copy of it on the kernel's stack.
-    let chain = match Chain::of(by, from, file, path, &mut given) {
+    let chain = match Chain::of(by, &start_from, file, path, &mut given) {
         Ok(chain) => chain,
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     if wrong!(ANameComesTooEarly) {
-        me.about_thread().is_called(&mut by.cx.at, chain.name)
+        me.signals().set_name(&mut by.cx.at, chain.name)
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;
@@ -285,7 +291,8 @@ where
     }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
-    let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
+    let tally = by.cx.process().container().tally().clone();
+    let space = Space::new_for(&mut by.cx.at, &tally).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, stack, &mut strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))

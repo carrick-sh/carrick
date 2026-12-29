@@ -37,9 +37,14 @@ impl Loader<Fake> for By<'_, '_, '_> {
     }
     fn file_wait<T>(
         &mut self,
-        mut once: impl FnMut(&mut At<'_, Top>, &Current<'_, Fake>, Until) -> Result<T, FileEnd>,
+        mut once: impl FnMut(
+            &mut At<'_, Top>,
+            &carrick_files::Asker<'_, Fake>,
+            Until,
+        ) -> Result<T, FileEnd>,
     ) -> Result<T, FileEnd> {
-        once(self.at, self.me, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        once(self.at, &asker, Until::default())
     }
     fn step(&mut self) -> Result<(), Killed> {
         self.steps += 1;
@@ -65,9 +70,15 @@ impl By<'_, '_, '_> {
         let path = Path::of(self.at, &[text.to_bytes()]).expect("room");
         path.expect("one that a program can give")
     }
-    fn walk(&mut self, from: &Place<Fake>, path: &str, last: Last) -> Result<Found<Fake>, WalkEnd> {
+    fn walk(
+        &mut self,
+        mounts: &Mounts<Fake>,
+        from: &Location<Fake>,
+        path: &str,
+        last: Last,
+    ) -> Result<Found<Fake>, WalkEnd> {
         let path = self.path(path);
-        let end = walk(self, from.clone(), &path, last);
+        let end = walk(self, mounts, from.clone(), &path, last);
         // Nobody else gives back what it had. If it kept something, the memory would end.
         own_errands(&mut self.at.lend());
         end
@@ -80,11 +91,11 @@ impl By<'_, '_, '_> {
         }
     }
     /// A folder below that one, by its plain names.
-    fn below(&mut self, above: &Node<Fake>, path: &str) -> Node<Fake> {
+    fn below(&mut self, mounts: &Mounts<Fake>, above: &Place<Fake>, path: &str) -> Place<Fake> {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.fold(above.clone(), |here, name| {
             let name = Name::new(name.as_bytes()).expect("a name");
-            let there = here.lookup_by(self, name);
+            let there = mounts.lookup_by(self, &here, name);
             there.expect("it isn't damaged").expect("it's there")
         })
     }
@@ -116,10 +127,11 @@ fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Packer<'static> {
     }
     packer
 }
-pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Node<Fake> {
+pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Mounts<Fake> {
     let image = Image::of(image_of(tree, mode)).expect("room for a small file");
     let image = FakeCpu::image(image.file());
-    Node::root_of(image).expect("a good image")
+    let root = crate::node::Node::root_of(image).expect("a good image");
+    Mounts::new(root, Writable::No)
 }
 
 /// The same walk, and much simpler: a link's text takes the place of its name in the path. It gives the names from the root to
@@ -274,14 +286,15 @@ fn visit_paths(own: &Tree, slice: PathSlice, mut visit: impl FnMut(&str)) {
 fn paths_in_slice(test_name: &str, slice: PathSlice) {
     let (own, whole) = path_trees();
     in_the_kernel(test_name, |by| {
-        let image = root_of(&whole, |_| 0o700);
-        let root = by.below(&image, "in");
+        let mounts = root_of(&whole, |_| 0o700);
+        let image = mounts.root();
+        let root = by.below(&mounts, &image, "in");
         let mut nodes: BTreeMap<_, _> = [(root.id().nr, String::new())].into();
         for path in own.keys() {
-            nodes.insert(by.below(&root, path).id().nr, path.clone());
+            nodes.insert(by.below(&mounts, &root, path).id().nr, path.clone());
         }
-        let folder = by.below(&root, slice.from);
-        let place = Place {
+        let folder = by.below(&mounts, &root, slice.from);
+        let place = Location {
             root: root.clone(),
             folder,
         };
@@ -292,10 +305,10 @@ fn paths_in_slice(test_name: &str, slice: PathSlice) {
                 .flat_map(|path| PATH_LASTS.map(|last| (path, last)))
             {
                 let should = by_its_text(&own, slice.from, path, last);
-                let found = by.walk(&place, path, last);
+                let found = by.walk(&mounts, &place, path, last);
                 let is = match found {
-                    Ok(Found { there, wants }) => {
-                        let there = there.map(|there| match nodes.get(&there.node.id().nr) {
+                    Ok(Found { there, wants, .. }) => {
+                        let there = there.map(|there| match nodes.get(&there.place.id().nr) {
                             Some(names) => names.clone(),
                             None => "out of the root".into(),
                         });
@@ -411,8 +424,9 @@ fn a_slash_wants_a_folder() {
     ];
     let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
     in_the_kernel("paths::tests::a_slash_wants_a_folder", |by| {
-        let root = root_of(&tree, |_| 0);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
@@ -426,7 +440,9 @@ fn a_slash_wants_a_folder() {
             ("nothing/", Last::Follow, Err(Errno::ENOENT)),
         ];
         for (path, last, should) in rows {
-            let found = by.walk(&place, path, last).expect("the way is there");
+            let found = by
+                .walk(&mounts, &place, path, last)
+                .expect("the way is there");
             let is = found.there().map(|there| there.attr.kind);
             assert_eq!(is, should, "{path}, {last:?}");
         }
@@ -441,14 +457,15 @@ fn forty_links() {
         tree.insert(n.to_string(), Is::Link(way));
     }
     in_the_kernel("paths::tests::forty_links", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
         for (inside, behind) in [(40, 0), (0, 40), (17, 23), (41, 0), (0, 41), (17, 24)] {
             let path = format!("{}{inside}", "here/".repeat(behind));
-            let found = by.walk(&place, &path, Last::Follow);
+            let found = by.walk(&mounts, &place, &path, Last::Follow);
             let ends = matches!(found, Err(WalkEnd::Refused(Errno::ELOOP)));
             let all = inside + behind;
             assert_eq!(
@@ -470,15 +487,16 @@ fn a_long_walk_breathes() {
     ]
     .into();
     in_the_kernel("paths::tests::a_long_walk_breathes", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
         let links = format!("{}.", "link/".repeat(40));
         for (path, names) in [("usr/../usr/..", 4), (long, 2048), (&links, 40 * 2048)] {
             by.steps = 0;
-            let found = by.walk(&place, path, Last::Follow);
+            let found = by.walk(&mounts, &place, path, Last::Follow);
             found.expect("a long way to the root");
             let steps = by.steps;
             assert!(steps >= names, "{names} names in {steps} steps");
@@ -528,8 +546,9 @@ fn no_memory_on_the_way() {
     ];
     let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
     in_the_kernel("paths::tests::no_memory_on_the_way", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let place = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let place = Location {
             folder: root.clone(),
             root,
         };
@@ -537,7 +556,7 @@ fn no_memory_on_the_way() {
         loop {
             let path = by.path("link/usr");
             let from = place.clone();
-            let go = || walk(by, from, &path, Last::Follow);
+            let go = || walk(by, &mounts, from, &path, Last::Follow);
             let (end, refused) = Refuse::Only(nth).during(go);
             own_errands(&mut by.at.lend());
             let is_there = end.as_ref().is_ok_and(|found| found.there.is_some());
@@ -575,9 +594,10 @@ fn root_may() {
         u32::from_str_radix(bits, 8).expect("its mode")
     };
     in_the_kernel("paths::tests::root_may", |by| {
-        let root = root_of(&tree, mode);
+        let mounts = root_of(&tree, mode);
+        let root = mounts.root();
         for (path, is) in &tree {
-            let node = by.below(&root, path);
+            let node = by.below(&mounts, &root, path);
             let attr = node.attr_by(by);
             let attr = attr.expect("it isn't damaged");
             for bits in 0..8 {
@@ -602,7 +622,8 @@ fn the_way_to_a_folder() {
         .map(|path| (path.to_string(), Is::Folder))
         .into();
     in_the_kernel("paths::tests::the_way_to_a_folder", |by| {
-        let image = root_of(&tree, |_| 0o700);
+        let mounts = root_of(&tree, |_| 0o700);
+        let image = mounts.root();
         let rows = [
             ("", "", "/"),
             ("", "a", "/a"),
@@ -611,9 +632,9 @@ fn the_way_to_a_folder() {
             ("a", "bc/d", "/bc/d"),
         ];
         for (root, path, should) in rows {
-            let root = by.below(&image, root);
-            let folder = by.below(&root, path);
-            let way = way_to(by, Place { root, folder }).expect("there is a way");
+            let root = by.below(&mounts, &image, root);
+            let folder = by.below(&mounts, &root, path);
+            let way = way_to(by, &mounts, Location { root, folder }).expect("there is a way");
             assert_eq!(way.escape_ascii().to_string(), format!("{should}\\x00"));
         }
     })
@@ -626,17 +647,18 @@ fn getcwd_stops_climbing() {
     let path = |depth: usize| format!("dd{}", "/d".repeat(depth - 1));
     let tree: Tree = (1..=DEEP).map(|depth| (path(depth), Is::Folder)).collect();
     in_the_kernel("paths::tests::getcwd_stops_climbing", |by| {
-        let root = root_of(&tree, |_| 0o700);
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
         let mut here = root.clone();
         for depth in 1..=DEEP {
             let name = if depth == 1 { "dd" } else { "d" };
-            here = by.below(&here, name);
+            here = by.below(&mounts, &here, name);
             if ![1, 2046, 2047, 2048, DEEP].contains(&depth) {
                 continue;
             }
             by.steps = 0;
             let (root, folder) = (root.clone(), here.clone());
-            let way = way_to(by, Place { root, folder });
+            let way = way_to(by, &mounts, Location { root, folder });
             let long = 2 * depth + 2;
             match way {
                 Ok(way) => assert_eq!((way.len(), long <= 4096), (long, true), "{depth} folders"),
@@ -965,4 +987,416 @@ fn a_fatal_signal_ends_a_page_wait() {
         }
         stop(host)
     })
+}
+
+/// How long walking a 10-name path takes with 1 mount and with 15 mounts in the table.
+/// `cargo test --release --locked -p carrick-guest-linux --lib how_long_a_ten_name_walk_takes -- --ignored --nocapture`
+#[test]
+#[ignore = "it only measures"]
+fn how_long_a_ten_name_walk_takes() {
+    const OFTEN: usize = 50_000;
+    let mut tree = Tree::new();
+    let mut prefix = String::new();
+    for i in 1..=9 {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&format!("d{i}"));
+        tree.insert(prefix.clone(), Is::Folder);
+    }
+    tree.insert(format!("{prefix}/file"), Is::File);
+    for i in 0..14 {
+        tree.insert(format!("m{i}"), Is::Folder);
+    }
+    let img = Image::of(image_of(&tree, |_| 0o755)).expect("image");
+    let other_img = Image::of(image_of(&Tree::new(), |_| 0o755)).expect("other");
+    let setup = Setup {
+        cpus: 1,
+        ram: 32 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |_, at, me| {
+        let by = &mut By { at, me, steps: 0 };
+        let root_node = crate::node::Node::root_of(FakeCpu::image(img.file())).expect("good image");
+        let other_root =
+            crate::node::Node::root_of(FakeCpu::image(other_img.file())).expect("good other");
+        let path = by.path("/d1/d2/d3/d4/d5/d6/d7/d8/d9/file");
+
+        let one = Mounts::new(root_node.clone(), Writable::No);
+        let loc_one = Location {
+            root: one.root(),
+            folder: one.root(),
+        };
+        let mut fifteen = Mounts::new(root_node, Writable::No);
+        let root_place = fifteen.root();
+        for i in 0..14 {
+            let name_str = format!("m{i}");
+            let name = Name::new(name_str.as_bytes()).expect("name");
+            fifteen
+                .mount(
+                    by.at,
+                    root_place.clone(),
+                    name,
+                    None,
+                    other_root.clone(),
+                    Writable::No,
+                )
+                .expect("mount");
+        }
+        let loc_fifteen = Location {
+            root: fifteen.root(),
+            folder: fifteen.root(),
+        };
+
+        // Warm up.
+        for _ in 0..1_000 {
+            let found = walk(by, &one, loc_one.clone(), &path, Last::Follow).expect("walk");
+            assert!(found.there().is_ok());
+        }
+
+        let start = std::time::Instant::now();
+        for _ in 0..OFTEN {
+            let found = walk(by, &one, loc_one.clone(), &path, Last::Follow).expect("walk");
+            std::hint::black_box(found);
+        }
+        let ns_one = start.elapsed().as_nanos() as f64 / OFTEN as f64;
+
+        let start = std::time::Instant::now();
+        for _ in 0..OFTEN {
+            let found = walk(by, &fifteen, loc_fifteen.clone(), &path, Last::Follow).expect("walk");
+            std::hint::black_box(found);
+        }
+        let ns_fifteen = start.elapsed().as_nanos() as f64 / OFTEN as f64;
+
+        std::println!("1a_1mount_ns={ns_one:.2} 1a_15mounts_ns={ns_fifteen:.2}");
+    });
+}
+
+/// Paths across mounts: outer, inner, `..`, `O_NOFOLLOW`, relative symlinks, and self-mounted image.
+#[test]
+fn a_walk_crosses_mounts() {
+    fn tree(all: &[(&str, Is)]) -> Tree {
+        all.iter().map(|(p, is)| (p.to_string(), *is)).collect()
+    }
+    let outer = tree(&[
+        ("sub", Is::Folder),
+        ("sub/hidden", Is::File),
+        ("dir", Is::Folder),
+        ("dir/b", Is::Folder),
+        ("f", Is::File),
+        ("tosub", Is::Link("sub/")),
+        ("abs", Is::Link("/sub/d/../in")),
+    ]);
+    let inner = tree(&[
+        ("in", Is::File),
+        ("d", Is::Folder),
+        ("d/up", Is::Link("../../dir/b")),
+        ("rootlink", Is::Link("/dir")),
+        ("loop", Is::Link("../sub/loop")),
+        ("back", Is::Link("..")),
+    ]);
+    in_the_kernel("paths::tests::a_walk_crosses_mounts", |by| {
+        for itself in [false, true] {
+            // The second round mounts the outer image on its own folder: the same numbers in two places.
+            let mut mounts = root_of(&outer, |_| 0o700);
+            let root = mounts.root();
+            let on = if itself {
+                root.node()
+            } else {
+                root_of(&inner, |_| 0o700).root().node()
+            };
+            let name = Name::new(b"sub").unwrap();
+            mounts
+                .mount(by.at, root.clone(), name, None, on, Writable::Yes)
+                .unwrap();
+            let start = Location {
+                root: root.clone(),
+                folder: root.clone(),
+            };
+            let mut ask = |from: &Location<Fake>, path: &str| {
+                let path = by.path(path);
+                let found = walk(by, &mounts, from.clone(), &path, Last::Follow);
+                own_errands(&mut by.at.lend());
+                match found.and_then(|f| {
+                    let w = f.writable;
+                    f.there().map(|t| (t, w)).map_err(Into::into)
+                }) {
+                    Err(WalkEnd::Refused(e)) => format!("{e:?}"),
+                    Err(_) => "other".into(),
+                    Ok((t, w)) if t.attr.kind == Kind::Folder => {
+                        let l = Location {
+                            root: from.root.clone(),
+                            folder: t.place,
+                        };
+                        let way = way_to(by, &mounts, l).expect("way");
+                        format!("{} {w:?}", way.escape_ascii())
+                    }
+                    Ok((t, w)) => format!("{:?} {w:?}", t.attr.kind),
+                }
+            };
+            let rows: &[(&str, &str)] = if itself {
+                &[
+                    ("sub", "/sub\\x00 Yes"),
+                    ("sub/..", "/\\x00 No"),
+                    ("sub/../..", "/\\x00 No"),
+                    ("sub/dir/b/../../..", "/\\x00 No"),
+                    ("sub/dir/b", "/sub/dir/b\\x00 Yes"),
+                    ("sub/sub", "/sub/sub\\x00 Yes"),
+                    ("sub/sub/hidden", "File Yes"),
+                    ("sub/sub/../..", "/\\x00 No"),
+                ]
+            } else {
+                &[
+                    ("sub", "/sub\\x00 Yes"),
+                    ("sub/", "/sub\\x00 Yes"),
+                    ("sub/..", "/\\x00 No"),
+                    ("sub/hidden", "Errno(2)"),
+                    ("sub/hidden/x", "Errno(2)"),
+                    ("sub/in/", "Errno(20)"),
+                    ("sub/in/..", "Errno(20)"),
+                    ("sub/in", "File Yes"),
+                    ("f/sub", "Errno(20)"),
+                    ("tosub/d", "/sub/d\\x00 Yes"),
+                    ("abs", "File Yes"),
+                    ("sub/d/up", "/dir/b\\x00 No"),
+                    ("sub/d/up/../..", "/\\x00 No"),
+                    ("sub/rootlink/b", "/dir/b\\x00 No"),
+                    ("sub/loop", "Errno(40)"),
+                    ("sub/back/dir", "/dir\\x00 No"),
+                    ("dir/sub", "Errno(2)"),
+                    ("sub/d/../../../..", "/\\x00 No"),
+                    ("sub/sub", "Errno(2)"),
+                ]
+            };
+            for (path, should) in rows {
+                let is = ask(&start, path);
+                assert_eq!(
+                    &is,
+                    &should.replace("\\\\", "\\"),
+                    "{path}, itself {itself}"
+                );
+            }
+        }
+    })
+}
+
+/// Condition (2) & (4) of #5439: a small made-up tree whose folder can go away.
+/// `paths::walk` asks `MadeUp::alive` in each folder it looks into (for `..`, `../other`,
+/// and missing names) and at the end (for `.`), returning `FileEnd::Gone` (`ESRCH`).
+#[test]
+fn a_gone_made_up_folder_refuses_every_walk() {
+    carrick_ladder::alone::alone(
+        "paths::tests::a_gone_made_up_folder_refuses_every_walk",
+        || {
+            use carrick_files::{
+                Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, NameBuf,
+                Node as RawNode, OwnerBytes, Portion, RowNr, TreeId, WallTime,
+            };
+            use carrick_linux_abi::{Device, Gid, Mode, Owner, Uid};
+            use carrick_mem::{Array, Pool, Pooled, Ref, as_dyn};
+            use carrick_sync::{ChangeL, Drain};
+            use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+
+            struct Vanishing {
+                alive: AtomicBool,
+                last_asks: AtomicU8,
+            }
+            impl Pooled for Vanishing {
+                fn last(&mut self, _: &mut At<'_, Drain>) {}
+            }
+            const ROOT: RowNr = RowNr::new(0);
+            const SUB: RowNr = RowNr::new(1);
+            const LEAF: RowNr = RowNr::new(2);
+            impl MadeUp<Fake> for Vanishing {
+                fn id(&self, key: Key) -> FileId {
+                    FileId {
+                        tree: TreeId::new(0x2_0000),
+                        nr: u64::from(key.row.get()) + 1,
+                    }
+                }
+                fn attr(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                ) -> Result<Attr, FileEnd> {
+                    let (kind, mode) = match key.row {
+                        LEAF => (Kind::File, Mode(0o100_444)),
+                        _ => (Kind::Folder, Mode(0o040_555)),
+                    };
+                    let owner = Owner::new(Device::NONE, Uid(0), Gid(0), mode);
+                    Ok(Attr {
+                        id: self.id(key),
+                        kind,
+                        size: 0,
+                        links: if kind == Kind::Folder { 2 } else { 1 },
+                        modified: WallTime(1),
+                        runnable: kind == Kind::Folder,
+                        owner: OwnerBytes::of(&owner),
+                    })
+                }
+                fn alive(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                    asks: carrick_files::Asks,
+                ) -> Result<(), FileEnd> {
+                    let tag = match asks {
+                        carrick_files::Asks::Stands => 1,
+                        carrick_files::Asks::Named => 2,
+                        carrick_files::Asks::Used => 3,
+                    };
+                    self.last_asks.store(tag, Relaxed);
+                    if key.row == ROOT || self.alive.load(Relaxed) {
+                        Ok(())
+                    } else {
+                        Err(FileEnd::Gone)
+                    }
+                }
+                fn above(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                    name: &mut NameBuf,
+                ) -> Result<Option<Key>, FileEnd> {
+                    match key.row {
+                        ROOT => Ok(None),
+                        SUB => {
+                            let _ = name.set(b"sub");
+                            Ok(Some(Key::row(ROOT)))
+                        }
+                        _ => Err(FileEnd::OtherKind),
+                    }
+                }
+                fn find(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                    name: Name<'_>,
+                ) -> Result<Option<Key>, FileEnd> {
+                    match (key.row, name.bytes()) {
+                        (ROOT, b"sub") => Ok(Some(Key::row(SUB))),
+                        (SUB, b"leaf") => Ok(Some(Key::row(LEAF))),
+                        (ROOT | SUB, _) => Ok(None),
+                        _ => Err(FileEnd::OtherKind),
+                    }
+                }
+                fn list(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    _: Key,
+                    _: Mark,
+                    _: &mut Portion,
+                ) -> Result<More, FileEnd> {
+                    Ok(More::No)
+                }
+                fn text(
+                    &self,
+                    _: &mut At<'_, ChangeL>,
+                    _: &Asker<'_, Fake>,
+                    _: Key,
+                    _: Mark,
+                    _: &mut Array<u8, Fake>,
+                ) -> Result<More, FileEnd> {
+                    Ok(More::No)
+                }
+            }
+
+            let mut outer = Tree::new();
+            outer.insert("m".into(), Is::Folder);
+            outer.insert("other".into(), Is::File);
+            let img = Image::of(image_of(&outer, |_| 0o755)).expect("image");
+            static POOL: Pool<Vanishing> = Pool::new::<Fake>();
+            let setup = Setup {
+                cpus: 1,
+                ram: 16 << 20,
+                drain: own_errands,
+            };
+            Fake::run(setup, |_, at, me| {
+                let by = &mut By { at, me, steps: 0 };
+                let root_node =
+                    crate::node::Node::root_of(FakeCpu::image(img.file())).expect("root");
+                let mut mounts = Mounts::new(root_node, Writable::No);
+                let root = mounts.root();
+                let tree = Ref::new(
+                    by.at,
+                    &POOL,
+                    Vanishing {
+                        alive: AtomicBool::new(true),
+                        last_asks: AtomicU8::new(0),
+                    },
+                )
+                .expect("tree");
+                let mounted = crate::node::Node::from_raw(RawNode::made(
+                    as_dyn!(tree.clone(), dyn MadeUp<Fake>),
+                    Key::row(ROOT),
+                ));
+                let m = Name::new(b"m").expect("m");
+                mounts
+                    .mount(by.at, root.clone(), m, None, mounted, Writable::Yes)
+                    .expect("mount");
+
+                // Walk into /m/sub while alive.
+                let sub_path = by.path("/m/sub");
+                let sub = walk(
+                    by,
+                    &mounts,
+                    Location {
+                        root: root.clone(),
+                        folder: root.clone(),
+                    },
+                    &sub_path,
+                    Last::Follow,
+                )
+                .expect("alive /m/sub")
+                .there
+                .expect("there")
+                .place;
+
+                let loc = Location {
+                    root: root.clone(),
+                    folder: sub,
+                };
+                for p in [".", "leaf", "..", "../sub"] {
+                    let path = by.path(p);
+                    assert!(
+                        walk(by, &mounts, loc.clone(), &path, Last::Follow).is_ok(),
+                        "alive folder must allow walking {p:?}"
+                    );
+                }
+
+                // `walk` must ask `Asks::Stands` (1), and `way_to` (`getcwd`) must ask `Asks::Named` (2).
+                tree.last_asks.store(0, Relaxed);
+                let dot = by.path(".");
+                assert!(walk(by, &mounts, loc.clone(), &dot, Last::Follow).is_ok());
+                assert_eq!(
+                    tree.last_asks.load(Relaxed),
+                    1,
+                    "walk must ask Asks::Stands"
+                );
+                tree.last_asks.store(0, Relaxed);
+                assert!(way_to(by, &mounts, loc.clone()).is_ok());
+                assert_eq!(
+                    tree.last_asks.load(Relaxed),
+                    2,
+                    "way_to must ask Asks::Named"
+                );
+
+                // Now /m/sub vanishes: every walk from it must fail with FileEnd::Gone (ESRCH).
+                tree.alive.store(false, Relaxed);
+                for p in [".", "./", "leaf", "nothing", "..", "../sub", "../../other"] {
+                    let path = by.path(p);
+                    let res = walk(by, &mounts, loc.clone(), &path, Last::Follow).err();
+                    assert!(
+                        matches!(res, Some(WalkEnd::File(FileEnd::Gone))),
+                        "gone folder must refuse {p:?} with FileEnd::Gone, got {res:?}"
+                    );
+                }
+            });
+        },
+    );
 }

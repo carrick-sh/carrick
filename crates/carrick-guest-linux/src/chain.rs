@@ -10,8 +10,8 @@ use crate::{
     exec::Room,
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
-    node::Node,
-    paths::{self, Last, Path, Place, There, WalkEnd, walk},
+    node::{Mounts, Node},
+    paths::{self, Last, Location, Path, There, WalkEnd, walk},
     signal,
 };
 use carrick_arch::Arch;
@@ -43,39 +43,58 @@ impl<E: Into<WalkEnd>> From<E> for NotRun {
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
     by: &mut impl Loader<S>,
-    from: Place<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
     path: &Path<S>,
 ) -> Result<Node<S>, WalkEnd> {
-    let found = walk(by, from, path, Last::Follow)?;
+    let found = walk(by, mounts, from, path, Last::Follow)?;
     Ok(may_run(found.there()?)?)
 }
 /// Whatever isn't a file is EACCES: execve(2).
-fn may_run<S: Sys>(There { node, attr }: There<S>) -> Result<Node<S>, Errno> {
+fn may_run<S: Sys>(There { place, attr }: There<S>) -> Result<Node<S>, Errno> {
     if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
         return Err(Errno::EACCES);
     }
     paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
-    Ok(node)
+    Ok(place.into_node())
 }
+/// Where a chain's paths start from: the container's mount table and the caller's root/cwd.
+pub(crate) struct WalkFrom<'a, S: Sys> {
+    pub(crate) mounts: &'a Mounts<S>,
+    pub(crate) location: &'a Location<S>,
+}
+
 /// The same for a path that comes from a file, such as a script's first line. An empty one is EACCES, because it leads to the
 /// folder where the caller is.
 ///
 /// Bare: a path without a zero.
 fn interpreter_at<S: Sys>(
     by: &mut impl Loader<S>,
-    from: &Place<S>,
+    from: &WalkFrom<'_, S>,
     path: &[u8],
 ) -> Result<Node<S>, WalkEnd> {
     let path = by.with(|at, _| Path::of(at, &[path]))?;
     let path = path.ok_or(Errno::EACCES)?;
-    let mut from = from.clone();
+    let mut loc = from.location.clone();
     if wrong!(AnInterpreterIsFromTheRoot) {
-        from.folder = from.root.clone()
+        loc.folder = loc.root.clone()
     }
     if wrong!(AnyInterpreterWillDo) {
-        return Ok(walk(by, from, &path, Last::Follow)?.there()?.node);
+        return any_interpreter(by, from.mounts, loc, &path);
     }
-    look_up(by, from, &path)
+    look_up(by, from.mounts, loc, &path)
+}
+#[inline(never)]
+fn any_interpreter<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    loc: Location<S>,
+    path: &Path<S>,
+) -> Result<Node<S>, WalkEnd> {
+    Ok(walk(by, mounts, loc, path, Last::Follow)?
+        .there()?
+        .place
+        .into_node())
 }
 
 /// The strings that a new program gets from whoever starts it.
@@ -111,11 +130,24 @@ impl<S: Sys> Front<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    #[inline(never)]
+    fn open_all(
+        &mut self,
+        by: &mut impl Loader<S>,
+        from: &WalkFrom<'_, S>,
+        file: Node<S>,
+        path: &CStr,
+        given: &mut Given,
+    ) -> Result<(Opened<S>, Option<Opened<S>>), NotRun> {
+        let (node, program) = self.up_to_a_program(by, from, file, path, given)?;
+        let interpreter = loads(by, from, &node, &program)?;
+        Ok((program, interpreter))
+    }
     /// The first file on the way that is no script.
     fn up_to_a_program(
         &mut self,
         by: &mut impl Loader<S>,
-        from: &Place<S>,
+        from: &WalkFrom<'_, S>,
         mut file: Node<S>,
         path: &CStr,
         given: &mut Given,
@@ -209,7 +241,7 @@ where
     /// Linux looks at that before it looks for the interpreter.
     pub(crate) fn of(
         by: &mut impl Loader<S>,
-        from: &Place<S>,
+        from: &WalkFrom<'_, S>,
         file: Node<S>,
         path: &CStr,
         given: &mut Given,
@@ -218,8 +250,7 @@ where
             texts: Array::new(),
             count: 0,
         };
-        let (node, program) = front.up_to_a_program(by, from, file, path, given)?;
-        let interpreter = loads(by, from, &node, &program)?;
+        let (program, interpreter) = front.open_all(by, from, file, path, given)?;
         front.replaces(given);
         let mut name = ThreadName::of_program(path);
         if wrong!(AScriptIsCalledAsWhoRunsIt)
@@ -289,7 +320,7 @@ where
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(
     by: &mut impl Loader<S>,
-    from: &Place<S>,
+    from: &WalkFrom<'_, S>,
     node: &Node<S>,
     file: &Opened<S>,
 ) -> Result<Option<Opened<S>>, NotRun>

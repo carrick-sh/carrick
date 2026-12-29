@@ -7,10 +7,10 @@ use crate::{
     ReadOrWriteBuffer,
     args::not_copied,
     arguments,
-    descriptors::{Next, OpenFile, What},
+    descriptors::{Next, OpenFile, Reads, TextState, What},
     folders::in_turn,
     linux::{Early, LinuxThread},
-    node::{Node, NodeReadEnd},
+    node::{NodeReadEnd, Place},
     signal,
     write::{behind, split},
 };
@@ -63,7 +63,7 @@ pub(crate) fn attr_of<S: Sys>(
         )
     )]
     open: &OpenFile<S>,
-    file: &Node<S>,
+    file: &Place<S>,
     other_kind: Errno,
 ) -> Result<Attr, Early> {
     #[cfg(carrick_planted)]
@@ -78,7 +78,7 @@ fn attr<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     open: &OpenFile<S>,
-    file: &Node<S>,
+    file: &Place<S>,
 ) -> Result<Attr, Early> {
     attr_of(cx, me, open, file, Errno::EINVAL)
 }
@@ -92,7 +92,85 @@ fn attr<S: Sys>(
 pub(crate) fn on<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (open, file, next): (&OpenFile<S>, &Node<S>, &Locked<Next, ObjectL, S>),
+    (open, file, reads): (&OpenFile<S>, &Place<S>, &Reads<S>),
+    asked: usize,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    match reads {
+        Reads::InPlace(next) => read_in_place(cx, me, (open, file, next), asked, len, buffers),
+        Reads::Text(state) => read_text(cx, me, file, state, len, buffers),
+    }
+}
+
+/// Sequential read of a made-up (generated text) file.
+///
+/// Generates text on the first read and whenever the position is 0 (e.g. after `lseek(0)`).
+/// Subsequent reads at `pos > 0` return the remaining bytes of the existing snapshot without
+/// regenerating, even if the backing entity has since exited.
+///
+/// Bare: `len` is the requested byte count.
+fn read_text<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Place<S>,
+    state: &Mutex<TextState<S>, PositionL, S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    if len == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    let (done, end) = in_turn(cx, me, state, |state, mut turn| {
+        let mut refresh = state.pos.0 == Position::START;
+        if wrong!(ASeekBackShowsTheOldText) {
+            refresh = false;
+        }
+        if wrong!(ATextIsMadeAtOpen) {
+            refresh = false;
+        }
+        if state.shown.bytes().is_none() || refresh {
+            file.fill(&mut turn, me, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))?;
+        }
+        let slice = state.shown.bytes().unwrap_or(&[]);
+        let (done, end) = copy_text_slice(&mut turn, slice, state.pos.0, len, buffers);
+        let advance = if wrong!(TextReadMovesByAsked) {
+            len
+        } else {
+            done
+        };
+        state.pos.0 = state.pos.0.behind(advance as u64).unwrap_or(state.pos.0);
+        Ok::<_, Early>((done, end))
+    })??;
+    so_far(done, end.map_err(|why| not_copied(cx, why).into()))
+}
+
+/// Copies a slice of a generated text buffer into user memory starting at `from`.
+///
+/// Bare: `slice` is generated text bytes, `len` is the requested byte count, returning
+/// `(bytes_copied, transfer_result)`.
+fn copy_text_slice<S: Sys>(
+    turn: &mut crate::folders::Turn<'_, '_, S>,
+    slice: &[u8],
+    from: Position,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange>,
+) -> (usize, Result<(), carrick_mem::AccessError>) {
+    let start = usize::try_from(from.get()).unwrap_or(slice.len());
+    let rest = slice.get(start..).unwrap_or(&[]);
+    let want = rest.len().min(len);
+    let to_copy = rest.get(..want).unwrap_or(&[]);
+    turn.put_pieces(buffers, to_copy)
+}
+
+/// Sequential read of an in-place (image) file, cutting the stretch at `attr.size`.
+///
+/// Bare: counts of bytes, as [`Stretch::of`] takes them.
+fn read_in_place<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
@@ -155,7 +233,7 @@ fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
 fn copy<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: &Node<S>,
+    file: &Place<S>,
     stretch: Stretch,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> (usize, Result<(), Early>) {
@@ -200,13 +278,18 @@ pub(crate) fn left<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     open: &OpenFile<S>,
-    file: &Node<S>,
-    next: &Locked<Next, ObjectL, S>,
+    file: &Place<S>,
+    reads: &Reads<S>,
 ) -> Result<ControlNumber, Early> {
-    let size = attr(cx, me, open, file)?.size;
-    let here = next.with(&mut cx.at, |next, _| next.0);
-    let left = size.cast_signed().saturating_sub(here.get().cast_signed());
-    Ok(ControlNumber::new(left))
+    match reads {
+        Reads::InPlace(next) => {
+            let size = attr(cx, me, open, file)?.size;
+            let here = next.with(&mut cx.at, |next, _| next.0);
+            let left = size.cast_signed().saturating_sub(here.get().cast_signed());
+            Ok(ControlNumber::new(left))
+        }
+        Reads::Text(_) => Ok(ControlNumber::new(0)),
+    }
 }
 
 arguments! {
@@ -235,8 +318,8 @@ pub(crate) fn pread64<S: Sys>(
     }
     let whole = args.to.read()?;
     from.behind(whole.len() as u64).ok_or(Errno::EINVAL)?;
-    let (file, next) = match open.what() {
-        What::File(file, next) => (file, next),
+    let (file, reads) = match open.what() {
+        What::File(file, reads) => (file, reads),
         What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
@@ -245,8 +328,62 @@ pub(crate) fn pread64<S: Sys>(
         }
     };
     let (all, _) = split(whole, ByteCount::MAX);
-    let attr = attr(cx, me, &open, file)?;
-    let stretch = Stretch::of(&attr, from, whole.len(), all.len())?;
+    match reads {
+        Reads::InPlace(next) => pread_in_place(cx, me, (&open, file, next), from, whole.len(), all),
+        Reads::Text(state) => pread_text(cx, me, file, state, from, whole.len(), all),
+    }
+}
+
+/// Positional read of a made-up (generated text) file without moving its open position.
+///
+/// Per real Linux (`proc_walk`): `pread(0)` regenerates the text even if already buffered;
+/// `pread(offset > 0)` generates text once if not yet buffered, then slices from `offset`.
+///
+/// Bare: `asked` is the requested byte count.
+fn pread_text<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Place<S>,
+    state: &Mutex<TextState<S>, PositionL, S>,
+    from: Position,
+    asked: usize,
+    all: UserRange,
+) -> Result<ByteCount, Early> {
+    if asked == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    let (done, end) = in_turn(cx, me, state, |state, mut turn| {
+        let needs_text = state.shown.bytes().is_none()
+            || (from == Position::START && !wrong!(ASeekBackShowsTheOldText));
+        if needs_text {
+            file.fill(&mut turn, me, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))?;
+        }
+        let slice = state.shown.bytes().unwrap_or(&[]);
+        Ok::<_, Early>(copy_text_slice(
+            &mut turn,
+            slice,
+            from,
+            asked,
+            iter::once(all),
+        ))
+    })??;
+    so_far(done, end.map_err(|why| not_copied(cx, why).into()))
+}
+
+/// Positional read of an in-place (image) file, cutting the stretch at `attr.size`.
+///
+/// Bare: `asked` is the requested byte count.
+fn pread_in_place<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
+    from: Position,
+    asked: usize,
+    all: UserRange,
+) -> Result<ByteCount, Early> {
+    let attr = attr(cx, me, open, file)?;
+    let stretch = Stretch::of(&attr, from, asked, all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
         next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
@@ -279,10 +416,15 @@ pub(crate) fn lseek<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }
-        What::File(file, next) => {
-            let end = Position::new(attr(cx, me, &open, file)?.size);
-            Ok(next.with(&mut cx.at, |next, _| next.moves(whence, by, end))?)
-        }
+        What::File(file, reads) => match reads {
+            Reads::InPlace(next) => {
+                let end = Position::new(attr(cx, me, &open, file)?.size);
+                Ok(next.with(&mut cx.at, |next, _| next.moves(whence, by, end))?)
+            }
+            Reads::Text(state) => Ok(in_turn(cx, me, state, |state, _| {
+                state.pos.moves(whence, by, None)
+            })??),
+        },
         What::Folder(_, next) => Ok(in_turn(cx, me, next, |next, _| {
             next.moves(whence, by, None)
         })??),
