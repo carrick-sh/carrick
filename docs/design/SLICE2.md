@@ -742,6 +742,8 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 **`pipe/model.rs` tries this in every order,** with a pipe of 2 pages, about a thousand starts, a hole in a buffer, and a kill at any step. Whatever programs can come to must be possible on Linux too, where a turn is one step. It finds all three mistakes in the two older shapes. Linux's sleepers go by the pipe itself in it, and not by our signal, or it couldn't see a signal that is missing.
 
+**`tests/model/pipe.rs` runs the code itself under loom** (#5219): somebody closes an end, dies in line, only watches, or pauses beside the others. It has far fewer orders than the sketch, and shows that the code does the same where two CPUs meet.
+
 **Where this differs from Linux:**
 
 - **Whoever comes to the front looks,** so of two short sleepers both go, where Linux leaves the second one asleep. And a sleeper that was woken for a page goes behind the bytes of whoever was faster, if it fits there. On Linux it sleeps on. So some programs go on here that would sleep there.
