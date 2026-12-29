@@ -152,7 +152,8 @@ pub enum FileEnd {
     OtherKind,
     /// The transient entity behind a made-up node no longer exists.
     Gone,
-    /// The caller is not allowed to perform this operation on the node.
+    /// The caller is not permitted to perform this operation (`EPERM`), as distinct from a file's
+    /// access rights (`EACCES`).
     Perm,
 }
 /// Why a read to a program's memory came to nothing.

@@ -5226,6 +5226,10 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
                 let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+                assert!(
+                    matches!(read_text(at, p_syscall), Err(FileEnd::Perm)),
+                    "unknown asker must be refused with FileEnd::Perm on live /proc/<pid>/syscall"
+                );
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
                 let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();

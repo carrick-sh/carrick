@@ -729,9 +729,13 @@ fn a_woken_thread_says_running_in_proc_syscall() {
     };
     alone("cuts::a_woken_thread_says_running_in_proc_syscall", || {
         let mut one = OneByOne::on(linux_then(1));
+        // Sleeping child is in `READ` (0) with a0=0x100000003, a1=0x80000800, a2..a5=0x0,
+        // 12-hex-digit user sp (0x7fffffffff..), and 6-hex-digit pc (AT + step*Step::LEN): 65 bytes.
+        const SLEEP_LINE: usize =
+            "0 0x100000003 0x80000800 0x0 0x0 0x0 0x0 0x7fffffffff00 0x100000\n".len();
         assert!(
-            !run(&mut one, b"/proc/2/syscall\0", false, 8),
-            "sleeping child must report its call, not 8-byte running"
+            run(&mut one, b"/proc/2/syscall\0", false, SLEEP_LINE),
+            "sleeping child must report its exact {SLEEP_LINE}-byte syscall line"
         );
         assert!(
             run(&mut one, b"/proc/2/syscall\0", true, 8),

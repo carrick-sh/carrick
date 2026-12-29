@@ -4291,10 +4291,10 @@ impl<S: Sys> Family<S> {
     ) -> Result<ProcSyscall, Errno> {
         self.known.with(at, |known, at| {
             let checked = known.check_named(target).ok_or(Errno::ESRCH)?;
-            if let Some((asker_pid, _, _)) = asker
-                && checked.owner_pid != asker_pid
-                && !wrong!(ProcSyscallIgnoresMayLook)
-            {
+            let Some((asker_pid, asker_tid, call)) = asker else {
+                return Err(Errno::EPERM);
+            };
+            if checked.owner_pid != asker_pid && !wrong!(ProcSyscallIgnoresMayLook) {
                 let about = checked.owner.person.about().ok_or(Errno::ESRCH)?;
                 if !about.may_look(at) {
                     return Err(Errno::EPERM);
@@ -4316,9 +4316,7 @@ impl<S: Sys> Family<S> {
                             Err(Errno::ESRCH)
                         };
                     };
-                    if let Some((_, asker_tid, call)) = asker
-                        && checked.tid == asker_tid
-                    {
+                    if checked.tid == asker_tid {
                         return Ok(ProcSyscall::Waiting(call));
                     }
                     if wrong!(ProcSyscallAlwaysRunning) {
