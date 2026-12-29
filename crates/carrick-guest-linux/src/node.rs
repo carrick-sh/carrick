@@ -8,10 +8,14 @@ use crate::{
     load::Loader,
     signal::{self, AtWait},
 };
-use carrick_files::{Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, ReadEnd, TreeSize};
+use carrick_files::{
+    Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+};
 use carrick_linux_abi::Errno;
-use carrick_mem::{AccessError, Bytes, ImageBytes, MemObject, Ref, Sys, Transfer, UserRange};
-use carrick_sync::{At, Current, Top, Until};
+use carrick_mem::{
+    AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
+};
+use carrick_sync::{At, Current, Drain, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -24,10 +28,161 @@ impl<S: Sys> Clone for Node<S> {
     }
 }
 
-/// A folder's parent and its own name there.
+/// A folder's parent place and its own name there (crossing mount boundaries upward).
 pub(crate) struct Called<S: Sys> {
-    pub(crate) above: Node<S>,
+    pub(crate) above: Place<S>,
     pub(crate) name: Bytes<S>,
+}
+
+/// A node paired with the mount it was reached through, honoring fatal signals on every wait.
+#[repr(transparent)]
+pub(crate) struct Place<S: Sys>(carrick_files::Place<S>);
+impl<S: Sys> Clone for Place<S> {
+    fn clone(&self) -> Self {
+        Place(self.0.clone())
+    }
+}
+impl<S: Sys> Place<S> {
+    pub(crate) fn id(&self) -> FileId {
+        self.0.id()
+    }
+    pub(crate) fn same(&self, other: &Place<S>) -> bool {
+        self.0.same(&other.0)
+    }
+    pub(crate) fn node(&self) -> Node<S> {
+        Node(self.0.node().clone())
+    }
+    pub(crate) fn into_node(self) -> Node<S> {
+        Node(self.0.into_node())
+    }
+    pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
+        self.node().attr_by(by)
+    }
+    pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
+        self.node().target_by(by)
+    }
+    pub(crate) fn attr<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Attr, NodeEnd> {
+        self.node().attr(at, me)
+    }
+    pub(crate) fn whole_tree<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<TreeSize, NodeEnd> {
+        self.node().whole_tree(at, me)
+    }
+    pub(crate) fn target<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Bytes<S>, NodeEnd> {
+        self.node().target(at, me)
+    }
+    pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
+        self.0.node().object(at)
+    }
+    pub(crate) fn parent_in_tree<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Node<S>, NodeEnd> {
+        wait_file(at, me, |tok, current, until| {
+            self.0.node().parent(tok, current, until).map(Node)
+        })
+    }
+    pub(crate) fn list<W: AtWait<S>, B>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        after: Mark,
+        each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, NodeEnd> {
+        self.node().list(at, me, after, each)
+    }
+    /// Bare: byte offset into the file, and count of bytes read.
+    pub(crate) fn read<W: AtWait<S, Level = Top>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        from: u64,
+        to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+    ) -> Result<usize, NodeReadEnd> {
+        self.node().read(at, me, from, to)
+    }
+}
+
+/// Linux's handle on a container's mount table.
+#[repr(transparent)]
+pub(crate) struct Mounts<S: Sys>(carrick_files::Mounts<S>);
+impl<S: Sys> Pooled for Mounts<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        self.0.last(at)
+    }
+}
+impl<S: Sys> Mounts<S> {
+    pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
+        Mounts(carrick_files::Mounts::new(root.0, writable))
+    }
+    #[cfg(test)]
+    pub(crate) fn mount(
+        &mut self,
+        at: &mut At<'_, impl carrick_sync::MayAllocate>,
+        parent: Place<S>,
+        name: Name<'_>,
+        root: Node<S>,
+        writable: Writable,
+    ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
+        self.0.mount(at, parent.0, name, root.0, writable)
+    }
+    pub(crate) fn root(&self) -> Place<S> {
+        Place(self.0.root())
+    }
+    pub(crate) fn writable(&self, place: &Place<S>) -> Writable {
+        self.0.writable(&place.0)
+    }
+    pub(crate) fn lookup_by(
+        &self,
+        by: &mut impl Loader<S>,
+        folder: &Place<S>,
+        name: Name<'_>,
+    ) -> Result<Option<Place<S>>, FileEnd> {
+        by.file_wait(|at, me, until| {
+            self.0
+                .lookup(at, me, &folder.0, name, until_for_file(until))
+                .map(|found| found.map(Place))
+        })
+    }
+    pub(crate) fn parent_by(
+        &self,
+        by: &mut impl Loader<S>,
+        folder: &Place<S>,
+    ) -> Result<Place<S>, FileEnd> {
+        by.file_wait(|at, me, until| {
+            self.0
+                .parent(at, me, &folder.0, until_for_file(until))
+                .map(Place)
+        })
+    }
+    pub(crate) fn called_by(
+        &self,
+        by: &mut impl Loader<S>,
+        folder: &Place<S>,
+    ) -> Result<Option<Called<S>>, FileEnd> {
+        by.file_wait(|at, me, until| {
+            self.0
+                .called(at, me, &folder.0, until_for_file(until))
+                .map(|called| {
+                    called.map(|PlaceCalled { above, name }| Called {
+                        above: Place(above),
+                        name,
+                    })
+                })
+        })
+    }
 }
 
 /// Why a file operation failed after running through [`signal::wait_until_fatal`].
@@ -90,12 +245,12 @@ impl<S: Sys> Node<S> {
     pub(crate) fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage> {
         carrick_files::Node::root_of(image).map(Node)
     }
+    pub(crate) fn id(&self) -> FileId {
+        self.0.id()
+    }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
         Node(inner)
-    }
-    pub(crate) fn id(&self) -> FileId {
-        self.0.id()
     }
     pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
         self.0.object(at)
@@ -117,15 +272,6 @@ impl<S: Sys> Node<S> {
     ) -> Result<TreeSize, NodeEnd> {
         wait_file(at, me, |tok, current, until| {
             self.0.whole_tree(tok, current, until)
-        })
-    }
-    pub(crate) fn parent<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-    ) -> Result<Node<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.parent(tok, current, until).map(Node)
         })
     }
     pub(crate) fn target<W: AtWait<S>>(
@@ -190,30 +336,6 @@ impl<S: Sys> Node<S> {
 
     pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
         by.file_wait(|at, me, until| self.0.attr(at, me, until_for_file(until)))
-    }
-    pub(crate) fn lookup_by(
-        &self,
-        by: &mut impl Loader<S>,
-        name: Name<'_>,
-    ) -> Result<Option<Node<S>>, FileEnd> {
-        by.file_wait(|at, me, until| {
-            self.0
-                .lookup(at, me, name, until_for_file(until))
-                .map(|found| found.map(Node))
-        })
-    }
-    pub(crate) fn called_by(&self, by: &mut impl Loader<S>) -> Result<Option<Called<S>>, FileEnd> {
-        by.file_wait(|at, me, until| {
-            self.0.called(at, me, until_for_file(until)).map(|called| {
-                called.map(|carrick_files::Called { above, name }| Called {
-                    above: Node(above),
-                    name,
-                })
-            })
-        })
-    }
-    pub(crate) fn parent_by(&self, by: &mut impl Loader<S>) -> Result<Node<S>, FileEnd> {
-        by.file_wait(|at, me, until| self.0.parent(at, me, until_for_file(until)).map(Node))
     }
     pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
         by.file_wait(|at, me, until| self.0.target(at, me, until_for_file(until)))
