@@ -182,6 +182,10 @@ pub fn trace(ram: &GuestRam, record: &BootRecord) -> Vec<Vec<Noted>> {
         .collect()
 }
 fn latest(ring: &TraceRing) -> RingRead {
+    latest_while(ring, || {})
+}
+/// `meanwhile` happens between the look at the notes and the second look at how many there are.
+fn latest_while(ring: &TraceRing, meanwhile: impl FnOnce()) -> RingRead {
     /// We may see a note before we see that `next` has gone up, because a CPU's stores may become visible in another order. No
     /// CPU has as many of them on their way as these notes have.
     const EARLY: u64 = 128;
@@ -203,6 +207,7 @@ fn latest(ring: &TraceRing) -> RingRead {
         }))
     };
     let mut notes: Vec<_> = (next.saturating_sub(all)..next).filter_map(note).collect();
+    meanwhile();
     // What we have read was there before this says how far the CPU has come.
     fence(Acquire);
     let mut made = ring.next.load(Relaxed);
@@ -212,6 +217,9 @@ fn latest(ring: &TraceRing) -> RingRead {
     }
     if notes.is_empty() && wrong!(AFastCpuDidNothing) {
         made = 0
+    }
+    if wrong!(NobodySawItGoOn) {
+        made = next
     }
     RingRead { made, notes }
 }
@@ -236,4 +244,35 @@ fn one_each<'a, T: Atomics + 'a>(
     let places = (0..index(len)).step_by(size_of::<T>());
     let each = places.map(move |at| all.view(at).expect(OURS));
     (0..).map(CpuId).zip(each)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RAM_BASE;
+
+    fn note(ring: &TraceRing, numbers: std::ops::Range<u64>) {
+        for number in numbers {
+            let entry = &ring.entries[number as usize % ring.entries.len()];
+            entry.event.store(Event::EnterUser as u32, Relaxed);
+            ring.next.store(number + 1, Release);
+        }
+    }
+    /// The CPU makes notes just while somebody reads them.
+    #[test]
+    fn a_cpu_that_goes_on_is_seen() {
+        let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
+        let all = ram.bytes(RAM_BASE, size_of::<TraceRing>() as u64).unwrap();
+        let ring: &TraceRing = all.view(0).unwrap();
+        let numbers = |read: &RingRead| read.notes.iter().map(Note::number).collect::<Vec<_>>();
+        note(ring, 0..3);
+        let read = latest_while(ring, || note(ring, 3..5));
+        assert_eq!(numbers(&read), [0, 1, 2]);
+        assert_eq!(read.made, 5, "it made two more while we read");
+        // Once round the ring. So nobody knows whether what we read was whole.
+        let round = ring.entries.len() as u64;
+        let read = latest_while(ring, || note(ring, 5..5 + round));
+        assert_eq!(numbers(&read), []);
+        assert_eq!(read.made, 5 + round, "it made a whole round while we read");
+    }
 }

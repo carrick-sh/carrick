@@ -1,7 +1,7 @@
 //! What a machine leaves behind. Its CPUs are host code that does what a dying kernel does.
 use carrick_machine::*;
 use carrick_wire::{
-    Atomics, BootRecord, Count, CrashRecord, Cursor, EndOfSleep, Event, SlotId, TraceRing,
+    Atomics, BootRecord, Count, CrashRecord, Cursor, EndOfSleep, Event, SLOTS, SlotId, TraceRing,
 };
 use std::{
     fmt::Write,
@@ -370,13 +370,7 @@ fn has_line(all: &str, line: &str) {
     )
 }
 fn json(stood: Stand) -> String {
-    let wreck = Wreck {
-        why: "".into(),
-        crashes: Vec::new(),
-        registers: Vec::new(),
-        stood: Some(stood),
-    };
-    wreck.json()
+    stood.json("")
 }
 fn has(all: &str, part: &str) {
     assert!(all.contains(part), "nobody says {part:?}: {all}")
@@ -396,7 +390,7 @@ fn it_says_that_an_old_alarm_ended_a_sleep() {
         &all,
         "cpu 0 is in a program, by its last note, 5990us old. As far as we can see, its last sleep was ended by its own alarm, 6000us ago",
     );
-    has_line(&all, "cpu 1 has never made a note");
+    has_line(&all, "cpu 1: its ring says that it never made a note");
     has_line(
         &all,
         "cpu 0, the last notes that we have, and how old they are: 9000us Idle(thread 7, 0x10) 6000us Switch(thread 7, 0x10, its sleep ended by its own alarm) 5990us EnterUser(thread 7, 0x10)",
@@ -418,7 +412,7 @@ fn it_says_that_nobody_heard_the_bell() {
     );
     has_line(
         &all,
-        "the kernel rang 1 time, and we heard 0: a bell is lost, or just on its way",
+        "the kernel rang 1 time, and we heard 0: a bell is lost or just on its way, or the count is wrong",
     );
     has_line(
         &all,
@@ -439,9 +433,9 @@ fn a_bell_that_we_heard_early_isnt_lost() {
     let all = stood(2, 3, Vec::new()).to_string();
     has_line(
         &all,
-        "the kernel rang 2 times, and we heard 3: it rang while we looked, or it doesn't count each one",
+        "the kernel rang 2 times, and we heard 3: it rang while we looked, or the count is wrong",
     );
-    has_line(&all, "no CPU has ever made a note");
+    has_line(&all, "every ring says that its CPU never made a note");
 }
 /// 30 notes with two sleeps that ended differently, and a counter that isn't as fast as the clock.
 #[test]
@@ -520,7 +514,7 @@ fn it_tells_what_it_couldnt_read() {
     has_line(&all, "cpu 0: none of its 60942574 notes");
     has_line(
         &all,
-        "cpu 1: nobody knows what it does. The last note that we have, number 5, says 0xbad, and there is no such event. No note that we have says what ended a sleep",
+        "cpu 1: nobody knows what it does. The last note that we have, number 5, says 0xbad, and there is no such event. Nobody knows what ended its last sleep, because note 5 makes no sense",
     );
     has_line(
         &all,
@@ -635,6 +629,87 @@ fn it_says_what_each_cpu_does() {
         );
     }
 }
+/// The strange note is neither the last one nor the first. It may be the one that says what ended the sleep.
+#[test]
+fn a_strange_note_hides_what_ended_a_sleep() {
+    let host = EndOfSleep::HOST.0.into();
+    let ram = ram();
+    let ring: &TraceRing = own(&ram, record().trace, DYING);
+    let events = [Event::Switch, Event::Idle, Event::Idle, Event::Switch];
+    for (number, event) in (0..).zip(events) {
+        note(ring, number);
+        ring.entries[number as usize]
+            .event
+            .store(event as u32, Relaxed);
+    }
+    ring.entries[0].b.store(host, Relaxed);
+    ring.entries[2].event.store(0xbad, Relaxed);
+    let read_it = rings(&ram, &record()).remove(DYING.0 as usize);
+    let numbers: Vec<_> = read_it.notes.iter().map(Note::number).collect();
+    assert_eq!(
+        numbers,
+        [0, 1, 2, 3],
+        "each has its place, also a strange one"
+    );
+    assert_eq!(read_it.notes[2].known(), None);
+
+    let stood = stood_so(1, 1, 1_000_000, [read_it, read(Vec::new())]);
+    let all = stood.to_string();
+    has(
+        &all,
+        "\ncpu 0 is in the kernel, by its last note, 9997us old. Nobody knows what ended its last sleep, because note 2 makes no sense\n",
+    );
+    has(
+        &all,
+        " 9999us Idle(thread 1, 0x1) (number 2 says 0xbad, and there is no such event) 9997us Switch(",
+    );
+    // Nothing else is missing, and that is enough.
+    has(
+        &all,
+        "\nthe last note of all that we could read is 9997us old",
+    );
+    has(
+        &json(stood),
+        r#""last_note":"known","does":"kernel","last_note_us":9997,"sleep_ended_by":null,"sleep_ended":null,"sleep_ended_us":null}"#,
+    );
+}
+/// One CPU's clock is wrong. What the other one says is still there.
+#[test]
+fn a_clock_in_the_future_hides_nobody() {
+    let alarm = EndOfSleep::ALARM.0.into();
+    let good = read(vec![noted(0, 9_000, Event::EnterUser, 0)]);
+    let bad = read(vec![noted(0, 10_500, Event::Switch, alarm)]);
+    let all = stood_so(1, 1, 1_000_000, [good, bad]).to_string();
+    has(
+        &all,
+        "\nthe last note of all that isn't from the future is 1000us old: 0x2328,",
+    );
+    has_line(
+        &all,
+        "notes from the future: 1, so a clock or a ring is wrong",
+    );
+    has(
+        &all,
+        "its last sleep was ended by its own alarm, 500us in the future\n",
+    );
+}
+/// A ring holds as many as there are slots, and not one more.
+#[test]
+fn a_ring_holds_no_more_than_there_are_slots() {
+    let most = SLOTS as u32;
+    let mut stood = stood(1, 1, Vec::new());
+    let kernel = stood.kernel.as_mut().expect("there is one");
+    (kernel.cpus[0].requests, kernel.cpus[0].answers) = (most, most + 1);
+    has_line(
+        &stood.to_string(),
+        &format!(
+            "cpu 0: {most} requests that we haven't taken, nobody knows how many answers that it hasn't taken (its ring says {}, so it moved while we looked, or is broken)",
+            most + 1
+        ),
+    );
+    let want = format!(r#"{{"cpu":0,"requests":{most},"answers":null}}"#);
+    has(&json(stood), &want);
+}
 /// A broken kernel may have written anything.
 #[test]
 fn it_says_what_cant_be() {
@@ -644,9 +719,18 @@ fn it_says_what_cant_be() {
     let all = stood.to_string();
     has_line(
         &all,
-        "cpu 1: nobody knows how many requests that we haven't taken (the ring says 4294967295, and is broken), 0 answers that it hasn't taken",
+        "cpu 1: nobody knows how many requests that we haven't taken (its ring says 4294967295, so it moved while we looked, or is broken), 0 answers that it hasn't taken",
     );
-    has(&all, "\ncpu 0 sleeps, by its last note, -3us old");
+    has(
+        &all,
+        "\ncpu 0 sleeps, by its last note, which is 3us in the future. ",
+    );
+    has(&all, " 3us in the future Idle(thread 7, 0x10)");
+    has_line(&all, "no note that we could read is from before now");
+    has_line(
+        &all,
+        "notes from the future: 1, so a clock or a ring is wrong",
+    );
     let json = json(stood);
     has(&json, r#"{"cpu":1,"requests":null,"answers":0}"#);
     has(&json, r#""does":"sleep","last_note_us":-3,"#);
@@ -679,8 +763,15 @@ fn the_json_has_one_form() {
         r#"{"cpu":1,"notes":[]}]}"#
     );
     assert_eq!(wreck.json(), want);
+    let early = wreck.stood.as_ref().expect("there is one").json("not yet");
+    let starts = r#"{"form":1,"why":"not yet","crashes":null,"registers":null,"programs":["program 1: Loaded"],"requests":{"#;
+    assert!(early.starts_with(starts), "nobody has looked yet: {early}");
     wreck.stood = None;
-    let ends = r#""programs":[],"requests":null,"cpus":null,"flight":null}"#;
+    wreck.crashes.clear();
+    wreck.registers.clear();
+    let none = r#""crashes":[],"registers":null,"#;
+    has(&wreck.json(), none);
+    let ends = r#""programs":null,"requests":null,"cpus":null,"flight":null}"#;
     assert!(wreck.json().ends_with(ends), "{}", wreck.json());
 }
 /// A CPU writes on and on, and we look until it has written over what we were reading a thousand times.

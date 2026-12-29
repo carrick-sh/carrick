@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, MapError,
-    Noted, Roster, Stand, Start, VmConfig, Wreck, wall_at_zero,
+    Noted, Roster, Start, VmConfig, Wreck, wall_at_zero,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
 use std::{
@@ -197,14 +197,9 @@ impl Watched {
             return says("the machine has gone".into());
         };
         // Each thing that it says ends with a line of JSON, for a program. This one is all there is if a CPU doesn't leave.
-        let early = Wreck {
-            why: "as it stood before we asked its CPUs to leave".into(),
-            crashes: Vec::new(),
-            registers: Vec::new(),
-            stood: Some(up.link.stands()),
-        };
-        let stood = early.stood.iter().map(Stand::to_string);
-        says(stood.chain([early.json()]).collect::<Vec<_>>().join("\n"));
+        let stood = up.link.stands();
+        let json = stood.json("as it stood before we asked its CPUs to leave");
+        says(format!("{stood}\n{json}"));
         let why = Machine(up).give_up();
         let Error::Kernel(wreck) = &why else {
             return says(why.to_string());

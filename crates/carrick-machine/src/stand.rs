@@ -50,7 +50,8 @@ pub struct Owed {
 pub struct CpuStood {
     /// Which one.
     pub cpu: CpuId,
-    /// How many of its requests the host hasn't taken, as its ring says. If that is more than there can be, the ring is broken.
+    /// How many of its requests the host hasn't taken, as its ring says. If that is more than there can be, the ring moved
+    /// while we looked, or it's broken.
     ///
     /// Bare: a count, as `answers`.
     pub requests: u32,
@@ -149,9 +150,34 @@ impl Ended {
 /// Bare: a broken kernel's times fit into no duration.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Age(i128);
+impl Age {
+    fn is_to_come(self) -> bool {
+        self.0 < 0
+    }
+    fn old(self) -> String {
+        if self.is_to_come() {
+            format!("which is {self}")
+        } else {
+            format!("{self} old")
+        }
+    }
+    fn ago(self) -> String {
+        if self.is_to_come() {
+            self.to_string()
+        } else {
+            format!("{self} ago")
+        }
+    }
+}
 impl Display for Age {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}us", self.0)
+        let us = self.0.unsigned_abs();
+        let when = if self.is_to_come() {
+            " in the future"
+        } else {
+            ""
+        };
+        write!(f, "{us}us{when}")
     }
 }
 impl KernelStood {
@@ -164,10 +190,16 @@ impl KernelStood {
         };
         Age(us(self.now.0).saturating_sub(us(time)))
     }
-    /// The youngest note of all that we could read.
-    fn latest(&self) -> Option<&Noted> {
+    /// All that we could read, of every CPU.
+    fn known(&self) -> impl Iterator<Item = &Noted> {
         let all = self.cpus.iter().flat_map(|cpu| &cpu.ring.notes);
-        all.filter_map(Note::known).max_by_key(|note| note.time)
+        all.filter_map(Note::known)
+    }
+    /// The youngest of those, but for any whose time is still to come: one broken clock mustn't hide what the others say.
+    fn latest(&self) -> Option<&Noted> {
+        let all = self.known();
+        let all = all.filter(|note| !self.age(note.time).is_to_come());
+        all.max_by_key(|note| note.time)
     }
 }
 impl RingRead {
@@ -182,20 +214,30 @@ impl RingRead {
         let from = self.notes.len().saturating_sub(NOTES);
         self.notes.get(from..).unwrap_or_default()
     }
-    /// Its last sleep that is over, as far as these say: the first note after it, and what that has.
-    fn last_sleep(&self) -> Option<(&Noted, Ended)> {
-        let all = self.notes.iter().rev().filter_map(Note::known);
-        let mut all = all
-            .filter(|note| matches!(note.event, Event::Switch | Event::Idle))
-            .peekable();
-        while let Some(note) = all.next() {
-            let slept = all.peek().is_some_and(|before| before.event == Event::Idle);
-            // If it slept and the note has nothing, we say that. The sleep before that one is another.
-            if let Some(end) = Ended::by(note).or(slept.then_some(Ended(0))) {
-                return Some((note, end));
+    /// Its last sleep that is over, as far as these say.
+    fn last_sleep(&self) -> LastSleep<'_> {
+        // It has nothing about a sleep. If the CPU slept before it, that says something too.
+        let mut after: Option<&Noted> = None;
+        for note in self.notes.iter().rev() {
+            let note = match note {
+                Note::Known(note) => note,
+                Note::Strange { number, .. } if !wrong!(ASleepBehindAStrangeNote) => {
+                    return LastSleep::NobodyKnows { strange: *number };
+                }
+                Note::Strange { .. } => continue,
+            };
+            if !matches!(note.event, Event::Switch | Event::Idle) {
+                continue;
             }
+            if let (Some(after), Event::Idle) = (after, note.event) {
+                return LastSleep::Over(after, Ended(0));
+            }
+            if let Some(end) = Ended::by(note) {
+                return LastSleep::Over(note, end);
+            }
+            after = Some(note)
         }
-        None
+        LastSleep::NotThere
     }
     /// For a program: what we know of its last note.
     fn last_is(&self) -> &'static str {
@@ -204,6 +246,25 @@ impl RingRead {
             Some(Note::Strange { .. }) => "strange",
             None if self.made == 0 => "never",
             None => "unread",
+        }
+    }
+}
+/// What a CPU's notes say about its last sleep that is over.
+enum LastSleep<'a> {
+    /// The first note after it, and what that has.
+    Over(&'a Noted, Ended),
+    /// This note makes no sense, and it may have been the one that said it.
+    ///
+    /// Bare: a note's number, as in [`Noted`].
+    NobodyKnows { strange: u64 },
+    /// None of them says anything about one.
+    NotThere,
+}
+impl<'a> LastSleep<'a> {
+    fn over(self) -> Option<(&'a Noted, Ended)> {
+        match self {
+            LastSleep::Over(note, end) => Some((note, end)),
+            LastSleep::NobodyKnows { .. } | LastSleep::NotThere => None,
         }
     }
 }
@@ -234,10 +295,10 @@ impl Display for Stand {
             kernel.heard
         )?;
         if kernel.rang > kernel.heard {
-            f.write_str(": a bell is lost, or just on its way")?;
+            f.write_str(": a bell is lost or just on its way, or the count is wrong")?;
         }
         if kernel.rang < kernel.heard {
-            f.write_str(": it rang while we looked, or it doesn't count each one")?;
+            f.write_str(": it rang while we looked, or the count is wrong")?;
         }
         for Owed { slot, asked } in &kernel.owed {
             let asked = asked.as_deref();
@@ -257,7 +318,7 @@ impl Display for Stand {
             let both = both.map(|(says, what)| match in_ring(says) {
                 Some(count) => format!("{count} {what}"),
                 None => {
-                    format!("nobody knows how many {what} (the ring says {says}, and is broken)")
+                    format!("nobody knows how many {what} (its ring says {says}, so it moved while we looked, or is broken)")
                 }
             });
             write!(f, "\ncpu {n}: {}", both.join(", "))?;
@@ -267,7 +328,7 @@ impl Display for Stand {
             let (CpuId(n), made, since) = (cpu, ring.made, ring.since());
             match ring.notes.last() {
                 None if made == 0 => {
-                    write!(f, "\ncpu {n} has never made a note")?;
+                    write!(f, "\ncpu {n}: its ring says that it never made a note")?;
                     continue;
                 }
                 None => {
@@ -282,43 +343,65 @@ impl Display for Stand {
                     "\ncpu {n}: nobody knows what it does. The last note that we have, number {number}, says {event:#x}, and there is no such event"
                 )?,
                 Some(Note::Known(last)) => {
-                    let (does, age) = (Does::of(last.event).words(), kernel.age(last.time));
+                    let (does, age) = (Does::of(last.event).words(), kernel.age(last.time).old());
                     let which = if since == 0 {
                         "its last note"
                     } else {
                         "the last note that we have"
                     };
-                    write!(f, "\ncpu {n} {does}, by {which}, {age} old")?
+                    write!(f, "\ncpu {n} {does}, by {which}, {age}")?
                 }
             }
             if since > 0 {
                 write!(f, ". It has made {since} more since")?;
             }
             match ring.last_sleep() {
-                Some((note, end)) => write!(
+                LastSleep::Over(note, end) => write!(
                     f,
-                    ". As far as we can see, its last sleep was ended by {}, {} ago",
+                    ". As far as we can see, its last sleep was ended by {}, {}",
                     end.words(),
-                    kernel.age(note.time)
+                    kernel.age(note.time).ago()
                 )?,
-                None => f.write_str(". No note that we have says what ended a sleep")?,
+                LastSleep::NobodyKnows { strange } => write!(
+                    f,
+                    ". Nobody knows what ended its last sleep, because note {strange} makes no sense"
+                )?,
+                LastSleep::NotThere => {
+                    f.write_str(". No note that we have says what ended a sleep")?
+                }
             }
         }
         f.write_str("\n::flight")?;
         let all_read = kernel.cpus.iter().all(|CpuStood { ring, .. }| {
             ring.since() == 0 && ring.notes.iter().all(|note| note.known().is_some())
         });
+        let to_come = |note: &Noted| kernel.age(note.time).is_to_come();
+        let to_come = kernel.known().filter(|note| to_come(note)).count();
         match kernel.latest() {
             Some(note) => write!(
                 f,
-                "\nthe last note of all{} is {} old: {:#x}, by a counter that makes {} ticks a second",
+                "\nthe last note of all{}{} is {}: {:#x}, by a counter that makes {} ticks a second",
                 if all_read { "" } else { " that we could read" },
-                kernel.age(note.time),
+                if to_come == 0 {
+                    ""
+                } else {
+                    " that isn't from the future"
+                },
+                kernel.age(note.time).old(),
                 note.time,
                 kernel.counter_hz
             )?,
-            None if all_read => f.write_str("\nno CPU has ever made a note")?,
+            None if to_come > 0 => {
+                f.write_str("\nno note that we could read is from before now")?
+            }
+            None if all_read => f.write_str("\nevery ring says that its CPU never made a note")?,
             None => f.write_str("\nthere are notes, and we could read none")?,
+        }
+        if to_come > 0 {
+            write!(
+                f,
+                "\nnotes from the future: {to_come}, so a clock or a ring is wrong"
+            )?
         }
         for CpuStood { cpu, ring, .. } in &kernel.cpus {
             let CpuId(n) = cpu;
@@ -427,15 +510,42 @@ impl Wreck {
     /// Times are in microseconds before now. Numbers of threads and addresses are texts, in hexadecimal.
     ///
     /// Of each CPU, `notes` says how many it has made, and `unread` how many of them came after the last one that we have. `last_note` is
-    /// `never` if it has made none, `unread` if we could read none, `strange` if nobody understands it, and else `known`. Only then
+    /// `never` if its ring says that it has made none, `unread` if we could read none, `strange` if nobody understands it, and else `known`. Only then
     /// `does` is `sleep`, `program`, `kernel` or `fatal`. If anything in `sleep_ended`, the number in the kernel's note, is unknown,
-    /// `sleep_ended_by` is `["unknown"]`. It's `[]` if the CPU slept and didn't note what ended that. It's `null` if no note that we have says it, which doesn't mean that the CPU never slept.
+    /// `sleep_ended_by` is `["unknown"]`. It's `[]` if the CPU slept and didn't note what ended that. It's `null` if
+    /// no note that we have says it, or if one of them makes no sense and may have said it. That doesn't mean that the CPU never slept.
+    ///
+    /// `registers` is `null` if nobody read any. `programs` is `null` if nobody looked how the machine stood. If somebody did and `requests`
+    /// is `null`, there was no kernel yet.
     pub fn json(&self) -> String {
-        let mut json = Json(String::new());
-        json.raw("{\"form\":1,\"why\":");
-        json.text(&self.why);
-        json.raw(",\"crashes\":");
-        json.all(&self.crashes, |json, crash: &Crash| {
+        let registers = Some(&self.registers[..]).filter(|all| !all.is_empty());
+        json(
+            &self.why,
+            Some(&self.crashes),
+            registers,
+            self.stood.as_ref(),
+        )
+    }
+}
+impl Stand {
+    /// As [`Wreck::json`], before anybody has looked for a crash or read a register. So both are `null`.
+    pub fn json(&self, why: &str) -> String {
+        json(why, None, None, Some(self))
+    }
+}
+/// `None` is what nobody has looked for.
+fn json(
+    why: &str,
+    crashes: Option<&[Crash]>,
+    registers: Option<&[(CpuId, RegisterFile)]>,
+    stood: Option<&Stand>,
+) -> String {
+    let mut json = Json(String::new());
+    json.raw("{\"form\":1,\"why\":");
+    json.text(why);
+    json.raw(",\"crashes\":");
+    json.or_null(crashes, |json, all| {
+        json.all(all, |json, crash: &Crash| {
             json.raw(format_args!("{{\"cpu\":{},\"thread\":", crash.cpu.0));
             json.hex(crash.thread);
             json.raw(",\"why\":");
@@ -443,9 +553,11 @@ impl Wreck {
             json.raw(",\"site\":");
             json.all(crash.site, Json::hex);
             json.raw("}")
-        });
-        json.raw(",\"registers\":");
-        json.all(&self.registers, |json, (cpu, RegisterFile(all))| {
+        })
+    });
+    json.raw(",\"registers\":");
+    json.or_null(registers, |json, all| {
+        json.all(all, |json, (cpu, RegisterFile(all))| {
             json.raw(format_args!("{{\"cpu\":{},\"all\":{{", cpu.0));
             for (n, (name, value)) in all.iter().enumerate() {
                 if n > 0 {
@@ -456,18 +568,19 @@ impl Wreck {
                 json.hex(*value)
             }
             json.raw("}}")
-        });
-        json.raw(",\"programs\":");
-        let programs = self.stood.iter().flat_map(|stood| &stood.programs);
-        json.all(programs, |json, line| json.text(line));
-        let kernel = self.stood.as_ref().and_then(|stood| stood.kernel.as_ref());
-        match kernel {
-            Some(kernel) => kernel.json(&mut json),
-            None => json.raw(",\"requests\":null,\"cpus\":null,\"flight\":null"),
-        }
-        json.raw("}");
-        json.0
+        })
+    });
+    json.raw(",\"programs\":");
+    json.or_null(stood, |json, stood| {
+        json.all(&stood.programs, |json, line| json.text(line))
+    });
+    let kernel = stood.and_then(|stood| stood.kernel.as_ref());
+    match kernel {
+        Some(kernel) => kernel.json(&mut json),
+        None => json.raw(",\"requests\":null,\"cpus\":null,\"flight\":null"),
     }
+    json.raw("}");
+    json.0
 }
 impl KernelStood {
     fn json(&self, json: &mut Json) {
@@ -499,7 +612,7 @@ impl KernelStood {
             json.or_null(last, |json, last| json.text(Does::of(last.event).name()));
             json.raw(",\"last_note_us\":");
             json.or_null(last, |json, last| json.number(self.age(last.time).0));
-            let sleep = ring.last_sleep();
+            let sleep = ring.last_sleep().over();
             json.ended_by(sleep.map(|(_, end)| end));
             json.raw(",\"sleep_ended\":");
             json.or_null(sleep, |json, (_, end)| json.hex(end.0));
