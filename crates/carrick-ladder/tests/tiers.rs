@@ -209,6 +209,11 @@ fn our_own_list_leaves_out_what_is_sensitive() {
         "crates/carrick-guest-linux/src/files.rs",
         "crates/carrick-guest-linux/src/paths.rs",
         "crates/carrick-guest-linux/src/prctl.rs",
+        // Models of who waits for whom, which are tests here.
+        "crates/carrick-guest-linux/tests/model/family.rs",
+        "crates/carrick-guest-linux/tests/model/groups.rs",
+        "crates/carrick-guest-linux/tests/model/main.rs",
+        "crates/carrick-guest-linux/tests/model/names.rs",
         "crates/carrick-ladder/tests/limits.rs",
         "crates/carrick-ladder/tests/plant.rs",
         "crates/carrick-ladder/tests/tiers.rs",
@@ -450,7 +455,14 @@ fn the_workflow_does_what_the_script_says() {
     assert_eq!(text, ["documents"]);
     assert_eq!(
         quick,
-        ["lint", "checks", "mistakes", "native-arm64", "records"]
+        [
+            "lint",
+            "checks",
+            "mistakes",
+            "native-arm64",
+            "guest-arm64",
+            "records"
+        ]
     );
     assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
     assert_eq!(last, ["limits"]);

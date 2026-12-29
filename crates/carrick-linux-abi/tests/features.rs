@@ -104,7 +104,28 @@ fn each_call_is_its_features() {
             placed.push(call);
         }
     }
-    assert_eq!(placed, [Call::Socket, Call::Getpeername, Call::Rseq]);
+    // In the order of x86-64's numbers.
+    let has_a_place = [
+        Call::Socket,
+        Call::Getpeername,
+        Call::EpollCreate,
+        Call::EpollWait,
+        Call::EpollCtl,
+        Call::EpollPwait,
+        Call::Signalfd,
+        Call::TimerfdCreate,
+        Call::Eventfd,
+        Call::TimerfdSettime,
+        Call::TimerfdGettime,
+        Call::Signalfd4,
+        Call::Eventfd2,
+        Call::EpollCreate1,
+        Call::Rseq,
+        Call::PidfdSendSignal,
+        Call::PidfdOpen,
+        Call::EpollPwait2,
+    ];
+    assert_eq!(placed, has_a_place);
 }
 
 /// Each number beside the `libc` crate's, for the CPU that this runs on.

@@ -1,0 +1,37 @@
+{
+  "program": "faults",
+  "arch": "aarch64",
+  "program_sha256": "a015aa20d398ce8f0ca7437a2882333528aba737e5e17f618e451440db5130cf",
+  "args": [
+    "instructions"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3607,
+  "stdout_sha256": "018ab06350934d39e04fc3a7e2789be14bed564cddba2af301d55e3cc2a0faf9",
+  "stdout": "an address in neither half\n  it reads\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 0\n  it writes\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 1\n        a write 1\nthe top byte of an address\n  memory that is there\n    it goes on\n  nothing is there\n    signal 11\n      code 1\n      errno 0\n      si_addr: what it has touched, without the top byte\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched, without the top byte\n      a syndrome. Its class 36\n        why 1\n        a write 0\ninstructions that are not for programs\n  it asks for SCTLR_EL1\n    signal 4\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\n  HLT\n    signal 4\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\nalignment\n  LDXR, over a border of sixteen bytes\n    signal 7\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 8\n        a write 0\n  STLR, over a border of sixteen bytes\n    signal 7\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: what it has touched\n      a syndrome. Its class 36\n        why 8\n        a write 1\n  a stack pointer that isn't a multiple of 16\n    signal 7\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      a syndrome. Its class 38\n        the rest 0\n  an instruction at an odd address\n    signal 7\n      code 1\n      errno 0\n      si_addr: what it has touched\n      the rest is 0 1\n      the program counter: what it has touched\n      the fault's address in the context: 0\n      a syndrome. Its class 34\n        the rest 0\nwhole numbers\n  a division by 0\n    it goes on\nothers\n  an instruction that doesn't exist\n    signal 4\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\n  BRK 0\n    signal 5\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\n  BRK 1000\n    signal 5\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\na handler has mended a page, and then comes another fault\n  an instruction that doesn't exist\n    signal 4\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      the fault's address in the context: 0\n      no syndrome\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c3dc08c1f633c994f1d2d8c3661fa86cefd97848b8ba8d97ffd89b2446813291",
+    "noticed": [
+      64,
+      134,
+      135,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

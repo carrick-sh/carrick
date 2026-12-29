@@ -1191,3 +1191,329 @@ fn every_file_op_waits_and_hears_a_kill() {
         });
     })
 }
+
+/// Mounting one image on a folder of another crosses downward on lookup and upward on `..` and
+/// `called` (catches `DotsStayInTheMount`).
+#[test]
+fn a_mount_crosses_both_ways() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+        p.file(&at("/sub/outer.txt"), ABOUT, here(b"outer"))
+            .unwrap();
+    });
+    let inner = packed(|p| {
+        p.file(&at("/inner.txt"), ABOUT, here(b"inner")).unwrap();
+    });
+    in_the_kernel("a_mount_crosses_both_ways", |cx| {
+        let outer_root = root_of(&outer);
+        let inner_root = root_of(&inner);
+        let mut mounts = Mounts::new(outer_root, Writable::No);
+        let top = mounts.root();
+        let m_nr = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                inner_root,
+                Writable::Yes,
+            )
+            .expect("mount");
+        assert_eq!(mounts.count(), 2);
+        assert_eq!(mounts.writable(&top), Writable::No);
+
+        // Downward crossing: lookup("sub") enters inner image's root.
+        let sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .expect("lookup sub")
+            .expect("sub exists");
+        assert_eq!(sub.mount(), m_nr);
+        assert_eq!(mounts.writable(&sub), Writable::Yes);
+        let inside = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &sub,
+                Name::new(b"inner.txt").unwrap(),
+                Until::default(),
+            )
+            .expect("lookup inner")
+            .expect("inner.txt exists");
+        assert_eq!(cx.look_at(inside.node(), 0, 16).unwrap(), b"inner");
+        assert!(
+            mounts
+                .lookup(
+                    cx.at,
+                    cx.me,
+                    &sub,
+                    Name::new(b"outer.txt").unwrap(),
+                    Until::default(),
+                )
+                .unwrap()
+                .is_none(),
+            "outer.txt is hidden under mount"
+        );
+
+        // Upward crossing: parent("..") and called() cross back out of mount into outer's root.
+        let back = mounts
+            .parent(cx.at, cx.me, &sub, Until::default())
+            .expect("parent of mount root");
+        assert!(back.same(&top), "parent crosses up out of mount");
+
+        let called = mounts
+            .called(cx.at, cx.me, &sub, Until::default())
+            .expect("called of mount root")
+            .expect("called crosses up out of mount");
+        assert!(
+            called.above.same(&top),
+            "called.above crosses up out of mount"
+        );
+        assert_eq!(&*called.name, b"sub");
+    });
+}
+
+/// No mistake: mount matching by `(parent_place, name)` is structural in `Mounts::mounted_on`.
+/// Mounting on one hard link of a file does not cover another hard link with the same `FileId`.
+#[test]
+fn a_mount_is_by_folder_and_name_not_file_id() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/dir"), ABOUT).unwrap();
+        p.file(&at("/dir/a"), ABOUT, here(b"orig")).unwrap();
+        p.same_file(&at("/dir/b"), &at("/dir/a")).unwrap();
+    });
+    let over = packed(|p| {
+        p.file(&at("/only"), ABOUT, here(b"over")).unwrap();
+    });
+    in_the_kernel("a_mount_is_by_folder_and_name_not_file_id", |cx| {
+        let mut mounts = Mounts::new(root_of(&outer), Writable::No);
+        let top = mounts.root();
+        let dir = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"dir").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        // Verify /dir/a and /dir/b share the exact same FileId before mounting.
+        let a_before = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"a").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let b_before = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"b").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_before.id(), b_before.id(), "hard links share FileId");
+
+        // Mount `over` on (/dir, "a") only.
+        let m_nr = mounts
+            .mount(
+                cx.at,
+                dir.clone(),
+                Name::new(b"a").unwrap(),
+                root_of(&over),
+                Writable::No,
+            )
+            .unwrap();
+        let a_after = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"a").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let b_after = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"b").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_after.mount(), m_nr, "/dir/a crosses into mount");
+        assert_eq!(b_after.mount(), top.mount(), "/dir/b stays in outer image");
+        assert_eq!(cx.look_at(b_after.node(), 0, 16).unwrap(), b"orig");
+    });
+}
+
+/// No mistake: reverse iteration over `Mounts::others` makes stacked mounts return the top mount.
+/// Mounting a second tree on the same `(parent, name)` stacks on top and `..` still returns to parent.
+#[test]
+fn stacked_mounts_show_the_top_one() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+    });
+    let first = packed(|p| {
+        p.file(&at("/who"), ABOUT, here(b"first")).unwrap();
+    });
+    let second = packed(|p| {
+        p.file(&at("/who"), ABOUT, here(b"second")).unwrap();
+    });
+    in_the_kernel("stacked_mounts_show_the_top_one", |cx| {
+        let mut mounts = Mounts::new(root_of(&outer), Writable::No);
+        let top = mounts.root();
+        let _m1 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                root_of(&first),
+                Writable::No,
+            )
+            .unwrap();
+        let m2 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                root_of(&second),
+                Writable::Yes,
+            )
+            .unwrap();
+        let sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.mount(), m2, "top mount wins");
+        let who = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &sub,
+                Name::new(b"who").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cx.look_at(who.node(), 0, 16).unwrap(), b"second");
+        let back = mounts.parent(cx.at, cx.me, &sub, Until::default()).unwrap();
+        assert!(back.same(&top), "parent of stacked mount crosses to outer");
+    });
+}
+
+/// No mistake: `Mounts::MAX_MOUNTS` is a hard cap bounding every table scan.
+#[test]
+fn mounts_enforce_max_limit() {
+    use carrick_files::{MountError, Mounts, Writable};
+    let img = packed(|p| {
+        p.folder(&at("/m"), ABOUT).unwrap();
+    });
+    in_the_kernel("mounts_enforce_max_limit", |cx| {
+        let root = root_of(&img);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let name = Name::new(b"m").unwrap();
+        for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
+            mounts
+                .mount(cx.at, top.clone(), name, root.clone(), Writable::No)
+                .expect("under MAX_MOUNTS");
+        }
+        assert_eq!(mounts.count(), Mounts::<Fake>::MAX_MOUNTS);
+        assert_eq!(
+            mounts.mount(cx.at, top, name, root, Writable::No),
+            Err(MountError::TooMany),
+            "exceeding MAX_MOUNTS is refused"
+        );
+    });
+}
+
+/// Mounting the same image at `/sub` gives a distinct `Place` (`!same`), and a `/dir/sub` in
+/// another folder does not match the mount on `(/, "sub")`.
+#[test]
+fn a_mount_matches_folder_and_name() {
+    use carrick_files::{Mounts, Writable};
+    let outer = packed(|p| {
+        p.folder(&at("/sub"), ABOUT).unwrap();
+        p.folder(&at("/dir"), ABOUT).unwrap();
+        p.folder(&at("/dir/sub"), ABOUT).unwrap();
+    });
+    in_the_kernel("a_mount_matches_folder_and_name", |cx| {
+        let root = root_of(&outer);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        let top = mounts.root();
+        let m1 = mounts
+            .mount(
+                cx.at,
+                top.clone(),
+                Name::new(b"sub").unwrap(),
+                root,
+                Writable::No,
+            )
+            .unwrap();
+        let sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub.mount(), m1);
+        assert!(
+            !top.same(&sub),
+            "same image mounted elsewhere is not the same place"
+        );
+
+        let dir = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &top,
+                Name::new(b"dir").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let dir_sub = mounts
+            .lookup(
+                cx.at,
+                cx.me,
+                &dir,
+                Name::new(b"sub").unwrap(),
+                Until::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dir_sub.mount(),
+            top.mount(),
+            "different folder must not match mount"
+        );
+    });
+}

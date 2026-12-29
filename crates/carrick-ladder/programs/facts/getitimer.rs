@@ -32,5 +32,17 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("getitimer")
             })
         },
+        // Margin: sets a 1 ms ITIMER_REAL and sleeps 50 ms (50x margin). On a very slow machine
+        // where the 1 ms timer has not fired within 50 ms, the blocked case could miss its first
+        // signal; for the ignored case a slow machine can only miss a late wrong signal, never
+        // invent one.
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "getitimer-late",
+                args: &["late"],
+                ..Case::plain("getitimer")
+            })
+        },
     ],
 );

@@ -7,6 +7,7 @@
 //!
 //! - `stop_threads` asks what the threads of a stopped process do.
 //! - `stop_threads waits` asks who hears of it.
+//! - `stop_threads vfork` asks about a process that waits in `vfork`, which no signal but SIGKILL ends.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -329,10 +330,113 @@ fn waits() {
     say(b"    of the kill ", so_many(SIGKILL as u32));
 }
 
+/// Sleeps in `vfork`, as `clone` has it, until its child is let go. Then it ends with 6.
+struct Sleeper {
+    id: u64,
+    lets_go: Writer,
+    /// It has gone on behind its `vfork`.
+    goes_on: Together,
+}
+impl Sleeper {
+    #[track_caller]
+    fn new() -> Sleeper {
+        const LIKE_VFORK: u64 = CLONE_VM | CLONE_VFORK | SIGCHLD;
+        // It has its parent's memory, but not its files: the pipes' numbers mean the same there.
+        extern "C" fn waits(pipes: u64) {
+            // SAFETY: the parent has them on its stack, and sleeps.
+            let (here, from) = unsafe { &*(pipes as *const (Writer, Reader)) };
+            here.give(1);
+            from.take();
+        }
+        let goes_on = Together::new();
+        let (here, pipe) = (Pipe::new(), Pipe::new());
+        let id = fork();
+        if id == 0 {
+            let pipes = (here.writer(), pipe.reader());
+            let child = must(clone_does(
+                LIKE_VFORK,
+                [0; 3],
+                waits,
+                &raw const pipes as u64,
+            ));
+            goes_on.add();
+            ended(child, 0);
+            exit(6)
+        }
+        let lets_go = pipe.writer();
+        // The kernel lets nobody out of a call to stop. So once there is a child, its parent is where it should be.
+        let here = here.reader();
+        here.take();
+        here.close();
+        Sleeper {
+            id,
+            lets_go,
+            goes_on,
+        }
+    }
+    #[track_caller]
+    fn gets(&self, words: &[u8], signal: u64) {
+        title(words);
+        must(call(KILL, [self.id, signal]));
+        // Time enough to do what it would do.
+        sleep(20 * MILLISECOND);
+        // WNOWAIT leaves it for the next wait.
+        let options = WSTOPPED | WCONTINUED | WEXITED | WNOHANG | WNOWAIT;
+        let mut info = Info::EMPTY;
+        let at = &raw mut info as u64;
+        must(call(WAITID, [P_PID, self.id, at, options]));
+        say(
+            b"    a wait for it has something to tell ",
+            (info.signal != 0).into(),
+        );
+        self.say_where();
+    }
+    #[track_caller]
+    fn say_where(&self) {
+        let state = match state_of(self.id, self.id) {
+            Ok(letter) => letter,
+            Err(why) => stop(b"  nobody says how it is: ", why),
+        };
+        say(b"    it has stopped ", (state == b'T').into());
+        say(b"    it is behind its vfork ", self.goes_on.get() as i64);
+    }
+}
+fn in_vfork() {
+    title(b"a process waits in vfork");
+    let one = Sleeper::new();
+    one.gets(b"  it gets SIGSTOP", SIGSTOP);
+    title(b"  its child ends");
+    one.lets_go.give(1);
+    let mut status = 0u32;
+    must(call(WAIT4, [one.id, &raw mut status as u64, WUNTRACED]));
+    say(
+        b"    its parent hears of a stop ",
+        (status == HAS_STOPPED).into(),
+    );
+    one.say_where();
+    must(call(KILL, [one.id, SIGCONT]));
+    say(b"  it gets SIGCONT, and ends with ", end_of(one.id).into());
+    one.lets_go.close();
+
+    title(b"another one waits in vfork");
+    let one = Sleeper::new();
+    one.gets(b"  it gets SIGSTOP", SIGSTOP);
+    one.gets(b"  it gets SIGCONT", SIGCONT);
+    one.lets_go.give(1);
+    let mut status = 0u32;
+    must(call(WAIT4, [one.id, &raw mut status as u64, WUNTRACED]));
+    say(
+        b"  its child ends. The next that its parent hears ",
+        status.into(),
+    );
+    one.lets_go.close();
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => threads(),
         b"waits" => waits(),
+        b"vfork" => in_vfork(),
         _ => no_such_part(),
     }
 }
