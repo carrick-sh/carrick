@@ -686,7 +686,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* No program can have a list there.
 
 - **A robust list when memory runs out.**
-  If walking a thread's robust list needs a page and the machine has none, the whole process ends with `SIGKILL` (`OutOfMemory`), including during `execve`. A program that was refused memory reads its list without asking for more, and the walk continues past entries or locks that need memory so locks on already-mapped shared pages are still marked and woken.
+  If walking a thread's robust list needs a page and the machine has none, the whole process ends with `SIGKILL` (`OutOfMemory`), including during `execve`. Whatever is there already is read and marked without any memory, also in a child that hasn't touched it since its `fork`. Only a mark on a private page that a `fork` has left with two programs needs a copy. A program that was refused memory reads its list without asking for more, and the walk continues past entries or locks that need memory so locks on already-mapped shared pages are still marked and woken.
   *Why:* Every waiter in private memory ends with the process, while waiters in other processes share a lock whose page is already mapped because this thread wrote to it to take the lock. Continuing without a separate kernel reserve keeps other processes from hanging.
 
 - **How long a killed thread's end can take beside a `vfork` child.**

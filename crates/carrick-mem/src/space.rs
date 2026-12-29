@@ -1397,6 +1397,11 @@ impl<S: Sys> Front<S> {
     fn slot(&self, va: UserVa) -> &PageSlot<S> {
         must(self.slots(one_page(va)).first(), NO_SLOT)
     }
+    /// The page there, if somebody has touched it.
+    fn frame_at(&self, va: UserVa) -> Option<Frame> {
+        let block = self.blocks.get(&BlockNr::of(va))?;
+        slots_of(&block.list, one_page(va)).first()?.frame()
+    }
     /// The same for a turn: it lies in one block.
     fn slots(&self, turn: VaRange) -> &[PageSlot<S>] {
         let block = must(self.blocks.get(&BlockNr::of(turn.start)), NO_SLOT);
@@ -1817,6 +1822,43 @@ impl<S: Sys> Space<S> {
         va: UserVa,
     ) -> Option<(Whose, Rights)> {
         self.layout.read(at, me, |layout, _| layout.whose(va))
+    }
+    /// `f` with `len` bytes at `va`, if they lie in one page that is there and may be used so, though this space may have no entry for it.
+    /// Otherwise `None`, and nothing has happened. It takes no memory, and waits for no fork.
+    ///
+    /// Only a shared page may be written like this. One of the program's own could have a second owner since a fork, and may be noted as one
+    /// that nobody has used.
+    ///
+    /// Bare: a count of bytes.
+    pub fn with_what_is_there<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (va, len): (UserVa, usize),
+        access: Access,
+        f: impl FnOnce(&Racy<'_>) -> R,
+    ) -> Option<R> {
+        if wrong!(AFarewellNeedsAnEntry) {
+            return None;
+        }
+        let within = index(va.get() % PAGE as u64);
+        self.layout.read(at, me, |layout, at| {
+            let (start, mapping, _) = layout.allows(va, access)?;
+            let before = Pages(index((va.get() - start.get()) / PAGE as u64));
+            // The mapping keeps the object, and the object the page. So this is never its last count.
+            let page;
+            let frame = match &mapping.what {
+                Mapped::Shared(source) => {
+                    page = source.everybodys_if_there(at, before)?;
+                    page.frame()
+                }
+                Mapped::Private(_) if access == Access::Read => layout.front.frame_at(va)?,
+                Mapped::Private(_) | Mapped::Reserved => return None,
+            };
+            // SAFETY: the page is there for as long as the list is held, and nobody has a reference to its bytes.
+            let bytes = unsafe { Racy::new(S::A::window(frame), PAGE) };
+            Some(f(&bytes.part(within, len)?))
+        })
     }
     /// The most pages that were here at one time, also if they have gone since. A page counts if a program could reach it without a
     /// fault, whoever else has it too.

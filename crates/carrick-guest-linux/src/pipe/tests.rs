@@ -9,7 +9,7 @@ use crate::{
     Arg,
     descriptors::{Copying, Files, Numbers, OpenFile, What},
 };
-use carrick_arch::Pages;
+use carrick_arch::PAGE;
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
@@ -17,8 +17,8 @@ use carrick_ladder::{
     one_each::{self, own_errands},
 };
 use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit};
-use carrick_mem::{Space, UserRange};
-use carrick_wire::Count;
+use carrick_mem::{Pool, Space};
+use carrick_wire::{Count, Racy};
 use std::{
     sync::{LazyLock, Mutex as HostMutex},
     thread::yield_now,
@@ -105,7 +105,7 @@ impl Program<'_, '_> {
         let mut from = Transfer::new(self.space, range);
         let mut done = 0;
         loop {
-            let nobody = |_: &mut At<'_, _>| Errno::EPIPE;
+            let nobody = |_: &mut At<'_, _>| ();
             let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
             if let Some(sent) = sent.transpose() {
                 return said(sent);
@@ -152,14 +152,12 @@ impl Program<'_, '_> {
     /// Nothing is in it, nobody has its turn, and both sides see that.
     fn is_whole(&mut self, [reading, writing]: &[File; 2]) {
         assert_eq!(self.drain_pipe(reading), [], "the pipe should be empty");
-        let What::Writing(Writing(pipe)) = writing.what() else {
-            panic!("not a writing end")
-        };
-        let pages = |ring: &mut Ring<Fake>, _: &mut At<'_, SizeL>| {
-            (ring.len(), ring.slots.iter().flatten().count())
-        };
-        let pages = pipe.turn.with(self.at, self.me, Until::default(), pages);
-        assert_eq!(pages.unwrap(), (0, 0), "pages in an empty pipe");
+        let pages = pipe_of(writing)
+            .ok()
+            .expect("a pipe")
+            .pages(self.at, self.me);
+        let none = (Pages(0), Pages(0));
+        assert_eq!(pages.unwrap(), none, "pages in an empty pipe");
         assert_eq!(self.looks(reading), PollEvents::NONE);
         assert_eq!(self.looks(writing), writable());
     }
@@ -305,16 +303,9 @@ fn its_pages_count_for_its_container() {
             assert_eq!(program.read(&reading, PAGE, WAITS).unwrap().len(), PAGE);
             assert_eq!(tally.held(), Pages(2), "somebody has read one");
 
-            let What::Reading(Reading(pipe)) = reading.what() else {
-                panic!("not a reading end")
-            };
-            let size = Arg::new(4 * PAGE as u64).read(Errno::EINVAL).unwrap();
-            let ring = Ring::new(program.at, size, Held::nothing(pipe.by.clone())).unwrap();
-            let moved = pipe.turn(program.at, program.me, |now, _| {
-                now.moves_into(ring)?;
-                Ok(Turn::Ends(Rest::Nothing))
-            });
-            moved.unwrap();
+            let pipe = pipe_of(&reading).ok().expect("a pipe");
+            let gets = pipe.set_room(program.at, program.me, Pages(4));
+            gets.unwrap();
             assert_eq!(tally.held(), Pages(2), "it has another size");
             drop((reading, writing));
             program.drain();
