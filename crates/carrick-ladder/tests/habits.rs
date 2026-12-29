@@ -111,7 +111,8 @@ fn script_with(mode: Option<&str>, fail_at: usize) -> (ExitStatus, Vec<String>) 
 }
 
 /// What the script asks for beside `clippy`: how large the kernel's frames are, and all documentation, with no warning in it.
-const BESIDE: [&str; 2] = [
+const BESIDE: [&str; 3] = [
+    " run --locked -p carrick-ladder --bin large-frames -- with-mistakes",
     " run --locked -p carrick-ladder --bin large-frames",
     " docs -D warnings doc --locked --workspace --no-deps",
 ];

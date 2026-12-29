@@ -14,7 +14,7 @@ use crate::{
     Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
     job::{Job, Stdio},
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
     End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
@@ -140,7 +140,7 @@ impl<S: Sys> ThreadRole<S> for ProbeRole<S> {
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
 
-fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     kinds.add(
         at,
         Probe {

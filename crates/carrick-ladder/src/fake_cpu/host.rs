@@ -115,6 +115,21 @@ impl Host {
     pub(super) const LIMITS: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From here on the places are a test's own, for [`stops_at`].
     pub const A_TESTS_OWN: u64 = Host::LIMITS + MAX_CPUS as u64;
+    /// The same for a CPU in the middle of writing a page that shows the time, and this for each CPU. It has the page's own lock there, and no
+    /// other. These places are far from a test's own.
+    pub(super) const SHOWS_THE_TIME: u64 = Host::A_TESTS_OWN + (1 << 32);
+    /// From now on this CPU stops when it's about to write a time into such a page.
+    pub fn hold_the_time(&mut self, cpu: CpuId) {
+        self.hold(Host::SHOWS_THE_TIME + u64::from(cpu.0))
+    }
+    pub fn let_go_the_time(&mut self, cpu: CpuId) {
+        self.let_go(Host::SHOWS_THE_TIME + u64::from(cpu.0))
+    }
+    /// Whether it stands there.
+    pub fn is_writing_the_time(&self, cpu: CpuId) -> bool {
+        let there = Host::SHOWS_THE_TIME + u64::from(cpu.0);
+        self.held().contains(&(cpu, there))
+    }
     /// From now on this CPU stops when it's about to activate a space. It has no locks there.
     pub fn hold_activates(&mut self, cpu: CpuId) {
         self.hold(Host::ACTIVATES + u64::from(cpu.0))
@@ -328,13 +343,18 @@ impl Host {
         let Ticks(before) = stands.expect("nobody has stopped the clock");
         *stands = Some(Ticks(before + by.0))
     }
+    /// From now on this CPU's counter is so far behind the others', as those of real CPUs may be by a little (#5028). If a thread has just
+    /// heard of a time there, that is as if it had moved to such a CPU.
+    pub fn falls_behind(&mut self, cpu: CpuId, by: Ticks) {
+        self.machine.cpu(cpu).behind.store(by.0, Relaxed)
+    }
     /// Rings every CPU's alarm that is due at the stopped clock's current time, and says how many rang.
     pub fn ring_due(&mut self) -> usize {
         let now = self.machine.stands().expect("nobody has stopped the clock");
         let mut rang = 0;
         for one in &self.machine.cpus {
             let alarm = one.alarm();
-            if alarm.is_some_and(|at| at <= now) {
+            if alarm.is_some_and(|at| at <= one.says(now)) {
                 self.machine.ring(one, alarm);
                 rang += 1;
             }
@@ -450,6 +470,12 @@ impl Host {
     /// Bare: a count of locks.
     pub fn kernels_locks(&self) -> u64 {
         super::KERNELS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// The most places in a gate's queue that a CPU has looked at in one hold, since this was asked last. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of looks.
+    pub fn take_most_looks(&self) -> u64 {
+        super::MOST_LOOKS.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {

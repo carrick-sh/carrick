@@ -163,3 +163,147 @@ unsafe impl Atomics for AtomicU16 {}
 unsafe impl Atomics for AtomicU32 {}
 // SAFETY: as above.
 unsafe impl Atomics for AtomicU64 {}
+// SAFETY: neighbours in an array have no gap between them, and each fixes its own layout.
+unsafe impl<T: Atomics, const N: usize> Atomics for [T; N] {}
+
+/// Defines what lies in memory that somebody else reads or writes too, such as a page that programs see. As [`record!`](crate::record!) does
+/// for values, it builds only if every field is an atomic, an array of them or another one of these, and each begins where the one before it
+/// ends. So nobody else has to promise anything.
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+/// carrick_wire::atomics! {
+///     /// What a program finds in its page.
+///     pub struct Page { pub version: AtomicU32, zeros: [AtomicU32; 3], pub time: AtomicU64 }
+/// }
+/// fn sets(page: &Page) {
+///     page.time.store(7, Relaxed)
+/// }
+/// ```
+#[macro_export]
+macro_rules! atomics {
+    ($($(#[$about:meta])* $see:vis struct $name:ident {
+        $($(#[$what:meta])* $sees:vis $field:ident: $type:ty),* $(,)?
+    })+) => {$(
+        $(#[$about])*
+        #[repr(C)]
+        $see struct $name { $($(#[$what])* $sees $field: $type,)* }
+        // Asks the struct that has the name now, for the reasons that `record!` gives.
+        const _: () = {
+            let mut end = 0;
+            let all: $name = $name {
+                $($field: $crate::for_atomics::field(
+                    $crate::for_atomics::offset_of!($name, $field),
+                    &mut end,
+                ),)*
+            };
+            let _whole = $crate::for_atomics::ManuallyDrop::new(all);
+            $crate::check(
+                $crate::for_atomics::size_of::<$name>() == end,
+                "a gap after the last field"
+            );
+        };
+        // SAFETY: the fields are atomics, and lie end to end from the first byte to the last.
+        unsafe impl $crate::Atomics for $name {}
+    )+};
+}
+/// Whatever [`atomics!`](crate::atomics!) names, as [`for_record`](crate::for_record) does.
+#[doc(hidden)]
+pub mod for_atomics {
+    pub use core::mem::{ManuallyDrop, offset_of, size_of};
+
+    /// A field that begins at `at`, which must be where the one before it ended.
+    pub const fn field<T: super::Atomics>(at: usize, end: &mut usize) -> T {
+        super::check(at == *end, "a gap before this field");
+        // Both lie in one struct, so it can't wrap.
+        *end = end.wrapping_add(size_of::<T>());
+        // SAFETY: whatever bytes the other side writes are a value, and so are zeros.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// What [`atomics!`](crate::atomics!) refuses. Each has the smallest change that makes it build beside it, as in `bytes.rs`.
+#[cfg(doctest)]
+mod must_not_compile {
+    /// ```compile_fail,E0080
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { version: AtomicU32, time: AtomicU64 } }
+    /// ```
+    /// The same bytes, with the gap as a field:
+    /// ```
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { version: AtomicU32, _gap: AtomicU32, time: AtomicU64 } }
+    /// ```
+    mod atomics_with_a_gap_dont_build {}
+
+    /// ```compile_fail,E0080
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { time: AtomicU64, version: AtomicU32 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { time: AtomicU64, version: [AtomicU32; 2] } }
+    /// ```
+    mod nor_with_a_gap_at_the_end {}
+
+    /// The struct has 16 bytes, and nobody would hear of the four in the middle.
+    /// ```compile_fail,E0560
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { version: AtomicU32, #[cfg(any())] more: AtomicU32, time: AtomicU64 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::{AtomicU32, AtomicU64};
+    /// carrick_wire::atomics! { pub struct Page { version: AtomicU32, #[cfg(all())] more: AtomicU32, time: AtomicU64 } }
+    /// ```
+    mod nor_with_a_field_that_isnt_there {}
+
+    /// Neither has a gap, and the sizes add up. But whoever reads the definition looks for `version` first.
+    /// ```compile_fail,E0080
+    /// use core::sync::atomic::AtomicU32;
+    /// #[repr(C)]
+    /// struct Page { time: AtomicU32, version: AtomicU32 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32, time: AtomicU32 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::AtomicU32;
+    /// #[repr(C)]
+    /// struct Page { version: AtomicU32, time: AtomicU32 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32, time: AtomicU32 } }
+    /// ```
+    mod nor_in_another_order {}
+
+    /// ```compile_fail,E0277
+    /// carrick_wire::atomics! { pub struct Page { version: u32 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::AtomicU32;
+    /// carrick_wire::atomics! { pub struct Page { version: AtomicU32 } }
+    /// ```
+    mod a_plain_number_is_no_atomic {}
+
+    /// Not every bit pattern is one, and somebody else writes.
+    /// ```compile_fail,E0277
+    /// use core::sync::atomic::AtomicBool;
+    /// carrick_wire::atomics! { pub struct Page { is_there: [AtomicBool; 4] } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::AtomicU8;
+    /// carrick_wire::atomics! { pub struct Page { is_there: [AtomicU8; 4] } }
+    /// ```
+    mod nor_is_an_atomic_bool {}
+
+    /// An attribute can take the struct out, and leave its name to another. This one has bytes that nobody named. A union's
+    /// field is `Copy` or a `ManuallyDrop`, and no atomic is either.
+    /// ```compile_fail,E0277
+    /// use core::{mem::ManuallyDrop, sync::atomic::AtomicU32};
+    /// union Page { version: ManuallyDrop<AtomicU32>, plain: u8 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::AtomicU32;
+    /// struct Page { version: AtomicU32 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32 } }
+    /// ```
+    mod nor_is_a_union_of_that_name {}
+}

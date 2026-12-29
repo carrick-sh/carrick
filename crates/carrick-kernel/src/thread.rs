@@ -1,22 +1,22 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
+    ThreadRole, Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NoMemory, NotTaken, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying,
-    Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
 use carrick_wire::{
-    Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, index, must, wrong,
+    Count, Doing, End, Errand, Event, Out, Racy, Stumble, ThreadMap, check, index, must, wrong,
 };
 #[expect(
     clippy::disallowed_types,
@@ -25,7 +25,7 @@ use carrick_wire::{
 use core::sync::atomic::AtomicU32;
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, offset_of},
     num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
@@ -79,6 +79,17 @@ pub struct Thread<S: Sys> {
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
+impl<S: Sys<Seat = Seat>> Thread<S> {
+    /// Fills in what `map` says of each thread.
+    pub(crate) const fn shown_to(map: &mut ThreadMap) {
+        let behind = Pool::<Thread<S>>::BEHIND_ITS_LINKS;
+        map.list = Pool::<Thread<S>>::LIST as u64;
+        map.after = Pool::<Thread<S>>::AFTER as u64;
+        map.changes = Pool::<Thread<S>>::CHANGES as u64;
+        map.id = (behind + offset_of!(Thread<S>, id)) as u64;
+        Seat::shown_to(map, behind + offset_of!(Thread<S>, word) + Word::<S>::SEAT);
+    }
+}
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {
     pub(crate) process: Ref<Process<S>>,
@@ -99,7 +110,7 @@ pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
 impl<S: Sys> Copied<S> {
     /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
-    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, TakeError> {
         Copied::with(at, kernel, |_| {})
     }
     /// The same, and `change` says what is different in them.
@@ -108,7 +119,7 @@ impl<S: Sys> Copied<S> {
         at: &mut At<'_, Top>,
         kernel: &Kernel<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Extra),
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         Ref::made(
             at,
             kernel.copies,
@@ -166,14 +177,13 @@ impl<S: Sys> Thread<S> {
         id: ThreadId,
         seat: S::Seat,
         program: Option<Program<S>>,
-        begin: Begin<S>,
     ) -> Thread<S> {
         Thread {
             id,
             word: Word::new(seat),
             kernel,
             program,
-            begin: Locked::new(NotYet(Some(begin))),
+            begin: Locked::new(NotYet(None)),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
             wall_node: Node::new(),
@@ -185,6 +195,10 @@ impl<S: Sys> Thread<S> {
             note: Note::default(),
             errand: Errand::new(),
         }
+    }
+    /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
+    pub(crate) fn begins_with(&mut self, begin: Begin<S>) {
+        self.begin = Locked::new(NotYet(Some(begin)))
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
     pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
@@ -282,6 +296,10 @@ impl<S: Sys> Thread<S> {
         // itself.
         #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
+        let me = match &this.program {
+            Some(program) => me.owing(program.process.container().owed()),
+            None => me,
+        };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
@@ -640,6 +658,15 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "PAGE: a program goes on, and it was refused a page",
             );
             let now = S::A::now();
+            // Last of all, because the program may read the page at once.
+            if let Some(page) = &self.program.process.clock {
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                let owed = self.program.process.container().owed();
+                cpu.passes_the_door(&mut at, page, now, owed, &self.thread.kernel.times)
+            } else if wrong!(EveryProgramComesOutForThePage) {
+                let hz = self.thread.kernel.times.hz.get();
+                ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))
+            }
             trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
@@ -863,6 +890,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// For a wait that ends by itself, such as one for a turn. It's killed already, so nothing else would end it.
+    pub fn may_sleep(&mut self) -> (&mut At<'a, Top>, &Current<'a, S>) {
+        (&mut self.at, &self.me)
     }
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.

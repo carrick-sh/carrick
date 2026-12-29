@@ -187,7 +187,7 @@ impl Heard {
 fn ask(vm: &Vm, cpus: &[u32]) -> Vec<Result<Seen, Missed>> {
     let heard = Arc::new(Heard::default());
     let to: Arc<dyn Sees> = heard.clone();
-    vm.ask(cpus.iter().map(|&cpu| CpuId(cpu)), &to);
+    drop(vm.ask(cpus.iter().map(|&cpu| CpuId(cpu)), &to));
     let mut all = heard.all(cpus.len());
     all.sort_by_key(|look| look.cpu.0);
     all.into_iter().map(|look| look.saw).collect()
@@ -264,10 +264,10 @@ fn a_look_says_where_each_cpu_is() {
         // The kept one says nothing, and the others don't wait for it.
         let heard = Arc::new(Heard::default());
         let to: Arc<dyn Sees> = heard.clone();
-        m.vm.ask([CpuId(3)], &to);
+        drop(m.vm.ask([CpuId(3)], &to));
         ask(&m.vm, &[0, 1, 2]);
         assert_eq!(heard.all(0), [], "it can't have answered");
-        m.vm.lookout().close();
+        drop(m.vm.lookout().close());
         assert_eq!(heard.all(1)[0].saw, Err(Missed::Late));
         keeps.let_go(u64::MAX);
         let stopped: u64 = stops.iter().map(|stop| stop.load(SeqCst)).sum();
@@ -335,10 +335,10 @@ fn a_late_answer_is_no_answer() {
         let heard = Arc::new(Heard::default());
         let to: Arc<dyn Sees> = heard.clone();
         keeps.wait_for(1);
-        m.vm.ask([CpuId(0)], &to);
+        drop(m.vm.ask([CpuId(0)], &to));
         let between = m.vm.now().0 + 1;
         until("the clock stands", || m.vm.now().0 > between);
-        m.vm.ask([CpuId(0)], &to);
+        drop(m.vm.ask([CpuId(0)], &to));
         // It answers on its way in, so before it can ring again.
         keeps.let_go(1);
         keeps.wait_for(2);
@@ -353,8 +353,8 @@ fn a_late_answer_is_no_answer() {
         assert_eq!(late.answered, None);
         assert!(second.answered >= Some(second.asked), "{all:x?}");
         // Nobody looks any more, so nobody hears what it would say now.
-        m.vm.ask([CpuId(0)], &to);
-        m.vm.lookout().close();
+        drop(m.vm.ask([CpuId(0)], &to));
+        drop(m.vm.lookout().close());
         keeps.let_go(2);
         keeps.wait_for(3);
         let all = heard.all(3);
@@ -384,7 +384,7 @@ impl<F: Fn(CpuLook) + Send + Sync + 'static> Meanwhile<F> {
     fn look(self: &Arc<Self>, vm: &Vm) {
         let (before, to) = (self.looks.load(SeqCst), self.clone());
         let to: Arc<dyn Sees> = to;
-        vm.ask([CpuId(0)], &to);
+        drop(vm.ask([CpuId(0)], &to));
         until("nobody looked", || self.looks.load(SeqCst) > before);
     }
 }
@@ -399,7 +399,7 @@ fn a_look_takes_no_kick() {
     let kicks: Arc<dyn Sees> = meanwhile.clone();
     let looks = || meanwhile.looks.load(SeqCst);
     for round in 1..=1000 {
-        m.vm.ask([CpuId(0)], &kicks);
+        drop(m.vm.ask([CpuId(0)], &kicks));
         let stop = cpu.run(&all);
         assert!(
             matches!(stop, Stop::Kicked),
@@ -409,7 +409,7 @@ fn a_look_takes_no_kick() {
     }
     // Now a kick is there first, and the look still gets its answer. Its own kick and the first one are the same to the CPU.
     m.vm.kick(CpuId(0));
-    m.vm.ask([CpuId(0)], &kicks);
+    drop(m.vm.ask([CpuId(0)], &kicks));
     assert!(matches!(cpu.run(&all), Stop::Kicked), "both kicks");
     assert_eq!(looks(), 1001, "a kick took a look");
     assert_eq!(m.rings.1.load(SeqCst), 0, "the guest ran");
@@ -449,7 +449,7 @@ impl Bell for AsksWhoRings {
     fn ring(&self, cpu: CpuId) {
         if let Some(Asks { vm, to }) = self.asks.lock().unwrap().take() {
             self.exits.store(vm.exits(), SeqCst);
-            vm.ask([cpu], &to);
+            drop(vm.ask([cpu], &to));
         }
     }
 }

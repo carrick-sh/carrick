@@ -92,8 +92,13 @@ where
     let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
     let open = &me.process.files.open;
     if wrong!(ANumberComesFirst) {
-        let none = open.open_new(cx, |cx| &mut cx.at, numbers, |_, [_]| Err(Errno::ENOENT));
-        if none == Err(Errno::EMFILE) {
+        let none = open.open_new(
+            cx,
+            |cx| &mut cx.at,
+            numbers,
+            |_, [_]| Err::<_, Early>(Errno::ENOENT.into()),
+        );
+        if matches!(none, Err(Early::Refused(Errno::EMFILE))) {
             return Err(Errno::EMFILE.into());
         }
     }
@@ -117,7 +122,7 @@ where
                         .map_err(|why| why.into_early(Errno::EINVAL))
                 })??;
             }
-            let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
+            let file = Ref::new(&mut cx.at, &linux.files, file)?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );

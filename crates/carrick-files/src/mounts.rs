@@ -4,8 +4,8 @@
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
 use crate::{Asker, Called, FileEnd, FileId, Name, Node};
-use carrick_mem::{Array, Bytes, NoMemory, Pooled, Sys};
-use carrick_sync::{At, Drain, MayAllocate, MayWaitForever, Until};
+use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
+use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
 
 /// Unique sequence number of a mount in a [`Mounts`] table, never reused.
@@ -87,17 +87,22 @@ struct Mount<S: Sys> {
 }
 
 /// Why [`Mounts::mount`] could not attach another tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum MountError {
     NoMemory,
     /// The mount table already holds [`Mounts::MAX_MOUNTS`] entries.
     TooMany,
     /// The parent folder is a made-up node whose key carries a birth (transient entity).
     HasBirth,
+    /// Somebody ended the thread while it waited for memory.
+    Killed(Killed),
 }
-impl From<NoMemory> for MountError {
-    fn from(_: NoMemory) -> MountError {
-        MountError::NoMemory
+impl From<TakeError> for MountError {
+    fn from(why: TakeError) -> MountError {
+        match why {
+            TakeError::NoMemory => MountError::NoMemory,
+            TakeError::Killed(why) => MountError::Killed(why),
+        }
     }
 }
 
