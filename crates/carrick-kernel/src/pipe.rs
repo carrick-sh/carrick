@@ -181,7 +181,11 @@ impl State for Seen {
         }
     }
     fn take(&mut self, _: &(), _: &Awaits) -> Seen {
-        *self
+        let seen = *self;
+        if wrong!(WhoeverHearsTakesTheNews) {
+            self.there = There::Nothing
+        }
+        seen
     }
 }
 impl Seen {
