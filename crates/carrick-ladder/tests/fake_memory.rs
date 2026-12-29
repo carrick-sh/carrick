@@ -6329,3 +6329,5 @@ fn own_pocket_stays_on_multi_page_request() {
         })
     })
 }
+#[path = "measure/old_entries.rs"]
+mod measure_old_entries;

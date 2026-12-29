@@ -252,3 +252,5 @@ fn a_read_leaves_what_has_an_entry() {
 fn a_read_beside_a_read() {
     passes("a_read_beside_a_read", 1000);
 }
+#[path = "measure/old_entries.rs"]
+mod measure_old_entries;

@@ -2393,3 +2393,5 @@ fn whoever_runs_stumbles_too() {
         )
     })
 }
+#[path = "measure/old_entries.rs"]
+mod measure_old_entries;

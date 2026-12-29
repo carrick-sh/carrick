@@ -1916,3 +1916,5 @@ fn a_stopped_clock_cannot_run_again() {
         },
     )
 }
+#[path = "measure/old_entries.rs"]
+mod measure_old_entries;
