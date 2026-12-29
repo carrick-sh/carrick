@@ -6142,7 +6142,7 @@ fn a_page_begins_no_pocket_while_memory_is_short() {
 }
 
 /// Each piece in a pocket may be the only one of its page that isn't free. Even then all pockets together keep less than a quarter of the memory. A
-/// machine without a quarter of a mebibyte for each CPU has none.
+/// machine without half a mebibyte for each CPU has none.
 #[test]
 fn a_pocket_is_a_small_part_of_the_memory() {
     /// 64 to 4,096 bytes.
@@ -6165,6 +6165,49 @@ fn a_pocket_is_a_small_part_of_the_memory() {
         }
     }
     assert_eq!(PocketSize::of(Pages(1 << 20), 8).pieces, Pieces(16));
+}
+
+/// A pocket keeps to its limit: 16 pieces of a size. The next one that comes back finds it full, and one hold gives half of them to the heap.
+///
+/// Bare: counts of pieces and of holds.
+#[test]
+fn a_pocket_keeps_16_pieces_of_a_size() {
+    alone("a_pocket_keeps_16_pieces_of_a_size", || {
+        once(8 << 20, |cx| {
+            let piece = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room");
+            let take = |cx: &mut Cx, many| -> Vec<_> { (0..many).map(|_| piece(cx)).collect() };
+            let back = |cx: &mut Cx, pieces: Vec<_>| {
+                let ((), holds) = OneEach::holds_of(|| {
+                    drop(pieces);
+                    cx.drain()
+                });
+                holds
+            };
+            OneEach::keeps(Pieces(16));
+            // The end of the first list begins the pocket.
+            let one = take(cx, 1);
+            back(cx, one);
+            let (eight, forty) = (take(cx, 8), take(cx, 40));
+            // They fit. So this is what a list costs that has nothing for the heap.
+            let fits = back(cx, eight);
+            let eight = take(cx, 8);
+            // The pocket is empty again. The 17th piece finds it full, and so do the 25th and the 33rd.
+            assert_eq!(
+                back(cx, forty) - fits,
+                3,
+                "holds for 40 pieces that come back"
+            );
+            let (sixteen, holds) = OneEach::holds_of(|| take(cx, 16));
+            assert_eq!(holds, 0, "holds to take 16 pieces that are there");
+            let (last, holds) = OneEach::holds_of(|| take(cx, 1));
+            assert_eq!(holds, 1, "a hold to take one more than a pocket keeps");
+            drop((eight, sixteen, last));
+            cx.drain();
+            OneEach::memory().frames.empty_pocket(&mut cx.at.lend());
+            OneEach::keeps(Pieces(0));
+            nothing_is_out(cx, "pieces in a pocket")
+        })
+    })
 }
 
 /// Two halves of a page are in CPU 1's pocket, and the heap needs no more pages of that size. Whoever counts what is free waits until that page is

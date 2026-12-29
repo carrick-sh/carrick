@@ -1274,6 +1274,15 @@ carrick_wire::mistakes! {
     EachPieceGoesToAll => [
         "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
             says "how often `open` takes the kernel's lock"];
+    /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
+    APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
+        says "holds for 40 pieces that come back"];
+    /// Each piece that finds the pocket full goes to the heap by itself, in a hold of its own.
+    AFullPocketTakesNoPiece => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
+        says "holds for 40 pieces that come back"];
+    /// A full pocket gives all of its pieces back. So the next ones that its CPU wants come from the heap again.
+    AFullPocketGivesAllPieces => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
+        says "holds for 40 pieces that come back"];
     /// Whoever finds no memory needs 4 KiB of the stack to empty the pocket, and the call may have used more than half of it already.
     APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];
     /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of

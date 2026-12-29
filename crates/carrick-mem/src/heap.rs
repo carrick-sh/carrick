@@ -343,8 +343,17 @@ impl<S: Sys> Heap<S> {
         if most == Pieces(0) || wrong!(EachPieceGoesToAll) {
             return false;
         }
-        if many >= most {
-            self.takes_back(at, size, Pieces(most.0.div_ceil(2)))
+        if many >= most && !wrong!(APocketOfPiecesIsNeverFull) {
+            if wrong!(AFullPocketTakesNoPiece) {
+                return false;
+            }
+            let half = Pieces(most.0.div_ceil(2));
+            let goes = if wrong!(AFullPocketGivesAllPieces) {
+                many
+            } else {
+                half
+            };
+            self.takes_back(at, size, goes)
         }
         // SAFETY: the caller's.
         S::with_pocket(|its| unsafe { its.pieces.of(size).push(piece) });
