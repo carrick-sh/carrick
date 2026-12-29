@@ -16,8 +16,8 @@
 //! The scenarios in `model/by_key.rs` try it in every order.
 use carrick_mem::Sys;
 use carrick_sync::{
-    At, Begins, Both, Current, Ended, Gate, MaySleep, MayWaitForever, Meets, ObjectL, Prompt,
-    RearmEnd, Side, State, ToFind, Until, Walked,
+    At, Begins, Both, Crowd, Current, Ended, Gate, MaySleep, MayWaitForever, Meets, ObjectL,
+    Prompt, RearmEnd, Side, State, ToFind, Until, Walked,
 };
 use carrick_wire::{Ticks, check, must, wrong};
 use core::{
@@ -97,12 +97,15 @@ struct Bucket<K, M> {
     epoch: Epoch,
     /// Somebody walks here, and needs more than one hold.
     turn_held: bool,
+    crowd: Crowd,
     sleeps: PhantomData<fn() -> (K, M)>,
 }
 impl<K, M> Bucket<K, M> {
     const NOTHING: Bucket<K, M> = Bucket {
         epoch: Epoch::ZERO,
         turn_held: false,
+        // SAFETY: only a new gate gets this one, with the rest of its state, and nobody here takes it out of there.
+        crowd: unsafe { Crowd::new() },
         sleeps: PhantomData,
     };
     fn next_epoch(&mut self) -> Epoch {
@@ -115,7 +118,9 @@ impl<K: SleepKey, M: SleepMark> State for Bucket<K, M> {
     type Want = Waiter<K, M>;
     type Got = ();
     const NAME: &'static str = "a sleep by a key";
-    const HAS_A_CROWD: bool = true;
+    fn crowd(&self) -> Option<&Crowd> {
+        Some(&self.crowd)
+    }
     fn stands_before(want: &Waiter<K, M>) -> bool {
         matches!(want, Waiter::Turn)
     }

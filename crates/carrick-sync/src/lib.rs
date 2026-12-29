@@ -31,6 +31,7 @@ mod word;
 pub use drain::*;
 pub use gate::*;
 pub use level::*;
+pub use list::Crowd;
 pub use lock::*;
 pub use node::*;
 pub use on_cpu::*;

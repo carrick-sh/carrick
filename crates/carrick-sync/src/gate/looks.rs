@@ -210,9 +210,18 @@ fn a_wake_of_one_looks_at_few() {
 }
 
 /// A table's gate in small. Whoever waits for the turn stands before those who sleep, and only a walk gets at the sleepers.
-#[derive(Default)]
 struct Turned {
     turn_held: bool,
+    crowd: Crowd,
+}
+impl Turned {
+    fn new() -> Turned {
+        Turned {
+            turn_held: false,
+            // SAFETY: nobody here takes it out of its state.
+            crowd: unsafe { Crowd::new() },
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Wants {
@@ -224,7 +233,9 @@ impl State for Turned {
     type Want = Wants;
     type Got = ();
     const NAME: &'static str = "a futex, or its turn";
-    const HAS_A_CROWD: bool = true;
+    fn crowd(&self) -> Option<&Crowd> {
+        Some(&self.crowd)
+    }
     fn stands_before(want: &Wants) -> bool {
         *want == Wants::Turn
     }
@@ -253,7 +264,7 @@ fn all_sleep(table: &Table) -> Kept<Vec<Sleeps<Turned, ObjectL>>> {
 /// A thousand sleep in a table. Whoever comes looks at nobody, and whoever gives the turn on looks at the one who gets it.
 #[test]
 fn nobody_looks_at_the_crowd() {
-    let table = Kept::new(Table::new(Turned::default()));
+    let table = Kept::new(Table::new(Turned::new()));
     let mut all = None;
     let on_the_way = looks(|| all = Some(all_sleep(&table)));
     let all = all.expect("they sleep");
@@ -281,7 +292,7 @@ fn nobody_looks_at_the_crowd() {
 #[test]
 fn a_walk_goes_on_where_it_stopped() {
     const AT_ONCE: u32 = 64;
-    let table = Kept::new(Table::new(Turned::default()));
+    let table = Kept::new(Table::new(Turned::new()));
     // SAFETY: the gate goes last, when nobody waits any more.
     let table: &'static Table = unsafe { &*ptr::from_ref(&*table) };
     let all = all_sleep(table);

@@ -6,6 +6,7 @@ use crate::{
     wrong,
 };
 use core::{
+    cell::Cell,
     fmt,
     marker::PhantomPinned,
     ptr::{self, NonNull},
@@ -135,24 +136,63 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
     }
 }
 
+/// Where the crowd of a gate begins, and where a walk along it goes on: [`State::crowd`](crate::State::crowd). Only the gate reads and writes
+/// it, under its lock.
+///
+/// It names no type of the places, because a state doesn't know its gate's level or platform.
+#[derive(Debug)]
+pub struct Crowd {
+    /// The first of those who stand behind all that have gone [before the crowd](Queue::push_before_the_crowd). Null if there is none.
+    first: Cell<*const ()>,
+    /// Where a walk of several holds goes on. Whoever stands there and leaves moves it on. Null if no walk is on its way, or if nobody was
+    /// left there.
+    goes_on: Cell<*const ()>,
+}
+// SAFETY: it's in a gate's state, so only whoever has the gate's lock gets at it. What it points to is `Send` as in `Waiting`.
+unsafe impl Send for Crowd {}
+impl Crowd {
+    /// # Safety
+    /// It's part of one gate's state for as long as that lives, and `State::crowd` lends this one, always. Nobody puts it into another gate's
+    /// state, or swaps the two.
+    pub const unsafe fn new() -> Crowd {
+        Crowd {
+            first: Cell::new(ptr::null()),
+            goes_on: Cell::new(ptr::null()),
+        }
+    }
+    pub(crate) fn begins_at<T: State, L: Spin, P: Platform>(&self, place: &Place<T, L, P>) -> bool {
+        ptr::eq(self.first.get(), ptr::from_ref(place).cast())
+    }
+    /// `place` is in this gate's queue.
+    pub(crate) fn goes_on_at<T: State, L: Spin, P: Platform>(
+        &self,
+        place: Option<&Place<T, L, P>>,
+    ) {
+        let place = place.map_or(ptr::null(), ptr::from_ref);
+        self.goes_on.set(place.cast())
+    }
+}
+
 pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
     first: *const Place<T, L, P>,
     last: *const Place<T, L, P>,
-    /// The first of those who stand behind all that have [pushed](Self::push) themselves before them. Null if there is none.
-    crowd: *const Place<T, L, P>,
-    /// Where a walk of several holds goes on. Whoever stands there and leaves moves it on. Null if no walk is on its way, or if nobody was
-    /// left there.
-    goes_on: *const Place<T, L, P>,
+}
+impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
+    /// Each container, process and stream has a gate, and pays for what is in here. 16 bytes more, and a machine with thousands of streams
+    /// had no memory left (`no_stream_left_is_no_memory`).
+    const IS_SMALL: () = check(
+        size_of::<Self>() == 2 * size_of::<*const ()>(),
+        "a queue has two ends, and nothing else",
+    );
 }
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
-/// gate's lock, which guards the queue.
+/// gate's lock, which guards the queue. And each `crowd` is this gate's: [`Crowd::new`].
 impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub fn new() -> Self {
+        const { Self::IS_SMALL };
         Queue {
             first: ptr::null(),
             last: ptr::null(),
-            crowd: ptr::null(),
-            goes_on: ptr::null(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -166,20 +206,13 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: it is in the queue, so it is valid.
         unsafe { self.last.as_ref() }
     }
-    pub fn crowds_first<'a>(&self) -> Option<&'a Place<T, L, P>> {
-        // SAFETY: it is in the queue, or it would have moved on as it left.
-        unsafe { self.crowd.as_ref() }
+    pub fn crowds_first<'a>(&self, crowd: &Crowd) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: it is in the queue, or it would have moved on as it left. Only `push` writes it, so it's a place of this type.
+        unsafe { crowd.first.get().cast::<Place<T, L, P>>().as_ref() }
     }
-    pub fn is_the_crowds_first(&self, place: &Place<T, L, P>) -> bool {
-        ptr::eq(self.crowd, place)
-    }
-    pub fn goes_on<'a>(&self) -> Option<&'a Place<T, L, P>> {
-        // SAFETY: as for `crowds_first`.
-        unsafe { self.goes_on.as_ref() }
-    }
-    /// `place` is in this queue.
-    pub fn goes_on_at(&mut self, place: Option<&Place<T, L, P>>) {
-        self.goes_on = place.map_or(ptr::null(), ptr::from_ref)
+    pub fn goes_on<'a>(&self, crowd: &Crowd) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: as for `crowds_first`, and only a walk along this queue writes it.
+        unsafe { crowd.goes_on.get().cast::<Place<T, L, P>>().as_ref() }
     }
     pub fn before<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
@@ -240,21 +273,23 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
-    pub unsafe fn push_before_the_crowd(&mut self, place: &Place<T, L, P>) {
-        let last = match self.crowds_first() {
-            Some(crowd) => self.before(crowd),
+    pub unsafe fn push_before_the_crowd(&mut self, place: &Place<T, L, P>, crowd: &Crowd) {
+        let last = match self.crowds_first(crowd) {
+            Some(first) => self.before(first),
             None => self.tail(),
         };
         // SAFETY: the caller's.
         unsafe { self.insert_after(last, place) }
     }
-    /// At the back, as one of the crowd.
+    /// At the back, as one of the crowd if there is one.
     ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
-    pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
-        if self.crowd.is_null() {
-            self.crowd = place
+    pub unsafe fn push(&mut self, place: &Place<T, L, P>, crowd: Option<&Crowd>) {
+        if let Some(crowd) = crowd
+            && crowd.first.get().is_null()
+        {
+            crowd.first.set(ptr::from_ref(place).cast())
         }
         if wrong!(LifoQueue) {
             // SAFETY: the caller's.
@@ -269,7 +304,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     ///
     /// # Safety
     /// It isn't in another gate's queue.
-    pub unsafe fn unlink(&mut self, place: &Place<T, L, P>) {
+    pub unsafe fn unlink(&mut self, place: &Place<T, L, P>, crowd: Option<&Crowd>) {
         // SAFETY: the caller's, and its neighbours are in this queue too.
         unsafe {
             let (prev, next, linked) = place.inner(|i| {
@@ -283,11 +318,14 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             let ours = (!prev.is_null() || ptr::eq(self.first, place))
                 && (!next.is_null() || ptr::eq(self.last, place));
             check(ours, "I6: a waiter left a queue that it wasn't in");
-            if ptr::eq(self.crowd, place) {
-                self.crowd = next
-            }
-            if ptr::eq(self.goes_on, place) && !wrong!(AWalkGoesOnAtOneWhoLeft) {
-                self.goes_on = next
+            if let Some(crowd) = crowd {
+                let its = ptr::from_ref(place).cast();
+                if ptr::eq(crowd.first.get(), its) {
+                    crowd.first.set(next.cast())
+                }
+                if ptr::eq(crowd.goes_on.get(), its) && !wrong!(AWalkGoesOnAtOneWhoLeft) {
+                    crowd.goes_on.set(next.cast())
+                }
             }
             match prev.as_ref() {
                 Some(p) => p.inner(|i| i.next = next),

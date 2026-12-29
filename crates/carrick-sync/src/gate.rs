@@ -3,7 +3,7 @@
 use crate::{
     AlarmIs, Alerts, At, Current, Drain, Ended, Killed, Level, Locked, MayAllocate, MaySleep,
     MayWaitForever, Node, Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
-    list::{Place, Queue, Who},
+    list::{Crowd, Place, Queue, Who},
     must, stop,
     word::{Source, say},
     wrong,
@@ -95,7 +95,12 @@ pub trait State: Send + 'static {
     const KNOWS_ITS_LINE: bool = false;
     /// Some of those who wait here stand before all others: whoever [`stands_before`](State::stands_before). The others are its crowd. Nobody
     /// in the crowd is ever `ready`: only a [walk](Both::walk) gets at them. So nobody else looks at them either, however many they are.
-    const HAS_A_CROWD: bool = false;
+    ///
+    /// Such a state has a [`Crowd`] and lends it here, always the same one. The gate keeps in it where the crowd begins. So no other gate pays
+    /// for that: there is one in each container, process and stream, and its size decides which piece of the heap they need.
+    fn crowd(&self) -> Option<&Crowd> {
+        None
+    }
     /// Whoever wants this stands behind those who came before with such a want, and before the crowd.
     fn stands_before(_want: &Self::Want) -> bool {
         false
@@ -274,7 +279,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         let (is_there, waiter) = unsafe { place.inner(|i| (i.linked, i.waiter)) };
         // SAFETY: the caller's.
-        unsafe { self.queue.unlink(place) };
+        unsafe { self.queue.unlink(place, self.state.crowd()) };
         if !T::KNOWS_ITS_LINE || !is_there {
             return was_first;
         }
@@ -363,19 +368,22 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             };
             // SAFETY: the caller's.
             unsafe { self.queue.insert_after(prev, place) };
-        } else if T::HAS_A_CROWD && T::stands_before(&want) && !wrong!(TheLineIsBehindTheCrowd) {
+        } else if let Some(crowd) = self.state.crowd()
+            && T::stands_before(&want)
+            && !wrong!(TheLineIsBehindTheCrowd)
+        {
             // SAFETY: the caller's.
-            unsafe { self.queue.push_before_the_crowd(place) };
+            unsafe { self.queue.push_before_the_crowd(place, crowd) };
         } else {
             // SAFETY: the caller's.
-            unsafe { self.queue.push(place) };
+            unsafe { self.queue.push(place, self.state.crowd()) };
         }
     }
     /// # Safety
     /// `place` isn't in another gate's queue.
     pub(crate) unsafe fn leave(&mut self, place: &Place<T, L, P>) {
         // SAFETY: the caller's.
-        unsafe { self.queue.unlink(place) }
+        unsafe { self.queue.unlink(place, self.state.crowd()) }
     }
     /// True if `place` is linked in this gate's queue. Only compares pointers.
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
@@ -434,7 +442,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let mut next = self.queue.first();
             while let Some(place) = next
                 && !(changed && self.is_over())
-                && !(T::HAS_A_CROWD && self.queue.is_the_crowds_first(place))
+                && !self
+                    .state
+                    .crowd()
+                    .is_some_and(|crowd| crowd.begins_at(place))
             {
                 P::looks_at_one();
                 next = self.queue.after(place);
@@ -475,7 +486,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             Stood::Behind
         };
         // SAFETY: as above. It has gone, whoever decided so.
-        unsafe { self.queue.unlink(place) };
+        unsafe { self.queue.unlink(place, self.state.crowd()) };
         match who {
             // SAFETY: a thread in our queue is in its wait. It can't end before it has had
             // our lock.
@@ -646,7 +657,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: we hold both locks. A place stays valid until its thread leaves, under the
         // lock of the gate that it calls home.
         unsafe {
-            self.queue.unlink(place);
+            self.queue.unlink(place, self.state.crowd());
             let rearmable = place.is_rearmable() && !wrong!(RequeueSkipsRearmable);
             if !(*word).waiting() && !rearmable && !wrong!(RequeueMovesClaimed) {
                 return false; // it has its answer already
@@ -677,23 +688,26 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         left: &mut ToFind,
         mut meets: impl FnMut(&T, &T::Want) -> Meets<T::Want>,
     ) -> Walked {
-        if from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront) {
-            let first = if T::HAS_A_CROWD {
-                self.queue.crowds_first()
-            } else {
+        const NO_CROWD: &str = "a walk of several holds needs a state with a crowd";
+        let is_new = from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront);
+        let mut next = match self.state.crowd() {
+            Some(crowd) if is_new => self.queue.crowds_first(crowd),
+            Some(crowd) => self.queue.goes_on(crowd),
+            None => {
+                check(is_new, NO_CROWD);
                 self.queue.first()
-            };
-            self.queue.goes_on_at(first)
-        }
+            }
+        };
         while !left.is_none()
-            && let Some(place) = self.queue.goes_on()
+            && let Some(place) = next
         {
             if *looks == 0 && !wrong!(OneHoldLooksAtAll) {
+                must(self.state.crowd(), NO_CROWD).goes_on_at(Some(place));
                 return Walked::NotAll;
             }
             *looks = looks.saturating_sub(1);
             P::looks_at_one();
-            self.queue.goes_on_at(self.queue.after(place));
+            next = self.queue.after(place);
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
             let there = to.as_deref().map_or(&self.state, |to| &to.state);
@@ -712,7 +726,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 Meets::NobodyFromHere => break,
             }
         }
-        self.queue.goes_on_at(None);
+        if let Some(crowd) = self.state.crowd() {
+            crowd.goes_on_at::<T, L, P>(None)
+        }
         Walked::ToItsEnd
     }
 }
@@ -1642,7 +1658,7 @@ impl<P: Platform> Timers<P> {
                 let place = w.queue.first()?;
                 // SAFETY: we hold the lock, and it is in our queue.
                 unsafe {
-                    w.queue.unlink(place);
+                    w.queue.unlink(place, w.state.crowd());
                     Some(place.waiter().0)
                 }
             });
