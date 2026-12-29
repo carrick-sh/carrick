@@ -1099,38 +1099,38 @@ pub const TIMED: &[Timed] = &[
 ];
 /// What slice 5 closes with on 8 CPUs (#5400 check 4, #5401): eight independent processes or shells at once, each under four times Docker's time.
 pub const TIMED_EIGHT: &[Timed] = &[
-    // Eight processes each write and read one byte on a pipe of their own, with no sleep or wake between them, to measure 8-way pipe contention.
+    // Eight processes each write and read one byte on a pipe of their own, with no sleep or wake between them, to measure 8-way contention on the kernel's lock.
     Timed {
         limit: Limit::FOUR,
         ..Timed::alone("bytes-8-alone", 8)
     },
-    // Eight Alpine shells each run 200 command substitutions in parallel, checking every result and child exit, to measure 8-way fork/pipe/exit contention.
+    // Eight Alpine shells each run 200 command substitutions in parallel, checking every result, child exit, and the total count (1,600), to measure 8-way fork/pipe/exit contention.
     Timed {
         limit: Limit::FOUR,
         ..Timed::line(
             "shells-8",
             Official::Alpine,
-            "pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); [ \"$x\" = \"$j\" ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); [ \"$x\" = \"$j\" ] || exit 1; j=$((j + 1)); done; echo $j) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"shells-8: $s\"",
             Rounds(10),
         )
     },
-    // Eight Alpine readers each hash `/etc/alpine-release` 500 times per iteration in parallel, checking all 500 lines and child exits, to measure 8-way file-read contention.
+    // Eight Alpine readers each hash `/etc/alpine-release` 500 times per iteration in parallel, checking every non-empty digest, child exit, and total hashes (80,000), to measure 8-way file-read contention.
     Timed {
         limit: Limit::FOUR,
         ..Timed::line(
             "reads-8",
             Official::Alpine,
-            "l=; j=0; while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done; pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(md5sum $l | wc -l)\" -eq 500 ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+            "want=$(md5sum /etc/alpine-release) && [ \"${want%% *}\" != \"d41d8cd98f00b204e9800998ecf8427e\" ] && l=\"\" && j=0 && while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done && out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do h=$(md5sum $l); n=$(printf '%s\\n' \"$h\" | wc -l); [ \"$n\" -eq 500 ] || exit 1; [ \"$(printf '%s\\n' \"$h\" | sort -u)\" = \"$want\" ] || exit 1; j=$((j + 1)); done; echo $((j * 500))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"reads-8: $s\"",
             Rounds(10),
         )
     },
-    // Eight Alpine three-stage pipelines (`seq 1000 | sort -rn | head -3`) run 20 iterations in parallel, checking every output and child exit, to measure 8-way pipeline contention.
+    // Eight Alpine three-stage pipelines (`seq 1000 | sort -rn | awk ...`) run 20 iterations in parallel, checking all 1,000 sorted lines, child exits, and total lines (160,000), to measure 8-way pipeline contention.
     Timed {
         limit: Limit::FOUR,
         ..Timed::line(
             "pipelines-8",
             Official::Alpine,
-            "want=$(printf '1000\\n999\\n998'); pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | head -3)\" = \"$want\" ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | awk 'NR==1{a=$1} END{print NR, a, $1}')\" = \"1000 1000 1\" ] || exit 1; j=$((j + 1)); done; echo $((j * 1000))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"pipelines-8: $s\"",
             Rounds(10),
         )
     },

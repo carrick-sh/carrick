@@ -522,7 +522,11 @@ impl fmt::Display for FirstTouch {
 pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
     judge_at(turns, rounds, Limit::TWO)
 }
-/// The same with a row's own multiple of Docker's time (2 for 2-CPU rows, 4 for 8-CPU rows of slice 5).
+/// Judges `turns` against `timed`'s own rounds and multiple of Docker's time (2 for 2-CPU rows, 4 for 8-CPU rows of slice 5).
+pub fn judge_for(timed: &Timed, turns: &[Turn; TURNS]) -> Judged {
+    judge_at(turns, timed.rounds, timed.limit)
+}
+/// The same with an explicit multiple of Docker's time.
 pub fn judge_at(turns: &[Turn; TURNS], rounds: Option<Rounds>, limit: Limit) -> Judged {
     let docker = Side::new(turns.map(|turn| turn.docker.run));
     let carrick = Side::new(turns.map(|turn| turn.carrick.run));
@@ -1302,6 +1306,8 @@ mod tests {
                 timed.name
             );
         }
+        assert_eq!(judge_for(&TIMED_EIGHT[0], &turns).answer, Answer::Good);
+        assert_eq!(judge_for(&TIMED[0], &turns).answer, Answer::TooSlow);
         assert_eq!(judge_at(&turns, None, Limit::FOUR).answer, Answer::Good);
         assert_eq!(judge_at(&turns, None, Limit::TWO).answer, Answer::TooSlow);
         let slow = [Turn {

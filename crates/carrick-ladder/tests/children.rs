@@ -521,10 +521,14 @@ fn each_eight_cpu_program_runs() {
                 rounds: Some(once),
                 ..*timed
             };
-            let want = match timed.alone {
-                Some(alone) => programs::bytes_alone_says(once, alone),
-                None if matches!(timed.runs, programs::Runs::Line(..)) => "1 rounds\n".to_owned(),
-                None => panic!("{} is not a known 8-CPU row", timed.name),
+            let want = match timed.name {
+                "bytes-8-alone" => {
+                    programs::bytes_alone_says(once, timed.alone.expect("bytes_alone"))
+                }
+                "shells-8" => "shells-8: 1600\n1 rounds\n".to_owned(),
+                "reads-8" => "reads-8: 80000\n1 rounds\n".to_owned(),
+                "pipelines-8" => "pipelines-8: 160000\n1 rounds\n".to_owned(),
+                other => panic!("{other} is not a known 8-CPU row"),
             };
             let machine = machine(4, MEMORY);
             let running = machine.run(launch_timed(&few).expect("its image"));

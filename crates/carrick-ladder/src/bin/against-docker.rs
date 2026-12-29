@@ -49,7 +49,7 @@ use carrick_ladder::{
     run::{launch, launch_timed, status},
     times::{
         Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting,
-        TURNS, by_turns, commit_of, has_small_pages, judge_at,
+        TURNS, by_turns, commit_of, has_small_pages, judge_for,
     },
 };
 use carrick_wire::Count;
@@ -198,7 +198,7 @@ got some of them, the timed one had fewer, and nobody can tell."
             println!("{measured}");
             continue;
         }
-        let judged = judge_at(&turns, timed.rounds, timed.limit).beside_huge_pages(&timed, &turns);
+        let judged = judge_for(&timed, &turns).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
