@@ -269,14 +269,7 @@ Signatures and `todo!` bodies only, compiled for the host and for both bare targ
 
 So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock, and a set beside it, which gives its n-th watch. **Only the signature,** because in the trial the plain wait is the same function with an empty set, so its body touches every wait. The body comes with 5.W.
 
-**5.W, the wall clock's gate, is a layer of its own,** after 5.2 and before 5.8.
-
-- **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
-- **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
-- **The gate is asked once, not twice, from the start,** because `pthread_cond_timedwait` goes this way.
-- **`WatchSet::nth` has to give the same watch at the join and at the end.** Today only its text says so, and anybody may implement the trait. The page decides which type holds it: an `unsafe trait` with this duty, or a body that is right whatever `nth` says. Otherwise a watch could stay in its queue after the wait.
-- **Its body may run with a file's position or size held.** `Watched::join` wants the token for "no lock held" today. The trial changed that sealed trait, and the page says how.
-- **A program that uses it is measured before and after:** two threads and `pthread_cond_timedwait` with a wall time.
+**5.W, the wall clock's gate, is a layer of its own,** and has its page below.
 
 | Signature of the first draft | Now |
 |---|---|
@@ -593,6 +586,83 @@ impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(t
 
 *Tests:* `epolls`, `pollevent`, and the `epoll…` programs of the list. **Its page** is this section with rows 21 to 27 of section 5. *Model `epoll`, before the code:* one item, one file; a write, a read, a close, a DEL, a DEL with an ADD after it and a wait, two at a time. *Miri:* the life of an item in each order of file's end, set's end and DEL. *Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldItemMovesTheNewOne`.
 
+### 5.W The wall clock's gate, and one body for every wait
+
+*Files:* `carrick-sync/src/gate.rs`, `carrick-kernel/src/time.rs`, `futex.rs`, `sleep.rs`. **A review reads this page before there is code,** because both halves change how a thread waits.
+
+**What is wrong today.** Whoever sleeps until a time on the wall clock (`clock_nanosleep`, a futex wait with `FUTEX_CLOCK_REALTIME`) sleeps until a tick that it has reckoned itself. If the host sets the clock ahead, all of them wake and reckon again. For that there is a gate of setting numbers, a walk in portions, an alert, a node in each thread, and `wait_with_rearm`, which lets a futex sleeper go on without leaving its queue. A timer on the wall clock (`timerfd`, 5.8 c) would need all of that once more, and it has no thread to wake.
+
+**In two layers,** each right by itself. The second one replaces both users of the old way at once, so there are never two ways.
+
+| | Layer | What goes away |
+|---|---|---|
+| 1 | One body for every wait: `wait`, `wait_with` and `wait_any` are `wait_or_any` with an empty set, or with no gate of its own | the second copy of join, sleep and leave in `wait_any` |
+| 2 | The wall clock is a gate with one alarm | `WallVersion`, `WallWaiters`, `WALL_CLOCK_ALERT`, `Thread::wall_node`, `wait_with_rearm`, and with it the race of a wake against a sleeper that sets its time anew |
+
+#### Layer 1: one body for every wait
+
+**Who owns what.** Nothing new. A thread's word owns whether its wait is decided, and each gate owns its queue. A wait leaves every queue that it has joined before it returns.
+
+1. Its own gate comes first: the look (`want`) and the queue are one hold. If it refuses or has something already, nobody has joined anything.
+2. Then each watch of the set joins, in order, until one has decided the wait.
+3. The thread sleeps, with its deadline at this CPU's clock.
+4. It leaves each queue. At most one has a result, because the word is claimed once.
+
+- **`WatchSet::nth` has to give the same watch at the join and at the end, and the body doesn't rely on it.** The trait can't be `unsafe`, because a personality forbids unsafe code and implements it for `poll`. So the body asks for each watch once, at the join. The word has a list of the places where its thread waits already, for the idle check *(code: `Word::places`, `also`)*. The body leaves along that list. A set that gives something else the second time isn't asked a second time.
+- **It may run with a file's position or size held.** `Watched::join` and `leave` only take a spinlock, so they want `At<Drain>`, which every wait can lend, and no longer the token for "no lock held". `MayWaitForever` still says who may wait for ever at all.
+- **A result that nobody has fetched** is forgotten before anybody looks, as in `wait_any` today.
+
+**What it may cost:** nothing for a wait without a set. The holds of a lock are counted before and after, in a test that names each: a futex wait alone, a pipe's read, `nanosleep`, and `poll` of two. The numbers must be the same.
+
+#### Layer 2: the wall clock is a gate with one alarm
+
+| State | Owner | Lock |
+|---|---|---|
+| Who waits for which time on the wall clock, in the order of the times | the gate `Wall`, one for the machine | `WatchL`, a rank of the kernel's lock |
+| When the alarm rings, and at which CPU's clock it stands | the same gate. It's the core's `Timer` from 5.8 a | the same. Then that clock's, `TimerL`, which is the kernel's lock too |
+| Whether the host has to say that the clock went ahead (`has_waiters`) | the same gate: yes as long as somebody is in the queue | the same |
+| What the wall clock shows | the host, in the page that it shares | none. It's read anew in each hold that needs it |
+
+*Why `WatchL`, and not `ObjectL` like other gates:* its alarm stands at a CPU's clock, and that is under the kernel's lock. An object's lock comes last, so nobody may take the kernel's under it. The wall clock isn't worth a lock of its own: whoever sleeps takes the kernel's for its CPU's clock anyway, and in the same hold this costs no lock more.
+
+**One rule, and the gate restores it at the end of each hold: the alarm rings no later than the time of the first in the queue.** Not whoever joins, leaves or sets the clock sees to that, but the state itself. It hears at a hold's end who is first, if that has changed: one new method of `State`, which only a state with an alarm has, as `KNOWS_ITS_LINE` is only for one that counts. No other gate gets a step more.
+
+*The trial had its gate at `ObjectL`, and so a second lock beside it for the alarm (`WatchL`), and each sleeper had to call `reckons` after it had joined.* Whoever forgets that sleeps on until somebody else's time comes, and the trial's model didn't see it. With the rule in the gate it can't be forgotten, and the second lock isn't needed. It also saves the two extra visits of each wait.
+
+**Who wakes whom**
+
+| What happens | Who does it | How |
+|---|---|---|
+| Somebody comes, and is first | the caller | in the hold that queues it, the alarm moves to its time, at this CPU's clock. If its time has come by the clock just read, it doesn't queue |
+| Somebody leaves, or is granted | whoever has the hold | if nobody is left, the alarm is taken off. Otherwise it may stay too early: it rings once for nothing and is set again. That costs an interrupt, and saves one move of the alarm for each wait that ends before its time, as most do |
+| The alarm rings | the CPU where it stands, at its drain point | one hold: it reads the wall clock, lets at most 32 go whose time has come, and the rule sets the alarm for the next one. If more are due, that's at once, so the rest go at the next drain point |
+| The host's clock went ahead, or goes faster for a second | the control thread, as today | one hold that changes nothing: the rule reckons the first one's tick by the new setting |
+| The host's clock was set back | nobody | the alarm rings too early, the hold reads the clock, nobody is due, and the rule sets the alarm anew. So nobody wakes too early, and nobody has to tell us |
+
+- **A futex wait with a wall time** waits at its bucket with a set of one: a watch at `Wall`. It never leaves the bucket's queue before it's over, so it misses no wake and no move. EAGAIN still comes before ETIMEDOUT, because its own gate looks first.
+- **`clock_nanosleep` by the wall clock** waits at `Wall` alone.
+- **A sleeper without a thread,** such as a `timerfd`, joins `Wall` with a node, as at any gate, and is counted for the host by being in the queue.
+- **The idle check** is shown the alarm by the kernel, which owns the gate, as a process shows its own (5.8 a).
+
+**What can go wrong**
+
+| | The meeting | What must hold, and why | Planted |
+|---|---|---|---|
+| 1 | A sleeper comes with an earlier time than all others | The alarm moves in the hold that queues it | `AnEarlierSleeperMovesNothing`: red in the model, and on the fake CPU with exact ticks |
+| 2 | The host sets the clock ahead as the first sleeper comes | Either the sleeper is counted before the host looks, or it reads the new setting. The count comes first, then a fence, then the reading *(today: `enter_wait`, model `wall_waiters` in `carrick-wire`)*. It moves into the hold in which the queue is no longer empty | `TheSettingIsReadBeforeTheCount` |
+| 3 | The clock is set back, and the alarm rings | Nobody goes before the clock shows its time | `TheAlarmIsBelieved` |
+| 4 | 1,000 sleep until the same second | 32 in one hold, and others have the CPU in between | `AllOfThemGoAtOnce` |
+| 5 | The last one leaves | No alarm stays. Otherwise a machine in which nobody does anything any more isn't stuck, until that time | `TheAlarmStaysForNobody` |
+| 6 | The alarm stands at CPU 1's clock, and a sleeper on CPU 2 is the first now | `Timer::set` takes it off first, whoever calls it | `ATimerIsSetWhereItStands`, which is there |
+| 7 | A wake and the wall time come together | The word is claimed once. Whoever comes second finds that, and the wait has one answer | the check "two gates won one wait" is there |
+| 8 | A kill during such a wait | It leaves both queues | `AnyStays`, which is there |
+
+**What a program sees** stays as `docs/linux.md` has it: nobody wakes early, and after a jump of the host's clock a sleeper wakes within about a second.
+
+**What proves it.** *Models, before the code:* `wall`, written anew over the real gate: two sleepers, a setting, a ring and a kill, two at a time, and each ends. In `wait_any`'s model a wait has its own gate and a set. *On the fake CPU, with exact ticks:* an earlier sleeper comes; the clock is set ahead, back, and corrected for a second; a wake just before the time. *On KVM:* `nanosleep`, `futex` and `clock_nanosleep` as today. *Holds of a lock* for a futex wait with a wall time are counted before and after. The trial had 14 instead of 8, read from the code. Without its second lock it should be about 8 again, and the test will say. *Measured beside Docker:* two threads and `pthread_cond_timedwait` with a wall time. Only more than four times Docker's time holds it up.
+
+**Where to begin once it has to be faster:** two holds of `Wall` for each `pthread_cond_timedwait` on all CPUs. It could be a gate for each CPU, each with its own alarm, and nothing on this page would change but "one for the machine".
+
 ### 5.8 Timers
 
 *Files:* `timers.rs`, `signal/state.rs`, `carrick-kernel/src/time.rs`, `carrick-linux-abi/src/itimer.rs` (new), and one arm in `sleep.rs`.
@@ -830,12 +900,12 @@ enum RealTimer {
 |---|---|---|
 | `FamilyL` 30 | `SignalsL` 40, `ObjectL` 60 | a child's end, a stop's news: the state, then the parent's gate |
 | `SignalsL` 40 | `ObjectL` 60 | a signal that a signalfd shows |
-| `SignalsL` 40 | `WatchL` 55, then `TimerL` 85 | whoever clears SIGALRM's bit, and sets the timer again in the same hold |
+| `SignalsL` 40 | `TimerL` 85 | whoever clears SIGALRM's bit, and sets the timer again in the same hold |
 | `PositionL` 8 | `SizeL` 12 | first in line at a set, then its turn |
 | `SizeL` 12 | `LayoutL` and what a copy needs | the events go out to the program |
 | `SizeL` 12 | `WatchL` 55, `ObjectL` 60 | whoever takes events, ADD, MOD, DEL; a pipe's turn that changes its marks |
 | `WatchL` 55 | `ObjectL` 60 | `looks`; a timer that shows its marks |
-| `WatchL` 55 | `TimerL` 85 | a timer that is set |
+| `WatchL` 55 | `TimerL` 85 | a timer that is set, and the wall clock's gate, whose alarm moves |
 | `TimerL` 85 | `NodeL` 100 | a time grants an object, as today |
 
 **After the split** (#5401) only `ObjectL` and `NodeL` are locks of their own, and all others are the kernel's. So the kernel's comes first and an object's last, and nobody ever holds two objects. The table keeps to that.
