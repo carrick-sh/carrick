@@ -2,6 +2,10 @@ use crate::facts::*;
 
 const WAITS: Facts = Facts {
     due: Due::With(Slice(5)),
+    after: After::ends(
+        &[exits(0), exits(1)],
+        "it says what has become of its child, and goes on",
+    ),
     unheard: Some(NotYetHeard {
         until: Slice(5),
         why: SIGNALS,
@@ -32,6 +36,7 @@ pub const PROGRAM: Program = Program::manual(
                 args: &["polls"],
                 ..WAITS.case
             },
+            due: Due::AlreadyIn(Slice(5)),
             ..WAITS
         },
     ],

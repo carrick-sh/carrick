@@ -355,6 +355,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.

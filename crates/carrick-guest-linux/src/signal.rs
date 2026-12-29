@@ -28,6 +28,7 @@ use state::{Then, WaitSignal, misses_a_handler};
 mod deliver;
 pub(crate) mod queue;
 mod state;
+mod told;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{

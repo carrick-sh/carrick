@@ -715,6 +715,74 @@ fn the_longest_hold_fits_full_queues() {
         });
     })
 }
+/// Three threads hold everything back, and the last two may be in rt_sigtimedwait(2). Whoever gets an answer, or leaves, says so to those who want the
+/// rest. `signals.rs` among the models has the meetings.
+#[test]
+fn whoever_waits_is_told() {
+    const FIRST: Signal = Signal::SIGUSR1;
+    const LATER: Signal = Signal::SIGUSR2;
+    const NOTHING: Signal = Signal::SIGCHLD;
+    alone("signal::state::tests::whoever_waits_is_told", || {
+        Fake::run(SETUP, |_, at, _| {
+            let both = SignalSet::from(FIRST).with(LATER.into());
+            let looks = |at: &mut At<'_, Top>, it: &OfProcess<Fake>, n, set, time| {
+                it.all.with(at, |all, at| {
+                    let (looked, rest) = all.looks_for_one_of(at, nth(n), set, time, |_, _| WaitSignal::Nothing);
+                    assert!(matches!(rest, Phase::Over), "one hold is enough for three");
+                    looked
+                })
+            };
+            let is_told = |at: &mut At<'_, Top>, it: &OfProcess<Fake>, n| it.all.with(at, |all, _| all.one(nth(n)).is_told.take());
+            let sends = |at: &mut At<'_, Top>, it: &OfProcess<Fake>, signal| {
+                let mut walk = it.is_sent_one(at, signal, To::Process);
+                while !walk.is_over() {
+                    walk = it.has_a_hold(at, walk)
+                }
+            };
+            let asleep = |at: &mut At<'_, Top>| {
+                let it = with_threads(at, 3, SignalSet::EVERY);
+                assert_eq!(looks(at, &it, 2, both, ItsTime::IsLeft), Looked::Sleeps);
+                assert_eq!(looks(at, &it, 3, LATER.into(), ItsTime::IsLeft), Looked::Sleeps);
+                sends(at, &it, LATER);
+                assert!(is_told(at, &it, 2), "whoever sleeps for a signal isn't told");
+                assert!(!is_told(at, &it, 3), "both are told of one");
+                it
+            };
+            // It has another answer, and the third one gets what the second one was told of.
+            let it = asleep(at);
+            sends(at, &it, FIRST);
+            let got = looks(at, &it, 2, both, ItsTime::IsLeft);
+            assert!(matches!(got, Looked::Got(FIRST, _)), "the lowest comes first");
+            assert!(is_told(at, &it, 3), "whoever has its answer says nothing of the rest");
+            let got = looks(at, &it, 3, LATER.into(), ItsTime::IsOver);
+            assert!(matches!(got, Looked::Got(LATER, _)), "a time that is over still has a look");
+            assert_eq!(looks(at, &it, 3, LATER.into(), ItsTime::None), Looked::TimeOver);
+            drop(it);
+            // It's killed before it looks.
+            let it = asleep(at);
+            assert!(it.begins_to_leave(at, nth(2), &mut Budget::of_one_hold()).is_over());
+            assert!(is_told(at, &it, 3), "whoever is killed in the call says nothing");
+            sends(at, &it, FIRST);
+            assert!(!is_told(at, &it, 2), "a dead one is told");
+            drop(it);
+            // What it lets through comes beside its answer.
+            let it = with_threads(at, 2, SignalSet::EVERY);
+            it.wants(at, LATER, catches());
+            it.holds_back_only(at, nth(2), SignalSet::EVERY.without(LATER.into()).without(NOTHING.into()));
+            let set = SignalSet::from(FIRST).with(NOTHING.into());
+            assert_eq!(looks(at, &it, 2, set, ItsTime::IsLeft), Looked::Sleeps);
+            for signal in [NOTHING, FIRST, LATER] {
+                sends(at, &it, signal)
+            }
+            is_told(at, &it, 2);
+            assert!(matches!(looks(at, &it, 2, set, ItsTime::IsLeft), Looked::Got(FIRST, _)));
+            assert!(is_told(at, &it, 2), "a handler that came beside the answer isn't heard");
+            assert!(!it.waiting(at, Nth::FIRST).has(NOTHING), "what does nothing still waits");
+            drop(it);
+            own_errands(&mut at.lend())
+        });
+    })
+}
 /// SIG_IGN is still clearing the threads behind the 64th, and another thread sets a handler and sends one.
 #[test]
 fn a_signal_after_a_later_handler_stays() {
