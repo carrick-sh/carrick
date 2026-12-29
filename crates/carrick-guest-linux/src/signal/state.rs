@@ -778,7 +778,13 @@ impl<S: Sys> Signals<S> {
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
         let mut signals = Signals::empty(at, whose)?;
         let place = ThreadPlace::new(at)?;
-        signals.adds(place, Nth::FIRST, SignalSet::EMPTY, None, ThreadName::new(&[]));
+        signals.adds(
+            place,
+            Nth::FIRST,
+            SignalSet::EMPTY,
+            None,
+            ThreadName::new(&[]),
+        );
         Ok(signals)
     }
     /// From now on this is one of its threads.
