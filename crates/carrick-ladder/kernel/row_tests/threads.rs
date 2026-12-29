@@ -106,20 +106,25 @@ impl Row<'_, '_, '_> {
     }
     /// The other CPU's own alarm has just ended its sleep, and it hasn't looked for a thread yet. Its trace still says that it sleeps. It
     /// needs no wake, and takes the program.
+    ///
+    /// An alarm may also ring before that CPU sleeps, and on a busy host some do. That CPU is awake too, but no alarm has woken it. So such a
+    /// round says nothing here: a wake in it is for a CPU that runs, and the last part of the test looks for those (#5446). The first alarm
+    /// rings at once, so there is such a round each time.
     fn its_alarm_was_first(&mut self, is_asleep: &impl Fn() -> bool) {
         self.give_turn_to(1);
         HOLDS.store(true, Relaxed);
-        RINGS_AFTER.store(record().counter_hz / 20_000, Relaxed);
+        RINGS_AFTER.store(0, Relaxed);
         let other = self.launch(Does::PassBesideAnAlarm);
-        let mut meetings = 0;
+        let (mut meetings, mut too_early) = (0, 0);
         while meetings < 100 {
             spin_until(|| IS_HELD.load(Acquire));
-            if is_asleep() {
+            let has_slept = is_asleep();
+            if has_slept {
                 meetings += 1
             } else {
-                // The alarm rang before that CPU slept. It's awake too, but this isn't what we want to see. So the next one gives it twice as
-                // long.
-                let after = 2 * RINGS_AFTER.load(Relaxed);
+                too_early += 1;
+                // The next one gives it twice as long.
+                let after = (2 * RINGS_AFTER.load(Relaxed)).max(record().counter_hz / 20_000);
                 assert!(
                     after < record().counter_hz,
                     "a CPU takes longer than 0.5 s to go to sleep, so this shows nothing"
@@ -129,10 +134,11 @@ impl Row<'_, '_, '_> {
             HOLDS.store(meetings < 100, Relaxed);
             let wakes = self.wakes_for_a_turn(|_| IS_HELD.store(false, Release));
             assert!(
-                wakes == 0,
+                wakes == 0 || !has_slept,
                 "{wakes} wakes for one thread, and its CPU's alarm had woken that"
             )
         }
+        assert!(too_early > 0, "each alarm rang only after its CPU slept");
         HAS_ASKED.store(false, Relaxed);
         self.wait_for_stacks(OURS);
         self.end_of(&other);
