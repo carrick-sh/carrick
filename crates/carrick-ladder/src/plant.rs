@@ -1669,9 +1669,12 @@ pub fn check_tried_count(expected: usize, report: &Report) -> Result<(), String>
     Ok(())
 }
 
-/// Relative paths under `root` of the kernels that a prebuilt pack must contain and verify.
-pub fn required_prebuilt_extras(host_target: &str) -> [String; 7] {
+/// Relative paths under `root` of all extras (host tools and kernels) that a prebuilt pack writes and verifies.
+pub fn required_prebuilt_extras(host_target: &str) -> [String; 10] {
     [
+        "target/planted/debug/mistakes".to_owned(),
+        "target/planted/debug/large-frames".to_owned(),
+        "target/planted/debug/on-linux".to_owned(),
         "target/planted/x86_64-unknown-none/checked/guest".to_owned(),
         "target/planted/x86_64-unknown-none/checked/peer".to_owned(),
         "target/planted/aarch64-unknown-none-softfloat/checked/guest".to_owned(),
@@ -1784,6 +1787,15 @@ pub fn check_pack_wiring(workflow: &str) -> Result<(), String> {
     }
     let mistakes_job =
         job_section(workflow, "mistakes").ok_or_else(|| "missing mistakes job".to_owned())?;
+    let has_shard_cmd = mistakes_job.lines().any(|line| {
+        line.trim()
+            .starts_with("- run: scripts/mistakes.sh ${{ matrix.part }} ")
+    });
+    if !has_shard_cmd {
+        return Err(
+            "mistakes shard must run `scripts/mistakes.sh ${{ matrix.part }} ...`".to_owned(),
+        );
+    }
     let want_read = "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}";
     if !mistakes_job.lines().any(|line| line.trim() == want_read) {
         return Err(format!("mistakes job must set `{want_read}`"));

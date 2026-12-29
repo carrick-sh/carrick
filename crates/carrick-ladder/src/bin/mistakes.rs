@@ -375,29 +375,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let target_dir = root.join("target/planted");
-            let self_exe = target_dir.join("debug/mistakes");
-            let large_frames = target_dir.join("debug/large-frames");
-            let on_linux = target_dir.join("debug/on-linux");
-            let x86_guest = target_dir.join("x86_64-unknown-none/checked/guest");
-            let x86_peer = target_dir.join("x86_64-unknown-none/checked/peer");
-            let arm_guest = target_dir.join("aarch64-unknown-none-softfloat/checked/guest");
-            let arm_peer = target_dir.join("aarch64-unknown-none-softfloat/checked/peer");
-            let kernel_test = target_dir.join(host_target).join("checked/kernel-test");
-            let kernel_rows = target_dir.join(host_target).join("checked/rows");
-            let kernel_memory = target_dir.join(host_target).join("checked/memory");
-            let extras = [
-                self_exe.as_path(),
-                large_frames.as_path(),
-                on_linux.as_path(),
-                x86_guest.as_path(),
-                x86_peer.as_path(),
-                arm_guest.as_path(),
-                arm_peer.as_path(),
-                kernel_test.as_path(),
-                kernel_rows.as_path(),
-                kernel_memory.as_path(),
-            ];
+            let extra_paths: Vec<std::path::PathBuf> = required_prebuilt_extras(host_target)
+                .into_iter()
+                .map(|rel| root.join(rel))
+                .collect();
+            let extras: Vec<&Path> = extra_paths
+                .iter()
+                .map(std::path::PathBuf::as_path)
+                .collect();
             if let Err(why) = save_manifest(
                 &root,
                 &commit,
