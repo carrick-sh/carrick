@@ -91,6 +91,8 @@ mod lends;
 mod linux_family;
 pub mod machine;
 #[cfg(test)]
+mod marked;
+#[cfg(test)]
 mod memory;
 #[cfg(test)]
 mod picks;
