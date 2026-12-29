@@ -3,9 +3,9 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{Called, FileEnd, FileId, Name, Node};
+use crate::{Asker, Called, FileEnd, FileId, Name, Node};
 use carrick_mem::{Array, Bytes, NoMemory, Pooled, Sys};
-use carrick_sync::{At, Current, Drain, MayAllocate, MayWaitForever, Until};
+use carrick_sync::{At, Drain, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
 
 /// Unique sequence number of a mount in a [`Mounts`] table, never reused.
@@ -61,12 +61,10 @@ impl<S: Sys> Place<S> {
     }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {
-        let a = self.node.id();
-        let b = other.node.id();
         if wrong!(PlaceSameIgnoresMount) {
-            return a.nr == b.nr && a.tree == b.tree;
+            return self.node.same(&other.node);
         }
-        a.nr == b.nr && self.mount == other.mount && a.tree == b.tree
+        self.node.same(&other.node) && self.mount == other.mount
     }
 }
 
@@ -94,6 +92,8 @@ pub enum MountError {
     NoMemory,
     /// The mount table already holds [`Mounts::MAX_MOUNTS`] entries.
     TooMany,
+    /// The parent folder is a made-up node whose key carries a birth (transient entity).
+    HasBirth,
 }
 impl From<NoMemory> for MountError {
     fn from(_: NoMemory) -> MountError {
@@ -150,19 +150,32 @@ impl<S: Sys> Mounts<S> {
         1usize.saturating_add(self.others.len())
     }
 
-    /// Mounts `root` on entry `name` inside folder `parent`.
+    /// Mounts `root` on entry `name` inside folder `parent`, covering `covered` when `parent` is a
+    /// made-up folder.
     ///
     /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
-    /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::TooMany`] once
-    /// [`MAX_MOUNTS`](Self::MAX_MOUNTS) are present.
+    /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::HasBirth`] when
+    /// `parent` or `covered` carries a birth (or when `parent` is a made-up folder and `covered`
+    /// is not supplied), and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
+    /// are present.
     pub fn mount<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
         parent: Place<S>,
         name: Name<'_>,
+        covered: Option<&Node<S>>,
         root: Node<S>,
         writable: Writable,
     ) -> Result<MountNr, MountError> {
+        if parent.node.has_birth() {
+            return Err(MountError::HasBirth);
+        }
+        if !wrong!(MountIgnoresCoveredBirth)
+            && (covered.is_some_and(Node::has_birth)
+                || (parent.node.is_made() && covered.is_none()))
+        {
+            return Err(MountError::HasBirth);
+        }
         if self.count() >= Self::MAX_MOUNTS {
             return Err(MountError::TooMany);
         }
@@ -196,7 +209,7 @@ impl<S: Sys> Mounts<S> {
     pub fn lookup<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        by: &Asker<'_, S>,
         folder: &Place<S>,
         name: Name<'_>,
         until: Until,
@@ -209,7 +222,7 @@ impl<S: Sys> Mounts<S> {
                 node: mounted.root.clone(),
             }));
         }
-        let Some(node) = folder.node.lookup(at, me, name, until)? else {
+        let Some(node) = folder.node.lookup(at, by, name, until)? else {
             return Ok(None);
         };
         Ok(Some(Place {
@@ -223,12 +236,12 @@ impl<S: Sys> Mounts<S> {
     pub fn parent<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        by: &Asker<'_, S>,
         folder: &Place<S>,
         until: Until,
     ) -> Result<Place<S>, FileEnd> {
         if let Some(m) = self.find_mount(folder.mount)
-            && folder.node.id() == m.root.id()
+            && folder.node.same(&m.root)
         {
             if let Some(on) = &m.on
                 && !wrong!(DotsStayInTheMount)
@@ -237,7 +250,7 @@ impl<S: Sys> Mounts<S> {
             }
             return Ok(folder.clone());
         }
-        let node = folder.node.parent(at, me, until)?;
+        let node = folder.node.parent(at, by, until)?;
         Ok(Place {
             mount: folder.mount,
             node,
@@ -249,25 +262,41 @@ impl<S: Sys> Mounts<S> {
     pub fn called<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        by: &Asker<'_, S>,
         folder: &Place<S>,
         until: Until,
     ) -> Result<Option<PlaceCalled<S>>, FileEnd> {
         if let Some(m) = self.find_mount(folder.mount)
-            && folder.node.id() == m.root.id()
+            && folder.node.same(&m.root)
         {
-            if let Some(on) = &m.on
-                && !wrong!(DotsStayInTheMount)
-            {
-                let name = Bytes::new(at, &on.name)?;
-                return Ok(Some(PlaceCalled {
-                    above: on.parent.clone(),
-                    name,
-                }));
-            }
-            return Ok(None);
+            return Self::called_mount_root(at, m);
         }
-        let Some(Called { above, name }) = folder.node.called(at, me, until)? else {
+        Self::called_inside(at, by, folder, until)
+    }
+    #[inline(never)]
+    fn called_mount_root<H: MayWaitForever>(
+        at: &mut At<'_, H>,
+        m: &Mount<S>,
+    ) -> Result<Option<PlaceCalled<S>>, FileEnd> {
+        if let Some(on) = &m.on
+            && !wrong!(DotsStayInTheMount)
+        {
+            let name = Bytes::new(at, &on.name)?;
+            return Ok(Some(PlaceCalled {
+                above: on.parent.clone(),
+                name,
+            }));
+        }
+        Ok(None)
+    }
+    #[inline(never)]
+    fn called_inside<H: MayWaitForever>(
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        folder: &Place<S>,
+        until: Until,
+    ) -> Result<Option<PlaceCalled<S>>, FileEnd> {
+        let Some(Called { above, name }) = folder.node.called(at, by, until)? else {
             return Ok(None);
         };
         Ok(Some(PlaceCalled {
