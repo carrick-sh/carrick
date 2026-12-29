@@ -132,23 +132,55 @@ fn give(to: u64) -> i64 {
     call(WRITE, [to, b".".as_ptr() as u64, 1])
 }
 
-/// How often it does that: its one argument. With any other arguments it ends with 2.
-fn rounds(stack: *const u64) -> i64 {
+/// How often it does that, and perhaps how many do it at once: so many pairs, or 100 and so many processes that each give a byte to
+/// themselves. With any other arguments it ends with 2.
+fn rounds(stack: *const u64) -> (i64, i64) {
     // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
     let (count, second) = unsafe { (*stack, *stack.add(2)) };
     if count != 2 {
         exit(2)
     }
     // SAFETY: there are two, and each is a string.
-    let digits = unsafe { CStr::from_ptr(second as *const _) }.to_str();
-    match digits.map(str::parse) {
-        Ok(Ok(rounds)) => rounds,
+    let Ok(words) = unsafe { CStr::from_ptr(second as *const _) }.to_str() else {
+        exit(2)
+    };
+    let (rounds, many) = words.split_once(' ').unwrap_or((words, "1"));
+    match (rounds.parse(), many.parse()) {
+        (Ok(rounds), Ok(many)) => (rounds, many),
         _ => exit(2),
     }
 }
 
 extern "C" fn main(stack: *const u64) -> ! {
-    let rounds = rounds(stack);
+    let (rounds, many) = rounds(stack);
+    if many == 1 {
+        a_pair(rounds, true)
+    }
+    let alone = many > 100;
+    let many = if alone { many - 100 } else { many };
+    for _ in 0..many {
+        if fork() == 0 {
+            if alone {
+                by_itself(rounds)
+            }
+            a_pair(rounds, false)
+        }
+    }
+    let mut status = 0u32;
+    for _ in 0..many {
+        must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
+        if status != 0 {
+            exit(3)
+        }
+    }
+    exit(0)
+}
+fn by_itself(rounds: i64) -> ! {
+    let mine = pipe();
+    let came = (0..rounds).take_while(|_| give(mine[1]) == 1 && take(mine[0]) == 1);
+    exit((came.count() as i64 != rounds).into())
+}
+fn a_pair(rounds: i64, says: bool) -> ! {
     let (there, back) = (pipe(), pipe());
     let child = fork();
     if child == 0 {
@@ -161,8 +193,13 @@ extern "C" fn main(stack: *const u64) -> ! {
     close(back[1]);
     // It ends with the first byte that doesn't. The pipe would be full some time, and it would wait for ever.
     let came = (0..rounds).take_while(|_| give(there[1]) == 1 && take(back[0]) == 1);
-    say(b"times that the byte came back: ", came.count() as i64);
+    let came = came.count() as i64;
     close(there[1]);
-    say(b"the child ended with ", (end_of(child) >> 8).into());
+    let code = i64::from(end_of(child) >> 8);
+    if !says {
+        exit((came != rounds || code != 7).into())
+    }
+    say(b"times that the byte came back: ", came);
+    say(b"the child ended with ", code);
     exit(0)
 }
