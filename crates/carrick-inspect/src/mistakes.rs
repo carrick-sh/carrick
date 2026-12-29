@@ -32,6 +32,12 @@ carrick_wire::mistakes! {
     /// A thread that only waits for a CPU is said to sleep.
     EverybodySleeps => ["carrick-inspect threads::tests::each_state_has_its_own_word"
         says "it is ready"];
+    /// Something that never was a thread is shown among those that were.
+    NobodySaysWhoIsCertain => ["carrick-inspect threads::tests::what_never_was_a_thread_is_shown_apart"
+        says "it never was a thread"];
+    /// A kernel that has only just started seems to have a damaged list.
+    NoListIsABrokenOne => ["carrick-inspect threads::tests::a_kernel_without_a_list_is_not_a_broken_one"
+        says "there is no list"];
     /// Each copy of a stack keeps the room of the longest one.
     ACopyKeepsItsRoom => ["carrick-inspect threads::tests::a_copy_has_no_room_to_spare"
         says "bytes for"];

@@ -48,7 +48,9 @@ impl Looker {
     pub fn at_threads(&self, asked: Ticks) {
         let free = Gpa(self.record.free_base);
         let all = self.threads.look(&Running(&self.ram), free);
-        let looks = all.off.into_iter().map(|off| Look {
+        // Whoever was met after the list had changed may never have been a thread. `ListChanged` says that some are missing.
+        let threads = all.threads;
+        let looks = threads.off.into_iter().map(|off| Look {
             asked,
             cpu: None,
             thread: Some(off.thread),
@@ -60,13 +62,10 @@ impl Looker {
         });
         let mut seen = self.seen();
         seen.done.extend(looks);
-        let moved = all.moved.into_iter().map(Why::Moved);
-        let cut = match all.end {
-            ListEnd::Whole => None,
-            ListEnd::Changed | ListEnd::Unreadable(_) => Some(Why::ListChanged),
-            ListEnd::TooMany => Some(Why::TooManyThreads),
-        };
-        let lost = moved.chain(cut).map(|why| Lost { asked, why });
+        let moved = threads.moved.into_iter().map(Why::Moved);
+        let lost = moved
+            .chain(Why::of_the_list(all.end))
+            .map(|why| Lost { asked, why });
         seen.lost.extend(lost)
     }
     /// All that it has seen since the last time.

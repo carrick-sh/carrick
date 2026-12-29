@@ -51,16 +51,22 @@ crate::mistakes! {
     // The way along the list of threads. `carrick-mem` has the model of it, with the kernel's side.
     /// The count is taken only at the end. So a list that has changed on the way seems to have stood still.
     OnlyTheLastCountCounts => [
-        "carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it didn't stand still",
+        "carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that",
         "carrick-inspect threads::tests::another_thread_gets_the_place" says "was there all the time"];
     /// The count is odd at both looks, and the list is called whole in the middle of a change.
     HalfAChangeIsNone => ["carrick-inspect threads::tests::a_change_that_is_under_way" says "somebody is in the middle of it"];
+    /// Whoever is met after the list has changed counts as a thread, whatever is in that place by then.
+    WhoeverIsMetIsAThread => [
+        "carrick-mem live::model::the_place_is_empty_now" says "it never was a thread",
+        "carrick-inspect threads::tests::what_never_was_a_thread_is_shown_apart" says "it never was a thread"];
+    /// The number may be newer than the look at the count that comes after it. So somebody else's word is a thread's number.
+    ANumberIsReadAfterItsCount => ["carrick-mem live::model::the_place_is_empty_now" says "it never was a thread"];
     /// The links may be older than the first look at the count.
     TheWayBeginsBeforeTheCount => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken"
         says "it never was like that"];
     /// The last look at the count may be older than the links.
     TheWayEndsAfterTheCount => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken"
-        says "it didn't stand still"];
+        says "it never was like that"];
     /// A place that was given back leads nowhere, and that is said of the list. It has only changed.
     ABrokenWayIsTheAnswer => [
         "carrick-mem live::model::the_place_leads_nowhere" says "it didn't stand still",

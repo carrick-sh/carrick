@@ -68,18 +68,26 @@ pub trait Words {
         fence(SeqCst)
     }
 }
+/// What is known of a place that somebody has met on the way along the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Met {
+    /// A thread was there, and that was its number: the list hadn't changed by the time both had been read.
+    AThread,
+    /// The list had changed by then, or was about to. It may be anything: the place of a thread that has ended is somebody else's.
+    Perhaps,
+}
 /// How a way along the list of threads ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Along {
     /// At its end. These were all, and the list hasn't changed from the first to the last.
     Whole,
-    /// Somebody has changed the list meanwhile, or was in the middle of it. Whoever was met was in it at some time, and others may be missing.
+    /// Somebody has changed the list meanwhile, or was in the middle of it. [`Met`] says who was a thread, and others may be missing.
     Changed,
     /// There were more than anybody goes to, in a list that stood still.
     TooMany,
 }
 impl ThreadMap {
-    /// Goes from thread to thread, from the oldest on. `meets` hears where the links of each are, and its number.
+    /// Goes from thread to thread, from the oldest on. `meets` hears where the links of each are, its number, and whether that is certain.
     ///
     /// The list says itself whether it has changed. Nothing that somebody meets on the way says so: the place of a thread that has ended may
     /// belong to another one by now, or to something else, and hold any words. So wherever the way breaks off, a count that has changed is the
@@ -90,20 +98,17 @@ impl ThreadMap {
         &self,
         words: &W,
         list: W::Place,
-        meets: impl FnMut(W::Place, u64),
+        meets: impl FnMut(W::Place, u64, Met),
     ) -> Result<Along, W::NoWay> {
         let before = words.word(list, self.changes)?;
         if !wrong!(TheWayBeginsBeforeTheCount) {
             words.in_order()
         }
-        let way = self.way(words, list, meets);
+        let way = self.way(words, list, before, meets);
         if !wrong!(TheWayEndsAfterTheCount) {
             words.in_order()
         }
-        let after = words.word(list, self.changes)?;
-        let the_same = after == before || wrong!(OnlyTheLastCountCounts);
-        let at_rest = after.is_multiple_of(2) || wrong!(HalfAChangeIsNone);
-        if !(the_same && at_rest) {
+        if !stood_still(before, words.word(list, self.changes)?) {
             let broken = wrong!(ABrokenWayIsTheAnswer) && way.is_err();
             if !broken {
                 return Ok(Along::Changed);
@@ -115,7 +120,8 @@ impl ThreadMap {
         &self,
         words: &W,
         list: W::Place,
-        mut meets: impl FnMut(W::Place, u64),
+        before: u64,
+        mut meets: impl FnMut(W::Place, u64, Met),
     ) -> Result<Along, W::NoWay> {
         let mut last = list;
         for _ in 0..W::MOST {
@@ -123,8 +129,23 @@ impl ThreadMap {
                 return Ok(Along::Whole);
             };
             last = W::place(next);
-            meets(last, words.word(last, self.id)?)
+            let id = words.word(last, self.id)?;
+            if !wrong!(ANumberIsReadAfterItsCount) {
+                words.in_order()
+            }
+            let now = words.word(list, self.changes)?;
+            let met = if stood_still(before, now) || wrong!(WhoeverIsMetIsAThread) {
+                Met::AThread
+            } else {
+                Met::Perhaps
+            };
+            meets(last, id, met)
         }
         Ok(Along::TooMany)
     }
+}
+/// Whether the list stood still between these two looks at its count.
+fn stood_still(before: u64, after: u64) -> bool {
+    let the_same = after == before || wrong!(OnlyTheLastCountCounts);
+    the_same && (after.is_multiple_of(2) || wrong!(HalfAChangeIsNone))
 }

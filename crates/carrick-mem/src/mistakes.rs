@@ -1,7 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
     /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
-    AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it didn't stand still"];
+    AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// The count says that a change is over before the first link has changed.
     AChangeEndsAsItBegins => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// Somebody on another CPU sees the count of the change that is over, and still a link from before.

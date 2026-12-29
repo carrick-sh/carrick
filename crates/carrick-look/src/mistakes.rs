@@ -7,4 +7,7 @@ carrick_wire::mistakes! {
     /// Whoever asks what was lost by a moment hears of the whole run.
     WhatIsLostLaterCountsBefore => ["carrick-look looks::tests::looks_say_how_often_and_what_was_missed_by_then"
         says "what was lost by then"];
+    /// A list that nobody can read is said to have changed, as if threads had come and gone.
+    ABrokenListHasChanged => ["carrick-look looks::tests::each_end_of_the_list_has_its_own_reason"
+        says "why some weren't met"];
 }

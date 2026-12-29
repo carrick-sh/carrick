@@ -1,5 +1,5 @@
 //! What somebody has seen. Everything else that this tool does either makes such a list or reads one.
-use carrick_inspect::{KernelId, KernelThread, Stack};
+use carrick_inspect::{KernelId, KernelThread, ListEnd, NoWay, Stack};
 use carrick_machine::{CpuId, Missed, Ticks};
 use carrick_wire::wrong;
 use std::{
@@ -163,10 +163,29 @@ pub enum Why {
     ListChanged,
     /// There were more threads than one look goes to.
     TooManyThreads,
+    /// The list of threads stood still, and something in it can't be read. It's damaged. Whoever comes behind that place wasn't seen.
+    ListUnreadable(NoWay),
+    /// The kernel has no list of threads: [`ListEnd::NoList`].
+    NoList,
     /// So many rounds were due while whoever asks was held up, and nobody was asked in them.
     ///
     /// Bare: a count of rounds.
     LeftOut(u64),
+}
+impl Why {
+    /// Why some threads weren't met, if the way along their list ended so. `None` if it ended as it should.
+    pub(crate) fn of_the_list(end: ListEnd) -> Option<Why> {
+        Some(match end {
+            ListEnd::Whole => return None,
+            ListEnd::Changed => Why::ListChanged,
+            ListEnd::TooMany => Why::TooManyThreads,
+            ListEnd::Unreadable(_) | ListEnd::NoList if wrong!(ABrokenListHasChanged) => {
+                Why::ListChanged
+            }
+            ListEnd::Unreadable(why) => Why::ListUnreadable(why),
+            ListEnd::NoList => Why::NoList,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +212,22 @@ mod tests {
         let [one, other] = [&look(2, 0), &look(2, 1)];
         let wanted = vec![(Ticks(2), vec![one, other])];
         assert_eq!(moments, wanted, "what is shown as one moment");
+    }
+    #[test]
+    fn each_end_of_the_list_has_its_own_reason() {
+        let all = [
+            (ListEnd::Whole, None),
+            (ListEnd::Changed, Some(Why::ListChanged)),
+            (ListEnd::TooMany, Some(Why::TooManyThreads)),
+            (
+                ListEnd::Unreadable(NoWay::NotMapped),
+                Some(Why::ListUnreadable(NoWay::NotMapped)),
+            ),
+            (ListEnd::NoList, Some(Why::NoList)),
+        ];
+        for (end, why) in all {
+            assert_eq!(Why::of_the_list(end), why, "why some weren't met");
+        }
     }
     /// Half a second at 10 rounds a second. One round has an answer, one has none, and three were left out.
     #[test]

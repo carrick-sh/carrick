@@ -123,7 +123,7 @@ fn a_turn_on_a_cpu_leaves_a_trace() {
         let turns = |many: usize| {
             let mut turns = None;
             all.until(|| {
-                let looks = threads.look(&Running(all.inside.ram()), free);
+                let looks = threads.look(&Running(all.inside.ram()), free).threads;
                 let first = looks.off.first().filter(|_| looks.off.len() == many);
                 let first = first.filter(|first| first.waits == Waits::ForAWake);
                 turns = first.map(|first| first.turns);

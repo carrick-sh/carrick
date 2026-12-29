@@ -3,7 +3,7 @@ use crate::{
     BadImage, KernelImage, KernelVa, Memory, NoWay, Paging, Root, Stack, StackCopy, Unwind, read,
 };
 use carrick_machine::{Gpa, Registers};
-use carrick_wire::{Along, ThreadMap, Words, received, wrong};
+use carrick_wire::{Along, Met, ThreadMap, Words, received, wrong};
 use std::{
     num::NonZeroU64,
     sync::atomic::{Ordering::SeqCst, fence},
@@ -23,14 +23,23 @@ pub struct Threads {
 /// What one look has found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllThreads {
+    /// Each of them was a thread when it was met.
+    pub threads: Found,
+    /// Each of them was met in a list that had changed by then, or was just about to. So it may never have been a thread: the place of one that
+    /// has ended may hold anything. In a dump of a kernel that was changing its list, all of them are here. Whoever shows them says so.
+    pub perhaps: Found,
+    /// Whether that is all.
+    pub end: ListEnd,
+}
+/// Some that a look has found, by what could be read of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
     /// Those that are on no CPU, the oldest first.
     pub off: Vec<OffCpu>,
     /// Those that had a CPU, or haven't been started. Their stacks say nothing.
     pub away: Vec<KernelThread>,
     /// Those that changed while somebody read them.
     pub moved: Vec<KernelThread>,
-    /// Whether that is all.
-    pub end: ListEnd,
 }
 /// A thread that has no CPU.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,8 +73,11 @@ pub enum ListEnd {
     Changed,
     /// There were more than anybody goes to, in a list that stood still.
     TooMany,
-    /// Something in it can't be read, and it stood still.
+    /// Something in it can't be read, and it stood still. So the list is damaged, or this isn't the kernel that the file says.
     Unreadable(NoWay),
+    /// Where the kernel has the way to its list, there is a 0. So it hasn't come that far in its start, or somebody has overwritten that. Memory
+    /// alone doesn't say which.
+    NoList,
 }
 /// One thread at one moment.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,83 +112,92 @@ impl Threads {
         &self.unwind
     }
     /// Looks at each thread once. Nobody in the machine waits for that, so some may go on meanwhile. What such a one has on its stack is thrown
-    /// away, and [`AllThreads::moved`] has it.
+    /// away, and [`Found::moved`] has it.
     ///
-    /// `free` is [`BootRecord::free_base`](carrick_wire::BootRecord::free_base). A kernel that has only just started has no list yet. Then the
-    /// address behind it is 0, and leads nowhere.
+    /// `free` is [`BootRecord::free_base`](carrick_wire::BootRecord::free_base).
     pub fn look(&self, memory: &(impl Memory + ?Sized), free: Gpa) -> AllThreads {
-        let mut all = AllThreads {
-            off: Vec::new(),
-            away: Vec::new(),
-            moved: Vec::new(),
-            end: ListEnd::Whole,
-        };
         // The way along the list first and quickly: a thread that begins or ends in the middle of it may cut it off.
-        let mut threads = Vec::new();
-        all.end = match self.each(memory, free, &mut threads) {
-            Ok(end) => end,
-            Err(why) => ListEnd::Unreadable(why),
+        let mut met = Vec::new();
+        let end = self.each(memory, free, &mut met);
+        let mut all = AllThreads {
+            threads: Found::default(),
+            perhaps: Found::default(),
+            end: end.unwrap_or_else(ListEnd::Unreadable),
         };
-        for (links, id) in threads {
-            let Ok(before) = self.seen(memory, links) else {
-                all.moved.push(id);
-                continue;
-            };
-            if before.id != id && !wrong!(WhoeverIsThereNowWillDo) {
-                all.moved.push(id);
-                continue;
-            }
-            if before.state == self.map.away && !wrong!(ARunningThreadHasAStack) {
-                all.away.push(id);
-                continue;
-            }
-            let copy = StackCopy::of(memory, self.root, before.saved);
-            // What the stack says is older than what comes now.
-            fence(SeqCst);
-            let after = self.seen(memory, links);
-            let after = if wrong!(OnlyTheTurnsCount) {
-                let turns = |Seen { turns, .. }| Seen { turns, ..before };
-                after.map(turns)
+        for (links, id, met) in met {
+            let into = if met == Met::AThread || wrong!(NobodySaysWhoIsCertain) {
+                &mut all.threads
             } else {
-                after
+                &mut all.perhaps
             };
-            let still = after == Ok(before) || wrong!(AThreadThatRanCounts);
-            let (Ok(copy), true) = (copy, still) else {
-                all.moved.push(id);
-                continue;
-            };
-            let mut registers = Registers::at(self.switched);
-            registers.set(self.unwind.stack_pointer(), before.saved.0);
-            let stack = self.unwind.follow(&registers, &copy);
-            let waits = if before.state == self.map.queued && !wrong!(EverybodySleeps) {
-                Waits::ForACpu
-            } else {
-                Waits::ForAWake
-            };
-            let thread = id;
-            all.off.push(OffCpu {
-                thread,
-                waits,
-                turns: before.turns,
-                stack,
-            })
+            self.one(memory, links, id, into)
         }
         all
+    }
+    /// One of them, whose number was `id` on the way along the list.
+    fn one(
+        &self,
+        memory: &(impl Memory + ?Sized),
+        links: KernelVa,
+        id: KernelThread,
+        into: &mut Found,
+    ) {
+        let Ok(before) = self.seen(memory, links) else {
+            return into.moved.push(id);
+        };
+        if before.id != id && !wrong!(WhoeverIsThereNowWillDo) {
+            return into.moved.push(id);
+        }
+        if before.state == self.map.away && !wrong!(ARunningThreadHasAStack) {
+            return into.away.push(id);
+        }
+        let copy = StackCopy::of(memory, self.root, before.saved);
+        // What the stack says is older than what comes now.
+        fence(SeqCst);
+        let after = self.seen(memory, links);
+        let after = if wrong!(OnlyTheTurnsCount) {
+            let turns = |Seen { turns, .. }| Seen { turns, ..before };
+            after.map(turns)
+        } else {
+            after
+        };
+        let still = after == Ok(before) || wrong!(AThreadThatRanCounts);
+        let (Ok(copy), true) = (copy, still) else {
+            return into.moved.push(id);
+        };
+        let mut registers = Registers::at(self.switched);
+        registers.set(self.unwind.stack_pointer(), before.saved.0);
+        let stack = self.unwind.follow(&registers, &copy);
+        let waits = if before.state == self.map.queued && !wrong!(EverybodySleeps) {
+            Waits::ForACpu
+        } else {
+            Waits::ForAWake
+        };
+        let thread = id;
+        into.off.push(OffCpu {
+            thread,
+            waits,
+            turns: before.turns,
+            stack,
+        })
     }
     fn each(
         &self,
         memory: &(impl Memory + ?Sized),
         free: Gpa,
-        into: &mut Vec<(KernelVa, KernelThread)>,
+        into: &mut Vec<(KernelVa, KernelThread, Met)>,
     ) -> Result<ListEnd, NoWay> {
         let kernel = free.0.checked_add(self.map.kernel).map(Gpa);
         let kernel = kernel.ok_or(NoWay::NoAddress)?;
         let kernel = received(|to| memory.read(kernel, to)).map_err(NoWay::Memory)?;
+        if kernel == 0 && !wrong!(NoListIsABrokenOne) {
+            return Ok(ListEnd::NoList);
+        }
         let threads = self.word(memory, KernelVa(kernel), self.map.threads)?;
         let list = KernelVa(self.word(memory, KernelVa(threads), self.map.list)?);
         let kernel = Outside(self.root, memory);
-        let way = self.map.along(&kernel, list, |links, id| {
-            into.push((links, KernelThread(id)))
+        let way = self.map.along(&kernel, list, |links, id, met| {
+            into.push((links, KernelThread(id), met))
         })?;
         Ok(match way {
             Along::Whole => ListEnd::Whole,
@@ -343,22 +364,25 @@ mod tests {
             turns: 1,
             stack,
         };
-        assert_eq!((still.off, still.end), (vec![sleeper], ListEnd::Whole));
+        assert_eq!(
+            (still.threads.off, still.end),
+            (vec![sleeper], ListEnd::Whole)
+        );
 
-        let ran = look(&OneThread::then(PAGE + STACK, &[(TURNS, 2)]));
+        let ran = look(&OneThread::then(PAGE + STACK, &[(TURNS, 2)])).threads;
         assert_eq!(ran.off, [], "a stack that somebody was on");
         assert_eq!(ran.moved, [KernelThread(7)]);
         // The turns are the same in each of these, and something else isn't.
         for (what, now) in [(MAP.id, 9), (MAP.saved, KERNEL + STACK + 8), (MAP.state, 2)] {
             let other = [(PAGE + LINKS + what, now)];
-            let ran = look(&OneThread::then(PAGE + STACK, &other));
+            let ran = look(&OneThread::then(PAGE + STACK, &other)).threads;
             assert_eq!(ran.off, [], "only the turns were compared");
         }
     }
     /// Between the list and the thread itself another one has come to the same place.
     #[test]
     fn a_place_belongs_to_one_thread() {
-        let other = look(&OneThread::then(TURNS, &[(PAGE + LINKS + MAP.id, 9)]));
+        let other = look(&OneThread::then(TURNS, &[(PAGE + LINKS + MAP.id, 9)])).threads;
         assert_eq!(other.off, [], "somebody else's stack");
         assert_eq!(other.moved, [KernelThread(7)]);
     }
@@ -366,10 +390,10 @@ mod tests {
     fn each_state_has_its_own_word() {
         let memory = OneThread::still();
         memory.put(PAGE + LINKS + MAP.state, MAP.queued);
-        let waits = look(&memory).off.first().map(|thread| thread.waits);
+        let waits = look(&memory).threads.off.first().map(|thread| thread.waits);
         assert_eq!(waits, Some(Waits::ForACpu), "it is ready");
         memory.put(PAGE + LINKS + MAP.state, MAP.away);
-        let all = look(&memory);
+        let all = look(&memory).threads;
         assert_eq!(all.off, [], "a stack that is in use");
         assert_eq!(all.away, [KernelThread(7)]);
     }
@@ -384,7 +408,7 @@ mod tests {
     #[test]
     fn a_thread_that_ends_is_not_the_lists_end() {
         let all = look(&OneThread::still().and_a_second());
-        assert_eq!((all.off.len(), all.away.len()), (1, 1));
+        assert_eq!((all.threads.off.len(), all.threads.away.len()), (1, 1));
         assert_eq!(all.end, ListEnd::Whole);
 
         let memory = OneThread::still().and_a_second();
@@ -409,12 +433,12 @@ mod tests {
             &[&THE_FIRST_LEAVES[..], &first].concat(),
         );
         let all = look(&memory);
+        assert_eq!(all.end, ListEnd::Changed, "8 was there all the time");
         assert_eq!(
             numbers(&all),
-            [9],
+            [vec![], vec![9]],
             "the new one is met, and nobody behind it"
         );
-        assert_eq!(all.end, ListEnd::Changed, "8 was there all the time");
 
         let memory = OneThread::still().and_a_second();
         memory.put(PAGE + SECOND + MAP.after, KERNEL + THIRD);
@@ -431,20 +455,55 @@ mod tests {
         ];
         memory.changes(PAGE + LINKS + MAP.after, &in_the_middle);
         let all = look(&memory);
+        assert_eq!(all.end, ListEnd::Changed, "5 was there all the time");
         assert_eq!(
             numbers(&all),
-            [7, 9],
+            [vec![7], vec![9]],
             "the new one is met, and nobody behind it"
         );
-        assert_eq!(all.end, ListEnd::Changed, "5 was there all the time");
     }
-    /// The numbers of all that were met.
-    fn numbers(all: &AllThreads) -> Vec<u64> {
-        let off = all.off.iter().map(|off| off.thread);
-        let all = off
-            .chain(all.away.iter().copied())
-            .chain(all.moved.iter().copied());
-        all.map(|KernelThread(id)| id).collect()
+    /// The numbers of all that were met: of those that were threads, and of the others.
+    fn numbers(all: &AllThreads) -> [Vec<u64>; 2] {
+        [&all.threads, &all.perhaps].map(|found| {
+            let off = found.off.iter().map(|off| off.thread);
+            let all = off
+                .chain(found.away.iter().copied())
+                .chain(found.moved.iter().copied());
+            all.map(|KernelThread(id)| id).collect()
+        })
+    }
+    /// The first of two threads ends right after the way to it was read, and what comes to its place is no thread at all.
+    #[test]
+    fn what_never_was_a_thread_is_shown_apart() {
+        let memory = OneThread::still().and_a_second();
+        let other = [
+            (PAGE + LINKS + MAP.id, 0x1234),
+            (PAGE + LINKS + MAP.after, 0),
+        ];
+        memory.changes(
+            PAGE + ENDS + MAP.after,
+            &[&THE_FIRST_LEAVES[..], &other].concat(),
+        );
+        let all = look(&memory);
+        assert_eq!(all.threads, Found::default(), "it never was a thread");
+        assert_eq!(numbers(&all), [vec![], vec![0x1234]]);
+        assert_eq!(all.end, ListEnd::Changed);
+        // The list changes only behind the first one, and so that one is certain.
+        let memory = OneThread::still().and_a_second();
+        memory.changes(PAGE + LINKS + MAP.after, &[(CHANGES, 2)]);
+        assert_eq!(numbers(&look(&memory)), [vec![7], vec![8]]);
+    }
+    /// A kernel that has only just started, or one whose way to its list was overwritten.
+    #[test]
+    fn a_kernel_without_a_list_is_not_a_broken_one() {
+        let memory = OneThread::still();
+        memory.put(PAGE + MAP.kernel, 0);
+        let all = look(&memory);
+        assert_eq!(numbers(&all), [vec![], vec![]]);
+        assert_eq!(all.end, ListEnd::NoList, "there is no list");
+        memory.put(PAGE + MAP.kernel, KERNEL + 0x1000);
+        let end = look(&memory).end;
+        assert!(matches!(end, ListEnd::Unreadable(_)), "{end:?}");
     }
     /// As in a dump that somebody has taken just then. Whoever is there is shown all the same.
     #[test]
@@ -452,8 +511,8 @@ mod tests {
         let memory = OneThread::still();
         memory.put(CHANGES, 1);
         let all = look(&memory);
-        assert_eq!(numbers(&all), [7]);
         assert_eq!(all.end, ListEnd::Changed, "somebody is in the middle of it");
+        assert_eq!(numbers(&all), [vec![], vec![7]], "nobody is certain");
     }
     /// Both ways to break off, each in a list that stood still and in one that has changed meanwhile. The place that was given back may hold
     /// anything, so what somebody meets there says nothing of the list.
@@ -470,11 +529,14 @@ mod tests {
             stood_still
         };
         let nowhere = broken(KERNEL + 0x1000);
-        assert_eq!(numbers(&nowhere), [7]);
+        assert_eq!(numbers(&nowhere), [vec![7], vec![]]);
         assert!(matches!(nowhere.end, ListEnd::Unreadable(_)));
         // A circle, so nobody ever comes to its end.
         let circle = broken(KERNEL + LINKS);
-        assert_eq!(circle.away.len(), <Outside<'_, OneThread> as Words>::MOST);
+        assert_eq!(
+            circle.threads.away.len(),
+            <Outside<'_, OneThread> as Words>::MOST
+        );
         assert_eq!(circle.end, ListEnd::TooMany);
     }
     #[test]

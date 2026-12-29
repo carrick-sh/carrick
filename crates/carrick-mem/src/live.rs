@@ -230,7 +230,7 @@ const GONE: &str = "an object leaves a list that it isn't in";
 mod model {
     extern crate std;
     use super::*;
-    use carrick_wire::{Along, ThreadMap, Words};
+    use carrick_wire::{Along, Met, ThreadMap, Words};
     use core::num::NonZeroU64;
     use loom::{
         sync::{Arc, Mutex, atomic},
@@ -357,10 +357,10 @@ mod model {
             unsafe { self.list.leave(NonNull::from(&self.place(nr).links)) }
             *self.spare.lock().unwrap() = Some(nr)
         }
-        fn look(&self) -> (Vec<u64>, Result<Along, Unreadable>) {
+        fn look(&self) -> (Vec<(u64, Met)>, Result<Along, Unreadable>) {
             let mut met = vec![];
             let list = ptr::from_ref(&self.list).addr();
-            let end = MAP.along(self, list, |_, id| met.push(id));
+            let end = MAP.along(self, list, |_, id, how| met.push((id, how)));
             (met, end)
         }
     }
@@ -398,7 +398,7 @@ mod model {
         the_first_leaves_and_its_place_is_taken = the_first_leaves, Some(4);
         one_in_the_middle_leaves_and_its_place_is_taken = one_in_the_middle_leaves, Some(4);
         one_comes = a_thread_comes, None;
-        the_place_is_empty_now = it_is_empty, None;
+        the_place_is_empty_now = it_is_empty, Some(4);
         the_place_leads_nowhere = it_leads_nowhere, Some(4);
         the_place_leads_to_itself = it_leads_to_itself, Some(4);
     }
@@ -414,16 +414,28 @@ mod model {
         let (one, two) = (kernel.clone(), kernel.clone());
         let others = [spawn(move || first(&one)), spawn(move || takes(&two))];
         let (met, end) = kernel.look();
+        // Those that are certain come first, and nobody else is among them. The list began so at some moment, whatever became of it.
+        let certain = met.iter().take_while(|(_, how)| *how == Met::AThread);
+        let certain: Vec<_> = certain.map(|(id, _)| *id).collect();
+        let rest = met.iter().skip(certain.len());
+        assert!(rest.map(|(_, how)| *how).all(|how| how == Met::Perhaps));
+        let met: Vec<_> = met.into_iter().map(|(id, _)| id).collect();
         if end == Ok(Along::Whole) {
-            assert!(was.contains(&&*met), "it never was like that: {met:?}")
+            assert!(was.contains(&&*met), "it never was like that: {met:?}");
+            assert_eq!(met, certain, "all of a whole list are threads");
         } else {
             assert_eq!(end, Ok(Along::Changed), "it didn't stand still")
         }
+        assert!(
+            was.iter().any(|was| was.starts_with(&certain)),
+            "it never was a thread: {met:?}"
+        );
         for other in others {
             other.join().unwrap()
         }
         takes(kernel);
-        let now = was.last().expect("at least one").to_vec();
+        let now = was.last().expect("at least one");
+        let now = now.iter().map(|id| (*id, Met::AThread)).collect();
         assert_eq!(kernel.look(), (now, Ok(Along::Whole)), "all is quiet")
     }
     /// A new thread gets the place.
