@@ -40,6 +40,8 @@ use std::io;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cpu;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod look;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

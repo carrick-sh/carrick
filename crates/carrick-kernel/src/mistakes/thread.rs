@@ -91,6 +91,12 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// Whoever goes over a program's memory in portions keeps the CPU until the end, and nobody can kill it meanwhile.
+    PortionsNeverBreathe => [
+        "carrick-ladder a_kill_ends_a_long_copy" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_copies" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_looks" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_tells" says "it went on after the kill"];
     /// The vector registers and the thread pointer of a copy are those that the last program here has left.
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];
