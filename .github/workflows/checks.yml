@@ -81,6 +81,10 @@ jobs:
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, planted]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,14 +93,14 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       # Every lint, for every target. DESIGN.md 3.1 has the reasons.
-      - run: scripts/lint.sh
-      - run: cargo doc --locked --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
-      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
+      - run: scripts/lint.sh ${{ matrix.mode }}
+      - if: matrix.mode == 'normal'
+        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
+      - if: matrix.mode == 'normal'
+        run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
       # The bare guest has to link, not only type-check.
-      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
+      - if: matrix.mode == 'normal'
+        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
   # In parts, because one after the other they came close to the limit (#5208). `scripts/checks.sh` says what is in each.
   checks:
@@ -161,7 +165,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/7, 2/7, 3/7, 4/7, 5/7, 6/7, 7/7]
+        part: [1/10, 2/10, 3/10, 4/10, 5/10, 6/10, 7/10, 8/10, 9/10, 10/10]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,7 +277,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

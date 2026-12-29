@@ -48,7 +48,7 @@ pub struct Ear {
 pub struct Heard {
     /// Each one's number, and how often it came.
     pub calls: BTreeMap<u32, u32>,
-    /// How many came from another process than process 1. Only [`Does::Kills`] counts them.
+    /// How many came from another process than the first. Only [`Does::Kills`] counts them.
     pub of_others: u32,
     /// It still made calls when the time was over.
     pub late: bool,
@@ -66,7 +66,7 @@ pub enum Does {
         call: u32,
         time: u32,
     },
-    /// Whoever isn't process 1 and makes this one of all their calls is killed before it, with all its threads. The first is 1. With 0
+    /// Whoever isn't the first process and makes this one of all their calls is killed before it, with all its threads. The first is 1. With 0
     /// nobody is, and their calls are only counted.
     Kills {
         time: u32,
@@ -326,14 +326,15 @@ fn still_waits(filter: &OwnedFd, heard: &libc::seccomp_notif) -> io::Result<bool
     let mut id = heard.id;
     tell(filter, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id)
 }
-/// Tells process 1 of the container from all others.
+/// Tells the run's first process from all others.
 #[derive(Default)]
 struct Who {
-    /// At which place of the line `NStgid` the container's numbers are, counted from 0. The first call says that: it is process 1's.
-    at: Option<usize>,
+    /// At which place of the line `NStgid` the run's numbers are, counted from 0, and the first process's number there.
+    /// In a container that is 1; directly on the host it is whoever became the program.
+    first: Option<(usize, u32)>,
 }
 impl Who {
-    /// The number that a caller has in its container, if it isn't process 1 and still waits for its answer. A process has one number
+    /// The number that a caller has in its run, if it isn't the first process and still waits for its answer. A process has one number
     /// in each namespace that it is in, and the innermost comes last: proc_pid_status(5).
     fn is_not_the_first(
         &mut self,
@@ -347,10 +348,13 @@ impl Who {
         }
         let numbers = status.lines().find_map(|line| line.strip_prefix("NStgid:"));
         let numbers: Vec<_> = numbers.map_or(Vec::new(), |its| its.split_whitespace().collect());
-        let at = *self.at.get_or_insert(numbers.len().saturating_sub(1));
+        let at = self
+            .first
+            .map_or(numbers.len().saturating_sub(1), |(at, _)| at);
         let its = numbers.get(at).and_then(|its| its.parse().ok());
         let its = its.ok_or_else(|| io::Error::other(format!("whose call is it? {status}")))?;
-        Ok(Some(its).filter(|&its| its != 1))
+        let (_, first) = *self.first.get_or_insert((at, its));
+        Ok(Some(its).filter(|&its| its != first))
     }
 }
 /// Whoever waits with this call finds it on its descriptor 0, and not what was there: seccomp_unotify(2).

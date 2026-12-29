@@ -35,6 +35,8 @@ pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
 use carrick_sync::{At, ChangeL, Current, Platform};
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -76,6 +78,9 @@ pub trait Sys: Platform {
     fn is_about(_: Doing) {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
+    /// For the same tests: the running thread does this for a page that its program needs.
+    #[cfg(carrick_planted)]
+    fn for_a_page(_: ForAPage) {}
     /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.
     fn stays_for_a_kill() -> bool {
         false
@@ -128,6 +133,8 @@ pub trait Sys: Platform {
     fn after_clear_tid() {}
     /// See `Arch::after_the_last_count`.
     fn after_the_last_count() {}
+    /// See `Arch::before_a_limit_changes`.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`,
     /// so tests on a fake CPU can assert portion sizes.
     ///

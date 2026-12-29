@@ -332,8 +332,8 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 
 | | Layer | Red first |
 |---|---|---|
-| **a** | The law as the last check of each hold in the model, with these meetings: a thread that blocks the signal as the walk stands before it; one that ends there; a second signal during the walk; `execve` in the middle | Planted, because the code may be right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheWalkForgetsWhoCameBehind` |
-| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and that the handler runs was asked once | each |
+| **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle. `each_order_of_leaving_misses_nobody` tries on purpose who goes first of three that leave | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheLastToLeaveGoes`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
+| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and `no_zombies` asks what its handler hears | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
@@ -670,8 +670,8 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | `ppoll`, `select` and `pselect6` don't count the time that they stood | 5.5 | `stopmatrix clocks` |
 | `nanosleep` writes what is left at a mere stop, and EFAULT if it can't | 5.5 | `stopmatrix edges` |
 | A handler that a call's own mask blocks runs during a stop, and the call waits on | 5.5 | `stopmatrix edges` |
-| `tkill` to the first thread after its end answers 0 | 5.3 | nobody yet |
-| `SA_NOCLDWAIT` with a handler | 5.3 | nobody yet |
+| `tkill` to the first thread after its end answers 0 | 5.3 | `first_thread signals`, with `tgkill` |
+| `SA_NOCLDWAIT` with a handler | 5.3 | `no_zombies` |
 | A fork under a 1 ms timer goes on, and its handler runs first | 5.3, 5.8 | `forks_under_a_timer`, to be written |
 | Neither the thread in `rt_sigtimedwait` nor the one that has the signal open is the first of its process: the earlier one gets it (Linux 6.12) | 5.4 | nobody yet |
 | The order of five ready ones with room for two; one write and four threads at one set | 5.7 | nobody yet |

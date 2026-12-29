@@ -73,8 +73,8 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
-    Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
-    Whose, wrong,
+    Count, Doing, End, How, Kind, Missing, Note, Noted, Place, Spots, StartError, Stumble,
+    Stumbling, Turns, Whose, wrong,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -289,8 +289,8 @@ struct Ran {
     ended: u64,
     /// How often a thread queued for what was there.
     queued: u64,
-    /// How many frames were taken for a page that a program needed, and went back unused.
-    unused: u64,
+    /// What had come for the page that was missing, if one was. The kernel says so.
+    missing: Option<Missing>,
 }
 impl Stumbles {
     /// So many places have a list if a run takes all of them. With more, only the budget says how many it tries.
@@ -334,9 +334,6 @@ impl Stumbles {
         let counts = self.machine.counts();
         HAS.map(|(_, out, _)| counts[out as usize]).iter().sum()
     }
-    fn unused(&self) -> u64 {
-        self.machine.counts()[Count::FrameUnused as usize]
-    }
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
         self.test().begin(what, Spots::Nowhere { seed: 0 });
@@ -346,17 +343,13 @@ impl Stumbles {
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
-        let before = self.unused();
         let never_ends = NEVER_END.contains(&program.name);
         let ran = self.ends(program.runs_in(&self.machine), never_ends);
         // Also if it has never ended.
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
         self.went = self.test().list().map(Iterator::collect);
-        Ok(Ran {
-            unused: self.unused() - before,
-            ..ran?
-        })
+        ran
     }
     /// A process that isn't the first one has lost its life or a call. Or it has written less than it wanted, and somebody may
     /// wait for the rest.
@@ -493,7 +486,7 @@ impl Stumbles {
             no_page: test.noted(Noted::NoPage),
             ended: test.noted(Noted::Ended),
             queued: test.noted(Noted::Queued),
-            unused: 0,
+            missing: test.missing(),
         })
     }
     /// The program does what it does on Linux, and nothing is left of it.
@@ -555,9 +548,7 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(place) | Spots::Late(place)) => {
-                ran.follows_from(program, place)?
-            }
+            (Stumble::NoMemory, Spots::At(_) | Spots::Late(_)) => ran.follows_from(program)?,
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -595,8 +586,8 @@ static AFTER: LazyLock<Vec<(&str, &[End])>> =
     LazyLock::new(|| facts::each(|facts| facts.after.map(|after| after.ends)));
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
-    fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
-        let came = self.came(place)?;
+    fn follows_from(&self, program: &Program) -> Result<Came, String> {
+        let came = self.came()?;
         let whose = self
             .notes
             .first()
@@ -606,7 +597,7 @@ impl Ran {
         Ok(came)
     }
     /// What has come of it, as the kernel says. Whatever that is, somebody has to have said that it may.
-    fn came(&self, place: Place) -> Result<Came, String> {
+    fn came(&self) -> Result<Came, String> {
         let Some((first, came)) = self.notes.split_first() else {
             return Err("nothing has happened".into());
         };
@@ -656,20 +647,32 @@ impl Ran {
                 return Err(format!("nobody has said that this may come of it: {self}"));
             }
         };
-        // A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
-        // What had come before the missing one has gone back. The kernel counts the frames among that.
-        //
+        if self.notes.iter().any(|note| note.what == Noted::NoPage) {
+            self.gave_back_what_had_come()?
+        }
+        Ok(came)
+    }
+    /// A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
+    /// What had come before the missing one has gone back. The kernel counts all of that, and the frames among it.
+    ///
+    /// Whatever the thread did before it needed this page isn't in it. A handler's frame may lie in two new pages, and the first one is
+    /// there and in use when the second one is missing.
+    fn gave_back_what_had_come(&self) -> Result<(), String> {
+        let Some(Missing { came, unused }) = self.missing else {
+            return Err(format!(
+                "nobody says what had come for the missing page: {self}"
+            ));
+        };
         // The first page of 2 MiB of shared memory needs a block of the object's too. So of the first five things that come for
         // it, three are pieces of the heap: a place for either block, and one for the tables. Only the tables and the page itself
         // are behind these.
-        let pieces = if place.step < 5 { 2 } else { 3 };
-        if doing == Doing::Fault && self.unused + pieces < place.step.into() {
-            let (step, unused) = (place.step, self.unused);
+        let pieces = if came < 5 { 2 } else { 3 };
+        if unused + pieces < came {
             return Err(format!(
-                "{step} things had come for a page, and {unused} frames went back unused: {self}"
+                "{came} things had come for a page, and {unused} frames of them went back unused: {self}"
             ));
         }
-        Ok(came)
+        Ok(())
     }
     /// Is this how the program ends after that?
     fn ends_after(&self, program: &Program, whose: Whose, came: Came) -> Result<(), String> {
@@ -1732,6 +1735,98 @@ fn a_signal_may_come_before_the_end() {
         }
     })
 }
+/// A handler's frame lies in two new pages, and there is no memory for something that the first one needs, or the second. Then nothing
+/// is left of either. When the second one is missing, the first one is in use, and what it took doesn't go back unused.
+///
+/// The edge between the pages is one of 2 MiB, so both need the same things. On arm64 the frame has a third page between them: it is longer
+/// than a page, and only 256 bytes of it are behind the edge. The rule for all programs allows a few pieces of the heap,
+/// which nobody counts as they go back. Here each number is known, so a note of the kernel's that is too kind shows too.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_handlers_frame_may_lack_either_page() {
+    carrick_bare::alone(LIMIT, || {
+        let all = Program::all(|name| name == "frame_over_pages");
+        let [program] = &all[..] else {
+            panic!("there is one `frame_over_pages`")
+        };
+        let mut test = Stumbles::new(1);
+        let its = test.looks_at(program, Stumble::NoMemory, 0);
+        let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
+        let list = its.list.as_ref().expect("it has few places");
+        let (mut pages, mut wrong) = (BTreeMap::<u32, Vec<Missing>>::new(), Vec::new());
+        for &place in list.iter().filter(|place| !place.is_of_a_launch()) {
+            let ran = test.run(program, Stumble::NoMemory, Spots::At(place));
+            let ran = ran.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::At(place))));
+            if ran
+                .notes
+                .last()
+                .is_none_or(|note| note.what != Noted::NoFrame)
+            {
+                continue;
+            }
+            let nothing_is_left = test.leaves_nothing();
+            if let Err(why) = nothing_is_left.and_then(|()| ran.follows_from(program)) {
+                wrong.push(format!("{}: {why}", its.name(Spots::At(place))));
+                break;
+            }
+            // If it's `None`, that is the room in which the kernel writes a frame first.
+            if let Some(missing) = ran.missing {
+                let begins = place.step - missing.came;
+                pages.entry(begins).or_default().push(missing)
+            }
+        }
+        assert_eq!(wrong, [""; 0], "a handler's frame");
+        // The two pieces and two frames that a page needs beside its own frame. The second and the fourth to come are frames.
+        let each = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)];
+        let each = each.map(|(came, unused)| Missing { came, unused });
+        // The one between them is in the same 2 MiB as the first, so its tables are there, and it needs only its own frame.
+        let between = &each[..1];
+        let want = if cfg!(target_arch = "aarch64") {
+            vec![&each[..], between, &each]
+        } else {
+            vec![&each[..], &each]
+        };
+        let pages: Vec<_> = pages.into_values().collect();
+        assert_eq!(
+            pages, want,
+            "what had come for each page, one after the other, and what of it went back"
+        )
+    })
+}
+/// Nobody needs a frame that came for the first page, and it goes back, but that says nothing about the second. A program does this only if
+/// another CPU makes the same table meanwhile, so the kernel's notes are made here without a program.
+#[test]
+#[cfg(carrick_planted)]
+fn an_unused_frame_counts_for_its_own_page() {
+    use carrick_wire::{Errand, ForAPage, stumble_by};
+    carrick_bare::alone(LIMIT, || {
+        // SAFETY: it has only atomic numbers, and each may be 0.
+        let here: &'static Stumbling = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+        stumble_by(here);
+        let lacks = Place {
+            who: 1,
+            errand: 1,
+            step: 3,
+        };
+        here.begin(Stumble::NoMemory, Spots::At(lacks));
+        let errand = Errand::new();
+        errand.is(Doing::Fault);
+        let page = |lacks: [bool; 2]| {
+            errand.for_a_page(ForAPage::Begins);
+            assert_eq!([(); 2].map(|()| errand.stumbles(Stumble::NoMemory)), lacks);
+            errand.for_a_page(ForAPage::AFrameIsUnused);
+            errand.for_a_page(ForAPage::Ends)
+        };
+        page([false, false]);
+        assert_eq!(here.missing(), None, "the first page lacks nothing");
+        page([false, true]);
+        let missing = Missing { came: 1, unused: 1 };
+        assert_eq!(here.missing(), Some(missing), "the second page alone");
+    })
+}
 /// There is no memory for a part of a fork, and before the fork can say so, somebody else ends its process: a kill, or the `execve` of
 /// another thread. So the call never answers. That happens by chance too, and then the kernel has to say that this may come of it.
 ///
@@ -1765,7 +1860,7 @@ fn a_fork_without_memory_may_die_before_its_answer() {
             let ran = test.killed_at(program, Stumble::NoMemory, place);
             let came = ran.and_then(|ran| {
                 test.leaves_nothing()?;
-                ran.came(place)
+                ran.came()
             });
             let came = came.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::Late(place))));
             *all.entry(came).or_insert(0) += 1

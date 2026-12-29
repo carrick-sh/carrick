@@ -12,6 +12,8 @@ use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, MayAllocate, MaySleep,
     MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{
     iter, mem,
@@ -2809,6 +2811,8 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
     ) -> Result<Refusal, TouchError> {
+        #[cfg(carrick_planted)]
+        let _page = OnePage::<S>::begins();
         let mut has = Supplies::none();
         let want = PageWant {
             va,
@@ -2880,6 +2884,8 @@ impl<S: Sys> Space<S> {
         on_kill: OnKill,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
+        #[cfg(carrick_planted)]
+        let _page = OnePage::<S>::begins();
         let mut has = Supplies::none();
         let want = PageWant {
             va,
@@ -3785,6 +3791,22 @@ struct Supplies<S: Sys> {
     #[cfg(carrick_planted)]
     lacks_page: bool,
 }
+/// The running thread is about one page for as long as it has this. Whoever takes [`Supplies`] has it before them, and so for longer.
+#[cfg(carrick_planted)]
+struct OnePage<S: Sys>(core::marker::PhantomData<S>);
+#[cfg(carrick_planted)]
+impl<S: Sys> OnePage<S> {
+    fn begins() -> OnePage<S> {
+        S::for_a_page(ForAPage::Begins);
+        OnePage(core::marker::PhantomData)
+    }
+}
+#[cfg(carrick_planted)]
+impl<S: Sys> Drop for OnePage<S> {
+    fn drop(&mut self) {
+        S::for_a_page(ForAPage::Ends)
+    }
+}
 impl<S: Sys> Drop for Supplies<S> {
     fn drop(&mut self) {
         let lists = self.list.iter().count() + self.their_block.iter().count();
@@ -3811,7 +3833,9 @@ impl<S: Sys> Supplies<S> {
     fn are_unused(frames: usize) {
         for _ in 0..frames {
             if !wrong!(UnusedIsntCounted) {
-                S::count(Count::FrameUnused)
+                S::count(Count::FrameUnused);
+                #[cfg(carrick_planted)]
+                S::for_a_page(ForAPage::AFrameIsUnused)
             }
         }
     }
@@ -3874,7 +3898,13 @@ impl<S: Sys> Supplies<S> {
             self.their_block = Some(NewBlock::take(at)?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables.fill(at, needs.tables)?
+            let tables = self.tables.fill(at, needs.tables);
+            #[cfg(carrick_planted)]
+            if tables.is_err() && wrong!(AMissingTableLosesTheList) {
+                #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                mem::forget(self.list.take())
+            }
+            tables?
         }
         // The last, because all others are needed, and of these only one is.
         if needs.pages.0 > 0 && self.pages.left().0 == 0 {

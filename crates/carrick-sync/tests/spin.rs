@@ -74,6 +74,18 @@ fn hold<U: AtomU64 + 'static>(lock: &SpinLock<Os<U>>, look: impl Fn(u32), f: imp
 
 const PATIENCE: u32 = SpinLock::<Os<AtomicU64>>::PATIENCE;
 
+/// The kernel's one lock is wanted by every CPU all the time. If the word that they look at shares its cache line with the one that they
+/// write, a Mac with 8 CPUs needs 40 % more time for a shell's work (#5401). An object's lock stays small, because there are many.
+#[test]
+fn the_words_of_a_busy_lock_lie_apart() {
+    let busy = SpinLock::<Os, Apart>::new();
+    assert!(busy.has_its_lines(), "a word shares its line");
+    assert_eq!(size_of_val(&busy), 3 * LINE, "a line for each word");
+    let objects = SpinLock::<Os>::new();
+    assert!(!objects.has_its_lines(), "an object's lock has whole lines");
+    assert_eq!(size_of_val(&objects), 24, "how much an object pays for it");
+}
+
 /// A CPU that waits for long, gets in line and says its number. There the host stops it.
 ///
 /// Every channel here belongs to the scope's closure. If a test fails, they close, so nobody waits for ever and the
