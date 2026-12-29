@@ -111,8 +111,10 @@ impl Host {
     pub const AFTER_THE_LAST_COUNT: u64 = Host::AFTER_CLEAR_TID + 1;
     /// The same for a CPU that has just refused a number of the program's to its kernel, and this for each CPU.
     pub(super) const REFUSES: u64 = Host::AFTER_THE_LAST_COUNT + 1;
+    /// The same for a CPU that is about to change a limit of a process, and this for each CPU.
+    pub(super) const LIMITS: u64 = Host::REFUSES + MAX_CPUS as u64;
     /// From here on the places are a test's own, for [`stops_at`].
-    pub const A_TESTS_OWN: u64 = Host::REFUSES + MAX_CPUS as u64;
+    pub const A_TESTS_OWN: u64 = Host::LIMITS + MAX_CPUS as u64;
     /// The same for a CPU in the middle of writing a page that shows the time, and this for each CPU. It has the page's own lock there, and no
     /// other. These places are far from a test's own.
     pub(super) const SHOWS_THE_TIME: u64 = Host::A_TESTS_OWN + (1 << 32);
@@ -148,6 +150,19 @@ impl Host {
     pub fn has_refused(&self, cpu: CpuId) -> bool {
         self.held()
             .contains(&(cpu, Host::REFUSES + u64::from(cpu.0)))
+    }
+    /// From now on this CPU stops when it's about to change a limit of a process. It hasn't looked yet at the one that holds, and has no
+    /// locks there.
+    pub fn hold_limits(&mut self, cpu: CpuId) {
+        self.hold(Host::LIMITS + u64::from(cpu.0))
+    }
+    pub fn let_go_limits(&mut self, cpu: CpuId) {
+        self.let_go(Host::LIMITS + u64::from(cpu.0))
+    }
+    /// Whether it stands there.
+    pub fn is_about_to_change_a_limit(&self, cpu: CpuId) -> bool {
+        self.held()
+            .contains(&(cpu, Host::LIMITS + u64::from(cpu.0)))
     }
     /// From now on this CPU stops when it's about to ring. The host hears nothing of what lies in its outbox then, and other CPUs go
     /// on. It has no locks there.
@@ -436,11 +451,17 @@ impl Host {
     pub fn told_in_holds(&self) -> Vec<usize> {
         self.machine.power().told_in_holds.clone()
     }
-    /// How often the CPUs have taken the kernel's lock. Exact while the kernel sleeps.
+    /// How often the CPUs have taken a spinlock: the kernel's, or an object's own. Exact while the kernel sleeps.
     ///
     /// Bare: a count of locks.
     pub fn locks(&self) -> u64 {
         super::LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// How often that was the kernel's one lock, for which every other CPU may have to wait.
+    ///
+    /// Bare: a count of locks.
+    pub fn kernels_locks(&self) -> u64 {
+        super::KERNELS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {

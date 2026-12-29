@@ -194,12 +194,23 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called once the last thread of a process has said what that has used, before it leaves its family.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_THE_LAST_COUNT` is held.
     fn after_the_last_count() {}
+    /// Called by whoever is about to change a limit of a process, before it has looked at the one that holds now. It has no lock.
+    /// Real CPUs do nothing; `FakeCpu` stops if the test holds that CPU there.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
-    /// This CPU has taken a spinlock: the kernel's, or an object's own. Only a checked build calls it.
-    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks`.
-    fn has_the_lock() {}
+    /// This CPU has taken this spinlock. Only a checked build calls it.
+    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
+    fn has_the_lock(_of: LockOf) {}
+}
+/// Whose a spinlock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockOf {
+    /// The one that every CPU wants.
+    TheKernel,
+    /// Only whoever wants the same object waits for it.
+    AnObject,
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].

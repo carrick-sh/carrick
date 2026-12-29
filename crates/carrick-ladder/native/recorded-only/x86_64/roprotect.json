@@ -1,0 +1,38 @@
+{
+  "program": "roprotect",
+  "arch": "x86_64",
+  "program_sha256": "1da8f4d0e6f8f02e3b44fa8b338c19a436d9ce1d9013eee883c395bd03bc8b87",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 598,
+  "stdout_sha256": "e7b321b6531c6410ed5df54eb34b2f95365f4d5dce287bc120d68aa0f7998976",
+  "stdout": "mmapro_write_faults=true\nmmapro_write_si_code=2\nmmapro_write_addr_match=true\nmmapro_write_after=true\nmprotect_rw_precheck=true\nmprotectro_write_faults=true\nmprotectro_write_si_code=2\nmprotectro_write_addr_match=true\nmprotect_rw_restore_ok=true\nprotnone_read_faults=true\nprotnone_read_si_code=2\nprotnone_read_addr_match=true\nprotnone_write_faults=true\nprotnone_write_si_code=2\nprotnone_write_addr_match=true\nsharedro_write_faults=true\nsharedro_write_si_code=2\nsharedro_write_addr_match=true\nsharedro_write_after=true\nrodata_write_faults=true\nrodata_write_si_code=2\nrodata_write_addr_match=true\nDONE\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2cb08a6dd811ea439eeaa598c93e1a0439c6b75847b68bccac97e9d5f6a282ad",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
