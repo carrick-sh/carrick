@@ -362,7 +362,7 @@ struct Wire {
     /// Several threads may answer the same CPU. This is one for each.
     senders: Vec<Mutex<()>>,
 }
-/// A machine's kernel, seen from outside: for the tools of `carrick-look`. It keeps the machine's memory, and not the machine.
+/// A machine's kernel, seen from outside, for our own tools. It keeps the machine's memory, and not the machine.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Inside(Arc<Wire>);
