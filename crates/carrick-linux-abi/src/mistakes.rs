@@ -166,6 +166,8 @@ carrick_wire::mistakes! {
     NobodysOwnGroup => ["carrick-linux-abi whom_setpgid_means" says "-1 to 0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
+    /// A parent hears that its child has stopped, and `WIFSIGNALED` says that the signal has ended it.
+    AStopLooksLikeAnEnd => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after a stop"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
     /// A program maps memory to run code in, and can't run it.

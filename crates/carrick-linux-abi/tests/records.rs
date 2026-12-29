@@ -643,9 +643,39 @@ fn waitid_writes_two_parts() {
         }
         assert_eq!(ask(host::SYS_WAIT4, [one as u64, 0, 0, 0]), Ok(one as u64));
     }
+    // It goes with this thread, or a red test would leave it there, and whoever reads what the test says would wait for it.
     // SAFETY: it waits until somebody kills it.
-    let one = child(|| unsafe { libc::pause() });
+    let one = child(|| unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        libc::pause()
+    });
     hears(one, look | libc::WNOHANG, &|_| ChildNews::NOBODY);
+    // It stops and goes on, and each time a wait sleeps until it has.
+    for (signal, asked, did) in [
+        (
+            libc::SIGSTOP,
+            libc::WSTOPPED,
+            ChildDid::Stopped(Signal::SIGSTOP),
+        ),
+        (libc::SIGCONT, libc::WCONTINUED, ChildDid::WentOn),
+    ] {
+        assert_eq!(ask(host::SYS_KILL, [one as u64, signal as u64]), Ok(0));
+        hears(one, asked | libc::WNOWAIT, &|pid| {
+            ChildNews::new(pid, me, did)
+        });
+        let mut status = 0;
+        let how = match did {
+            ChildDid::WentOn => libc::WCONTINUED,
+            _ => libc::WUNTRACED,
+        };
+        // SAFETY: it writes one number.
+        assert_eq!(unsafe { libc::waitpid(one, &mut status, how) }, one);
+        assert_eq!(
+            bytes_of(&WaitStatus::from(did)),
+            status.to_ne_bytes(),
+            "{did:?}"
+        );
+    }
     assert_eq!(ask(host::SYS_KILL, [one as u64, 9]), Ok(0));
     assert_eq!(ask(host::SYS_WAIT4, [one as u64, 0, 0, 0]), Ok(one as u64));
 }

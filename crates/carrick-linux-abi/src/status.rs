@@ -81,6 +81,7 @@ impl From<ChildDid> for WaitStatus {
             }
             ChildDid::Ended(Status::Exited(code)) => u32::from(code.get()) << 8,
             ChildDid::Ended(Status::Signalled(signal)) => u32::from(signal.get()),
+            ChildDid::Stopped(signal) if wrong!(AStopLooksLikeAnEnd) => signal.get().into(),
             ChildDid::Stopped(signal) => u32::from(signal.get()) << 8 | 0x7f,
             ChildDid::WentOn => 0xffff,
         })
