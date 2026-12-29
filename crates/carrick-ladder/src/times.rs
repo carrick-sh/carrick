@@ -2,14 +2,14 @@
 use crate::{
     cpus::{SideCpus, Taken, counted},
     native::RecordStatus,
-    programs::{MEASURED, NOT_TIMED_YET, Rounds, Starts, TIMED, Timed},
+    programs::{Limit, MEASURED, NOT_TIMED_YET, Rounds, Starts, TIMED, TIMED_EIGHT, Timed},
 };
 use carrick_wire::wrong;
 use std::{
     array, fmt,
     fs::{File, TryLockError},
     io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, ExitStatus},
@@ -37,6 +37,15 @@ impl Asked {
             Asked::All if wrong!(ThePagesDecideToo) => [TIMED, MEASURED].concat(),
             Asked::All => TIMED.to_vec(),
             Asked::These(these) => these.clone(),
+        }
+    }
+    /// The programs to run with `cpus` on each side, or `None` when nobody named any and `cpus` isn't a slice-closing count (2 or 8).
+    pub fn programs_with(&self, cpus: NonZeroUsize) -> Option<Vec<Timed>> {
+        match (self, cpus.get()) {
+            (Asked::All, 2) => Some(self.programs()),
+            (Asked::All, 8) => Some(TIMED_EIGHT.to_vec()),
+            (Asked::All, _) => None,
+            (Asked::These(these), _) => Some(these.clone()),
         }
     }
     /// What is asked for, and can't be timed yet: its name, and why not. With any of these a slice stays open.
@@ -80,8 +89,6 @@ pub const MEMORY: u64 = 1 << 30;
 pub const TURNS: usize = 10;
 /// A program that ends sooner in Docker says more about how it starts than about what it does.
 const LEAST: Duration = Duration::from_secs(1);
-/// So many times Docker's time may carrick take.
-const MOST: u32 = 2;
 
 /// One run of a program, from its start until all of its output was read and it had ended. Or as many as are in a turn, one after the
 /// other: what they took and wrote together, how the last one ended, and what was taken from the first start to the last end.
@@ -530,6 +537,14 @@ impl fmt::Display for FirstTouch {
 /// So the noise may be as large as it likes if carrick is far from the limit, and has to be small if it is near. A limit for the
 /// noise alone refuses the first, and believes a wrong median in the second.
 pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
+    judge_at(turns, rounds, Limit::TWO)
+}
+/// Judges `turns` against `timed`'s own rounds and multiple of Docker's time (2 for 2-CPU rows, 4 for 8-CPU rows of slice 5).
+pub fn judge_for(timed: &Timed, turns: &[Turn; TURNS]) -> Judged {
+    judge_at(turns, timed.rounds, timed.limit)
+}
+/// The same with an explicit multiple of Docker's time.
+pub fn judge_at(turns: &[Turn; TURNS], rounds: Option<Rounds>, limit: Limit) -> Judged {
     let docker = Side::new(turns.map(|turn| turn.docker.run));
     let carrick = Side::new(turns.map(|turn| turn.carrick.run));
     let (docker, carrick) = if wrong!(TheSidesAreSwapped) {
@@ -537,7 +552,7 @@ pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
     } else {
         (docker, carrick)
     };
-    let (answer, why) = compare(&docker, &carrick, rounds);
+    let (answer, why) = compare(&docker, &carrick, rounds, limit);
     Judged {
         docker,
         carrick,
@@ -573,7 +588,12 @@ fn short_or_disturbed(
     }
     None
 }
-fn compare(docker_side: &Side, carrick_side: &Side, rounds: Option<Rounds>) -> (Answer, String) {
+fn compare(
+    docker_side: &Side,
+    carrick_side: &Side,
+    rounds: Option<Rounds>,
+    Limit(most): Limit,
+) -> (Answer, String) {
     if let Some(why) = short_or_disturbed(docker_side, carrick_side, rounds) {
         return (Answer::NoMeasure, why);
     }
@@ -589,22 +609,23 @@ fn compare(docker_side: &Side, carrick_side: &Side, rounds: Option<Rounds>) -> (
     } = carrick_side;
     let times = |carrick: Duration, docker: Duration| carrick.as_secs_f64() / docker.as_secs_f64();
     let least = times(*carrick_alone, docker.slowest());
-    let most = times(carrick.slowest(), *docker_alone);
+    let most_ratio = times(carrick.slowest(), *docker_alone);
     if wrong!(AnUnevenRunCounts) {
-        let good = carrick.median() <= docker.median() * MOST;
+        let good = carrick.median() <= docker.median() * most;
         let answer = if good { Answer::Good } else { Answer::TooSlow };
         return (answer, "the medians say so".into());
     }
-    if carrick.slowest() <= *docker_alone * MOST {
-        let why = format!("no turn took more than {most:.2} times as long as one in Docker alone");
+    if carrick.slowest() <= *docker_alone * most {
+        let why =
+            format!("no turn took more than {most_ratio:.2} times as long as one in Docker alone");
         (Answer::Good, why)
-    } else if *carrick_alone > docker.slowest() * MOST {
+    } else if *carrick_alone > docker.slowest() * most {
         let why =
             format!("each turn alone took at least {least:.2} times as long as one in Docker");
         (Answer::TooSlow, why)
     } else {
         let why = format!(
-            "a turn alone took between {least:.2} and {most:.2} times as long as one in Docker alone, and {MOST} is the limit"
+            "a turn alone took between {least:.2} and {most_ratio:.2} times as long as one in Docker alone, and {most} is the limit"
         );
         (Answer::NoMeasure, why)
     }
@@ -736,7 +757,7 @@ pub fn timed(word: &str) -> Result<Timed, String> {
         Some((name, rounds)) => (name, Some(rounds)),
         None => (word, None),
     };
-    let all = || TIMED.iter().chain(MEASURED);
+    let all = || TIMED.iter().chain(TIMED_EIGHT).chain(MEASURED);
     let Some(&timed) = all().find(|timed| timed.name == name) else {
         let all: Vec<_> = all().map(|timed| timed.name).collect();
         return Err(format!("{name} isn't one of the timed programs: {all:?}"));
@@ -849,7 +870,7 @@ mod tests {
         assert_eq!(docker.to_string(), "1.380s, from 1.000s to 1.490s");
     }
     fn answer(docker: [u64; TURNS], carrick: [u64; TURNS]) -> Answer {
-        compare(&side(docker), &side(carrick), None).0
+        compare(&side(docker), &side(carrick), None, Limit::TWO).0
     }
     /// With turns that are all alike it is D7's rule.
     #[test]
@@ -877,7 +898,7 @@ mod tests {
         let mut one_fast = [2500; TURNS];
         one_fast[4] = 2000;
         assert_eq!(answer([1000; TURNS], one_fast), Answer::NoMeasure);
-        let (_, why) = compare(&side([1000; TURNS]), &side(one_fast), None);
+        let (_, why) = compare(&side([1000; TURNS]), &side(one_fast), None, Limit::TWO);
         let range = "a turn alone took between 2.00 and 2.50 times as long as one in Docker alone, and 2 is the limit";
         assert_eq!(why, range);
     }
@@ -894,7 +915,7 @@ mod tests {
     fn a_steady_load_makes_nobody_good() {
         let answer = |docker: Run, carrick: Run| {
             let sides = (Side::new([docker; TURNS]), Side::new([carrick; TURNS]));
-            compare(&sides.0, &sides.1, None).0
+            compare(&sides.0, &sides.1, None, Limit::TWO).0
         };
         let slowed = disturbed(1500, 500);
         assert_eq!(
@@ -926,7 +947,7 @@ mod tests {
         // More than there was, because there are two CPUs.
         let all = Side::new([disturbed(1000, 1900); TURNS]);
         let why = "others had the CPUs for as long as a whole turn in Docker";
-        let (answer, says) = compare(&all, &side([10; TURNS]), None);
+        let (answer, says) = compare(&all, &side([10; TURNS]), None, Limit::TWO);
         assert_eq!((answer, says.as_str()), (Answer::NoMeasure, why));
     }
     #[test]
@@ -1048,10 +1069,12 @@ mod tests {
                 takes: mib,
                 touches: None,
                 pairs: None,
+                alone: None,
                 beside: None,
                 threads: None,
                 starts: Starts(1),
                 finds: Finds::OnlyItsOwn,
+                limit: Limit::TWO,
             };
             let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
             (judged.answer, judged.why)
@@ -1241,7 +1264,14 @@ mod tests {
     }
     #[test]
     fn a_program_that_ends_at_once_is_no_measure() {
-        let says = |docker| compare(&side([docker; TURNS]), &side([500; TURNS]), None);
+        let says = |docker| {
+            compare(
+                &side([docker; TURNS]),
+                &side([500; TURNS]),
+                None,
+                Limit::TWO,
+            )
+        };
         let short = "it takes less than 1s in Docker".into();
         assert_eq!(says(999), (Answer::NoMeasure, short));
         assert_eq!(says(1000).0, Answer::Good);
@@ -1250,7 +1280,7 @@ mod tests {
     fn a_short_one_says_how_many_rounds_would_do() {
         let says = |millis, asked| {
             let docker = side([millis; TURNS]);
-            compare(&docker, &docker, Some(Rounds(asked)))
+            compare(&docker, &docker, Some(Rounds(asked)), Limit::TWO)
         };
         let short = |what: &str| {
             let why = format!("it takes less than 1s in Docker with {what} would do");
@@ -1288,7 +1318,7 @@ mod tests {
     /// Or nobody could ask for the second one.
     #[test]
     fn each_timed_one_has_its_own_name() {
-        let all = || TIMED.iter().chain(MEASURED);
+        let all = || TIMED.iter().chain(TIMED_EIGHT).chain(MEASURED);
         let names: BTreeSet<_> = all().map(|timed| timed.name).collect();
         assert_eq!(names.len(), all().count());
     }
@@ -1305,6 +1335,49 @@ mod tests {
                 .iter()
                 .all(|timed| timed.touches.is_some() || timed.pairs.is_some())
         );
+    }
+    /// Slice 5's 8-CPU rows are judged (never only measured) at 4× Docker, and `--cpus=8` selects all of them.
+    #[test]
+    fn eight_cpu_rows_close_slice_5_at_four_times() {
+        let all = Asked::new(Vec::new());
+        let two = NonZeroUsize::new(2).unwrap();
+        let four = NonZeroUsize::new(4).unwrap();
+        let eight = NonZeroUsize::new(8).unwrap();
+        assert_eq!(all.programs_with(two), Some(TIMED.to_vec()));
+        assert_eq!(all.programs_with(four), None);
+        assert_eq!(all.programs_with(eight), Some(TIMED_EIGHT.to_vec()));
+        let turns = [Turn {
+            docker: in_docker(run(2_000)),
+            carrick: on_carrick(run(7_000)),
+        }; TURNS];
+        for timed_row in TIMED_EIGHT {
+            assert_eq!(
+                timed(timed_row.name).as_ref(),
+                Ok(timed_row),
+                "{}",
+                timed_row.name
+            );
+            assert_eq!(timed_row.limit, Limit::FOUR, "{}", timed_row.name);
+            assert!(
+                Measured::new(timed_row, &turns).is_none(),
+                "{} must be judged, not only measured",
+                timed_row.name
+            );
+        }
+        assert_eq!(judge_for(&TIMED_EIGHT[0], &turns).answer, Answer::Good);
+        assert_eq!(judge_for(&TIMED[0], &turns).answer, Answer::TooSlow);
+        assert_eq!(judge_at(&turns, None, Limit::FOUR).answer, Answer::Good);
+        assert_eq!(judge_at(&turns, None, Limit::TWO).answer, Answer::TooSlow);
+        let slow = [Turn {
+            docker: in_docker(run(2_000)),
+            carrick: on_carrick(run(9_000)),
+        }; TURNS];
+        assert_eq!(judge_at(&slow, None, Limit::FOUR).answer, Answer::TooSlow);
+        let mut mixed = turns;
+        mixed[0].carrick = on_carrick(run(9_000));
+        let judged = judge_at(&mixed, None, Limit::FOUR);
+        assert_eq!(judged.answer, Answer::NoMeasure);
+        assert!(judged.why.contains("and 4 is the limit"), "{}", judged.why);
     }
     /// 300 rounds of 256 MiB are 19,660,800 pages.
     #[test]
