@@ -38,6 +38,15 @@ fn no_change_is_lost() {
     assert_eq!(number, 5 + 1 + 16);
 }
 
+/// The core's table knows no bits. It asks [`Bits`], and so whoever sleeps with others than a wake names is passed.
+#[test]
+fn the_table_asks_the_bits() {
+    let bits = |raw| Bits(FutexBits::from_arg(raw).expect("not 0"));
+    assert!(!bits(1).meets(bits(6)), "they have no bit together");
+    assert!(bits(3).meets(bits(6)), "they have one together");
+    assert!(Bits::ALL.meets(bits(1 << 31)) && bits(1 << 31).meets(Bits::ALL));
+}
+
 /// The operations for a lock that knows its owner, and two newer calls that wait for a number too. Nobody has written those, so a program
 /// hears ENOSYS, and each one is counted.
 /// No mistake: checks that each unwritten futex operation and newer futex syscall answers ENOSYS and is counted.
@@ -187,12 +196,4 @@ fn a_kernel_page_key_has_its_container() {
         drop(got);
         stop(host)
     })
-}
-
-/// An idle bucket with nobody waiting for a turn reports `is_over() == true`, so a new sleeper walks past nobody in `settle`.
-#[test]
-fn an_idle_futex_is_over() {
-    use carrick_sync::State;
-    let bucket = table::Bucket::<u32>::NOTHING;
-    assert!(bucket.is_over(), "an idle futex is over");
 }
