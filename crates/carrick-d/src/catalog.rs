@@ -1,452 +1,232 @@
-//! Single catalog table of variables, format letters, providers, probe places, and typed fields.
-//!
-//! The parser, upfront static checker, refusals, engine dispatch, and help text all read from this
-//! one table, so adding a new kernel-specific provider takes one [`ProviderDesc`] row and no
-//! parser changes.
+//! What a script may ask, and where: one table for the reader, the check before a run, and the help.
 use crate::ast::{DType, Var};
 
-/// Whether carrick can currently supply a value from [`carrick_look::Looks`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Availability {
-    /// Real data is available.
-    Known,
-    /// Not yet available; must be refused before running with this reason (never 0 or empty).
-    Unavailable(&'static str),
+/// A place where a clause can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Place {
+    /// `BEGIN`.
+    Begin,
+    /// `END`.
+    End,
+    /// `tick-1s`.
+    Tick,
+    /// `profile-99`: a CPU, whatever it did.
+    Cpu,
+    /// `threads:::waits-99`: a thread that waits for something else than a CPU.
+    Sleeping,
+    /// `threads:::ready-99`: a thread that waits for a CPU.
+    Ready,
+    /// `lock:::waits`: a CPU that waits for a spinlock.
+    LockWaits,
 }
-
-/// One universal built-in variable entry in the single table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VarDesc {
-    /// Identifier in D scripts.
-    pub name: &'static str,
-    /// Static D type.
-    pub ty: DType,
-    /// Availability on current `Looks` data.
-    pub availability: Availability,
-    /// AST variant when [`Availability::Known`].
-    pub var: Option<Var>,
-    /// Short description for help text.
-    pub doc: &'static str,
-}
-
-/// Universal built-in variables (with D types and availability).
-pub const BUILTIN_VARS: &[VarDesc] = &[
-    VarDesc {
-        name: "cpu",
-        ty: DType::Int64,
-        availability: Availability::Known,
-        var: Some(Var::Cpu),
-        doc: "CPU index (-1 when a thread is not on a CPU)",
-    },
-    VarDesc {
-        name: "tid",
-        ty: DType::Uint64,
-        availability: Availability::Known,
-        var: Some(Var::Tid),
-        doc: "kernel thread id (0 when none)",
-    },
-    VarDesc {
-        name: "probeprov",
-        ty: DType::Str,
-        availability: Availability::Known,
-        var: Some(Var::Probeprov),
-        doc: "provider name",
-    },
-    VarDesc {
-        name: "probemod",
-        ty: DType::Str,
-        availability: Availability::Known,
-        var: Some(Var::Probemod),
-        doc: "module name (empty for dtrace, profile, threads, and lock)",
-    },
-    VarDesc {
-        name: "probefunc",
-        ty: DType::Str,
-        availability: Availability::Known,
-        var: Some(Var::Probefunc),
-        doc: "probe function name (empty for dtrace, profile, threads, and lock)",
-    },
-    VarDesc {
-        name: "probename",
-        ty: DType::Str,
-        availability: Availability::Known,
-        var: Some(Var::Probename),
-        doc: "probe name",
-    },
-    VarDesc {
-        name: "caller",
-        ty: DType::Uint64,
-        availability: Availability::Known,
-        var: Some(Var::Caller),
-        doc: "caller kernel PC (uintptr_t; errors if stack was cut)",
-    },
-    VarDesc {
-        name: "timestamp",
-        ty: DType::Uint64,
-        availability: Availability::Known,
-        var: Some(Var::Timestamp),
-        doc: "monotonic nanoseconds from the guest counter",
-    },
-    VarDesc {
-        name: "pid",
-        ty: DType::Int64,
-        availability: Availability::Unavailable(
-            "process labels (pid) are not in Looks yet; use idle for idle CPUs",
-        ),
-        var: None,
-        doc: "process id (unavailable until labels land)",
-    },
-    VarDesc {
-        name: "execname",
-        ty: DType::Str,
-        availability: Availability::Unavailable("program names (execname) are not in Looks yet"),
-        var: None,
-        doc: "program name (unavailable until labels land)",
-    },
-];
-
-/// Expected argument category for a `printf` conversion letter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormatArgKind {
-    /// Any integer (`int64_t` or `uintptr_t`).
-    Numeric,
-    /// String (`string`).
-    Str,
-}
-
-/// One `printf` conversion letter entry in the single table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FormatSpecDesc {
-    /// Conversion character (e.g. `'d'`, `'s'`).
-    pub letter: char,
-    /// Required argument type.
-    pub requires: FormatArgKind,
-    /// Short description for help text.
-    pub doc: &'static str,
-}
-
-/// Supported `printf` format conversion letters.
-pub const FORMAT_SPECS: &[FormatSpecDesc] = &[
-    FormatSpecDesc {
-        letter: 'd',
-        requires: FormatArgKind::Numeric,
-        doc: "signed decimal (or unsigned for uintptr_t)",
-    },
-    FormatSpecDesc {
-        letter: 'i',
-        requires: FormatArgKind::Numeric,
-        doc: "signed decimal",
-    },
-    FormatSpecDesc {
-        letter: 'u',
-        requires: FormatArgKind::Numeric,
-        doc: "unsigned decimal",
-    },
-    FormatSpecDesc {
-        letter: 'x',
-        requires: FormatArgKind::Numeric,
-        doc: "lowercase hexadecimal",
-    },
-    FormatSpecDesc {
-        letter: 'X',
-        requires: FormatArgKind::Numeric,
-        doc: "uppercase hexadecimal",
-    },
-    FormatSpecDesc {
-        letter: 'o',
-        requires: FormatArgKind::Numeric,
-        doc: "octal",
-    },
-    FormatSpecDesc {
-        letter: 'c',
-        requires: FormatArgKind::Numeric,
-        doc: "ASCII character",
-    },
-    FormatSpecDesc {
-        letter: 's',
-        requires: FormatArgKind::Str,
-        doc: "string",
-    },
-];
-
-/// One named, typed value exposed by a probe place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FieldDesc {
-    /// Variable name in D scripts (for example `"arg0"`, `"idle"`, `"lock"`, `"caller_place"`).
-    pub name: &'static str,
-    /// Static D type of the value.
-    pub ty: DType,
-    /// Availability on current data.
-    pub availability: Availability,
-    /// Short human-readable description for help text.
-    pub doc: &'static str,
-}
-
-/// How a probe name inside a provider is matched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaceMatch {
-    /// Exact probe name (for example `"BEGIN"`, `"END"`, `"waits"`, `"held"`).
-    Exact(&'static str),
-    /// Rate-suffixed name `<prefix><rate_hz>` or `<prefix>*` (for example `"profile-"`).
-    RatePrefix(&'static str),
-    /// Interval-suffixed name `<prefix><N>(s|sec|ms|us|ns|m|min|hz)` (for example `"tick-"`).
-    TickPrefix(&'static str),
-}
-
-/// One probe place inside a provider.
+/// One line of the table of places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaceDesc {
-    /// Display name shown in help text (for example `"profile-99"`, `"waits-99"`, `"waits"`).
-    pub display: &'static str,
-    /// Matcher used by the parser.
-    pub matcher: PlaceMatch,
-    /// Short description shown in help text.
-    pub doc: &'static str,
-    /// Named, typed values exposed by this place (in addition to universal D built-ins).
-    pub fields: &'static [FieldDesc],
-}
-
-/// One provider entry in the single catalog table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProviderDesc {
-    /// Provider name (for example `"dtrace"`, `"profile"`, `"threads"`, `"lock"`).
+    /// Which one.
+    pub place: Place,
+    /// As a script writes it.
     pub name: &'static str,
-    /// Whether single-part shorthand names (`BEGIN`, `END`, `profile-99`, `tick-10s`) are allowed.
-    pub allow_shorthand: bool,
-    /// Short description shown in help text.
+    /// For the help.
     pub doc: &'static str,
-    /// Probe places offered by this provider.
-    pub places: &'static [PlaceDesc],
+    /// What is known there, besides [`EVERYWHERE`]. **A clause can't use anything else.** So a tick has no CPU, and never says that it was number 0.
+    pub has: &'static [Var],
 }
-
-const DTRACE_PLACES: &[PlaceDesc] = &[
+/// What every place knows.
+pub const EVERYWHERE: &[Var] = &[
+    Var::Timestamp,
+    Var::Probeprov,
+    Var::Probemod,
+    Var::Probefunc,
+    Var::Probename,
+];
+/// All places.
+pub const PLACES: &[PlaceDesc] = &[
     PlaceDesc {
-        display: "BEGIN",
-        matcher: PlaceMatch::Exact("BEGIN"),
-        doc: "fires once before any sample",
-        fields: &[],
+        place: Place::Begin,
+        name: "BEGIN",
+        doc: "once, before anything else",
+        has: &[],
     },
     PlaceDesc {
-        display: "END",
-        matcher: PlaceMatch::Exact("END"),
-        doc: "fires once after all samples or exit()",
-        fields: &[],
+        place: Place::End,
+        name: "END",
+        doc: "once, after everything else or after exit()",
+        has: &[],
+    },
+    PlaceDesc {
+        place: Place::Tick,
+        name: "tick-1s",
+        doc: "each time that so much time has gone by (s, sec, ms, us, ns, m, min or hz, at least 200us)",
+        has: &[],
+    },
+    PlaceDesc {
+        place: Place::Cpu,
+        name: "profile-99",
+        doc: "each CPU, so many times a second, whatever it does",
+        has: &[Var::Cpu, Var::Tid, Var::Idle, Var::Caller],
+    },
+    PlaceDesc {
+        place: Place::Sleeping,
+        name: "threads:::waits-99",
+        doc: "each thread that sleeps, so many times a second",
+        has: &[Var::Tid, Var::Caller],
+    },
+    PlaceDesc {
+        place: Place::Ready,
+        name: "threads:::ready-99",
+        doc: "each thread that waits for a CPU, so many times a second",
+        has: &[Var::Tid, Var::Caller],
+    },
+    PlaceDesc {
+        place: Place::LockWaits,
+        name: "lock:::waits",
+        doc: "each CPU of profile-99 that waits for a spinlock (needs a kernel file with lines)",
+        has: &[Var::Cpu, Var::Tid, Var::Caller],
     },
 ];
+impl Place {
+    /// Whether this is known there.
+    pub fn has(self, var: Var) -> bool {
+        let here = PLACES.iter().find(|desc| desc.place == self);
+        EVERYWHERE.contains(&var) || here.is_some_and(|desc| desc.has.contains(&var))
+    }
+    /// As a script writes it.
+    pub fn name(self) -> &'static str {
+        let here = PLACES.iter().find(|desc| desc.place == self);
+        here.map_or("a place", |desc| desc.name)
+    }
+}
 
-const PROFILE_FIELDS: &[FieldDesc] = &[
-    FieldDesc {
-        name: "arg0",
-        ty: DType::Uint64,
-        availability: Availability::Unavailable(
-            "arg0 is not available yet; use `idle` to distinguish idle CPUs",
-        ),
-        doc: "kernel PC (unavailable in this piece; use `idle`)",
+/// One line of the table of variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarDesc {
+    /// Which one.
+    pub var: Var,
+    /// As a script writes it.
+    pub name: &'static str,
+    /// Its type.
+    pub ty: DType,
+    /// For the help.
+    pub doc: &'static str,
+}
+/// All variables.
+pub const VARS: &[VarDesc] = &[
+    VarDesc {
+        var: Var::Cpu,
+        name: "cpu",
+        ty: DType::Int,
+        doc: "the CPU's number",
     },
-    FieldDesc {
-        name: "arg1",
-        ty: DType::Uint64,
-        availability: Availability::Unavailable(
-            "program PC (arg1) is not sampled yet; use `idle` to distinguish idle CPUs",
-        ),
-        doc: "user program PC (unavailable until user-PC sampling lands)",
+    VarDesc {
+        var: Var::Tid,
+        name: "tid",
+        ty: DType::Unsigned,
+        doc: "the number of the kernel's thread. An error where there is none, as on an idle CPU",
     },
-    FieldDesc {
+    VarDesc {
+        var: Var::Idle,
         name: "idle",
-        ty: DType::Int64,
-        availability: Availability::Known,
-        doc: "1 when the CPU is idle, 0 otherwise",
+        ty: DType::Int,
+        doc: "1 if the CPU was idle, 0 if not. Carrick's own",
+    },
+    VarDesc {
+        var: Var::Caller,
+        name: "caller",
+        ty: DType::Unsigned,
+        doc: "the address in the kernel from where the innermost function was called. An error where there is none",
+    },
+    VarDesc {
+        var: Var::Timestamp,
+        name: "timestamp",
+        ty: DType::Unsigned,
+        doc: "nanoseconds of the guest's clock",
+    },
+    VarDesc {
+        var: Var::Probeprov,
+        name: "probeprov",
+        ty: DType::Str,
+        doc: "the first part of the place's name",
+    },
+    VarDesc {
+        var: Var::Probemod,
+        name: "probemod",
+        ty: DType::Str,
+        doc: "always empty, so it can only be printed",
+    },
+    VarDesc {
+        var: Var::Probefunc,
+        name: "probefunc",
+        ty: DType::Str,
+        doc: "always empty, so it can only be printed",
+    },
+    VarDesc {
+        var: Var::Probename,
+        name: "probename",
+        ty: DType::Str,
+        doc: "the last part of the place's name",
     },
 ];
+impl Var {
+    /// Its line in the table.
+    pub(crate) fn desc(self) -> Option<&'static VarDesc> {
+        VARS.iter().find(|desc| desc.var == self)
+    }
+}
 
-const PROFILE_PLACES: &[PlaceDesc] = &[
-    PlaceDesc {
-        display: "profile-99",
-        matcher: PlaceMatch::RatePrefix("profile-"),
-        doc: "periodic CPU sample",
-        fields: PROFILE_FIELDS,
-    },
-    PlaceDesc {
-        display: "tick-Ns",
-        matcher: PlaceMatch::TickPrefix("tick-"),
-        doc: "periodic timer tick (s, sec, ms, us, ns, m, min, or hz; >= 200us)",
-        fields: &[],
-    },
-];
-
-const THREADS_FIELDS: &[FieldDesc] = &[FieldDesc {
-    name: "arg0",
-    ty: DType::Uint64,
-    availability: Availability::Unavailable(
-        "arg0 is not available yet; use `idle` on profile probes or `tid` on threads probes",
+/// Names that a script may well try, and why there is no answer yet. They are refused before the run, and never 0 or empty.
+pub const NOT_YET: &[(&str, &str)] = &[
+    (
+        "pid",
+        "nobody labels threads with their process yet; `idle` tells idle CPUs",
     ),
-    doc: "innermost kernel instruction address (unavailable in this piece)",
-}];
-
-const THREADS_PLACES: &[PlaceDesc] = &[
-    PlaceDesc {
-        display: "waits-99",
-        matcher: PlaceMatch::RatePrefix("waits-"),
-        doc: "periodic sample of threads sleeping in the kernel",
-        fields: THREADS_FIELDS,
-    },
-    PlaceDesc {
-        display: "ready-99",
-        matcher: PlaceMatch::RatePrefix("ready-"),
-        doc: "periodic sample of runnable threads waiting for a CPU",
-        fields: THREADS_FIELDS,
-    },
+    (
+        "execname",
+        "nobody labels threads with their program yet; `idle` tells idle CPUs",
+    ),
+    (
+        "arg0",
+        "the place in the kernel comes with the kernel's names, in a later piece; `idle` tells idle CPUs",
+    ),
+    (
+        "arg1",
+        "nobody asks where in a program a CPU is; `idle` tells idle CPUs",
+    ),
+    ("lock", "which lock it is comes in a later piece"),
+    (
+        "caller_place",
+        "the kernel's names come in a later piece; `caller` is the address",
+    ),
+    (
+        "stack",
+        "the kernel's names come in a later piece; `caller` is an address",
+    ),
+    (
+        "func",
+        "the kernel's names come in a later piece; `caller` is an address",
+    ),
 ];
 
-const LOCK_FIELDS: &[FieldDesc] = &[
-    FieldDesc {
-        name: "lock",
-        ty: DType::Str,
-        availability: Availability::Unavailable(
-            "lock is not available yet; lock identity comes from the tracer base in a later piece",
-        ),
-        doc: "lock identity (unavailable until the tracer base provides it)",
-    },
-    FieldDesc {
-        name: "caller_place",
-        ty: DType::Str,
-        availability: Availability::Unavailable(
-            "caller_place is not available yet; kernel symbol names come from the tracer base in a later piece",
-        ),
-        doc: "lock waiter caller place (unavailable until kernel symbol names land)",
-    },
-];
-
-const LOCK_PLACES: &[PlaceDesc] = &[PlaceDesc {
-    display: "waits",
-    matcher: PlaceMatch::Exact("waits"),
-    doc: "CPU sample caught waiting on a spinlock (filled from carrick_look::waiters; needs DWARF lines)",
-    fields: LOCK_FIELDS,
-}];
-
-/// The built-in providers shipped in C1 (`dtrace`, `profile`, `threads`, `lock`).
-pub const DEFAULT_PROVIDERS: &[ProviderDesc] = &[
-    ProviderDesc {
-        name: "dtrace",
-        allow_shorthand: true,
-        doc: "script lifecycle probes",
-        places: DTRACE_PLACES,
-    },
-    ProviderDesc {
-        name: "profile",
-        allow_shorthand: true,
-        doc: "periodic CPU and timer probes",
-        places: PROFILE_PLACES,
-    },
-    ProviderDesc {
-        name: "threads",
-        allow_shorthand: false,
-        doc: "periodic kernel thread-state probes",
-        places: THREADS_PLACES,
-    },
-    ProviderDesc {
-        name: "lock",
-        allow_shorthand: false,
-        doc: "spinlock contention samples derived from carrick_look::waiters",
-        places: LOCK_PLACES,
-    },
-];
-
-/// Catalog of providers, places, variables, and format letters shared by the parser, checker,
-/// refusals, engine, and help text.
-#[derive(Clone, Debug)]
-pub struct Catalog {
-    providers: Vec<ProviderDesc>,
-}
-
-impl Default for Catalog {
-    fn default() -> Self {
-        Self {
-            providers: DEFAULT_PROVIDERS.to_vec(),
-        }
+/// All of it, for people.
+pub fn help() -> String {
+    let mut out = String::from("Places:\n");
+    for desc in PLACES {
+        let has = desc.has.iter().filter_map(|var| Some(var.desc()?.name));
+        let has: Vec<_> = has.collect();
+        let has = if has.is_empty() {
+            String::new()
+        } else {
+            format!(". Has {}", has.join(", "))
+        };
+        out.push_str(&format!("  {}: {}{has}\n", desc.name, desc.doc));
     }
-}
-
-impl Catalog {
-    /// Creates a catalog from an explicit list of providers.
-    pub fn from_providers(providers: &[ProviderDesc]) -> Self {
-        Self {
-            providers: providers.to_vec(),
-        }
+    out.push_str("Variables:\n");
+    for desc in VARS {
+        let (name, ty, doc) = (desc.name, desc.ty.label(), desc.doc);
+        out.push_str(&format!("  {name} ({ty}): {doc}\n"));
     }
-
-    /// Returns a copy of the default catalog with additional provider rows appended.
-    pub fn with_extra(extra: &[ProviderDesc]) -> Self {
-        let mut providers = DEFAULT_PROVIDERS.to_vec();
-        providers.extend_from_slice(extra);
-        Self { providers }
+    out.push_str("Not yet:\n");
+    for (name, why) in NOT_YET {
+        out.push_str(&format!("  {name}: {why}\n"));
     }
-
-    /// All providers in this catalog.
-    pub fn providers(&self) -> &[ProviderDesc] {
-        &self.providers
-    }
-
-    /// Looks up a provider by name.
-    pub fn provider(&self, name: &str) -> Option<&ProviderDesc> {
-        self.providers.iter().find(|p| p.name == name)
-    }
-
-    /// Looks up a universal built-in variable by name.
-    pub fn builtin_var(name: &str) -> Option<&'static VarDesc> {
-        BUILTIN_VARS.iter().find(|v| v.name == name)
-    }
-
-    /// Looks up a `printf` format specifier letter.
-    pub fn format_spec(letter: char) -> Option<&'static FormatSpecDesc> {
-        FORMAT_SPECS.iter().find(|s| s.letter == letter)
-    }
-
-    /// Renders human-readable help listing every provider, place, named typed field, universal
-    /// variable, and `printf` format letter from this single table.
-    pub fn help(&self) -> String {
-        let mut out = String::new();
-        out.push_str("Providers:\n");
-        for prov in &self.providers {
-            out.push_str(&format!("  {}: {}\n", prov.name, prov.doc));
-            for place in prov.places {
-                out.push_str(&format!(
-                    "    {}:::{} - {}\n",
-                    prov.name, place.display, place.doc
-                ));
-                for field in place.fields {
-                    let status = match field.availability {
-                        Availability::Known => "",
-                        Availability::Unavailable(_) => " [unavailable]",
-                    };
-                    out.push_str(&format!(
-                        "      {} ({}){}: {}\n",
-                        field.name,
-                        field.ty.label(),
-                        status,
-                        field.doc
-                    ));
-                }
-            }
-        }
-        out.push_str("Variables:\n");
-        for v in BUILTIN_VARS {
-            let status = match v.availability {
-                Availability::Known => "",
-                Availability::Unavailable(_) => " [unavailable]",
-            };
-            out.push_str(&format!(
-                "  {} ({}){}: {}\n",
-                v.name,
-                v.ty.label(),
-                status,
-                v.doc
-            ));
-        }
-        out.push_str("printf specifiers:\n");
-        for spec in FORMAT_SPECS {
-            out.push_str(&format!("  %{}: {}\n", spec.letter, spec.doc));
-        }
-        out
-    }
+    out
 }

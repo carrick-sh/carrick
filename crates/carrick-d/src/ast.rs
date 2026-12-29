@@ -1,7 +1,7 @@
-//! Typed AST, units, capture facts, parser limits, and parse/check errors for carrick's D subset.
-use carrick_machine::Ticks;
+//! What a script says once it is read, the numbers it uses, and why it was refused.
+use crate::catalog::Place;
+use carrick_look::RoundsASecond;
 use std::fmt;
-use std::num::NonZeroU64;
 
 /// A 1-based line number in a D script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -10,31 +10,6 @@ pub struct Line(pub usize);
 impl fmt::Display for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
-    }
-}
-
-/// Sampling rate in hertz (always positive).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RateHz(pub NonZeroU64);
-
-impl RateHz {
-    /// Creates a positive sampling rate, returning `None` for zero.
-    pub const fn new(hz: u64) -> Option<Self> {
-        match NonZeroU64::new(hz) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    /// The underlying hertz count.
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-impl fmt::Display for RateHz {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}Hz", self.0)
     }
 }
 
@@ -85,22 +60,6 @@ pub struct ByteLimit(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowLimit(pub usize);
 
-/// Facts about how a [`carrick_look::Looks`] capture was taken.
-///
-/// The tool never assumes any of these. Any field left `None` is reported as unknown, and
-/// specific-rate probes (such as `profile-99`) are refused when `asked_rate` is `None`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LooksFacts {
-    /// Sampling rate requested for the capture.
-    pub asked_rate: Option<RateHz>,
-    /// Sampling rate actually achieved. If more than 5% below `asked_rate`, the answer says so.
-    pub reached_rate: Option<RateHz>,
-    /// Guest counter tick when the capture began.
-    pub began: Option<Ticks>,
-    /// Guest counter tick when the capture ended.
-    pub ended: Option<Ticks>,
-}
-
 /// Minimum allowed `tick-*` interval (200 microseconds, matching the DTrace guide).
 pub const MIN_TICK_INTERVAL: DurationNs = DurationNs::from_micros(200);
 
@@ -110,10 +69,12 @@ pub const MAX_PRINTF_WIDTH: usize = 1024;
 /// Static D type of an expression or variable, checked before anything runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
-    /// Signed 64-bit integer (`int64_t` / `int`).
-    Int64,
-    /// Unsigned 64-bit integer (`uint64_t` / `uintptr_t`, e.g. `caller`, `timestamp`).
-    Uint64,
+    /// 32 bits with a sign, as `cpu`.
+    Int,
+    /// 64 bits with a sign, as a number that is too big for an `int`.
+    Long,
+    /// 64 bits without one, as `caller` and `timestamp`.
+    Unsigned,
     /// D string (`string`).
     Str,
 }
@@ -122,15 +83,16 @@ impl DType {
     /// Short D type label for help text and error messages.
     pub const fn label(self) -> &'static str {
         match self {
-            DType::Int64 => "int64_t",
-            DType::Uint64 => "uintptr_t",
+            DType::Int => "int",
+            DType::Long => "int64_t",
+            DType::Unsigned => "uint64_t",
             DType::Str => "string",
         }
     }
 
     /// True for signed or unsigned integer types.
     pub const fn is_numeric(self) -> bool {
-        matches!(self, DType::Int64 | DType::Uint64)
+        matches!(self, DType::Int | DType::Long | DType::Unsigned)
     }
 }
 
@@ -167,11 +129,11 @@ impl Default for Limits {
     }
 }
 
-/// A parsed, type-checked D script ready to execute over [`carrick_look::Looks`].
+/// A script that was read and checked. Only [`crate::parse`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     /// Clauses in the order they appear in the script.
-    pub clauses: Vec<Clause>,
+    pub(crate) clauses: Vec<Clause>,
 }
 
 /// One `probe_list /predicate/ { body }` clause.
@@ -187,46 +149,57 @@ pub struct Clause {
     pub line: Line,
 }
 
-/// A probe specification resolved from [`crate::Catalog`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Where a clause runs, as the script wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeSpec {
     /// `BEGIN` — fires once before any sample.
     Begin,
     /// `END` — fires once after all samples or after `exit()`.
     End,
-    /// `profile:::profile-99` (or `profile-N` / `profile:::profile-*` / `profile:::*`).
+    /// `profile-99`, or `profile-*` for whatever rate the looks have.
     Profile {
-        /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate: Option<RateHz>,
+        /// `None` for `*`.
+        rate: Option<RoundsASecond>,
     },
-    /// `tick-Ns` / `tick-1sec` / `tick-1m` / `profile:::tick-*`.
+    /// `tick-1s`. Two names are two places, even if they mean the same time.
     Tick {
-        /// Interval (always >= `MIN_TICK_INTERVAL`).
+        /// At least [`MIN_TICK_INTERVAL`].
         interval: DurationNs,
-        /// Exact probe name written in the script (e.g. `"tick-1sec"`, `"tick-100ms"`).
+        /// As the script has it, such as `tick-1sec`.
         probename: String,
     },
-    /// `threads:::waits-99` (or `threads:::waits-*`).
+    /// `threads:::waits-99`, or `threads:::waits-*`.
     ThreadsWaits {
-        /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate: Option<RateHz>,
+        /// `None` for `*`.
+        rate: Option<RoundsASecond>,
     },
-    /// `threads:::ready-99` (or `threads:::ready-*`).
+    /// `threads:::ready-99`, or `threads:::ready-*`.
     ThreadsReady {
-        /// Optional frequency in Hz (`None` means wildcard `*`).
-        rate: Option<RateHz>,
+        /// `None` for `*`.
+        rate: Option<RoundsASecond>,
     },
-    /// `threads:::*` — matches both `waits-*` and `ready-*`.
+    /// `threads:::*`: both of them.
     ThreadsAll,
-    /// `lock:::waits` — filled by `carrick_look::waiters` for CPUs waiting on a spinlock.
+    /// `lock:::waits`.
     LockWaits,
-    /// A probe from an additional provider registered in a [`crate::Catalog`].
-    Custom {
-        /// Provider name.
-        provider: String,
-        /// Probe place name (or `"*"`).
-        name: String,
-    },
+}
+impl ProbeSpec {
+    /// The places that this stands for.
+    pub(crate) fn places(&self) -> &'static [Place] {
+        match self {
+            ProbeSpec::Begin => &[Place::Begin],
+            ProbeSpec::End => &[Place::End],
+            ProbeSpec::Tick { .. } => &[Place::Tick],
+            ProbeSpec::Profile { .. } => &[Place::Cpu],
+            ProbeSpec::ThreadsWaits { .. } => &[Place::Sleeping],
+            ProbeSpec::ThreadsReady { .. } => &[Place::Ready],
+            ProbeSpec::ThreadsAll if carrick_wire::wrong!(ReadyThreadsAreForgotten) => {
+                &[Place::Sleeping]
+            }
+            ProbeSpec::ThreadsAll => &[Place::Sleeping, Place::Ready],
+            ProbeSpec::LockWaits => &[Place::LockWaits],
+        }
+    }
 }
 
 /// Name of an aggregation variable (`@` has an empty name; `@foo` has `"foo"`).
@@ -273,27 +246,27 @@ pub enum Stmt {
     },
 }
 
-/// A built-in read-only variable declared in [`crate::Catalog`].
+/// What a script can ask of a place. [`crate::VARS`] says what each is, and [`crate::PLACES`] who has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Var {
-    /// `cpu` — CPU index (`int64_t`), or `-1` when a thread is not on a CPU.
+    /// `cpu`
     Cpu,
-    /// `tid` — kernel thread id (`uintptr_t`, `0` when no thread is present).
+    /// `tid`
     Tid,
-    /// `probefunc` — probe function name (`""` on `dtrace:::`, `profile:::`, `threads:::`, `lock:::`).
-    Probefunc,
-    /// `probeprov` — provider name (`"dtrace"`, `"profile"`, `"threads"`, `"lock"`, ...).
-    Probeprov,
-    /// `probemod` — module name (`""` on built-in providers).
-    Probemod,
-    /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"tick-1sec"`, `"waits"`, ...).
-    Probename,
-    /// `idle` — carrick's own `profile:::` field: `1` if the CPU is idle, `0` otherwise.
+    /// `idle`
     Idle,
-    /// `caller` — kernel PC (`uintptr_t`) of the caller of the current function (`0` if whole stack has < 2 frames; error if stack was cut).
+    /// `caller`
     Caller,
-    /// `timestamp` — monotonic nanoseconds (`uintptr_t`) from `Looks::counter_hz`.
+    /// `timestamp`
     Timestamp,
+    /// `probeprov`
+    Probeprov,
+    /// `probemod`
+    Probemod,
+    /// `probefunc`
+    Probefunc,
+    /// `probename`
+    Probename,
 }
 
 /// Unary prefix operator.
@@ -349,56 +322,56 @@ pub enum Expr {
     Str(String),
     /// Built-in variable.
     Var(Var),
-    /// A named, typed field declared by a provider's place in [`crate::Catalog`].
-    Field(String),
     /// Unary prefix operation.
     Unary(UnaryOp, Box<Expr>),
     /// Binary operation.
     Binary(BinOp, Box<Expr>, Box<Expr>),
 }
 
-/// An error produced before anything runs: syntax error, type/check error, limit exceeded,
-/// unavailable value, unknown kernel symbol, or unsupported DTrace construct.
+/// Why nothing was run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParseError {
-    /// 1-based line where the problem was found.
-    pub line: Line,
-    /// Human-readable explanation (always ends with `Nothing was run.`).
+pub struct Refused {
+    /// Where in the script. `None` if the script is good, and what it should run on isn't.
+    pub line: Option<Line>,
+    /// For people. It always ends with `Nothing was run.`
     pub message: String,
 }
-
-impl ParseError {
-    /// Refusal for a construct that belongs to DTrace but is not supported by carrick.
+impl Refused {
+    /// DTrace has it, and we don't.
     pub(crate) fn dtrace_only(line: Line, what: &str) -> Self {
+        let message = format!(
+            "line {line}: {what} is DTrace's, but carrick doesn't have it. Nothing was run."
+        );
         Self {
-            line,
-            message: format!(
-                "line {line}: {what} is DTrace's, but carrick doesn't have it. Nothing was run."
-            ),
+            line: Some(line),
+            message,
         }
     }
-
-    /// Refusal for a value carrick cannot know yet (e.g. `pid`, `execname`, `arg1`, or an unsampled rate).
+    /// Nobody can know it.
     pub(crate) fn unavailable(line: Line, what: &str, reason: &str) -> Self {
         Self {
-            line,
+            line: Some(line),
             message: format!("line {line}: {what} is not available ({reason}). Nothing was run."),
         }
     }
-
-    /// Refusal for a syntax error, type mismatch, unknown word, or parser limit.
+    /// The script is wrong.
     pub(crate) fn syntax(line: Line, detail: impl fmt::Display) -> Self {
         Self {
-            line,
+            line: Some(line),
             message: format!("line {line}: {detail}. Nothing was run."),
         }
     }
+    /// What is said about the looks can't all be true.
+    pub(crate) fn looks(detail: &str) -> Self {
+        Self {
+            line: None,
+            message: format!("{detail}. Nothing was run."),
+        }
+    }
 }
-
-impl fmt::Display for ParseError {
+impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
-
-impl std::error::Error for ParseError {}
+impl std::error::Error for Refused {}

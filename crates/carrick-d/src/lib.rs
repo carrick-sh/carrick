@@ -1,36 +1,32 @@
-//! A small, strict subset of DTrace's D language for carrick's host-side tracer (#5429).
+//! A small part of DTrace's language D, for looks at a kernel from the host (#5429).
 //!
-//! Scripts run only on the host over a [`carrick_look::Looks`] list (and [`carrick_inspect::Names`]
-//! when `lock:::waits` is used). Nothing in D that carrick doesn't implement or cannot yet know is
-//! ever ignored or approximated: it is refused with its line number before anything runs.
+//! A script runs on what somebody has seen: [`carrick_look::Looks`]. It needs no machine, and nothing in the kernel.
 //!
-//! Kernel symbol names, `lock`, `caller_place`, `func()`, `stack()`, and `arg0` are refused upfront
-//! in this piece and will land in a follow-up once the tracer base supplies function-level names
-//! and lock identity. `lock:::waits` delegates to [`carrick_look::waiters`] to count how many CPU
-//! samples are waiting on a spinlock.
+//! **A person can trust each answer.** It is right, or it says what isn't known, or the script is refused before it runs, with a sentence that says
+//! why. Three things hold that:
+//!
+//! - What isn't known is no number: [`Known`].
+//! - A place has only what it can know: [`PLACES`]. The same words anywhere else are refused.
+//! - Each table is in the answer, in the script's order. An empty one says why it is empty.
+//!
+//! What DTrace has and we don't is refused by its name. What both have means the same: `tests/dtrace-records` has what `dtrace` on a Mac says.
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod answer;
 mod ast;
 mod catalog;
 mod check;
-mod engine;
-mod format;
+mod known;
 pub mod mistakes;
 mod parse;
+mod run;
+mod value;
 
-pub use ast::{
-    AggName, BinOp, ByteLimit, Clause, DType, DurationNs, Expr, Limits, Line, LooksFacts,
-    MAX_PRINTF_WIDTH, MIN_TICK_INTERVAL, ParseError, ProbeSpec, RateHz, RowLimit, Script, Stmt,
-    UnaryOp, Var,
-};
-pub use catalog::{
-    Availability, BUILTIN_VARS, Catalog, DEFAULT_PROVIDERS, FORMAT_SPECS, FieldDesc, FormatArgKind,
-    FormatSpecDesc, PlaceDesc, PlaceMatch, ProviderDesc, VarDesc,
-};
-pub use check::{NamesAvailability, check_for_run, check_script};
-pub use engine::{
-    AggKey, AggTable, CustomEvent, FieldValue, KeyPart, LostSummary, RunConfig, RunOutput,
-    RuntimeError, SampleCounts, run, run_full,
-};
-pub use parse::{parse, parse_with_catalog};
+pub use answer::{Answer, CpuLooks, Errors, LockWaits, Missed, Reached, Table, ThreadLooks, Tries};
+pub use ast::{AggName, ByteLimit, DType, DurationNs, Line, Refused, RowLimit, Script, Var};
+pub use catalog::{EVERYWHERE, NOT_YET, PLACES, Place, PlaceDesc, VARS, VarDesc, help};
+pub use known::{Known, WhyNot};
+pub use parse::parse;
+pub use run::{KernelNames, Limits, Seen, ThreadRounds, run};
+pub use value::Value;

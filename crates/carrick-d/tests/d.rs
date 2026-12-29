@@ -1,1264 +1,1095 @@
-//! Tests for `carrick-d`:
-//! - All 28 real macOS M4 `dtrace` records (20 compared whole, 2 adapted from `pid` to `cpu`,
-//!   5 compile-time refusals, 1 macOS SIP refusal)
-//! - All 12 `carrick-d` planted mistake witnesses (13th is in `carrick-ladder/tests/d_scripts.rs`)
-//! - Upfront static checking pass (availability, rates, multi-probe field intersection, types, printf, keys)
-//! - `LooksFacts` (missing rate/bounds, 5% shortfall boundary, losses scoped to exit, exact lost share,
-//!   unknown-count `ListChanged`, ticks firing after last sample up to `ended`, exact timeout boundary)
-//! - Single-line runtime error summary
-//! - Scripts from the second and third independent reviews (accepted answers and upfront refusals)
-//! - Single provider catalog table and parser safety limits
+//! What scripts answer, to the letter. Each right answer was worked out by hand from the samples in [`by_hand`], and none was taken from a run.
 use carrick_d::{
-    AggKey, Availability, ByteLimit, Catalog, CustomEvent, DType, DurationNs, FieldDesc,
-    FieldValue, KeyPart, Limits, LooksFacts, PlaceDesc, PlaceMatch, ProbeSpec, ProviderDesc,
-    RateHz, RowLimit, RunConfig, RuntimeError, parse, parse_with_catalog, run, run_full,
+    Answer, ByteLimit, DurationNs, Known, Limits, PLACES, RowLimit, Script, Seen, ThreadRounds,
+    VARS, WhyNot, help, parse, run,
 };
 use carrick_inspect::{Call, Cut, KernelId, Stack, StackEnd};
-use carrick_look::{KernelThread, Look, Looks, Lost, State, Why};
+use carrick_look::{KernelThread, Look, Looks, Lost, RoundsASecond, State, Watch, Why};
 use carrick_machine::{CpuId, KernelVa, Missed, Ticks};
-use std::collections::BTreeMap;
-use std::num::NonZeroU64;
-use std::path::Path;
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    path::{Path, PathBuf},
+};
 
-const CODE_AT: u64 = 0xffff_ffff_8000_0000;
+const MS: u64 = 1_000_000;
+/// An address in the kernel, and one behind a call.
+const AT: u64 = 0xffff_ffff_8000_1000;
+const CALLED: u64 = 0xffff_ffff_8000_2004;
 
-fn hz_1ghz() -> NonZeroU64 {
-    NonZeroU64::new(1_000_000_000).expect("test")
+/// Somebody looked from 0 to so many milliseconds, `rate` times a second. The guest's clock counts nanoseconds.
+fn watched(ms: u64, rate: u32) -> Looks {
+    let hz = NonZeroU64::new(1_000_000_000).unwrap();
+    let mut looks = Looks::new(KernelId([0; 32]), hz);
+    looks.watch = Some(Watch {
+        wanted: a_second(rate),
+        began: Ticks(0),
+        ended: Ticks(ms * MS),
+    });
+    looks
 }
-
-fn empty_looks() -> Looks {
-    Looks::new(KernelId([0u8; 32]), hz_1ghz())
+fn a_second(rate: u32) -> RoundsASecond {
+    RoundsASecond(NonZeroU32::new(rate).unwrap())
 }
-
-fn config_99hz() -> RunConfig {
-    RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(99),
-            reached_rate: RateHz::new(99),
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(1_000_000_000)),
-        },
-        ..RunConfig::default()
-    }
+fn stack(calls: &[Call], end: StackEnd) -> Stack {
+    let calls = calls.to_vec();
+    Stack { calls, end }
 }
-
-fn make_look(
-    asked_ns: u64,
-    cpu: Option<u32>,
-    tid: Option<u64>,
-    state: State,
-    stack: Stack,
-) -> Look {
-    let mut look = Look::new(Ticks(asked_ns), state, stack);
-    look.cpu = cpu.map(CpuId);
-    look.thread = tid.map(KernelThread);
+/// `ms` is when.
+fn on_cpu(ms: u64, cpu: u32, thread: Option<u64>, state: State, stack: Stack) -> Look {
+    let mut look = Look::new(Ticks(ms * MS), state, stack);
+    (look.cpu, look.thread) = (Some(CpuId(cpu)), thread.map(KernelThread));
     look
 }
-
-fn kernel_look(asked_ns: u64, cpu: u32, tid: u64, state: State, addrs: &[u64]) -> Look {
-    let calls = addrs
-        .iter()
-        .enumerate()
-        .map(|(i, &va)| {
-            if i == 0 {
-                Call::At(KernelVa(va))
-            } else {
-                Call::BackTo(KernelVa(va.wrapping_add(1)))
-            }
-        })
-        .collect();
-    make_look(
-        asked_ns,
-        Some(cpu),
-        Some(tid),
-        state,
-        Stack {
-            calls,
-            end: StackEnd::Whole,
-        },
-    )
+fn on_no_cpu(ms: u64, thread: u64, state: State) -> Look {
+    let stack = stack(&[Call::At(KernelVa(AT))], StackEnd::Whole);
+    let mut look = Look::new(Ticks(ms * MS), state, stack);
+    look.thread = Some(KernelThread(thread));
+    look
+}
+fn lost(ms: u64, why: Why) -> Lost {
+    let asked = Ticks(ms * MS);
+    Lost { asked, why }
+}
+fn threads(wanted: u32, rounds: usize) -> ThreadRounds {
+    let wanted = Known::Is(a_second(wanted));
+    ThreadRounds::Some { wanted, rounds }
 }
 
-// =========================================================================
-// 12 Planted mistake witnesses in carrick-d (13th is in carrick-ladder)
-// =========================================================================
-
-#[test]
-fn unknown_word_is_refused() {
-    let script = "BEGIN {\n    frobnicate;\n    exit(0);\n}\n";
-    let err = parse(script).expect_err("unknown word must be refused before running");
-    assert!(
-        err.message.contains("line 2:") && err.message.contains("Nothing was run."),
-        "unexpected refusal message: {}",
-        err.message
-    );
+/// Two CPUs and six threads, in three rounds, 100 ms apart:
+///
+/// | ms | CPU 0 | CPU 1 | sleep | are ready |
+/// |---|---|---|---|---|
+/// | 100 | idle | program, thread 7 | 20, 21 | 30 |
+/// | 200 | kernel, thread 8, whole stack | idle | 20 | 30, 31 |
+/// | 300 | kernel, no thread known, cut stack | program, thread 7 | 20, 21, 22 | |
+///
+/// They are kept in another order, because no list of looks promises one.
+fn by_hand() -> Looks {
+    let mut looks = watched(300, 10);
+    let whole = [Call::At(KernelVa(AT)), Call::BackTo(KernelVa(CALLED))];
+    let whole = stack(&whole, StackEnd::Whole);
+    let cut = stack(&[Call::At(KernelVa(AT))], StackEnd::Cut(Cut::NoTable));
+    use State::*;
+    looks.seen = vec![
+        on_cpu(300, 0, None, InTheKernel, cut),
+        on_cpu(300, 1, Some(7), InAProgram, Stack::NONE),
+        on_no_cpu(300, 20, Sleeps),
+        on_no_cpu(300, 21, Sleeps),
+        on_no_cpu(300, 22, Sleeps),
+        on_cpu(100, 0, None, Idle, Stack::NONE),
+        on_cpu(100, 1, Some(7), InAProgram, Stack::NONE),
+        on_no_cpu(100, 20, Sleeps),
+        on_no_cpu(100, 21, Sleeps),
+        on_no_cpu(100, 30, Ready),
+        on_cpu(200, 0, Some(8), InTheKernel, whole),
+        on_cpu(200, 1, None, Idle, Stack::NONE),
+        on_no_cpu(200, 20, Sleeps),
+        on_no_cpu(200, 30, Ready),
+        on_no_cpu(200, 31, Ready),
+    ];
+    looks
 }
-
-#[test]
-fn table_limit_drops_are_counted_and_shown() {
-    let script = parse("profile:::profile-99 { @by_cpu[cpu] = count(); }").expect("test");
-    let mut looks = empty_looks();
-    for cpu in 0..5u32 {
-        looks.seen.push(kernel_look(
-            u64::from(cpu) * 10_000_000,
-            cpu,
-            u64::from(cpu) + 1,
-            State::InTheKernel,
-            &[CODE_AT],
-        ));
-    }
-    let config = RunConfig {
-        max_table_rows: RowLimit(2),
-        ..config_99hz()
+fn script(text: &str) -> Script {
+    parse(text).unwrap_or_else(|why| panic!("{text}: {why}"))
+}
+fn runs(text: &str, looks: &Looks, threads: ThreadRounds, limits: &Limits) -> Answer {
+    let seen = Seen {
+        looks,
+        threads,
+        names: None,
     };
-    let out = run(&script, &looks, None, &config).expect("test");
-    assert_eq!(out.tables.len(), 1);
-    assert_eq!(out.tables.first().expect("table 0").rows.len(), 2);
-    assert_eq!(
-        out.tables.first().expect("table 0").dropped,
-        3,
-        "dropped updates must be reported in table metadata"
-    );
-    assert!(
-        out.to_text()
-            .contains("dropped 3 updates in @by_cpu (table limit 2)"),
-        "dropped updates must be reported in text output"
-    );
-    let json: serde_json::Value = serde_json::from_str(&out.to_json()).expect("test");
-    assert_eq!(
-        json.pointer("/tables/0/dropped"),
-        Some(&serde_json::json!(3)),
-        "dropped updates must be reported in JSON output"
-    );
+    run(&script(text), seen, limits).unwrap_or_else(|why| panic!("{text}: {why}"))
 }
-
-#[test]
-fn predicate_filters_events() {
-    let script = parse("profile:::profile-99 /cpu == 1/ { @hits[cpu] = count(); }").expect("test");
-    let mut looks = empty_looks();
-    for cpu in 0..3u32 {
-        looks.seen.push(kernel_look(
-            u64::from(cpu + 1) * 1_000,
-            cpu,
-            u64::from(cpu) + 10,
-            State::InTheKernel,
-            &[CODE_AT],
-        ));
-    }
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.tables.first().expect("table 0").rows.len(),
-        1,
-        "predicate must filter out false events"
-    );
-    assert_eq!(
-        out.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Int(1)])),
-        Some(&1),
-        "predicate must filter out false events"
-    );
-}
-
-#[test]
-fn samples_are_sorted_by_time() {
-    let script = parse("profile:::profile-99 { printf(\"%d,\", cpu); }").expect("test");
-    let mut looks = empty_looks();
-    looks
-        .seen
-        .push(kernel_look(3_000, 2, 1, State::InTheKernel, &[CODE_AT]));
-    looks
-        .seen
-        .push(kernel_look(1_000, 0, 1, State::InTheKernel, &[CODE_AT]));
-    looks
-        .seen
-        .push(kernel_look(2_000, 1, 1, State::InTheKernel, &[CODE_AT]));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.prints.concat(),
-        "0,1,2,",
-        "samples must be sorted by time"
-    );
-}
-
-#[test]
-fn guest_counter_rate_is_honored() {
-    let script = parse("profile:::profile-99 { printf(\"%u\\n\", timestamp); }").expect("test");
-    let mut looks = Looks::new(
-        KernelId([0u8; 32]),
-        NonZeroU64::new(1_000_000).expect("test"),
-    );
-    looks
-        .seen
-        .push(kernel_look(1_000_000, 0, 1, State::InTheKernel, &[CODE_AT]));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.prints.concat(),
-        "1000000000\n",
-        "counter_hz must govern timestamps"
-    );
-}
-
-#[test]
-fn two_ticks_same_interval_fire_once_each() {
-    let script = parse(
-        "tick-100ms { @a = count(); }\ntick-100ms { @b = count(); }\ntick-250ms { exit(0); }",
-    )
-    .expect("test");
-    let mut looks = empty_looks();
-    looks
-        .seen
-        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-    looks.seen.push(kernel_look(
-        300_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&2),
-        "two tick clauses must fire once per interval"
-    );
-    assert_eq!(
-        out.tables
-            .get(1)
-            .expect("table 1")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&2),
-        "two tick clauses must fire once per interval"
-    );
-}
-
-#[test]
-fn caller_uses_call_place_not_return_addr() {
-    // A `Call::BackTo(CODE_AT + 4)` returns to the boundary right after the call instruction,
-    // so `caller` must be `CODE_AT + 3` (`Call::place()`), NOT `CODE_AT + 4` (return address).
-    let script = parse("profile-99 { printf(\"%x\\n\", caller); }").expect("test");
-    let mut looks = empty_looks();
-    looks.seen.push(make_look(
-        1000,
-        Some(0),
-        Some(1),
-        State::InTheKernel,
-        Stack {
-            calls: vec![
-                Call::At(KernelVa(CODE_AT)),
-                Call::BackTo(KernelVa(CODE_AT + 4)),
-            ],
-            end: StackEnd::Whole,
-        },
-    ));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.prints.concat(),
-        format!("{:x}\n", CODE_AT + 3),
-        "caller must use call place (return_addr - 1), not return_addr"
-    );
-}
-
-#[test]
-fn field_must_exist_on_every_probe_of_clause() {
-    // `idle` exists on `profile-99` but NOT on `tick-1s` or `lock:::waits`.
-    let err = parse("profile-99, tick-1s { @[idle] = count(); }")
-        .expect_err("field missing on a probe of a multi-probe clause must be refused");
-    assert!(err.message.contains("Nothing was run."));
-
-    let err2 = parse("lock:::waits, profile-99 { @[idle] = count(); }")
-        .expect_err("field missing on a probe of a multi-probe clause must be refused");
-    assert!(err2.message.contains("Nothing was run."));
-
-    // Same for a custom provider field mixed with `profile-99`.
-    const FIELDS: &[FieldDesc] = &[FieldDesc {
-        name: "gate_name",
-        ty: DType::Str,
-        availability: Availability::Known,
-        doc: "name of the gate",
-    }];
-    const PLACES: &[PlaceDesc] = &[PlaceDesc {
-        display: "parked",
-        matcher: PlaceMatch::Exact("parked"),
-        doc: "thread parked on a gate",
-        fields: FIELDS,
-    }];
-    const EXTRA: &[ProviderDesc] = &[ProviderDesc {
-        name: "gates",
-        allow_shorthand: false,
-        doc: "kernel gate probes",
-        places: PLACES,
-    }];
-    let catalog = Catalog::with_extra(EXTRA);
-    let err3 = parse_with_catalog(
-        "gates:::parked, profile-99 { @[gate_name] = count(); }",
-        &catalog,
-        Limits::default(),
-    )
-    .expect_err("field missing on a probe of a multi-probe clause must be refused");
-    assert!(err3.message.contains("Nothing was run."));
-}
-
-#[test]
-fn tick_fires_after_last_sample_up_to_ended() {
-    // Capture runs from 0s to 10s, with a single sample at 0.5s.
-    // `tick-1s` must fire 10 times (at 1s..10s), not 0 times!
-    let script = parse("tick-1s { @t = count(); }").expect("test");
-    let mut looks = empty_looks();
-    looks.seen.push(kernel_look(
-        500_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    let cfg = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(99),
-            reached_rate: RateHz::new(99),
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(10_000_000_000)),
-        },
-        ..RunConfig::default()
+fn refused(text: &str, looks: &Looks, threads: ThreadRounds) -> String {
+    let seen = Seen {
+        looks,
+        threads,
+        names: None,
     };
-    let out = run(&script, &looks, None, &cfg).expect("test");
-    assert_eq!(
-        out.tables.first().and_then(|t| t.rows.get(&AggKey(vec![]))),
-        Some(&10),
-        "ticks must fire after last sample up to ended"
-    );
-
-    // `tick-10s { exit(0); }` must exit cleanly at 10s even when the last sample was at 0.5s.
-    let exit_script = parse("tick-10s { exit(0); }").expect("test");
-    let eout = run(&exit_script, &looks, None, &cfg).expect("test");
-    assert_eq!(
-        eout.exit_code,
-        Some(0),
-        "ticks must fire after last sample up to ended"
-    );
-
-    // Even with zero samples, `began=0, ended=3s` fires `tick-1s` 3 times.
-    let cfg3 = RunConfig {
-        facts: LooksFacts {
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(3_000_000_000)),
-            ..LooksFacts::default()
-        },
-        ..RunConfig::default()
-    };
-    let zout = run(&script, &empty_looks(), None, &cfg3).expect("test");
-    assert_eq!(
-        zout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&3),
-        "ticks must fire after last sample up to ended"
-    );
+    let answer = run(&script(text), seen, &Limits::default());
+    answer.map_or_else(|why| why.message, |answer| answer.to_text())
 }
-
-#[test]
-fn runtime_errors_are_counted_in_one_line() {
-    // 5 runtime divide-by-zero errors must produce ONE summary line, never 5 separate error lines.
-    let script = parse("profile-99 { @a[10 / cpu] = count(); }").expect("test");
-    let mut looks = empty_looks();
-    for i in 0..5u64 {
-        looks
-            .seen
-            .push(kernel_look(i * 1000, 0, 1, State::InTheKernel, &[CODE_AT]));
-    }
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(out.errors.len(), 5);
-    let text = out.to_text();
-    let error_lines: Vec<&str> = text
-        .lines()
-        .filter(|line| line.starts_with("error:") || line.starts_with("errors:"))
-        .collect();
-    assert_eq!(
-        error_lines.len(),
-        1,
-        "runtime errors must be summarized in one line, got: {error_lines:?}"
-    );
-    assert!(
-        error_lines
-            .first()
-            .expect("one error line")
-            .starts_with("errors: 5 (first: "),
-        "runtime errors must be summarized in one line, got: {error_lines:?}"
-    );
-    let json: serde_json::Value = serde_json::from_str(&out.to_json()).expect("test");
-    assert_eq!(json.get("error_count"), Some(&serde_json::json!(5)));
-    assert!(
-        json.get("first_error")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s.contains("division by zero"))
-    );
-}
-
-#[test]
-fn missing_asked_rate_refuses_specific_rate_probe() {
-    let s99 = parse("profile-99 { @a = count(); }").expect("test");
-    let err = run(&s99, &empty_looks(), None, &RunConfig::default())
-        .expect_err("missing asked_rate must refuse specific rate probe");
-    assert!(
-        err.to_string()
-            .contains("sampling rate of Looks is not recorded"),
-        "unexpected error: {err}"
-    );
-
-    // Wildcard `profile-*` is accepted when asked_rate is None and reports `asked_rate=unknown`.
-    let swild = parse("profile-* { @a = count(); }").expect("test");
-    let out = run(&swild, &empty_looks(), None, &RunConfig::default()).expect("test");
-    assert!(out.to_text().contains("asked_rate=unknown"));
-    assert!(
-        out.to_text()
-            .contains("duration=unknown (bounds not in Looks)")
-    );
-}
-
-#[test]
-fn losses_after_exit_are_not_counted() {
-    let script = parse("tick-100ms { exit(0); }").expect("test");
-    let mut looks = empty_looks();
-    looks
-        .seen
-        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-    looks.seen.push(kernel_look(
-        200_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    // One loss at 50 ms (before exit at 100 ms), and 5 losses at 20 s (long after exit).
-    looks.lost.push(Lost {
-        asked: Ticks(50_000_000),
-        why: Why::Cpu(CpuId(0), Missed::Late),
+/// How wide a column is, `dtrace`'s records say. Here it only makes the answers hard to read.
+fn narrow(text: &str) -> String {
+    let lines = text.lines().map(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        words.join(" ")
     });
-    for i in 0..5u64 {
-        looks.lost.push(Lost {
-            asked: Ticks(20_000_000_000 + i * 1_000_000),
-            why: Why::Cpu(CpuId(0), Missed::Late),
-        });
-    }
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(out.lost.total, 1, "losses after exit must be excluded");
+    lines.collect::<Vec<_>>().join("\n").trim().to_owned()
+}
+/// `wanted`, and behind it what every answer from [`by_hand`] stands on if the script goes on to the end.
+fn whole(wanted: &str) -> String {
+    let zeros = "0".repeat(64);
+    format!(
+        "{wanted}\n\
+         basis: CPU samples=6, 10.0 rounds a second of 10\n\
+         basis: thread samples: sleeping=6, ready=3, 10.0 rounds a second of 10\n\
+         basis: length=0.300s, kernel={zeros}"
+    )
 }
 
-// =========================================================================
-// All 28 real macOS M4 dtrace records (01..28)
-// =========================================================================
+/// What is asked, the script, and all that it says.
+const RIGHT: &[(&str, &str, &str)] = &[
+    (
+        "idle CPUs",
+        "profile-10 /idle/ { @i[cpu] = count(); }",
+        "@i\n0 1\n1 1",
+    ),
+    (
+        "busy CPUs",
+        "profile-10 /!idle/ { @b[cpu] = count(); }",
+        "@b\n0 2\n1 2",
+    ),
+    (
+        "one CPU only",
+        "profile-* /cpu == 1/ { @[cpu, idle] = count(); }",
+        "@\n1 1 1\n1 0 2",
+    ),
+    (
+        "both sides of a condition",
+        "profile-10 /cpu >= 0 && (!idle || cpu == 0)/ { @ok[probename, cpu] = count(); }",
+        "@ok\nprofile-10 1 2\nprofile-10 0 3",
+    ),
+    (
+        "&& stops at a no",
+        "profile-10 /!idle && tid == 7/ { @ = count(); }",
+        "@\n2\nerrors: 1 (first: line 1: tid isn't known: whoever looked couldn't say)",
+    ),
+    (
+        "|| stops at a yes",
+        "profile-10 /idle || tid == 8/ { @ = count(); }",
+        "@\n3\nerrors: 1 (first: line 1: tid isn't known: whoever looked couldn't say)",
+    ),
+    (
+        "sleeping threads",
+        "threads:::waits-10 { @w[tid] = count(); }",
+        "@w\n22 1\n21 2\n20 3",
+    ),
+    (
+        "threads that wait for a CPU",
+        "threads:::ready-10 { @r[tid] = count(); }",
+        "@r\n31 1\n30 2",
+    ),
+    (
+        "all threads",
+        "threads:::* { @t[probename] = count(); }",
+        "@t\nready-10 3\nwaits-10 6",
+    ),
+    (
+        "CPUs and threads in one clause",
+        "profile-10, threads:::* { @[probeprov] = count(); }",
+        "@\nprofile 6\nthreads 9",
+    ),
+    (
+        "threads on CPUs",
+        "profile-10 { @[tid] = count(); }",
+        "@\n8 1\n7 2\nerrors: 3 (first: line 1: tid isn't known: an idle CPU has none)",
+    ),
+    (
+        "samples by time",
+        "profile-10 { printf(\"%d:%d \", timestamp / 1000000, cpu); }",
+        "100:0 100:1 200:0 200:1 300:0 300:1",
+    ),
+    (
+        "the place of the call",
+        "profile-10 /!idle/ { printf(\"%x\", caller); }",
+        "ffffffff80002003\nerrors: 3 (first: line 1: caller isn't known: that CPU wasn't in the kernel)",
+    ),
+    (
+        "a stack that was cut",
+        "profile-10 /cpu == 0 && !idle/ { @[!caller] = count(); }",
+        "@\n0 1\nerrors: 1 (first: line 1: caller isn't known: the stack was cut: no table)",
+    ),
+    (
+        "a sleeping thread's caller",
+        "threads:::waits-10 { @[caller] = count(); }",
+        "@ is empty: its place came 6 times, the condition didn't hold 0 times, and 6 times it stopped with an error\n\
+         errors: 6 (first: line 1: caller isn't known: the stack ends there)",
+    ),
+    (
+        "two clauses at one tick",
+        "tick-100ms { @a = count(); } tick-100ms { @b = count(); }",
+        "@a\n3\n@b\n3",
+    ),
+    (
+        "two names for one time",
+        "tick-100ms, tick-10hz { @[probename] = count(); }",
+        "@\ntick-100ms 3\ntick-10hz 3",
+    ),
+    (
+        "tables in the script's order",
+        "tick-300ms { @half = count(); } profile-10 { @all = count(); }",
+        "@half\n1\n@all\n6",
+    ),
+    (
+        "an empty table",
+        "profile-10 /cpu == 9/ { @nine = count(); } profile-10 { @all = count(); }",
+        "@nine is empty: its place came 6 times, the condition didn't hold 6 times, and 0 times it stopped with an error\n\
+         @all\n6",
+    ),
+    (
+        "a table whose place never came",
+        "tick-1s { @t = count(); }",
+        "@t is empty: its place never came",
+    ),
+    (
+        "a printf without a word",
+        "profile-10 /cpu == 9/ { printf(\"nine\"); }",
+        "printf() wrote nothing: its place came 6 times, the condition didn't hold 6 times, and 0 times it stopped with an error",
+    ),
+    (
+        "BEGIN, a tick and END",
+        "BEGIN { printf(\"%08x %d %-5s|\", -1, -7 / 2, \"ok\"); } tick-200ms { @tk = count(); } END { printf(\"done\"); }",
+        "ffffffff -3 ok |done\n@tk\n1",
+    ),
+    (
+        "the time of END",
+        "tick-250ms { printf(\"tick %d \", timestamp / 1000000); } END { printf(\"end %d\", timestamp / 1000000); }",
+        "tick 250 end 300",
+    ),
+    (
+        "a tick before the sample of the same moment",
+        "tick-100ms { printf(\"t \"); } profile-10 /cpu == 0/ { printf(\"s \"); }",
+        "t s t s t s",
+    ),
+    (
+        "which samples were left out",
+        "profile-10 { @[10 / cpu] = count(); }",
+        "@\n10 3\nerrors: 3 (first: line 1: division by zero)",
+    ),
+];
 
 #[test]
-fn real_dtrace_records_match_byte_for_byte() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("dtrace-records");
-    let mut entries: Vec<_> = std::fs::read_dir(root.join("scripts"))
-        .expect("test")
-        .map(|e| e.expect("test").path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("d"))
-        .collect();
-    entries.sort();
-    assert_eq!(entries.len(), 28, "expected all 28 recorded dtrace scripts");
+fn each_script_gives_its_right_answer() {
+    let looks = by_hand();
+    let mut wrong = Vec::new();
+    for (what, text, wanted) in RIGHT {
+        let answer = runs(text, &looks, threads(10, 3), &Limits::default());
+        let (says, wanted) = (narrow(&answer.to_text()), whole(wanted));
+        if says != wanted {
+            wrong.push(format!(
+                "{what}: {text}\nsays:\n{says}\nand should say:\n{wanted}\n"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 
-    for script_path in entries {
-        let name = script_path
-            .file_stem()
-            .expect("test")
-            .to_str()
-            .expect("test");
-        let src = std::fs::read_to_string(&script_path).expect("test");
-        let expected_out =
-            std::fs::read_to_string(root.join("said").join(format!("{name}.out"))).expect("test");
-        let expected_err =
-            std::fs::read_to_string(root.join("said").join(format!("{name}.err"))).expect("test");
+/// It ends at the tick of 250 ms, so the third round never comes. Whoever was lost in it doesn't count, nor whoever was lost later.
+#[test]
+fn what_is_lost_after_the_end_doesnt_count() {
+    let mut looks = by_hand();
+    looks.watch.as_mut().unwrap().ended = Ticks(900 * MS);
+    let late = |ms| lost(ms, Why::Cpu(CpuId(2), Missed::Late));
+    looks.lost = vec![late(100), late(200), late(300), late(400), late(800)];
+    let ends = "profile-10 { @ = count(); } tick-250ms { exit(3); } END { printf(\"%d\", timestamp / 1000000); }";
+    let answer = runs(ends, &looks, threads(10, 9), &Limits::default());
+    let Known::Is(cpus) = &answer.cpus else {
+        panic!("somebody looked at CPUs")
+    };
+    let missed = (cpus.missed.missed, cpus.missed.of);
+    assert_eq!(missed, (2, Known::Is(6)), "lost until the end");
+    let length = Known::Is(DurationNs::from_millis(250));
+    assert_eq!(answer.length, length, "the length until exit()");
+    assert_eq!(answer.exit, Some(3));
+    assert_eq!(answer.prints.concat(), "250", "the time of END");
+    // In the middle of a round, the share is still that of the whole round: one of its three CPUs was lost.
+    let first = runs(
+        "profile-10 { exit(0); }",
+        &looks,
+        threads(10, 9),
+        &Limits::default(),
+    );
+    let says = narrow(&first.to_text());
+    let share = "missed: 1 of 3 CPU samples (33.3%): 1 late";
+    assert!(says.contains(share), "a share of whole rounds: {says}");
+    // Nothing at all has happened yet.
+    let never = runs(
+        "BEGIN { exit(0); }",
+        &looks,
+        threads(10, 9),
+        &Limits::default(),
+    );
+    let says = never.to_text();
+    assert!(!says.contains("missed"), "before the first look: {says}");
+    assert_eq!(never.length, Known::Is(DurationNs(0)));
+}
 
-        match name {
-            // 5 compile-time refusals in both dtrace and carrick.
-            "07_short_circuit"
-            | "18_unknown"
-            | "25_printf_extra_arg"
-            | "26_agg_key_mismatch"
-            | "27_str_plus_int" => {
-                assert!(expected_out.is_empty(), "{name}: expected empty .out");
-                assert!(expected_err.contains("exit 1"), "{name}: expected exit 1");
-                let err = parse(&src)
-                    .expect_err(&format!("{name}: must be refused before anything runs"));
-                assert!(
-                    err.message.contains("Nothing was run."),
-                    "{name}: unexpected refusal message: {}",
-                    err.message
-                );
-            }
-            // 1 macOS SIP refusal: dtrace refuses `caller`; carrick supports `caller` as uintptr_t.
-            "22_caller_sign" => {
-                assert!(expected_err.contains("invalid kernel access"));
-                let parsed = parse(&src).expect("test");
-                let mut looks = empty_looks();
-                looks.seen.push(kernel_look(
-                    1000,
-                    0,
-                    1,
-                    State::InTheKernel,
-                    &[CODE_AT, CODE_AT + 0x100],
-                ));
-                let out = run(&parsed, &looks, None, &config_99hz()).expect("test");
-                assert_eq!(out.to_dtrace_text(), "gt0=1\n\n");
-            }
-            // 2 divide-by-zero records using `pid - pid` on macOS (pid refused in carrick until labels).
-            "20_divide_by_zero" | "28_div0_in_predicate" => {
-                assert!(expected_err.contains("divide-by-zero"));
-                assert!(expected_err.contains("exit 0"));
-                let err = parse(&src).expect_err("pid must be refused until labels land");
-                assert!(err.message.contains("pid is not available"));
+/// Six samples of CPUs, six CPUs that were lost, and 588 threads that slept: half was lost, and not one in a hundred.
+#[test]
+fn each_kind_has_its_own_share() {
+    let mut looks = watched(300, 10);
+    let busy = |ms, cpu| on_cpu(ms, cpu, Some(1), State::InAProgram, Stack::NONE);
+    let cpus = [100, 200, 300].map(|ms| [0, 1].map(|cpu| busy(ms, cpu)));
+    looks.seen = cpus.into_iter().flatten().collect();
+    let sleeps = |thread| on_no_cpu(200, thread, State::Sleeps);
+    looks.seen.extend((0..588).map(sleeps));
+    let missed = |ms, cpu, why| lost(ms, Why::Cpu(CpuId(cpu), why));
+    for (ms, last) in [
+        (100, Missed::NotRunning),
+        (200, Missed::Late),
+        (300, Missed::Refused("no".into())),
+    ] {
+        let two = [missed(ms, 2, Missed::Late), missed(ms, 3, last)];
+        looks.lost.extend(two);
+    }
+    looks.lost.push(lost(200, Why::Moved(KernelThread(900))));
+    looks.lost.push(lost(200, Why::Moved(KernelThread(901))));
+    let answer = runs(
+        "profile-10 { @ = count(); }",
+        &looks,
+        threads(10, 3),
+        &Limits::default(),
+    );
+    let Known::Is(cpus) = &answer.cpus else {
+        panic!("somebody looked at CPUs")
+    };
+    let share = (cpus.missed.missed, cpus.missed.of);
+    assert_eq!(share, (6, Known::Is(12)), "a share of CPUs alone");
+    let says = narrow(&answer.to_text());
+    let why = "missed: 6 of 12 CPU samples (50.0%): 4 late, 1 not running, 1 refused by the host";
+    assert!(says.contains(why), "why CPUs were lost: {says}");
+    let of_threads = "missed: 2 of 590 thread samples (0.3%): 2 moved meanwhile";
+    assert!(
+        says.contains(of_threads),
+        "a share of threads alone: {says}"
+    );
+}
 
-                let adapted = src.replace("pid - pid", "cpu - cpu");
-                let parsed = parse(&adapted).expect("test");
-                let out = run(&parsed, &empty_looks(), None, &config_99hz()).expect("test");
-                assert_eq!(
-                    out.to_dtrace_text(),
-                    expected_out,
-                    "{name}: stdout differed from real macOS dtrace record"
-                );
-                assert_eq!(out.exit_code, Some(0));
-                assert_eq!(out.errors.len(), 1);
-                assert!(
-                    out.errors
-                        .first()
-                        .expect("error 0")
-                        .contains("division by zero")
-                );
-            }
-            // 20 records compared byte-for-byte whole against macOS M4 dtrace output.
-            _ => {
-                assert!(
-                    expected_err.contains("exit 0"),
-                    "{name}: expected exit 0 in recorded .err"
-                );
-                let parsed = parse(&src).unwrap_or_else(|e| panic!("{name}: parse failed: {e}"));
-                let mut looks = empty_looks();
-                if name == "13_profile_names" {
-                    looks
-                        .seen
-                        .push(kernel_look(1000, 0, 1, State::InTheKernel, &[CODE_AT]));
-                } else if name == "23_tick_1sec" {
-                    looks
-                        .seen
-                        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-                    looks.seen.push(kernel_look(
-                        1_500_000_000,
-                        0,
-                        1,
-                        State::InTheKernel,
-                        &[CODE_AT],
-                    ));
-                } else if name == "24_two_ticks_same_time" {
-                    looks
-                        .seen
-                        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-                    looks.seen.push(kernel_look(
-                        300_000_000,
-                        0,
-                        1,
-                        State::InTheKernel,
-                        &[CODE_AT],
-                    ));
-                }
-                let out = run(&parsed, &looks, None, &config_99hz())
-                    .unwrap_or_else(|e| panic!("{name}: run failed: {e}"));
-                assert_eq!(
-                    out.to_dtrace_text(),
-                    expected_out,
-                    "{name}: stdout differed from real macOS dtrace record"
-                );
-                assert_eq!(out.exit_code, Some(0), "{name}: expected exit code 0");
-                assert!(out.errors.is_empty(), "{name}: unexpected runtime errors");
+#[test]
+fn no_share_of_what_nobody_counted() {
+    let text = "threads:::* { @ = count(); }";
+    for (what, why, words) in [
+        (
+            "too many threads",
+            Why::TooManyThreads,
+            "1 rounds with too many of them",
+        ),
+        (
+            "another list",
+            Why::ListChanged,
+            "1 rounds in which their list changed",
+        ),
+    ] {
+        let mut looks = by_hand();
+        looks.lost = vec![lost(100, Why::Moved(KernelThread(40))), lost(200, why)];
+        let answer = runs(text, &looks, threads(10, 3), &Limits::default());
+        let says = narrow(&answer.to_text());
+        let wanted = format!(
+            "missed: 1 thread samples, and nobody knows how many more: 1 moved meanwhile, {words}"
+        );
+        assert!(says.contains(&wanted), "{what}: {says}");
+        assert!(!says.contains('%'), "{what}: {says}");
+    }
+}
+
+/// Whoever asks was held up, and notices it at 700 ms: four rounds were due since 300 ms.
+#[test]
+fn rounds_that_nobody_asked_in_are_said() {
+    let mut looks = by_hand();
+    looks.watch.as_mut().unwrap().ended = Ticks(700 * MS);
+    looks.lost = vec![lost(700, Why::LeftOut(4))];
+    let all = runs(
+        "profile-10 { @ = count(); }",
+        &looks,
+        threads(10, 3),
+        &Limits::default(),
+    );
+    let says = narrow(&all.to_text());
+    let wanted = "missed: 4 of 7 rounds (57.1%): 4 whoever asks was held up";
+    assert!(says.contains(wanted), "{says}");
+    assert!(
+        says.contains("warning: more than 5% fewer rounds"),
+        "{says}"
+    );
+    // Some of the four were due by then, and it can't be said which.
+    let ends = "tick-500ms { exit(0); }";
+    let says = runs(ends, &looks, threads(10, 3), &Limits::default()).to_text();
+    assert!(
+        says.contains("missed: nobody knows how many rounds"),
+        "{says}"
+    );
+    let ends = "tick-150ms { exit(0); }";
+    let says = runs(ends, &looks, threads(10, 3), &Limits::default()).to_text();
+    assert!(!says.contains("missed"), "long before: {says}");
+}
+
+#[test]
+fn what_had_no_room_is_said() {
+    let looks = by_hand();
+    let limits = Limits {
+        rows: RowLimit(1),
+        text: ByteLimit(5),
+        ..Limits::default()
+    };
+    let text = "threads:::waits-10 { @t[tid] = count(); } profile-10 { printf(\"%d,\", cpu); }";
+    let answer = runs(text, &looks, threads(10, 3), &limits);
+    // Threads 21, 21 and 22 have no room beside thread 20.
+    let says = narrow(&answer.to_text());
+    let dropped = "@t\n20 3\ndropped: 3 counts for @t, which has no more than 1 rows";
+    assert!(says.contains(dropped), "counts without room: {says}");
+    assert_eq!(answer.prints.concat(), "0,1,");
+    let cut = "cut: printf() wrote more than there is room for";
+    assert!(says.contains(cut), "text without room: {says}");
+}
+
+/// The first text has no room, and a shorter one after it would have. It isn't written, or nobody could see that something is missing there.
+#[test]
+fn a_text_that_was_cut_has_no_hole() {
+    let limits = Limits {
+        text: ByteLimit(3),
+        ..Limits::default()
+    };
+    let text = "BEGIN { printf(\"ab\"); printf(\"cdef\"); printf(\"g\"); }";
+    let answer = runs(text, &by_hand(), threads(10, 3), &limits);
+    assert_eq!(answer.prints.concat(), "ab");
+}
+
+#[test]
+fn a_script_that_was_stopped_says_so() {
+    let limits = Limits {
+        time: DurationNs::from_millis(200),
+        ..Limits::default()
+    };
+    let looks = by_hand();
+    let all = "profile-10 { @ = count(); }";
+    let answer = runs(all, &looks, threads(10, 3), &limits);
+    let says = narrow(&answer.to_text());
+    // The round at the limit itself is still in it.
+    let wanted = "@\n4\nstopped: the script went on for 0.200s";
+    assert!(says.contains(wanted), "the time limit: {says}");
+    assert_eq!(answer.length, Known::Is(limits.time));
+    // It ends by itself at that moment.
+    let ends = runs("tick-200ms { exit(0); }", &looks, threads(10, 3), &limits);
+    assert_eq!(ends.time_ran_out, None);
+    let limits = Limits {
+        time: DurationNs::from_millis(300),
+        ..limits
+    };
+    let just = runs(all, &looks, threads(10, 3), &limits);
+    assert_eq!(just.time_ran_out, None, "the looks ended then too");
+}
+
+#[test]
+fn ticks_go_on_without_samples() {
+    let mut looks = watched(10_000, 10);
+    let count = |looks: &Looks| {
+        let answer = runs(
+            "tick-1s { @t = count(); }",
+            looks,
+            ThreadRounds::None,
+            &Limits::default(),
+        );
+        narrow(&answer.to_dtrace_text())
+    };
+    assert_eq!(count(&looks), "10", "ticks after the last sample");
+    looks.seen = vec![on_cpu(500, 0, None, State::Idle, Stack::NONE)];
+    assert_eq!(count(&looks), "10", "ticks after the last sample");
+}
+
+/// 24 million ticks a second, as an M4's guest has.
+#[test]
+fn the_guests_clock_counts_in_its_own_ticks() {
+    let mut looks = by_hand();
+    looks.counter_hz = NonZeroU64::new(24_000_000).unwrap();
+    looks.watch = Some(Watch {
+        wanted: a_second(10),
+        began: Ticks(48_000_000),
+        ended: Ticks(72_000_000),
+    });
+    for look in &mut looks.seen {
+        look.asked = Ticks(60_000_000)
+    }
+    let text = "BEGIN { printf(\"%d \", timestamp); } tick-400ms { printf(\"%d \", timestamp); } threads:::ready-10 /tid == 31/ { printf(\"%d \", timestamp); } END { printf(\"%d\", timestamp); }";
+    let answer = runs(text, &looks, threads(10, 1), &Limits::default());
+    let wanted = "2000000000 2400000000 2500000000 2800000000 3000000000";
+    assert_eq!(answer.prints.concat(), wanted, "the guest's clock");
+    assert_eq!(answer.length, Known::Is(DurationNs::from_secs(1)));
+}
+
+#[test]
+fn each_rate_is_said() {
+    let mut looks = by_hand();
+    looks.watch.as_mut().unwrap().wanted = a_second(40);
+    let text = "profile-40, threads:::waits-20 { @[probename] = count(); }";
+    let answer = runs(text, &looks, threads(20, 6), &Limits::default());
+    let says = narrow(&answer.to_text());
+    // Three rounds in 0.3 s, and 40 a second were wanted. The threads had six, at a rate of their own.
+    let cpus = "warning: more than 5% fewer rounds than wanted\nbasis: CPU samples=6, 10.0 rounds a second of 40";
+    assert!(says.contains(cpus), "the rate that was reached: {says}");
+    let threads = "basis: thread samples: sleeping=6, ready=3, 20.0 rounds a second of 20";
+    assert!(says.contains(threads), "the threads' own rate: {says}");
+    // 96 and 94 of 100.
+    for (rounds, warns) in [(96, false), (94, true)] {
+        let mut looks = watched(1000, 100);
+        let idle = |ms| on_cpu(ms, 0, None, State::Idle, Stack::NONE);
+        looks.seen = (1..=rounds).map(idle).collect();
+        let text = "profile-100 { @ = count(); }";
+        let says = runs(text, &looks, ThreadRounds::None, &Limits::default()).to_text();
+        assert_eq!(says.contains("warning"), warns, "{rounds} rounds: {says}");
+    }
+}
+
+/// What nobody asked, or nobody looked at, isn't 0. It is said in words, and is `null` for programs.
+#[test]
+fn what_nobody_asked_isnt_in_the_answer() {
+    let mut looks = by_hand();
+    looks.seen.retain(|look| look.cpu.is_some());
+    let text = "profile-10 { @[cpu] = count(); }";
+    let answer = runs(text, &looks, ThreadRounds::None, &Limits::default());
+    let why = WhyNot::TheScriptDidntAsk;
+    assert_eq!(
+        answer.lock_waits,
+        Known::Not(why),
+        "a count that nobody made"
+    );
+    let says = answer.to_text();
+    assert!(
+        !says.contains("lock_waits"),
+        "a count that nobody made: {says}"
+    );
+    assert!(
+        says.contains("basis: thread samples: nobody looked"),
+        "{says}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
+    for name in ["lock_waits", "threads", "time_ran_out_ns", "exit"] {
+        assert_eq!(json.get(name), Some(&serde_json::Value::Null), "{name}");
+    }
+    let wanted = serde_json::json!({
+        "samples": 6, "in_the_kernel": 2, "wanted_a_second": 10, "reached_a_second": 10.0,
+        "missed": {"missed": 0, "of": 6, "why": {"late": 0, "not running": 0, "refused by the host": 0}},
+        "rounds_missed": {"missed": 0, "of": 3, "why": {"whoever asks was held up": 0}},
+    });
+    assert_eq!(json["cpus"], wanted);
+    let tries = serde_json::json!({"came": 6, "not_so": 0, "failed": 0});
+    let rows = serde_json::json!([{"key": [0], "count": 3}, {"key": [1], "count": 3}]);
+    let table = serde_json::json!([{"name": "", "rows": rows, "dropped": 0, "tries": tries}]);
+    assert_eq!(json["tables"], table);
+}
+
+/// Programs get the tables in the script's order too, and the empty one with its reason.
+#[test]
+fn json_has_every_table() {
+    let text = "BEGIN /0/ { @z[\"a\\\"\\n\"] = count(); } BEGIN { @a = count(); } BEGIN { @z[\"b\"] = count(); printf(\"\\\\\"); exit(-1); } END /0/ { @never = count(); }";
+    let answer = runs(text, &by_hand(), threads(10, 3), &Limits::default());
+    let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
+    let names = ["z", "a", "never"].map(serde_json::Value::from);
+    let tables = json["tables"].as_array().unwrap();
+    let are: Vec<_> = tables.iter().map(|table| table["name"].clone()).collect();
+    assert_eq!(are, names);
+    let empty = serde_json::json!({"name": "never", "rows": [], "dropped": 0, "tries": {"came": 1, "not_so": 1, "failed": 0}});
+    assert_eq!(tables[2], empty);
+    assert_eq!(
+        (&json["exit"], &json["prints"][0]),
+        (&(-1).into(), &"\\".into())
+    );
+}
+
+/// A few looks by hand, without a clock: they have samples, and no length, no rate and no ticks.
+#[test]
+fn looks_without_a_clock_say_what_isnt_known() {
+    let mut looks = by_hand();
+    looks.watch = None;
+    let rounds = ThreadRounds::Some {
+        wanted: Known::Not(WhyNot::NoClock),
+        rounds: 3,
+    };
+    let answer = runs(
+        "profile-* { @[cpu] = count(); }",
+        &looks,
+        rounds,
+        &Limits::default(),
+    );
+    let wanted = "@\n0 3\n1 3\n\
+        basis: CPU samples=6, rounds a second not known (nobody looked by a clock)\n\
+        basis: thread samples: sleeping=6, ready=3, rounds a second not known (nobody looked by a clock)\n\
+        basis: length=not known (nobody looked by a clock), kernel=";
+    let says = narrow(&answer.to_text());
+    assert!(says.starts_with(wanted), "{says}");
+    for text in [
+        "BEGIN { printf(\"%d\", timestamp); }",
+        "END { printf(\"%d\", timestamp); }",
+        "profile-* { printf(\"%s\", probename); }",
+    ] {
+        let answer = runs(text, &looks, rounds, &Limits::default());
+        assert_eq!(answer.prints.len(), 0, "{text}");
+        assert!(answer.errors.count > 0, "{text}");
+    }
+    for text in [
+        "tick-1s { exit(0); }",
+        "profile-10 { exit(0); }",
+        "threads:::waits-10 { exit(0); }",
+    ] {
+        let says = refused(text, &looks, rounds);
+        assert!(says.contains("nobody looked by a clock"), "{text}: {says}");
+        assert!(says.ends_with("Nothing was run."), "{text}: {says}");
+    }
+}
+
+#[test]
+fn looks_that_cant_answer_are_refused() {
+    let looks = by_hand();
+    let mut only_cpus = by_hand();
+    only_cpus.seen.retain(|look| look.cpu.is_some());
+    let mut only_threads = by_hand();
+    only_threads.seen.retain(|look| look.cpu.is_none());
+    let none = ThreadRounds::None;
+    let mut too_late = by_hand();
+    too_late.watch.as_mut().unwrap().ended = Ticks(299 * MS);
+    for (what, text, looks, threads, wanted) in [
+        (
+            "another rate",
+            "profile-99 { @ = count(); }",
+            &looks,
+            threads(10, 3),
+            "the script wants 99 a second, and these looks have 10",
+        ),
+        (
+            "another rate",
+            "threads:::waits-99 { @ = count(); }",
+            &looks,
+            threads(10, 3),
+            "these looks have 10",
+        ),
+        (
+            "another rate",
+            "threads:::ready-10 { @ = count(); }",
+            &looks,
+            threads(20, 6),
+            "these looks have 20",
+        ),
+        (
+            "nobody looked at threads",
+            "threads:::* { @ = count(); }",
+            &only_cpus,
+            none,
+            "nobody looked at threads",
+        ),
+        (
+            "nobody looked at threads",
+            "threads:::waits-* { @ = count(); }",
+            &only_cpus,
+            none,
+            "nobody looked at threads",
+        ),
+        (
+            "nobody looked at threads",
+            "profile-10, threads:::ready-* { @ = count(); }",
+            &only_cpus,
+            none,
+            "nobody looked at threads",
+        ),
+        (
+            "nobody looked at a CPU",
+            "profile-* { @ = count(); }",
+            &only_threads,
+            threads(10, 3),
+            "nobody looked at a CPU",
+        ),
+        (
+            "threads that nobody looked at",
+            "BEGIN { exit(0); }",
+            &looks,
+            none,
+            "somebody says that nobody looked at any",
+        ),
+        (
+            "looks after the end",
+            "BEGIN { exit(0); }",
+            &too_late,
+            threads(10, 3),
+            "from after they ended",
+        ),
+        (
+            "a lock without names",
+            "lock:::waits { @ = count(); }",
+            &looks,
+            threads(10, 3),
+            "build_kernel_with_names",
+        ),
+    ] {
+        let says = refused(text, looks, threads);
+        assert!(says.contains(wanted), "{what}: {text}: {says}");
+        assert!(says.ends_with("Nothing was run."), "{what}: {text}: {says}");
+    }
+    // Nobody slept, and somebody looked. That is an answer.
+    let says = narrow(
+        &runs(
+            "threads:::* { @ = count(); }",
+            &only_cpus,
+            threads(10, 3),
+            &Limits::default(),
+        )
+        .to_text(),
+    );
+    assert!(
+        says.starts_with("@ is empty: its place never came"),
+        "{says}"
+    );
+    assert!(
+        says.contains("sleeping=0, ready=0, 10.0 rounds a second of 10"),
+        "{says}"
+    );
+}
+
+/// Every variable at every place: refused before the run, or never 0 for want of something better.
+#[test]
+fn a_place_has_only_what_it_knows() {
+    let known = |place: &str, var: &str| match var {
+        "cpu" => matches!(place, "profile-99" | "lock:::waits"),
+        "idle" => place == "profile-99",
+        "tid" | "caller" => !matches!(place, "BEGIN" | "END" | "tick-1s"),
+        _ => true,
+    };
+    for place in PLACES {
+        for var in VARS {
+            let (place, var) = (place.name, var.name);
+            let format = if var.starts_with("probe") { "%s" } else { "%d" };
+            let text = format!("{place} {{ printf(\"{format}\", {var}); }}");
+            let says = parse(&text).map_or_else(|why| why.message, |_| String::new());
+            assert_eq!(
+                says.is_empty(),
+                known(place, var),
+                "no CPU there: {text}: {says}"
+            );
+            // One place that has it doesn't help another that hasn't.
+            let both = format!("profile-99, {text}");
+            if place != "profile-99" {
+                let is_known = parse(&both).is_ok();
+                assert_eq!(is_known, known(place, var), "no CPU there: {both}");
             }
         }
     }
-}
-
-// =========================================================================
-// Upfront refusals, rate shortfall, tick probenames, list_changed, cut stacks
-// =========================================================================
-
-#[test]
-fn upfront_refusals_cover_unavailable_vars_names_lines_and_hints() {
-    let parse_refusals = [
-        (
-            "profile-99 /pid == 0/ { @a = count(); }",
-            "pid is not available",
-        ),
-        (
-            "profile-99 /execname == \"sh\"/ { @a = count(); }",
-            "execname is not available",
-        ),
-        (
-            "profile-99 /arg0 == 0/ { @a = count(); }",
-            "arg0 is not available",
-        ),
-        (
-            "profile-99 /!arg0/ { @a = count(); }",
-            "arg0 is not available",
-        ),
-        (
-            "profile-99 /!(arg0 != 0)/ { @a = count(); }",
-            "arg0 is not available",
-        ),
-        (
-            "profile-99 /!(arg0 == 0)/ { @a = count(); }",
-            "arg0 is not available",
-        ),
-        (
-            "profile-99 { printf(\"%x\", arg0); }",
-            "arg0 is not available",
-        ),
-        (
-            "profile-99 { @a[arg1] = count(); }",
-            "arg1 is not available",
-        ),
-        (
-            "profile-99 { @f[func(0)] = count(); }",
-            "func() is not available",
-        ),
-        (
-            "profile-99 /func(0) == \"wiat\"/ { @a = count(); }",
-            "func() is not available",
-        ),
-        (
-            "profile-99 { @s[stack()] = count(); }",
-            "stack() is not available",
-        ),
-        (
-            "lock:::waits { @w[lock] = count(); }",
-            "lock is not available",
-        ),
-        (
-            "lock:::waits { @w[caller_place] = count(); }",
-            "caller_place is not available",
-        ),
-        (
-            "profile-99 /probefunc == \"wait\"/ { @a = count(); }",
-            "probefunc is always empty",
-        ),
-        ("BEGIN { @a = sum(cpu); }", "use count()"),
-        (
-            "BEGIN { printf(\"%hx\", 1); }",
-            "printf length modifier 'h'",
-        ),
-        (
-            "BEGIN { printf(\"%d\", \"hi\"); }",
-            "incompatible with '%d'",
-        ),
-        ("BEGIN { printf(\"%s\", 1); }", "incompatible with '%s'"),
-        ("BEGIN { printf(\"%d %d\", 1); }", "expects 2 argument(s)"),
-        ("BEGIN { printf(\"%d\", 1, 2); }", "expects 1 argument(s)"),
-        ("BEGIN { printf(\"%5.3d\", 1); }", "printf precision"),
-        (
-            "BEGIN { printf(\"%99999999999999d\", 1); }",
-            "exceeds maximum",
-        ),
-        ("BEGIN { printf(\"%d\", \"a\" + 1); }", "requires integers"),
-        ("BEGIN /probename == 0/ { exit(0); }", "cannot compare"),
-        (
-            "BEGIN { @a[cpu] = count(); @a[probename, cpu] = count(); }",
-            "do not match first use",
-        ),
-        ("tick-1ns { exit(0); }", "below the 200us minimum"),
-        ("tick-100us { exit(0); }", "below the 200us minimum"),
-        ("BEGIN { printf(\"%d\", 1 << 2); }", "bitwise shift '<<'"),
-        (
-            "BEGIN {\n\n    copyin(0, 8);\n}",
-            "line 3: copyin() is DTrace's, but carrick doesn't have it. Nothing was run.",
-        ),
-    ];
-    for (src, needle) in parse_refusals {
-        let err = parse(src).expect_err(&format!("expected refusal for: {src}"));
+    for text in [
+        "profile-10, tick-100ms { @[cpu] = count(); }",
+        "tick-100ms { @[cpu, tid] = count(); }",
+        "threads:::waits-10 /cpu < 1/ { @ = count(); }",
+    ] {
+        let why = parse(text).expect_err("no CPU there");
         assert!(
-            err.message.contains(needle) && err.message.contains("Nothing was run."),
-            "for {src}: expected '{needle}' in '{}'",
-            err.message
+            why.message.contains("cpu is not available"),
+            "{text}: {why}"
         );
     }
-
-    // `lock:::waits` without `Names` is refused naming `build_kernel_with_names`.
-    let lscript = parse("lock:::waits { @w[cpu] = count(); }").expect("test");
-    let err = run(&lscript, &empty_looks(), None, &config_99hz())
-        .expect_err("lock:::waits without Names must be refused");
-    assert!(
-        err.to_string().contains("build_kernel_with_names"),
-        "expected build_kernel_with_names hint in: {err}"
-    );
 }
 
 #[test]
-fn two_ticks_same_interval_keep_distinct_probenames() {
-    let script = parse(
-        "tick-1s /probename == \"tick-1s\"/ { @s = count(); }\ntick-1000ms /probename == \"tick-1000ms\"/ { @ms = count(); }",
-    )
-    .expect("test");
-    let mut looks = empty_looks();
-    looks
-        .seen
-        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-    looks.seen.push(kernel_look(
-        2_500_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        out.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&2)
-    );
-    assert_eq!(
-        out.tables
-            .get(1)
-            .expect("table 1")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&2)
-    );
-}
-
-#[test]
-fn rate_shortfall_over_5_percent_warns_in_text_and_json() {
-    let script = parse("profile-99 { @a = count(); }").expect("test");
-    let cfg = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(100),
-            reached_rate: RateHz::new(90),
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(1_000_000_000)),
-        },
-        ..RunConfig::default()
-    };
-    let s100 = parse("profile-100 { @a = count(); }").expect("test");
-    let _ = script;
-    let out = run(&s100, &empty_looks(), None, &cfg).expect("test");
-    assert!(
-        out.rate_shortfall
-            .as_deref()
-            .is_some_and(|w| w.contains("more than 5% below"))
-    );
-    assert!(
-        out.to_text()
-            .contains("warning: reached rate 90Hz is more than 5% below asked rate 100Hz")
-    );
-    assert!(out.to_text().contains("empty: "));
-    let json: serde_json::Value = serde_json::from_str(&out.to_json()).expect("test");
-    assert!(
-        json.get("rate_shortfall")
-            .and_then(serde_json::Value::as_str)
-            .expect("test")
-            .contains("90Hz")
-    );
-    assert!(
-        json.get("empty_reason")
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-    );
-}
-
-#[test]
-fn list_changed_suppresses_lost_percentage_and_reports_unknown_count() {
-    let script = parse("profile-99 { @a = count(); }").expect("test");
-    let mut looks = empty_looks();
-    looks
-        .seen
-        .push(kernel_look(1000, 0, 1, State::InTheKernel, &[CODE_AT]));
-    looks.lost.push(Lost {
-        asked: Ticks(1000),
-        why: Why::Cpu(CpuId(0), Missed::Late),
-    });
-    looks.lost.push(Lost {
-        asked: Ticks(1000),
-        why: Why::ListChanged,
-    });
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    let text = out.to_text();
-    assert!(text.contains("lost 1 known samples + unknown count"));
-    assert!(!text.contains("% of"));
-    let json: serde_json::Value = serde_json::from_str(&out.to_json()).expect("test");
-    assert_eq!(
-        json.pointer("/lost/has_unknown_count"),
-        Some(&serde_json::Value::Bool(true))
-    );
-    assert_eq!(
-        json.pointer("/lost/known_total"),
-        Some(&serde_json::json!(1))
-    );
-    assert_eq!(
-        json.pointer("/lost/list_changed"),
-        Some(&serde_json::json!(1))
-    );
-}
-
-#[test]
-fn cut_stacks_and_output_limit_and_monotonic_timestamp() {
-    let script = parse("profile-99 { @c[caller] = count(); }").expect("test");
-    let mut looks = empty_looks();
-    looks.seen.push(make_look(
-        1000,
-        Some(0),
-        None,
-        State::InTheKernel,
-        Stack {
-            calls: vec![
-                Call::At(KernelVa(CODE_AT)),
-                Call::BackTo(KernelVa(CODE_AT + 4)),
-            ],
-            end: StackEnd::Whole,
-        },
-    ));
-    looks.seen.push(make_look(
-        2000,
-        Some(0),
-        None,
-        State::InTheKernel,
-        Stack {
-            calls: vec![Call::At(KernelVa(CODE_AT))],
-            end: StackEnd::Cut(Cut::TooDeep),
-        },
-    ));
-    let out = run(&script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(out.cut_stacks, 1);
-    assert_eq!(out.errors.len(), 1);
-    assert!(out.to_text().contains("cut stacks: 1 of 2 samples"));
-    assert!(out.to_text().contains("errors: 1 (first: "));
-
-    // Output byte limit
-    let pscript = parse("profile-99 { printf(\"0123456789\"); }").expect("test");
-    let cfg = RunConfig {
-        max_output_bytes: ByteLimit(15),
-        ..config_99hz()
-    };
-    let pout = run(&pscript, &looks, None, &cfg).expect("test");
-    assert!(pout.output_truncated);
-    assert_eq!(pout.prints.concat().len(), 10);
-
-    // Monotonic timestamp across BEGIN, samples, tick, END
-    let tscript = parse(
-        "BEGIN { printf(\"B=%u\\n\", timestamp); }\nprofile-99 { printf(\"P=%u\\n\", timestamp); }\ntick-1s { printf(\"T=%u\\n\", timestamp); }\nEND { printf(\"E=%u\\n\", timestamp); }",
-    )
-    .expect("test");
-    let mut tlooks = empty_looks();
-    tlooks.seen.push(kernel_look(
-        5_000_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    tlooks.seen.push(kernel_look(
-        6_500_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    let tcfg = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(99),
-            reached_rate: None,
-            began: Some(Ticks(5_000_000_000)),
-            ended: Some(Ticks(6_500_000_000)),
-        },
-        ..RunConfig::default()
-    };
-    let tout = run(&tscript, &tlooks, None, &tcfg).expect("test");
-    assert_eq!(
-        tout.prints.concat(),
-        "B=5000000000\nP=5000000000\nT=6000000000\nP=6500000000\nE=6500000000\n"
-    );
-}
-
-#[test]
-fn review_missed_mistakes_boundaries() {
-    // 1. Rate shortfall threshold: 4% shortfall (96/100) must NOT warn; 6% (94/100) MUST warn.
-    let s100 = parse("profile-100 { @a = count(); }").expect("test");
-    let cfg_ok = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(100),
-            reached_rate: RateHz::new(96),
-            ..LooksFacts::default()
-        },
-        ..RunConfig::default()
-    };
-    let ok_out = run(&s100, &empty_looks(), None, &cfg_ok).expect("test");
-    assert!(
-        ok_out.rate_shortfall.is_none(),
-        "4% shortfall must not warn"
-    );
-
-    let cfg_warn = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(100),
-            reached_rate: RateHz::new(94),
-            ..LooksFacts::default()
-        },
-        ..RunConfig::default()
-    };
-    let warn_out = run(&s100, &empty_looks(), None, &cfg_warn).expect("test");
-    assert!(warn_out.rate_shortfall.is_some(), "6% shortfall must warn");
-
-    // 2. Lost share denominator includes lost samples: 10 seen + 10 lost = 50.0% of 20 (not 100.0%).
-    let s99 = parse("profile-99 { @a = count(); }").expect("test");
-    let mut llooks = empty_looks();
-    for i in 0..10u64 {
-        llooks
-            .seen
-            .push(kernel_look(i * 1000, 0, 1, State::InTheKernel, &[CODE_AT]));
-        llooks.lost.push(Lost {
-            asked: Ticks(i * 1000),
-            why: Why::Cpu(CpuId(0), Missed::Late),
-        });
+fn a_number_in_a_name_has_no_leading_zero() {
+    for text in [
+        "tick-0200ms { exit(0); }",
+        "tick-010s { exit(0); }",
+        "profile-012 { @ = count(); }",
+        "threads:::waits-010 { @ = count(); }",
+        "profile-0x10 { @ = count(); }",
+    ] {
+        let why = parse(text).expect_err("a zero in front");
+        assert!(why.message.contains("line 1: "), "{text}: {why}");
     }
-    let lout = run(&s99, &llooks, None, &config_99hz()).expect("test");
-    assert!(
-        lout.to_text().contains("lost 10 samples (50.0% of 20:"),
-        "lost share must include lost in denominator, got:\n{}",
-        lout.to_text()
-    );
-
-    // 3. Sampling rate of `threads:::waits-N` and `threads:::ready-N` must be checked against `asked_rate`.
-    let sw50 = parse("threads:::waits-50 { @w = count(); }").expect("test");
-    assert!(matches!(
-        run(&sw50, &empty_looks(), None, &config_99hz()),
-        Err(RuntimeError::Refused(_))
-    ));
-    let sr50 = parse("threads:::ready-50 { @r = count(); }").expect("test");
-    assert!(matches!(
-        run(&sr50, &empty_looks(), None, &config_99hz()),
-        Err(RuntimeError::Refused(_))
-    ));
-
-    // 4. Exact timeout boundary: sample at `timeout` runs, sample at `timeout + 1ns` times out.
-    let mut tlooks = empty_looks();
-    tlooks
-        .seen
-        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
-    tlooks.seen.push(kernel_look(
-        1_000_000_000,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    tlooks.seen.push(kernel_look(
-        1_000_000_001,
-        0,
-        1,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    let tcfg = RunConfig {
-        default_timeout: DurationNs::from_secs(1),
-        ..config_99hz()
-    };
-    let tout = run(&s99, &tlooks, None, &tcfg).expect("test");
-    assert!(
-        tout.timed_out,
-        "sample at timeout + 1ns must trigger timeout"
-    );
-    assert_eq!(
-        tout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![])),
-        Some(&2),
-        "samples at 0ns and exactly timeout must run, sample at timeout+1ns must not"
-    );
 }
 
 #[test]
-fn review_scripts_all_behave_honestly() {
-    // Representative scripts from the second and third independent reviews:
-    // 1. Clauses in order, ticks beside samples, exit + END, signed/unsigned, widths, keys, logic.
-    let mut looks = empty_looks();
-    looks.seen.push(make_look(
-        100_000_000,
-        Some(0),
-        None,
-        State::Idle,
-        Stack::NONE,
-    ));
-    looks.seen.push(make_look(
-        200_000_000,
-        Some(1),
-        Some(7),
-        State::InAProgram,
-        Stack::NONE,
-    ));
-    looks.seen.push(kernel_look(
-        300_000_000,
-        2,
-        8,
-        State::InTheKernel,
-        &[CODE_AT],
-    ));
-    looks
-        .seen
-        .push(kernel_look(400_000_000, 0, 9, State::Sleeps, &[CODE_AT]));
-    looks
-        .seen
-        .push(kernel_look(500_000_000, 0, 10, State::Ready, &[CODE_AT]));
+fn an_unknown_word_is_refused() {
+    let why = parse("BEGIN {\n    frobnicate;\n    exit(0);\n}\n").expect_err("unknown word");
+    let wanted = "line 2: unknown statement 'frobnicate'. Nothing was run.";
+    assert_eq!(why.message, wanted);
+}
 
-    let cfg = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(99),
-            reached_rate: RateHz::new(99),
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(1_500_000_000)),
-        },
-        ..RunConfig::default()
-    };
-
-    let accepted = [
-        "profile-99 /idle/ { @i[cpu] = count(); }",
-        "profile-99 /!idle/ { @b[cpu] = count(); }",
-        "profile-99 /cpu >= 0 && (!idle || cpu == 0)/ { @ok[probename, cpu] = count(); }",
-        "profile-* { @all[idle] = count(); }",
-        "threads:::waits-99 { @w[tid] = count(); }",
-        "threads:::ready-99 { @r[tid] = count(); }",
-        "threads:::* { @t[probename] = count(); }",
-        "BEGIN { printf(\"%08x %d %-5s\\n\", -1, -7 / 2, \"ok\"); } tick-1s { @tk = count(); } END { printf(\"done\\n\"); }",
-        "tick-500ms { @half = count(); } tick-1s { exit(0); } END { printf(\"end\\n\"); }",
-    ];
-    for src in accepted {
-        let s = parse(src).unwrap_or_else(|e| panic!("review script should parse ({src}): {e}"));
-        let out = run(&s, &looks, None, &cfg)
-            .unwrap_or_else(|e| panic!("review script should run ({src}): {e}"));
-        assert!(
-            out.errors.is_empty(),
-            "unexpected error in {src}: {:?}",
-            out.errors
-        );
-    }
-
-    // 2. Every name/arg0/multi-probe/unsupported script from both reviews is refused upfront.
-    let refused = [
-        "profile-99 { @[func(arg0)] = count(); }",
-        "profile-99 /func(arg0) == \"carrick-sync/src/lock.rs:wait\"/ { @a = count(); }",
-        "profile-99 /func(arg0) != \"wiat\"/ { @a = count(); }",
-        "profile-99 { @[stack()] = count(); }",
-        "threads:::waits-99 { @[stack(8)] = count(); }",
-        "profile-99 /arg0 == 0/ { @user = count(); }",
-        "profile-99 /!arg0/ { @user = count(); }",
-        "profile-99 /!(arg0 != 0)/ { @user = count(); }",
-        "profile-99 /!(arg0 == 0)/ { @kern = count(); }",
-        "profile-99 { @[arg0 == 0] = count(); }",
-        "profile-99 { printf(\"%x\", arg0); }",
-        "profile-99 { @[arg1] = count(); }",
-        "lock:::waits { @[lock, caller_place] = count(); }",
-        "lock:::waits, profile-99 { @[lock] = count(); }",
-        "lock:::waits, profile-99 { @[idle] = count(); }",
-        "profile-99, tick-1s { @[idle] = count(); }",
-        "profile-99 /probefunc == \"wait\"/ { @a = count(); }",
-        "profile-99 /pid == 1/ { @a = count(); }",
+/// What is refused without any looks, and some words of the reason.
+const REFUSED: &[(&str, &str)] = &[
+    (
+        "profile-99 /pid == 0/ { @a = count(); }",
+        "pid is not available",
+    ),
+    (
         "profile-99 /execname == \"sh\"/ { @a = count(); }",
-    ];
-    for src in refused {
-        let err = parse(src).expect_err(&format!("review script must be refused: {src}"));
-        assert!(
-            err.message.contains("Nothing was run."),
-            "refusal for {src} must say Nothing was run.: {}",
-            err.message
-        );
+        "execname is not available",
+    ),
+    (
+        "profile-99 /arg0 == 0/ { @a = count(); }",
+        "arg0 is not available",
+    ),
+    (
+        "profile-99 /!(arg0 != 0)/ { @a = count(); }",
+        "arg0 is not available",
+    ),
+    (
+        "profile-99 { printf(\"%x\", arg0); }",
+        "arg0 is not available",
+    ),
+    (
+        "profile-99 { @a[arg1] = count(); }",
+        "arg1 is not available",
+    ),
+    (
+        "profile-99 { @f[func(0)] = count(); }",
+        "func is not available",
+    ),
+    (
+        "profile-99 /func(arg0) != \"wiat\"/ { @a = count(); }",
+        "func is not available",
+    ),
+    (
+        "profile-99 { @s[stack()] = count(); }",
+        "stack is not available",
+    ),
+    ("profile-99 { stack(); }", "stack is not available"),
+    (
+        "threads:::waits-99 { @[stack(8)] = count(); }",
+        "stack is not available",
+    ),
+    (
+        "lock:::waits { @w[lock] = count(); }",
+        "lock is not available",
+    ),
+    (
+        "lock:::waits { @w[caller_place] = count(); }",
+        "caller_place is not available",
+    ),
+    (
+        "lock:::waits, profile-99 { @[idle] = count(); }",
+        "idle is not available (lock:::waits has none)",
+    ),
+    (
+        "profile-99, tick-1s { @[idle] = count(); }",
+        "idle is not available (tick-1s has none)",
+    ),
+    // An empty text is no answer to any of these.
+    (
+        "profile-99 /probefunc == \"wait\"/ { @a = count(); }",
+        "use lock:::waits",
+    ),
+    (
+        "profile-99 /probefunc != \"wait\"/ { @a = count(); }",
+        "always empty",
+    ),
+    ("profile-99 { @[probefunc] = count(); }", "always empty"),
+    ("BEGIN { @[probemod] = count(); }", "always empty"),
+    // Whether it would run once or twice there.
+    (
+        "profile-99, profile-* { @ = count(); }",
+        "the same place twice",
+    ),
+    (
+        "threads:::*, threads:::waits-99 { @ = count(); }",
+        "the same place twice",
+    ),
+    ("tick-1s, tick-1s { @ = count(); }", "the same place twice"),
+    // Which places these are.
+    ("profile:::* { @ = count(); }", "could be several places"),
+    ("dtrace:::* { @ = count(); }", "could be several places"),
+    ("lock::: { @ = count(); }", "could be several places"),
+    // A provider that somebody may add one day.
+    ("gates:::parked { @ = count(); }", "unknown probe"),
+    ("syscall:::entry { @ = count(); }", "is DTrace's"),
+    ("fbt::wait:entry { @ = count(); }", "is DTrace's"),
+    ("BEGIN { @a = sum(cpu); }", "use count()"),
+    (
+        "BEGIN { printf(\"%hx\", 1); }",
+        "printf length modifier 'h'",
+    ),
+    (
+        "BEGIN { printf(\"%d\", \"hi\"); }",
+        "incompatible with '%d'",
+    ),
+    ("BEGIN { printf(\"%s\", 1); }", "incompatible with '%s'"),
+    (
+        "BEGIN { printf(\"%05s\", \"a\"); }",
+        "fill a text with zeros",
+    ),
+    ("BEGIN { printf(\"%d %d\", 1); }", "expects 2 argument(s)"),
+    ("BEGIN { printf(\"%d\", 1, 2); }", "expects 1 argument(s)"),
+    ("BEGIN { printf(\"%5.3d\", 1); }", "printf precision"),
+    (
+        "BEGIN { printf(\"%99999999999999d\", 1); }",
+        "exceeds maximum",
+    ),
+    ("BEGIN { printf(\"%d\", \"a\" + 1); }", "requires integers"),
+    ("BEGIN /probename == 0/ { exit(0); }", "cannot compare"),
+    (
+        "BEGIN /probename/ { exit(0); }",
+        "a condition needs a number",
+    ),
+    (
+        "BEGIN { printf(\"%d\", !probename); }",
+        "'!' needs a number",
+    ),
+    ("BEGIN { printf(\"%d\", 1 && \"a\"); }", "needs a number"),
+    ("BEGIN { exit(\"0\"); }", "exit() needs a number"),
+    (
+        "profile-99 { @a[cpu] = count(); @a[probename, cpu] = count(); }",
+        "do not match first use",
+    ),
+    (
+        "BEGIN { exit(1); exit(2); }",
+        "a clause can have one exit()",
+    ),
+    ("BEGIN { printf(\"%lx\", 1); }", "goes without an l"),
+    (
+        "BEGIN { printf(\"%d\", -1 < 0x80000000); }",
+        "isn't recorded yet",
+    ),
+    ("tick-1ns { exit(0); }", "below the 200us minimum"),
+    ("tick-100us { exit(0); }", "below the 200us minimum"),
+    ("tick-0s { exit(0); }", "must not be 0"),
+    ("profile-0 { exit(0); }", "must not be 0"),
+    ("profile-99999999999 { exit(0); }", "no such rate"),
+    ("BEGIN { printf(\"%d\", 1 << 2); }", "bitwise shift '<<'"),
+    (
+        "profile-99 { printf(\"%d\", --cpu); }",
+        "'--', which changes a variable, is DTrace's",
+    ),
+    (
+        "profile-99 { printf(\"%d\", cpu++); }",
+        "'++', which changes a variable, is DTrace's",
+    ),
+    (
+        "BEGIN {\n\n    copyin(0, 8);\n}",
+        "line 3: copyin() is DTrace's, but carrick doesn't have it. Nothing was run.",
+    ),
+];
+#[test]
+fn what_cant_be_answered_is_refused_with_a_sentence() {
+    for (text, wanted) in REFUSED {
+        let why = parse(text).expect_err(text).message;
+        assert!(why.contains(wanted), "{text}: {why}");
+        assert!(why.ends_with("Nothing was run."), "{text}: {why}");
     }
 }
 
+fn here(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+}
+/// Each script in the tree has its question as its first line.
 #[test]
-fn kept_scripts_cpu_idle_and_thread_waits_and_custom_provider() {
-    let read_script = |name: &str| {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("scripts")
-            .join(name);
-        let text = std::fs::read_to_string(&path).expect("test");
-        let first = text.lines().next().unwrap_or("");
-        assert!(first.starts_with("/* Question:") && first.ends_with("*/"));
+fn the_kept_scripts_answer_their_questions() {
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(here("scripts").join(name)).unwrap();
+        assert!(text.starts_with("/* Question: "), "{name}");
         text
     };
-
-    // cpu-idle.d
-    let idle_script = parse(&read_script("cpu-idle.d")).expect("test");
-    let mut ilooks = empty_looks();
-    ilooks
-        .seen
-        .push(make_look(1000, Some(0), None, State::Idle, Stack::NONE));
-    ilooks
-        .seen
-        .push(make_look(2000, Some(2), None, State::Idle, Stack::NONE));
-    ilooks
-        .seen
-        .push(make_look(3000, Some(2), None, State::Idle, Stack::NONE));
-    ilooks
-        .seen
-        .push(kernel_look(4000, 1, 9, State::InTheKernel, &[CODE_AT]));
-    let iout = run(&idle_script, &ilooks, None, &config_99hz()).expect("test");
-    assert_eq!(
-        iout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Int(0)])),
-        Some(&1)
-    );
-    assert_eq!(
-        iout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Int(2)])),
-        Some(&2)
-    );
-    assert_eq!(
-        iout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Int(1)])),
-        None
-    );
-
-    // thread-waits.d
-    let wait_script = parse(&read_script("thread-waits.d")).expect("test");
-    let mut wlooks = empty_looks();
-    wlooks
-        .seen
-        .push(kernel_look(1000, 0, 2, State::Sleeps, &[CODE_AT]));
-    wlooks
-        .seen
-        .push(kernel_look(2000, 0, 3, State::Ready, &[CODE_AT]));
-    let wout = run(&wait_script, &wlooks, None, &config_99hz()).expect("test");
-    assert_eq!(wout.samples.waits, 1);
-    assert_eq!(wout.samples.ready, 1);
-    assert_eq!(
-        wout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Uint(2)])),
-        Some(&1)
-    );
-
-    // lock-waiters.d parses cleanly (tested against real built kernel in carrick-ladder/tests/d_scripts.rs)
-    let _ = parse(&read_script("lock-waiters.d")).expect("test");
-
-    // Custom provider added in ONE ProviderDesc row parses, fires, filters, and prints help.
-    const CUSTOM_FIELDS: &[FieldDesc] = &[
-        FieldDesc {
-            name: "gate_name",
-            ty: DType::Str,
-            availability: Availability::Known,
-            doc: "name of the gate",
-        },
-        FieldDesc {
-            name: "waiters_count",
-            ty: DType::Int64,
-            availability: Availability::Known,
-            doc: "number of waiters",
-        },
-    ];
-    const CUSTOM_PLACES: &[PlaceDesc] = &[PlaceDesc {
-        display: "parked",
-        matcher: PlaceMatch::Exact("parked"),
-        doc: "thread parked on a gate",
-        fields: CUSTOM_FIELDS,
-    }];
-    const EXTRA: &[ProviderDesc] = &[ProviderDesc {
-        name: "gates",
-        allow_shorthand: false,
-        doc: "kernel gate probes",
-        places: CUSTOM_PLACES,
-    }];
-    let src =
-        "gates:::parked /gate_name == \"pipe\" && waiters_count > 0/ { @g[gate_name] = count(); }";
-    assert!(parse(src).is_err());
-    let catalog = Catalog::with_extra(EXTRA);
-    let parsed = parse_with_catalog(src, &catalog, Limits::default()).expect("test");
-    assert_eq!(
-        parsed.clauses.first().expect("clause 0").probes,
-        vec![ProbeSpec::Custom {
-            provider: "gates".to_owned(),
-            name: "parked".to_owned(),
-        }]
-    );
-    assert!(matches!(
-        run(&parsed, &empty_looks(), None, &RunConfig::default()),
-        Err(RuntimeError::Refused(_))
-    ));
-    let ev = CustomEvent {
-        provider: "gates".to_owned(),
-        place: "parked".to_owned(),
-        timestamp: DurationNs(1000),
-        fields: BTreeMap::from([
-            ("gate_name".to_owned(), FieldValue::Str("pipe".to_owned())),
-            ("waiters_count".to_owned(), FieldValue::Int(3)),
-        ]),
-    };
-    let out = run_full(&parsed, &empty_looks(), None, &[ev], &RunConfig::default()).expect("test");
-    assert_eq!(
-        out.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Str("pipe".to_owned())])),
-        Some(&1)
-    );
-    assert!(catalog.help().contains("gates:::parked"));
+    let mut looks = by_hand();
+    looks.watch.as_mut().unwrap().wanted = a_second(99);
+    for (name, wanted) in [
+        ("cpu-idle.d", "@idle\n0 1\n1 1\n"),
+        ("thread-waits.d", "@sleeps\n22 1\n21 2\n20 3\n"),
+    ] {
+        let says = runs(&read(name), &looks, threads(99, 3), &Limits::default()).to_text();
+        assert!(narrow(&says).starts_with(wanted), "{name}: {says}");
+    }
+    // The ladder has a kernel for this one.
+    script(&read("lock-waiters.d"));
+}
+#[test]
+fn the_help_has_all_of_the_table() {
+    let help = help();
+    let places = PLACES.iter().map(|place| place.name);
+    for name in places.chain(VARS.iter().map(|var| var.name)) {
+        assert!(help.contains(name), "{name}: {help}");
+    }
 }
 
+/// No input makes the reader stop, go too deep, or go on for ever.
 #[test]
-fn parser_limits_and_random_truncated_inputs() {
-    let sample = "profile:::profile-99, threads:::waits-99 /cpu >= 0 && (func(arg0) == \"a\" || !0)/ { @t[stack(), cpu] = count(); printf(\"%d %s\\n\", cpu, probename); exit(0); }";
-    let chars: Vec<char> = sample.chars().collect();
-    for cut in 0..=chars.len() {
-        let prefix: String = chars.iter().take(cut).collect();
-        drop(parse(&prefix));
+fn any_text_is_read_or_refused() {
+    let sample = "profile:::profile-99, threads:::waits-99 /tid >= 0 && (func(arg0) == \"a\" || !0)/ { @t[stack(), tid] = count(); printf(\"%d %s\\n\", tid, probename); exit(0); }";
+    for end in 0..=sample.len() {
+        drop(parse(&sample[..end]))
     }
-
-    let alphabet: Vec<char> = "abc0123456789 \n\t:;,./{}()[]@=!<>&|+-*%\"\\#?^~$`"
-        .chars()
-        .collect();
-    let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+    let letters = b"abc0123456789 \n\t:;,./{}()[]@=!<>&|+-*%\"\\#?^~$`";
+    let mut seed = 0x5EED_CAFE_BABE_1234u64;
     for case in 0..500 {
-        let len = (case % 97) + 1;
-        let mut s = String::with_capacity(len);
-        for _ in 0..len {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let idx = ((seed >> 33) as usize) % alphabet.len();
-            if let Some(&ch) = alphabet.get(idx) {
-                s.push(ch);
-            }
-        }
-        drop(parse(&s));
+        let text: String = (0..case % 97 + 1)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                char::from(letters[(seed >> 33) as usize % letters.len()])
+            })
+            .collect();
+        drop(parse(&text))
     }
+    let printed = |what: &str| format!("BEGIN {{ printf(\"%d\", {what}); }}");
+    for text in [
+        printed(&vec!["1"; 500].join("+")),
+        printed(&format!("{}1", "!".repeat(60))),
+        printed(&format!("{}1", "- ".repeat(60))),
+        format!("BEGIN {{ {} }}", ";".repeat(9000)),
+        "BEGIN { @a = count(); }\n".repeat(150),
+        " ".repeat(70 * 1024),
+    ] {
+        assert!(parse(&text).is_err());
+    }
+}
 
-    let long_sum = format!(
-        "BEGIN {{ printf(\"%d\", {}); exit(0); }}",
-        vec!["1"; 500].join("+")
-    );
-    assert!(parse(&long_sum).is_err());
-    assert!(parse(&format!("BEGIN {{ printf(\"%d\", {}1); }}", "!".repeat(60))).is_err());
-    assert!(parse(&format!("BEGIN {{ printf(\"%d\", {}1); }}", "-".repeat(60))).is_err());
-    assert!(parse(&format!("BEGIN {{ {} }}", ";".repeat(9000))).is_err());
-    assert!(parse(&"BEGIN { @a = count(); }\n".repeat(150)).is_err());
-    assert!(parse(&" ".repeat(70 * 1024)).is_err());
+/// `dtrace` shows the lower 32 bits of such a sum: `37_int_width` has it. We say instead that it doesn't fit.
+#[test]
+fn an_int_has_32_bits() {
+    let say = |what: &str| {
+        let text = format!("BEGIN {{ printf(\"%d|%x\", {what}, {what}); }}");
+        let answer = runs(&text, &by_hand(), threads(10, 3), &Limits::default());
+        (answer.prints.concat(), answer.errors.count)
+    };
+    for what in ["2147483647 + 1", "65536 * 65536", "0 - 2147483647 - 2"] {
+        assert_eq!(say(what), (String::new(), 1), "too big for an int: {what}");
+    }
+    // Next to one of 64 bits it has room.
+    let minus = say("4294967296 - 4294967297");
+    assert_eq!(minus, ("-1|ffffffffffffffff".into(), 0));
+    assert_eq!(say("0 - 1"), ("-1|ffffffff".into(), 0));
+}
+
+/// What `dtrace` on a Mac says to the same words. `said/which-mac.txt` says on which one.
+#[test]
+fn what_dtrace_says_too_is_the_same() {
+    let records = here("tests/dtrace-records");
+    let mut scripts: Vec<_> = std::fs::read_dir(records.join("scripts"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    scripts.sort();
+    assert!(!scripts.is_empty());
+    for path in scripts {
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let read = |end: &str| {
+            std::fs::read_to_string(records.join("said").join(format!("{name}.{end}"))).unwrap()
+        };
+        let (text, said, why) = (
+            std::fs::read_to_string(&path).unwrap(),
+            read("out"),
+            read("err"),
+        );
+        // Whatever it refuses, we refuse too.
+        if why.contains("failed to compile") {
+            let ours = parse(&text).expect_err(name);
+            assert!(ours.message.ends_with("Nothing was run."), "{name}: {ours}");
+            continue;
+        }
+        let text = match name {
+            // It knows the caller, and may not show it on that Mac.
+            "22_caller_sign" => continue,
+            // We refuse these, and `REFUSED` says with which words.
+            "32_same_place_twice" | "34_exit_twice" | "42_leading_zero_in_a_name" => {
+                parse(&text).expect_err(name);
+                continue;
+            }
+            // `an_int_has_32_bits` has ours.
+            "37_int_width" => continue,
+            // Nobody knows a process yet, and any 0 will do.
+            "20_divide_by_zero" | "28_div0_in_predicate" => {
+                text.replace("pid - pid", "0 * timestamp")
+            }
+            _ => text,
+        };
+        let mut looks = watched(3000, 99);
+        let whole = stack(&[Call::At(KernelVa(AT))], StackEnd::Whole);
+        looks.seen = vec![on_cpu(5, 0, Some(1), State::InTheKernel, whole)];
+        let answer = runs(&text, &looks, ThreadRounds::None, &Limits::default());
+        assert_eq!(answer.to_dtrace_text(), said, "{name}");
+        let code = answer.exit.unwrap_or(0);
+        assert!(
+            why.contains(&format!("exit {code}\n")),
+            "{name}: {code}, and {why}"
+        );
+        let failed = usize::from(why.contains("error on enabled probe"));
+        assert_eq!(answer.errors.count, failed, "{name}");
+    }
 }
