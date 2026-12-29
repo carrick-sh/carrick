@@ -5,7 +5,8 @@ use carrick_arch::{Arch, Pages, Rights, UserVa, VaRange};
 use carrick_cpu_x86::Regs;
 use carrick_guest_linux::{Arguments, LinuxRegs, NotCopied, Place, PlaceOrNull, arguments};
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, Trouble,
+    run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -46,13 +47,13 @@ struct Thread;
 impl Pooled for Thread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Mover<S> {
+    const NAME: PersonalityName = TOY;
+}
 impl<S: Sys> Personality<S> for Mover<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

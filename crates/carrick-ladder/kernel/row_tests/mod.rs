@@ -10,8 +10,9 @@ use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked, run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Named, Personality,
+    Process, ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked,
+    run_with,
 };
 use carrick_ladder::{
     barrier::Barrier,
@@ -814,10 +815,10 @@ impl Rows {
         Ok(Role { keeps, rings })
     }
 }
+impl Named for Rows {
+    const NAME: PersonalityName = ROW;
+}
 impl Personality<Machine> for Rows {
-    fn name(&self) -> PersonalityName {
-        ROW
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

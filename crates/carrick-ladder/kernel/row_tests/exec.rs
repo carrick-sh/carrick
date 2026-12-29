@@ -5,6 +5,7 @@
 //! afterwards, because nothing here is about a load.
 use super::*;
 use carrick_arch::Pages;
+use carrick_kernel::Named;
 use carrick_kernel::Sole;
 use carrick_ladder::toy::{EXIT, PASS, ToyRegs};
 use carrick_mem::Space;
@@ -186,10 +187,10 @@ impl Exec {
         })
     }
 }
+impl Named for Exec {
+    const NAME: PersonalityName = EXEC;
+}
 impl Personality<Machine> for Exec {
-    fn name(&self) -> PersonalityName {
-        EXEC
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

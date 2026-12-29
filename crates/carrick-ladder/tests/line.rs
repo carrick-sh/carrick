@@ -19,6 +19,7 @@ use carrick_ladder::{
     toy::{AGAIN, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_linux_abi::LINUX;
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_oci::{Digest, Limits, Platform, Reference, Step, Store, TreeLimits};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
@@ -300,6 +301,29 @@ fn an_image_comes_while_programs_run() {
         computes.kill().expect("the kernel hears it");
         assert_eq!(computes.wait().expect("it was running"), KILLED);
         assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// Whoever reads the kernel file knows whose programs it runs. The names come from the file itself.
+#[test]
+fn each_name_in_the_note_is_a_personality() {
+    alone(|| {
+        let file = KernelFile::parse(&KERNEL, OURS).expect("a kernel file");
+        let nobody = PersonalityName::of(b"");
+        let names = file.note().personalities;
+        let named: Vec<_> = names.into_iter().filter(|name| *name != nobody).collect();
+        assert_eq!(named, [TOY, LINUX], "the order of `test_kernel.rs`");
+        let machine = machine();
+        for personality in named {
+            // It is no program for either of them.
+            let nothing = LaunchSpec::new(personality, vec![0; 257]);
+            let why = machine.run(nothing).expect("a launch").wait();
+            let is_there = matches!(why, Err(Error::NotStarted(StartError::BadProgram)));
+            assert!(
+                is_there,
+                "the kernel file names it, and the kernel has no such personality: {personality:?}, {why:?}"
+            )
+        }
+        assert_eq!(left(&stop(machine)), NOTHING)
     })
 }
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.

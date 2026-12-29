@@ -47,13 +47,13 @@ impl<S: Sys> Linux<S> {
             pipes: Pipes::default(),
         })
     }
-    /// For a kernel file whose Linux needs nothing of its own.
-    pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
-    where
-        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
-    {
-        let linux = Linux::new(kinds, at)?;
-        kinds.add(at, linux)
+}
+impl<S: Sys> Linked<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        Linux::new(kinds, at)
     }
 }
 impl<S: Sys> Linux<S> {
@@ -332,13 +332,13 @@ where
         Ok(Ref::new(at, &self.threads, thread)?)
     }
 }
+impl<S: Sys> Named for Linux<S> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<S: Sys> Personality<S> for Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

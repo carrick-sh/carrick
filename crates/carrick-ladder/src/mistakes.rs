@@ -111,9 +111,6 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
-    /// A toy program has ended, and its object still has its input. So its job is over before the host has answered the last `Recv`.
-    AToyKeepsItsStreams => ["carrick-ladder a_close_overtakes_a_recv" says "it says too early that it's over",
-        "carrick-ladder a_close_comes_before_the_recv_that_it_counts" says "it says too early that it's over"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.
@@ -657,6 +654,9 @@ carrick_wire::mistakes! {
     /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
     NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
         says "nobody says what is missing"];
+    /// Our small personality needs a crate of Linux's. Then nobody can leave Linux out, and nobody hears of it.
+    TheToyBringsLinux => ["carrick-ladder a_kernel_file_without_linux"
+        says "crates of Linux's in a kernel without it"];
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];
