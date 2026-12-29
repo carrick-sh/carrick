@@ -17,7 +17,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, ThreadName, Tid,
     ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Bytes, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
     State, Top, Until,
@@ -65,7 +65,7 @@ impl<S: Sys> Families<S> {
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
-        let memory = OfTheMemory::new(at, &self.memories, None)?;
+        let memory = OfTheMemory::new(at, &self.memories, None, None)?;
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
@@ -1420,8 +1420,9 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         way_back: Option<UserVa>,
+        exe: Option<Ref<Bytes<S>>>,
     ) -> Result<Ref<OfTheMemory<S>>, TakeError> {
-        OfTheMemory::new(at, &self.all.memories, way_back)
+        OfTheMemory::new(at, &self.all.memories, way_back, exe)
     }
     /// `None` if that is outside the container, or has gone with it.
     ///
@@ -4070,6 +4071,12 @@ impl ProcBatch {
     }
 }
 
+/// Why `/proc` access to a process's state was refused.
+enum ProcReadRefused {
+    Gone,
+    Denied,
+}
+
 /// Verified process/thread entry returned by [`Known::check_named`] inside a single `FamilyL` hold.
 struct Checked<'a, S: Sys> {
     owner_pid: Pid,
@@ -4287,6 +4294,25 @@ impl<S: Sys> Family<S> {
         })
     }
 
+    /// Single access check shared by `/proc/<pid>/syscall` and `/proc/<pid>/exe`:
+    /// who may inspect another process goes by the same rule as `get_robust_list` (`About::may_look`).
+    /// An unknown asker is always refused.
+    fn proc_may_read<'a>(
+        at: &mut At<'_, FamilyL>,
+        checked: &Checked<'a, S>,
+        asker_pid: Option<Pid>,
+        ignore_may_look: bool,
+    ) -> Result<&'a About<S>, ProcReadRefused> {
+        let Some(asker_pid) = asker_pid else {
+            return Err(ProcReadRefused::Denied);
+        };
+        let about = checked.owner.person.about().ok_or(ProcReadRefused::Gone)?;
+        if checked.owner_pid != asker_pid && !ignore_may_look && !about.may_look(at) {
+            return Err(ProcReadRefused::Denied);
+        }
+        Ok(about)
+    }
+
     /// Single-hold snapshot of `target` for `/proc/.../syscall` under `FamilyL -> SignalsL`
     /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
     ///
@@ -4301,15 +4327,13 @@ impl<S: Sys> Family<S> {
     ) -> Result<ProcSyscall, Errno> {
         self.known.with(at, |known, at| {
             let checked = known.check_named(target).ok_or(Errno::ESRCH)?;
-            let Some((asker_pid, asker_tid, call)) = asker else {
-                return Err(Errno::EPERM);
-            };
-            if checked.owner_pid != asker_pid && !wrong!(ProcSyscallIgnoresMayLook) {
-                let about = checked.owner.person.about().ok_or(Errno::ESRCH)?;
-                if !about.may_look(at) {
-                    return Err(Errno::EPERM);
-                }
-            }
+            let asker_pid = asker.map(|(pid, _, _)| pid);
+            Self::proc_may_read(at, &checked, asker_pid, wrong!(ProcSyscallIgnoresMayLook))
+                .map_err(|why| match why {
+                    ProcReadRefused::Gone => Errno::ESRCH,
+                    ProcReadRefused::Denied => Errno::EPERM,
+                })?;
+            let (_, asker_tid, call) = asker.ok_or(Errno::EPERM)?;
             match &checked.owner.person {
                 Person::Left { .. } => {
                     if !checked.is_leader {
@@ -4339,6 +4363,28 @@ impl<S: Sys> Family<S> {
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }
+        })
+    }
+
+    /// Single-hold lookup of `target`'s executable path for `/proc/<pid>/exe`
+    /// under `FamilyL -> SignalsL -> ObjectL`.
+    ///
+    /// Uses [`Self::proc_may_read`] (refusing with `EACCES`, even for an undumpable zombie),
+    /// and returns `ENOENT` once a dumpable process has ended and dropped its memory.
+    pub(crate) fn proc_exe(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+        asker_pid: Option<Pid>,
+    ) -> Result<Ref<Bytes<S>>, Errno> {
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target).ok_or(Errno::ENOENT)?;
+            let about = Self::proc_may_read(at, &checked, asker_pid, wrong!(ProcExeIgnoresMayLook))
+                .map_err(|why| match why {
+                    ProcReadRefused::Gone => Errno::ENOENT,
+                    ProcReadRefused::Denied => Errno::EACCES,
+                })?;
+            about.exe(at).ok_or(Errno::ENOENT)
         })
     }
 

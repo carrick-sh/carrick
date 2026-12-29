@@ -39,6 +39,7 @@ const ROW_TID: RowNr = RowNr::new(5);
 const ROW_TID_STAT: RowNr = RowNr::new(6);
 const ROW_PID_SYSCALL: RowNr = RowNr::new(7);
 const ROW_TID_SYSCALL: RowNr = RowNr::new(8);
+const ROW_PID_EXE: RowNr = RowNr::new(9);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -47,6 +48,7 @@ enum ProcRow {
     Pid,
     PidStat,
     PidSyscall,
+    PidExe,
     Task,
     Tid,
     TidStat,
@@ -60,6 +62,7 @@ impl ProcRow {
             ROW_PID => Some(ProcRow::Pid),
             ROW_PID_STAT => Some(ProcRow::PidStat),
             ROW_PID_SYSCALL => Some(ProcRow::PidSyscall),
+            ROW_PID_EXE => Some(ProcRow::PidExe),
             ROW_TASK => Some(ProcRow::Task),
             ROW_TID => Some(ProcRow::Tid),
             ROW_TID_STAT => Some(ProcRow::TidStat),
@@ -154,6 +157,12 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
             rights: Mode(0o100_400),
             is: Is::File(write_syscall_row),
         },
+        Row {
+            name: c"exe",
+            above: Some(ROW_PID),
+            rights: Mode(0o120_777),
+            is: Is::Link(write_exe_link),
+        },
     ]
 }
 
@@ -242,7 +251,11 @@ impl<S: Sys> Proc<S> {
         match (row, asks) {
             (ProcRow::Root | ProcRow::SelfLink, Asks::Stands | Asks::Named | Asks::Used) => Ok(()),
             (
-                ProcRow::Pid | ProcRow::PidStat | ProcRow::PidSyscall | ProcRow::Task,
+                ProcRow::Pid
+                | ProcRow::PidStat
+                | ProcRow::PidSyscall
+                | ProcRow::PidExe
+                | ProcRow::Task,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => {
                 let target = key.of().ok_or(FileEnd::Gone)?;
@@ -611,6 +624,34 @@ fn write_self_link<S: Sys>(
     let mut tmp = [0u8; 16];
     let s = format_u32(pid, &mut tmp);
     push_bytes(at, to, s)
+}
+
+/// Bare: generated `/proc/<pid>/exe` symlink target bytes.
+fn write_exe_link<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    let asker_pid = if let Some(thread) = by.who.downcast_ref::<LinuxThread<S>>() {
+        if !thread.process.family.member.same_family(&proc.family) {
+            return Err(FileEnd::Denied);
+        }
+        Some(thread.process.family.member.pid())
+    } else {
+        by.who.downcast_ref::<TextAsker>().map(|asker| asker.pid)
+    };
+    let exe = match proc
+        .family
+        .proc_exe(&mut at.lend::<Drain>(), to_proc(target), asker_pid)
+    {
+        Ok(exe) => exe,
+        Err(carrick_linux_abi::Errno::EACCES) => return Err(FileEnd::Denied),
+        Err(_) => return Err(FileEnd::Gone),
+    };
+    push_bytes(at, to, &exe)
 }
 
 /// Bare: generated `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` bytes.

@@ -5227,9 +5227,14 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
                 let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+                let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
                 assert!(
                     matches!(read_text(at, p_syscall), Err(FileEnd::Perm)),
                     "unknown asker must be refused with FileEnd::Perm on live /proc/<pid>/syscall"
+                );
+                assert!(
+                    matches!(read_text(at, p_exe), Err(FileEnd::Denied)),
+                    "unknown asker must be refused with FileEnd::Denied on live /proc/<pid>/exe"
                 );
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
@@ -5246,6 +5251,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
                 let old_p_syscall_id = MadeUp::id(&proc, p_syscall);
+                let old_p_exe_id = MadeUp::id(&proc, p_exe);
                 let old_p_task_id = MadeUp::id(&proc, p_task);
                 let old_pt_dir_id = MadeUp::id(&proc, pt_dir);
                 let old_pt_stat_id = MadeUp::id(&proc, pt_stat);
@@ -5309,11 +5315,20 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "syscall"), Err(FileEnd::Gone)));
+                assert!(matches!(find(at, p_dir, "exe"), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_syscall, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_syscall), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_exe, Asks::Stands), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, p_exe), Err(FileEnd::Gone)));
+                let new_p_exe = find(at, new_p_dir, "exe").unwrap().unwrap();
+                assert_ne!(
+                    old_p_exe_id,
+                    MadeUp::id(&proc, new_p_exe),
+                    "reused process exe has distinct FileId"
+                );
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
@@ -5526,6 +5541,7 @@ fn proc_all_rows_and_questions_matrix() {
             let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
             let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+            let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
@@ -5535,12 +5551,13 @@ fn proc_all_rows_and_questions_matrix() {
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 9] = [
+                let cases: [(&str, Key, [bool; 3]); 10] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
                     ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
+                    ("pid/exe", p_exe, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),

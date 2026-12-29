@@ -604,4 +604,6 @@ carrick_wire::mistakes! {
         says "sleeping child must report its exact 65-byte syscall line"];
     /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
     ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` skips the access check that `get_robust_list` uses.
+    ProcExeIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_exe: not as on Linux"];
 }

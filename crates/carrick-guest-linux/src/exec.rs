@@ -37,13 +37,12 @@ use crate::{
     about::OfTheMemory,
     args::{Texts, not_copied},
     arguments,
-    chain::{Chain, Given, NotRun, WalkFrom, look_up},
+    chain::{Chain, Given, NotRun, Ran, WalkFrom, look_up},
     farewell::{Leaves, says_farewell},
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack},
     memory::{self, Most},
-    node::Node,
     paths::{Location, Path, path_of, walk_end},
     signal,
 };
@@ -52,7 +51,7 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{
     BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Tid, Told,
 };
-use carrick_mem::{AccessError, Array, Ref, Space, Sys};
+use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
 
@@ -72,12 +71,17 @@ pub(crate) fn execve<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let New { space, start, name } = new_program_for(cx, me, args)?;
+    let New {
+        space,
+        start,
+        name,
+        exe,
+    } = new_program_for(cx, me, args)?;
     let before = me.about().its_memory(&mut cx.at, |its| *its);
     if !memory::has_only_old_code(&space, cx, before.new_code())? {
         return Err(Errno::EACCES.into());
     }
-    let memory = new_memory(cx, me, &space)?;
+    let memory = new_memory(cx, me, &space, exe)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -144,6 +148,7 @@ fn new_memory<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     space: &Space<S>,
+    exe: Option<Ref<Bytes<S>>>,
 ) -> Result<Ref<OfTheMemory<S>>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -151,7 +156,7 @@ where
     let way_back = signal::maps(space, &mut Steps::new(cx, me)).map_err(not_started)?;
     let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
     let member = &me.process.family.member;
-    let memory = member.new_memory(&mut cx.at, way_back);
+    let memory = member.new_memory(&mut cx.at, way_back, exe);
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }
@@ -162,6 +167,7 @@ struct New<S: Sys> {
     space: Ref<Space<S>>,
     start: Start,
     name: ThreadName,
+    exe: Option<Ref<Bytes<S>>>,
 }
 /// Up to the new program in its own space. The old one doesn't change.
 fn new_program_for<S: Sys>(
@@ -196,7 +202,7 @@ fn file_at<S: Sys>(
     me: &LinuxThread<S>,
     from: &Location<S>,
     path: &Path<S>,
-) -> Result<Node<S>, Early> {
+) -> Result<Ran<S>, Early> {
     let file = look_up(by, me.process.paths.mounts(), from.clone(), path);
     file.map_err(|why| walk_end(by.cx, me, why))
 }
@@ -206,7 +212,7 @@ fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
     from: &Location<S>,
-    file: Node<S>,
+    file: Ran<S>,
     path: &CStr,
     mut given: Given,
     lists: &Lists,
@@ -230,7 +236,13 @@ where
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;
-    Ok(New { space, start, name })
+    let exe = chain.exe;
+    Ok(New {
+        space,
+        start,
+        name,
+        exe,
+    })
 }
 /// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.
 ///

@@ -155,6 +155,8 @@ pub enum FileEnd {
     Gone,
     /// Not permitted at all, whatever the file's rights say.
     Perm,
+    /// Access to this node is denied.
+    Denied,
 }
 /// Why a read to a program's memory came to nothing.
 #[derive(Debug)]
