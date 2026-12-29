@@ -514,6 +514,34 @@ fn portioned_delivery_keeps_holds_short() {
         });
     })
 }
+/// A server's 1,000 threads hold a signal back, but for the last one. Its walk takes 16 holds of 64 looks, and none of them is longer than
+/// one among 200 threads.
+/// No mistake: `each_walk_comes_to_its_end` notices if a walk takes another number of holds.
+#[test]
+fn the_last_of_a_thousand_threads_is_found() {
+    const THREADS: u64 = 1_000;
+    const LIMIT: u64 = 2_000;
+    alone("signal::state::tests::the_last_of_a_thousand_threads_is_found", || {
+        Fake::run(SETUP, |_, at, _| {
+            let usr1 = Signal::SIGUSR1;
+            let it = with_threads(at, THREADS, usr1.into());
+            it.wants(at, usr1, catches());
+            it.holds_back_only(at, nth(THREADS), SignalSet::EMPTY);
+            let (holds, steps) = Fake::longest_hold(|| {
+                let (mut walk, mut holds) = (it.is_sent_one(at, usr1, To::Process), 1);
+                while !walk.is_over() {
+                    walk = it.has_a_hold(at, walk);
+                    holds += 1
+                }
+                holds
+            });
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(holds, 16, "1,000 threads, and 64 looks in a hold");
+            assert!(steps < LIMIT, "a hold that sends has {steps} steps, and {LIMIT} is the limit")
+        });
+    })
+}
 /// SIG_IGN is still clearing the threads behind the 64th, and another thread sets a handler and sends one.
 #[test]
 fn a_signal_after_a_later_handler_stays() {
