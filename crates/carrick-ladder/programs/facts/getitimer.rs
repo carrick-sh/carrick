@@ -37,7 +37,7 @@ pub const PROGRAM: Program = Program::manual(
         // signal; for the ignored case a slow machine can only miss a late wrong signal, never
         // invent one.
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "getitimer-late",
                 args: &["late"],
