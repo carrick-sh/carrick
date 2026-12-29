@@ -140,6 +140,8 @@ mod turns;
 #[cfg(test)]
 mod visits;
 #[cfg(test)]
+mod waiting;
+#[cfg(test)]
 mod wall;
 #[cfg(test)]
 mod worked;
