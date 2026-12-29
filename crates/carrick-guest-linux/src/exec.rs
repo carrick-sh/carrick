@@ -233,6 +233,8 @@ where
     Ok(New { space, start, name })
 }
 /// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.
+// In a function of its own, or `execve` would keep room for this too while the rest of it runs.
+#[inline(never)]
 fn begin<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
