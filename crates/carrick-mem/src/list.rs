@@ -5,6 +5,7 @@
 )]
 use crate::{
     Counted, PageRef, Sys,
+    counts::Names,
     frames::{ListCount, Marked, bury_list},
     space::Settled,
 };
@@ -63,10 +64,10 @@ impl<S: Sys> List<S> {
     pub(crate) fn is_empty(&self) -> bool {
         self.slots().iter().all(|page| page.frame().is_none())
     }
-    /// How many pages of RAM it names. It looks at each place.
-    pub(crate) fn names_now(&self) -> Pages {
+    /// It looks at each place.
+    pub(crate) fn names_now(&self) -> Names {
         let all = self.slots().iter().inspect(|_| S::step());
-        Pages(all.filter(|page| page.holds_ram()).count())
+        all.fold(Names::NOTHING, |names, page| names.and(page.names()))
     }
     /// `None` while another space has it too.
     pub(crate) fn slots_mut(&mut self) -> Option<&mut [PageSlot<S>; SLOTS]> {
@@ -109,17 +110,17 @@ impl<S: Sys> List<S> {
     /// Names the pages that `old` has in these places, and counts each once more. Nothing was there in this one, and no other
     /// space has it.
     ///
-    /// Says how many of them are pages of RAM.
+    /// Says what it names there now.
     ///
     /// Bare: places in a list, as a range for a slice.
-    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) -> Pages {
+    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) -> Names {
         let theirs = old.list().slots().get(places.clone());
         let ours = self.slots_mut().and_then(|ours| ours.get_mut(places));
         let both = must(ours.zip(theirs), "PAGE: a new list is its space's own");
-        let mut all = Pages(0);
+        let mut all = Names::NOTHING;
         for (ours, theirs) in both.0.iter_mut().zip(both.1) {
             *ours = theirs.share();
-            all.0 += usize::from(ours.holds_ram())
+            all = all.and(ours.names())
         }
         all
     }
@@ -308,10 +309,21 @@ impl<S: Sys> PageSlot<S> {
         word.frame()
             .filter(|_| word.kind() != SlotKind::Image || wrong!(AnImagePageIsCounted))
     }
-    /// Whether a frame comes back once nobody has it any more. An image's never does.
-    pub(crate) fn holds_ram(&self) -> bool {
+    /// The frame that comes back once nobody has it any more. An image's never does.
+    pub(crate) fn names(&self) -> Names {
         let word = self.word();
-        !word.is_empty() && (word.kind() != SlotKind::Image || wrong!(AnImagesPageIsHeld))
+        let one = Pages(1);
+        match word.kind() {
+            _ if word.is_empty() => Names::NOTHING,
+            SlotKind::Image if !wrong!(AnImagesPageIsHeld) => Names::NOTHING,
+            SlotKind::Everybodys if !wrong!(SharedMemoryCountsForEach) => Names {
+                shared: one,
+                ..Names::NOTHING
+            },
+            SlotKind::Image | SlotKind::Everybodys | SlotKind::Ram | SlotKind::Unused => {
+                Names::own(one)
+            }
+        }
     }
     /// It's shared memory: whoever has it may write there, and nobody ever copies it. So it doesn't matter who else has it, and
     /// a fork takes no right to it away.

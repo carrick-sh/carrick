@@ -1238,6 +1238,15 @@ carrick_wire::mistakes! {
     AListsFrameIsntHeld => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
     /// A program reads a file's page in the image, and that counts as memory. Its frame never comes back.
     AnImagesPageIsHeld => ["carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "a list and two page tables, and no page of the image"];
+    /// Somebody touches a page of shared memory, and it counts for whoever has touched it. So it's gone from the sum once nobody has that page
+    /// mapped, though it still takes a frame, and ten children that touch it count for ten.
+    SharedMemoryCountsForEach => ["carrick-ladder shared_memory_counts_once" says "shared memory that it has touched"];
+    /// Nobody counts the pages of shared memory.
+    AnObjectHoldsNothing => ["carrick-ladder shared_memory_counts_once" says "shared memory that it has touched"];
+    /// Shared memory has lists of its own, and those count for nobody.
+    AnObjectForgetsItsLists => ["carrick-ladder shared_memory_counts_once" says "a page in each part of it"];
+    /// A fork writes down how many pages a list names, but not how many of them are shared memory.
+    AListForgetsSharedMemory => ["carrick-ladder shared_memory_counts_once" says "a memory is as large as before"];
     /// Pages come into a list, and the next fork goes by what somebody counted there before.
     AListKnowsAnOldNumber => ["carrick-ladder rows::a_move_costs_exactly_this" says "PAGE: a list names other pages than its space knows"];
     /// Whoever adds up what a container uses looks at one memory, and not at the others.
@@ -1262,6 +1271,9 @@ carrick_wire::mistakes! {
         "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork" says "who has gone on while child is mid-fork"];
     /// Memory runs out, and the largest program ends, though another container uses more with three smaller ones.
     TheLargestProgramEnds => ["carrick-ladder most::the_largest_of_the_largest_container_ends" says "three use more than one"];
+    /// The container that uses the most has no program any more, only shared memory. So the picker says that nobody is left.
+    ALargeSumOfNobodyEndsTheChoice => ["carrick-ladder most::a_container_without_programs_is_passed_over"
+        says "the other container has a program"];
     /// Memory runs out, and the oldest program ends, however small it is.
     TheLastOneEnds => ["carrick-ladder most::the_largest_of_the_largest_container_ends" says "three use more than one"];
     /// A fork makes a memory and needs one more frame. That memory ends, which nobody hears, and the fork waits for ever.

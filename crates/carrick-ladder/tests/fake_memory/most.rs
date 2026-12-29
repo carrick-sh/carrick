@@ -1,6 +1,6 @@
 //! Which memory ends when there is no frame left: `Memory::who_ends`.
 use super::*;
-use carrick_mem::{Held, Owners, Picked, Staying, Tally};
+use carrick_mem::{Held, Owners, Picked, Staying, Tally, Walk};
 use std::ptr;
 use std::sync::atomic::AtomicBool;
 
@@ -94,6 +94,40 @@ fn a_shared_memory_is_one() {
             shared.lets_go(&mut cx.at);
             owners.closes(&mut cx.at);
             goes(cx, shared)
+        })
+    })
+}
+/// The last program of a container has gone, and somebody in another one still has its shared memory mapped. So it uses the most, and nobody
+/// there could end. The other container's program does.
+#[test]
+fn a_container_without_programs_is_passed_over() {
+    alone("most::a_container_without_programs_is_passed_over", || {
+        once(16 << 20, |cx| {
+            let who = |cx: &mut Cx| memory().who_ends(&mut cx.at.lend());
+            let [made_it, has_it] = [0; 2].map(|_| container(cx));
+            let first = one_with(cx, &made_it, 1);
+            let object = MemObject::zeros(&mut cx.at, Pages(200), Some(&made_it)).expect("room");
+            let other = one_with(cx, &has_it, 1);
+            Active::with(cx, &other, |cx, space| {
+                object_tests::show(cx, space, pages(0, 200), WRITE, object);
+                for page in 0..200 {
+                    write(cx, space, pages(page, 1).start, 1).expect("it may be written");
+                }
+            });
+            is(who(cx), Some(&first), "it uses the most, and has a program");
+            goes(cx, first);
+            // Somebody still makes a memory for it, so the picker meets this container first.
+            let begun = half_made(cx, &made_it, 1);
+            let walk = Walk::over_all(&mut cx.at.lend());
+            let [all, its] = [&made_it, &has_it].map(|by| walk.found(by));
+            assert!(all.0 > its.0 + 100, "the memory is still where it was made");
+            drop(walk);
+            is(who(cx), Some(&other), "the other container has a program");
+            goes(cx, other);
+            assert_eq!(made_it.held(), Pages(0), "its last mapping has gone");
+            is(who(cx), None, "all have gone");
+            drop(begun);
+            cx.drain()
         })
     })
 }

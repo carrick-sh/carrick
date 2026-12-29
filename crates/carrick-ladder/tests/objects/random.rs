@@ -530,7 +530,7 @@ fn something(
         1 => {
             // Now and then it ends in the middle of the mapping.
             let pages = [len, len, len.div_ceil(2)][cx.below(3)];
-            let object = MemObject::zeros(&mut cx.at, Pages(pages)).expect("room");
+            let object = MemObject::zeros(&mut cx.at, Pages(pages), None).expect("room");
             let what = Mapped::Shared(Source {
                 object,
                 first: PageNr(0),

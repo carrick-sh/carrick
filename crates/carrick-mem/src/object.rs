@@ -1,6 +1,7 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Vacant,
+    Counted, Held, ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Tally,
+    Vacant,
     frames::{Need, Nr},
     list::List,
     space::{BlockNr, Shows},
@@ -62,7 +63,11 @@ impl<T: Record, const REST: usize> KernelPage<T, REST> {
     }
 }
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
-struct Touched<S: Sys>(Map<BlockNr, List<S>, S>);
+struct Touched<S: Sys> {
+    all: Map<BlockNr, List<S>, S>,
+    /// Those pages and lists, for the container whose program has made the object. If it's for none, it's a test's.
+    held: Option<Held<S>>,
+}
 impl<S: Sys> Law for Touched<S> {
     /// Nobody waits for a page: whoever finds none brings it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -82,11 +87,20 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
+    ///
+    /// Each of its pages counts once `for_whom`, from its first touch until the object goes. It goes with its last mapping, whatever that has
+    /// of it. So a page that nobody has mapped any more still counts, and it still takes a frame.
+    ///
+    /// It counts there also if somebody in another container has it mapped, and also once the last program `for_whom` it was made has gone.
+    /// A file of an image isn't such memory: its pages are the image's, and count for nobody.
     pub fn zeros<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         len: Pages,
+        for_whom: Option<&Ref<Tally<S>>>,
     ) -> Result<Ref<MemObject<S>>, TakeError> {
-        let (nr, touched) = (Nr::new::<S>(), Locked::new(Touched(Map::new())));
+        let held = for_whom.map(|tally| Held::nothing(tally.clone()));
+        let all = Map::new();
+        let (nr, touched) = (Nr::new::<S>(), Locked::new(Touched { all, held }));
         let object = MemObject::new(at, Back::Zeros { nr, len, touched })?;
         S::zero_object_at(ptr::from_ref(&*object).addr());
         Ok(object)
@@ -166,7 +180,7 @@ impl<S: Sys> MemObject<S> {
             Back::Image { .. } | Back::Kernels(_) => true,
             Back::Zeros { touched, .. } => {
                 let (block, place) = BlockNr::of_page(nr);
-                touched.with(at, |Touched(all), _| {
+                touched.with(at, |Touched { all, .. }, _| {
                     let slot = all.get(&block).and_then(|list| list.slots().get(place));
                     slot.is_some_and(|slot| slot.frame().is_some())
                 })
@@ -265,7 +279,7 @@ impl<S: Sys> Source<S> {
             return None;
         };
         let (block, place) = BlockNr::of_page(page.nr);
-        page.touched.with(at, |Touched(all), _| {
+        page.touched.with(at, |Touched { all, .. }, _| {
             all.get(&block)?.slots().get(place)?.for_one_more()
         })
     }
@@ -375,7 +389,7 @@ impl<S: Sys> Everybodys<'_, S> {
         brings: Brings<'_, S>,
     ) -> Result<PageRef<S>, Lacks> {
         let (block, place) = BlockNr::of_page(self.nr);
-        self.touched.with(at, |Touched(all), _| {
+        self.touched.with(at, |Touched { all, held }, _| {
             let there = all.get(&block);
             let slot = there.and_then(|list| list.slots().get(place));
             let page = slot.and_then(|slot| slot.for_one_more());
@@ -390,12 +404,17 @@ impl<S: Sys> Everybodys<'_, S> {
             if lacks.page || lacks.block {
                 return Err(lacks);
             }
-            if there.is_none() {
+            let brings_a_list = there.is_none();
+            if brings_a_list {
                 let NewBlock(room, list) = must(brings.block.take(), "it's there");
                 let old = all.insert(room, block, list);
                 check(old.is_none(), "PAGE: a block takes the place of another")
             }
             let page = must(brings.pages.next(), "it's there");
+            let its_list = brings_a_list && !wrong!(AnObjectForgetsItsLists);
+            if let Some(held) = held.as_mut().filter(|_| !wrong!(AnObjectHoldsNothing)) {
+                held.more(Pages(1 + usize::from(its_list)))
+            }
             let slots = all.get_mut(&block).and_then(List::slots_mut);
             let slot = slots.and_then(|slots| slots.get_mut(place));
             Ok(must(slot, "a block has a place for it").begins_with(page))

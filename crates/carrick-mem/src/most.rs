@@ -11,6 +11,9 @@ impl<S: Sys> Memory<S> {
     /// 2. The largest one of the container that uses the most. If a program there is process 1, it's like any other, as on Linux.
     ///    Of two that are as large, the newer one ends: it has done less so far.
     ///
+    /// A container may use the most and have no program that could end: its shared memory [stays](crate::MemObject::zeros) as long as anybody has
+    /// it mapped. Only memories are looked at here, so such a container is passed over, and the next one is chosen.
+    ///
     /// A memory that no program has had yet isn't one of these. Whoever makes it may be the first in line, and nobody would hear that it ends.
     ///
     /// Everybody goes on meanwhile. For each memory this takes the lock on a list of all of them and then the line's, each for a few steps.
@@ -34,6 +37,12 @@ impl<S: Sys> Memory<S> {
                 [all, holds]
             };
             let is_more = most.as_ref().is_none_or(|(most, _)| sizes > *most);
+            if is_more
+                && wrong!(ALargeSumOfNobodyEndsTheChoice)
+                && !space.owners().is_a_programs(at)
+            {
+                return None;
+            }
             if (is_more || wrong!(TheLastOneEnds)) && space.owners().is_a_programs(at) {
                 most = Some((sizes, space.owners().clone()))
             }

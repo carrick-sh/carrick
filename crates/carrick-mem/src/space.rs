@@ -1,8 +1,8 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Map, Mapped, NoMemory, Owners, PageNr, PageRef, Pooled, Ref, Singles, StillHas,
-    Sys, TakeError, Tally, Vacant, Whose,
-    counts::{self, InAList, Named},
+    About, Counted, Map, Mapped, MemObject, NoMemory, Owners, PageNr, PageRef, Pooled, Ref,
+    Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
+    counts::{self, InAList, Named, Names},
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
     list::{List, PageSlot, SLOTS, Turn},
@@ -949,10 +949,10 @@ impl<S: Sys> Layout<S> {
         }
         let old = must(block.settled(), TWO_OWNERS);
         let end = end_of(nr.start(), Pages(SLOTS));
-        let (mut next, mut named) = (Some(nr.start()), Pages(0));
+        let (mut next, mut named) = (Some(nr.start()), Names::NOTHING);
         while let Some(part) = next.and_then(|at| self.part_in(VaRange::up_to(at, end))) {
             let first = place(part.range.start);
-            named.0 += new.names(&old, first..first + part.range.pages.0).0;
+            named = named.and(new.names(&old, first..first + part.range.pages.0));
             next = UserVa::new(part.range.end()).filter(|at| at.get() < end)
         }
         S::count(Count::ListCopied);
@@ -1323,7 +1323,7 @@ impl<S: Sys> Front<S> {
                     check(there.list.is_empty(), OCCUPIED);
                     *there = block;
                     // The list that was ready there.
-                    self.named.fewer(Pages(1))
+                    self.named.fewer(Names::own(Pages(1)))
                 }
                 None => {
                     // It holds what it held.
@@ -1376,7 +1376,7 @@ impl<S: Sys> Front<S> {
             block.list.is_empty() && (!comes_to(old) || wrong!(ABlockGoesBeforeItsPagesCome));
         if goes {
             // Only its list is left.
-            self.named.fewer(Pages(1))
+            self.named.fewer(Names::own(Pages(1)))
         } else {
             self.blocks.insert(room, old, block);
         }
@@ -1442,7 +1442,7 @@ impl<S: Sys> Front<S> {
     }
     /// The block has another list from now on (copying only mapped ranges), so no left-behind pages remain.
     /// It names so many. Returns the old list.
-    fn gets(&mut self, nr: BlockNr, list: List<S>, names: Pages) -> List<S> {
+    fn gets(&mut self, nr: BlockNr, list: List<S>, names: Names) -> List<S> {
         let block = must(self.blocks.get_mut(&nr), NO_SLOT);
         self.named.fewer(block.holds());
         block.names = InAList::has(names);
@@ -1490,11 +1490,11 @@ impl<S: Sys> Front<S> {
             };
         };
         let slots = slots.get_mut(first..);
-        let (mut took, mut held) = (false, Pages(0));
+        let (mut took, mut held) = (false, Names::NOTHING);
         for slot in slots.into_iter().flatten().take(turn.pages.0) {
             S::step();
             if slot.frame().is_some() {
-                held.0 += usize::from(slot.holds_ram());
+                held = held.and(slot.names());
                 Front::replace(slot, PageSlot::empty(), out);
                 took = true
             }
@@ -1508,10 +1508,10 @@ impl<S: Sys> Front<S> {
         must(self.blocks.get(&BlockNr::of(va)), NO_SLOT)
             .names
             .forgets();
-        let new_holds = Pages(new.holds_ram().into());
+        let new_names = new.names();
         let old = mem::replace(self.slot_mut(va), new);
-        self.named.more(new_holds);
-        self.named.fewer(Pages(old.holds_ram().into()));
+        self.named.more(new_names);
+        self.named.fewer(old.names());
         old
     }
     /// Only if no other space has its list. Whoever puts another page there says so: [`puts`](Front::puts).
@@ -1896,11 +1896,23 @@ impl<S: Sys> Space<S> {
     pub fn pages_now(&self) -> Pages {
         self.layout.counts.now()
     }
-    /// All frames that it holds now: its pages with those that have no entry, its lists of them, and its page tables. A page that another
-    /// space has too counts for both, and so does shared memory. An image's page doesn't count, because its frame never comes back.
+    /// How large it is: all frames that it holds now, and each page of shared memory that a program has touched here. A page that another space
+    /// has too counts for both. An image's page doesn't count, because its frame never comes back.
+    ///
+    /// **This tells which memory of a container is the largest.** What a container uses is another number, the one that a [`Walk`](crate::Walk)
+    /// finds. A page of shared memory is once in that, and here in each memory that has it. So nobody adds these up.
     ///
     /// It never waits, and may be old at once.
     pub fn holds(&self) -> Pages {
+        Pages(
+            self.holds_unshared()
+                .0
+                .saturating_add(self.layout.counts.shared().0),
+        )
+    }
+    /// The same without shared memory, which counts where it [is](MemObject::zeros): its pages with those that have no entry, its lists of
+    /// them, and its page tables.
+    pub(crate) fn holds_unshared(&self) -> Pages {
         if wrong!(OnlyWhatHasAnEntryIsHeld) {
             let counts = &self.layout.counts;
             return Pages(counts.now().0.saturating_add(counts.tables().0));
@@ -4353,6 +4365,14 @@ pub struct Mappings<'a, S: Sys> {
     pub notes: &'a mut Notes,
 }
 impl<S: Sys> Mappings<'_, S> {
+    /// New [shared memory](MemObject::zeros). It counts for this space's container.
+    pub fn zeros<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        len: Pages,
+    ) -> Result<Ref<MemObject<S>>, TakeError> {
+        MemObject::zeros(at, len, self.space.is_for())
+    }
     /// The lowest mapping that has a page in `range`, as far as it lies in there.
     pub fn first_in(
         &self,

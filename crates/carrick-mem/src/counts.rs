@@ -15,7 +15,7 @@ use core::{
     array,
     mem::offset_of,
     sync::atomic::{
-        AtomicU16, AtomicU64,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -33,8 +33,10 @@ pub(crate) struct Counts<U: AtomU64> {
     /// there be more than ever.
     most: U,
     /// So many frames are named by the space's lists, or are such a list, less all that came [beside](Counts::beside) others: each of those
-    /// has come into its list too. A page may have no entry, as in a new child, and is held all the same.
+    /// has come into its list too. A page may have no entry, as in a new child, and is held all the same. Shared memory isn't in here.
     named: U,
+    /// So many frames of shared memory are named by the lists. None of them ever comes beside others.
+    shared: U,
     /// So many frames are page tables, with the first one. Only whoever has the list alone makes one or takes one away.
     tables: U,
 }
@@ -45,14 +47,20 @@ impl<U: AtomU64> Counts<U> {
             alone: U::new(0),
             most: U::new(0),
             named: U::new(0),
+            shared: U::new(0),
             tables: U::new(1),
         }
     }
     /// Whoever has the list alone says what it knows, as it lets go of it.
     pub(crate) fn names(&self, named: Named) {
-        self.named.store(named.0, Relaxed)
+        self.named.store(named.own, Relaxed);
+        self.shared.store(named.shared, Relaxed)
     }
-    /// All frames that the space holds now: they come back once it has gone, but for those that others hold too.
+    /// The frames of shared memory that the space's lists name now.
+    pub(crate) fn shared(&self) -> Pages {
+        there(self.shared.load(Relaxed))
+    }
+    /// All other frames that the space holds now: they come back once it has gone, but for those that others hold too.
     pub(crate) fn held(&self) -> Pages {
         let named = self.named.load(Relaxed).wrapping_add(self.beside.sum());
         Pages(there(named).0.saturating_add(self.tables().0))
@@ -60,7 +68,7 @@ impl<U: AtomU64> Counts<U> {
     /// No list is left, and this is what the last one has left behind. For a test build.
     pub(crate) fn check_names_nothing(&self, named: Named) {
         check(
-            named.0.wrapping_add(self.beside.sum()) == 0,
+            named.own.wrapping_add(self.beside.sum()) == 0 && named.shared == 0,
             "PAGE: a space holds other frames than it knows",
         )
     }
@@ -127,31 +135,76 @@ impl<U: AtomU64> Counts<U> {
         }
     }
 }
-/// How many frames a space's lists name and are, less those that came beside others. So it may be less than nothing. Whoever has the lists
-/// alone has it. The number wraps.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Named(u64);
-impl Named {
-    pub(crate) const NOTHING: Named = Named(0);
-    pub(crate) fn more(&mut self, Pages(n): Pages) {
-        self.0 = self.0.wrapping_add(n as u64)
+/// How many frames a list or a part of it names. An image's page is no such frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Names {
+    /// They count for the container of whoever's list it is, as often as somebody names them.
+    pub own: Pages,
+    /// Pages of shared memory. The [object](crate::MemObject) counts them for its container, and each once.
+    pub shared: Pages,
+}
+impl Names {
+    pub(crate) const NOTHING: Names = Names {
+        own: Pages(0),
+        shared: Pages(0),
+    };
+    pub(crate) const fn own(pages: Pages) -> Names {
+        Names {
+            own: pages,
+            ..Names::NOTHING
+        }
     }
-    pub(crate) fn fewer(&mut self, Pages(n): Pages) {
-        self.0 = self.0.wrapping_sub(n as u64)
+    pub(crate) fn and(self, more: Names) -> Names {
+        Names {
+            own: Pages(self.own.0 + more.own.0),
+            shared: Pages(self.shared.0 + more.shared.0),
+        }
     }
 }
-/// How many pages of RAM one list names, if somebody has counted them and none has come or gone since. Only whoever has the list alone
-/// writes a number. Whoever brings a page beside others makes it forget that.
-pub(crate) struct InAList(AtomicU16);
-impl InAList {
-    const NOBODY_KNOWS: u16 = u16::MAX;
-    pub(crate) fn has(n: Pages) -> InAList {
-        let n = u16::try_from(n.0).ok();
-        InAList(AtomicU16::new(must(n, "a list names 512 pages at most")))
+/// How many frames a space's lists name and are, less those that came beside others. So its own may be less than nothing. Whoever has the
+/// lists alone has it. The numbers wrap.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Named {
+    /// Bare: a count of frames that wraps.
+    own: u64,
+    /// Bare: the same, for shared memory.
+    shared: u64,
+}
+impl Named {
+    pub(crate) const NOTHING: Named = Named { own: 0, shared: 0 };
+    pub(crate) fn more(&mut self, n: Names) {
+        self.own = self.own.wrapping_add(n.own.0 as u64);
+        self.shared = self.shared.wrapping_add(n.shared.0 as u64)
     }
-    pub(crate) fn known(&self) -> Option<Pages> {
+    pub(crate) fn fewer(&mut self, n: Names) {
+        self.own = self.own.wrapping_sub(n.own.0 as u64);
+        self.shared = self.shared.wrapping_sub(n.shared.0 as u64)
+    }
+}
+/// What one list [names](Names), if somebody has counted them and none has come or gone since. Only whoever has the list alone
+/// writes a number. Whoever brings a page beside others makes it forget that.
+///
+/// Both numbers are in one word: the upper half is for shared memory.
+pub(crate) struct InAList(AtomicU32);
+impl InAList {
+    const NOBODY_KNOWS: u32 = u32::MAX;
+    pub(crate) fn has(names: Names) -> InAList {
+        let half = |Pages(n)| u16::try_from(n).ok();
+        let both = half(names.shared).zip(half(names.own));
+        let (shared, own) = must(both, "a list names 512 pages at most");
+        let shared = if wrong!(AListForgetsSharedMemory) {
+            0
+        } else {
+            shared
+        };
+        InAList(AtomicU32::new(u32::from(shared) << 16 | u32::from(own)))
+    }
+    pub(crate) fn known(&self) -> Option<Names> {
         let n = self.0.load(Relaxed);
-        (n != InAList::NOBODY_KNOWS).then_some(Pages(n.into()))
+        (n != InAList::NOBODY_KNOWS).then_some(Names {
+            own: Pages((n & 0xffff) as usize),
+            shared: Pages((n >> 16) as usize),
+        })
     }
     pub(crate) fn forgets(&self) {
         if !wrong!(AListKnowsAnOldNumber) {
