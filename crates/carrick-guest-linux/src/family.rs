@@ -1023,9 +1023,7 @@ impl<S: Sys> Known<S> {
                 return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
-                let who = must(self.living(who.pid), "it lives").clone();
-                let batches = who.children.with(at, |all, _| all.next.batch);
-                self.leaving = Some(Leaving::new(who, how, batches))
+                self.begins_to_leave(at, who.pid, how)
             }
         }
         if wrong!(AHelperTellsItsOwnUse)
@@ -1036,6 +1034,13 @@ impl<S: Sys> Known<S> {
         }
         self.goes_on(at, who, &mut hold);
         hold
+    }
+    /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
+    #[inline(never)]
+    fn begins_to_leave(&mut self, at: &mut At<'_, FamilyL>, who: Pid, how: Status) {
+        let who = must(self.living(who), "it lives").clone();
+        let batches = who.children.with(at, |all, _| all.next.batch);
+        self.leaving = Some(Leaving::new(who, how, batches))
     }
     /// The next step of whoever is just leaving.
     fn goes_on(&mut self, at: &mut At<'_, FamilyL>, for_whom: &Member<S>, hold: &mut AHold<S>) {
@@ -1840,6 +1845,22 @@ impl<S: Sys> Member<S> {
     ) -> Result<bool, signal::NotSent> {
         self.sends_as(at, whom, signal, to, Sender::Process(self.pid).into())
     }
+    /// This one gets it, in the caller's hold of the family's lock.
+    // In a function of its own, or its caller would have room for this too in a hold that goes through many processes.
+    #[inline(never)]
+    fn is_told(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        process: Option<&Ref<Process<S>>>,
+        message: Message,
+        needs: signal::Needs,
+        budget: &mut signal::Budget<S>,
+    ) -> Result<Option<signal::Rest<S>>, signal::Unwritten> {
+        if needs == signal::Needs::Room {
+            budget.is_for(self.about.limit(at, Resource::PendingSignals).soft)
+        }
+        self.signals.tells(at, process, message, budget)
+    }
     /// The same, and this is what its receiver hears about who has sent it.
     pub(crate) fn sends_as(
         &self,
@@ -1856,7 +1877,8 @@ impl<S: Sys> Member<S> {
             Whom::One(_) => signal::AtMost::One,
             Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => signal::AtMost::AsManyAsItLooksAt,
         };
-        let needs = signal::Needs::new(signal, from.into());
+        let comes = from.into();
+        let needs = signal::Needs::new(signal, comes);
         let mut budget = signal::Budget::of_one_hold();
         loop {
             budget.renews(at, needs, most, from);
@@ -1886,12 +1908,12 @@ impl<S: Sys> Member<S> {
                         }
                         continue;
                     };
-                    let from = from.into();
-                    let message = Message { signal, to, from };
-                    if needs == signal::Needs::Room {
-                        budget.is_for(member.about.limit(at, Resource::PendingSignals).soft)
-                    }
-                    match (member.signals).tells(at, process, message, &mut budget) {
+                    let message = Message {
+                        signal,
+                        to,
+                        from: comes,
+                    };
+                    match member.is_told(at, process, message, needs, &mut budget) {
                         Ok(None) => {}
                         Ok(Some(rest)) => {
                             return pid.after().map(|next| (next, Some((member.clone(), rest))));
