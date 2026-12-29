@@ -253,11 +253,15 @@ impl Row<'_, '_, '_> {
     ///
     /// Where one of them surely comes first, the program stays in its call until all of them have come. If it left, the
     /// process could be over before the second one, and that one couldn't win any more.
+    ///
+    /// Where nobody knows, a few kills aim at the exit itself. The others come at all moments from the program's last call until it has
+    /// long gone.
     fn the_first_to_end_a_process_wins(&mut self) {
         // Far more than a call takes, and far less than a round may take.
         const MOST: i32 = 1 << 20;
         // How long we wait with our kill. If it's less than 0, the program waits with its exit.
         let mut aim = 0;
+        let mut swept = 0;
         for n in 0..rounds() {
             // Or it would end at its first call.
             self.give_turn_to(NOBODYS);
@@ -268,12 +272,21 @@ impl Row<'_, '_, '_> {
             let here = Cpu::cpu().id.0;
             RUNS_ON.store(here, Relaxed);
             spin_until(|| RUNS_ON.load(Relaxed) != here);
-            let (first, stays) = [
-                (Some(KILLED), WHO_DOESNT),
-                (Some(SEVEN), WHO_EXITS),
-                (None, NOBODY_STAYS),
-            ][n as usize % 3];
-            EXITS_LATER.store((-aim).max(0), Relaxed);
+            let (first, stays) = match n % 8 {
+                0 => (Some(KILLED), WHO_DOESNT),
+                1 => (Some(SEVEN), WHO_EXITS),
+                _ => (None, NOBODY_STAYS),
+            };
+            let aims = matches!(n % 8, 2 | 3);
+            let waits = if first.is_some() {
+                0
+            } else if aims {
+                aim
+            } else {
+                swept = (swept + 1) % 256;
+                swept * 16
+            };
+            EXITS_LATER.store((-waits).max(0), Relaxed);
             HAS_STAYED.store(false, Relaxed);
             WHO_STAYS.store(stays, Release);
             if first != Some(KILLED) {
@@ -282,7 +295,7 @@ impl Row<'_, '_, '_> {
             if first.is_some() {
                 spin_until(|| HAS_STAYED.load(Acquire))
             } else {
-                loiter(aim)
+                loiter(waits)
             }
             process.end(self.at, Kill::Asked);
             process.end(self.at, Kill::OutOfMemory);
@@ -292,7 +305,7 @@ impl Row<'_, '_, '_> {
                 first.map_or([KILLED, SEVEN].contains(&end), |first| end == first),
                 "the first one to end it hasn't won: {end:?}"
             );
-            if first.is_none() {
+            if aims {
                 // The other one comes a bit earlier next time, so they meet on every machine.
                 let bit = aim.abs() / 4 + 16;
                 let (who, next) = if end == KILLED {
