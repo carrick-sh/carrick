@@ -477,6 +477,13 @@ impl<A: Arch> Sys for Real<A> {
             errand.is(what)
         }
     }
+    fn is_about_nothing() {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.was_none()
+        }
+    }
     fn notes(what: Noted) {
         if cfg!(carrick_planted)
             && let Some(errand) = errand::<A>()

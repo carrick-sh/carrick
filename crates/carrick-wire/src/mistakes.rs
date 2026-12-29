@@ -38,6 +38,17 @@ crate::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
         "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
+    /// A refusal by an old entry is no errand, and what it came to stays on the list. The next errand has the same name and may have no such
+    /// place, so a run that is sent there misses it.
+    ARefusalsPlacesStay => ["carrick-ladder threads::an_old_entry_moves_no_name" says "the names of its places with waits"];
+    /// The same, but the table of kinds goes on naming it. A test picks its places from there.
+    AKindKeepsWhatIsTakenBack => ["carrick-ladder threads::an_old_entry_moves_no_name" says "the kinds of its places with waits",
+        "carrick-wire a_refusal_gives_its_name_back" says "how many there are of each kind"];
+    /// The same, but only for the place that stands for any of its kind.
+    AnyMayBeTakenBack => ["carrick-wire a_refusal_gives_its_name_back" says "a kind names a place that nobody has"];
+    /// The errand before a refusal goes on, and counts its places from there on as the refusal did.
+    ARefusalResetsTheSteps => ["carrick-wire a_refusal_gives_its_name_back" says "whose places have which names"];
+
     /// A thread ends its process for want of memory in the middle of a call. The call has no answer, and that is noted as another end.
     OneEndIsNotedTwice => ["carrick-ladder a_clone_may_end_its_caller" says "nobody has said that this may come of it"];
     /// A test wants no time slice to end, and they do. Then a program with one CPU runs another way each time, and a kill may miss its

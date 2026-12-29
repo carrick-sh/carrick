@@ -86,6 +86,10 @@ carrick_wire::mistakes! {
     APlaceIsLeftToChance => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "chance decides about"];
     /// A run doesn't get to its place, and nobody finds that odd.
     AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
+    /// A run has missed its place, and the slices that ended are told as other losses of a CPU.
+    TheLossesAreSwapped => ["carrick-ladder a_miss_says_how_a_cpu_was_lost" says "5 times as its slice ended, and 3 times otherwise"];
+    /// It says 0 and 0 each time, and whoever reads that looks for another cause.
+    ARunNotesNoLoss => ["carrick-ladder a_run_notes_how_it_lost_its_cpu" says "a run has lost its CPU and doesn't note it"];
     /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
     AProgramLosesItsMark => [
         "carrick-ladder each_place_of_threads_may_lack_memory" says "execve_threads-fails-in-turns doesn't go to each place",
