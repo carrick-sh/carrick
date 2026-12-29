@@ -212,7 +212,7 @@ impl Functions {
     fn at(&self, mut at: DebugInfoOffset) -> Option<(String, Option<Line>)> {
         /// More steps than any compiler makes. A damaged file could go round for ever.
         const STEPS: u32 = 8;
-        for _ in 0..STEPS {
+        for _ in 0..if wrong!(NamesTakeOneStep) { 1 } else { STEPS } {
             let (_, unit) = self.units.range(..=at.0).next_back()?;
             let entry = unit.entry(at.to_unit_offset(&unit.header)?).ok()?;
             let unit = UnitRef::new(&self.dwarf, unit);
@@ -292,6 +292,61 @@ mod tests {
         assert_eq!(at(Call::At(border)), ["behind"]);
         assert_eq!(at(Call::At(KernelVa(CODE_AT + 8))), [""; 0]);
     }
+    /// One that was put into another function says whose copy it is, and that one says where it was declared. Only there is the name.
+    #[test]
+    fn a_name_may_be_steps_away() {
+        use gimli::{Encoding, Format, write};
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let mut dwarf = write::Dwarf::new();
+        let unit = write::Unit::new(encoding, write::LineProgram::none());
+        let unit = dwarf.units.add(unit);
+        let unit = dwarf.units.get_mut(unit);
+        let [declared, own, copy] = [(); 3].map(|()| unit.add(unit.root(), DW_TAG_subprogram));
+        for (which, what, value) in [
+            (
+                declared,
+                DW_AT_name,
+                write::AttributeValue::String(b"far".into()),
+            ),
+            (
+                own,
+                DW_AT_specification,
+                write::AttributeValue::UnitRef(declared),
+            ),
+            (
+                copy,
+                DW_AT_abstract_origin,
+                write::AttributeValue::UnitRef(own),
+            ),
+        ] {
+            unit.get_mut(which).set(what, value)
+        }
+        let functions = written(&mut dwarf).expect("a file's names");
+        let unit = functions.units.values().next().expect("one unit");
+        let mut all = unit.entries();
+        let mut name = None;
+        while let Some(one) = all.next_dfs().expect("an entry") {
+            if one.attr(DW_AT_abstract_origin).is_some() {
+                let at = one.offset().to_debug_info_offset(&unit.header);
+                name = functions.at(at.expect("a place"));
+            }
+        }
+        assert_eq!(name, Some(("far".into(), None)), "two steps away");
+    }
+    /// What somebody reads who gets this as a file.
+    fn written(dwarf: &mut gimli::write::Dwarf) -> Result<Functions, gimli::Error> {
+        let mut sections = gimli::write::Sections::new(gimli::write::EndianVec::new(LittleEndian));
+        dwarf.write(&mut sections).expect("a file's names");
+        let read = Dwarf::load(|id| {
+            let bytes = sections.get(id).map_or(&[][..], |section| section.slice());
+            Ok::<_, gimli::Error>(EndianArcSlice::new(Arc::from(bytes), LittleEndian))
+        });
+        Functions::of(Arc::new(read?))
+    }
     /// An arm64 kernel has functions that the compiler made by itself. Its names are good all the same.
     #[test]
     fn only_a_function_of_the_source_needs_a_file() {
@@ -312,14 +367,7 @@ mod tests {
             if is_made {
                 function.set(DW_AT_artificial, write::AttributeValue::Flag(true))
             }
-            let mut sections = write::Sections::new(write::EndianVec::new(LittleEndian));
-            dwarf.write(&mut sections).expect("a file's names");
-            let read = Dwarf::load(|id| {
-                let bytes = sections.get(id).map_or(&[][..], |section| section.slice());
-                Ok::<_, gimli::Error>(EndianArcSlice::new(Arc::from(bytes), LittleEndian))
-            });
-            let functions = read.and_then(|read| Functions::of(Arc::new(read)));
-            functions.and_then(|all| all.lack_a_file())
+            written(&mut dwarf).and_then(|all| all.lack_a_file())
         };
         assert_eq!(lacks(false), Ok(true), "one of the source");
         assert_eq!(lacks(true), Ok(false), "one that the compiler made");

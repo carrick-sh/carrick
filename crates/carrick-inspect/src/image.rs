@@ -92,9 +92,11 @@ impl<'a> KernelImage<'a> {
         let mut hash = Sha256::new();
         hash.update(bytes_of(&machine));
         for (segment, bytes) in loaded(&elf) {
-            hash.update(bytes_of(&segment.physical));
-            hash.update(bytes_of(&segment.address));
-            hash.update(bytes_of(&segment.memory_len));
+            if !wrong!(WhereItGoesDoesntMatter) {
+                hash.update(bytes_of(&segment.physical));
+                hash.update(bytes_of(&segment.address));
+                hash.update(bytes_of(&segment.memory_len));
+            }
             hash.update(bytes_of(&segment.file_len));
             hash.update(bytes.ok_or(BadImage::CutOff)?);
         }
@@ -132,7 +134,7 @@ impl<'a> KernelImage<'a> {
                 let mut there = vec![0; piece.len()];
                 let read = memory.read(at, &Racy::of(&mut there));
                 read.map_err(|why| BadImage::Unreadable(at, why))?;
-                if there != piece {
+                if there != piece && !wrong!(OtherCodeIsOverlooked) {
                     return Err(BadImage::NotInMemory(at));
                 }
                 at = Gpa(at.0.saturating_add(piece.len() as u64));
@@ -207,7 +209,11 @@ pub(crate) mod made {
     }
     /// A kernel with this code and nothing else.
     pub fn kernel(code: [u8; 8]) -> Vec<u8> {
-        let segment = Segment {
+        kernel_with(code, |_| ())
+    }
+    /// The same, if a machine loads it in another way.
+    pub fn kernel_with(code: [u8; 8], other: impl Fn(&mut Segment)) -> Vec<u8> {
+        let mut segment = Segment {
             kind: SegmentKind::LOAD,
             flags: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0),
             offset: FileOffset((size_of::<FileHeader>() + size_of::<Segment>()) as u64),
@@ -217,6 +223,7 @@ pub(crate) mod made {
             memory_len: 8,
             align: 1,
         };
+        other(&mut segment);
         [bytes_of(&header()), bytes_of(&segment), &code].concat()
     }
     /// The same file with names for its functions: where each begins behind [`CODE_AT`], and how long it is.
@@ -270,6 +277,7 @@ pub(crate) mod made {
 #[cfg(test)]
 mod tests {
     use super::{made::*, *};
+    use carrick_elf::Address;
 
     #[test]
     fn another_kernels_file_is_refused() {
@@ -290,6 +298,42 @@ mod tests {
         assert_eq!(named.symbol("begin"), Ok(KernelVa(CODE_AT)));
         assert_eq!(named.physical(KernelVa(CODE_AT + 7)), Some(Gpa(0x1007)));
         assert_eq!(named.physical(KernelVa(CODE_AT + 8)), None);
+    }
+    /// The same bytes at another place are another kernel.
+    #[test]
+    fn where_a_kernel_goes_is_part_of_it() {
+        let id = |file: Vec<u8>| KernelImage::parse(&file).expect("a kernel").id();
+        let ours = id(kernel([0x90; 8]));
+        let others = [
+            |to: &mut Segment| to.physical = Address(0x2000),
+            |to: &mut Segment| to.address = Address(CODE_AT + 0x1000),
+            |to: &mut Segment| to.memory_len = 16,
+        ];
+        for other in others {
+            assert_ne!(ours, id(kernel_with([0x90; 8], other)), "it goes elsewhere");
+        }
+    }
+    /// A file belongs to a machine only if the machine has its code, to the last byte.
+    #[test]
+    fn a_machine_has_one_kernel() {
+        /// What is at 0x1000.
+        struct Code([u8; 8]);
+        impl Memory for Code {
+            fn read(&self, at: Gpa, into: &Racy<'_>) -> Result<(), NotRead> {
+                assert_eq!((at, into.len()), (Gpa(0x1000), 8));
+                into.copy_from(&self.0);
+                Ok(())
+            }
+        }
+        let file = kernel([0x90; 8]);
+        let image = KernelImage::parse(&file).expect("a kernel");
+        assert_eq!(image.is_in(&Code([0x90; 8])), Ok(()));
+        let other = image.is_in(&Code([0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0]));
+        assert_eq!(
+            other,
+            Err(BadImage::NotInMemory(Gpa(0x1000))),
+            "it runs other code"
+        );
     }
     #[test]
     fn a_file_that_is_cut_off_is_no_kernel() {

@@ -79,12 +79,21 @@ impl StackCopy {
             }
         }
         bytes.truncate(len);
+        // Whoever samples keeps many of these, and most stacks are short.
+        if !wrong!(ACopyKeepsItsRoom) {
+            bytes.shrink_to_fit()
+        }
         let from = sp.0;
         Ok(StackCopy { from, bytes })
     }
     fn word(&self, at: u64) -> Option<u64> {
         let skip = at.checked_sub(self.from)?;
         Cursor::starting(&self.bytes, index(skip))?.take()
+    }
+    /// How long it is, and how much room it takes.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.bytes.len(), self.bytes.capacity())
     }
     /// Where a stack pointer may be. The end is one of them: there nothing is left.
     fn may_begin_at(&self, sp: u64) -> bool {
@@ -169,6 +178,9 @@ impl Unwind {
     }
     /// Whether the instruction in front of `at` is a call.
     fn has_a_call_before(&self, at: u64) -> bool {
+        if wrong!(AnybodyMayHaveCalled) {
+            return true;
+        }
         let before = |len: usize| self.instructions(at.checked_sub(len as u64)?, len);
         if self.machine == Machine::AARCH64 {
             let call = before(4).and_then(|bytes| Cursor::new(bytes).take::<u32>());
@@ -194,13 +206,14 @@ impl Unwind {
         let mut calls = Vec::new();
         let mut call = Call::At(registers.pc);
         let end = loop {
-            if calls.len() >= MOST_CALLS {
+            if calls.len() >= MOST_CALLS && !wrong!(AStackMayGoOnForEver) {
                 break StackEnd::Cut(Cut::TooDeep);
             }
             calls.push(call);
             match self.caller(call, &registers, stack, &mut context) {
                 Ok(Some((next, its))) => (call, registers) = (next, its),
                 Ok(None) => break StackEnd::Whole,
+                Err(Cut::OutsideTheStack) if wrong!(ACutStackIsWhole) => break StackEnd::Whole,
                 Err(why) => break StackEnd::Cut(why),
             }
         };
@@ -303,7 +316,10 @@ impl Unwind {
         let was = registers.get(self.stack_pointer());
         // A leaf on arm64 may have no frame of its own. Everybody else has one, so this ends.
         let grows = was.is_none_or(|was| sp > was || (sp == was && stands));
-        if !grows || !stack.may_begin_at(sp) || !sp.is_multiple_of(WORD) {
+        if (!grows && !wrong!(AStackMayGoBack))
+            || !stack.may_begin_at(sp)
+            || !sp.is_multiple_of(WORD)
+        {
             return Err(Cut::OutsideTheStack);
         }
         let next = KernelVa(next);
@@ -356,7 +372,7 @@ impl Unwind {
     /// The System V ABI for x86-64, 3.2.1, and Arm's AAPCS64, 6.1.1.
     fn is_given_back(&self, Register(number): Register) -> bool {
         if self.machine == Machine::AARCH64 {
-            (19..=29).contains(&number)
+            (19..=29).contains(&number) || (wrong!(EveryRegisterComesBack) && number <= 30)
         } else {
             matches!(number, 3 | 6 | 12..=15)
         }
@@ -473,6 +489,51 @@ mod tests {
             end: StackEnd::Whole,
         };
         assert_eq!(found, whole, "its caller is found");
+    }
+    /// What isn't certain ends a stack, and says so.
+    #[test]
+    fn a_stack_that_ends_too_early_is_cut() {
+        let follow = |pc, rbx, words: &[u64]| {
+            let bytes = words.iter().flat_map(bytes_of).copied().collect();
+            let copy = StackCopy { from: STACK, bytes };
+            let found = unwind().follow(&registers(pc, rbx), &copy);
+            (found.calls.len(), found.end)
+        };
+        let cut = |calls, why| (calls, StackEnd::Cut(why));
+        // Where `outer` goes back to would be behind all that somebody has read.
+        let early = follow(BEHIND_THE_POP, STACK + 8, &[BACK]);
+        assert_eq!(
+            early,
+            cut(2, Cut::OutsideTheStack),
+            "nobody has read the rest"
+        );
+        // It would come back to the middle of a call.
+        let nobody = follow(BEHIND_THE_POP, STACK + 8, &[BACK - 2, 0]);
+        assert_eq!(nobody, cut(1, Cut::NoCallThere), "nobody has called it");
+        // `outer`'s frame would begin where `inner`'s did.
+        let back = follow(BEHIND_THE_POP, STACK, &[BACK, 0]);
+        assert_eq!(back, cut(2, Cut::OutsideTheStack), "a stack that goes back");
+        // Each trap came out of another one.
+        let deep = follow(TRAP, 0, &[TRAP; 2 * MOST_CALLS]);
+        assert_eq!(deep, cut(MOST_CALLS, Cut::TooDeep), "it goes on and on");
+    }
+    /// Arm's manual, C6.2, and AAPCS64, 6.1.1.
+    #[test]
+    fn arm64_has_its_own_calls_and_registers() {
+        const BL: u32 = 0x9400_0010;
+        const BLR_X16: u32 = 0xd63f_0200;
+        const RET: u32 = 0xd65f_03c0;
+        let bytes = [BL, BLR_X16, RET].iter().flat_map(bytes_of).copied();
+        let bytes = bytes.collect();
+        let arm = Unwind {
+            machine: Machine::AARCH64,
+            code: vec![Code { from: CODE, bytes }],
+            ..Unwind::without_tables()
+        };
+        let called = [4, 8, 12].map(|skip| arm.has_a_call_before(CODE + skip));
+        assert_eq!(called, [true, true, false], "BL, BLR and RET");
+        let back = (0..=31).filter(|number| arm.is_given_back(Register(*number)));
+        assert!(back.eq(19..=29), "what a function gives back");
     }
     /// A trap out of the kernel goes on with whoever ran there. One out of a program is the first thing in the kernel, and nobody can read
     /// that one's stack.

@@ -19,7 +19,7 @@ pub(crate) struct Links {
 // SAFETY: they are used under the lock of their list.
 unsafe impl Send for Links {}
 impl Links {
-    /// Bare: counts of bytes, both of them.
+    /// In bytes, both of them.
     pub(crate) const BEFORE: usize = offset_of!(Links, before);
     pub(crate) const AFTER: usize = offset_of!(Links, after);
     /// Of a list with nobody in it.

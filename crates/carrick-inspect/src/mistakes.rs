@@ -20,4 +20,46 @@ carrick_wire::mistakes! {
     /// A thread got a CPU while somebody read its stack. What he has is of two moments, and he shows it all the same.
     AThreadThatRanCounts => ["carrick-inspect threads::tests::a_stack_counts_only_if_nobody_was_on_it"
         says "a stack that somebody was on"];
+    /// A thread ends while somebody stands on it, and the list ends there too. Whoever comes behind is missing, and the list is called whole.
+    TheFirstGapIsTheEnd => ["carrick-inspect threads::tests::a_thread_that_ends_is_not_the_lists_end"
+        says "the second one is missing"];
+    /// Another thread has come to the same place. Its stack is shown under the first one's number.
+    WhoeverIsThereNowWillDo => ["carrick-inspect threads::tests::a_place_belongs_to_one_thread"
+        says "somebody else's stack"];
+    /// A stack is followed while its thread runs on it.
+    ARunningThreadHasAStack => ["carrick-inspect threads::tests::each_state_has_its_own_word"
+        says "a stack that is in use"];
+    /// A stack counts if no turn has begun meanwhile, whoever it belongs to now.
+    OnlyTheTurnsCount => ["carrick-inspect threads::tests::a_stack_counts_only_if_nobody_was_on_it"
+        says "only the turns were compared"];
+    /// A thread that only waits for a CPU is said to sleep.
+    EverybodySleeps => ["carrick-inspect threads::tests::each_state_has_its_own_word"
+        says "it is ready"];
+    /// Each copy of a stack keeps the room of the longest one.
+    ACopyKeepsItsRoom => ["carrick-inspect threads::tests::a_copy_has_no_room_to_spare"
+        says "bytes for"];
+    /// Any word on a stack is taken for the place that a call comes back to.
+    AnybodyMayHaveCalled => ["carrick-inspect unwind::tests::a_stack_that_ends_too_early_is_cut"
+        says "nobody has called it"];
+    /// A stack that goes in a ring is followed for ever.
+    AStackMayGoOnForEver => ["carrick-inspect unwind::tests::a_stack_that_ends_too_early_is_cut"
+        says "it goes on and on"];
+    /// A stack ends where nobody has read, and is called whole.
+    ACutStackIsWhole => ["carrick-inspect unwind::tests::a_stack_that_ends_too_early_is_cut"
+        says "nobody has read the rest"];
+    /// A caller's frame may lie below that of the function that it called.
+    AStackMayGoBack => ["carrick-inspect unwind::tests::a_stack_that_ends_too_early_is_cut"
+        says "a stack that goes back"];
+    /// On arm64 each register is taken for one that a function gives back. So a caller's is a number that somebody else left there.
+    EveryRegisterComesBack => ["carrick-inspect unwind::tests::arm64_has_its_own_calls_and_registers"
+        says "what a function gives back"];
+    /// Two kernels of the same bytes are the same one, wherever a machine puts them.
+    WhereItGoesDoesntMatter => ["carrick-inspect image::tests::where_a_kernel_goes_is_part_of_it"
+        says "it goes elsewhere"];
+    /// The machine runs other code than the file has, and nobody says so.
+    OtherCodeIsOverlooked => ["carrick-inspect image::tests::a_machine_has_one_kernel"
+        says "it runs other code"];
+    /// A function that was put into another one twice loses its name.
+    NamesTakeOneStep => ["carrick-inspect names::tests::a_name_may_be_steps_away"
+        says "two steps away"];
 }

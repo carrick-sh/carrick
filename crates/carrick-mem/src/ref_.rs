@@ -376,15 +376,13 @@ impl<T: Pooled> Pool<T> {
 }
 impl<T> Pool<T> {
     /// What a [`ThreadMap`](carrick_wire::ThreadMap) says of a pool that is [`listed`](Pool::listed): where in the pool the list
-    /// is, where the ways are in any links, and how far an object lies behind its own.
-    ///
-    /// Bare: counts of bytes, all of them.
+    /// is, where the ways are in any links, and how far an object lies behind its own. All of them in bytes.
     pub const LIST: usize = offset_of!(Pool<T>, common) + offset_of!(Common, ends);
-    /// Bare: as above.
+    /// As above.
     pub const AFTER: usize = Links::AFTER;
-    /// Bare: as above.
+    /// As above.
     pub const BEFORE: usize = Links::BEFORE;
-    /// Bare: as above.
+    /// As above.
     pub const BEHIND_ITS_LINKS: usize = offset_of!(Listed<T>, inner) + offset_of!(Inner<T>, value);
     /// How many haven't ended. Exact only when every CPU is idle.
     ///

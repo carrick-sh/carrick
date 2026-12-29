@@ -51,13 +51,13 @@ pub struct OffCpu {
 pub enum Waits {
     /// Only for a CPU.
     ForACpu,
-    /// For somebody to wake it.
+    /// For somebody to wake it. A thread that gives its CPU away looks like that too, for the moment between its last instruction and the queue.
     ForAWake,
 }
 /// How the way along the list of threads ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ListEnd {
-    /// At its end.
+    /// At its end: whoever came last is also the last one for the list.
     Whole,
     /// It changed. Whoever comes behind that place wasn't seen.
     Changed,
@@ -121,11 +121,11 @@ impl Threads {
                 all.moved.push(id);
                 continue;
             };
-            if before.id != id {
+            if before.id != id && !wrong!(WhoeverIsThereNowWillDo) {
                 all.moved.push(id);
                 continue;
             }
-            if before.state == self.map.away {
+            if before.state == self.map.away && !wrong!(ARunningThreadHasAStack) {
                 all.away.push(id);
                 continue;
             }
@@ -133,15 +133,21 @@ impl Threads {
             // What the stack says is older than what comes now.
             fence(SeqCst);
             let after = self.seen(memory, links);
-            let (Ok(copy), true) = (copy, after == Ok(before) || wrong!(AThreadThatRanCounts))
-            else {
+            let after = if wrong!(OnlyTheTurnsCount) {
+                let turns = |Seen { turns, .. }| Seen { turns, ..before };
+                after.map(turns)
+            } else {
+                after
+            };
+            let still = after == Ok(before) || wrong!(AThreadThatRanCounts);
+            let (Ok(copy), true) = (copy, still) else {
                 all.moved.push(id);
                 continue;
             };
             let mut registers = Registers::at(self.switched);
             registers.set(self.unwind.stack_pointer(), before.saved.0);
             let stack = self.unwind.follow(&registers, &copy);
-            let waits = if before.state == self.map.queued {
+            let waits = if before.state == self.map.queued && !wrong!(EverybodySleeps) {
                 Waits::ForACpu
             } else {
                 Waits::ForAWake
@@ -166,10 +172,24 @@ impl Threads {
         let kernel = kernel.ok_or(NoWay::NoAddress)?;
         let kernel = received(|to| memory.read(kernel, to)).map_err(NoWay::Memory)?;
         let threads = self.word(memory, KernelVa(kernel), self.map.threads)?;
-        let ends = self.word(memory, KernelVa(threads), self.map.list)?;
-        let mut last = KernelVa(ends);
+        let ends = KernelVa(self.word(memory, KernelVa(threads), self.map.list)?);
+        let mut last = ends;
         loop {
             let next = KernelVa(self.word(memory, last, self.map.after)?);
+            fence(SeqCst);
+            // Whoever leaves the list has nobody behind him either. So the list itself has to say who is its last one.
+            let is_last =
+                next.0 != 0 || self.word(memory, ends, self.map.before)? == the_last_of(into);
+            fence(SeqCst);
+            // Another thread may have come to the same place meanwhile, and be the last one there. It has another number.
+            let is_the_same = match into.last() {
+                Some((links, id)) => self.word(memory, *links, self.map.id)? == id.0,
+                None => true,
+            };
+            let as_it_was = (is_last && is_the_same) || wrong!(TheFirstGapIsTheEnd);
+            if !as_it_was {
+                return Ok(ListEnd::Changed);
+            }
             if next.0 == 0 {
                 return Ok(ListEnd::Whole);
             }
@@ -213,6 +233,11 @@ impl Threads {
     }
 }
 
+/// The last one that was found, as the list's own end has it: 0 if there is none.
+fn the_last_of(found: &[(KernelVa, KernelThread)]) -> u64 {
+    found.last().map_or(0, |(links, _)| links.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +251,7 @@ mod tests {
     const ENDS: u64 = 0xc0;
     const LINKS: u64 = 0x100;
     const STACK: u64 = 0xe00;
+    const TURNS: u64 = PAGE + LINKS + MAP.turns;
     const MAP: ThreadMap = ThreadMap {
         kernel: 0,
         threads: 8,
@@ -239,17 +265,20 @@ mod tests {
         away: 0,
         queued: 2,
     };
-    /// One page with one thread in it, behind four tables. Whoever reads the thread's stack finds it as it was, and right after that the thread
-    /// may get a CPU.
+    /// Where a second thread is, if there is one.
+    const SECOND: u64 = 0x200;
+    /// What the kernel does right after somebody has read a word: it writes these.
+    type Then = (u64, Vec<(u64, u64)>);
+    /// One page with one thread in it, behind four tables.
     struct OneThread {
         bytes: RefCell<Vec<u8>>,
-        gets_a_cpu: bool,
+        then: RefCell<Option<Then>>,
     }
     impl OneThread {
-        fn new(gets_a_cpu: bool) -> OneThread {
+        fn still() -> OneThread {
             let it = OneThread {
                 bytes: vec![0; 0x6000].into(),
-                gets_a_cpu,
+                then: None.into(),
             };
             for (table, next) in [(0x1000 + 256 * 8, 0x2000), (0x2000, 0x3000)] {
                 it.put(table, next | 0b11)
@@ -262,12 +291,30 @@ mod tests {
             it.put(PAGE + kernel + MAP.threads, KERNEL + pool);
             it.put(PAGE + pool + MAP.list, KERNEL + ENDS);
             it.put(PAGE + ENDS + MAP.after, KERNEL + LINKS);
+            it.put(PAGE + ENDS + MAP.before, KERNEL + LINKS);
             it.put(PAGE + LINKS + MAP.before, KERNEL + ENDS);
             it.put(PAGE + LINKS + MAP.id, 7);
             it.put(PAGE + LINKS + MAP.saved, KERNEL + STACK);
             it.put(PAGE + LINKS + MAP.turns, 1);
             it.put(PAGE + LINKS + MAP.state, 1);
             it
+        }
+        /// Whoever reads the word at `at` finds it as it was. Right after that, once, the kernel writes these.
+        fn then(at: u64, writes: &[(u64, u64)]) -> OneThread {
+            let it = OneThread::still();
+            it.changes(at, writes);
+            it
+        }
+        fn changes(&self, at: u64, writes: &[(u64, u64)]) {
+            *self.then.borrow_mut() = Some((at, writes.to_vec()))
+        }
+        /// Adds a second one, with the number 8.
+        fn and_a_second(self) -> OneThread {
+            self.put(PAGE + LINKS + MAP.after, KERNEL + SECOND);
+            self.put(PAGE + SECOND + MAP.before, KERNEL + LINKS);
+            self.put(PAGE + SECOND + MAP.id, 8);
+            self.put(PAGE + ENDS + MAP.before, KERNEL + SECOND);
+            self
         }
         fn put(&self, at: u64, word: u64) {
             let mut bytes = self.bytes.borrow_mut();
@@ -277,12 +324,13 @@ mod tests {
     }
     impl Memory for OneThread {
         fn read(&self, Gpa(at): Gpa, into: &Racy<'_>) -> Result<(), NotRead> {
-            let bytes = self.bytes.borrow().get(at as usize..).map(<[u8]>::to_vec);
-            let bytes = bytes.ok_or(NotRead::NoMemory)?;
-            let bytes = bytes.get(..into.len()).ok_or(NotRead::NoMemory)?;
-            into.copy_from(bytes);
-            if at == PAGE + STACK && self.gets_a_cpu {
-                self.put(PAGE + LINKS + MAP.turns, 2)
+            let bytes = self.bytes.borrow();
+            let there = bytes.get(at as usize..).and_then(|b| b.get(..into.len()));
+            into.copy_from(there.ok_or(NotRead::NoMemory)?);
+            drop(bytes);
+            let now = self.then.borrow_mut().take_if(|(when, _)| *when == at);
+            for (at, word) in now.map(|(_, writes)| writes).unwrap_or_default() {
+                self.put(at, word)
             }
             Ok(())
         }
@@ -302,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_stack_counts_only_if_nobody_was_on_it() {
-        let still = look(&OneThread::new(false));
+        let still = look(&OneThread::still());
         let stack = Stack {
             calls: vec![crate::Call::At(KernelVa(KERNEL))],
             end: StackEnd::Cut(Cut::NoTable),
@@ -315,15 +363,92 @@ mod tests {
         };
         assert_eq!((still.off, still.end), (vec![sleeper], ListEnd::Whole));
 
-        let ran = look(&OneThread::new(true));
+        let ran = look(&OneThread::then(PAGE + STACK, &[(TURNS, 2)]));
         assert_eq!(ran.off, [], "a stack that somebody was on");
         assert_eq!(ran.moved, [KernelThread(7)]);
+        // The turns are the same in each of these, and something else isn't.
+        for (what, now) in [(MAP.id, 9), (MAP.saved, KERNEL + STACK + 8), (MAP.state, 2)] {
+            let other = [(PAGE + LINKS + what, now)];
+            let ran = look(&OneThread::then(PAGE + STACK, &other));
+            assert_eq!(ran.off, [], "only the turns were compared");
+        }
+    }
+    /// Between the list and the thread itself another one has come to the same place.
+    #[test]
+    fn a_place_belongs_to_one_thread() {
+        let other = look(&OneThread::then(TURNS, &[(PAGE + LINKS + MAP.id, 9)]));
+        assert_eq!(other.off, [], "somebody else's stack");
+        assert_eq!(other.moved, [KernelThread(7)]);
+    }
+    #[test]
+    fn each_state_has_its_own_word() {
+        let memory = OneThread::still();
+        memory.put(PAGE + LINKS + MAP.state, MAP.queued);
+        let waits = look(&memory).off.first().map(|thread| thread.waits);
+        assert_eq!(waits, Some(Waits::ForACpu), "it is ready");
+        memory.put(PAGE + LINKS + MAP.state, MAP.away);
+        let all = look(&memory);
+        assert_eq!(all.off, [], "a stack that is in use");
+        assert_eq!(all.away, [KernelThread(7)]);
+    }
+    /// A thread ends while somebody stands on it, and has nobody behind it any more. The other one is still there.
+    #[test]
+    fn a_thread_that_ends_is_not_the_lists_end() {
+        let all = look(&OneThread::still().and_a_second());
+        assert_eq!(
+            (all.off.len() + all.away.len(), all.end),
+            (2, ListEnd::Whole)
+        );
+
+        let leaves = [
+            (PAGE + ENDS + MAP.after, KERNEL + SECOND),
+            (PAGE + SECOND + MAP.before, 0),
+            (PAGE + LINKS + MAP.after, 0),
+            (PAGE + LINKS + MAP.before, 0),
+        ];
+        let memory = OneThread::still().and_a_second();
+        memory.changes(PAGE + LINKS + MAP.id, &leaves);
+        let end = look(&memory).end;
+        assert_eq!(end, ListEnd::Changed, "the second one is missing");
+
+        // Now a new thread gets its place at once, and is the last one of the list.
+        let comes = [
+            (PAGE + LINKS + MAP.id, 9),
+            (PAGE + LINKS + MAP.before, KERNEL + SECOND),
+            (PAGE + SECOND + MAP.after, KERNEL + LINKS),
+            (PAGE + ENDS + MAP.before, KERNEL + LINKS),
+        ];
+        let memory = OneThread::still().and_a_second();
+        memory.changes(PAGE + LINKS + MAP.id, &[leaves, comes].concat());
+        let end = look(&memory).end;
+        assert_eq!(end, ListEnd::Changed, "a new one has the first one's place");
+    }
+    /// The list is a ring, so nobody ever comes to its end. Both of its members have a CPU, so no stack is read.
+    #[test]
+    fn a_list_without_an_end_is_left() {
+        let memory = OneThread::still();
+        memory.put(PAGE + LINKS + MAP.after, KERNEL + ENDS);
+        memory.put(PAGE + LINKS + MAP.before, KERNEL + ENDS);
+        memory.put(PAGE + LINKS + MAP.state, MAP.away);
+        let all = look(&memory);
+        assert_eq!((all.away.len(), all.end), (MOST_THREADS, ListEnd::TooMany));
+    }
+    #[test]
+    fn a_copy_has_no_room_to_spare() {
+        let root = Root {
+            paging: Paging::X86,
+            table: Gpa(0x1000),
+        };
+        let copy = StackCopy::of(&OneThread::still(), root, KernelVa(KERNEL + STACK));
+        let (len, room) = copy.map(|copy| copy.size()).expect("a stack");
+        assert_eq!(len, 0x200);
+        assert!(room < 2 * len, "{room} bytes for {len}");
     }
     /// Whoever is behind a link that leads elsewhere wasn't seen, and that is said.
     #[test]
     fn a_list_that_changes_is_never_whole() {
-        let memory = OneThread::new(false);
-        memory.put(PAGE + LINKS + MAP.after, KERNEL + ENDS);
+        let memory = OneThread::still();
+        memory.put(PAGE + LINKS + MAP.after, KERNEL + 0x300);
         let all = look(&memory);
         assert_eq!((all.off.len(), all.end), (1, ListEnd::Changed));
         memory.put(PAGE + LINKS + MAP.after, KERNEL + 0x1000);
