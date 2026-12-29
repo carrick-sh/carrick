@@ -345,7 +345,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             }
         })
     }
-    #[cfg(carrick_planted)]
+    /// Where it waits, or has waited last. Null if it never has.
     pub(crate) fn home(&self) -> *const Gate<T, L, P> {
         self.place.home()
     }

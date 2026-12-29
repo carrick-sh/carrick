@@ -34,6 +34,7 @@ pub mod mistakes;
 mod node;
 mod on_cpu;
 mod platform;
+mod timer;
 mod word;
 
 pub use drain::*;
@@ -43,6 +44,7 @@ pub use lock::*;
 pub use node::*;
 pub use on_cpu::*;
 pub use platform::*;
+pub use timer::*;
 pub use word::*;
 
 pub use carrick_wire::Ticks;

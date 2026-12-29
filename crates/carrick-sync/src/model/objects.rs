@@ -28,6 +28,7 @@ scenarios! {
     object_moves_between_gates = moves_between_gates(), None;
     object_timer = timer(), None;
     object_timer_set_again_as_it_fires = timer_set_again(), None;
+    object_timer_moves_to_another_clock = timer_moves(), None;
     clock_says_what_is_next = clock_says_what_is_next(), None;
     clock_says_that_there_is_an_earlier_time = clock_says_that_there_is_an_earlier_time(), None;
     clock_never_goes_back = clock_never_goes_back(), None;
@@ -434,6 +435,81 @@ fn timer_set_again<const SHIPS: bool>() {
     time(&timer, &w, 9);
     let last = timer.set.with(&mut top(), |s, _| s.fired.pop());
     assert_eq!(last, Some(9));
+}
+
+/// One that rings, and is set again only when somebody has heard it, as an interval timer of Linux's.
+struct Bell<const SHIPS: bool> {
+    timer: crate::Timer<Loom<SHIPS>>,
+    set: Locked<Setting, MembersL, Loom<SHIPS>>,
+    /// The hardware's.
+    now: AtomicU32,
+}
+impl<const SHIPS: bool> Observer<Clock> for Bell<SHIPS> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
+        this.set.with(at, |s, _| {
+            let now = this.now.load(SeqCst);
+            if s.when.is_some_and(|w| now >= w) {
+                s.fired.extend(s.when.take())
+            }
+        })
+    }
+}
+impl<const SHIPS: bool> Bell<SHIPS> {
+    fn rings_at(this: &Ref<Self>, when: Option<u32>) {
+        this.set.with(&mut top(), |s, at| {
+            s.when = when;
+            match when {
+                Some(when) => crate::Timer::set(at, this, |b: &Self| &b.timer, Ticks(when.into())),
+                None => this.timer.stop(at),
+            }
+        })
+    }
+    /// All that it has rung for, in that order.
+    fn rang(&self) -> Vec<u32> {
+        self.set.with(&mut top(), |s, _| s.fired.clone())
+    }
+}
+/// It rings for 5 at the first CPU, whose call may be late. Meanwhile it is set to 6 on the second one, and that has come too. So the late call may
+/// find a new time that has come, and rings for that. Whoever hears it sets it again, at the first CPU. Then it is stopped from the second.
+fn timer_moves<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let bell = Ref::new(Bell::<SHIPS> {
+        timer: crate::Timer::new(),
+        set: Locked::new(Setting::default()),
+        now: AtomicU32::new(0),
+    });
+    // It has never been at a clock.
+    Bell::rings_at(&bell, None);
+    Bell::rings_at(&bell, Some(5));
+    let second = go!([w, bell] {
+        has_the_second_clock();
+        Bell::rings_at(&bell, Some(6));
+        bell.now.store(6, SeqCst);
+        w.clock(1).tick(&mut top(), Ticks(6));
+        drain()
+    });
+    bell.now.fetch_max(5, SeqCst);
+    w.clock(0).tick(&mut top(), Ticks(5));
+    drain();
+    if !bell.rang().is_empty() {
+        Bell::rings_at(&bell, Some(9))
+    }
+    join(second);
+    let rang = bell.rang();
+    assert!(
+        [&[][..], &[5], &[6], &[5, 6]].contains(&&rang[..]),
+        "it rang for a time that was gone: {rang:?}"
+    );
+    let last = go!([bell] {
+        has_the_second_clock();
+        Bell::rings_at(&bell, None)
+    });
+    join(last);
+    bell.now.store(9, SeqCst);
+    w.clock(0).tick(&mut top(), Ticks(9));
+    drain();
+    assert_eq!(bell.rang(), rang, "it was stopped, and rang")
 }
 
 /// The alarm is set for the earliest deadline that is left, not for the oldest wait.
