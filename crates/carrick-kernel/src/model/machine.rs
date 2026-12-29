@@ -273,6 +273,10 @@ pub fn runs<const SHIPS: bool>(me: Current<'static, Loom<SHIPS>>) {
 pub fn faults<const SHIPS: bool>(note: &'static Note<Loom<SHIPS>>) {
     NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
 }
+/// Whether it sees to one.
+pub fn has_a_fault() -> bool {
+    NOTE.with(|note| !note.get().is_null())
+}
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
     ON_COUNT.with(|slot| slot.set(f))
