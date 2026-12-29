@@ -89,20 +89,9 @@ unsafe fn wait_parent_signal(expected: i32, empty: &libc::sigset_t) {
 }
 
 unsafe fn run_setup_vfork() {
-    let stack = libc::mmap(
-        core::ptr::null_mut(),
-        SETUP_STACK_SIZE,
-        libc::PROT_READ | libc::PROT_WRITE,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    assert_ne!(stack, libc::MAP_FAILED);
     let mut args = CloneArgs {
         flags: CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND,
         exit_signal: libc::SIGCHLD as u64,
-        stack: stack as u64,
-        stack_size: SETUP_STACK_SIZE as u64,
         ..CloneArgs::default()
     };
     let child = must(clone3(&mut args));
@@ -111,7 +100,6 @@ unsafe fn run_setup_vfork() {
     }
     let st = Child::of(child as i32).ended();
     assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
-    must(libc::munmap(stack, SETUP_STACK_SIZE));
 }
 
 unsafe fn run_exit_case(flags: u64, signal: i32, empty: &libc::sigset_t) {
