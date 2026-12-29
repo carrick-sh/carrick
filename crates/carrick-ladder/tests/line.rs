@@ -318,8 +318,8 @@ fn each_name_in_the_note_is_a_personality() {
         );
         let machine = machine();
         for personality in named {
-            // It is no program for either of them.
-            let nothing = LaunchSpec::new(personality, vec![0; 257]);
+            // Longer than a toy may be, and no program of Linux's.
+            let nothing = LaunchSpec::new(personality, vec![0; MAX_CODE + 1]);
             let why = machine.run(nothing).expect("a launch").wait();
             let is_there = matches!(why, Err(Error::NotStarted(StartError::BadProgram)));
             assert!(
