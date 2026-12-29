@@ -6,10 +6,10 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
-    Transfer, UserRange, Whose,
+    AccessError, Bytes, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -19,6 +19,7 @@ use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, 
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
+    num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
     sync::atomic::Ordering::{Relaxed, SeqCst},
@@ -460,6 +461,46 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// Goes over a long range of the program's in portions of so many bytes, the last one of what is left. It [breathes](Cx::breathe)
+    /// between two of them, so others have their turn and a kill ends it there. `each` has let go of every lock by then: it can't
+    /// keep one, because `breathe` needs the token.
+    ///
+    /// Bare: a count of bytes.
+    pub fn in_portions<E: From<Killed>>(
+        &mut self,
+        range: UserRange,
+        portion: NonZeroUsize,
+        mut each: impl FnMut(&mut Self, UserRange) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut rest = range;
+        while !rest.is_empty() {
+            let some = rest.len().min(portion.get());
+            let (part, later) = must(rest.split_at(some), "it's no longer than the rest");
+            each(self, part)?;
+            rest = later;
+            if !rest.is_empty() && !wrong!(PortionsNeverBreathe) {
+                self.breathe()?
+            }
+        }
+        Ok(())
+    }
+    /// These bytes of the calling program's memory, at most as many as [`Bytes`] can hold. Each is copied once, a page's worth at
+    /// a time, with [`in_portions`](Cx::in_portions).
+    ///
+    /// Another thread may change the memory meanwhile. Then the copy has some of each. Whoever checks it checks the copy, and never
+    /// reads the program's memory a second time.
+    ///
+    /// All the room is there before the first byte, and lies in one piece. Without it this says
+    /// [`NoMemory`](AccessError::NoMemory), and also if a page of the program's own finds none. The caller can't tell the two apart.
+    pub fn bytes_from(&mut self, from: UserRange) -> Result<Bytes<S>, AccessError> {
+        const PORTION: NonZeroUsize = NonZeroUsize::new(PAGE).unwrap();
+        let room = Unfilled::new(&mut self.at, from.len());
+        let mut all = room.map_err(|NoMemory| AccessError::NoMemory)?;
+        self.in_portions(from, PORTION, |cx, part| {
+            all.take(&mut cx.at, &cx.me, &cx.space, part)
+        })?;
+        Ok(must(all.filled(), "each portion has come"))
     }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).

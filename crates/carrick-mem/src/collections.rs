@@ -7,12 +7,12 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    NoMemory, Pooled, Ref, Sys,
+    AccessError, NoMemory, Pooled, Ref, Space, Sys, Transfer, UserRange,
     frames::NotAtOnce,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Current, Drain, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -692,5 +692,57 @@ impl<S: Sys> Deref for Bytes<S> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+/// Room for [`Bytes`] that come from a program in portions. It is there before the first of them, and goes back if they don't all
+/// come. Nobody can read any of them before they are all there: this has no way to, and only [`filled`](Unfilled::filled) gives the
+/// `Bytes`.
+pub struct Unfilled<S: Sys> {
+    bytes: Array<u8, S>,
+    /// Bare: a count of bytes, all that there will be.
+    want: usize,
+}
+impl<S: Sys> Unfilled<S> {
+    /// Refuses more than [`Bytes`] can hold before it takes anything.
+    ///
+    /// Bare: a count of bytes.
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, want: usize) -> Result<Self, NoMemory> {
+        let mut bytes = Array::new();
+        bytes.reserve(at, want)?;
+        Ok(Unfilled { bytes, want })
+    }
+    /// The next bytes, copied once. [`AccessError::Fault`] counts all that came before the page too, also in earlier portions.
+    pub fn take<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &Space<S>,
+        portion: UserRange,
+    ) -> Result<(), AccessError> {
+        let before = self.bytes.len;
+        let all = before.checked_add(portion.len());
+        let all = must(
+            all.filter(|all| *all <= self.want),
+            "more bytes than there is room for",
+        );
+        // SAFETY: there is room for so many behind the others, and nobody has a reference to it.
+        let to = unsafe { Racy::new(self.bytes.first.add(before), portion.len()) };
+        let done = Transfer::new(from, portion).get(at, me, &to);
+        done.map_err(|why| {
+            if let AccessError::Fault { done } = why
+                && !wrong!(OnlyTheLastPortionCounts)
+            {
+                let done = before.saturating_add(done);
+                return AccessError::Fault { done };
+            }
+            why
+        })?;
+        self.bytes.len = all;
+        Ok(())
+    }
+    /// `None` if they aren't all there yet.
+    pub fn filled(self) -> Option<Bytes<S>> {
+        let filled = self.bytes.len == self.want || wrong!(AnUnfilledOneIsGivenOut);
+        filled.then_some(Bytes { bytes: self.bytes })
     }
 }
