@@ -12,8 +12,8 @@ use super::{
 use carrick_arch::UserVa;
 use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status,
-    ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
+    AtItsParentsEnd, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, ThreadName, Tid,
+    ToGroup, WaitOptions, Whom, Word, Worker,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
