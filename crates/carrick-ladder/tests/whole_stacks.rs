@@ -1,4 +1,4 @@
-//! What the host's own looks at a kernel say (#5429): where its threads sleep, and who waits for the kernel's one lock.
+//! What the host's own looks at a kernel say (#5429): where its threads sleep, what a place in it is called, and who waits for the kernel's one lock.
 //!
 //! The kernel here is the one with the toy in it, and its file has all names in it.
 #![cfg(any(
@@ -8,14 +8,25 @@
 ))]
 use carrick::{Inside, LaunchSpec, Machine, System};
 use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as, build_kernel_with_names};
-use carrick_inspect::{Gpa, KernelImage, Named, Names, StackEnd, Threads, Waits};
+use carrick_elf::Elf;
+use carrick_inspect::{
+    Call, Gpa, KernelImage, KernelVa, Line, Named, Names, StackEnd, Threads, Waits,
+};
 use carrick_ladder::{
     run::{until, watched, within},
     toy::TOY,
 };
 use carrick_look::{Look, Looker, Running, State};
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, LazyLock},
+};
 
+const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
+    carrick_elf::Machine::X86_64
+} else {
+    carrick_elf::Machine::AARCH64
+};
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(30);
 static KERNEL: LazyLock<Vec<u8>> =
@@ -129,6 +140,38 @@ fn a_turn_on_a_cpu_leaves_a_trace() {
         );
         drop(program);
     })
+}
+/// The compiler mixes code of several functions, and a line may be another file's than the function that it stands in. All functions here are of one
+/// module, by the linker's names for them, so all of them stand in its file.
+#[test]
+fn each_function_has_one_file() {
+    /// As the linker writes `carrick_guest_linux::args::`.
+    const MODULE: &[u8] = b"_ZN19carrick_guest_linux4args";
+    const FILE: &str = "carrick-guest-linux/src/args.rs";
+    let kernel = "carrick-kernel-linux";
+    let kernel = build_kernel_with_names("release", kernel, kernel);
+    let elf = Elf::parse(&kernel, OURS).expect("a kernel");
+    let names = KernelImage::parse(&kernel).and_then(|image| Names::of(&image));
+    let names = names.expect("its names");
+    let (mut others, mut mixed) = (BTreeSet::new(), 0);
+    for (symbol, _) in elf.symbols().filter(|(_, name)| name.starts_with(MODULE)) {
+        for at in symbol.at.0..symbol.at.0 + symbol.len {
+            let mut functions = names.at(Call::At(KernelVa(at)));
+            // The others have been put into this one.
+            let Some(own) = functions.pop() else { continue };
+            let elsewhere =
+                |line: &Line| own.declared.as_ref().is_some_and(|d| d.file != line.file);
+            mixed += usize::from(own.line.as_ref().is_some_and(elsewhere));
+            if !own.is_in(FILE) {
+                others.insert(own.to_string());
+            }
+        }
+    }
+    assert_eq!(others, BTreeSet::new(), "in which files one function is");
+    assert!(
+        mixed > 0,
+        "no line is another file's, so this test sees nothing"
+    );
 }
 /// A shipped kernel has no names in its file. The one with names is built apart, and it has to be the same kernel, or each address would mean
 /// something else.

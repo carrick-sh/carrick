@@ -160,14 +160,14 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     builds(profile, package, program, None)
 }
 /// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
-/// lines. A machine loads the same bytes from both files. That's not so if the flags stand in a profile, or with all of the types: the
+/// lines. `limited` and not only line tables, or nobody could say in which file a function stands. A machine loads the same bytes from both files. That's not so if the flags stand in a profile, or with all of the types: the
 /// compiler makes other code then.
 pub fn build_kernel_with_names(profile: &str, package: &str, program: &str) -> Vec<u8> {
     builds(profile, package, program, Some("names"))
 }
 const NAMES: [&str; 3] = [
     "-Cforce-unwind-tables=yes",
-    "-Cdebuginfo=line-tables-only",
+    "-Cdebuginfo=limited",
     "-Cstrip=none",
 ];
 /// `apart` is a folder of its own, for a kernel with [`NAMES`]. Beside the ordinary one, each would throw away what the other has built.

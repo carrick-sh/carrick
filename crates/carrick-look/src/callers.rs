@@ -168,6 +168,7 @@ mod tests {
         let of = |function: &str| {
             Lock::of(&Named {
                 function: function.into(),
+                declared: None,
                 line: None,
             })
         };
