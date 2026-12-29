@@ -397,6 +397,8 @@ impl<S: Sys> About<S> {
     }
     /// The limit is this from now on. Gives back what it was before.
     ///
+    /// It looks and writes in one hold. If another call came in between, a hard limit that this one has lowered could go up again.
+    ///
     /// Whatever a program sets has to hold. So as long as [`nobody_holds_it`], a change isn't written.
     pub(crate) fn limits(
         &self,
@@ -404,8 +406,10 @@ impl<S: Sys> About<S> {
         what: Resource,
         new: Rlimit,
     ) -> Result<Rlimit, Stays> {
+        let looked = wrong!(ALimitIsWrittenInAHoldOfItsOwn).then(|| self.limit(at, what));
+        S::before_a_limit_changes();
         self.limits.with(at, |held, _| {
-            let old = held.0.of(what);
+            let old = looked.unwrap_or(held.0.of(what));
             old.may_become(new).map_err(Stays::Refused)?;
             if new != old && nobody_holds_it(what, new) {
                 return Err(Stays::Unwritten);

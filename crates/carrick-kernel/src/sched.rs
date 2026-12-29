@@ -437,6 +437,10 @@ impl<A: Arch> Sys for Real<A> {
     fn after_the_last_count() {
         A::after_the_last_count()
     }
+    #[inline]
+    fn before_a_limit_changes() {
+        A::before_a_limit_changes()
+    }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
     }

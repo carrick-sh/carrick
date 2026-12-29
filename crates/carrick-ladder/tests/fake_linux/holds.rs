@@ -118,3 +118,53 @@ fn a_thread_goes_by_the_limit_that_another_one_has_set() {
         "a thread goes by the limit that another one has set: {news:?}"
     )
 }
+/// Two threads set the same limit at the same time. The hard one is 100, and one thread is about to make that 50. The other one makes it 10
+/// before. So the first one is refused, and 10 it stays: getrlimit(2) says that whoever has no privilege can only lower a hard limit.
+#[test]
+fn a_hard_limit_never_goes_up_again() {
+    const FIFTY: u32 = TAKES + 0x40;
+    let mut all = Family::new();
+    let lowers = all.here();
+    all.comes_to(SECOND);
+    all.puts(&[10, 10]);
+    all.does(limit(NOFILE, TAKES, 0));
+    all.leaves();
+    let begins = all.here();
+    all.puts(&[100, 100]);
+    all.does(limit(NOFILE, TAKES, 0));
+    let fifty = [FIFTY, FIFTY + 8].map(|at| Step::Store(at.into(), 50));
+    all.0.extend(fifty);
+    all.adds(lowers, 2, NUMBER);
+    all.comes_to(FIRST);
+    all.asks(limit(NOFILE, FIFTY, 0), Errno::EPERM.into());
+    all.does(limit(NOFILE, 0, GIVES));
+    all.finds(&[10, 10]);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("holds::a_hard_limit_never_goes_up_again", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let is_there = held.iter().find(|(_, at)| *at == FIRST);
+        let (late, _) = *is_there.expect("one is about to call");
+        host.hold_limits(late);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert!(host.is_about_to_change_a_limit(late), "it's in its call");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        assert_eq!(held.len(), 1, "the other one is done: {held:x?}");
+        host.let_go_limits(late);
+        slow.serve(&mut host, |_, _| ());
+        let news = &slow.news;
+        assert_eq!(
+            news.last(),
+            Some(&(1, EXITED)),
+            "a hard limit has gone up again"
+        );
+        stop(host)
+    })
+}
