@@ -537,7 +537,7 @@ impl<P: Platform> Word<P> {
     pub(crate) unsafe fn left(&self, place: NonNull<dyn Look>) {
         // SAFETY: the caller's.
         let before = unsafe { place.as_ref().is_free() };
-        if wrong!(OldPlacesStay) {
+        if before.is_none() && wrong!(OldPlacesStay) {
             return;
         }
         check(

@@ -181,12 +181,12 @@ carrick_wire::mistakes! {
         says "I6: a waiter went away while it was in a queue"];
     /// A watch has something as it joins, and the wait forgets that it has joined it.
     AReadyWatchIsntRemembered => ["carrick-sync model::threads::many::own_gate_beside_a_ready_watch"
-        says "I3: a wait has joined a place that its word doesn't know"];
+        says "I6: a wait leaves a place that it doesn't have"];
     /// One watch is listed twice, and nobody looks whether the wait has it already.
-    NobodyNoticesASecondListing => ["carrick-sync model::threads::many::one_watch_twice"
+    NobodyNoticesASecondListing => ["carrick-sync model::threads::stops::many::one_watch_twice"
         says "I6: a place joined two queues"];
     /// A watch forgets its old result before anybody looks whether the wait has it already. By then a grant may be writing there.
-    ASecondListingForgetsTheFirst => ["carrick-sync model::threads::many::one_watch_granted_and_listed_again"
+    ASecondListingForgetsTheFirst => ["carrick-sync model::threads::stops::many::one_watch_granted_and_listed_again"
         says "Causality violation: Concurrent"];
     /// The set is asked for each watch once more, to leave it.
     TheSetIsAskedAgain => ["carrick-sync model::threads::many::a_set_gives_another_watch"

@@ -22,6 +22,8 @@ use core::{
 };
 
 #[cfg(test)]
+mod holds;
+#[cfg(test)]
 pub(crate) mod looks;
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
@@ -1961,8 +1963,6 @@ pub trait Watched<P: Platform>: sealed::Watched<P> {}
 impl<T: State, L: Spin, P: Platform> Watched<P> for Watch<'_, T, L, P> {}
 mod sealed {
     use super::*;
-    #[cfg(carrick_planted)]
-    use crate::word::Look;
     /// What a wait does with a watch of its set.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Joins {
@@ -1984,9 +1984,9 @@ mod sealed {
         ) -> bool;
         /// Drops a result that nobody fetched.
         fn forget(self: Pin<&Self>);
-        /// Its place, for a mistake that asks a set twice.
+        /// Leaves by itself, for a mistake that asks a set twice.
         #[cfg(carrick_planted)]
-        fn look(self: Pin<&Self>) -> ptr::NonNull<dyn Look>;
+        fn leaves(self: Pin<&Self>, at: &mut At<'_, ChangeL>, me: &Current<'_, P>) -> bool;
     }
 }
 use sealed::Joins;
@@ -2030,8 +2030,8 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
         unsafe { place.inner(|i| i.got = None) }
     }
     #[cfg(carrick_planted)]
-    fn look(self: Pin<&Self>) -> ptr::NonNull<dyn crate::word::Look> {
-        ptr::NonNull::from(self.place().get_ref())
+    fn leaves(self: Pin<&Self>, at: &mut At<'_, ChangeL>, me: &Current<'_, P>) -> bool {
+        leaves(me, self.place(), at).is_some()
     }
 }
 
@@ -2087,8 +2087,8 @@ impl<P: Platform, A: Watched<P>, B: Watched<P>> sealed::Watched<P> for Either<A,
         self.watch::<P>().forget()
     }
     #[cfg(carrick_planted)]
-    fn look(self: Pin<&Self>) -> ptr::NonNull<dyn crate::word::Look> {
-        self.watch::<P>().look()
+    fn leaves(self: Pin<&Self>, at: &mut At<'_, ChangeL>, me: &Current<'_, P>) -> bool {
+        self.watch::<P>().leaves(at, me)
     }
 }
 /// What has ended a [`wait_or_any`](Gate::wait_or_any).
@@ -2237,12 +2237,16 @@ impl<H: MayWaitForever, P: Platform> Others<H, P> for Among<'_, P> {
             } else {
                 joined.saturating_sub(left).saturating_sub(1)
             };
-            let place = must(me.word().last(), LOST);
             #[cfg(carrick_planted)]
-            let place = match self.0.nth(nth) {
-                Some(watch) if wrong!(TheSetIsAskedAgain) => watch.look(),
-                _ => place,
-            };
+            if wrong!(TheSetIsAskedAgain)
+                && let Some(watch) = self.0.nth(nth)
+            {
+                if watch.leaves(&mut at, me) {
+                    won = Some(nth)
+                }
+                continue;
+            }
+            let place = must(me.word().last(), LOST);
             // SAFETY: this thread has joined it, and the set is borrowed and its watches are pinned, so it's there.
             let has_won = unsafe {
                 let has_won = place.as_ref().leave(&mut at);
