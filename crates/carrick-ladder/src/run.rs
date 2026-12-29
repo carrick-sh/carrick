@@ -6,7 +6,7 @@ use crate::{
         Case, Files, Finds, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought,
         committed_bytes, named,
     },
-    toy::TOY,
+    toy::{TOY, TOY_WITH_A_CLOCK},
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
 use carrick_elf::{
@@ -104,6 +104,7 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
             linux(features, image, spec.name, args)
         }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
+        ProgramKind::ToyWithAClock => with_output(LaunchSpec::new(TOY_WITH_A_CLOCK, file)),
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }

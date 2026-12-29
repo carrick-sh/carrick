@@ -1,11 +1,11 @@
 //! Kernel stacks. Some stay when nobody has them, and are used again. The frames of the others go back.
 use crate::{
-    NoMemory, Sys,
+    NoMemory, Sys, TakeError,
     frames::{Run, gives_soon, may_run_out},
     free_list::FreeList,
 };
 use carrick_arch::{Arch, Flush, Frame, Gpa, KernelStack, PAGE, StackUse};
-use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MayAllocate};
+use carrick_sync::{At, Drain, HeapL, Hears, Law, Level, Locked, MayAllocate};
 use carrick_wire::{Count, check, must, wrong};
 use core::{array, ptr::NonNull, slice};
 
@@ -170,7 +170,7 @@ impl<S: Sys> Stacks<S> {
         })
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
-    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, TakeError> {
         may_run_out::<S>()?;
         let spare = self.free.with(at, |free, _| {
             let spare = free.spare.pop()?;
@@ -189,16 +189,16 @@ impl<S: Sys> Stacks<S> {
         S::count(Count::StackOut);
         Ok(stack)
     }
-    fn map<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    fn map<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, TakeError> {
         let frames = &S::memory().frames;
         // All of it before the place is taken, so that only a stack has one.
         let pages: [Run<S>; KernelStack::PAGES] = [
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
         ];
-        let table = frames.take_run(at, 0)?;
+        let table = frames.take_run(at, 0, Hears::EachKill)?;
         let place = self.free.with(at, |free, _| {
             let place = free.places.take(S::A::STACKS)?;
             free.out += 1;
@@ -208,7 +208,7 @@ impl<S: Sys> Stacks<S> {
             if wrong!(NoPlaceKeepsTheFrames) {
                 pages.into_iter().for_each(|page| _ = page.into_first());
             }
-            return Err(NoMemory);
+            return Err(NoMemory.into());
         };
         let pages = pages.map(Run::into_first);
         // SAFETY: the place is ours. If it had a stack, `unmap` has flushed. The frames are new.

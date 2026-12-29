@@ -7,6 +7,7 @@ use crate::{
     about::{EVERYBODY, Memory},
     args::{CloneAsked, PlaceOfCloneRecord},
     arguments,
+    descriptors::NoChange,
     family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
     memory, rseq,
@@ -20,7 +21,7 @@ use carrick_linux_abi::{
     ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions,
     WaitStatus, WaitidOptions, WaitsFor, Whom,
 };
-use carrick_mem::{NoFork, NoMemory, Ref, Sys};
+use carrick_mem::{NoFork, NoMemory, Ref, Sys, TakeError};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 
@@ -71,9 +72,25 @@ impl From<Killed> for Early {
         Early::Dying
     }
 }
+impl From<TakeError> for Early {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
+    }
+}
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Errno::ENOMEM.into()
+    }
+}
+impl From<NoChange> for Early {
+    fn from(why: NoChange) -> Self {
+        match why {
+            NoChange::Refused(why) => why.into(),
+            NoChange::Killed(why) => why.into(),
+        }
     }
 }
 impl From<NoFork> for Early {
@@ -88,6 +105,7 @@ impl From<NoFork> for Early {
 fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Early {
     match why {
         NoChild::NoMemory => NoMemory.into(),
+        NoChild::Killed(why) => why.into(),
         NoChild::NoNumber => Errno::EAGAIN.into(),
         NoChild::Signal => signal::comes_first(cx, me),
     }

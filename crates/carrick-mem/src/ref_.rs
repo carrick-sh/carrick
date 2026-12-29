@@ -4,13 +4,13 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    NoMemory, Sys,
+    Sys, TakeError,
     frames::on_its_way,
     heap::Size,
     live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Hears, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -59,7 +59,7 @@ impl<T: Pooled> Ref<T> {
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,
         v: T,
-    ) -> Result<Ref<T>, NoMemory> {
+    ) -> Result<Ref<T>, TakeError> {
         Self::made(at, pool, move || v, |_| ())
     }
     /// As [`new`](Ref::new), for a large object (STACK). `make` runs only once there is room. `fill` then has the object where it
@@ -69,7 +69,7 @@ impl<T: Pooled> Ref<T> {
         pool: &'static Pool<T>,
         make: impl FnOnce() -> T,
         fill: impl FnOnce(&mut T),
-    ) -> Result<Ref<T>, NoMemory> {
+    ) -> Result<Ref<T>, TakeError> {
         let pool = &pool.common;
         let piece = match (pool.take)(&mut at.lend(), pool.size) {
             Ok(piece) => piece,
@@ -236,7 +236,7 @@ struct Common {
     size: Size,
     list: Lists,
     /// From the heap of [`Sys::memory`], at the latest level at which whoever finds none may look for pages that nobody has used.
-    take: fn(&mut At<'_, ChangeL>, Size) -> Result<NonNull<u8>, NoMemory>,
+    take: fn(&mut At<'_, ChangeL>, Size) -> Result<NonNull<u8>, TakeError>,
     /// Back to it, at a drain point.
     give: unsafe fn(&mut At<'_, Drain>, NonNull<u8>, Size),
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
@@ -250,7 +250,10 @@ impl Common {
             list,
             take: |at, size| {
                 let memory = S::memory();
-                Ok(memory.heap.take(at, &memory.frames, size)?.into_raw())
+                Ok(memory
+                    .heap
+                    .take(at, &memory.frames, size, Hears::EachKill)?
+                    .into_raw())
             },
             give: |at, piece, size| {
                 // SAFETY: the caller's.
@@ -303,7 +306,7 @@ impl<T: Pooled> Pool<T> {
     }
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
-    pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
+    pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, TakeError> {
         let live = S::memory().keep(at, Live::<S>(Locked::new(Links::new())))?;
         let size = const { Self::size_with_links() };
         Ok(Self::of(Common::new::<S>(size, Lists::Kept(live))))

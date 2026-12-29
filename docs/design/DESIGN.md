@@ -185,8 +185,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 31 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -331,6 +331,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::may_write_now` | A CPU that refuses a write to this page after it has returned finds the new entry the next time, or the one after that if it had just looked ahead. Whoever reads finds the right page all the while |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::store_halves` | One instruction stores both halves. All CPUs see one step if the first half lies at a multiple of 8. Elsewhere a reader has to be ready for one new half beside an old one |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
 | `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
 | `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |

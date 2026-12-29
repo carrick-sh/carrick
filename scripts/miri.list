@@ -129,6 +129,7 @@ carrick-ladder fake_kernel a_cpu_that_wakes_waits_for_the_one_that_looks
 carrick-ladder fake_kernel a_kill_meets_a_programs_own_end
 carrick-ladder fake_kernel a_thread_is_whole_on_the_next_cpu
 carrick-ladder fake_kernel an_old_space_goes_beside_a_busy_cpu
+carrick-ladder jobs clock::a_child_has_the_page_too
 [streams-1] -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 carrick-ladder streams a_host_that_closes_beside_a_writer
 carrick-ladder streams two_writers_keep_their_lines_whole

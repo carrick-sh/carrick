@@ -117,6 +117,14 @@ pub unsafe trait Arch: Sized + 'static {
     fn may_write_now(root: &Self::Root, page: UserVa) -> Told;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
+    /// Stores a number of 64 bits into two neighbouring halves, the low one first in memory, with one instruction.
+    ///
+    /// If the first one lies at a multiple of 8, every CPU sees both change in one step. If it doesn't, that is a promise only of some: Intel's
+    /// inside a line of the cache, and arm64's with LSE2 inside 16 bytes. AMD promises it nowhere but inside 8 bytes that begin at a multiple
+    /// of 8. Whoever reads such a place has to be ready for one new half beside an old one.
+    ///
+    /// Bare: a value in the layout of whoever has the place.
+    fn store_halves(to: &[AtomicU32; 2], value: u64);
     /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
     /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;

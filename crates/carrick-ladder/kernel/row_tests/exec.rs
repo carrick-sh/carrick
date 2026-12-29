@@ -177,7 +177,7 @@ pub(super) struct Exec {
     processes: Pool<ExecProcess>,
 }
 impl Exec {
-    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, NoMemory> {
+    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, TakeError> {
         let lent = Machine::memory().keep(at, Gate::new(Lent(None)))?;
         LENT.store(ptr::from_ref(lent).cast_mut(), Relaxed);
         Ok(Exec {

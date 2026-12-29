@@ -1,10 +1,16 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, Secret, StallReport, Stream, random::Random};
+use crate::{
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
+    Stream, random::Random,
+};
 use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
+use carrick_wire::{
+    Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
+};
+use core::num::NonZeroU64;
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -69,6 +75,15 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
+    /// The page in which its program reads the time, from [`Kinds::clock_pages`]. All programs of a container that have one have the same, and
+    /// nothing is promised between the pages of two containers. The core asks once, when the process is made, so a copy of
+    /// the process is asked too.
+    ///
+    /// Nobody notes a moment for a container that has no page yet. So either a container's first process has one, or no process does that hears
+    /// of a time before the first page is there: a later one could show less than such a process has heard.
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
+        None
+    }
 }
 
 pub trait Personality<S: Sys>: Send + Sync {
@@ -104,7 +119,7 @@ pub trait Named {
 /// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
 /// # }
 /// impl<S: Sys> Linked<S> for Mine {
-///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
 ///         Ok(Mine)
 ///     }
 /// }
@@ -122,7 +137,7 @@ pub trait Named {
 /// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
 /// # }
 /// impl<S: Sys> Linked<S> for Mine {
-///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
 ///         kinds.add(at, Mine)?;
 ///         Ok(Mine)
 ///     }
@@ -141,7 +156,7 @@ pub trait Named {
 /// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
 /// # }
 /// impl<S: Sys> Linked<S> for Mine {
-///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
 ///         Ok(())
 ///     }
 /// }
@@ -151,7 +166,7 @@ pub trait Linked<S: Sys>: Personality<S> + Named + Sized + 'static {
     ///
     /// # Errors
     /// If there is no memory.
-    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory>;
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError>;
 }
 
 struct Kind<S: Sys> {
@@ -162,13 +177,22 @@ struct Kind<S: Sys> {
 pub struct Kinds<S: Sys> {
     kinds: [Option<Kind<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    /// Bare: so many ticks has a second.
+    hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new(random: &'static Random<S>) -> Self {
+    /// Bare: so many ticks has a second.
+    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
         Kinds {
             kinds: [const { None }; MAX_PERSONALITIES],
             random,
+            hz,
         }
+    }
+    /// Pages in which programs read the time, for a personality whose programs do. Its processes say so:
+    /// [`ProcessRole::clock_page`]. Without one, nobody ever pays for it.
+    pub fn clock_pages<F: ClockFace + Atomics + 'static>(&self) -> ClockPages<S, F> {
+        ClockPages::new(self.hz)
     }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
     pub fn random(&self, at: &mut At<'_, Top>) -> Secret {
@@ -189,7 +213,7 @@ impl<S: Sys> Kinds<S> {
     ///
     /// # Errors
     /// If there is no memory.
-    pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+    pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), TakeError> {
         let made = P::make(self, at);
         self.keep(at, made)
     }
@@ -198,7 +222,7 @@ impl<S: Sys> Kinds<S> {
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         self.keep(at, Ok(p))
     }
     /// A function of its own, and it takes the answer as it came: Linux is large, and each time that it moves, it needs room on the stack
@@ -207,8 +231,8 @@ impl<S: Sys> Kinds<S> {
     fn keep<P: Personality<S> + Named + 'static>(
         &mut self,
         at: &mut At<'_, Top>,
-        made: Result<P, NoMemory>,
-    ) -> Result<(), NoMemory> {
+        made: Result<P, TakeError>,
+    ) -> Result<(), TakeError> {
         let first = self.kinds.first().and_then(|kind| kind.as_ref());
         let name = match first {
             Some(first) if wrong!(TheSecondKindHasTheFirstName) => first.name,

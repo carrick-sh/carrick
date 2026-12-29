@@ -751,6 +751,9 @@ unsafe impl Arch for Cpu {
     fn flush((): &(), _: VaRange) -> Nobody {
         Nobody
     }
+    fn store_halves(_: &[core::sync::atomic::AtomicU32; 2], _: u64) {
+        unreachable!("no page with the time is mapped here")
+    }
     fn publish_code(_: Frame) {
         unreachable!("{NOT_HERE}")
     }

@@ -4,6 +4,9 @@ use carrick_cpu_arm64 as cpu;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86 as cpu;
 use carrick_guest_linux::Linux;
-use carrick_ladder::{one_each::Cpu, toy::Toy};
+use carrick_ladder::{
+    one_each::Cpu,
+    toy::{Toy, ToyWithAClock},
+};
 
-carrick_kernel::kernel!(on Cpu: Toy, Linux);
+carrick_kernel::kernel!(on Cpu: Toy, ToyWithAClock, Linux);

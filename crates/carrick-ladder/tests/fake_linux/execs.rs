@@ -24,7 +24,7 @@ fn with_another(all: &Family, begins: Begin, other: &Family, other_begins: Begin
     beside_another(all, begins, &file(&[], &other.0, other_begins.0))
 }
 /// The same with this file as the other one.
-fn beside_another(all: &Family, begins: Begin, other: &[u8]) -> LinuxLaunch {
+pub(super) fn beside_another(all: &Family, begins: Begin, other: &[u8]) -> LinuxLaunch {
     let first = file(b"/other\0", &all.0, begins.0);
     let files = [
         File::unnamed(&first),

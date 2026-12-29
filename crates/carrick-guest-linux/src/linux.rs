@@ -18,10 +18,10 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{Name, Writable};
+use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -38,9 +38,13 @@ pub struct Linux<S: Sys> {
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
-    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        Ok(Linux {
-            futexes: Futexes::new(kinds, at)?,
+    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+        Ok(Linux::with(Futexes::new(kinds, at)?))
+    }
+    /// All but its futexes is there without memory.
+    fn with(futexes: Futexes<S>) -> Self {
+        Linux {
+            futexes,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -48,14 +52,14 @@ impl<S: Sys> Linux<S> {
             mounts: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
-        })
+        }
     }
 }
 impl<S: Sys> Linked<S> for Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Linux::new(kinds, at)
     }
 }
@@ -65,7 +69,7 @@ impl<S: Sys> Linux<S> {
         at: &mut At<'_, Top>,
         process: Ref<LinuxProcess<S>>,
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -99,6 +103,10 @@ impl<S: Sys> LinuxThread<S> {
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
     /// isn't enough.
+    ///
+    /// A function of its own, because it makes large parts on the stack before they go to the heap. Its room is free again when the
+    /// child's memory is copied, which goes deep.
+    #[inline(never)]
     pub(crate) fn copy(
         &self,
         cx: &mut Cx<'_, S>,
@@ -175,7 +183,7 @@ impl<S: Sys> LinuxThread<S> {
         &self,
         at: &mut At<'_, Top>,
         family: process::OfThread<S>,
-    ) -> Result<Ref<dyn ThreadRole<S>>, NoMemory>
+    ) -> Result<Ref<dyn ThreadRole<S>>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -268,7 +276,12 @@ where
                 Node::from_raw(Proc::root_node(proc_tree)),
                 Writable::Yes,
             )
-            .or(Err(StartError::NoMemory))?;
+            .map_err(|why| match why {
+                MountError::Killed(why) => TakeError::Killed(why),
+                MountError::NoMemory | MountError::TooMany | MountError::HasBirth => {
+                    TakeError::NoMemory
+                }
+            })?;
         Ok(Ref::new(at, &self.mounts, mounts)?)
     }
 
