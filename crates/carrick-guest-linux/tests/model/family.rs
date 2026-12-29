@@ -4,13 +4,16 @@
 use super::{
     about::Memory,
     linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
-    machine::{first_program, starts_with},
-    platform::top,
+    machine::{
+        beside, first_program, has_been_told, join_all, join_the_last, kernel, nothing_is_left,
+        run_all, run_the_first, start, starts_with,
+    },
+    platform::{Loom, top},
     signal::{Nth, To},
 };
-use crate::*;
 use carrick_arch::Pages;
-use carrick_linux_abi::{ExitCode, Pid, Signal, Status, WaitOptions, Whom};
+use carrick_kernel::*;
+use carrick_linux_abi::{ExitCode, FromArg, MaskChange, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
@@ -73,6 +76,22 @@ pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
     f();
     PUT_OFF.take().expect("only one at a time puts them off")
 }
+/// Whoever has started runs to the end on another CPU, and everybody whom it starts. Each has only its family still to leave.
+pub fn all_but_leave<const SHIPS: bool>() -> Vec<Leaves> {
+    put_off(|| {
+        beside::<SHIPS>(run_all::<SHIPS>);
+        join_the_last::<SHIPS>()
+    })
+}
+/// Here and now.
+pub fn leaves_now(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
+    now(&mut top().lend());
+    rest
+}
+/// As `wait4` waits without any options.
+pub fn usual() -> WaitOptions {
+    WaitOptions::from_arg(0).expect("no option")
+}
 
 pub struct Kin<S: Sys> {
     families: Families<S>,
@@ -131,6 +150,25 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     kernel.launch(at, what).expect("nobody stops it")
 }
 
+/// Runs `first` as process 1, to its end and to everybody else's.
+pub fn runs<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
+    start::<SHIPS>(add);
+    let first = launch(kernel::<SHIPS>(), first);
+    run_the_first::<SHIPS>();
+    join_all::<SHIPS>();
+    run_all::<SHIPS>();
+    drop(first);
+    nothing_is_left::<SHIPS>()
+}
+/// So this signal waits from now on, and its children's do too.
+pub fn holds_back<const SHIPS: bool>(
+    cx: &mut Cx<'_, Loom<SHIPS>>,
+    its: &Its<Loom<SHIPS>>,
+    signal: Signal,
+) {
+    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
+    (its.member().signals).changes_mask(&mut cx.at, Nth::FIRST, Some(change), &thread);
+}
 /// A child with all that its commit needs.
 pub struct Ready<'a, S: Sys> {
     ready: ForkReady<'a, S>,
@@ -317,8 +355,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
-        let not_told = cx.process().not_told(&mut cx.at.lend());
-        assert!(not_told.is_none(), "a process ends, and its thread goes on");
+        has_been_told(cx);
         (self.program)(cx, self)
     }
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {
