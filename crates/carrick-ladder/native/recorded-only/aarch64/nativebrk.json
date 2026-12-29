@@ -1,0 +1,37 @@
+{
+  "program": "nativebrk",
+  "arch": "aarch64",
+  "program_sha256": "229afebd15f37d1ea6b303294f94574cf5bc997c98b2de81cd6f7b48bf17b85c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 70,
+  "stdout_sha256": "9724df4a98aae8bba66f4ab952de22d252726cece2640aaa709d8ec74c034892",
+  "stdout": "delivered_sigtrap=true\nsi_code_trap_brkpt=true\nresumed_after_brk=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f74dced4bb5aa4dad6883f6d51e10208180b053c3aa0788a34b32e839d6f8494",
+    "noticed": [
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

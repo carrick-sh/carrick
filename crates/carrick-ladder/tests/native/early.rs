@@ -106,8 +106,11 @@ fn what_must_pass_isnt_only_recorded() {
 #[test]
 fn every_program_of_ours_has_a_case() {
     let mut without = Vec::new();
-    let mut look = |slice: u8, programs: &[Spec], run: BTreeSet<&str>| {
-        let all = programs.iter().map(|spec| spec.name);
+    let mut look = |slice: u8, arch: TargetArch, programs: &[Spec], run: BTreeSet<&str>| {
+        let all = programs
+            .iter()
+            .filter(|spec| spec.is_for(arch))
+            .map(|spec| spec.name);
         without.extend(
             all.filter(|name| !run.contains(name))
                 .map(|name| (slice, name)),
@@ -116,12 +119,13 @@ fn every_program_of_ours_has_a_case() {
     for arch in TargetArch::ALL {
         look(
             2,
+            arch,
             &MANUALS,
             slice_2(arch).map(|case| case.program).collect(),
         );
         for early in SLICES.iter() {
             let run = early.cases(arch).map(|case| case.program).collect();
-            look(early.slice, early.programs, run)
+            look(early.slice, arch, early.programs, run)
         }
     }
     assert!(without.is_empty(), "nobody runs these: {without:?}");
