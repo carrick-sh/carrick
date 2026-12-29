@@ -1,0 +1,37 @@
+{
+  "program": "faults",
+  "arch": "x86_64",
+  "program_sha256": "2757b1af5f24b8502212d8ec1dc34cea4d55e071e53fb622228f170ce738128f",
+  "args": [
+    "instructions"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5019,
+  "stdout_sha256": "0f16835432e6a4232d63d6cf5875b6dfc30f82d0fcb2e2362c783ef8d73a6c8b",
+  "stdout": "an address in neither half\n  it reads\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 0\n      CR2 in the context: 0\n  it writes\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 0\n      CR2 in the context: 0\n  it reads by its frame pointer\n    signal 7\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 12\n      error code 0\n      CR2 in the context: 0\ninstructions that are not for programs\n  HLT\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 0\n      CR2 in the context: 0\n  CLI\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 0\n      CR2 in the context: 0\n  a gate that isn't there: INT 0x81\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 1034\n      CR2 in the context: 0\n  a gate that is the CPU's: INT 13\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 106\n      CR2 in the context: 0\n  a segment that isn't there\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 4656\n      CR2 in the context: 0\nalignment\n  MOVAPS at an odd address\n    signal 11\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 13\n      error code 0\n      CR2 in the context: 0\n  the program has set the flag for alignment\n    signal 7\n      code 1\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: the instruction\n      trap 17\n      error code 0\n      CR2 in the context: 0\nwhole numbers\n  a division by 0\n    signal 8\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 0\n      error code 0\n      CR2 in the context: 0\n  a quotient that is too large\n    signal 8\n      code 1\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 0\n      error code 0\n      CR2 in the context: 0\nvectors, and no mistake is masked\n  a division by 0\n    signal 8\n      code 3\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 19\n      error code 0\n      CR2 in the context: 0\n  0 by 0\n    signal 8\n      code 7\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 19\n      error code 0\n      CR2 in the context: 0\n  a result that is too large\n    signal 8\n      code 4\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 19\n      error code 0\n      CR2 in the context: 0\n  a result that is too small\n    signal 8\n      code 5\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 19\n      error code 0\n      CR2 in the context: 0\n  a result that isn't exact\n    signal 8\n      code 6\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 19\n      error code 0\n      CR2 in the context: 0\nthe x87, and no mistake is masked. The next instruction for it makes the fault\n  a division by 0\n    signal 8\n      code 3\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 16\n      error code 0\n      CR2 in the context: 0\n  0 by 0\n    signal 8\n      code 7\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 16\n      error code 0\n      CR2 in the context: 0\nothers\n  an instruction that doesn't exist\n    signal 4\n      code 2\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 6\n      error code 0\n      CR2 in the context: 0\n  a breakpoint\n    signal 5\n      code 128\n      errno 0\n      si_addr: 0\n      the rest is 0 1\n      the program counter: behind the instruction\n      trap 3\n      error code 0\n      CR2 in the context: 0\na handler has mended a page, and then comes another fault\n  an instruction that doesn't exist\n    signal 4\n      code 2\n      errno 0\n      si_addr: the instruction\n      the rest is 0 1\n      the program counter: the instruction\n      trap 6\n      error code 0\n      CR2 in the context: what it has touched\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1cbfd846ff38aeabbfb76bb6b69564334664e2e344b6cbcdbb997313153539e4",
+    "noticed": [
+      1,
+      9,
+      10,
+      13,
+      14,
+      56,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}

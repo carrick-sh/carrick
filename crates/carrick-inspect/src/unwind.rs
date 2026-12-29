@@ -48,6 +48,11 @@ pub struct StackCopy {
     bytes: Vec<u8>,
 }
 impl StackCopy {
+    /// Of a stack that nobody can read, such as a program's. Whatever needs a word of it says so.
+    pub fn unread(KernelVa(sp): KernelVa) -> StackCopy {
+        let bytes = Vec::new();
+        StackCopy { from: sp, bytes }
+    }
     /// From the stack pointer up to the page behind which nothing is, or as long as a stack may be. The pages of two stacks never touch: each has
     /// one below it that isn't there.
     pub fn of(
@@ -88,6 +93,8 @@ impl StackCopy {
     }
 }
 
+/// Where the kernel's half of all addresses begins, on both CPUs.
+const KERNELS_HALF: u64 = 1 << 63;
 type Slice<'a> = EndianSlice<'a, LittleEndian>;
 /// Why the next frame isn't there. `None`: there is none, and that's how it should be.
 type Next = Result<Option<(Call, Registers)>, Cut>;
@@ -230,7 +237,18 @@ impl Unwind {
         let frame = frame.ok_or(Cut::TableTooHard)?;
 
         // What the caller had in this register. `None`: nobody knows.
+        let sp = registers.get(self.stack_pointer());
+        let is_popped = |offset: i64| {
+            let at = frame.checked_add_signed(offset);
+            let below = at.zip(sp).is_some_and(|(at, sp)| at < sp);
+            stands && below && !wrong!(APoppedRegisterIsLost)
+        };
         let before = |register: Register| match row.register(register) {
+            // The compiler says nothing when a function takes back what it has put there. But what lies below the stack pointer is nobody's any
+            // more, and so the register has its own again.
+            Some(RegisterRule::Offset(offset)) if register != returns_to && is_popped(offset) => {
+                Ok(registers.get(TableRegister(register.0)))
+            }
             Some(RegisterRule::Offset(offset)) => {
                 let at = frame.checked_add_signed(offset);
                 let word = at.and_then(|at| stack.word(at));
@@ -260,7 +278,9 @@ impl Unwind {
             return Ok(None);
         }
         let next = before(returns_to)?.ok_or(Cut::TableTooHard)?;
-        if next == 0 {
+        // Nobody in the kernel has called it if there is nothing, or if it was a program that trapped.
+        let from_a_program = from_a_trap && next < KERNELS_HALF;
+        if next == 0 || from_a_program {
             return Ok(None);
         }
         let mut its = Registers::at(KernelVa(next));
@@ -359,4 +379,111 @@ fn calls_through(call: &[u8]) -> bool {
         _ => 0,
     };
     does == 2 && rest.len() == far.saturating_add(scale.is_some().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_wire::bytes_of;
+    use gimli::{
+        Encoding, Format, X86_64,
+        write::{
+            Address, CallFrameInstruction, CommonInformationEntry, EhFrame, EndianVec,
+            FrameDescriptionEntry, FrameTable,
+        },
+    };
+
+    const CODE: u64 = 0xffff_8000_0000_1000;
+    const STACK: u64 = 0xffff_8000_0010_0000;
+    /// `inner` puts rbx on the stack, changes it, takes it back and returns.
+    const INNER: [u8; 7] = [0x53, 0x31, 0xdb, 0x90, 0x90, 0x5b, 0xc3];
+    const BEHIND_THE_POP: u64 = CODE + 6;
+    /// `outer` begins 16 bytes later. It keeps its frame by rbx, calls `inner` and returns.
+    const OUTER: u64 = CODE + 16;
+    const BACK: u64 = OUTER + 5;
+    /// What an exception comes to 16 bytes after that.
+    const TRAP: u64 = CODE + 32;
+
+    /// The three functions, with the tables that a compiler writes for them.
+    fn unwind() -> Unwind {
+        let encoding = Encoding {
+            format: Format::Dwarf32,
+            version: 1,
+            address_size: 8,
+        };
+        let mut table = FrameTable::default();
+        let common = || {
+            let mut common = CommonInformationEntry::new(encoding, 1, -8, X86_64::RA);
+            common.add_instruction(CallFrameInstruction::Cfa(X86_64::RSP, 8));
+            common.add_instruction(CallFrameInstruction::Offset(X86_64::RA, -8));
+            common
+        };
+        let plain = table.add_cie(common());
+        let mut trap = common();
+        trap.signal_trampoline = true;
+        let trap = table.add_cie(trap);
+        let function = |at, len| FrameDescriptionEntry::new(Address::Constant(at), len);
+        let mut inner = function(CODE, 7);
+        inner.add_instruction(1, CallFrameInstruction::CfaOffset(16));
+        inner.add_instruction(1, CallFrameInstruction::Offset(X86_64::RBX, -16));
+        // Only that the stack is shorter. That's what a compiler says of a pop.
+        inner.add_instruction(6, CallFrameInstruction::CfaOffset(8));
+        table.add_fde(plain, inner);
+        let mut outer = function(OUTER, 6);
+        outer.add_instruction(0, CallFrameInstruction::Cfa(X86_64::RBX, 8));
+        table.add_fde(plain, outer);
+        table.add_fde(trap, function(TRAP, 1));
+        let mut frames = EhFrame(EndianVec::new(LittleEndian));
+        table.write_eh_frame(&mut frames).expect("a table");
+
+        let mut bytes = INNER.to_vec();
+        bytes.resize(16, 0xcc);
+        bytes.extend([0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3]);
+        bytes.resize(33, 0xcc);
+        let mut unwind = Unwind {
+            frames: frames.0.into_vec(),
+            code: vec![Code { from: CODE, bytes }],
+            ..Unwind::without_tables()
+        };
+        unwind.functions = unwind.all_functions().expect("three functions");
+        unwind
+    }
+    fn stack(words: [u64; 2]) -> StackCopy {
+        StackCopy {
+            from: STACK,
+            bytes: bytes_of(&words).to_vec(),
+        }
+    }
+    fn registers(pc: u64, rbx: u64) -> Registers {
+        let mut registers = Registers::at(KernelVa(pc));
+        registers.set(TableRegister(X86_64::RSP.0), STACK);
+        registers.set(TableRegister(X86_64::RBX.0), rbx);
+        registers
+    }
+
+    /// `outer`'s frame is found by rbx. Right behind the pop that is in the register again, and its old slot is below the stack.
+    #[test]
+    fn a_function_that_ends_gives_its_registers_back() {
+        let stack = stack([BACK, 0]);
+        let at = registers(BEHIND_THE_POP, STACK + 8);
+        let found = unwind().follow(&at, &stack);
+        let calls = [KernelVa(BEHIND_THE_POP), KernelVa(BACK)];
+        let whole = Stack {
+            calls: vec![Call::At(calls[0]), Call::BackTo(calls[1])],
+            end: StackEnd::Whole,
+        };
+        assert_eq!(found, whole, "its caller is found");
+    }
+    /// A trap out of the kernel goes on with whoever ran there. One out of a program is the first thing in the kernel, and nobody can read
+    /// that one's stack.
+    #[test]
+    fn a_trap_out_of_a_program_begins_a_stack() {
+        let follow = |came_from| {
+            let at = registers(TRAP, STACK + 8);
+            let found = unwind().follow(&at, &stack([came_from, 0]));
+            (found.calls.len(), found.end)
+        };
+        assert_eq!(follow(0x40_1000), (1, StackEnd::Whole), "out of a program");
+        assert_eq!(follow(OUTER), (2, StackEnd::Whole), "out of the kernel");
+    }
 }

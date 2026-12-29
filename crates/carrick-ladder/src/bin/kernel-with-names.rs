@@ -1,5 +1,5 @@
 //! Builds the kernel that ships once more, for this machine's CPU, with everything in its file that a tool on the host wants to know: how to follow
-//! each function's stack, and names and lines. A machine loads the same bytes from both files, and `tests/looks.rs` checks that.
+//! each function's stack, and names and lines. A machine loads the same bytes from both files, and `tests/whole_stacks.rs` checks that.
 //!
 //! ```sh
 //! cargo run --locked -p carrick-ladder --bin kernel-with-names -- FILE                              # the kernel that ships

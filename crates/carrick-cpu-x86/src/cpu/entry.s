@@ -36,21 +36,39 @@ traps:
     .set n, 0
     .rept 256
     .balign 16
+    .cfi_startproc simple
+    .cfi_signal_frame
+    .cfi_offset 16, -40
+    .cfi_offset 7, -16
     .if !(n == 8 || (n >= 10 && n <= 14) || n == 17 || n == 21)
+    .cfi_def_cfa 7, 40 // right above all that the CPU has pushed
     push 0
+    .cfi_adjust_cfa_offset 8
+    .else
+    .cfi_def_cfa 7, 48
     .endif
     push n
+    .cfi_adjust_cfa_offset 8
     jmp trap
+    .cfi_endproc
     .set n, n + 1
     .endr
 
 trap:
+    .cfi_startproc simple
+    .cfi_signal_frame
+    .cfi_def_cfa 7, 56
+    .cfi_offset 16, -40
+    .cfi_offset 7, -16
     cld
     clac
     test byte ptr [rsp + 24], 3 // the code segment says who was running
     jz kernel_trap
     swapgs
+    .cfi_endproc
 leave_user:
+    .cfi_startproc
+    .cfi_undefined 16 // a program was running, and nobody in the kernel has called this
     push rax
     mov rax, gs:[{CPU_REGS}]
     mov [rax + 8], rcx
@@ -75,6 +93,7 @@ leave_user:
     pop qword ptr [rax + {REGS_RFLAGS}]
     pop qword ptr [rax + {REGS_RSP}]
     mov rsp, gs:[{CPU_KERNEL_SP}]
+    .cfi_endproc
     // As `enter_user_asm` left it.
     .cfi_startproc
     .cfi_def_cfa_offset 56
@@ -109,6 +128,8 @@ leave_user:
 // The SYSCALL instruction leaves the program's stack in place, and what to go back to in rcx and
 // r11. From here on it looks like any other exception.
 syscall_entry:
+    .cfi_startproc
+    .cfi_undefined 16 // as for `leave_user`
     swapgs
     mov gs:[{CPU_PROGRAM_SP}], rsp
     mov rsp, gs:[{CPU_TRAP_STACK}]
@@ -120,6 +141,7 @@ syscall_entry:
     push 0
     push {SYSCALL}
     jmp leave_user
+    .cfi_endproc
 
 // (cause, error) = enter_user_asm(rdi = the program's registers, rsi = its flags), with interrupts
 // masked. They still are when it returns.

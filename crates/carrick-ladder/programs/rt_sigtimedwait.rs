@@ -6,10 +6,15 @@
 //!
 //! - `rt_sigtimedwait` asks about signals that have come before.
 //! - `rt_sigtimedwait sleeps` asks about signals that come later, and about those that others hear.
+//! - `rt_sigtimedwait open` asks who gets a signal if one thread waits for it, and another one doesn't block it.
+
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
 
 mod shared;
+mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_proc::*;
 use shared_signals::*;
 
 const SA_RESTART: u64 = 0x1000_0000;
@@ -327,6 +332,127 @@ fn either_of_two() {
     say_set(b"  waiting are ", waiting());
 }
 
+/// The thread that waits in this call, and what that has said.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static GETS: AtomicI64 = AtomicI64::new(0);
+/// The thread that doesn't block SIGUSR1, and the one in which its handler has run.
+static OPEN: AtomicU64 = AtomicU64::new(0);
+static RUNS_IN: AtomicU64 = AtomicU64::new(0);
+fn this_thread() -> u64 {
+    must(call(GETTID, []))
+}
+/// The signal goes to the process. SIGUSR2 is only there to end this wait if the other thread has got SIGUSR1.
+extern "C" fn waits_for_both(_: u64) {
+    WAITS.store(this_thread(), SeqCst);
+    let both = only(SIGUSR1) | only(SIGUSR2);
+    // The others wait until this one sleeps there, so it may not just go on after an error.
+    let gets = must(wait(both, 0, FOR_EVER, SET_LEN));
+    GETS.store(gets as i64, SeqCst);
+}
+/// With a pipe it sleeps there until it is let go. Without one it sends the signal itself.
+extern "C" fn has_it_open(pipe: u64) {
+    block_only(!only(SIGUSR1));
+    OPEN.store(this_thread(), SeqCst);
+    if pipe != 0 {
+        Reader(pipe).take();
+        return;
+    }
+    until(|| WAITS.load(SeqCst) != 0 && is_in(&WAITS, RT_SIGTIMEDWAIT));
+    must(call(KILL, [me(), SIGUSR1]));
+    ends_the_wait()
+}
+/// Whether this thread sleeps in this call.
+#[track_caller]
+fn is_in(thread: &AtomicU64, wanted: u64) -> bool {
+    match sleeps_in(me(), thread.load(SeqCst)) {
+        Ok(call) => call == Some(wanted),
+        Err(why) => stop(b"  nobody says where the thread is: ", why),
+    }
+}
+/// Somebody has got SIGUSR1. If that wasn't the one that waits, it waits still.
+fn ends_the_wait() {
+    until(|| GETS.load(SeqCst) != 0 || RUNS_IN.load(SeqCst) != 0);
+    if GETS.load(SeqCst) == 0 {
+        must(call(TGKILL, [me(), WAITS.load(SeqCst), SIGUSR2]));
+    }
+}
+/// It blocks all signals itself.
+extern "C" fn sends_when_both_sleep(writer: u64) {
+    until(|| {
+        WAITS.load(SeqCst) != 0
+            && OPEN.load(SeqCst) != 0
+            && is_in(&WAITS, RT_SIGTIMEDWAIT)
+            && is_in(&OPEN, READ)
+    });
+    must(call(KILL, [me(), SIGUSR1]));
+    ends_the_wait();
+    Writer(writer).give(1);
+}
+fn beside_an_open_one() {
+    extern "C" fn runs(_: i32) {
+        RUNS_IN.store(this_thread(), SeqCst);
+    }
+    Action {
+        handler: runs as *const () as u64,
+        ..Action::heard(SA_RESTART)
+    }
+    .set(SIGUSR1);
+    let (reader, writer) = Pipe::ends();
+    for (words, its, pipe) in [
+        (
+            &b"a third thread sends SIGUSR1 to the process, and both sleep"[..],
+            true,
+            reader.0,
+        ),
+        (
+            b"the thread that doesn't block SIGUSR1 sends it to the process",
+            false,
+            0,
+        ),
+    ] {
+        title(words);
+        for (words, first_waits) in [
+            (
+                &b"  the first thread waits for it, and the second one doesn't block it"[..],
+                true,
+            ),
+            (
+                b"  the first thread doesn't block it, and the second one waits for it",
+                false,
+            ),
+        ] {
+            title(words);
+            block_only(EVERY_ONE);
+            for number in [&WAITS, &OPEN, &RUNS_IN] {
+                number.store(0, SeqCst);
+            }
+            GETS.store(0, SeqCst);
+            let sender = its.then(|| Thread::new(sends_when_both_sleep, writer.0));
+            let second = if first_waits {
+                let second = Thread::new(has_it_open, pipe);
+                waits_for_both(0);
+                second
+            } else {
+                let second = Thread::new(waits_for_both, 0);
+                has_it_open(pipe);
+                second
+            };
+            second.join();
+            sender.into_iter().for_each(Thread::join);
+            let gets = GETS.load(SeqCst);
+            say(b"    the call gets it ", (gets == SIGUSR1 as i64).into());
+            let runs = RUNS_IN.load(SeqCst);
+            say(b"    a handler has run ", (runs != 0).into());
+            let open = OPEN.load(SeqCst);
+            say(
+                b"      in the thread that doesn't block it ",
+                (runs == open).into(),
+            );
+            say_set(b"    waiting are ", waiting());
+        }
+    }
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -334,6 +460,7 @@ fn main(start: Start) {
             mistakes();
         }
         b"sleeps" => sleeps(),
+        b"open" => beside_an_open_one(),
         _ => no_such_part(),
     }
 }

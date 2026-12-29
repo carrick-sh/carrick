@@ -1,0 +1,42 @@
+{
+  "program": "who_sent",
+  "arch": "x86_64",
+  "program_sha256": "2b3eb6fe726a4fbbb081a397ee887f3d2982cc6f2db5a1c384578e0d1775aedd",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1707,
+  "stdout_sha256": "8d20c382c26a696a5549f9956c455848a7e5aeb13c11f5bbf6061485f8026c1e",
+  "stdout": "`kill` to itself\n    handlers have heard 1\n      signal 10\n        code 0\n        from 1\n        the right user 1\n`tkill` to itself\n    handlers have heard 1\n      signal 10\n        code -6\n        from 1\n        the right user 1\n`tgkill` to itself\n    handlers have heard 1\n      signal 10\n        code -6\n        from 1\n        the right user 1\na pipe that nobody reads\n  write -32\n    handlers have heard 1\n      signal 13\n        code 0\n        from 1\n        the right user 1\na child, which has gone by now\n    handlers have heard 2\n      signal 10\n        code 0\n        from 2\n        the right user 1\n      signal 12\n        code 0\n        from 2\n        the right user 1\nheld back: first a child sends it, and then this process\n    handlers have heard 1\n      signal 10\n        code 0\n        from 2\n        the right user 1\nheld back: first this process, and then a child\n    handlers have heard 1\n      signal 10\n        code 0\n        from 1\n        the right user 1\nheld back: `tgkill` from this process, and `kill` from a child\n    handlers have heard 2\n      signal 10\n        code -6\n        from 1\n        the right user 1\n      signal 10\n        code 0\n        from 2\n        the right user 1\nheld back: a child sends it, it's ignored for a moment, and this process sends it\n    handlers have heard 1\n      signal 10\n        code 0\n        from 1\n        the right user 1\nheld back: a child sends SIGCONT and SIGTSTP, and this process SIGCONT\n    handlers have heard 1\n      signal 18\n        code 0\n        from 1\n        the right user 1\nheld back, and then this process runs a new program\n    handlers have heard 1\n      signal 10\n        code 0\n        from 2\n        the right user 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "baf0653a45ae734bcfb05fca074c4b4c5935583540b2c8c363fa37a93ecca4b4",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      39,
+      56,
+      59,
+      61,
+      62,
+      102,
+      110,
+      186,
+      200,
+      234,
+      293
+    ],
+    "unnoticed": []
+  }
+}

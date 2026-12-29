@@ -1,6 +1,6 @@
 //! Looks at a machine that runs, and keeps what it sees.
-use crate::{Call, KernelThread, Look, Looks, Lost, Running, Stack, StackEnd, State, Why};
-use carrick_inspect::{BadImage, Cut, KernelImage, ListEnd, StackCopy, Threads, Waits};
+use crate::{KernelThread, Look, Looks, Lost, Running, Stack, State, Why};
+use carrick_inspect::{BadImage, KernelImage, ListEnd, StackCopy, Threads, Waits};
 use carrick_machine::{CpuId, CpuLook, Gpa, GuestRam, KernelVa, Registers, Seen, Sees, Ticks};
 use carrick_wire::{BootRecord, CrashRecord};
 use std::{
@@ -30,7 +30,7 @@ struct Stood {
     cpu: CpuId,
     thread: Option<KernelThread>,
     registers: Registers,
-    stack: Option<StackCopy>,
+    stack: StackCopy,
 }
 impl Looker {
     /// `image` has to be the kernel that runs in `ram`. Any file with the same loaded bytes will do, and only one with all tables can follow a stack.
@@ -78,6 +78,13 @@ impl Looker {
         let lost = moved.chain(cut).map(|why| Lost { asked, why });
         seen.lost.extend(lost)
     }
+    /// Whoever asks was held up, and notices it now: so many rounds were due meanwhile, and nobody was asked.
+    ///
+    /// Bare: a count of rounds.
+    pub fn leaves_out(&self, now: Ticks, rounds: u64) {
+        let why = Why::LeftOut(rounds);
+        self.seen().lost.push(Lost { asked: now, why })
+    }
     /// All that it has seen since the last time.
     pub fn taken(&self) -> Looks {
         let Seeing { done, stood, lost } = take(&mut *self.seen());
@@ -101,13 +108,7 @@ impl Looker {
                 stack: Stack::NONE,
             };
         }
-        let stack = match &stood.stack {
-            Some(copy) => unwind.follow(&stood.registers, copy),
-            None => Stack {
-                calls: vec![Call::At(at)],
-                end: StackEnd::Cut(Cut::OutsideTheStack),
-            },
-        };
+        let stack = unwind.follow(&stood.registers, &stood.stack);
         Look {
             asked,
             cpu: Some(cpu),
@@ -128,7 +129,9 @@ impl Looker {
 }
 impl Sees for Looker {
     fn saw(&self, look: CpuLook) {
-        let CpuLook { cpu, asked, saw } = look;
+        let CpuLook {
+            cpu, asked, saw, ..
+        } = look;
         let registers = match saw {
             Err(why) => {
                 let why = Why::Cpu(cpu, why);
@@ -151,10 +154,11 @@ impl Sees for Looker {
             Ok(Seen::InTheKernel(registers)) => *registers,
         };
         let sp = registers.get(self.threads.unwind().stack_pointer());
-        let stack = sp.and_then(|sp| {
-            let root = self.threads.root();
-            StackCopy::of(&Running(&self.ram), root, KernelVa(sp)).ok()
-        });
+        let sp = KernelVa(sp.unwrap_or_default());
+        let root = self.threads.root();
+        // On its way in from a program, a CPU still has that one's stack.
+        let stack = StackCopy::of(&Running(&self.ram), root, sp);
+        let stack = stack.unwrap_or_else(|_| StackCopy::unread(sp));
         let thread = self.runs_on(cpu);
         self.seen().stood.push(Stood {
             asked,

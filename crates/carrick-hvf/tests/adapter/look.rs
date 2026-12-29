@@ -10,6 +10,7 @@ global_asm!(
     "_looked_at:",
     ".quad Lstand - _looked_at, Lstands - _looked_at, Lsleep - _looked_at, Lprogram - _looked_at",
     ".quad Lalarm - _looked_at, Lalarm_waits - _looked_at",
+    ".quad Lthread - _looked_at, Ltraps - _looked_at, Ltrapped - _looked_at",
     // Says that it's there, and stands still with numbers that the test knows.
     "Lstand:",
     "mov x2, #0x144",
@@ -22,6 +23,33 @@ global_asm!(
     "mov x2, #1",
     "str x2, [x0, x1, lsl #3]",
     "Lstands: b Lstands",
+    // Level 1 on the stack pointer of level 0, as our kernel's threads.
+    "Lthread:",
+    "mov x2, #0x144",
+    "msr sp_el0, x2",
+    "mov x2, #0x140",
+    "mov sp, x2",
+    "msr spsel, #0",
+    "mov x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "b Lstands",
+    // A program with numbers that the test knows. It calls the kernel at once, and that stands still at its vector.
+    "Ltraps:",
+    "adr x2, Ltrap_vectors",
+    "msr vbar_el1, x2",
+    "mov x2, #1",
+    "str x2, [x0, x1, lsl #3]",
+    "adr x2, Lcalls",
+    "mov x3, #0x40000000",
+    "add x2, x2, x3",
+    "msr elr_el1, x2",
+    "mov x2, #0x3c0",
+    "msr spsr_el1, x2",
+    "mov x19, #0x7113",
+    "mov x29, #0x711d",
+    "mov x30, #0x711e",
+    "eret",
+    "Lcalls: svc #0",
     // Every interrupt is masked, and none comes. So it sleeps for good.
     "Lsleep: wfi",
     "b Lsleep",
@@ -83,6 +111,10 @@ global_asm!(
     "add x3, x3, #1",
     "str x3, [x0]",
     "b 4b",
+    ".balign 2048",
+    "Ltrap_vectors:",
+    ".space 0x400", // from level 1
+    "Ltrapped: b Ltrapped",
     ".balign 4096",
 );
 unsafe extern "C" {
@@ -96,6 +128,9 @@ enum At {
     Program,
     Alarm,
     AlarmWaits,
+    Thread,
+    Traps,
+    Trapped,
 }
 /// Behind the data page.
 const LOOKED_AT: u64 = DATA + 0x1000;
@@ -152,7 +187,7 @@ impl Heard {
 fn ask(vm: &Vm, cpus: &[u32]) -> Vec<Result<Seen, Missed>> {
     let heard = Arc::new(Heard::default());
     let to: Arc<dyn Sees> = heard.clone();
-    cpus.iter().for_each(|&cpu| vm.ask(CpuId(cpu), &to));
+    vm.ask(cpus.iter().map(|&cpu| CpuId(cpu)), &to);
     let mut all = heard.all(cpus.len());
     all.sort_by_key(|look| look.cpu.0);
     all.into_iter().map(|look| look.saw).collect()
@@ -229,7 +264,7 @@ fn a_look_says_where_each_cpu_is() {
         // The kept one says nothing, and the others don't wait for it.
         let heard = Arc::new(Heard::default());
         let to: Arc<dyn Sees> = heard.clone();
-        m.vm.ask(CpuId(3), &to);
+        m.vm.ask([CpuId(3)], &to);
         ask(&m.vm, &[0, 1, 2]);
         assert_eq!(heard.all(0), [], "it can't have answered");
         m.vm.lookout().close();
@@ -242,6 +277,55 @@ fn a_look_says_where_each_cpu_is() {
     assert_eq!(nobody, [Err(Missed::NotRunning)], "all CPUs are gone");
 }
 
+/// Our kernel's threads use the stack pointer of level 0 while they are at level 1. Only a trap uses the other one.
+#[test]
+fn a_look_takes_the_stack_that_is_used() {
+    let m = with_programs(Machine::new(1));
+    m.while_each_runs(
+        |_| m.entry(At::Thread.place()),
+        |_| {
+            until("the CPU never came up", || m.get(DATA) == 1);
+            let all = ask(&m.vm, &[0]);
+            let Ok(Seen::InTheKernel(registers)) = &all[0] else {
+                panic!("the CPU that works: {all:?}")
+            };
+            let stack = registers.get(TableRegister(31));
+            assert_eq!(stack, Some(0x144), "the stack that it uses");
+        },
+    );
+}
+/// The CPU has just come into the kernel, and nobody has put the program's numbers away yet. So a look has them, and never prints them.
+#[test]
+fn right_behind_a_trap_the_numbers_are_a_programs() {
+    let m = with_programs(Machine::new(1));
+    m.while_each_runs(
+        |_| m.entry(At::Traps.place()),
+        |_| {
+            until("the CPU never came up", || m.get(DATA) == 1);
+            let mut all = Vec::new();
+            until("the program never called the kernel", || {
+                all = ask(&m.vm, &[0]);
+                let at = KernelVa(At::Trapped.place());
+                matches!(&all[0], Ok(Seen::InTheKernel(registers)) if registers.pc == at)
+            });
+            let Ok(Seen::InTheKernel(registers)) = &all[0] else {
+                unreachable!("it was there just now")
+            };
+            for (which, value) in [(19, 0x7113), (29, 0x711d), (30, 0x711e)] {
+                let said = registers.get(TableRegister(which));
+                assert_eq!(said, Some(value), "register {which} is the program's");
+                let printed = [format!("{all:?}"), format!("{all:x?}")];
+                let shown = [value.to_string(), format!("{value:x}")];
+                let is_there = |one: &String| shown.iter().any(|value| one.contains(value));
+                assert!(
+                    !printed.iter().any(is_there),
+                    "somebody could post it: {printed:?}"
+                );
+            }
+        },
+    );
+}
+
 /// A CPU is kept outside of the guest until it has been asked twice. What it says then belongs to the second question alone.
 #[test]
 fn a_late_answer_is_no_answer() {
@@ -251,10 +335,10 @@ fn a_late_answer_is_no_answer() {
         let heard = Arc::new(Heard::default());
         let to: Arc<dyn Sees> = heard.clone();
         keeps.wait_for(1);
-        m.vm.ask(CpuId(0), &to);
+        m.vm.ask([CpuId(0)], &to);
         let between = m.vm.now().0 + 1;
         until("the clock stands", || m.vm.now().0 > between);
-        m.vm.ask(CpuId(0), &to);
+        m.vm.ask([CpuId(0)], &to);
         // It answers on its way in, so before it can ring again.
         keeps.let_go(1);
         keeps.wait_for(2);
@@ -266,8 +350,10 @@ fn a_late_answer_is_no_answer() {
         assert!(late.asked.0 <= between, "the late one is the second");
         assert!(second.asked.0 > between, "a late answer counts");
         assert!(matches!(second.saw, Ok(Seen::InTheKernel(_))), "{all:x?}");
+        assert_eq!(late.answered, None);
+        assert!(second.answered >= Some(second.asked), "{all:x?}");
         // Nobody looks any more, so nobody hears what it would say now.
-        m.vm.ask(CpuId(0), &to);
+        m.vm.ask([CpuId(0)], &to);
         m.vm.lookout().close();
         keeps.let_go(2);
         keeps.wait_for(3);
@@ -298,7 +384,7 @@ impl<F: Fn(CpuLook) + Send + Sync + 'static> Meanwhile<F> {
     fn look(self: &Arc<Self>, vm: &Vm) {
         let (before, to) = (self.looks.load(SeqCst), self.clone());
         let to: Arc<dyn Sees> = to;
-        vm.ask(CpuId(0), &to);
+        vm.ask([CpuId(0)], &to);
         until("nobody looked", || self.looks.load(SeqCst) > before);
     }
 }
@@ -313,7 +399,7 @@ fn a_look_takes_no_kick() {
     let kicks: Arc<dyn Sees> = meanwhile.clone();
     let looks = || meanwhile.looks.load(SeqCst);
     for round in 1..=1000 {
-        m.vm.ask(CpuId(0), &kicks);
+        m.vm.ask([CpuId(0)], &kicks);
         let stop = cpu.run(&all);
         assert!(
             matches!(stop, Stop::Kicked),
@@ -323,7 +409,7 @@ fn a_look_takes_no_kick() {
     }
     // Now a kick is there first, and the look still gets its answer. Its own kick and the first one are the same to the CPU.
     m.vm.kick(CpuId(0));
-    m.vm.ask(CpuId(0), &kicks);
+    m.vm.ask([CpuId(0)], &kicks);
     assert!(matches!(cpu.run(&all), Stop::Kicked), "both kicks");
     assert_eq!(looks(), 1001, "a kick took a look");
     assert_eq!(m.rings.1.load(SeqCst), 0, "the guest ran");
@@ -363,7 +449,7 @@ impl Bell for AsksWhoRings {
     fn ring(&self, cpu: CpuId) {
         if let Some(Asks { vm, to }) = self.asks.lock().unwrap().take() {
             self.exits.store(vm.exits(), SeqCst);
-            vm.ask(cpu, &to)
+            vm.ask([cpu], &to)
         }
     }
 }

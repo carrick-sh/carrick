@@ -37,6 +37,9 @@ pub enum BadImage {
     NoTables,
     /// Its names or lines are damaged.
     NoNames,
+    /// It has functions with lines, and doesn't say in which file each of them stands. A kernel with nothing but line tables is like that, and a line
+    /// alone says something else: [`Named::line`](crate::Named::line).
+    NoDeclarations,
     /// It has no [`ThreadMap`].
     NoThreadMap,
     /// It has no address for this name.
@@ -63,6 +66,12 @@ impl fmt::Display for BadImage {
             }
             BadImage::NoTables => write!(f, "it has no tables to follow a stack with"),
             BadImage::NoNames => write!(f, "its names or lines are damaged"),
+            BadImage::NoDeclarations => {
+                write!(
+                    f,
+                    "it doesn't say in which file each function stands: build it with `debuginfo=limited`"
+                )
+            }
             BadImage::NoThreadMap => write!(f, "it doesn't say where its threads are"),
             BadImage::NoSymbol(name) => write!(f, "it doesn't say where `{name}` is"),
         }
