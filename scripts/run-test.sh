@@ -15,8 +15,27 @@ case $1 in
 esac
 case " $* " in
 *" --list "*) exec "$@" ;;
+esac
+# On CI (or when asked), have libtest print each test's time (`<0.123s>`) so `scripts/test-times.sh` can report them.
+# Setting RUSTC_BOOTSTRAP only on the test binary leaves rustc/cargo untouched.
+report_time=
+if [ "${CARRICK_REPORT_TIME-}" != 0 ] && { [ -n "${CARRICK_REPORT_TIME-}" ] || [ "${GITHUB_ACTIONS-}" = true ]; }; then
+    case " $* " in
+    *" --report-time "* | *" -Z "* | *" --format "* | *" --format="*) ;;
+    *)
+        program=$1
+        shift
+        set -- "$program" -Z unstable-options --report-time "$@"
+        report_time=yes
+        ;;
+    esac
+fi
+case " $* " in
 *" --exact "*) ;;
-*) exec "$@" ;;
+*)
+    if [ -n "$report_time" ]; then exec env RUSTC_BOOTSTRAP=1 "$@"; fi
+    exec "$@"
+    ;;
 esac
 
 # Whether cargo was asked for this test program and no other. With several, each of them gets all names, and has only its own.
@@ -80,7 +99,11 @@ is_the_only_one() {
     [ "$packages" -eq 0 ] && [ "$have" -eq 1 ]
 }
 
-"$@"
+if [ -n "$report_time" ]; then
+    RUSTC_BOOTSTRAP=1 "$@"
+else
+    "$@"
+fi
 end=$?
 [ "$end" -eq 0 ] || exit "$end"
 case " $* " in
