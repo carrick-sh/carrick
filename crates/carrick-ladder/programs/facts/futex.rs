@@ -79,7 +79,10 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            may_never_end: Some(
+                "it sleeps for ever until a child sends it signals or wakes it, and that child has stumbled",
+            ),
             ..Facts::of(Case {
                 name: "futex-signals",
                 args: &["signals"],

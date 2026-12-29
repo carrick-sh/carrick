@@ -101,6 +101,7 @@ impl<S: Sys> List for Live<S> {
             while let Some(links) = next
                 && !live(links)
             {
+                S::step();
                 next = behind(links)
             }
             next
