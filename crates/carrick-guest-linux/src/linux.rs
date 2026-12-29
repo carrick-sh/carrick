@@ -297,6 +297,40 @@ where
     ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
         self.admit_inner(at, what)
     }
+    #[cfg(test)]
+    pub(crate) fn thread_with_mounts(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+        mounts: Mounts<S>,
+    ) -> Result<Ref<LinuxThread<S>>, StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let features = payload.first().features;
+        let mounts = Ref::new(at, &self.mounts, mounts)?;
+        let member = self.families.first(at)?;
+        let process = LinuxProcess {
+            linux: self,
+            features,
+            family: process::OfProcess { member },
+            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            pipe: Default::default(),
+            paths: paths::OfProcess::new(mounts),
+            memory: Default::default(),
+        };
+        let family = process::OfThread::of_the_first(&process.family.member);
+        let process = Ref::new(at, &self.processes, process)?;
+        let thread = LinuxThread {
+            process,
+            family,
+            files: Default::default(),
+            pipe: Default::default(),
+            memory: Default::default(),
+            signal: Default::default(),
+            about: about::OfThread::first(),
+            rseq: rseq::OfThread::none(),
+        };
+        Ok(Ref::new(at, &self.threads, thread)?)
+    }
 }
 impl<S: Sys> Personality<S> for Linux<S>
 where

@@ -1066,9 +1066,9 @@ fn how_long_a_ten_name_walk_takes() {
     });
 }
 
-/// Review of #5439, 1a: the walk itself over borders of mounts.
+/// Paths across mounts: outer, inner, `..`, `O_NOFOLLOW`, relative symlinks, and self-mounted image.
 #[test]
-fn review_mounts_in_a_walk() {
+fn a_walk_crosses_mounts() {
     fn tree(all: &[(&str, Is)]) -> Tree {
         all.iter().map(|(p, is)| (p.to_string(), *is)).collect()
     }
@@ -1089,7 +1089,7 @@ fn review_mounts_in_a_walk() {
         ("loop", Is::Link("../sub/loop")),
         ("back", Is::Link("..")),
     ]);
-    in_the_kernel("paths::tests::review_mounts_in_a_walk", |by| {
+    in_the_kernel("paths::tests::a_walk_crosses_mounts", |by| {
         for itself in [false, true] {
             // The second round mounts the outer image on its own folder: the same numbers in two places.
             let mut mounts = root_of(&outer, |_| 0o700);

@@ -333,8 +333,9 @@ fn entries<S: Sys, W: AtWait<S>>(
         }
     }
     if from.get() < OWN {
-        // Real Linux 7.0 `getdents64` keeps `..` inside the mount's own tree (returning the
-        // mount root's own inode at the top of a mount) rather than crossing the mount border.
+        // Real Linux 7.0 `getdents64` (record: `proc_walk`, #5444) keeps `..` inside the mount's
+        // own tree (returning the mount root's own inode at the top of a mount) rather than
+        // crossing the mount border.
         let above = folder.parent_in_tree(at, me)?;
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
