@@ -972,7 +972,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
 | **Pull request** | The quick set: every test but the slowest, the exact counts among them, and the planted mistakes that the change is about | hosted Linux, with KVM on x86-64, and on arm64 | 10 min |
 | **Before a batch** | The full set, if the change touches more than `scripts/quick.list` has: Miri, the soft arm64 CPU, the kernel that ships, and each mistake that the change can reach | the same | an hour |
-| **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
+| **Landing** | All lanes together, with every planted mistake. One batch at a time. `AGENTS.md` names the one case without a batch | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
 **Not there yet.** A pull request doesn't go by lanes. In the full set it plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
