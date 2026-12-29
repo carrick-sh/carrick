@@ -470,7 +470,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 if wrong!(SettleSkipsAnObject) && matches!(who, Who::Object(_)) {
                     continue;
                 }
-                changed |= self.goes(shared, at, place)
+                // SAFETY: it is in our queue. If it's an object's, nobody uses `place` after this.
+                changed |= unsafe { self.goes(shared, at, place.into()) }
             }
             // A `take` can let somebody else go, and so can a `left`.
             if !changed || wrong!(OnePass) {
@@ -480,8 +481,21 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
     /// Whoever waits in `place`, in this queue, leaves it with what it wants. False if something else had ended its wait before, and so
     /// nothing has changed for anybody.
-    fn goes(&mut self, shared: &T::Shared, at: &mut At<'_, L>, place: &Place<T, L, P>) -> bool {
-        // SAFETY: we hold the lock, and it is in our queue.
+    ///
+    /// An object's place is in the object. After the grant that may run on another CPU, and be gone before we have returned. A reference
+    /// among the arguments would have to stay valid until then. So this gets a pointer, as [`Node::grant`] does.
+    ///
+    /// # Safety
+    /// `place` is in this queue. The caller uses it no more if an object waits there.
+    unsafe fn goes(
+        &mut self,
+        shared: &T::Shared,
+        at: &mut At<'_, L>,
+        place: ptr::NonNull<Place<T, L, P>>,
+    ) -> bool {
+        // SAFETY: we hold the lock, and it is in our queue. This is a local, and nothing below uses it after a grant.
+        let place = unsafe { place.as_ref() };
+        // SAFETY: as above.
         let (who, want) = unsafe { place.waiter() };
         let is_first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
         let stood = if is_first && !wrong!(WhoIsPassedOverStoodBehind) {
@@ -718,7 +732,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             match meets(there, &want) {
                 Meets::NotThis => {}
                 Meets::This(_) if left.wakes > 0 => {
-                    if self.goes(shared, at, place) {
+                    // SAFETY: it is in our queue. If it's an object's, nobody uses `place` after this.
+                    if unsafe { self.goes(shared, at, place.into()) } {
                         left.wakes = left.wakes.saturating_sub(1)
                     }
                 }
