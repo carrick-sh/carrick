@@ -6223,21 +6223,22 @@ fn a_pocket_keeps_16_pieces_of_a_size() {
             // The end of the first list begins the pocket.
             let one = take(cx, 1);
             back(cx, one);
-            let (eight, forty) = (take(cx, 8), take(cx, 40));
+            let (eight, many) = (take(cx, 8), take(cx, 41));
             // They fit. So this is what a list costs that has nothing for the heap.
             let fits = back(cx, eight);
             let eight = take(cx, 8);
-            // The pocket is empty again. The 17th piece finds it full, and so do the 25th and the 33rd.
+            // The pocket is empty again. The 17th piece finds it full, and so do the 25th, the 33rd and the 41st. If it kept 17,
+            // only the 18th, the 27th and the 36th would.
             assert_eq!(
-                back(cx, forty) - fits,
-                3,
-                "holds for 40 pieces that come back"
+                back(cx, many) - fits,
+                4,
+                "holds for 41 pieces that come back"
             );
-            let (sixteen, holds) = OneEach::holds_of(|| take(cx, 16));
-            assert_eq!(holds, 0, "holds to take 16 pieces that are there");
+            let (nine, holds) = OneEach::holds_of(|| take(cx, 9));
+            assert_eq!(holds, 0, "holds to take 9 pieces that are there");
             let (last, holds) = OneEach::holds_of(|| take(cx, 1));
             assert_eq!(holds, 1, "a hold to take one more than a pocket keeps");
-            drop((eight, sixteen, last));
+            drop((eight, nine, last));
             cx.drain();
             OneEach::memory().frames.empty_pocket(&mut cx.at.lend());
             OneEach::keeps(Pieces(0));

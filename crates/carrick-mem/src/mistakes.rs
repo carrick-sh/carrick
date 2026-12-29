@@ -1279,13 +1279,13 @@ carrick_wire::mistakes! {
         says "steps in one hold of an answer"];
     /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
     APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
     /// Each piece that finds the pocket full goes to the heap by itself, in a hold of its own.
     AFullPocketTakesNoPiece => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
     /// A full pocket gives all of its pieces back. So the next ones that its CPU wants come from the heap again.
     AFullPocketGivesAllPieces => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
     /// A CPU with a pocket says too that something is on its way. So each drain ends with a hold that nobody needs.
     APocketsCpuGivesToo => [
         "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
