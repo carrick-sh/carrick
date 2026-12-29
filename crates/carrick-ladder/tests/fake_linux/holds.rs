@@ -59,9 +59,9 @@ fn whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it() {
     let open = [OPENAT, with_a_third(FROM_HERE, 0), FAR];
     // What each round does, which new number it closes then, and how often it takes the kernel's lock.
     let each = [
-        // The new file is three pieces of the kernel's heap. Each comes in one hold and goes in one. The ends of `open` and of `close` each
-        // say in one that all is back that was on its way.
-        ("open", open, is(NEW), Some(NEW), 8),
+        // The new file is three pieces of the kernel's heap. They come from the CPU's pocket and go back there. And a CPU with a pocket
+        // needn't say that all is back that was on its way.
+        ("open", open, is(NEW), Some(NEW), 0),
         ("dup", [DUP, 0, 0], is(NEW), Some(NEW), 0),
         ("dup3", [DUP3, 0, 7], is(7), Some(7), 0),
         ("F_DUPFD", [FCNTL, 0, 0], is(NEW), Some(NEW), 0),
@@ -90,6 +90,31 @@ fn whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it() {
                 let took = in_each_round(&mut host, &mut slow, job, program);
                 assert_eq!(took, *want, "how often `{what}` takes the kernel's lock");
             }
+            stop(host)
+        },
+    )
+}
+/// A byte goes into an empty pipe and out of it. The page that it lies in stays with the CPU, and is there for the next one (#5401).
+#[test]
+fn a_byte_through_a_pipe_takes_no_lock_for_its_page() {
+    const BYTE: u64 = OWN + 0x300;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    let round = all.here();
+    all.comes_to(FIRST);
+    all.moves(WRITE, [4, 1], BYTE, bytes(1));
+    all.moves(READ, [3, 1], BYTE, bytes(1));
+    all.is_told(GETPID, 1);
+    all.back(round, 2);
+    let program = (program(&all.0, begins.0), 3);
+    alone(
+        "holds::a_byte_through_a_pipe_takes_no_lock_for_its_page",
+        || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            host.hold(FIRST);
+            let took = in_each_round(&mut host, &mut slow, 1, &program);
+            assert_eq!(took, 0, "how often a byte takes the kernel's lock");
             stop(host)
         },
     )

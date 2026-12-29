@@ -80,10 +80,28 @@ const PATIENCE: u32 = SpinLock::<Os<AtomicU64>>::PATIENCE;
 fn the_words_of_a_busy_lock_lie_apart() {
     let busy = SpinLock::<Os, Apart>::new();
     assert!(busy.has_its_lines(), "a word shares its line");
-    assert_eq!(size_of_val(&busy), 3 * LINE, "a line for each word");
+    // Written out, because everything else goes by `LINE`. With 64 a Mac's CPUs would share one all the same, and x86-64 fetches two at once.
+    assert_eq!(size_of_val(&busy), 3 * 128, "128 bytes for each word");
     let objects = SpinLock::<Os>::new();
     assert!(!objects.has_its_lines(), "an object's lock has whole lines");
     assert_eq!(size_of_val(&objects), 24, "how much an object pays for it");
+}
+
+/// Its words are far enough from each other, but the lock may begin in the middle of a line. Then its neighbour's words are there too.
+#[test]
+fn a_lock_that_begins_anywhere_has_no_lines() {
+    struct FarApart;
+    impl Words for FarApart {
+        type Of<T> = (T, [u64; LINE / size_of::<u64>()]);
+        fn of<T>(make: impl Fn() -> T) -> Self::Of<T> {
+            (make(), [0; _])
+        }
+        fn word<T>((word, _): &Self::Of<T>) -> &T {
+            word
+        }
+    }
+    let lock = SpinLock::<Os, FarApart>::new();
+    assert!(!lock.has_its_lines(), "its neighbour is on its line");
 }
 
 /// A CPU that waits for long, gets in line and says its number. There the host stops it.

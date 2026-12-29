@@ -12,9 +12,9 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
-        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, code, kill, launch, launch_as,
-        launch_linux, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
-        with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
+        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, boot_without_pockets, code, kill,
+        launch, launch_as, launch_linux, linux_file, linux_files, linux_program, only_one_is_at,
+        refused, stop, with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -311,8 +311,10 @@ fn no_memory_for_a_childs_exec() {
     })
 }
 /// So many CPUs with Linux, and the thief as the toy.
+///
+/// The places where these tests stop a program are in its code, and a CPU that is stopped there hears nothing. So no CPU keeps any memory.
 fn with_a_thief(cpus: u32) -> Host {
-    boot_with(cpus, RAM, |record, cpu| {
+    boot_without_pockets(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             type S = Real<FakeCpu>;
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
@@ -1093,7 +1095,8 @@ fn a_program_hears_what_its_machine_has() {
     alone("a_program_hears_what_its_machine_has", || {
         // Only a CPU of the machine can look at its memory.
         static HAS: AtomicU64 = AtomicU64::new(0);
-        let host = boot_with(2, RAM, |record, cpu| {
+        // What a CPU keeps for itself counts as used, and that changes with each call.
+        let host = boot_without_pockets(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
                 Linux::add(kinds, at)

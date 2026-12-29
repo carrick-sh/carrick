@@ -5,7 +5,7 @@
 //! of the queue the rules about that are checked: [`RunQueue::check_nobody_is_left`] and [`RunQueue::check_its_wait`].
 //!
 //! **What it can't see:** how long a slice is, and what a CPU does between two looks at the queue. An alarm that is set always rings.
-use crate::sched::{Joins, PutAction, Rest, RunQueue, Seat, Wakes};
+use crate::sched::{Joins, PutAction, Question, Rest, RunQueue, Seat, Wakes};
 use carrick_wire::CpuId;
 use loom::{
     sync::{
@@ -175,8 +175,15 @@ impl<const CPUS: usize> Machine<CPUS> {
         }
         let first_asleep = running.len() + usize::from(calls.is_some());
         for id in first_asleep..CPUS {
-            let rest = self
-                .hold(|queue| queue.sleep(CpuId(id as u32), Wakes::IfAnotherWants, 0, |_| false));
+            let rest = self.hold(|queue| {
+                queue.sleep(
+                    CpuId(id as u32),
+                    Wakes::IfAnotherWants,
+                    0,
+                    |_| false,
+                    Question::No,
+                )
+            });
             assert!(rest != Rest::No, "nobody waits yet")
         }
         // The arrivals above have interrupted a CPU, and it has looked since.
@@ -380,7 +387,9 @@ impl<const CPUS: usize> Machine<CPUS> {
                 continue;
             }
             let nobody_waits = |_| false;
-            let rest = self.hold(|queue| queue.sleep(cpu, Wakes::IfAnotherWants, 0, nobody_waits));
+            let rest = self.hold(|queue| {
+                queue.sleep(cpu, Wakes::IfAnotherWants, 0, nobody_waits, Question::No)
+            });
             if rest == Rest::No {
                 continue;
             }

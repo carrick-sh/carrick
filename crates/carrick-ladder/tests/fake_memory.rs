@@ -37,8 +37,8 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, PocketCpus, Pool,
-    Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
+    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pieces, PocketCpus,
+    PocketSize, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Source, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -53,6 +53,7 @@ use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
+    hint::spin_loop,
     iter, mem,
     ops::{ControlFlow, Range},
     ptr::null_mut,
@@ -60,7 +61,7 @@ use std::{
     sync::{
         Condvar, LazyLock, Mutex,
         atomic::{
-            AtomicPtr, AtomicU32,
+            AtomicBool, AtomicPtr, AtomicU32, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
             fence,
         },
@@ -6024,7 +6025,7 @@ fn pocket_used_pages_are_zeroed() {
                 taken.push(frame);
             }
             // Verify the pocket actually held frames after the refill and cleared cleanly.
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             drop(taken);
             cx.drain();
 
@@ -6047,11 +6048,439 @@ fn pocket_used_pages_are_zeroed() {
                 "a mapped used page fulfilled through a pocket was not zeroed"
             );
 
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(space);
             cx.drain();
             cx.round_done()
+        })
+    })
+}
+
+/// A page that comes back stays with its CPU: whoever takes one next there has it, zeroed, and the table agrees with what is out.
+///
+/// What it costs: no hold of a lock to take one that is there, and none for one that comes back. Only a full pocket needs one for each half of
+/// itself.
+#[test]
+fn a_page_comes_back_into_a_pocket() {
+    alone("a_page_comes_back_into_a_pocket", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let take = |cx: &mut Cx| frames.take(&mut cx.at).expect("there is memory");
+            OneEach::set_pocket_limit(Pages(8));
+            // Seven more came along with it.
+            let page = take(cx);
+            page.bytes().copy_from(&[0xAB; PAGE]);
+            let was = page.frame();
+            let back = |cx: &mut Cx, pages: Vec<_>| {
+                let ((), holds) = OneEach::holds_of(|| {
+                    drop(pages);
+                    cx.drain()
+                });
+                holds
+            };
+            assert_eq!(back(cx, vec![page]), 0, "holds for a page that comes back");
+            assert_eq!(finding(cx), Ok(()), "with a page back in the pocket");
+            let (page, holds) = OneEach::holds_of(|| take(cx));
+            assert_eq!(holds, 0, "holds to take a page that is there");
+            assert_eq!(
+                page.frame(),
+                was,
+                "another page than the one that came back"
+            );
+            let mut seen = [0x55; PAGE];
+            page.bytes().copy_to(&mut seen);
+            assert_eq!(seen, [0; PAGE], "somebody else's bytes");
+            let (more, holds) = OneEach::holds_of(|| (0..6).map(|_| take(cx)).collect());
+            assert_eq!(holds, 0, "holds to take six that are there");
+            assert_eq!(back(cx, more), 0, "holds for six pages that come back");
+            // Seven are in it again. The other seven take a refill.
+            let more: Vec<_> = (0..14).map(|_| take(cx)).collect();
+            assert_eq!(finding(cx), Ok(()), "with 15 pages out");
+            // The pocket has one, and eight have room. So the next one finds it full, and so does each fourth one after that.
+            assert_eq!(back(cx, more), 2, "holds for 14 pages that come back");
+            assert_eq!(finding(cx), Ok(()), "after a full pocket");
+            frames.empty_pocket(&mut cx.at.lend());
+            OneEach::set_pocket_limit(Pages(0));
+            drop(page);
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
+/// A refill takes pages that somebody has had, side by side or not. Otherwise a machine whose free pages lie one by one goes on to new memory each
+/// time, and its host has to find memory for all of that.
+#[test]
+fn a_refill_takes_used_pages_first() {
+    alone("a_refill_takes_used_pages_first", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let take = |cx: &mut Cx| frames.take(&mut cx.at).expect("there is memory");
+            let mut pages: Vec<_> = (0..24).map(|_| Some(take(cx))).collect();
+            let gone: Vec<_> = pages
+                .iter_mut()
+                .step_by(2)
+                .filter_map(Option::take)
+                .collect();
+            let was: Vec<_> = gone.iter().map(|page| page.frame()).collect();
+            drop(gone);
+            cx.drain();
+            OneEach::set_pocket_limit(Pages(8));
+            let (eight, holds) = OneEach::holds_of(|| (0..8).map(|_| take(cx)).collect::<Vec<_>>());
+            let used = (eight.iter()).filter(|page| was.contains(&page.frame()));
+            assert_eq!(used.count(), 8, "pages that somebody has had");
+            assert_eq!(holds, 1, "holds for eight that aren't neighbours");
+            assert_eq!(finding(cx), Ok(()), "after such a refill");
+            drop((eight, pages));
+            cx.drain();
+            frames.empty_pocket(&mut cx.at.lend());
+            OneEach::set_pocket_limit(Pages(0));
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
+/// While memory is short, a page that comes back goes to all, and no CPU keeps it. So a program that takes the last page and gives it back, over
+/// and over, asks each CPU for its pocket once at most, and not each time. A CPU that has a pocket already keeps that until somebody asks.
+#[test]
+fn a_page_begins_no_pocket_while_memory_is_short() {
+    alone("a_page_begins_no_pocket_while_memory_is_short", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let short = frames.all().0 / 16;
+            let mut pages = Vec::new();
+            while frames.free(&mut cx.at.lend()).0 > short {
+                pages.push(frames.take(&mut cx.at).expect("there is memory"))
+            }
+            OneEach::set_pocket_limit(Pages(8));
+            let nobody = |cx: &mut Cx| frames.pocket_mask(&mut cx.at).is_empty();
+            for _ in 0..1000 {
+                let page = frames.take(&mut cx.at).expect("there is memory");
+                assert!(nobody(cx), "a refill, and memory is short");
+                drop(page);
+                cx.drain();
+                assert!(nobody(cx), "a CPU keeps one of the last pages")
+            }
+            // A sixteenth and two more: now a page may stay.
+            pages.truncate(pages.len() - 3);
+            cx.drain();
+            assert!(!nobody(cx), "there is enough, and no page stays");
+            frames.empty_pocket(&mut cx.at.lend());
+            OneEach::set_pocket_limit(Pages(0));
+            drop(pages);
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
+/// Each piece in a pocket may be the only one of its page that isn't free. Even then all pockets together keep less than a quarter of the memory. A
+/// machine without half a mebibyte for each CPU has none.
+#[test]
+fn a_pocket_is_a_small_part_of_the_memory() {
+    /// 64 to 4,096 bytes.
+    const SIZES: usize = 7;
+    for cpus in 1..=64 {
+        for share in 0..100 {
+            // It isn't always a whole number of pages for each CPU.
+            let all = Pages(16 * cpus * share + 15);
+            let size = PocketSize::of(all, cpus as u32);
+            let most = cpus * (size.pages.0 + SIZES * size.pieces.0);
+            assert!(
+                most * 4 < all.0,
+                "a machine with {cpus} CPUs and {all:?} has {most} pages in pockets"
+            );
+            assert_eq!(
+                size == PocketSize::NONE,
+                share < 8,
+                "a machine with {cpus} CPUs and {all:?} has pockets"
+            );
+        }
+    }
+    let large = PocketSize {
+        pages: Pages(32),
+        pieces: Pieces(16),
+    };
+    assert_eq!(PocketSize::of(Pages(1 << 20), 8), large);
+}
+
+/// A pocket keeps to its limit: 16 pieces of a size. The next one that comes back finds it full, and one hold gives half of them to the heap.
+///
+/// Bare: counts of pieces and of holds.
+#[test]
+fn a_pocket_keeps_16_pieces_of_a_size() {
+    alone("a_pocket_keeps_16_pieces_of_a_size", || {
+        once(8 << 20, |cx| {
+            let piece = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room");
+            let take = |cx: &mut Cx, many| -> Vec<_> { (0..many).map(|_| piece(cx)).collect() };
+            let back = |cx: &mut Cx, pieces: Vec<_>| {
+                let ((), holds) = OneEach::holds_of(|| {
+                    drop(pieces);
+                    cx.drain()
+                });
+                holds
+            };
+            OneEach::keeps(Pieces(16));
+            // The end of the first list begins the pocket.
+            let one = take(cx, 1);
+            back(cx, one);
+            let (eight, many) = (take(cx, 8), take(cx, 41));
+            // They fit. So this is what a list costs that has nothing for the heap.
+            let fits = back(cx, eight);
+            let eight = take(cx, 8);
+            // The pocket is empty again. The 17th piece finds it full, and so do the 25th, the 33rd and the 41st. If it kept 17,
+            // only the 18th, the 27th and the 36th would.
+            assert_eq!(
+                back(cx, many) - fits,
+                4,
+                "holds for 41 pieces that come back"
+            );
+            let (nine, holds) = OneEach::holds_of(|| take(cx, 9));
+            assert_eq!(holds, 0, "holds to take 9 pieces that are there");
+            let (last, holds) = OneEach::holds_of(|| take(cx, 1));
+            assert_eq!(holds, 1, "a hold to take one more than a pocket keeps");
+            drop((eight, nine, last));
+            cx.drain();
+            OneEach::memory().frames.empty_pocket(&mut cx.at.lend());
+            OneEach::keeps(Pieces(0));
+            nothing_is_out(cx, "pieces in a pocket")
+        })
+    })
+}
+
+/// The longest answer that there can be: 16 of the smallest pieces, each the last one of its page. All of those pages go in one hold, and the heap
+/// goes over each piece of them.
+#[test]
+fn an_answer_is_a_short_hold() {
+    /// Of 64 bytes, in a page.
+    const IN_A_PAGE: usize = 64;
+    alone("an_answer_is_a_short_hold", || {
+        once(8 << 20, |cx| {
+            let piece = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room");
+            let mut pieces: Vec<_> = (0..40 * IN_A_PAGE).map(|_| piece(cx)).collect();
+            let page = |piece: &Bytes<Fake>| piece.as_ptr().addr() / PAGE;
+            pieces.sort_by_key(page);
+            // One of each page stays, and nobody has a pocket yet.
+            pieces.dedup_by_key(|piece| page(piece));
+            cx.drain();
+            // The heap keeps a few whole pages whatever happens. These are those.
+            pieces.truncate(pieces.len() - 8);
+            cx.drain();
+            OneEach::keeps(Pieces(16));
+            // The end of this list begins the pocket.
+            drop(pieces.pop());
+            cx.drain();
+            pieces.truncate(pieces.len() - 16);
+            cx.drain();
+            let frames = &OneEach::memory().frames;
+            let (_, steps) = OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend()));
+            let all = (16 * IN_A_PAGE) as u64;
+            assert!(
+                steps == all && all <= STEPS_IN_ONE_HOLD.into(),
+                "steps in one hold of an answer: {steps}"
+            );
+            OneEach::keeps(Pieces(0));
+            drop(pieces);
+            nothing_is_out(cx, "pieces in a pocket")
+        })
+    })
+}
+
+/// Two halves of a page are in CPU 1's pocket, and the heap needs no more pages of that size. Whoever counts what is free waits until that page is
+/// back too. Otherwise two counts would differ though nobody has more than before.
+#[test]
+fn what_is_in_a_pocket_counts_as_free() {
+    alone("what_is_in_a_pocket_counts_as_free", || {
+        on(2, 8 << 20, 1, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let half = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 2048]).expect("room");
+            if is_first {
+                // The heap keeps four such pages whatever happens.
+                let keeps: Vec<_> = (0..8).map(|_| half(cx)).collect();
+                drop(keeps);
+                cx.drain();
+                BEFORE.store(frames.free(&mut cx.at.lend()).0, Relaxed);
+                OneEach::keeps(Pieces(4))
+            }
+            cx.meet();
+            if !is_first {
+                // The first drain begins the pocket.
+                let all: Vec<_> = (0..10).map(|_| half(cx)).collect();
+                drop(frames.take(&mut cx.at).expect("room"));
+                cx.drain();
+                drop(all);
+                cx.drain()
+            }
+            cx.meet();
+            if is_first {
+                assert!(frames.pocket_mask(&mut cx.at).has(CpuId(1)), "it has none");
+                let free = loop {
+                    if let Some(free) = frames.free_without_pockets(&mut cx.at.lend()) {
+                        break free;
+                    }
+                    spin_loop()
+                };
+                let before = Pages(BEFORE.load(Relaxed));
+                assert_eq!(free, before, "a page in a pocket isn't counted");
+                IS_OVER.store(true, Release)
+            } else {
+                while !IS_OVER.load(Acquire) {
+                    let _ = frames.empty_pocket_if_asked(&mut cx.at.lend());
+                    spin_loop()
+                }
+            }
+            cx.meet();
+            if is_first {
+                OneEach::keeps(Pieces(0))
+            }
+            cx.round_done()
+        })
+    })
+}
+static BEFORE: AtomicUsize = AtomicUsize::new(0);
+static IS_OVER: AtomicBool = AtomicBool::new(false);
+
+/// It says nothing of what is on its way, because whoever wants that waits for its answer. So a look at what it says shows nothing, and the check of a
+/// test build looks at its list.
+#[test]
+fn a_cpu_with_a_pocket_has_nothing_on_its_way() {
+    stops(
+        "a_cpu_with_a_pocket_has_nothing_on_its_way",
+        "PAGE: a CPU goes on, and memory is still on its way there",
+        || {
+            once(8 << 20, |cx| {
+                let frames = &OneEach::memory().frames;
+                OneEach::keeps(Pieces(4));
+                drop(frames.take(&mut cx.at).expect("room"));
+                cx.drain();
+                assert!(!frames.pocket_mask(&mut cx.at).is_empty(), "it has none");
+                frames.check_all_is_back();
+                drop(frames.take(&mut cx.at).expect("room"));
+                frames.check_all_is_back()
+            })
+        },
+    )
+}
+
+/// Half of the memory is free, and no two pages of that are neighbours. So whoever wants two of them finds none, and asks each CPU that has let go of
+/// something since the last time. That's one question for each such wish, and none if the CPU has slept meanwhile.
+#[test]
+fn a_long_wish_asks_each_busy_cpu_once() {
+    const WISHES: usize = 20;
+    alone("a_long_wish_asks_each_busy_cpu_once", || {
+        on(2, 8 << 20, 1, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let mut others = Vec::new();
+            if is_first {
+                let mut all = Vec::new();
+                while let Ok(frame) = frames.take(&mut cx.at) {
+                    all.push(frame)
+                }
+                others = all
+                    .extract_if(.., |frame| frame.frame().0.is_multiple_of(2))
+                    .collect();
+                drop(all);
+                cx.drain();
+                OneEach::keeps(Pieces(4))
+            }
+            for (is_busy, want) in [(true, WISHES), (false, 0)] {
+                let mut questions = 0;
+                for wish in 1..=WISHES {
+                    cx.meet();
+                    if !is_first && is_busy {
+                        drop(frames.take(&mut cx.at).expect("half of them are free"));
+                        cx.drain()
+                    }
+                    cx.meet();
+                    if is_first {
+                        let two = Buffer::<Fake>::new_exact(&mut cx.at, Pages(2));
+                        assert!(two.is_err(), "no two of them are neighbours");
+                        WISH.store(wish, Release)
+                    } else {
+                        while WISH.load(Acquire) != wish {
+                            let was_asked = frames.empty_pocket_if_asked(&mut cx.at.lend());
+                            questions += usize::from(was_asked);
+                            spin_loop()
+                        }
+                    }
+                }
+                if !is_first {
+                    assert_eq!(
+                        questions, want,
+                        "questions, and the CPU was busy: {is_busy}"
+                    )
+                }
+                cx.meet()
+            }
+            if is_first {
+                OneEach::keeps(Pieces(0))
+            }
+            drop(others);
+            cx.round_done()
+        })
+    })
+}
+static WISH: AtomicUsize = AtomicUsize::new(0);
+
+/// CPU 1 has an entry for a page. CPU 0 unmaps it, and its next page is the very same one, straight from its pocket. By then no CPU may
+/// remember where the page was, although nobody has taken a lock since.
+#[test]
+fn a_page_of_a_pocket_has_no_old_entry() {
+    alone("a_page_of_a_pocket_has_no_old_entry", || {
+        on(2, 8 << 20, 50, |cx| {
+            let frames = &OneEach::memory().frames;
+            let is_first = cx.cpu.0 == 0;
+            let space = Active::shared(cx);
+            let at = pages(0, 1);
+            if is_first {
+                OneEach::set_pocket_limit(Pages(8));
+                // It keeps the block there, so only the page itself comes back.
+                map(cx, &space, Some(pages(1, 1).start), 1, WRITE).expect("room");
+            }
+            let put = |cx: &mut Cx, page: u64, byte: u8| {
+                space_tests::put(cx, &space, pages(page, 1).start.get(), &mut [byte; 8])
+            };
+            if is_first {
+                put(cx, 1, 1).expect("it may be written")
+            }
+            for _ in 0..cx.rounds() {
+                if is_first {
+                    map(cx, &space, Some(at.start), 1, WRITE).expect("room");
+                }
+                cx.meet();
+                // Only the other CPU, or an old entry of this one would be found first.
+                if !is_first {
+                    put(cx, 0, 1).expect("it may be written")
+                }
+                cx.meet();
+                let page = is_first.then(|| {
+                    unmap(cx, &space, at).expect("it's there");
+                    cx.drain();
+                    let page = frames.take(&mut cx.at).expect("it came back");
+                    page.bytes().copy_from(&[7; PAGE]);
+                    page
+                });
+                cx.meet();
+                if !is_first {
+                    let done = put(cx, 0, 9);
+                    assert!(done.is_err(), "an old entry leads to a page of a pocket")
+                }
+                cx.meet();
+                if let Some(page) = page {
+                    let mut seen = [0; PAGE];
+                    page.bytes().copy_to(&mut seen);
+                    assert_eq!(seen, [7; PAGE], "what somebody wrote through an old entry");
+                    drop(page);
+                    cx.drain()
+                }
+                cx.round_done()
+            }
+            frames.empty_pocket(&mut cx.at.lend());
+            cx.meet();
+            if is_first {
+                OneEach::set_pocket_limit(Pages(0))
+            }
         })
     })
 }
@@ -6068,7 +6497,7 @@ fn a_pocket_refill_asks_may_allocate_once() {
                 all.push(frame);
             }
             OneEach::set_pocket_limit(Pages(8));
-            frames.empty_pocket(&mut cx.at);
+            frames.empty_pocket(&mut cx.at.lend());
 
             let (got, refused) = Refuse::Only(1).during(|| frames.take(&mut cx.at));
             assert_eq!(got.map(drop), Err(NoMemory));
@@ -6094,7 +6523,7 @@ fn memory_runs_out_at_each_allocation_with_a_pocket() {
             OneEach::set_pocket_limit(Pages(8));
             let mut hoard = Hoard(Default::default());
             for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
-                memory().frames.empty_pocket(&mut cx.at);
+                memory().frames.empty_pocket(&mut cx.at.lend());
                 let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
                 let frames = refuse_each(cx, &mut hoard, None, (what, make));
@@ -6116,11 +6545,11 @@ fn memory_runs_out_at_each_allocation_with_a_pocket() {
                     "{what} (pocket): {new} frames and {pieces} pieces of the heap, each refused"
                 );
                 assert_eq!((new, pieces), asks, "{what} asks for something else");
-                memory().frames.empty_pocket(&mut cx.at);
+                memory().frames.empty_pocket(&mut cx.at.lend());
                 let after = hoard.frames(cx) + stays;
                 assert_eq!(after, before, "{what}: frames got lost");
             }
-            memory().frames.empty_pocket(&mut cx.at);
+            memory().frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
             drop(hoard);
             nothing_is_out(cx, "all that with a pocket")
@@ -6150,7 +6579,7 @@ fn own_pocket_stays_on_multi_page_request() {
                 "own pocket was emptied before the first try"
             );
             assert!(
-                frames.empty_pocket(&mut cx.at),
+                frames.empty_pocket(&mut cx.at.lend()),
                 "own pocket had frames left after 64-frame request"
             );
 
