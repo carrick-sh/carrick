@@ -17,7 +17,7 @@ case " $* " in
 *" --list "*) exec "$@" ;;
 esac
 # On CI (or when asked), have libtest print each test's time (`<0.123s>`) so `scripts/test-times.sh` can report them.
-# Setting RUSTC_BOOTSTRAP only on the test binary leaves rustc/cargo untouched.
+# Setting RUSTC_BOOTSTRAP=libtest only enables libtest's `-Z` option without affecting any child `rustc` calls.
 report_time=
 if [ "${CARRICK_REPORT_TIME-}" != 0 ] && { [ -n "${CARRICK_REPORT_TIME-}" ] || [ "${GITHUB_ACTIONS-}" = true ]; }; then
     case " $* " in
@@ -33,7 +33,7 @@ fi
 case " $* " in
 *" --exact "*) ;;
 *)
-    if [ -n "$report_time" ]; then exec env RUSTC_BOOTSTRAP=1 "$@"; fi
+    if [ -n "$report_time" ]; then exec env RUSTC_BOOTSTRAP=libtest "$@"; fi
     exec "$@"
     ;;
 esac
@@ -100,7 +100,7 @@ is_the_only_one() {
 }
 
 if [ -n "$report_time" ]; then
-    RUSTC_BOOTSTRAP=1 "$@"
+    RUSTC_BOOTSTRAP=libtest "$@"
 else
     "$@"
 fi

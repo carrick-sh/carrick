@@ -701,21 +701,7 @@ fn check_test_times_step(workflow: &str) -> Result<(), String> {
             prev_if_always = true;
             continue;
         }
-        if trimmed.starts_with("- ") {
-            if trimmed.contains("scripts/limits.sh") {
-                saw_limits_sh = true;
-            }
-            if trimmed.contains("scripts/test-times.sh") {
-                if !saw_limits_sh {
-                    return Err("scripts/test-times.sh must run after scripts/limits.sh".into());
-                }
-                if !prev_if_always {
-                    return Err("scripts/test-times.sh must have `if: always()`".into());
-                }
-                saw_test_times = true;
-            }
-            prev_if_always = false;
-        } else if trimmed.starts_with("run:") {
+        if trimmed.starts_with("- ") || trimmed.starts_with("run:") {
             if trimmed.contains("scripts/limits.sh") {
                 saw_limits_sh = true;
             }
