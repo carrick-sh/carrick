@@ -2897,11 +2897,12 @@ impl Half {
     const WITHOUT_NEWS: [Half; 1] = [Half::Living];
 }
 /// How many children stand in each half of the row of whom a wait may hear.
-///
-/// Bare: counts of children.
 struct Did {
+    /// Bare: a count of children.
     over: usize,
+    /// Bare: a count of children.
     stand: usize,
+    /// Bare: a count of children.
     went_on: usize,
 }
 impl Did {
