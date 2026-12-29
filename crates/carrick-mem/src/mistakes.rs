@@ -1352,7 +1352,8 @@ carrick_wire::mistakes! {
     /// A full pocket gives all of its pieces back. So the next ones that its CPU wants come from the heap again.
     AFullPocketGivesAllPieces => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
         says "holds for 40 pieces that come back"];
-    /// Whoever finds no memory needs 4 KiB of the stack to empty the pocket, and the call may have used more than half of it already.
+    /// Whoever finds no memory uses the stack down to 10.5 KiB to empty the pocket. That's more than a call may need, and less than the kernel
+    /// stops at.
     APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];
     /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of
     /// nothing.
