@@ -26,6 +26,7 @@ use deliver::FrameRoom;
 use state::{TakenInfo, Then, WaitSignal};
 
 mod deliver;
+pub(crate) mod queue;
 mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};

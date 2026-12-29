@@ -3,7 +3,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, PlaceOrNull, PollList, ReadOrWriteBuffer,
-    args::{list_of_pieces, tell_what_poll_found},
+    args::{NotYet, list_of_pieces, tell_what_poll_found},
     arguments,
     descriptors::{Copying, FileFlags, Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
@@ -864,5 +864,21 @@ mod the_time_goes_back {
     }
 }
 
+/// select(2). SLICE5.md, 5.6, writes it.
+pub(crate) fn select<S: Sys>(
+    _: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    _: NotYet,
+) -> Result<Answer, Early> {
+    Err(Early::Unwritten)
+}
+/// pselect6(2). SLICE5.md, 5.6, writes it.
+pub(crate) fn pselect6<S: Sys>(
+    _: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    _: NotYet,
+) -> Result<Answer, Early> {
+    Err(Early::Unwritten)
+}
 #[cfg(test)]
 mod tests;
