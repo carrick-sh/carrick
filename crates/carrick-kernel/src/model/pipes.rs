@@ -1,27 +1,22 @@
 //! One pipe with room for a page, and several programs at its ends (#5219).
 //!
-//! **It runs the library's own pipe,** `pipe/neutral.rs`, compiled in here by its path, with programs' own memory. A write pauses after each
-//! turn, so that others come in between. `pipe/model.rs` takes many more orders and far more programs, but of a sketch. This one shows
+//! **It runs the kernel's own pipe,** `pipe.rs`, with programs' own memory. A write pauses after each turn, so that others come in between. `pipe/model.rs` takes many more orders and far more programs, but of a sketch. This one shows
 //! that the code does what the sketch says where two CPUs meet: as somebody falls asleep, dies, or lets go of its turn.
 use super::{
-    fewer_in_the_model,
     machine::{beside, have_pages, join_all, nothing_is_left, reach, runs, start_with, wait_for},
     platform::{Loom, World, top, whole},
-    wrong,
+};
+use crate::{
+    StreamEnd, drain_here,
+    pipe::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_kernel::{StreamEnd, drain_here};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
 use carrick_sync::{At, Current, Ended, SizeL, Until};
 use carrick_wire::Racy;
-use neutral::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer};
 use std::{boxed::Box, sync::Arc, vec, vec::Vec};
 
-#[path = "../../src/pipe/neutral.rs"]
-#[expect(dead_code, reason = "nobody asks for its size here")]
-mod neutral;
-
-carrick_kernel::scenarios! {
+crate::scenarios! {
     the_last_writer_goes = the_last_writer_goes::<SHIPS>, Some(2);
     the_last_reader_goes = the_last_reader_goes::<SHIPS>, Some(3);
     // With two switches, each of these takes more than a minute.

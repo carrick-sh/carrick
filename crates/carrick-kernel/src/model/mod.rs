@@ -29,6 +29,7 @@
 //! | those who sleep by a key, and a wake or a move that looks at a few in each hold, before its code (#5337) | `sleepers.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
+//! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipes.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -98,6 +99,8 @@ pub mod machine;
 mod memory;
 #[cfg(test)]
 mod picks;
+#[cfg(test)]
+mod pipes;
 #[cfg(test)]
 mod plain;
 #[path = "../../../carrick-sync/src/model/platform.rs"]

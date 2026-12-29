@@ -22,6 +22,7 @@ pub mod model;
 #[cfg(test)]
 extern crate self as carrick_kernel;
 mod panic;
+pub mod pipe;
 mod process;
 mod random;
 mod role;

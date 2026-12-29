@@ -1,4 +1,4 @@
-//! The protocol of `neutral.rs` as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
+//! The protocol of `pipe.rs` as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
 //! can use it.
 //!
 //! One step is one lock hold, or one copy. What happens inside a hold nobody sees, so this needs no model of memory,
