@@ -598,6 +598,8 @@ fn a_full_queue_says_so() {
 }
 /// Each of 64 threads has one of every real-time signal waiting, and the last of them is ignored from now on. Whoever looks for it in a thread
 /// goes along all those that wait there. That is the longest hold with queues.
+///
+/// No mistake: `the_longest_hold_fits_a_thousand_threads` notices if a look costs more. This one says that queues still fit in.
 #[test]
 fn the_longest_hold_fits_full_queues() {
     const LIMIT: u64 = 6_000;
