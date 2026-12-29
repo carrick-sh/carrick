@@ -215,12 +215,27 @@ jobs:
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       # The same tree has to give the same bytes as on x86-64. No machine needed.
       - run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture
-      - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
       - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
       # The soft arm64 CPU runs only on such a machine. Its rows want CPUs that run at the same moment, so one at a time.
       - run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1
       - run: cargo test --locked -p carrick-soft
-      # Four and a half of this job's twelve minutes. So a quick run has only the tests.
+
+  # What the crates of the Linux personality say on arm64, and the planted mistakes that only show there. Together with
+  # `native-arm64` that was too much for one job, since a model in there takes nearly two minutes on a slower machine: #5473.
+  guest-arm64:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
+      # About half of this job. So a quick run has only the tests.
       - if: needs.what.outputs.full == 'true'
         run: scripts/mistakes.sh aarch64-linux
 
@@ -343,7 +358,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, records, soft-arm64, slices]
+    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, guest-arm64, records, soft-arm64, slices]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
