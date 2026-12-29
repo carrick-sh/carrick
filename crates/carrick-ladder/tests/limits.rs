@@ -679,12 +679,15 @@ fn test_times(args: &[&str]) -> Command {
 }
 
 /// Checks that in a workflow's `limits` job, `scripts/test-times.sh` runs AFTER `scripts/limits.sh`
-/// with `if: always()` so it can neither run before nor alter `limits`'s verdict.
+/// with `!cancelled()`, `continue-on-error: true`, and `timeout-minutes:` so it can neither run before
+/// nor alter `limits`'s verdict (even if `gh` hangs).
 fn check_test_times_step(workflow: &str) -> Result<(), String> {
     let mut in_limits = false;
     let mut saw_limits_sh = false;
     let mut saw_test_times = false;
-    let mut prev_if_always = false;
+    let mut step_if_not_cancelled = false;
+    let mut step_continue_on_error = false;
+    let mut step_timeout = false;
     for line in workflow.lines() {
         if line == "  limits:" {
             in_limits = true;
@@ -697,24 +700,37 @@ fn check_test_times_step(workflow: &str) -> Result<(), String> {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed == "- if: always()" || trimmed == "if: always()" {
-            prev_if_always = true;
-            continue;
+        if trimmed.starts_with("- ") {
+            step_if_not_cancelled = false;
+            step_continue_on_error = false;
+            step_timeout = false;
         }
-        if trimmed.starts_with("- ") || trimmed.starts_with("run:") {
-            if trimmed.contains("scripts/limits.sh") {
+        let rest = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if rest.starts_with("if:") && rest.contains("!cancelled()") {
+            step_if_not_cancelled = true;
+        } else if rest == "continue-on-error: true" {
+            step_continue_on_error = true;
+        } else if rest.starts_with("timeout-minutes:") {
+            step_timeout = true;
+        } else if rest.starts_with("run:") {
+            if rest.contains("scripts/limits.sh") {
                 saw_limits_sh = true;
             }
-            if trimmed.contains("scripts/test-times.sh") {
+            if rest.contains("scripts/test-times.sh") {
                 if !saw_limits_sh {
                     return Err("scripts/test-times.sh must run after scripts/limits.sh".into());
                 }
-                if !prev_if_always {
-                    return Err("scripts/test-times.sh must have `if: always()`".into());
+                if !step_if_not_cancelled {
+                    return Err("scripts/test-times.sh must have `!cancelled()`".into());
+                }
+                if !step_continue_on_error {
+                    return Err("scripts/test-times.sh must have `continue-on-error: true`".into());
+                }
+                if !step_timeout {
+                    return Err("scripts/test-times.sh must have `timeout-minutes:`".into());
                 }
                 saw_test_times = true;
             }
-            prev_if_always = false;
         }
     }
     if !saw_test_times {
@@ -793,7 +809,8 @@ fn test_times_reports_top_20_slower_than_main_and_near_limits() {
          2026-12-29T11:00:17.0000000Z test small_noise ... ok <0.500s>\n\
          2026-12-29T11:00:52.0000000Z test mild_slower ... ok <35.000s>\n\
          2026-12-29T11:00:55.0000000Z test brand_new_test ... FAILED <3.000s>\n\
-         2026-12-29T11:00:56.0000000Z ::warning title=Close to its limit::mild_slower took 35.0 s, and its limit is 50 s\n",
+         2026-12-29T11:00:56.0000000Z ##[warning]mild_slower took 35.0 s, and its limit is 50 s\n\
+         2026-12-29T11:00:57.0000000Z ##[warning]Split these jobs: checks (ladder)\n",
     );
     for i in 1..=22 {
         cur_log_20.push_str(&format!(
@@ -839,7 +856,7 @@ fn test_times_reports_top_20_slower_than_main_and_near_limits() {
 
     // Only slow_regression is flagged as slower than on main; small_noise, mild_slower, and cross_arch are not.
     assert!(
-        said.contains("::warning title=Slower than on main::+11.0s (3.8x, 4.0s -> 15.0s) in checks (ladder) [foo] slow_regression"),
+        said.contains("::warning title=Slower than on main::+11.0s (3.8x, 4.0s -> 15.0s, job share 3.3% -> 15.0%) in checks (ladder) [foo] slow_regression"),
         "{said}"
     );
     assert!(
@@ -873,10 +890,58 @@ fn test_times_reports_top_20_slower_than_main_and_near_limits() {
         "{said}"
     );
 
-    // Near-limit warning gathered and re-emitted.
+    // Near-limit warning gathered from real GitHub `##[warning]` log format (unrelated warnings ignored).
     assert!(
         said.contains("::warning title=Test close to its limit::[checks (ladder)] mild_slower took 35.0 s, and its limit is 50 s"),
         "{said}"
+    );
+    assert!(
+        !said.contains("Split these jobs"),
+        "non-limit ##[warning] must not be reported as a test near its limit: {said}"
+    );
+}
+
+/// A uniformly slower runner under the same label does not trigger false per-test regression warnings.
+///
+/// No mistake: the normalization is in `scripts/test-times.sh`, and nothing can be planted there.
+#[test]
+fn test_times_normalizes_uniform_runner_slowdown() {
+    let base_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-norm-base");
+    let cur_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-norm-cur");
+    let _ = fs::remove_dir_all(&base_dir);
+    let _ = fs::remove_dir_all(&cur_dir);
+    fs::create_dir_all(&base_dir).expect("base dir");
+    fs::create_dir_all(&cur_dir).expect("cur dir");
+
+    let jobs = r#"{"jobs": [{"id": 1, "name": "checks (kernel)", "conclusion": "success",
+        "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:05:00Z",
+        "labels": ["ubuntu-24.04"]}]}"#;
+    fs::write(base_dir.join("jobs.json"), jobs).expect("base jobs");
+    fs::write(cur_dir.join("jobs.json"), jobs).expect("cur jobs");
+
+    // Every test in the job is 2.0x slower (e.g. a slower runner under ubuntu-24.04).
+    let mut base_log = String::new();
+    let mut cur_log = String::new();
+    for i in 1..=5 {
+        base_log.push_str(&format!("test t_{i} ... ok <10.000s>\n"));
+        cur_log.push_str(&format!("test t_{i} ... ok <20.000s>\n"));
+    }
+    fs::write(base_dir.join("1.log"), base_log).expect("base log");
+    fs::write(cur_dir.join("1.log"), cur_log).expect("cur log");
+
+    let out = test_times(&[
+        "--from-dir",
+        cur_dir.to_str().expect("utf8"),
+        "--baseline-dir",
+        base_dir.to_str().expect("utf8"),
+    ])
+    .output()
+    .expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert!(out.status.success(), "{said}");
+    assert!(
+        !said.contains("::warning title=Slower than on main::"),
+        "uniform 2x runner slowdown must not warn: {said}"
     );
 }
 
@@ -900,13 +965,17 @@ fn test_times_caps_warnings_at_ten() {
 
     let mut base_log = String::new();
     let mut cur_log = String::new();
+    for i in 1..=5 {
+        base_log.push_str(&format!("test steady_{i:02} ... ok <50.000s>\n"));
+        cur_log.push_str(&format!("test steady_{i:02} ... ok <50.000s>\n"));
+    }
     for i in 1..=12 {
         base_log.push_str(&format!("test reg_{i:02} ... ok <2.000s>\n"));
         cur_log.push_str(&format!("test reg_{i:02} ... ok <10.000s>\n"));
     }
     for i in 1..=3 {
         cur_log.push_str(&format!(
-            "::warning title=Close to its limit::lim_{i} took 80.0 s, and its limit is 120 s\n"
+            "2026-12-29T10:04:00.0000000Z ##[warning]lim_{i} took 80.0 s, and its limit is 120 s\n"
         ));
     }
     fs::write(base_dir.join("1.log"), base_log).expect("base log");
@@ -964,7 +1033,9 @@ jobs:
   limits:
     steps:
       - run: scripts/limits.sh
-      - if: always()
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
         run: scripts/test-times.sh
 ";
     assert_eq!(check_test_times_step(valid), Ok(()));
@@ -973,7 +1044,9 @@ jobs:
 jobs:
   limits:
     steps:
-      - if: always()
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
         run: scripts/test-times.sh
       - run: scripts/limits.sh
 ";
@@ -982,16 +1055,32 @@ jobs:
         "before limits.sh must fail"
     );
 
-    let no_always = "\
+    let no_continue = "\
 jobs:
   limits:
     steps:
       - run: scripts/limits.sh
-      - run: scripts/test-times.sh
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: scripts/test-times.sh
 ";
     assert!(
-        check_test_times_step(no_always).is_err(),
-        "missing if: always() must fail"
+        check_test_times_step(no_continue).is_err(),
+        "missing continue-on-error must fail"
+    );
+
+    let no_timeout = "\
+jobs:
+  limits:
+    steps:
+      - run: scripts/limits.sh
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/test-times.sh
+";
+    assert!(
+        check_test_times_step(no_timeout).is_err(),
+        "missing timeout-minutes must fail"
     );
 
     let ours = fs::read_to_string(root().join(".github/workflows/checks.yml")).expect("workflow");

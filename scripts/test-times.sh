@@ -47,7 +47,11 @@ DOCTEST_RE = re.compile(r"^\s*Doc-tests\s+(\S+)")
 TEST_TIME_RE = re.compile(
     r"^test (.+?) \.\.\. (?:ok|FAILED) <([0-9]+(?:\.[0-9]+)?)s>$"
 )
-CLOSE_LIMIT_RE = re.compile(r"::warning title=Close to its limit::(.+)$")
+CLOSE_LIMIT_RE = re.compile(
+    r"(?:::warning title=Close to its limit::|##\[warning\])"
+    r"(.+?\btook\s+[0-9]+(?:\.[0-9]+)?\s+s,\s+and its limit is\s+[0-9]+(?:\.[0-9]+)?\s+s.*)$"
+)
+CLOSE_LIMIT_RAW_RE = re.compile(r"::warning title=Close to its limit::(.+)$")
 
 
 def clean_line(line: str) -> str:
@@ -118,7 +122,7 @@ def parse_log_text(job_name: str, wall_secs: float | None, text: str):
         if m_doc:
             target = f"doc:{m_doc.group(1)}"
             continue
-        m_close = CLOSE_LIMIT_RE.search(line)
+        m_close = CLOSE_LIMIT_RE.search(line) or CLOSE_LIMIT_RAW_RE.search(line)
         if m_close:
             msg = m_close.group(1).strip()
             if msg and msg not in seen_close:
@@ -145,9 +149,10 @@ def run_gh(args: list[str]) -> tuple[bool, str, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, "", str(exc)
     return proc.returncode == 0, proc.stdout, proc.stderr
 
@@ -189,7 +194,8 @@ def fetch_job_log_from_gh(repo: str, job_id: int) -> str | None:
     return out
 
 
-def discover_main_baseline(repo: str, current_run_id: str) -> dict | None:
+def discover_main_baseline(repo: str, current_run_id: str) -> tuple[dict | None, bool]:
+    """Returns (run_dict, is_exact_main_commit)."""
     ok_sha, sha_out, _ = run_gh(["api", f"repos/{repo}/commits/main", "--jq", ".sha"])
     main_sha = sha_out.strip() if ok_sha else ""
 
@@ -200,11 +206,11 @@ def discover_main_baseline(repo: str, current_run_id: str) -> dict | None:
         ]
     )
     if not ok_runs or not runs_out.strip():
-        return None
+        return None, False
     try:
         data = json.loads(runs_out)
     except json.JSONDecodeError:
-        return None
+        return None, False
     runs = data.get("workflow_runs") or []
 
     if main_sha:
@@ -212,16 +218,16 @@ def discover_main_baseline(repo: str, current_run_id: str) -> dict | None:
             if str(run.get("id")) == str(current_run_id):
                 continue
             if run.get("head_sha") == main_sha:
-                return run
+                return run, True
 
     for run in runs:
         if str(run.get("id")) == str(current_run_id):
             continue
         branch = run.get("head_branch") or ""
         if branch.startswith("batch/"):
-            return run
+            return run, False
 
-    return None
+    return None, False
 
 
 def load_run_from_dir(directory: Path):
@@ -352,37 +358,41 @@ def main() -> int:
         print(f"Note: could not read logs for {cur_missing} job(s).")
 
     # Load baseline if requested.
+    base_heading = "Baseline on main"
     base_label = ""
     base_tests: dict[str, dict[tuple[str, str], float]] | None = None
+    base_wall: dict[str, float | None] = {}
     base_machine: dict[str, tuple[str, ...]] = {}
     if args.baseline_dir:
         base_label = f"dir {args.baseline_dir}"
         b_jobs, b_logs, _ = load_run_from_dir(Path(args.baseline_dir))
-        base_tests, _, base_machine, _ = collect_run_data(b_jobs, b_logs)
+        base_tests, base_wall, base_machine, _ = collect_run_data(b_jobs, b_logs)
     elif not args.no_baseline and not args.from_dir:
         base_run_id = args.baseline
         if base_run_id:
             base_label = f"run {base_run_id}"
         else:
-            found = discover_main_baseline(args.repo, args.run_id)
+            found, is_main = discover_main_baseline(args.repo, args.run_id)
             if found is not None:
                 base_run_id = str(found["id"])
                 branch = found.get("head_branch") or "main"
                 sha = (found.get("head_sha") or "")[:10]
                 base_label = f"run {base_run_id} ({branch}, {sha})"
+                if not is_main:
+                    base_heading = "Baseline (latest green batch run, not main's commit)"
         if base_run_id:
             wanted_names = {j["name"] for j in cur_jobs}
             b_jobs, b_logs, _ = load_run_from_gh(args.repo, base_run_id, only_names=wanted_names)
             if b_jobs is not None:
-                base_tests, _, base_machine, _ = collect_run_data(b_jobs, b_logs)
+                base_tests, base_wall, base_machine, _ = collect_run_data(b_jobs, b_logs)
 
     has_baseline_timings = bool(
         base_tests is not None and any(base_tests.values())
     )
     if base_label and has_baseline_timings:
-        print(f"Baseline on main: {base_label}")
+        print(f"{base_heading}: {base_label}")
     elif base_label:
-        print(f"Baseline on main: {base_label} (no per-test timings recorded in baseline yet; not compared)")
+        print(f"{base_heading}: {base_label} (no per-test timings recorded in baseline yet; not compared)")
     elif not args.no_baseline:
         print("Baseline on main: none found (not compared)")
 
@@ -423,15 +433,25 @@ def main() -> int:
             print(f"  {rank:2d}. {secs:6.2f}s ({share}) {format_target(target)}{test_name}{cmp_str}")
 
     # 2. Tests clearly slower than on main.
-    print(f"\nTests clearly slower than on main (>={SLOWER_RATIO:.1f}x and +{SLOWER_DELTA_SECS:.0f}s):")
-    slower: list[tuple[float, float, float, float, str, str, str]] = []
+    print(f"\nTests clearly slower than on main (>={SLOWER_RATIO:.1f}x and +{SLOWER_DELTA_SECS:.0f}s, normalized within each job):")
+    print("  Note: runners under one label vary in speed; normalizing by the rest of the job cannot separate a slowdown across every test in a job from a slower runner.")
+    slower: list[tuple[float, float, float, float, str, str, str, str]] = []
     uncompared_jobs: set[str] = set()
     uncompared_machine_jobs: set[str] = set()
     uncompared_tests = 0
     if not has_baseline_timings:
         print("  not compared (no main baseline with per-test timings)")
     else:
+        # Per-job totals over matched tests so we can normalize for runner speed variance.
+        job_matched_cur: dict[str, float] = {}
+        job_matched_base: dict[str, float] = {}
         for secs, job_name, target, test_name, _ in all_entries:
+            base_secs, _ = lookup_baseline(job_name, target, test_name)
+            if base_secs is not None:
+                job_matched_cur[job_name] = job_matched_cur.get(job_name, 0.0) + secs
+                job_matched_base[job_name] = job_matched_base.get(job_name, 0.0) + base_secs
+
+        for secs, job_name, target, test_name, wall in all_entries:
             base_secs, reason = lookup_baseline(job_name, target, test_name)
             if base_secs is None:
                 uncompared_tests += 1
@@ -442,16 +462,30 @@ def main() -> int:
                 continue
             delta = secs - base_secs
             ratio = (secs / base_secs) if base_secs > 0 else float("inf")
-            if delta >= SLOWER_DELTA_SECS and (base_secs == 0.0 or ratio >= SLOWER_RATIO):
-                slower.append((delta, ratio, base_secs, secs, job_name, target, test_name))
+            if delta < SLOWER_DELTA_SECS or (base_secs > 0 and ratio < SLOWER_RATIO):
+                continue
+            # Normalize by the speed of the other matched tests in the same job (when there are enough to measure).
+            other_cur = job_matched_cur.get(job_name, 0.0) - secs
+            other_base = job_matched_base.get(job_name, 0.0) - base_secs
+            if other_base >= 5.0 and other_cur > 0.0:
+                job_scale = max(1.0, other_cur / other_base)
+                norm_ratio = ratio / job_scale
+                if norm_ratio < SLOWER_RATIO:
+                    continue
+            b_wall = base_wall.get(job_name)
+            if wall and wall > 0 and b_wall and b_wall > 0:
+                share_note = f", job share {(base_secs / b_wall) * 100.0:.1f}% -> {(secs / wall) * 100.0:.1f}%"
+            else:
+                share_note = ""
+            slower.append((delta, ratio, base_secs, secs, job_name, target, test_name, share_note))
         slower.sort(key=lambda item: (-item[0], item[4], item[5], item[6]))
         if not slower:
             print("  none")
         else:
-            for delta, ratio, base_secs, secs, job_name, target, test_name in slower:
+            for delta, ratio, base_secs, secs, job_name, target, test_name, share_note in slower:
                 ratio_s = f"{ratio:.1f}x" if base_secs > 0 else "new"
                 line = (
-                    f"+{delta:.1f}s ({ratio_s}, {base_secs:.1f}s -> {secs:.1f}s) "
+                    f"+{delta:.1f}s ({ratio_s}, {base_secs:.1f}s -> {secs:.1f}s{share_note}) "
                     f"in {job_name} {format_target(target)}{test_name}"
                 )
                 print(f"  {line}")
