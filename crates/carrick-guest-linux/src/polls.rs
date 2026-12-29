@@ -390,8 +390,6 @@ fn rests<S: Sys>(
     })
 }
 /// So many files, and then others may have the CPU.
-///
-/// Bare: a count.
 const A_FEW: usize = 64;
 /// The gate at which a thread hears that something of what counts for a file has come. `None` if nothing of it ever comes: a file of an image
 /// has all that it will ever have.
