@@ -503,6 +503,16 @@ fn the_tests_that_ask_linux_are_here() {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
+    // A trial for issue 5486: this branch never lands.
+    let end = std::process::Command::new(env!("CARGO"))
+        .args(["test", "--locked", "-p", "carrick-ladder", "--test", "children", "--", "m5486", "--nocapture"])
+        .status()
+        .expect("cargo");
+    assert!(end.success(), "M5486 has gone wrong");
+}
+#[test]
+#[ignore = "the trial has its place"]
+fn native_linux_agreed_with_the_record() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{

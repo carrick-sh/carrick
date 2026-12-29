@@ -296,6 +296,8 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
 /// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that. Here nobody has
 /// written it yet for a program's own mistakes (#4825, step d). So the program ends all the same, and it's counted.
 pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
+    panic!("M5486 by mistake {signal:?} {:x?}", cx.regs());
+    #[allow(unreachable_code)]
     if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
         misses_a_handler::<S>()
     }

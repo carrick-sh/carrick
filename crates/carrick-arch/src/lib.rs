@@ -270,7 +270,7 @@ pub struct ReadsId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdRegister(pub u32);
 
-pub trait UserRegs: Clone + Send + 'static {
+pub trait UserRegs: Clone + Send + core::fmt::Debug + 'static {
     /// A new program's registers. Everything else is zero.
     fn start(pc: UserVa, sp: UserVa) -> Self;
     /// Wherever the program jumped, so it may be no user address at all.

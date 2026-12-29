@@ -281,6 +281,8 @@ fn goes_on<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, done: Result<(), Not
         Ok(()) => true,
         Err(NotCopied::Fault) if wrong!(ABrokenSequenceIsForgotten) => true,
         Err(NotCopied::Fault) => {
+            panic!("M5486 rseq {:x?}", cx.regs());
+            #[allow(unreachable_code)]
             signal::leaves_no_core(cx, me, Signal::SIGSEGV);
             cx.end_process(Status::Signalled(Signal::SIGSEGV).into());
             false

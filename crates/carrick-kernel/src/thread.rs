@@ -677,7 +677,12 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
                         role.trouble(self, Trouble::PastTheEnd { va, access })
                     }
-                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
+                    Err(why @ (TouchError::Fault | TouchError::PastTheEnd)) => {
+                        let again = self.space.resolve(&mut self.at, &self.me, va, access);
+                        panic!("M5486 fault at {:#x} {access:?}: {why:?}, and at a second look {}; {:x?}", va.get(),
+                            match again { Ok(Refusal::Repaired) => "it is mended", Ok(Refusal::OldEntry) => "it was right all the time",
+                                Err(TouchError::Fault) => "the same", Err(_) => "something else" }, self.regs);
+                        #[allow(unreachable_code)]
                         if !wrong!(FaultEndsNobody) {
                             role.trouble(self, Trouble::Memory { va, access })
                         }

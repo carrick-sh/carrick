@@ -2610,3 +2610,35 @@ fn a_new_page_costs_exactly_this() {
         }
     })
 }
+
+/// Issue 5486, for a trial only.
+#[test]
+fn m5486() {
+    use std::time::Instant;
+    let secs: u64 = std::env::var("M5486_S").map_or(480, |n| n.parse().unwrap());
+    let cpus: u32 = std::env::var("M5486_CPUS").map_or(4, |n| n.parse().unwrap());
+    carrick_bare::alone(HangLimit::secs(1200), move || {
+        let timed = programs::TIMED_EIGHT.iter().find(|timed| timed.name == "shells-8").unwrap();
+        let few = programs::Timed { rounds: Some(programs::Rounds(1)), ..*timed };
+        let begin = Instant::now();
+        let mut n = 0;
+        while begin.elapsed().as_secs() < secs {
+            let machine = machine(cpus, MEMORY);
+            let output = machine.run(launch_timed(&few).expect("its image")).expect("a launch").wait_with_output();
+            n += 1;
+            match output {
+                Ok(output) => {
+                    let end = status(output.end);
+                    let says = String::from_utf8_lossy(&output.stdout.bytes).into_owned();
+                    if end != RecordStatus::Exited(0) || says != "1 rounds\n" {
+                        println!("M5486 run {n}: {end:?} {says:?} {}", String::from_utf8_lossy(&output.stderr.bytes));
+                        panic!("M5486 run {n}")
+                    }
+                }
+                Err(why) => { println!("M5486 run {n}: {why}"); panic!("M5486 run {n}: {why:?}") }
+            }
+            stop(machine);
+        }
+        println!("M5486 {n} runs on {cpus} CPUs are right, {:?}", begin.elapsed())
+    })
+}

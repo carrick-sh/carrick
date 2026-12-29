@@ -99,6 +99,8 @@ type Program<'a, 'b, S> = (&'a Space<S>, &'a mut At<'b, Top>, &'a Current<'a, S>
 
 /// Ends the process immediately with `SIGSEGV` (used on frame-buffer OOM or stack page OOM).
 fn end_with_sigsegv<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    panic!("M5486 no frame buffer or no stack page {:x?}", cx.regs());
+    #[allow(unreachable_code)]
     if wrong!(NobodyHearsOfALostFrame) {
         return;
     }
@@ -319,6 +321,8 @@ where
             DeliverOutcome::Delivered => return true,
             DeliverOutcome::Stop => return false,
             DeliverOutcome::ForceSegv => {
+                panic!("M5486 a frame for {:?} can't be written {:x?}", current.signal, cx.regs());
+                #[allow(unreachable_code)]
                 let process = cx.process();
                 match me.signals().force_sigsegv(
                     &mut cx.at,
@@ -343,6 +347,8 @@ fn sigreturn_fault<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, addr: Word) 
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    panic!("M5486 a frame doesn't come back, {addr:?} {:x?}", cx.regs());
+    #[allow(unreachable_code)]
     let code = CpuOf::<S>::SIGRETURN_FAULT_CODE;
     let (process, thread) = (cx.process(), cx.thread());
     if me
