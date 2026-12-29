@@ -7,7 +7,7 @@ use crate::{
     NoMemory, Sys,
     frames::on_its_way,
     heap::Size,
-    live::{Links, List, Live, Way},
+    live::{Ends, Links, List, Live, Real, Way},
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
@@ -307,7 +307,7 @@ impl<T: Pooled> Pool<T> {
     /// This one can also say which ones are live: see [`after`](Pool::after). That costs each of them two
     /// pointers, and a lock as it comes and as it goes.
     pub fn listed<S: Sys, H: MayAllocate>(at: &mut At<'_, H>) -> Result<Pool<T>, NoMemory> {
-        let live = S::memory().keep(at, Live::<S>(Locked::new(Links::new())))?;
+        let live = S::memory().keep(at, Live::<S>(Locked::new(Ends::new())))?;
         let size = const { Self::size_with_links() };
         let pool = Common::new::<S>(size, Lists::Kept(live));
         pool.ends.store(live.ends(), Relaxed);
@@ -376,12 +376,12 @@ impl<T: Pooled> Pool<T> {
 }
 impl<T> Pool<T> {
     /// What a [`ThreadMap`](carrick_wire::ThreadMap) says of a pool that is [`listed`](Pool::listed): where in the pool the list
-    /// is, where the ways are in any links, and how far an object lies behind its own. All of them in bytes.
+    /// is, where the way to the next one is in any links, where the count of changes is, and how far an object lies behind its own. All of them in bytes.
     pub const LIST: usize = offset_of!(Pool<T>, common) + offset_of!(Common, ends);
     /// As above.
-    pub const AFTER: usize = Links::AFTER;
+    pub const AFTER: usize = Links::<Real>::AFTER;
     /// As above.
-    pub const BEFORE: usize = Links::BEFORE;
+    pub const CHANGES: usize = Ends::<Real>::CHANGES;
     /// As above.
     pub const BEHIND_ITS_LINKS: usize = offset_of!(Listed<T>, inner) + offset_of!(Inner<T>, value);
     /// How many haven't ended. Exact only when every CPU is idle.

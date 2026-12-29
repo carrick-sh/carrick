@@ -80,7 +80,7 @@ impl<S: Sys<Seat = Seat>> Thread<S> {
         let behind = Pool::<Thread<S>>::BEHIND_ITS_LINKS;
         map.list = Pool::<Thread<S>>::LIST as u64;
         map.after = Pool::<Thread<S>>::AFTER as u64;
-        map.before = Pool::<Thread<S>>::BEFORE as u64;
+        map.changes = Pool::<Thread<S>>::CHANGES as u64;
         map.id = (behind + offset_of!(Thread<S>, id)) as u64;
         Seat::shown_to(map, behind + offset_of!(Thread<S>, word) + Word::<S>::SEAT);
     }

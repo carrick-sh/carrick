@@ -391,7 +391,7 @@ pub const fn thread_map<A: Arch>() -> ThreadMap {
         threads: offset_of!(Kernel<Real<A>>, threads) as u64,
         list: 0,
         after: 0,
-        before: 0,
+        changes: 0,
         id: 0,
         saved: 0,
         turns: 0,

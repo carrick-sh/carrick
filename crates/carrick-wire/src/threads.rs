@@ -1,5 +1,9 @@
 //! Where a kernel file keeps its threads, for a tool on the host that looks at them from outside.
-use crate::record;
+use crate::{record, wrong};
+use core::{
+    num::NonZeroU64,
+    sync::atomic::{Ordering::SeqCst, fence},
+};
 
 record! {
     /// How to get from the kernel's own record, which lies where [`BootRecord::free_base`](crate::BootRecord::free_base) says, to each of its
@@ -18,8 +22,9 @@ record! {
         pub list: u64,
         /// In any links: a pointer to the links of the one that was made after it, or 0.
         pub after: u64,
-        /// And of the one that was made before it, or 0.
-        pub before: u64,
+        /// From the links of the list itself: the count of its changes. It is odd while somebody changes the list, and each change makes
+        /// it larger by 2.
+        pub changes: u64,
         /// From a thread's own links: its number.
         pub id: u64,
         /// Where its stack was left. Good while no CPU is on it.
@@ -38,4 +43,88 @@ record! {
 impl ThreadMap {
     /// Bare: a name in a file.
     pub const SECTION: &str = ".carrick.threads";
+}
+/// How somebody outside reads the kernel's words, while it runs.
+pub trait Words {
+    /// Where something is in the kernel.
+    type Place: Copy;
+    /// Why a word can't be read.
+    type NoWay;
+    /// More threads than any machine of ours has had. Whoever goes along a damaged list, or one that changes, stops here.
+    ///
+    /// Bare: a count.
+    const MOST: usize = 1 << 16;
+    /// The word that lies `skip` bytes behind `from`.
+    ///
+    /// Bare: a word of the kernel's may be anything, and `skip` is what a [`ThreadMap`] says.
+    fn word(&self, from: Self::Place, skip: u64) -> Result<u64, Self::NoWay>;
+    /// Where a pointer leads.
+    ///
+    /// Bare: as above.
+    fn place(pointer: NonZeroU64) -> Self::Place;
+    /// Whatever has been read before is no newer than what is read after. A full fence, because the kernel's side needs it: see `leave` in
+    /// `carrick-mem`.
+    fn in_order(&self) {
+        fence(SeqCst)
+    }
+}
+/// How a way along the list of threads ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Along {
+    /// At its end. These were all, and the list hasn't changed from the first to the last.
+    Whole,
+    /// Somebody has changed the list meanwhile, or was in the middle of it. Whoever was met was in it at some time, and others may be missing.
+    Changed,
+    /// There were more than anybody goes to, in a list that stood still.
+    TooMany,
+}
+impl ThreadMap {
+    /// Goes from thread to thread, from the oldest on. `meets` hears where the links of each are, and its number.
+    ///
+    /// The list says itself whether it has changed. Nothing that somebody meets on the way says so: the place of a thread that has ended may
+    /// belong to another one by now, or to something else, and hold any words. So wherever the way breaks off, a count that has changed is the
+    /// answer. It never tries again by itself.
+    ///
+    /// Bare: a thread's number is one of the kernel's words.
+    pub fn along<W: Words>(
+        &self,
+        words: &W,
+        list: W::Place,
+        meets: impl FnMut(W::Place, u64),
+    ) -> Result<Along, W::NoWay> {
+        let before = words.word(list, self.changes)?;
+        if !wrong!(TheWayBeginsBeforeTheCount) {
+            words.in_order()
+        }
+        let way = self.way(words, list, meets);
+        if !wrong!(TheWayEndsAfterTheCount) {
+            words.in_order()
+        }
+        let after = words.word(list, self.changes)?;
+        let the_same = after == before || wrong!(OnlyTheLastCountCounts);
+        let at_rest = after.is_multiple_of(2) || wrong!(HalfAChangeIsNone);
+        if !(the_same && at_rest) {
+            let broken = wrong!(ABrokenWayIsTheAnswer) && way.is_err();
+            if !broken {
+                return Ok(Along::Changed);
+            }
+        }
+        way
+    }
+    fn way<W: Words>(
+        &self,
+        words: &W,
+        list: W::Place,
+        mut meets: impl FnMut(W::Place, u64),
+    ) -> Result<Along, W::NoWay> {
+        let mut last = list;
+        for _ in 0..W::MOST {
+            let Some(next) = NonZeroU64::new(words.word(last, self.after)?) else {
+                return Ok(Along::Whole);
+            };
+            last = W::place(next);
+            meets(last, words.word(last, self.id)?)
+        }
+        Ok(Along::TooMany)
+    }
 }

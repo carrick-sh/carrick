@@ -8,7 +8,7 @@ use crate::{
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Heap, Room},
     list::SLOTS,
-    live::{Links, Live},
+    live::{Ends, Live},
     soon::Wanted,
     space::{AT_ONCE, Looked},
 };
@@ -141,7 +141,7 @@ impl<S: Sys> Memory<S> {
             frames: unsafe { Frames::new(rest..free.end) },
             heap: Heap::new(),
             spaces: Pool::of_memory::<S>(|| &S::memory().all_spaces),
-            all_spaces: Live(Locked::new(Links::new())),
+            all_spaces: Live(Locked::new(Ends::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
             tallies: Pool::new::<S>(),

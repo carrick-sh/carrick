@@ -20,9 +20,6 @@ carrick_wire::mistakes! {
     /// A thread got a CPU while somebody read its stack. What he has is of two moments, and he shows it all the same.
     AThreadThatRanCounts => ["carrick-inspect threads::tests::a_stack_counts_only_if_nobody_was_on_it"
         says "a stack that somebody was on"];
-    /// A thread ends while somebody stands on it, and the list ends there too. Whoever comes behind is missing, and the list is called whole.
-    TheFirstGapIsTheEnd => ["carrick-inspect threads::tests::a_thread_that_ends_is_not_the_lists_end"
-        says "the second one is missing"];
     /// Another thread has come to the same place. Its stack is shown under the first one's number.
     WhoeverIsThereNowWillDo => ["carrick-inspect threads::tests::a_place_belongs_to_one_thread"
         says "somebody else's stack"];

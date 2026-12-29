@@ -1,5 +1,19 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
+    AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it didn't stand still"];
+    /// The count says that a change is over before the first link has changed.
+    AChangeEndsAsItBegins => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
+    /// Somebody on another CPU sees the count of the change that is over, and still a link from before.
+    TheEvenCountIsRelaxed => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
+    /// Somebody sees a new link, and still the count from before the change.
+    AComingIsSeenBeforeItsCount => ["carrick-mem live::model::one_comes" says "it never was like that"];
+    /// Whoever gets the place of a thread that has left writes there without a fence. Somebody sees that, and still the count from before.
+    LeavingOrdersOnlyItself => [
+        "carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that",
+        "carrick-mem live::model::the_place_is_empty_now" says "it never was like that",
+        "carrick-mem live::model::the_place_leads_nowhere" says "it didn't stand still",
+        "carrick-mem live::model::the_place_leads_to_itself" says "it didn't stand still"];
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
     /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.

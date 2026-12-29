@@ -3,11 +3,11 @@ use crate::{
     BadImage, KernelImage, KernelVa, Memory, NoWay, Paging, Root, Stack, StackCopy, Unwind, read,
 };
 use carrick_machine::{Gpa, Registers};
-use carrick_wire::{ThreadMap, received, wrong};
-use std::sync::atomic::{Ordering::SeqCst, fence};
-
-/// More threads than any machine of ours has had. Whoever goes along a damaged list stops here.
-const MOST_THREADS: usize = 1 << 16;
+use carrick_wire::{Along, ThreadMap, Words, received, wrong};
+use std::{
+    num::NonZeroU64,
+    sync::atomic::{Ordering::SeqCst, fence},
+};
 
 /// The kernel's own number for a thread, as its crash report and its trace have it. No program ever sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,13 +57,14 @@ pub enum Waits {
 /// How the way along the list of threads ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ListEnd {
-    /// At its end: whoever came last is also the last one for the list.
+    /// At its end, and the list says that it hasn't changed since the first look.
     Whole,
-    /// It changed. Whoever comes behind that place wasn't seen.
+    /// A thread has begun or ended meanwhile, or was just about to: any one, however far from those that were met. Others may be missing.
+    /// Wherever the way broke off then, this is the answer.
     Changed,
-    /// There were more than anybody goes to.
+    /// There were more than anybody goes to, in a list that stood still.
     TooMany,
-    /// Something in it can't be read.
+    /// Something in it can't be read, and it stood still.
     Unreadable(NoWay),
 }
 /// One thread at one moment.
@@ -110,7 +111,7 @@ impl Threads {
             moved: Vec::new(),
             end: ListEnd::Whole,
         };
-        // The way along the list first and quickly: a thread that begins or ends in the middle of it cuts it off.
+        // The way along the list first and quickly: a thread that begins or ends in the middle of it may cut it off.
         let mut threads = Vec::new();
         all.end = match self.each(memory, free, &mut threads) {
             Ok(end) => end,
@@ -172,40 +173,16 @@ impl Threads {
         let kernel = kernel.ok_or(NoWay::NoAddress)?;
         let kernel = received(|to| memory.read(kernel, to)).map_err(NoWay::Memory)?;
         let threads = self.word(memory, KernelVa(kernel), self.map.threads)?;
-        let ends = KernelVa(self.word(memory, KernelVa(threads), self.map.list)?);
-        let mut last = ends;
-        loop {
-            let next = KernelVa(self.word(memory, last, self.map.after)?);
-            fence(SeqCst);
-            // Whoever leaves the list has nobody behind him either. So the list itself has to say who is its last one.
-            let is_last =
-                next.0 != 0 || self.word(memory, ends, self.map.before)? == the_last_of(into);
-            fence(SeqCst);
-            // Another thread may have come to the same place meanwhile, and be the last one there. It has another number.
-            let is_the_same = match into.last() {
-                Some((links, id)) => self.word(memory, *links, self.map.id)? == id.0,
-                None => true,
-            };
-            let as_it_was = (is_last && is_the_same) || wrong!(TheFirstGapIsTheEnd);
-            if !as_it_was {
-                return Ok(ListEnd::Changed);
-            }
-            if next.0 == 0 {
-                return Ok(ListEnd::Whole);
-            }
-            if into.len() >= MOST_THREADS {
-                return Ok(ListEnd::TooMany);
-            }
-            // Whoever is no more in the list may still say who came next.
-            let before = self.word(memory, next, self.map.before)?;
-            let of_the_first = into.is_empty() && before == 0;
-            if before != last.0 && !of_the_first {
-                return Ok(ListEnd::Changed);
-            }
-            let id = self.word(memory, next, self.map.id)?;
-            into.push((next, KernelThread(id)));
-            last = next;
-        }
+        let list = KernelVa(self.word(memory, KernelVa(threads), self.map.list)?);
+        let kernel = Outside(self.root, memory);
+        let way = self.map.along(&kernel, list, |links, id| {
+            into.push((links, KernelThread(id)))
+        })?;
+        Ok(match way {
+            Along::Whole => ListEnd::Whole,
+            Along::Changed => ListEnd::Changed,
+            Along::TooMany => ListEnd::TooMany,
+        })
     }
     /// The turns come first here and last in the kernel. So if they are the same later, no turn has begun in between, and if the state said that
     /// it was off its CPU, then it still is: see [`ThreadMap::turns`].
@@ -228,14 +205,22 @@ impl Threads {
         from: KernelVa,
         skip: u64,
     ) -> Result<u64, NoWay> {
-        let at = self.root.at(from).plus(skip);
-        read(memory, at.ok_or(NoWay::NoAddress)?)
+        Outside(self.root, memory).word(from, skip)
     }
 }
-
-/// The last one that was found, as the list's own end has it: 0 if there is none.
-fn the_last_of(found: &[(KernelVa, KernelThread)]) -> u64 {
-    found.last().map_or(0, |(links, _)| links.0)
+/// A kernel's words, read through its own tables.
+struct Outside<'a, M: ?Sized>(Root, &'a M);
+impl<M: Memory + ?Sized> Words for Outside<'_, M> {
+    type Place = KernelVa;
+    type NoWay = NoWay;
+    fn word(&self, from: KernelVa, skip: u64) -> Result<u64, NoWay> {
+        let Outside(root, memory) = self;
+        let at = root.at(from).plus(skip);
+        read(*memory, at.ok_or(NoWay::NoAddress)?)
+    }
+    fn place(pointer: NonZeroU64) -> KernelVa {
+        KernelVa(pointer.get())
+    }
 }
 
 #[cfg(test)]
@@ -257,7 +242,7 @@ mod tests {
         threads: 8,
         list: 16,
         after: 0,
-        before: 8,
+        changes: 8,
         id: 16,
         saved: 24,
         turns: 32,
@@ -267,6 +252,7 @@ mod tests {
     };
     /// Where a second thread is, if there is one.
     const SECOND: u64 = 0x200;
+    const THIRD: u64 = 0x280;
     /// What the kernel does right after somebody has read a word: it writes these.
     type Then = (u64, Vec<(u64, u64)>);
     /// One page with one thread in it, behind four tables.
@@ -291,8 +277,6 @@ mod tests {
             it.put(PAGE + kernel + MAP.threads, KERNEL + pool);
             it.put(PAGE + pool + MAP.list, KERNEL + ENDS);
             it.put(PAGE + ENDS + MAP.after, KERNEL + LINKS);
-            it.put(PAGE + ENDS + MAP.before, KERNEL + LINKS);
-            it.put(PAGE + LINKS + MAP.before, KERNEL + ENDS);
             it.put(PAGE + LINKS + MAP.id, 7);
             it.put(PAGE + LINKS + MAP.saved, KERNEL + STACK);
             it.put(PAGE + LINKS + MAP.turns, 1);
@@ -311,9 +295,7 @@ mod tests {
         /// Adds a second one, with the number 8.
         fn and_a_second(self) -> OneThread {
             self.put(PAGE + LINKS + MAP.after, KERNEL + SECOND);
-            self.put(PAGE + SECOND + MAP.before, KERNEL + LINKS);
             self.put(PAGE + SECOND + MAP.id, 8);
-            self.put(PAGE + ENDS + MAP.before, KERNEL + SECOND);
             self
         }
         fn put(&self, at: u64, word: u64) {
@@ -391,47 +373,109 @@ mod tests {
         assert_eq!(all.off, [], "a stack that is in use");
         assert_eq!(all.away, [KernelThread(7)]);
     }
-    /// A thread ends while somebody stands on it, and has nobody behind it any more. The other one is still there.
+    const CHANGES: u64 = PAGE + ENDS + MAP.changes;
+    /// The first one of the list ends while somebody stands on it. It has nobody behind it any more, and the second one is still there.
+    const THE_FIRST_LEAVES: [(u64, u64); 4] = [
+        (CHANGES, 1),
+        (PAGE + LINKS + MAP.after, 0),
+        (PAGE + ENDS + MAP.after, KERNEL + SECOND),
+        (CHANGES, 2),
+    ];
     #[test]
     fn a_thread_that_ends_is_not_the_lists_end() {
         let all = look(&OneThread::still().and_a_second());
-        assert_eq!(
-            (all.off.len() + all.away.len(), all.end),
-            (2, ListEnd::Whole)
-        );
+        assert_eq!((all.off.len(), all.away.len()), (1, 1));
+        assert_eq!(all.end, ListEnd::Whole);
 
-        let leaves = [
-            (PAGE + ENDS + MAP.after, KERNEL + SECOND),
-            (PAGE + SECOND + MAP.before, 0),
-            (PAGE + LINKS + MAP.after, 0),
-            (PAGE + LINKS + MAP.before, 0),
-        ];
         let memory = OneThread::still().and_a_second();
-        memory.changes(PAGE + LINKS + MAP.id, &leaves);
+        memory.changes(PAGE + LINKS + MAP.id, &THE_FIRST_LEAVES);
         let end = look(&memory).end;
         assert_eq!(end, ListEnd::Changed, "the second one is missing");
-
-        // Now a new thread gets its place at once, and is the last one of the list.
-        let comes = [
+    }
+    /// A thread ends, and a new one gets its place at once and is the last of the list. Whoever stood there doesn't notice: the place is a
+    /// thread's as before, and leads to the list's end.
+    #[test]
+    fn another_thread_gets_the_place() {
+        let first = [
             (PAGE + LINKS + MAP.id, 9),
-            (PAGE + LINKS + MAP.before, KERNEL + SECOND),
+            (CHANGES, 3),
             (PAGE + SECOND + MAP.after, KERNEL + LINKS),
-            (PAGE + ENDS + MAP.before, KERNEL + LINKS),
+            (CHANGES, 4),
         ];
         let memory = OneThread::still().and_a_second();
-        memory.changes(PAGE + LINKS + MAP.id, &[leaves, comes].concat());
-        let end = look(&memory).end;
-        assert_eq!(end, ListEnd::Changed, "a new one has the first one's place");
-    }
-    /// The list is a ring, so nobody ever comes to its end. Both of its members have a CPU, so no stack is read.
-    #[test]
-    fn a_list_without_an_end_is_left() {
-        let memory = OneThread::still();
-        memory.put(PAGE + LINKS + MAP.after, KERNEL + ENDS);
-        memory.put(PAGE + LINKS + MAP.before, KERNEL + ENDS);
-        memory.put(PAGE + LINKS + MAP.state, MAP.away);
+        // Right after the way to the first one was read, so its number comes next.
+        memory.changes(
+            PAGE + ENDS + MAP.after,
+            &[&THE_FIRST_LEAVES[..], &first].concat(),
+        );
         let all = look(&memory);
-        assert_eq!((all.away.len(), all.end), (MOST_THREADS, ListEnd::TooMany));
+        assert_eq!(
+            numbers(&all),
+            [9],
+            "the new one is met, and nobody behind it"
+        );
+        assert_eq!(all.end, ListEnd::Changed, "8 was there all the time");
+
+        let memory = OneThread::still().and_a_second();
+        memory.put(PAGE + SECOND + MAP.after, KERNEL + THIRD);
+        memory.put(PAGE + THIRD + MAP.id, 5);
+        let in_the_middle = [
+            (CHANGES, 1),
+            (PAGE + SECOND + MAP.after, 0),
+            (PAGE + LINKS + MAP.after, KERNEL + THIRD),
+            (CHANGES, 2),
+            (PAGE + SECOND + MAP.id, 9),
+            (CHANGES, 3),
+            (PAGE + THIRD + MAP.after, KERNEL + SECOND),
+            (CHANGES, 4),
+        ];
+        memory.changes(PAGE + LINKS + MAP.after, &in_the_middle);
+        let all = look(&memory);
+        assert_eq!(
+            numbers(&all),
+            [7, 9],
+            "the new one is met, and nobody behind it"
+        );
+        assert_eq!(all.end, ListEnd::Changed, "5 was there all the time");
+    }
+    /// The numbers of all that were met.
+    fn numbers(all: &AllThreads) -> Vec<u64> {
+        let off = all.off.iter().map(|off| off.thread);
+        let all = off
+            .chain(all.away.iter().copied())
+            .chain(all.moved.iter().copied());
+        all.map(|KernelThread(id)| id).collect()
+    }
+    /// As in a dump that somebody has taken just then. Whoever is there is shown all the same.
+    #[test]
+    fn a_change_that_is_under_way() {
+        let memory = OneThread::still();
+        memory.put(CHANGES, 1);
+        let all = look(&memory);
+        assert_eq!(numbers(&all), [7]);
+        assert_eq!(all.end, ListEnd::Changed, "somebody is in the middle of it");
+    }
+    /// Both ways to break off, each in a list that stood still and in one that has changed meanwhile. The place that was given back may hold
+    /// anything, so what somebody meets there says nothing of the list.
+    #[test]
+    fn a_change_wins_over_whatever_was_met() {
+        let broken = |leads_to| {
+            let memory = OneThread::still();
+            memory.put(PAGE + LINKS + MAP.after, leads_to);
+            memory.put(PAGE + LINKS + MAP.state, MAP.away);
+            let stood_still = look(&memory);
+            memory.changes(PAGE + LINKS + MAP.after, &[(CHANGES, 2)]);
+            let changed = look(&memory).end;
+            assert_eq!(changed, ListEnd::Changed, "it has only changed");
+            stood_still
+        };
+        let nowhere = broken(KERNEL + 0x1000);
+        assert_eq!(numbers(&nowhere), [7]);
+        assert!(matches!(nowhere.end, ListEnd::Unreadable(_)));
+        // A circle, so nobody ever comes to its end.
+        let circle = broken(KERNEL + LINKS);
+        assert_eq!(circle.away.len(), <Outside<'_, OneThread> as Words>::MOST);
+        assert_eq!(circle.end, ListEnd::TooMany);
     }
     #[test]
     fn a_copy_has_no_room_to_spare() {
@@ -443,15 +487,5 @@ mod tests {
         let (len, room) = copy.map(|copy| copy.size()).expect("a stack");
         assert_eq!(len, 0x200);
         assert!(room < 2 * len, "{room} bytes for {len}");
-    }
-    /// Whoever is behind a link that leads elsewhere wasn't seen, and that is said.
-    #[test]
-    fn a_list_that_changes_is_never_whole() {
-        let memory = OneThread::still();
-        memory.put(PAGE + LINKS + MAP.after, KERNEL + 0x300);
-        let all = look(&memory);
-        assert_eq!((all.off.len(), all.end), (1, ListEnd::Changed));
-        memory.put(PAGE + LINKS + MAP.after, KERNEL + 0x1000);
-        assert!(matches!(look(&memory).end, ListEnd::Unreadable(_)));
     }
 }
