@@ -418,7 +418,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
-      - if: always()
+      # It only tells how long the tests took, so it never changes what this job says.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
         run: scripts/test-times.sh
         env:
           GH_TOKEN: ${{ github.token }}
