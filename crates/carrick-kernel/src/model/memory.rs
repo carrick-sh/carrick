@@ -176,7 +176,7 @@ struct Has<const SHIPS: bool> {
 impl<const SHIPS: bool> Has<SHIPS> {
     /// A program lets go of the space.
     fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
-        self.space.lets_go(&mut top(), note)
+        let _nobody_has_it = self.space.lets_go(&mut top(), note);
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);

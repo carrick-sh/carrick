@@ -19,6 +19,16 @@ carrick_wire::mistakes! {
     ImagesOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "room up to 0x1000000000000"];
     /// Somebody reads what a CPU has noted, and it writes over that meanwhile. So a note is half old and half new.
     OldNotesCount => ["carrick-machine notes_are_whole_while_a_cpu_goes_on" says "it's half of another note"];
+    /// A CPU makes notes faster than somebody reads them, so none is left. They say that it never made one.
+    AFastCpuDidNothing => ["carrick-machine nobody_reads_a_ring_and_says_nothing_about_it" says "it made notes, and we couldn't read them"];
+    /// A CPU's last note makes no sense. Whoever reads them leaves it out, and calls the one before it the last.
+    AStrangeNoteIsSkipped => ["carrick-machine nobody_reads_a_ring_and_says_nothing_about_it" says "the last one is strange"];
+    /// A CPU makes notes while somebody reads them. They say how many there were before.
+    NobodySawItGoOn => ["carrick-machine wreck::tests::a_cpu_that_goes_on_is_seen" says "it made two more while we read"];
+    /// A note that makes no sense may have said what ended the last sleep. They pass over it, and name what ended an earlier one.
+    ASleepBehindAStrangeNote => ["carrick-machine a_strange_note_hides_what_ended_a_sleep" says "Nobody knows what ended its last sleep"];
+    /// Something unknown ended a sleep, beside something known. Only that is named.
+    AnUnknownCauseIsLeftOut => ["carrick-machine it_never_guesses_what_ended_a_sleep" says "something unknown (0x11)"];
     /// The host writes over code, and no soft CPU hears of it.
     WroteTellsNobody => [
         "carrick-machine a_write_is_heard" says "a write isn't heard as it was made",

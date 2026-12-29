@@ -279,7 +279,7 @@ mod one_lookup {
                             at,
                             pool(),
                             OpenFile::new(
-                                What::Place(root_of(&BTreeMap::new(), |_| 0o755)),
+                                What::Place(root_of(&BTreeMap::new(), |_| 0o755).root()),
                                 Access::Neither,
                             ),
                         )

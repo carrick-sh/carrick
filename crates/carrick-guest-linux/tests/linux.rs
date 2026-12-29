@@ -1,5 +1,5 @@
 //! What a program passes, given to real Linux and to our [`Arg`]. Both have to read it alike, on x86-64 in `checks` and
-//! on arm64 in `native-arm64`.
+//! on arm64 in `guest-arm64`.
 #![cfg(target_os = "linux")]
 use carrick_arch::{PAGE, UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs, pieces_of};

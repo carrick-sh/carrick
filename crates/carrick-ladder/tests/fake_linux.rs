@@ -2977,6 +2977,122 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
+/// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
+/// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent hears of that, and writes to pages that both had. They
+/// still count for two, so it copies them. The kernel counts that the space has stayed, and all of it is back once that CPU goes on
+/// (#5457).
+///
+/// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
+fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
+    const YIELDS: u64 = SECOND;
+    const WRITES: u64 = SECOND + 8;
+    const WORD: u64 = WRITES + 8;
+    const PAGES: u32 = 6;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    let touches = |all: &mut Family| {
+        let steps = (0..PAGES).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let brother = all.here();
+    all.moves(READ, [3, 8], WORD, bytes(8));
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(YIELDS);
+    all.asks([SCHED_YIELD, 0, 0], ().into());
+    last(&mut all);
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, PAGES * LEN], 3, 0, true);
+    touches(&mut all);
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(brother, 2);
+    all.forks(child, 3);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.comes_to(WRITES);
+    touches(&mut all);
+    all.ends();
+    let mut next = Family::new();
+    let next_begins = next.here();
+    next.ends();
+    let first = file(b"/next\0", &all.0, begins.0);
+    let next = file(&[], &next.0, next_begins.0);
+    let next = File {
+        path: c"/next",
+        ..File::unnamed(&next)
+    };
+    let program = linux_files(Features::default(), &[File::unnamed(&first), next]);
+    alone(test, || {
+        const CPUS: u32 = 4;
+        let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
+        let holds = [FIRST, YIELDS, WRITES];
+        holds.into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let others = (0..CPUS).map(CpuId);
+        let others: Vec<_> = others
+            .filter(|cpu| held.iter().all(|(one, _)| one != cpu))
+            .collect();
+        assert_eq!(held.len(), 1, "only the child is on its CPU: {held:x?}");
+        others.iter().for_each(|cpu| host.hold_woken(*cpu));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let its = held.iter().find(|(_, at)| *at == YIELDS);
+        let (its, _) = *its.expect("the child is about to give way");
+        host.hold_waker(its);
+        host.let_go(YIELDS);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != YIELDS);
+        assert!(stops, "the child has given way: {held:x?}");
+        others.iter().for_each(|cpu| host.let_go_woken(*cpu));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let hears = held.iter().any(|(_, at)| *at == WRITES);
+        assert!(hears, "the parent has heard of both: {held:x?}");
+        let before = host.counts();
+        host.let_go(WRITES);
+        slow.serve(&mut host, |_, _| ());
+        let after = host.counts();
+        let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
+        assert_eq!(stays(before), 1, "spaces that have stayed");
+        let did = [Count::PageCopied, Count::RightBack];
+        let did = did.map(|what| after[what as usize] - before[what as usize]);
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let had = host.out().frames;
+        host.let_go_waker(its);
+        slow.serve(&mut host, |_, _| ());
+        let has = host.out().frames;
+        assert!(
+            has + u64::from(PAGES) <= had,
+            "the child's pages aren't back: {had} frames, and then {has}"
+        );
+        assert_eq!(
+            did,
+            [u64::from(PAGES), 0],
+            "copies, and rights that came back, while the child's space is there"
+        );
+        assert_eq!(stays(host.counts()), 1, "spaces that have stayed, in all");
+        stop(host)
+    })
+}
+#[test]
+fn a_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("a_space_stays_until_its_cpu_goes_on", |_| ())
+}
+/// As above, and the child becomes another program there. What it had before is what stays.
+#[test]
+fn an_old_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("an_old_space_stays_until_its_cpu_goes_on", |all| {
+        all.asks([EXECVE, FAR, 0], ().into())
+    })
+}
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
 /// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
 /// wait for the frames of the stacks.
@@ -5701,22 +5817,23 @@ struct Short<const LAUNCHES: bool> {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// So often does a fork of this program need memory: seven times for its family, what it wants done with its signals, what
-/// others may ask about it and what is said of its memory among them, five times for its three descriptors, twice for what Linux
-/// knows of a process and its thread, and the rest for the kernel's half. That part grows by one for each mapping, and by one for
-/// each 2 MiB in which the program has touched a page. The list of those pages needs nothing, because the child gets its parent's.
-/// It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be one more.
-const PLACES: u32 = 31;
-/// The first fifteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
+/// So often does a fork of this program need memory: nine times for its family, what it wants done with its signals, who has sent
+/// what waits for it and for its first thread, what others may ask about it and what is said of its memory among them, five times for
+/// its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows
+/// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of those pages needs nothing,
+/// because the child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`]
+/// there would be one more.
+const PLACES: u32 = 33;
+/// The first seventeen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
-const PLACES_OF_A_VFORK: u32 = 20;
+const PLACES_OF_A_VFORK: u32 = 22;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 16 | 0b11 << 25;
+const HAS_ITS_OWN: u64 = 1 << 18 | 0b11 << 27;
 /// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 15 | 1 << 17;
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -5742,10 +5859,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         self.linux.audit(idle)
     }
 }
-/// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, twice for its signals (actions and first thread), once for what others may ask about it, once for what is said of its
-/// memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 15;
+/// So often does Linux need memory for the first process of a launch: once for its table of mounts, three times for its family, six times for
+/// its three descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what
+/// others may ask about it, once for what is said of its memory, and twice for what Linux knows of a process and its thread.
+const ADMITS: u32 = 18;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
@@ -7225,6 +7342,324 @@ fn records_at_the_end_write_what_fits() {
             Some(&(1, EXITED)),
             "records at the end of the user half didn't match x86-64 Linux"
         );
+        stop(host)
+    })
+}
+
+/// No mistake: regression guard for image file work counts before and after #5439.
+/// Measures `PieceOut`, `FrameOut`, `Copy`, `Request`, and `WantedSoon` for `open`, `stat`,
+/// `read`, `getdents64`, and `execve` on a packed image.
+#[test]
+fn image_operations_work_counts() {
+    use carrick_ladder::hosted::{launch_in, linux_file as elf_bytes};
+    use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+    use carrick_wire::Gpa;
+
+    const OPENAT: u64 = 257;
+    const NEWFSTATAT: u64 = 262;
+    const GETDENTS64: u64 = 217;
+    const LSEEK: u64 = 8;
+    const AT_FDCWD: u32 = -100i32 as u32;
+    const O_DIRECTORY: u32 = 0o200000;
+
+    // Strings and scratch buffers laid out in FAR (writable data page).
+    const PATH_FILE: u32 = FAR as u32; // "/dir/file\0"
+    const PATH_DIR: u32 = PATH_FILE + 16; // "/dir\0"
+    const PATH_OTHER: u32 = PATH_DIR + 16; // "/other\0"
+    const BUF: u32 = PATH_FILE + 64;
+
+    let mut data_page = vec![0u8; PAGE];
+    data_page[0..10].copy_from_slice(b"/dir/file\0");
+    data_page[16..21].copy_from_slice(b"/dir\0");
+    data_page[32..39].copy_from_slice(b"/other\0");
+
+    let build_elf = |steps: &[Step], begins: u64| {
+        let code = code(steps);
+        let parts = [
+            Part {
+                at: AT,
+                may: SegmentFlags::EXECUTE,
+                bytes: &code[..],
+                len: code.len().next_multiple_of(PAGE),
+            },
+            Part {
+                at: FAR,
+                may: SegmentFlags::WRITE,
+                bytes: &data_page[..],
+                len: PAGE,
+            },
+        ];
+        elf_bytes(&parts, AT + begins * Step::LEN)
+    };
+
+    let mut exit_prog = Family::new();
+    let exit_begins = exit_prog.here();
+    exit_prog.ends();
+    let other_elf = build_elf(&exit_prog.0, exit_begins.0);
+
+    let counts_of = |c: &[u64]| {
+        [
+            c[Count::PieceOut as usize],
+            c[Count::FrameOut as usize],
+            c[Count::Copy as usize],
+            c[Count::Request as usize],
+            c[Count::WantedSoon as usize],
+        ]
+    };
+
+    let fd3 = carrick_linux_abi::Fd::new(3).expect("fd 3");
+    let bytes64 = carrick_linux_abi::ByteCount::capped(64);
+    let pos0 = carrick_linux_abi::Position::START;
+
+    let measure_launch =
+        |host: &mut Host, slow: &mut Slow, image: &Range<Gpa>, job: u32, path: &str| {
+            let c = carrick_linux::Container::new(
+                // Container only needs the command to build the launch payload bytes.
+                Image::of(Packer::new()).expect("empty"),
+            )
+            .command([path]);
+            let spec = c.launch().expect("launch spec");
+            let before = counts_of(&host.counts());
+            launch_in(host, LINUX, Some(image), job, [0; 3], &spec.payload);
+            slow.serve(host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "job {job} exited 0");
+            let after = counts_of(&host.counts());
+            std::array::from_fn::<u64, 5, _>(|i| after[i] - before[i])
+        };
+
+    let make_rounds = |setup: &dyn Fn(&mut Family), op: &dyn Fn(&mut Family), n: usize| {
+        let mut s = Family::new();
+        let begins = s.here();
+        // Touch BUF once so demand-paging BUF doesn't vary between 1 and 2 rounds.
+        s.0.push(Step::Store(u64::from(BUF), 0));
+        setup(&mut s);
+        for _ in 0..n {
+            op(&mut s);
+        }
+        s.ends();
+        build_elf(&s.0, begins.0)
+    };
+
+    alone("image_operations_work_counts", || {
+        let mut host = linux_with(1);
+        let mut slow = Slow::new(PAGE);
+
+        // Build all tiny test binaries upfront so they all live in one packed image.
+        let open_one = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+                s.asks([CLOSE, 3, 0], ().into());
+            },
+            1,
+        );
+        let open_two = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+                s.asks([CLOSE, 3, 0], ().into());
+            },
+            2,
+        );
+        let stat_one = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [
+                        NEWFSTATAT,
+                        with_a_third(AT_FDCWD, BUF),
+                        u64::from(PATH_FILE),
+                    ],
+                    ().into(),
+                );
+            },
+            1,
+        );
+        let stat_two = make_rounds(
+            &|_| {},
+            &|s| {
+                s.asks(
+                    [
+                        NEWFSTATAT,
+                        with_a_third(AT_FDCWD, BUF),
+                        u64::from(PATH_FILE),
+                    ],
+                    ().into(),
+                );
+            },
+            2,
+        );
+        let read_one = make_rounds(
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([READ, with_a_third(3, 64), u64::from(BUF)], bytes64.into());
+            },
+            1,
+        );
+        let read_two = make_rounds(
+            &|s| {
+                s.asks(
+                    [OPENAT, with_a_third(AT_FDCWD, 0), u64::from(PATH_FILE)],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                s.asks([READ, with_a_third(3, 64), u64::from(BUF)], bytes64.into());
+            },
+            2,
+        );
+        let dir_one = make_rounds(
+            &|s| {
+                s.asks(
+                    [
+                        OPENAT,
+                        with_a_third(AT_FDCWD, O_DIRECTORY),
+                        u64::from(PATH_DIR),
+                    ],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                // 5 entries in /dir (".", "..", "a", "b", "file"): 5 * 24 = 120 bytes.
+                let dents_len = carrick_linux_abi::ByteCount::capped(120);
+                s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
+                s.asks(
+                    [GETDENTS64, with_a_third(3, 512), u64::from(BUF)],
+                    dents_len.into(),
+                );
+            },
+            1,
+        );
+        let dir_two = make_rounds(
+            &|s| {
+                s.asks(
+                    [
+                        OPENAT,
+                        with_a_third(AT_FDCWD, O_DIRECTORY),
+                        u64::from(PATH_DIR),
+                    ],
+                    fd3.into(),
+                );
+            },
+            &|s| {
+                // 5 entries in /dir (".", "..", "a", "b", "file"): 5 * 24 = 120 bytes.
+                let dents_len = carrick_linux_abi::ByteCount::capped(120);
+                s.asks([LSEEK, with_a_third(3, 0), 0], pos0.into());
+                s.asks(
+                    [GETDENTS64, with_a_third(3, 512), u64::from(BUF)],
+                    dents_len.into(),
+                );
+            },
+            2,
+        );
+        let mut exec_s = Family::new();
+        let exec_begins = exec_s.here();
+        exec_s.asks([EXECVE, u64::from(PATH_OTHER), 0], ().into());
+        exec_s.ends();
+        let exec_elf = build_elf(&exec_s.0, exec_begins.0);
+
+        let mut packer = Packer::new();
+        let file_about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o644),
+            modified: WallTime(0),
+        };
+        let exec_about = About {
+            mode: Mode(0o755),
+            ..file_about
+        };
+        packer
+            .folder(&TreePath::new("/dir").unwrap(), exec_about)
+            .unwrap();
+        let payload = vec![b'a'; PAGE];
+        packer
+            .file(
+                &TreePath::new("/dir/file").unwrap(),
+                file_about,
+                Contents::Here(payload),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/dir/a").unwrap(),
+                file_about,
+                Contents::Here(b"hello".as_slice().into()),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/dir/b").unwrap(),
+                file_about,
+                Contents::Here(b"world".as_slice().into()),
+            )
+            .unwrap();
+        for (name, bytes) in [
+            ("/other", &other_elf),
+            ("/open1", &open_one),
+            ("/open2", &open_two),
+            ("/stat1", &stat_one),
+            ("/stat2", &stat_two),
+            ("/read1", &read_one),
+            ("/read2", &read_two),
+            ("/dir1", &dir_one),
+            ("/dir2", &dir_two),
+            ("/exec", &exec_elf),
+        ] {
+            packer
+                .file(
+                    &TreePath::new(name).unwrap(),
+                    exec_about,
+                    Contents::Here(bytes.clone()),
+                )
+                .unwrap();
+        }
+        let img = Image::of(packer).expect("pack image");
+        let there = host.map_image(img.file());
+
+        // Warm up once.
+        let _ = measure_launch(&mut host, &mut slow, &there, 1, "/other");
+
+        let c_open1 = measure_launch(&mut host, &mut slow, &there, 2, "/open1");
+        let c_open2 = measure_launch(&mut host, &mut slow, &there, 3, "/open2");
+        let open_delta: [u64; 5] = std::array::from_fn(|i| c_open2[i] - c_open1[i]);
+
+        let c_stat1 = measure_launch(&mut host, &mut slow, &there, 4, "/stat1");
+        let c_stat2 = measure_launch(&mut host, &mut slow, &there, 5, "/stat2");
+        let stat_delta: [u64; 5] = std::array::from_fn(|i| c_stat2[i] - c_stat1[i]);
+
+        let c_read1 = measure_launch(&mut host, &mut slow, &there, 6, "/read1");
+        let c_read2 = measure_launch(&mut host, &mut slow, &there, 7, "/read2");
+        let read_delta: [u64; 5] = std::array::from_fn(|i| c_read2[i] - c_read1[i]);
+
+        let c_dir1 = measure_launch(&mut host, &mut slow, &there, 8, "/dir1");
+        let c_dir2 = measure_launch(&mut host, &mut slow, &there, 9, "/dir2");
+        let dir_delta: [u64; 5] = std::array::from_fn(|i| c_dir2[i] - c_dir1[i]);
+
+        let c_base = measure_launch(&mut host, &mut slow, &there, 10, "/other");
+        let c_exec = measure_launch(&mut host, &mut slow, &there, 11, "/exec");
+        let exec_delta: [u64; 5] = std::array::from_fn(|i| c_exec[i] - c_base[i]);
+
+        // [PieceOut, FrameOut, Copy, Request, WantedSoon]
+        // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
+        // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
+        assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
+        assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
+        assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
+        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+
         stop(host)
     })
 }

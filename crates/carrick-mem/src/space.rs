@@ -2,7 +2,7 @@
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Vacant, Whose, counts,
-    frames::{Marked, Need, NotAtOnce, Nr},
+    frames::{Marked, Need, NotAtOnce, Nr, StillHas},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
@@ -1764,7 +1764,9 @@ impl<S: Sys> Space<S> {
     }
     /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
     /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
-    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+    ///
+    /// Says who has it now.
+    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) -> StillHas {
         self.last.one_less(at, note)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in

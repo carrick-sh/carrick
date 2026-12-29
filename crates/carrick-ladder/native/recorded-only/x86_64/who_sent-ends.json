@@ -1,0 +1,44 @@
+{
+  "program": "who_sent",
+  "arch": "x86_64",
+  "program_sha256": "2b3eb6fe726a4fbbb081a397ee887f3d2982cc6f2db5a1c384578e0d1775aedd",
+  "args": [
+    "ends"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 685,
+  "stdout_sha256": "f3338e6d3fc79bae11cb6348ef32704aabac0ce4a999df620fdb020b60d559e1",
+  "stdout": "a child's end sends SIGUSR1, because its `clone` said so\n  its status 1792\n    handlers have heard 1\n      signal 10\n        code 1\n        from the child 1\n        status 7\nSIGCHLD from `kill`, and then from an end\n    handlers have heard 1\n      signal 17\n        code 0\n        from the child 0\n        status 0\na parent has ended, and its child wanted a signal then\n    handlers have heard 1\n      signal 10\n        code 0\n        from 2\n        the right user 1\n  its child's status 1280\na thread of the parent has ended, and its child wanted a signal then\n    handlers have heard 1\n      signal 10\n        code 0\n        from 2\n        the right user 1\n  its child's status 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d49b9f09fa07adf8f0710f7e9418bf396c1e82ce09c946585d2f19e1831c2426",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      39,
+      56,
+      61,
+      62,
+      102,
+      157,
+      202,
+      293
+    ],
+    "unnoticed": []
+  }
+}
