@@ -1227,6 +1227,9 @@ fn entry_stub_for(simd: bool) -> Vec<u32> {
         w.push(encode::ldp(r, r + 1, SP, 8 * r as i32));
     }
     w.push(encode::ldr(30, SP, 8 * 30));
+    if simd && wrong!(TheVectorsKeepTheGuestsX1) {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
+    }
     w
 }
 
@@ -2920,6 +2923,45 @@ mod inline_pair_tests {
         }
         assert_eq!(vector_pairs(&entry_stub_for(false), true), []);
         assert_eq!(vector_pairs(&common_exit_for(false), false), []);
+    }
+
+    /// The code before and behind a block needs X1 for itself. So the guest's own is loaded after that, and stored before it.
+    #[test]
+    fn the_guests_x1_comes_last_and_goes_first() {
+        const DOUBLE_V0: u32 = 0x4ee0_8400;
+        let before = entry_stub_for(true);
+        let behind = common_exit_for(true);
+        let guests = encode::ldp(0, 1, SP, 0);
+        let loaded = before.iter().position(|&word| word == guests);
+        let rest = &before[loaded.expect("the guest's X1 is loaded") + 1..];
+        assert!(
+            rest.iter().all(|word| word & 31 != 1),
+            "the block begins with something else in X1: {rest:08x?}"
+        );
+        let guest = split_block(ProgramCounter(0x1000), BlockLimits::default(), |pc| {
+            (pc.0 == 0x1000).then_some(DOUBLE_V0)
+        });
+        let block = emit_block(&guest).expect("a block");
+        let body = &block.words()[before.len()..block.words().len() - behind.len()];
+        assert_eq!(
+            body[..2],
+            [DOUBLE_V0, encode::stp(0, 1, SP, 0)],
+            "the block ends, and the guest's X1 isn't stored"
+        );
+        assert!(!behind.contains(&encode::stp(0, 1, SP, 0)));
+    }
+
+    /// An offset that doesn't fit into an instruction for a pair is never cut off (#5486).
+    ///
+    /// No mistake: without the check this wants a panic, and gets none.
+    #[test]
+    fn a_pair_out_of_reach_is_refused() {
+        let encodes = |offset| std::panic::catch_unwind(|| encode::ldp_q(30, 31, SP, offset)).ok();
+        assert_eq!(encodes(1_008), Some(0xad5f_fffe));
+        assert_eq!(encodes(-1_024), Some(0xad60_7ffe));
+        for offset in [1_024, -1_040, 8] {
+            assert_eq!(encodes(offset), None, "{offset} was cut off");
+        }
     }
 
     #[test]
