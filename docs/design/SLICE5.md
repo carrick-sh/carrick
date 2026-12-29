@@ -94,7 +94,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` for one descriptor without a time | 5.F, the lock's split |
 | **5.7** | `epoll` | no | 5.6 |
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
-| **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
+| **5.8** | Timers | the clocks, and how much CPU time is used | 5.F. Only its later layers need 5.W, 5.6 and 5.4 |
 | **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
 | **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
 | **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
@@ -591,31 +591,109 @@ impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(t
 
 ### 5.8 Timers
 
-*Files:* `timers.rs` (new), `carrick-kernel/src/{time,sched}.rs`, `carrick-linux-abi/src/itimer.rs` (new), and one arm in `sleep.rs`. Calls: `alarm`, `setitimer`, `getitimer`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `times`, and `clock_nanosleep` on the clock of CPU time, which slice 4 leaves to this piece.
+*Files:* `timers.rs`, `signal/state.rs`, `carrick-kernel/src/time.rs`, `carrick-linux-abi/src/itimer.rs` (new), and one arm in `sleep.rs`.
 
-**One mechanism:** a time is a place at a CPU's clock, which is a gate (D4.4). A thread's deadline is there already. A timer is an object that enrols there, and remembers at which CPU's.
+**In layers, and what the programs ask for first comes first.** Of this slice's list, 21 programs use `setitimer`, nearly all of them only as an alarm. One asks `getitimer`, one opens a `timerfd`, and none calls `timer_create`.
+
+| | Layer | Needs | Green with it |
+|---|---|---|---|
+| a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | nothing that is missing | `getitimer alarm`, `getitimer late`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang |
+| b | `ITIMER_PROF`, `ITIMER_VIRTUAL`, `clock_nanosleep` by CPU time, `RLIMIT_CPU` | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `cpu_limit`, `clock_nanosleep threads`, `forks_under_a_timer` |
+| c | `timerfd` | 5.6 for its marks, the file layer (#5439), and 5.W for a time on the wall clock | `timerfd_create`, `pollevent` |
+| d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
+
+**5.W isn't needed before layer c.** `ITIMER_REAL` goes by the counter, and no interval timer knows the wall clock. So 5.W keeps its own page, and what asks for it first is a futex wait with a wall time, not a timer.
+
+**What of `timer_create` could come before 5.4: only `SIGEV_NONE`,** a timer that tells nobody. Any other one's handler hears `SI_TIMER`, the timer's number, how many times were missed, and a value: timer_create(2), sigevent(3type). That is so without a `sigevent` too, where the value is the timer's number. So each needs a signal that carries a value, and that is 5.4's queue. `SIGEV_NONE` alone helps no program we know, so all of it waits.
+
+**One mechanism:** a time is a place at a CPU's clock, which is a gate (D4.4). A thread's deadline is there already. So can be something without a thread: an `Observer<Clock>` enrols with a node, and hears at the CPU's next drain point *(code: `gate.rs`. The model `timer_set_again` in `carrick-sync` has a timer as a personality writes it)*.
+
+#### Layer a: `ITIMER_REAL`
+
+**Who owns what**
+
+| State | Owner | Lock |
+|---|---|---|
+| What the timer is set to | the process, in its `Signals` beside the signals that wait | the signals' lock |
+| Its place at a clock | a node in the process's `Member`. So a timer needs no memory of its own, and `setitimer` never fails for want of it | that clock's |
+| At which CPU's clock it stands | the node itself | that clock's |
 
 ```rust
-/// A time that comes for something without a thread: once, or again and again.
-pub(crate) struct Timer<S: Sys> { node: Node<Clock>, set: Locked<Set, WatchL, S>, /* and its place at `wall_waiters`, for a time on the wall clock */ }
-struct Set { at_cpu: CpuId, next: Ticks, every: Option<Ticks>, turn: u64 }
-/// How many times have passed. Adds them up from the clock. Never by firing that often.
-fn passed(set: &mut Set, now: Ticks) -> u64;
+/// ITIMER_REAL: setitimer(2). `alarm` sets the same one.
+enum RealTimer {
+    Off,
+    /// It stands at a clock. `at` is what that clock compares, and `then` is the exact time, so that no interval grows.
+    Rings { at: Ticks, then: Moment, every: Option<Duration> },
+    /// It has rung, and its SIGALRM waits. Whoever takes that sets it again.
+    HasRung { then: Moment, every: Duration },
+    /// It has rung, and SIGALRM was ignored. Only `setitimer` sets it again.
+    StandsStill { every: Duration },
+}
 ```
 
-- **A timer fires once, and is set again only when somebody has taken it.** `timerfd`: at the `read`, which computes how many have passed. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
-- **`ITIMER_REAL` is set again when its signal goes,** whichever way that is: a thread takes it for its handler, `rt_sigtimedwait` or a signalfd takes it, or it finds a SIGALRM from `kill` waiting and merges with that one. The signal's own bit says whether a timer stands behind it, and whoever clears the bit sets the timer again, in the same hold. If one way is forgotten, the timer is silent for ever. Whether `rt_sigaction(SIG_IGN)` throwing away an already-waiting blocked SIGALRM sets the timer again or leaves it standing is open *(never asked)*; a signal that is ignored as it comes does not set it again (the next point). While it's held back, nothing ticks: 50 ms held back with a 1 ms timer gave one handler *(record: `getitimer-late`)*. `alarm` is the same timer (setitimer(2)). A fork's child has none, and `execve` keeps it *(record)*.
-- **A timer whose SIGALRM is ignored as it comes stands still until `setitimer`,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. So with an interval of 1 µs and SIGALRM ignored, it rings once and never again, and `rt_sigaction` has nothing to reckon.
-  - *Its test:* `an_ignored_alarm_doesnt_ring` on the fake CPU. The interval is 1 µs, SIGALRM is ignored, the program sleeps for 10 ms, and the interrupts are counted: one at most for the timer. Then a handler comes, and hears nothing until the timer is set again. *Planted:* `AnIgnoredTimerRingsOn`.
-- **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
-- **Setting one again throws away** what has passed and not been read *(record)*.
-- **`ITIMER_PROF`, `ITIMER_VIRTUAL` and that sleep count CPU time,** and need something that rings when a process has used so much. `Process::used` says how much it has used. *What I'd build:* when a thread of such a process gets a CPU, that CPU gets a time for what is left, divided by how many of its threads run now. When it comes, `used` is asked, and it's set again if it was too early. **A thread that is alone on its CPU gets no new turn,** so `setitimer` must also reach each CPU where the process runs already: it sends them the same nudge as a new affinity does, and each reckons its own time *(record: `getitimer-ends` has a thread that works while the one that asked sleeps)*. This is a new way to wake, so it gets a page and a model of its own, `bells`, before the code. An idle process has no timer at all. 200 ms of work with 1 ms gave 196 signals *(asked once)*.
-- **A clock that is set.** A program can't set ours, but the host's wall clock can change, by a little each second or by hours after a sleep. All who wait for a time on it, timers and threads, stand in one gate in the order of their times, and one alarm rings for the first (the trial of 5.F). When it rings, it looks at the wall clock again, because the clock may have been set back meanwhile, and nobody tells us that. *The first draft turned the time into ticks once. That is wrong since #5206.*
-- **A timer is counted for as long as it is set.** The host says that the clock has moved ahead only if somebody is counted as waiting (`has_waiters`), and today only a sleeping thread is.
-- **`TFD_TIMER_CANCEL_ON_SET`** could then be true to Linux: a `read` answers ECANCELED after a jump (timerfd_create(2)). What Linux counts as a jump, nobody has asked. Until then the flag is accepted, never fires, and `docs/linux.md` says so.
-- **Very short intervals:** a program may ask for 1 ns. It fires at most once for each time that the program takes it. So nothing runs away, and an ignored one rings only once. How much of a CPU is left for others beside such timers is measured (section 4).
+*The first draft had an object with a lock of its own (`WatchL`). That isn't needed here:* whoever takes the signal has the signals' lock already, and one lock can't fall out of step with itself. The order is the signals' lock, then a clock's (40, then 85), as when somebody is sent a signal.
 
-*Tests:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm`, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`. **Its page** is this section, but for `bells` and the wall clock's gate, which get their own. *Model `timers`:* a timer that fires on one CPU as another sets it anew or takes it away; a wall clock that is set ahead and back beside it; and each way in which SIGALRM goes. *Planted:* `EachTickIsAnInterrupt`, `ASetTimerIsntCounted`, `AWorkerIsNeverTold`, `AnOldTurnFires`, `AChildInheritsTheTimer`, `TheOverrunsStartAtZero`, `AStoppedProcessLosesItsTime`, `AnIgnoredTimerRingsOn`.
+**Who wakes whom**
+
+| What happens | Who does it | How |
+|---|---|---|
+| The time comes | the CPU at whose clock the timer stands | its alarm rings, the clock grants the node, and `granted` runs at the drain point. It takes the family's lock to find the process, then the signals', and looks at the state again: does it still ring, and has its time come? Then it sends SIGALRM to the process, with code 128 and no sender *(record: `getitimer-alarm`)*. With more than 64 threads it finishes the walk before it returns |
+| The signal is taken | the thread that takes it for a handler | one function takes a process's signal out for a thread *(code: `is_gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` (question 1) |
+| `setitimer`, `alarm` | the caller | one hold: the timer leaves its clock, wherever that is, and enrols at the caller's CPU. The answer about the old one comes from that hold too |
+
+- **The other two timers are never on in this layer.** Programs stop all three as they begin. So `getitimer` says for `ITIMER_VIRTUAL` and `ITIMER_PROF` that there is none, and to stop one works. Only to set one is unwritten, and counted.
+- **It rings once, and again only when somebody has taken its signal.** While SIGALRM is held back, nothing rings: 50 ms with a timer of 1 ms gave one handler *(record: `getitimer-late`)*. So an interval of 1 µs costs one interrupt for each handler that runs, and none for a program that doesn't look.
+- **If SIGALRM is ignored as it comes, the timer stands still until `setitimer`,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left.
+- **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again: the state says that it has rung, and nobody has to remember whose signal that was.
+- **It counts as somebody who waits.** A machine in which everybody sleeps, and one has an alarm, isn't stuck. The look at each clock's queue covers a node already *(code: `has_a_waiter`)*.
+
+**`fork`, `execve`, exit**
+
+| | What becomes of the timer |
+|---|---|
+| `fork`, `vfork`, `clone` for a process | The child has none *(record: `getitimer-exec`)*. Its `Signals` are new, so there is nothing to forget. A new *thread* shares its process's |
+| `execve` | It goes on *(record: the same)*. The process stays the same `Member`, so nothing is done. The new program has no handler, and SIGALRM ends it |
+| The process ends | The hold in which the last thread leaves takes the timer off its clock. Otherwise the node would keep the `Member` for up to 1,000 seconds. If it is ringing just then, `granted` finds no living process, and does nothing |
+| One thread ends | Nothing. If it was told of the SIGALRM and didn't take it, it passes that on, as for any signal |
+| The process stands still | The timer runs on. Its signal waits, as all do, and so it rings once at most |
+
+**What can go wrong**
+
+| | The meeting | What must hold, and why | Planted |
+|---|---|---|---|
+| 1 | It rings on CPU 1 as CPU 2 sets it anew | The late call finds a time that hasn't come, and does nothing. `withdraw` allows for one such call *(code: `gate.rs`)* | `AnOldTimeRings` |
+| 2 | It rings as the process ends, and the number belongs to somebody else by then | It holds its `Member`, never a number | `AnAlarmComesToWhoeverHasTheNumber` |
+| 3 | One way to take the signal forgets the timer, which is silent then for ever | `is_gone` gives back a value that has to be used, and only setting the timer again uses it. So the compiler finds the next way, such as `rt_sigtimedwait` | `ATakenAlarmIsTheLast` |
+| 4 | A second CPU takes it off another CPU's clock | The core gets one function for that. It follows the node to its clock, as a thread that leaves its wait does. Clocks are never freed | `ATimerLeavesTheWrongClock` |
+| 5 | `setitimer` as its last SIGALRM still waits | That one still comes. Taking it changes nothing, because the state says `Rings` | `AnOldAlarmMovesTheNewOne` |
+| 6 | An ignored SIGALRM with 1 µs | It rings once | `AnIgnoredTimerRingsOn` |
+| 7 | A long `fork` beside a timer of 1 ms | The signal is for one process, so the fork commits, and the handler runs behind it *(code: `SentToMany`)* | `ATimerStopsAFork`, which is there |
+| 8 | A child has its parent's timer | It has none | `AChildInheritsTheTimer` |
+
+**To be asked first,** as new cases of `getitimer`, with 50 ms where the timer needs 1 ms, so that nothing hangs on luck:
+
+1. SIGALRM of a timer that comes again and again is held back and waits. `rt_sigaction` sets it to be ignored, which throws it away, and then there is a handler. Does the timer come again?
+2. A timer stands still, because SIGALRM was ignored. Now there is a handler, and `kill` sends a SIGALRM. Does the timer come again after that one?
+3. The process stands for 50 ms. How many handlers run once it goes on, and does the timer come again?
+
+If the answer to 1 or 2 is yes, one arrow of the states changes, and nothing else.
+
+**What proves it.** *Model:* `timers`, with `signal/state.rs` by its path, as `families` has it: it rings beside `setitimer` on another CPU, beside a thread that takes the signal, and beside the last exit. No thread sleeps for ever, no signal comes for an old time, and nothing is left. *On the fake CPU, with exact ticks:* `an_ignored_alarm_doesnt_ring`, which counts the interrupts, a timer that keeps its beat although each handler is late, and one that is set on one CPU and taken away on another. *Nothing is left:* 2,000 processes that each end with an alarm of 1,000 seconds. *Measured, beside Docker:* what is left of a CPU for others beside a timer of 1 µs whose handler always runs (section 4, item 4), and a storm at 1 ms, the interrupts counted. The numbers go into the pull request, and only more than four times Docker's time holds it up (owner, 2026-12-29).
+
+**Where to begin once it has to be faster:** a clock's queue is a list in order. A tree in its place changes no caller, and nothing on this page.
+
+#### Later layers
+
+- **b: CPU time** needs something that rings when a process has used so much. `Process::used` says how much it has used. *What I'd build:* when a thread of such a process gets a CPU, that CPU gets a time for what is left, divided by how many of its threads run now. When it comes, `used` is asked, and it's set again if it was too early. **A thread that is alone on its CPU gets no new turn,** so `setitimer` must also reach each CPU where the process runs already: it sends them the same nudge as a new affinity does, and each reckons its own time *(record: `getitimer-ends` has a thread that works while the one that asked sleeps)*. This is a new way to wake, so its page and its model, `bells`, come before the code. An idle process has no timer at all. 200 ms of work with 1 ms gave 196 signals *(asked once)*.
+- **c: `timerfd`** is an object of its own, because a descriptor may outlive the process that made it. It is set again at the `read`, which computes how many times have passed and never fires that often. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
+  - **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
+  - **Setting one again throws away** what has passed and not been read *(record)*.
+  - **A clock that is set.** A program can't set ours, but the host's wall clock can change, by a little each second or by hours after a sleep. All who wait for a time on it, timers and threads, stand in one gate in the order of their times, and one alarm rings for the first (5.W). When it rings, it looks at the wall clock again, because the clock may have been set back meanwhile, and nobody tells us that.
+  - **Such a timer is counted for as long as it is set.** The host says that the wall clock has moved ahead only if somebody is counted as waiting (`has_waiters`), and today only a sleeping thread is.
+  - **`TFD_TIMER_CANCEL_ON_SET`** could then be true to Linux: a `read` answers ECANCELED after a jump (timerfd_create(2)). What Linux counts as a jump, nobody has asked. Until then the flag is accepted, never fires, and `docs/linux.md` says so.
+- **d: `timer_create`** is the same object as `timerfd`'s, with a signal in place of a descriptor. A child has none, and `execve` and the end of the process take them all: timer_create(2). It has a limit, because each keeps memory, and the page that builds it says which.
+
+*Tests, over all layers:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm` with 5.4, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`.
 
 ### 5.9 Signals and processes as descriptors
 
