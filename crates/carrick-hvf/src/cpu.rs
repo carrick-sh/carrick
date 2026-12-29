@@ -27,6 +27,8 @@ pub struct HvfCpu {
     /// True once `Kick::listen` succeeded for this CPU, so a refused bind never unregisters an
     /// existing listener on `Drop`.
     listening: bool,
+    /// For measuring only: where the hypervisor keeps this CPU's place and its return address.
+    slots: Slots,
 }
 impl HvfCpu {
     pub(crate) fn new(vm: Arc<Hvf>, seat: Seat, entry: &EntryState) -> io::Result<HvfCpu> {
@@ -47,6 +49,7 @@ impl HvfCpu {
             exit,
             seat,
             listening: false,
+            slots: Slots::default(),
         };
         cpu.set_registers(entry)?;
         cpu.vm.kick_of(cpu.seat.id()).listen(cpu.cpu).map_err(|_| {
@@ -159,6 +162,58 @@ impl HvfCpu {
         })
     }
 }
+/// For measuring only. `dtrace` reads both on each tick, so it sees where the guest is.
+#[derive(Default)]
+struct Slots {
+    looks: u32,
+    pc: Vec<usize>,
+    lr: Vec<usize>,
+}
+/// `dtrace` has a probe on it. It runs on the CPU's own thread.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn carrick_cpu_page(pc: usize, lr: usize) {
+    std::hint::black_box((pc, lr));
+}
+impl HvfCpu {
+    /// Looks beside the exit's reason for the words that always say what `hv_vcpu_get_reg` says.
+    fn look_for_slots(&mut self) {
+        const LOOKS: u32 = 12;
+        if self.slots.looks >= LOOKS {
+            return;
+        }
+        let (Ok(pc), Ok(lr)) = (self.get(PC), self.get(X30)) else {
+            return;
+        };
+        let page = self.exit as usize & !0x3fff;
+        let has = |at: &usize, what: u64| {
+            // SAFETY: the page has the exit's reason in it, so all of it can be read, and the CPU doesn't run.
+            unsafe { (*at as *const u64).read_volatile() == what }
+        };
+        if self.slots.looks == 0 {
+            let all = || (page..page + 0x4000).step_by(8);
+            self.slots.pc = all().filter(|at| has(at, pc)).collect();
+            self.slots.lr = all().filter(|at| has(at, lr)).collect();
+        } else {
+            self.slots.pc.retain(|at| has(at, pc));
+            self.slots.lr.retain(|at| has(at, lr));
+        }
+        self.slots.looks += 1;
+        if self.slots.looks == LOOKS {
+            let off = |all: &[usize]| all.iter().map(|at| at - page).collect::<Vec<_>>();
+            let exit = self.exit as usize - page;
+            eprintln!(
+                "cpu {}: exit at {exit:#x}, pc at {:x?}, lr at {:x?}",
+                self.seat.id().0,
+                off(&self.slots.pc),
+                off(&self.slots.lr)
+            );
+            if let (Some(pc), Some(lr)) = (self.slots.pc.first(), self.slots.lr.first()) {
+                carrick_cpu_page(*pc, *lr);
+            }
+        }
+    }
+}
 enum Call {
     Ring,
     Halt,
@@ -183,6 +238,7 @@ impl Cpu for HvfCpu {
                 return Stop::Broken(BackendFault(why.to_string()));
             }
             self.vm.exits.fetch_add(1, Relaxed);
+            self.look_for_slots();
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
                 continue; // a kick, or the rest of one that was taken before it got here
             }
