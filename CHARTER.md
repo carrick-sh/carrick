@@ -127,6 +127,13 @@ all.
 - **Tracing shows where the time goes, not guessing.** Before anybody makes
   something faster, a trace of the running program says where it spends its time
   or waits: `bpftrace` on Linux, `dtrace` on a Mac. (Owner, 2026-12-26)
+- **We build tools for ourselves that compound our understanding and accelerate
+  us:** a tracer inspired by DTrace (#5429), and a debugger, `cdb`, for a running
+  machine and for a dump (#5451). Both share one base, and nothing in it is built
+  twice: types, addresses, stacks, names and the ring of events. The tracer is
+  part of the kernel that we ship, switched off, and may cost up to about 1 %
+  there. (Owner, 2026-12-28. Both are being built, and no test holds this yet.)
+  What follows from that: a question that comes back becomes a script with a test.
 - **Tools catch the bad habits that slip easily into Rust code:** numbers that
   wrap or lose bits, hidden panics, swallowed cases, ignored results, unsafe
   code without a reason. The tree has no findings, and a rule that mostly makes

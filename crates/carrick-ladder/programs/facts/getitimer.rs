@@ -32,5 +32,13 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("getitimer")
             })
         },
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "getitimer-late",
+                args: &["late"],
+                ..Case::plain("getitimer")
+            })
+        },
     ],
 );
