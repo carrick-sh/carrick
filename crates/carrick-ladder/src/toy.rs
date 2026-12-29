@@ -208,7 +208,9 @@ impl From<FileEnd> for Early {
         match why {
             FileEnd::Ended(why) => why.into(),
             FileEnd::NoMemory => NoMemory.into(),
-            FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Gone => Refusal::NoFile.into(),
+            FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Gone | FileEnd::Perm => {
+                Refusal::NoFile.into()
+            }
         }
     }
 }

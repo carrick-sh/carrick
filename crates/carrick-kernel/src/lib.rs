@@ -32,6 +32,7 @@ mod stream;
 mod thread;
 mod time;
 mod trace;
+mod waiting;
 mod worked;
 
 pub use audit::*;
@@ -52,4 +53,5 @@ pub use sleepers::*;
 pub use stream::*;
 pub use thread::*;
 pub use time::{Moment, Now, WallWaitGuard, WallWaiters};
+pub use waiting::{RegWord, WaitTurn, WaitingAt, WaitingIn};
 pub use worked::{HowOften, Spent, Switches, Usage, Used};

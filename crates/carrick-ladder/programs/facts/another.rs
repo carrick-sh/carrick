@@ -3,9 +3,6 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::ours(
     "another",
     &[Facts {
-        cpus: Cpus::One(
-            "it looks in `/proc` whether another process sleeps, and carrick has none yet. With one CPU that one does as soon as this one runs, and with two only nearly always",
-        ),
         otherwise_in_a_child: Some("it says that it has to be process 1, and does nothing else"),
         after: After::ends(
             &[exits(0), exits(1), exits(2)],
