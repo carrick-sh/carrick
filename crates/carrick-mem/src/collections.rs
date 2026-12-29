@@ -697,6 +697,10 @@ impl<S: Sys> Deref for Bytes<S> {
 /// Room for [`Bytes`] that come from a program in portions. It is there before the first of them, and goes back if they don't all
 /// come. Nobody can read any of them before they are all there: this has no way to, and only [`filled`](Unfilled::filled) gives the
 /// `Bytes`.
+///
+/// Past a page the room is one run of neighbouring frames, as many as the next power of two: 256 for 1 MiB. So a long copy may be
+/// refused although as much memory is free in smaller pieces. That is accepted as long as what programs send is far below 1 MiB.
+/// Whoever needs more has to keep it in pages that lie anywhere, and that is another type than `Bytes`.
 pub struct Unfilled<S: Sys> {
     bytes: Array<u8, S>,
     /// Bare: a count of bytes, all that there will be.
