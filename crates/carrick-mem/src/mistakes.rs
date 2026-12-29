@@ -1277,6 +1277,9 @@ carrick_wire::mistakes! {
     /// The heap goes over all pieces of a page that goes, and says nothing of it. So no test sees how long an answer holds the lock.
     NobodyCountsAPageThatGoes => ["carrick-ladder an_answer_is_a_short_hold"
         says "steps in one hold of an answer"];
+    /// Holds that move free pages say nothing of how much they do. So no test sees how long a refill has the lock.
+    NobodyCountsFreePages => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
+        says "steps in a hold that fills a pocket: 0"];
     /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
     APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
         says "holds for 41 pieces that come back"];

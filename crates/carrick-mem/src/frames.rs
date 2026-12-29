@@ -917,6 +917,12 @@ impl<S: Sys> FreeFrames<S> {
         Pages(usize::try_from(spare).unwrap_or(all).max(1))
     }
 }
+/// A look at a list of free runs, or a change of one. Whoever makes it has the lock of all of them.
+fn counts_a_step<S: Sys>() {
+    if !wrong!(NobodyCountsFreePages) {
+        S::step()
+    }
+}
 impl<S: Sys> Frames<S> {
     /// # Safety
     /// As for [`Memory::new`].
@@ -1638,7 +1644,10 @@ impl<S: Sys> Frames<S> {
     ///
     /// Bare until #4616: how long a run is, as a power of two.
     fn find_used(&self, free: &mut FreeFrames<S>, n: u8) -> Option<Frame> {
-        let longer = |m| free.runs(m).pop().map(|run| (run, m));
+        let longer = |m| {
+            counts_a_step::<S>();
+            free.runs(m).pop().map(|run| (run, m))
+        };
         let (run, mut m) = (n..=LARGEST).find_map(longer)?;
         let first = self.frame_at(run);
         while m > n {
@@ -1659,6 +1668,7 @@ impl<S: Sys> Frames<S> {
             if self.now(other) != Some(Now::Free(n)) {
                 break;
             }
+            counts_a_step::<S>();
             // SAFETY: the table says that it's on this list.
             unsafe { free.runs(n).unlink(S::A::window(other)) };
             if !wrong!(AHalfStaysFree) {
@@ -1684,6 +1694,7 @@ impl<S: Sys> Frames<S> {
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn link(&self, free: &mut FreeFrames<S>, first: Frame, n: u8) {
+        counts_a_step::<S>();
         self.set(first, Now::Free(n));
         if wrong!(AFreeFrameIsOnNoList) {
             return;

@@ -6140,6 +6140,40 @@ fn a_refill_takes_used_pages_first() {
     })
 }
 
+/// The two holds that move the most free pages count what they do, as each other hold does: a refill of 32 pages that lie one by one, and the end of
+/// such a pocket. A refill looks at several lists for each page.
+#[test]
+fn a_hold_that_moves_free_pages_is_short() {
+    const MANY: usize = 32;
+    alone("a_hold_that_moves_free_pages_is_short", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let take = |cx: &mut Cx| frames.take(&mut cx.at).expect("there is memory");
+            let mut pages: Vec<_> = (0..4 * MANY).map(|_| Some(take(cx))).collect();
+            drop(
+                pages
+                    .iter_mut()
+                    .step_by(2)
+                    .map(Option::take)
+                    .collect::<Vec<_>>(),
+            );
+            cx.drain();
+            OneEach::set_pocket_limit(Pages(MANY));
+            let (page, fills) = OneEach::longest_hold(|| take(cx));
+            let (_, ends) = OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend()));
+            for (steps, what) in [(fills, "fills"), (ends, "empties")] {
+                assert!(
+                    (MANY as u64 - 1..=STEPS_IN_ONE_HOLD.into()).contains(&steps),
+                    "steps in a hold that {what} a pocket: {steps}"
+                );
+            }
+            OneEach::set_pocket_limit(Pages(0));
+            drop((page, pages));
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
 /// Memory is nearly short, so a refill brings two pages. One goes to whoever wants it. The other one stays with the CPU, and whoever finds no memory
 /// has to know that.
 #[test]
