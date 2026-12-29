@@ -1241,7 +1241,7 @@ carrick_wire::mistakes! {
     /// A program reads a file's page in the image, and that counts as memory. Its frame never comes back.
     AnImagesPageIsHeld => ["carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "a list and two page tables, and no page of the image"];
     /// Pages come into a list, and the next fork goes by what somebody counted there before.
-    AListKnowsAnOldNumber => ["carrick-ladder a_page_counts_until_its_frame_comes_back" says "a second child"];
+    AListKnowsAnOldNumber => ["carrick-ladder rows::a_move_costs_exactly_this" says "PAGE: a list names other pages than its space knows"];
     /// Whoever adds up what a container uses looks at one memory, and not at the others.
     OnlyTheNewestIsAsked => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have what their parent has"];
     /// A second walk over all memories adds to what the first one has found.
@@ -1251,6 +1251,6 @@ carrick_wire::mistakes! {
     ANewMemoryIsNobodys => ["carrick-ladder a_container_knows_how_much_it_uses" says "a stack and the first table",
         "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
     /// A pipe goes with all that's in it, and its container seems to hold that for ever.
-    WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "nobody holds anything any more",
+    WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
         "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
 }
