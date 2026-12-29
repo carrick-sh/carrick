@@ -50,6 +50,15 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// The longer time that `starts` needs on our own arm64 CPU goes to every case. So one that hangs is noticed later.
+    AnyCaseHasLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
+    /// `starts` has the longer time on every CPU.
+    StartsHasLongerAnywhere => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer elsewhere"];
+    /// `starts` has as long as the others on our own arm64 CPU, and a slow machine of GitHub's needs more.
+    StartsHasNoLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
     /// A program of a slice prints what it does on Linux, and makes a call that nobody has written. Nobody hears of that.
     AnUnknownCallIsFine => ["carrick-ladder early::tests::whatever_runs_makes_no_unknown_call"
         says "one that runs, with an unknown call"];
