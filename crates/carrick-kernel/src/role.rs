@@ -1,7 +1,7 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{
-    AllIdle, ClockFace, ClockMemory, ClockPage, Cx, Exiting, Finding, LastOut, StallReport, Stream,
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, StallReport, Stream,
     random::Random,
 };
 use carrick_arch::{Access, Trap, UserFault, UserVa};
@@ -75,9 +75,13 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
-    /// The page in which its program reads the time, from [`Kinds::clock_page`]. The core asks once, when the process is made, so a copy of
+    /// The page in which its program reads the time, from [`Kinds::clock_pages`]. All programs of a container that have one have the same, and
+    /// nothing is promised between the pages of two containers. The core asks once, when the process is made, so a copy of
     /// the process is asked too.
-    fn clock_page(&self) -> Option<&'static ClockPage<S>> {
+    ///
+    /// Nobody notes a moment for a container that has no page yet. So either a container's first process has one, or no process does that hears
+    /// of a time before the first page is there: a later one could show less than such a process has heard.
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
         None
     }
 }
@@ -112,13 +116,10 @@ impl<S: Sys> Kinds<S> {
             hz,
         }
     }
-    /// A page in which programs read the time, for a personality whose programs do. Its processes say so:
+    /// Pages in which programs read the time, for a personality whose programs do. Its processes say so:
     /// [`ProcessRole::clock_page`]. Without one, nobody ever pays for it.
-    pub fn clock_page<F: ClockFace + Atomics + 'static>(
-        &self,
-        at: &mut At<'_, Top>,
-    ) -> Result<ClockMemory<S, F>, TakeError> {
-        ClockMemory::new(at, self.hz)
+    pub fn clock_pages<F: ClockFace + Atomics + 'static>(&self) -> ClockPages<S, F> {
+        ClockPages::new(self.hz)
     }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
     ///

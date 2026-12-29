@@ -14,14 +14,13 @@ use carrick_sync::{
     Top, Until,
 };
 use carrick_wire::{
-    Atomics, End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, index, sent,
+    End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, atomics, index, sent,
     stop, wrong,
 };
 use core::{
     convert::Infallible,
     fmt::Write,
     hint::{black_box, spin_loop},
-    marker::PhantomData,
     mem::{offset_of, replace},
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -34,9 +33,9 @@ pub const TOY_WITH_A_CLOCK: PersonalityName = PersonalityName::of(b"toy+clock");
 /// Behind a program's code and its stack.
 pub const CLOCK: u64 = UserVa::LOWEST.get() + 2 * PAGE as u64;
 /// How long the counter has run, in nanoseconds: 64 bits, and the high 32 of them once more.
-pub const SINCE: u64 = CLOCK + offset_of!(Clock<()>, since) as u64;
+pub const SINCE: u64 = CLOCK + offset_of!(Clock, since) as u64;
 /// What the wall clock shows, in the same way. It doesn't begin at a multiple of 8.
-pub const WALL: u64 = CLOCK + offset_of!(Clock<()>, wall) as u64;
+pub const WALL: u64 = CLOCK + offset_of!(Clock, wall) as u64;
 
 /// Answers with how many bytes went out. If some did and the rest can't, only the next call hears why.
 pub const WRITE_LINE: u64 = 1;
@@ -103,6 +102,8 @@ pub const IS_OVER: u64 = 22;
 pub const WALL_IS_THERE: u64 = 23;
 /// Goes on as another program, in new memory: that many bytes of code from the caller's. It answers only if it can't.
 pub const EXEC: u64 = 24;
+/// Asks for the right to write to the page that begins there, beside reading it. It answers 0, or refuses if nobody may ever write there.
+pub const LET_ME_WRITE: u64 = 25;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -120,7 +121,7 @@ carrick_wire::record! {
     }
 }
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
-pub const MAX_CODE: usize = 256;
+pub const MAX_CODE: usize = 384;
 
 /// Where a toy program keeps a call's number and arguments. Each CPU's registers say.
 pub trait ToyRegs: UserRegs {
@@ -240,19 +241,17 @@ impl From<StreamEnd> for Early {
     }
 }
 
-/// The page with the time, as a program sees it.
-#[repr(C)]
-pub struct Clock<A> {
-    /// Zeros.
-    nothing: [AtomicU32; 2],
-    since: Halves,
-    wall: Halves,
-    cpu: PhantomData<fn() -> A>,
+atomics! {
+    /// The page with the time, as a program sees it.
+    pub struct Clock {
+        /// Zeros.
+        nothing: [AtomicU32; 2],
+        since: Halves,
+        wall: Halves,
+    }
 }
-// SAFETY: 32 bytes of atomics, one behind the other. The rest takes no room.
-unsafe impl<A> Atomics for Clock<A> {}
-impl<A: Arch> ClockFace for Clock<A> {
-    fn show(&self, now: Now) {
+impl ClockFace for Clock {
+    fn show<A: Arch>(&self, now: Now) {
         self.since.show::<A>(nanoseconds(now.since_zero));
         self.wall.show::<A>(now.wall.0.cast_unsigned())
     }
@@ -264,7 +263,7 @@ fn nanoseconds(time: Duration) -> u64 {
 
 pub struct Toy<S: Sys> {
     name: PersonalityName,
-    clock: Option<ClockMemory<S, Clock<S::A>>>,
+    clocks: Option<ClockPages<S, Clock>>,
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
@@ -284,7 +283,7 @@ impl<S: Sys> Toy<S> {
     pub fn new(passed: fn()) -> Self {
         Toy {
             name: TOY,
-            clock: None,
+            clocks: None,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
@@ -296,24 +295,24 @@ impl<S: Sys> Toy<S> {
         }
     }
     /// [`TOY_WITH_A_CLOCK`].
-    pub fn with_a_clock(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Toy {
+    pub fn with_a_clock(kinds: &Kinds<S>) -> Self {
+        Toy {
             name: TOY_WITH_A_CLOCK,
-            clock: Some(kinds.clock_page(at)?),
+            clocks: Some(kinds.clock_pages()),
             ..Toy::new(|| ())
-        })
+        }
     }
     fn roles(
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
         image: Option<ImageBytes>,
+        clock: Option<ClockMemory<S, Clock>>,
     ) -> Result<Roles<S>, TakeError>
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
         let stdio = Locked::new(Stdio(stdio));
-        let clock = self.clock.as_ref().map(ClockMemory::page);
         let process = ToyProcess {
             stdio,
             image,
@@ -402,7 +401,11 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        Ok(self.roles(at, what.stdio.clone(), what.image)?)
+        let clock = match &self.clocks {
+            Some(clocks) => Some(clocks.new_page(at)?),
+            None => None,
+        };
+        Ok(self.roles(at, what.stdio.clone(), what.image, clock)?)
     }
     /// Nothing of its own waits.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -724,10 +727,27 @@ impl<S: Sys> ToyThread<S> {
             .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
     }
+    /// The answer to [`LET_ME_WRITE`].
+    fn let_it_write(&self, cx: &mut Cx<'_, S>, page: u64) -> Result<u64, Early> {
+        const REFUSED: Early = Early::Refused(Refusal::BadAddress);
+        let start = UserVa::new(page).ok_or(REFUSED)?;
+        let pages = Pages(1);
+        let rights = Rights {
+            write: true,
+            execute: false,
+        };
+        let range = VaRange { start, pages };
+        match allow(&cx.space, &mut cx.at, &cx.me, range, Some(rights)) {
+            Ok(()) => Ok(0),
+            Err(MapError::NoMemory) => Err(NoMemory.into()),
+            Err(MapError::Refused) => Err(REFUSED),
+            Err(MapError::Killed(why)) => Err(why.into()),
+        }
+    }
     /// The code, and the page with the time if its programs have one.
     fn load_program(&self, cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
         load_code(cx, code)?;
-        let Some(clock) = &self.toy.clock else {
+        let Some(clock) = &self.process.clock else {
             return Ok(());
         };
         let start = UserVa::new(CLOCK).ok_or(StartError::BadProgram)?;
@@ -735,7 +755,7 @@ impl<S: Sys> ToyThread<S> {
             start,
             pages: Pages(1),
         };
-        let new = clock.mapping(&mut cx.at, carrick_mem::Mark::default())?;
+        let new = clock.mapping(carrick_mem::Mark::default());
         let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
             all.map(at, &cx.me, range, new)
         });
@@ -765,7 +785,12 @@ impl<S: Sys> ToyThread<S> {
         <S::A as Arch>::Regs: ToyRegs,
     {
         let stdio = self.process.streams(&mut cx.at);
-        let roles = self.toy.roles(&mut cx.at, stdio, self.process.image)?;
+        let roles = self.toy.roles(
+            &mut cx.at,
+            stdio,
+            self.process.image,
+            self.process.clock.clone(),
+        )?;
         let ready = cx.fork(roles, |_| Goes::Too, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
@@ -900,6 +925,7 @@ where
                 let (when, _) = cx.wall_deadline(WallTime(a.cast_signed()));
                 Ok((when == WallDeadline::Reached).into())
             }
+            LET_ME_WRITE => self.let_it_write(cx, a),
             KILL => {
                 self.kill(cx);
                 Ok(0)
@@ -928,7 +954,7 @@ where
 struct ToyProcess<S: Sys> {
     stdio: Locked<Stdio<S>, ObjectL, S>,
     image: Option<ImageBytes>,
-    clock: Option<&'static ClockPage<S>>,
+    clock: Option<ClockMemory<S, Clock>>,
 }
 /// All that it has until it ends.
 struct Stdio<S: Sys>([Option<Ref<Stream<S>>>; 3]);
@@ -965,7 +991,7 @@ impl<S: Sys> ProcessRole<S> for ToyProcess<S> {
         // A report that is full has no room to say so.
         let _ = out.write_str("a toy process");
     }
-    fn clock_page(&self) -> Option<&'static ClockPage<S>> {
-        self.clock
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
+        self.clock.as_ref().map(ClockMemory::page)
     }
 }

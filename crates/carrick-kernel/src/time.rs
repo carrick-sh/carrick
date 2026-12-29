@@ -4,7 +4,7 @@
     clippy::disallowed_types,
     reason = "these are the wall clock's: its partner is the host, and `WallClock` has the order"
 )]
-use crate::{ClockFace, ClockPage, Cx, Kernel, Thread};
+use crate::{ClockPage, Cx, Kernel, Shows, Thread};
 use carrick_arch::{Arch, Ticks};
 use carrick_mem::Sys;
 use carrick_sync::{At, Gate, ObjectL, Platform, State, Top};
@@ -272,7 +272,7 @@ impl<N: Shared<u32>, W: Shared<u64>> Times<N, W> {
     }
     /// So much later than now, for a program that may have a page with the time. If it has, it never begins before what the program has read
     /// there, or it would be over too early by the page.
-    pub(crate) fn moment_after<P: Platform, F: ClockFace + ?Sized>(
+    pub(crate) fn moment_after<P: Platform, F: Shows + ?Sized>(
         &self,
         page: Option<&ClockPage<P, F>>,
         now: Ticks,
@@ -294,8 +294,10 @@ impl<S: Sys> Cx<'_, S> {
     }
     /// So much later than [`now`](Self::now), for a wait of this program.
     pub fn moment_after(&self, time: Duration) -> Moment {
-        let (kernel, page) = (self.kernel(), self.process().clock);
-        kernel.times.moment_after(page, kernel.counter(), time)
+        let (kernel, page) = (self.kernel(), &self.process().clock);
+        kernel
+            .times
+            .moment_after(page.as_deref(), kernel.counter(), time)
     }
     /// How long it is until then. `None` if it has come. If the program has read that moment in its page, or a later one, it has.
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
@@ -308,7 +310,7 @@ impl<S: Sys> Cx<'_, S> {
         let left = then.0.checked_sub(now.since_zero(kernel.times.hz));
         let left = left.filter(|left| !left.is_zero());
         if left.is_none() {
-            kernel.has_come(|| kernel.deadline(then))
+            self.thread().has_heard(|| kernel.deadline(then))
         }
         left
     }
@@ -323,8 +325,19 @@ impl<S: Sys> Thread<S> {
     fn counter(&self) -> Ticks {
         let now = self.kernel().counter();
         let program = self.program.as_ref();
-        let page = program.and_then(|program| program.process.clock);
+        let page = program.and_then(|program| program.process.clock.as_ref());
         page.map_or(now, |page| page.now(now))
+    }
+    /// Its program hears now that this tick has come. So the container's page has to be as late, before any of its programs goes on.
+    fn has_heard(&self, tick: impl FnOnce() -> Option<Ticks>) {
+        let container = (self.program.as_ref()).map(|program| program.process.container());
+        if let Some(owed) = container.map(|container| container.owed())
+            && owed.latest().is_some()
+            && !wrong!(NobodyNotesWhoAsks)
+            && let Some(tick) = tick()
+        {
+            owed.has_come(tick)
+        }
     }
 }
 impl<S: Sys> Kernel<S> {
@@ -338,15 +351,6 @@ impl<S: Sys> Kernel<S> {
             now.0 += u64::from(S::A::cpu().id.0) * 3600 * self.times.hz.get()
         }
         now
-    }
-    /// Somebody hears now that this tick has come. So a page that shows the time has to be as late, before that one's program goes on.
-    fn has_come(&self, tick: impl FnOnce() -> Option<Ticks>) {
-        if self.owed.latest().is_some()
-            && !wrong!(NobodyNotesWhoAsks)
-            && let Some(tick) = tick()
-        {
-            self.owed.has_come(tick)
-        }
     }
     /// So long is this many ticks of the counter.
     pub fn time_of(&self, ticks: Ticks) -> Duration {
@@ -377,7 +381,7 @@ impl<S: Sys> Kernel<S> {
         };
         let when = setting.when(wall, now, self.times.hz);
         if when == WallDeadline::Reached {
-            self.has_come(|| Some(now))
+            thread.has_heard(|| Some(now))
         }
         (when, version)
     }

@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, Owed, SpinLock, Word};
+use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -88,12 +88,17 @@ std::thread_local! {
 }
 /// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
 struct WakeLines {
+    /// These CPUs are in [`idle_until_wake`]. Not loom's: only a mistake asks.
+    #[cfg(carrick_planted)]
+    asleep: [AtomicBool; CPUS],
     pending: [LoomBool; CPUS],
     threads: [std::sync::OnceLock<loom::thread::Thread>; CPUS],
 }
 impl WakeLines {
     fn new() -> Self {
         WakeLines {
+            #[cfg(carrick_planted)]
+            asleep: [const { AtomicBool::new(false) }; CPUS],
             pending: [(); CPUS].map(|_| LoomBool::new(false)),
             threads: [(); CPUS].map(|_| std::sync::OnceLock::new()),
         }
@@ -128,7 +133,6 @@ struct Home<S: Sys> {
     memory: Memory<S>,
     lock: SpinLock<S, Apart>,
     requests: Requests<S>,
-    owed: Owed<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
     /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
     pockets: [UnsafeCell<Pocket<S>>; CPUS],
@@ -243,7 +247,6 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
         (&raw mut (*home).lock).write(SpinLock::new());
         let requests = Requests::new(SLOTS.all(), OWNERS.at().cast().as_ref());
         (&raw mut (*home).requests).write(requests);
-        (&raw mut (*home).owed).write(Owed::new());
         for cpu in 0..CPUS {
             let empty = UnsafeCell::new(MaybeUninit::uninit());
             (&raw mut (*home).cpus[cpu]).write(empty);
@@ -261,7 +264,6 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
             memory: _,
             lock: _,
             requests: _,
-            owed: _,
             cpus: _,
             pockets: _,
             pocket_limit: _,
@@ -284,7 +286,6 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
         memory: &home.memory,
         lock: &home.lock,
         requests: &home.requests,
-        owed: &home.owed,
         rings: RINGS.at().cast(),
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
@@ -347,6 +348,8 @@ pub fn take_wake() -> bool {
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+    #[cfg(carrick_planted)]
+    wakes.asleep[cpu].store(true, Relaxed);
     while !wakes
         .pending
         .get(cpu)
@@ -354,6 +357,8 @@ pub fn idle_until_wake() {
     {
         park();
     }
+    #[cfg(carrick_planted)]
+    wakes.asleep[cpu].store(false, Relaxed);
 }
 /// Sends a simulated `Arch::wake` to `cpu`.
 pub fn wake_cpu(cpu: usize) {
@@ -606,6 +611,11 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
         if let Some(f) = ON_CLAIM.with(Cell::get) {
             f()
         }
+    }
+    #[cfg(carrick_planted)]
+    fn sleeps(cpu: CpuId) -> bool {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.asleep[cpu.0 as usize].load(Relaxed)
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         let cpu = HERE.with(Cell::get);

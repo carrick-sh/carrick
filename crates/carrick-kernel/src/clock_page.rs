@@ -1,5 +1,6 @@
 //! A page that shows programs the time. Some programs read it from their memory, and never ask the kernel. The kernel writes the page, and
-//! they can only read it.
+//! they can only read it. Each container has a page of its own, and nothing is promised between two of them: if a program in one tells one in
+//! another that a moment has come, the second one's page may still be up to a step older.
 //!
 //! **Who writes.** Only [the door](ClockPage::door): a CPU that is about to go on with a program that has the page. No timer and no interrupt
 //! does. An alarm only brings a program out that computes for long, and it goes back in through the door.
@@ -15,14 +16,13 @@
     clippy::disallowed_types,
     reason = "the page's partner is a program, which reads it at any time"
 )]
-use crate::{
-    ThisCpu,
-    time::{Now, Times},
-};
+use crate::time::{Now, Times};
 use carrick_arch::{Arch, Pages, Rights, Ticks};
-use carrick_mem::{LivePage, Mapped, Mark, MemObject, NewMapping, PageNr, Source, Sys, TakeError};
-use carrick_sync::{At, AtomU64, Drain, MayAllocate, Owed, Platform, SpinLock, Top};
-use carrick_wire::{Atomics, Shared, low_half, order, wrong};
+use carrick_mem::{
+    LivePage, Mapped, Mark, NewMapping, PageNr, Pool, Pooled, Ref, Source, Sys, TakeError, as_dyn,
+};
+use carrick_sync::{At, AtomU64, Drain, MayAllocate, Owed, Platform, SpinLock};
+use carrick_wire::{Atomics, Shared, atomics, low_half, order, wrong};
 use core::{
     num::NonZeroU64,
     sync::atomic::{
@@ -41,24 +41,24 @@ const STEP_OF_A_PROGRAM: Duration = Duration::from_millis(4);
 /// Where the times stand in a page, and how they are written there.
 pub trait ClockFace: Send + Sync {
     /// Writes both times. Nobody else writes meanwhile, but programs read all the while. It only stores: it takes no lock, and never waits.
-    fn show(&self, now: Now);
+    /// `A` is the CPU that it runs on, for [`Halves::show`].
+    fn show<A: Arch>(&self, now: Now);
 }
 
-/// A number of 64 bits, for two kinds of readers. One reads the first 8 bytes at once. The other can only read halves: it reads the high one,
-/// the low one and then the high one again behind them, and begins anew if the two high ones differ.
-///
-/// It takes 12 bytes, and may begin at any multiple of 4. What that means for the first kind of reader is in [`Arch::store_halves`].
-///
-/// The second kind never takes halves of two numbers for one if the CPU stores the first 8 bytes in one step, or shows the low half first. A
-/// CPU that makes two steps of it and shows the high half first isn't covered: the reader can find the new high half twice, and the old low
-/// one between them. That number is up to 2³² too large. `core.md`, 10.3, says which CPUs promise one step.
-#[repr(C)]
-pub struct Halves {
-    both: [AtomicU32; 2],
-    high_again: AtomicU32,
+atomics! {
+    /// A number of 64 bits, for two kinds of readers. One reads the first 8 bytes at once. The other can only read halves: it reads the high one,
+    /// the low one and then the high one again behind them, and begins anew if the two high ones differ.
+    ///
+    /// It takes 12 bytes, and may begin at any multiple of 4. What that means for the first kind of reader is in [`Arch::store_halves`].
+    ///
+    /// The second kind never takes halves of two numbers for one if the CPU stores the first 8 bytes in one step, or shows the low half first. A
+    /// CPU that makes two steps of it and shows the high half first isn't covered: the reader can find the new high half twice, and the old low
+    /// one between them. That number is up to 2³² too large. `core.md`, 10.3, says which CPUs promise one step.
+    pub struct Halves {
+        both: [AtomicU32; 2],
+        high_again: AtomicU32,
+    }
 }
-// SAFETY: three atomics of 4 bytes, so there is nothing in between.
-unsafe impl Atomics for Halves {}
 impl Halves {
     /// Only one at a time may do this.
     ///
@@ -89,60 +89,81 @@ pub(crate) fn in_order<W: AtomU64, N: Shared<u32>>(
     both()
 }
 
-/// What a personality has of its page: where the times go, and how a program gets to see it.
-pub struct ClockMemory<S: Sys, F: ClockFace + Atomics + 'static> {
-    page: &'static ClockPage<S>,
-    memory: LivePage<F>,
+/// Where the pages of a personality come from, one for each container. The personality says where the times stand in them: `F`.
+pub struct ClockPages<S: Sys, F: ClockFace + Atomics + 'static> {
+    pool: Pool<ClockPage<S, LivePage<S, F>>>,
+    /// Bare: so many ticks has a second.
+    hz: NonZeroU64,
+}
+impl<S: Sys, F: ClockFace + Atomics> ClockPages<S, F> {
+    /// Bare: so many ticks has a second.
+    pub(crate) fn new(hz: NonZeroU64) -> Self {
+        ClockPages {
+            pool: Pool::new::<S>(),
+            hz,
+        }
+    }
+    /// For a new container, in [`Personality::admit`](crate::Personality::admit).
+    pub fn new_page<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+    ) -> Result<ClockMemory<S, F>, TakeError> {
+        let page = ClockPage::new(LivePage::new(at)?, self.hz);
+        Ok(ClockMemory(Ref::new(at, &self.pool, page)?))
+    }
+}
+/// What a personality has of a container's page: where the times go, and how a program gets to see it. Each process that has the page keeps one
+/// of these in its role, and a copy of the process gets a clone. The page goes with the last of them and the last mapping.
+pub struct ClockMemory<S: Sys, F: ClockFace + Atomics + 'static>(Ref<ClockPage<S, LivePage<S, F>>>);
+impl<S: Sys, F: ClockFace + Atomics> Clone for ClockMemory<S, F> {
+    fn clone(&self) -> Self {
+        ClockMemory(self.0.clone())
+    }
 }
 impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
     /// So many pages does its mapping have.
     pub const PAGES: Pages = Pages(1);
-    /// Bare: so many ticks has a second.
-    pub(crate) fn new(at: &mut At<'_, Top>, hz: NonZeroU64) -> Result<Self, TakeError> {
-        let memory = LivePage::<F>::new::<S, _>(at)?;
-        let page = S::memory().keep(at, ClockPage::new(memory.values() as &dyn ClockFace, hz))?;
-        ThisCpu::<S>::here(at).0.ground.owed.is_wanted();
-        Ok(ClockMemory { page, memory })
-    }
     /// For [`ProcessRole::clock_page`](crate::ProcessRole::clock_page).
-    pub fn page(&self) -> &'static ClockPage<S> {
-        self.page
+    pub fn page(&self) -> Ref<ClockPage<S>> {
+        as_dyn!(self.0.clone(), ClockPage<S>)
     }
-    /// For whatever else stands in the page. The personality writes that before its first program runs.
-    pub fn values(&self) -> &'static F {
-        self.memory.values()
+    /// For whatever else stands in the page. The personality writes that before the container's first program runs.
+    pub fn values(&self) -> &F {
+        self.0.face.values()
     }
     /// The page as a program gets it, wherever its personality puts it. Nobody can ever write there, not even a call for the program, and a
     /// copy of the process has the same page.
-    pub fn mapping<H: MayAllocate>(
-        &self,
-        at: &mut At<'_, H>,
-        mark: Mark,
-    ) -> Result<NewMapping<S>, TakeError> {
+    pub fn mapping(&self, mark: Mark) -> NewMapping<S> {
         let reads = Rights {
             write: wrong!(ProgramsWriteTheClock),
             execute: false,
         };
-        let its = Source {
-            object: MemObject::of_a_live_page(at, self.memory)?,
-            first: PageNr(0),
-            most: reads,
-        };
-        Ok(NewMapping {
+        NewMapping {
             rights: Some(reads),
             mark,
-            // Whoever wrote to a private one would get a copy, and time stands still in that.
-            what: if wrong!(ProgramsWriteTheClock) {
-                Mapped::Private(Some(its))
-            } else {
-                Mapped::Shared(its)
-            },
-        })
+            what: Mapped::Shared(Source {
+                object: self.0.face.object().clone(),
+                first: PageNr(0),
+                most: Rights {
+                    write: reads.write || wrong!(ProgramsMayAskToWriteTheClock),
+                    execute: false,
+                },
+            }),
+        }
+    }
+}
+/// What a [`ClockPage`] calls to write its times: [`ClockFace::show`], for the CPU of this machine.
+pub trait Shows: Send + Sync {
+    fn shows(&self, now: Now);
+}
+impl<S: Sys, F: ClockFace + Atomics + 'static> Shows for LivePage<S, F> {
+    fn shows(&self, now: Now) {
+        self.values().show::<S::A>(now)
     }
 }
 
-/// The page of one personality. It lives as long as the machine.
-pub struct ClockPage<P: Platform, F: ClockFace + ?Sized + 'static = dyn ClockFace> {
+/// The page of one container.
+pub struct ClockPage<P: Platform, F: ?Sized = dyn Shows> {
     /// Its own, so that the hold is short whatever else goes on. Nothing is taken inside it, and no interrupt takes it.
     lock: SpinLock<P>,
     /// The tick whose times are being written, or were last. It is there before any of them. So whoever has seen one of them finds
@@ -154,7 +175,12 @@ pub struct ClockPage<P: Platform, F: ClockFace + ?Sized + 'static = dyn ClockFac
     version: P::U64,
     step: Ticks,
     longest: Ticks,
-    face: &'static F,
+    /// The last one, so that a page of any personality is a page.
+    face: F,
+}
+impl<S: Sys, F: ClockFace + Atomics + 'static> Pooled for ClockPage<S, LivePage<S, F>> {
+    /// No program has it any more. The page itself may still be mapped, and that has a count of its own.
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 /// Nobody has written the page. The counter doesn't get there.
 const NEVER: u64 = u64::MAX;
@@ -169,9 +195,9 @@ enum Due {
     Now,
 }
 
-impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
+impl<P: Platform, F: Shows> ClockPage<P, F> {
     /// Bare: so many ticks has a second.
-    pub(crate) fn new(face: &'static F, hz: NonZeroU64) -> Self {
+    pub(crate) fn new(face: F, hz: NonZeroU64) -> Self {
         let never = if wrong!(ANewPageIsWritten) { 0 } else { NEVER };
         let ticks = |step| Ticks::after(step, hz).unwrap_or(Ticks(1));
         ClockPage {
@@ -184,6 +210,8 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
             face,
         }
     }
+}
+impl<P: Platform, F: Shows + ?Sized> ClockPage<P, F> {
     /// A program that has the page goes on after this. `now` is this CPU's counter, read just before. Says whether it has written the page.
     ///
     /// Nobody has a spinlock here, as the token says.
@@ -266,9 +294,9 @@ impl<P: Platform, F: ClockFace + ?Sized> ClockPage<P, F> {
         };
         if wrong!(DoneBeforeTheTimes) {
             done();
-            return self.face.show(shows);
+            return self.face.shows(shows);
         }
-        self.face.show(shows);
+        self.face.shows(shows);
         done()
     }
     /// When a program that goes on now has to come past the door again.
@@ -302,9 +330,9 @@ mod tests {
     use carrick_wire::{WallClock, WallTime};
     use core::sync::atomic::AtomicU64;
 
-    struct Face(AtomicU64);
-    impl ClockFace for Face {
-        fn show(&self, now: Now) {
+    struct Wall(AtomicU64);
+    impl Shows for Wall {
+        fn shows(&self, now: Now) {
             self.0.store(now.wall.0.cast_unsigned(), Relaxed)
         }
     }
@@ -316,11 +344,10 @@ mod tests {
                 std::sync::LazyLock::new(|| WallClock::new(|_| 0.into(), |_| 0.into()));
             let hz = NonZeroU64::new(1_000_000_000).expect("a second has some");
             let times = Times { hz, wall: &WALL };
-            let face: &Face = std::boxed::Box::leak(std::boxed::Box::new(Face(AtomicU64::new(0))));
-            let page = ClockPage::<Loom<true>, _>::new(face, hz);
+            let page = ClockPage::<Loom<true>, _>::new(Wall(AtomicU64::new(0)), hz);
             let writes = page.door(&mut top().lend(), Ticks(3), &Owed::new(), &times);
             assert!(writes, "a program finds a page that nobody has written");
-            assert_eq!(face.0.load(Relaxed), 3);
+            assert_eq!(page.face.0.load(Relaxed), 3);
             assert_eq!(times.at(Ticks(3)).wall, WallTime(3));
         })
     }

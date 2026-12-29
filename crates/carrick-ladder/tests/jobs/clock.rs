@@ -2,7 +2,7 @@
 //! is due, and no test waits for a time.
 use super::*;
 use carrick_ladder::toy::{
-    CLOCK, COUNT, EXEC, IS_OVER, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
+    CLOCK, COUNT, EXEC, IS_OVER, LET_ME_WRITE, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
 };
 use carrick_wire::{Cursor, Setting, WallTime};
 
@@ -20,7 +20,7 @@ const BEHIND: Ticks = Ticks(900);
 fn boot_with_a_clock(cpus: u32) -> Host {
     let mut host = boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            let with_a_clock = Toy::with_a_clock(kinds, at)?;
+            let with_a_clock = Toy::with_a_clock(kinds);
             kinds.add(at, with_a_clock)?;
             kinds.add(at, Toy::new(|| ()))
         })
@@ -63,10 +63,13 @@ impl Notes {
     fn comes_to(self, place: u64) -> Self {
         self.step(Step::Load(place))
     }
+    fn ends(self) -> Vec<u8> {
+        code(&self.step(LEAVE).steps)
+    }
     /// Says what it has found, and leaves.
     fn code(self) -> Vec<u8> {
         let says = write(FOUND, 8 * self.found as usize);
-        code(&self.step(says).step(LEAVE).steps)
+        self.step(says).ends()
     }
 }
 fn notes() -> Notes {
@@ -375,6 +378,22 @@ fn no_program_writes_the_page() {
         stop(host)
     })
 }
+/// The page is mapped to be read only, and it is shared memory, which programs may write to elsewhere. So one asks for that right, first for
+/// a page of its own.
+#[test]
+fn no_program_can_ask_to_write_the_page() {
+    alone("clock::no_program_can_ask_to_write_the_page", || {
+        let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let asks = notes().asks(LET_ME_WRITE, FOUND).asks(LET_ME_WRITE, CLOCK);
+        starts(&mut host, &mut slow, 1, &asks.code());
+        assert_eq!(
+            found(&mut slow),
+            [0, Refusal::BadAddress as u64],
+            "the page can be made writable"
+        );
+        stop(host)
+    })
+}
 /// The host sets its clock by an hour, and back. The page isn't a step old, and the next door writes it all the same. The other time goes on.
 #[test]
 fn a_new_setting_is_in_the_page_at_once() {
@@ -413,47 +432,118 @@ fn whoever_comes_by_a_writer_goes_on() {
     alone("clock::whoever_comes_by_a_writer_goes_on", || {
         let (mut host, mut slow) = (boot_with_a_clock(2), Slow::new(PAGE));
         let Ticks(began) = host.stop_the_clock();
-        // Both are there before anybody is held, because a CPU that is held hears no command.
-        let writes = notes().sleeps(HALF_MS).comes_to(THERE);
-        let writes = writes.step(Step::Call([NOW, 0, 0])).step(LEAVE);
-        starts(&mut host, &mut slow, 1, &code(&writes.steps));
-        let reads = notes().sleeps(HALF_MS).comes_to(HERE);
-        let reads = reads.step(Step::Call([NOW, 0, 0])).reads();
-        let reads = reads.comes_to(WAIT).reads();
-        starts(&mut host, &mut slow, 2, &reads.code());
-        [HERE, THERE, WAIT].into_iter().for_each(|at| host.hold(at));
+        // Two processes of one container. The first one's end is the child's too, so both say first what they have found.
+        let both = notes().step(Step::Call([FORK, 0, 0])).sleeps(HALF_MS);
+        let both = both.comes_to(HERE).step(Step::Call([NOW, 0, 0])).reads();
+        let both = both.comes_to(WAIT).reads().step(write(FOUND, 16));
+        starts(&mut host, &mut slow, 1, &both.comes_to(THERE).ends());
+        [HERE, WAIT, THERE].into_iter().for_each(|at| host.hold(at));
         host.time_passes(Ticks(MS / 2 + 1));
         host.ring_due();
         serve(&mut host, &mut slow);
-        let is_at = |host: &Host, place: u64| {
-            let held = host.held();
-            let one = held.iter().find(|(_, at)| *at == place);
-            one.unwrap_or_else(|| panic!("nobody is at {place:#x}: {held:x?}"))
-                .0
-        };
-        let (writer, other) = (is_at(&host, THERE), is_at(&host, HERE));
-        assert_ne!(writer, other);
+        assert_eq!(host.held().len(), 2, "each is awake at a CPU of its own");
         host.time_passes(Ticks(MS));
-        host.hold_the_time(writer);
-        host.let_go(THERE);
+        let cpus = [CpuId(0), CpuId(1)];
+        cpus.into_iter().for_each(|cpu| host.hold_the_time(cpu));
+        host.let_one_pass(HERE);
         serve(&mut host, &mut slow);
-        assert!(host.is_writing_the_time(writer), "the page is a step old");
+        let is_writing = cpus.map(|cpu| host.is_writing_the_time(cpu));
+        let (writer, other) = match is_writing {
+            [true, false] => (cpus[0], cpus[1]),
+            [false, true] => (cpus[1], cpus[0]),
+            [true, true] => panic!("two write the page at once"),
+            [false, false] => panic!("nobody writes, and the page is a step old"),
+        };
+        host.let_go_the_time(other);
         host.time_passes(Ticks(MS / 2));
         host.let_go(HERE);
         serve(&mut host, &mut slow);
-        assert_eq!(is_at(&host, WAIT), other, "it doesn't wait for the writer");
+        let goes_on = host.held().contains(&(other, WAIT));
+        assert!(goes_on, "it doesn't wait for the writer");
+        assert!(host.is_writing_the_time(writer), "it still writes");
         host.let_go_the_time(writer);
         serve(&mut host, &mut slow);
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "the writer goes on");
-        host.let_go(WAIT);
-        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "the writer goes on");
+        for at in [WAIT, THERE] {
+            host.let_go(at);
+            serve(&mut host, &mut slow)
+        }
         let found = found(&mut slow);
-        assert!(found.is_sorted(), "the page goes back: {found:?}");
-        assert_eq!(
-            found[1],
-            shown_at(began + MS / 2 + 1 + MS),
-            "what the writer wrote"
-        );
+        let written = shown_at(began + MS / 2 + 1 + MS);
+        for one in found.chunks(2) {
+            assert!(one.is_sorted(), "the page goes back: {found:?}");
+            assert_eq!(one.last(), Some(&written), "what the writer wrote")
+        }
+        assert_eq!(found.len(), 4, "both say what they have found");
+        stop(host)
+    })
+}
+/// One of them hears that a moment has come. The other one has a page of its own, and that stays as it is: nobody writes it before it's a step
+/// old.
+#[test]
+fn a_moment_in_one_container_is_none_in_another() {
+    const LATER: u64 = MS / 10;
+    alone(
+        "clock::a_moment_in_one_container_is_none_in_another",
+        || {
+            let (mut host, mut slow) = (boot_with_a_clock(2), Slow::new(PAGE));
+            let Ticks(began) = host.stop_the_clock();
+            // Both are at the same moment first, so both pages are fresh. Each stands at a CPU of its own then.
+            let stays = notes()
+                .sleeps(HALF_MS)
+                .comes_to(HERE)
+                .step(Step::Call([NOW, 0, 0]));
+            starts(&mut host, &mut slow, 1, &stays.reads().code());
+            let sleeps = notes().sleeps(HALF_MS).comes_to(THERE).sleeps(ONE_MS / 10);
+            starts(&mut host, &mut slow, 2, &sleeps.reads().code());
+            [HERE, THERE].into_iter().for_each(|at| host.hold(at));
+            let both = MS / 2 + 1;
+            host.time_passes(Ticks(both));
+            host.ring_due();
+            serve(&mut host, &mut slow);
+            assert_eq!(host.held().len(), 2, "each at its place");
+            host.let_go(THERE);
+            serve(&mut host, &mut slow);
+            host.time_passes(Ticks(LATER + 1));
+            host.ring_due();
+            serve(&mut host, &mut slow);
+            let [slept] = found(&mut slow)[..] else {
+                panic!("it reads once")
+            };
+            assert!(slept >= shown_at(began + both + LATER), "{SHORT}");
+            let written = count(&host, Count::ClockPageWritten);
+            host.let_go(HERE);
+            serve(&mut host, &mut slow);
+            assert_eq!(
+                found(&mut slow),
+                [shown_at(began + both)],
+                "another container's moment"
+            );
+            assert_eq!(count(&host, Count::ClockPageWritten), written);
+            stop(host)
+        },
+    )
+}
+/// Each container has a page, and nothing of it is left once its programs have gone, at whichever CPU that was.
+#[test]
+fn a_page_goes_with_its_container() {
+    alone("clock::a_page_goes_with_its_container", || {
+        let (mut host, mut slow) = (boot_with_a_clock(2), Slow::new(PAGE));
+        // The child may be the last one that has the page.
+        let program = notes().step(Step::Call([FORK, 0, 0])).reads().code();
+        let mut in_use = |host: &mut Host, jobs: std::ops::Range<u32>| {
+            for job in jobs {
+                starts(host, &mut slow, job, &program)
+            }
+            let is_out = |out, back| count(host, out) - count(host, back);
+            [
+                is_out(Count::FrameOut, Count::FrameBack),
+                is_out(Count::PieceOut, Count::PieceBack),
+            ]
+        };
+        let before = in_use(&mut host, 0..1_000);
+        let after = in_use(&mut host, 1_000..2_000);
+        assert_eq!(after, before, "frames and pieces after more containers");
         stop(host)
     })
 }
