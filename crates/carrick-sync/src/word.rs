@@ -539,6 +539,14 @@ impl<P: Platform> Word<P> {
     pub(crate) fn waiting(&self) -> bool {
         Bits(self.word.load(Relaxed)).waiting()
     }
+    /// Whether this thread is currently arming or parked in a wait.
+    ///
+    /// Single `Relaxed` load with no lock: a concurrent wake or park may be seen one step late,
+    /// which is fine for an external observer. A thread that has been woken and has no CPU yet is
+    /// in `Phase::Woken` and reports `false` (runnable).
+    pub fn is_waiting(&self) -> bool {
+        self.waiting()
+    }
 }
 
 /// Proof that this thread is the one running. It can't leave the thread.

@@ -218,6 +218,8 @@ const _: () = {
 };
 
 impl OwnerBytes {
+    /// All-zero owner bytes for empty stack slots before initialization.
+    pub const ZERO: OwnerBytes = OwnerBytes([0; 24]);
     /// It builds only if the record has exactly as many bytes.
     pub fn of<T: Record>(record: &T) -> OwnerBytes {
         const { check(size_of::<T>() == size_of::<OwnerBytes>(), "24 bytes") };
