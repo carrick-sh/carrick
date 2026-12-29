@@ -2362,8 +2362,8 @@ fn a_long_fork_goes_in_pieces() {
 /// it is.
 #[test]
 fn a_fork_looks_only_where_somebody_wrote() {
-    /// All pages of one list: eight turns, each with the way down to the page table.
-    const LIST: u32 = 512 / 64 * 5;
+    /// All pages of one list: eight turns, each with the way down to the page table. And the list's own frame once, to count what it names.
+    const LIST: u32 = 512 / 64 * 5 + 1;
     alone("a_fork_looks_only_where_somebody_wrote", || {
         once(32 << 20, |cx| {
             let space = Active::own(cx);

@@ -1409,14 +1409,18 @@ impl<S: Sys> Front<S> {
     fn is_open(&self, nr: BlockNr) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).is_open || wrong!(AForkLooksEverywhere)
     }
-    /// None does any more.
+    /// None does any more. Before this, the fork has [counted](Self::isnt_counted) what the block's list names, or noted that nobody has.
+    /// Nothing has come since.
     fn close(&mut self, nr: BlockNr) {
-        let block = must(self.blocks.get_mut(&nr), NO_SLOT);
-        // If a child has the list, the fork has just counted it, and nothing has come since.
-        if !block.list.is_shared() {
+        must(self.blocks.get_mut(&nr), NO_SLOT).is_open = false
+    }
+    /// The fork closes this block, and the child doesn't get it. So nobody counts what its list names. As long as it was open, whoever
+    /// brought a page beside others didn't say so.
+    fn isnt_counted(&self, nr: BlockNr) {
+        let block = must(self.blocks.get(&nr), NO_SLOT);
+        if block.is_open {
             block.names.forgets()
         }
-        block.is_open = false
     }
     /// For whoever writes entries for these pages.
     fn turn(&mut self, range: VaRange) -> Turn<'_, S> {
@@ -2805,6 +2809,8 @@ impl<S: Sys> Space<S> {
                                 self.copy_block(at, ours, theirs, &mut half.block_room, nr)?;
                             steps += more;
                             next = then;
+                        } else {
+                            ours.front.isnt_counted(nr)
                         }
                         if wrong!(AChildMissesABlock) {
                             next = next.next()
