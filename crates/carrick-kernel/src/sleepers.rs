@@ -16,7 +16,7 @@ use carrick_sync::{
     At, Current, Ended, Gate, Level, MaySleep, MayWaitForever, ObjectL, Prompt, RearmEnd, State,
     Until,
 };
-use carrick_wire::{Ticks, must, wrong};
+use carrick_wire::{Ticks, check, must, wrong};
 use core::{
     array,
     cell::Cell,
@@ -273,6 +273,12 @@ impl<K: SleepKey, M: SleepMark, S: Sys> Sleepers<K, M, S> {
         secret: Secret,
         mut rack: impl FnMut() -> Result<&'static Rack<K, M, S>, E>,
     ) -> Result<Self, E> {
+        const {
+            check(
+                S::WOKEN_AT_ONCE > 0,
+                "a wake that may wake nobody in one hold never ends",
+            )
+        };
         let first = rack()?;
         let mut all = Sleepers {
             racks: [first; RACKS],

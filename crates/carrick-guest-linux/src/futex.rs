@@ -36,7 +36,7 @@ pub(crate) struct Bits(pub(crate) FutexBits);
 impl SleepMark for Bits {
     const ALL: Bits = Bits(FutexBits::ANY);
     fn meets(self, others: Bits) -> bool {
-        self.0.meet(others.0)
+        self.0.meet(others.0) || wrong!(TheTableForgetsTheBits)
     }
 }
 /// Why nobody slept.

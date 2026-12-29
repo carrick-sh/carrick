@@ -29,6 +29,8 @@ carrick_wire::mistakes! {
     ALostChangeCounts => ["carrick-guest-linux futex::tests::no_change_is_lost" says "somebody else was faster"];
     /// The number's page isn't in memory yet, and the program hears EFAULT.
     ARefusedLookIsAFault => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
+    /// The core's table asks Linux's bits whether a wake means a sleeper, and hears yes each time. So a wake reaches who waits for something else.
+    TheTableForgetsTheBits => ["carrick-guest-linux futex::tests::the_table_asks_the_bits" says "they have no bit together"];
     /// A key of a file's page or the kernel's page has no container.
     AFileKeyHasNoContainer => [
         "carrick-ladder futexes::a_file_key_has_its_container" says "container 2 woke nobody in container 1",
