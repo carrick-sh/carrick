@@ -14,9 +14,8 @@ use std::{collections::BTreeMap, env, fs, iter, process::Command};
 
 /// So many bytes may a function of the kernel have for itself: an eighth of the 12 KiB that a thread may use.
 ///
-/// Measured on 2026-12-25, with Rust 1.96.0: the largest are `FirstStack::write` with 1,376 bytes on arm64 and 1,352 on x86-64, and
-/// `Program::parse` with 1,168 and 1,144. So there's room for the little by which a frame changes from one build to the next. The
-/// deepest that a thread went was 8,520 bytes, on arm64. If one more frame of this size came just there, it would still be under the
+/// `large-frames` says which one is the largest now, and how large. A thread's own calls add up, and what runs only at the start has the first stack
+/// of its CPU for itself. On 2026-12-25 the deepest that a thread went was 8,520 bytes, on arm64. If one more frame of this size came just there, it would still be under the
 /// 10 KiB at which a test is red. Two functions had more, and each kept the vector state twice or three times. They have it once now.
 pub const MOST: u64 = 1_536;
 
