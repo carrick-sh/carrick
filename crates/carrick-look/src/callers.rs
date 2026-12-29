@@ -115,13 +115,14 @@ fn what_for(name: &str) -> &str {
         _ => own_name(name),
     }
 }
-/// Whether this only takes a lock for somebody else: all of `carrick-sync`, so its gates too, and the one place in the kernel that says which lock
+/// Whether this only takes a lock for somebody else: all of `carrick-sync`, so its gates too, and the two functions in the kernel that say which lock
 /// it is. The compiler has put most of these into their callers, and the files of the source still tell them apart.
 fn is_the_locks_own(caller: &Caller) -> bool {
     let Some(named) = caller.named() else {
         return false;
     };
-    let is_hold = named.short() == "hold" || wrong!(TheSchedulerNeverWantsALock);
+    let is_hold =
+        ["hold", "hold_it"].contains(&named.short()) || wrong!(TheSchedulerNeverWantsALock);
     let is_kernel_lock = named.is_in("carrick-kernel/src/sched.rs") && is_hold;
     named.is_in("carrick-sync/src/") || is_kernel_lock
 }
@@ -273,14 +274,15 @@ mod tests {
     fn who_wants(all: &[Named]) -> Option<Vec<Caller>> {
         wanted(callers(all), 1).map(|wanted| wanted.callers)
     }
-    /// The scheduler has the one function that takes the kernel's lock for everybody, and wants it often itself.
+    /// The scheduler has the two functions that take the kernel's lock for everybody, and wants it often itself.
     #[test]
     fn the_scheduler_wants_locks_too() {
         let wait = named("wait", "carrick-sync/src/lock.rs");
-        let hold = named("hold", "carrick-kernel/src/sched.rs");
+        let [hold_it, hold] =
+            ["hold_it", "hold"].map(|name| named(name, "carrick-kernel/src/sched.rs"));
         let wakes = named("wakes", "carrick-kernel/src/sched.rs");
         let write = named("write", "carrick-kernel/src/pipe.rs");
-        let who = who_wants(&[wait, hold, wakes.clone(), write]);
+        let who = who_wants(&[wait, hold_it, hold, wakes.clone(), write]);
         assert_eq!(who, Some(callers(&[wakes])), "who wants it");
     }
     /// A thread sleeps at a gate, and that is no lock.
