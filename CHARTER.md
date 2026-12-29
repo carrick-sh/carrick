@@ -171,9 +171,9 @@ straight after the proof.
   builder. Until slice 4 has closed (it did on 2026-12-28) it stays in its own
   repository and changes nothing in the core. If it slows the Linux slices down,
   it gives way (owner, 2026-12-27). The trial and the real work both stand on
-  Windows libraries that we write ourselves (owner, 2026-12-24), but only where our
-  kernel absolutely needs them. Microsoft's runtime libraries for C and C++ come
-  with the image, from whoever builds it, and we ship none (owner, 2026-12-29).
+  Windows libraries of our own (owner, 2026-12-24). We write only what our kernel
+  absolutely needs. Microsoft's runtime libraries for C and C++ come with the
+  image, from whoever builds it, and we ship none (owner, 2026-12-29).
   After programs written in Go, the big goal is that Chrome for Windows runs
   unmodified. The first milestone on the way is Node's own test suite (owner,
   2026-12-28, carrick-sh/carrick-nt#56).
