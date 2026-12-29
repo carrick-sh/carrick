@@ -1,13 +1,12 @@
 //! A page that comes back stays with its CPU, in the same pocket as those that the CPU has fetched (#5401). The scenarios of a pocket that
 //! only takes are in `memory.rs`. This has the orders in which a page comes back just as somebody wants memory.
 //!
-//! The rules are at `Frames::pockets_it` and `pockets_in_a_hold` in `carrick-mem`, and they run here as they are. No kernel has a pocket yet.
-//! So what a CPU does between two pieces of work, [`catches_up`], is written down here, in the order that the kernel has to keep. A CPU may
-//! sleep with a full pocket: whoever wants that memory wakes it.
+//! The rules are at `Frames::pockets_it` and `pockets_in_a_hold` in `carrick-mem`, and they run here as they are. So does what a CPU does
+//! between two pieces of work, [`catches_up`]. A CPU may sleep with a full pocket: whoever wants that memory wakes it.
 use super::{
     machine::{
-        beside, enable_pockets, faults, idle_until_wake, join_the_last, reach, register_wake, runs,
-        take_wake, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, faults, idle_until_wake, join_the_last, reach,
+        register_wake, runs, wait_for, wake_cpu,
     },
     memory::{Frame, pocket_over, take, take_filler_after_refill, with_pocket_12},
     platform::{Desk, Loom, set_desk, top, whole},
@@ -43,18 +42,12 @@ fn drains<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend())
 }
 fn answers<const SHIPS: bool>() {
-    (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top())
-}
-/// First the note that somebody wants something, then the list, then the question. That's `ThisCpu::catch_up`.
-fn catches_up<const SHIPS: bool>() {
-    let _ = take_wake();
-    drains::<SHIPS>();
-    answers::<SHIPS>()
+    let _ = (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top().lend());
 }
 /// The scenario is over, and nothing may be left.
 fn gives_all<const SHIPS: bool>() {
     drains::<SHIPS>();
-    (Loom::<SHIPS>::memory().frames).empty_pocket(&mut top());
+    (Loom::<SHIPS>::memory().frames).empty_pocket(&mut top().lend());
 }
 /// This CPU has nothing to do but to answer, until the scenario is over. It sleeps with whatever is in its pocket.
 fn answers_until<const SHIPS: bool>(over: &AtomicBool) {

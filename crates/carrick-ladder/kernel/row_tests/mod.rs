@@ -748,6 +748,10 @@ impl Pooled for Mark {
     }
 }
 
+/// This CPU will answer nobody for a while. So whatever free memory it has goes to all.
+fn keeps_no_memory(cx: &mut Cx<'_, Machine>) {
+    let _ = Machine::memory().frames.empty_pocket(&mut cx.at.lend());
+}
 /// Keeps this CPU until another one has done something.
 fn spin_until(done: impl FnMut() -> bool) {
     spin_until_or(ONE_WAITS, done)
@@ -980,6 +984,7 @@ impl ThreadRole<Machine> for Role {
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::KeepsACpu => {
+                keeps_no_memory(cx);
                 IS_KEPT.store(true, Release);
                 spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
             }

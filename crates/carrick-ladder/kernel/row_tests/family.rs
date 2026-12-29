@@ -754,6 +754,7 @@ impl ThreadRole<Machine> for KinThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         match self.does {
             Kins::KeepsItsCpu => {
+                keeps_no_memory(cx);
                 KEPT.store(true, Release);
                 spin_until(|| !KEEPS.load(Relaxed))
             }

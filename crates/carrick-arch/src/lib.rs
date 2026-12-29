@@ -195,6 +195,11 @@ pub unsafe trait Arch: Sized + 'static {
     /// This CPU has taken this spinlock. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
     fn has_the_lock(_of: LockOf) {}
+    /// Whether this machine's CPUs may keep free memory for themselves. Whoever wants it wakes them, and each real CPU answers.
+    /// `FakeCpu` says no if a test keeps a CPU at a place in its program, where it hears nothing: `boot_without_pockets`.
+    fn may_have_pockets() -> bool {
+        true
+    }
 }
 /// Whose a spinlock is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
