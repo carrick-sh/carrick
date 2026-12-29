@@ -50,6 +50,13 @@ Slice 4 has 29, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.
 - **`schedaffinitythreads` lost two lines** with numbers that depend on the machine.
 - **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
 
+Slice 5's programs live in `../std-slice5.x86_64.tar.xz` and `../std-slice5.aarch64.tar.xz`, using `src/slice5/` so changes don't disturb earlier archives. What we changed:
+
+- **No sleep has to be long enough.** `xthreadsig`, `procsignalmask`, `sigsuspendxthread`, `procsignalmulti` and `mtsigrelease` wait until `/proc/<pid>/task/<tid>/stat` says the other thread is sleeping (`until_it_sleeps`), instead of hoping a pause was long enough. `sigsuspendxthread` checks `tgkill(0)` first and `xthreadsig` checks `futex` first so neither hangs if that call is absent. `mtsigrelease` exits its child if `pause` fails with anything other than `EINTR` and checks `waitpid(WNOHANG)` while waiting for children to park, so a missing `pause` or `clone` ends it instead of hanging.
+- **`mtforkcorrupt` waits for its sibling to make another pipe before each fork,** so the sibling is always churning descriptors beside the forks.
+- **`sigstopjobcontrol` checks `waitpid(WNOHANG)` while waiting for its child's counter to advance,** so a child killed before running or resuming ends the program instead of hanging.
+- **`stopmatrix` is ours, written from signal(7) and restart_syscall(2),** asking 21 waits what a stop, a continue and a handler do to each wait (`waits`), its remaining time (`clocks`), and edge cases (`edges`).
+
 Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrink`, and arm64-only `nativebrk`, for piece 5.2) live in `../std-slice5-faults.x86_64.tar.xz` and `../std-slice5-faults.aarch64.tar.xz`. What we changed:
 
 - **`mprotectexec` and `mremapshrink` use `Child::of(must(libc::fork())).ended()`** so a missing `fork` or `wait4` ends them instead of looping or reading status 0.

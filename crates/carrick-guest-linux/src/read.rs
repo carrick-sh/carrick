@@ -10,7 +10,7 @@ use crate::{
     descriptors::{Next, OpenFile, What},
     folders::in_turn,
     linux::{Early, LinuxThread},
-    node::{Node, NodeReadEnd},
+    node::{NodeReadEnd, Place},
     signal,
     write::{behind, split},
 };
@@ -63,7 +63,7 @@ pub(crate) fn attr_of<S: Sys>(
         )
     )]
     open: &OpenFile<S>,
-    file: &Node<S>,
+    file: &Place<S>,
     other_kind: Errno,
 ) -> Result<Attr, Early> {
     #[cfg(carrick_planted)]
@@ -78,7 +78,7 @@ fn attr<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     open: &OpenFile<S>,
-    file: &Node<S>,
+    file: &Place<S>,
 ) -> Result<Attr, Early> {
     attr_of(cx, me, open, file, Errno::EINVAL)
 }
@@ -92,7 +92,21 @@ fn attr<S: Sys>(
 pub(crate) fn on<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (open, file, next): (&OpenFile<S>, &Node<S>, &Locked<Next, ObjectL, S>),
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
+    asked: usize,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    read_in_place(cx, me, (open, file, next), asked, len, buffers)
+}
+
+/// Sequential read of an in-place (image) file, cutting the stretch at `attr.size`.
+///
+/// Bare: counts of bytes, as [`Stretch::of`] takes them.
+fn read_in_place<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
@@ -155,7 +169,7 @@ fn so_far(done: usize, end: Result<(), Early>) -> Result<ByteCount, Early> {
 fn copy<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: &Node<S>,
+    file: &Place<S>,
     stretch: Stretch,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> (usize, Result<(), Early>) {
@@ -200,7 +214,7 @@ pub(crate) fn left<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     open: &OpenFile<S>,
-    file: &Node<S>,
+    file: &Place<S>,
     next: &Locked<Next, ObjectL, S>,
 ) -> Result<ControlNumber, Early> {
     let size = attr(cx, me, open, file)?.size;
@@ -245,8 +259,22 @@ pub(crate) fn pread64<S: Sys>(
         }
     };
     let (all, _) = split(whole, ByteCount::MAX);
-    let attr = attr(cx, me, &open, file)?;
-    let stretch = Stretch::of(&attr, from, whole.len(), all.len())?;
+    pread_in_place(cx, me, (&open, file, next), from, whole.len(), all)
+}
+
+/// Positional read of an in-place (image) file, cutting the stretch at `attr.size`.
+///
+/// Bare: `asked` is the requested byte count.
+fn pread_in_place<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
+    from: Position,
+    asked: usize,
+    all: UserRange,
+) -> Result<ByteCount, Early> {
+    let attr = attr(cx, me, open, file)?;
+    let stretch = Stretch::of(&attr, from, asked, all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
         next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))

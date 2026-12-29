@@ -12,11 +12,17 @@ linted = ["host", "kernel"]
 [lints]
 workspace = true
 
+[features]
+# The machine that the models run on, for a personality's own models. Only tests ask for it: the test `layers` in `carrick-ladder`.
+model = ["dep:carrick-model", "dep:loom"]
+
 [dependencies]
 carrick-arch.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
+carrick-model = { workspace = true, optional = true }
+loom = { workspace = true, optional = true }
 
 [dev-dependencies]
 carrick-linux-abi.workspace = true

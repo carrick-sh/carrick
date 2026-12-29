@@ -1,5 +1,11 @@
 //! Which crate may depend on which: the table in `DESIGN.md` section 2, against `cargo metadata`.
-use carrick_ladder::apart::{Crates, LEFT, differs};
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
+use carrick_ladder::{
+    apart::{Crates, LEFT, differs},
+    programs::TargetArch,
+};
+use carrick_wire::wrong;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -64,12 +70,13 @@ const TABLE: &[Row] = &[
     ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),
 ];
+/// What a feature of the first one brings in, for tests alone. [`no_kernel_file_has_the_model`] holds that.
+const FOR_MODELS: (&str, &[&str]) = ("carrick-kernel", &["carrick-model", "loom"]);
 /// The runner may use anything.
 const ANYTHING: &str = "carrick-ladder";
 
-/// What each crate of the workspace links on any target, by name. Tests may use anything, so
-/// dev-dependencies don't count.
-fn links() -> BTreeMap<String, BTreeSet<String>> {
+/// What cargo says about the crates of the workspace.
+fn packages() -> Vec<serde_json::Value> {
     let out = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
         // Read now, not at build time: a shared target directory may hold another checkout's test.
@@ -82,14 +89,26 @@ fn links() -> BTreeMap<String, BTreeSet<String>> {
         String::from_utf8_lossy(&out.stderr)
     );
     let all: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse it");
+    all["packages"].as_array().expect("a list").clone()
+}
+/// The name of a package, or of what it depends on.
+fn name(v: &serde_json::Value) -> String {
+    v["name"].as_str().expect("a name").to_owned()
+}
+/// What each crate of the workspace links on any target, by name. Tests may use anything, so
+/// dev-dependencies don't count.
+fn links() -> BTreeMap<String, BTreeSet<String>> {
     let list = |v: &serde_json::Value| v.as_array().expect("a list").clone();
-    let name = |v: &serde_json::Value| v["name"].as_str().expect("a name").to_owned();
-    list(&all["packages"])
+    packages()
         .iter()
         .map(|p| {
+            let is_for_models = |d: &serde_json::Value| {
+                let (krate, brings) = FOR_MODELS;
+                d["optional"] == true && name(p) == krate && brings.contains(&&*name(d))
+            };
             let used = list(&p["dependencies"])
                 .into_iter()
-                .filter(|d| d["kind"] != "dev");
+                .filter(|d| d["kind"] != "dev" && !is_for_models(d));
             (name(p), used.map(|d| name(&d)).collect())
         })
         .collect()
@@ -122,6 +141,42 @@ fn layers() {
     assert_eq!(broken(&links), Vec::<String>::new());
 }
 
+/// The kernel that ships is built without the feature `model`, which is for tests: its models are a machine of their own, on the
+/// standard library. This asks cargo about the very package that `carrick-linux` builds, for both CPUs.
+#[test]
+fn no_kernel_file_has_the_model() {
+    for arch in TargetArch::ALL {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .args(["tree", "--offline", "--locked", "--prefix=none"])
+            .args(["--package=carrick-kernel-linux", "--edges=normal,features"])
+            .args(["--target", arch.triple()])
+            .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"));
+        if wrong!(TheKernelFileHasTheModel) {
+            cargo.arg("--features=carrick-kernel/model");
+        }
+        let out = cargo.output().expect("run cargo tree");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let tree = String::from_utf8_lossy(&out.stdout);
+        let has = |what: &str| tree.lines().any(|line| line.starts_with(what));
+        assert!(has("carrick-kernel v"), "the tree has no kernel: {tree}");
+        let (krate, brings) = FOR_MODELS;
+        for what in brings {
+            assert!(
+                !has(&format!("{what} v")),
+                "the kernel file for {} is built with {what}, which is for tests",
+                arch.name()
+            )
+        }
+        assert!(
+            !has(&format!("{krate} feature \"model\"")),
+            "the kernel file for {} is built with the feature `model`",
+            arch.name()
+        )
+    }
+}
+
 /// Tests too, unlike [`layers`]. So the core can be tested without any personality of ours.
 #[test]
 fn the_core_names_no_linux() {
@@ -131,6 +186,43 @@ fn the_core_names_no_linux() {
     let found = crates.names_linux(&root).expect("their files");
     let wrong = differs(&found, LEFT);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+}
+
+/// Every feature of our crates, and what it switches on. Whoever needs another adds it here, so that a reviewer sees it. The test
+/// [`a_feature_changes_no_kernel`] looks for `model` by its name, so a second feature would get past it (#5442).
+const FEATURES: &[&str] = &[
+    "carrick-cpu-arm64: programs = []",
+    "carrick-cpu-x86: programs = []",
+    r#"carrick-kernel: model = ["dep:carrick-model","dep:loom"]"#,
+];
+#[test]
+fn features_are_all_known() {
+    let mut found = Vec::new();
+    // `loom` stands in for the crate of that name, and has its features.
+    for p in packages().iter().filter(|p| name(p) != "loom") {
+        for (feature, on) in p["features"].as_object().expect("its features") {
+            found.push(format!("{}: {feature} = {on}", name(p)))
+        }
+    }
+    if wrong!(AFeatureThatNobodyKnows) {
+        found.push("carrick-kernel: few = []".to_owned())
+    }
+    found.sort();
+    assert_eq!(found, FEATURES, "a feature that nobody has looked at")
+}
+
+/// The feature `model` adds the models, and changes nothing else. Cargo switches it on for all that it builds together, so otherwise the
+/// tests beside the models would run another kernel than the one that ships (#5442).
+#[test]
+fn a_feature_changes_no_kernel() {
+    let here = std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`");
+    let root = Path::new(&here).join("../..");
+    let crates = Crates::read(&root).expect("our crates");
+    let ask = crates.ask_for_the_models(&root).expect("their files");
+    assert!(
+        ask.is_empty(),
+        "something there hangs on the feature `model`. Let the models' machine say it, as with `Sys::TOLD_AT_ONCE`: {ask:?}"
+    )
 }
 
 #[test]
