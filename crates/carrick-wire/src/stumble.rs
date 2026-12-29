@@ -125,7 +125,7 @@ impl Missing {
         1 << 63 | (self.came as u64) << 32 | self.unused as u64
     }
     fn of(word: u64) -> Option<Missing> {
-        let [came, unused] = [word << 1 >> 33, word & 0xffff_ffff].map(|n| n as u32);
+        let [came, unused] = [word << 1 >> 33, word].map(low_half);
         (word != 0).then_some(Missing { came, unused })
     }
 }
